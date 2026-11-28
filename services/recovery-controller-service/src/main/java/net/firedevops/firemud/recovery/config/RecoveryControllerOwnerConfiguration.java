@@ -59,6 +59,17 @@ public class RecoveryControllerOwnerConfiguration {
     if (!configuration.isExecuteInTransaction()) {
       throw new FlywayException("Recovery Flyway must execute each migration in a transaction");
     }
+    String initSql = configuration.getInitSql();
+    if (initSql != null && !initSql.isBlank()) {
+      throw new FlywayException("Recovery Flyway init SQL must be empty");
+    }
+    if (configuration.isBaselineOnMigrate()) {
+      throw new FlywayException("Recovery Flyway must not baseline on migrate");
+    }
+    var javaMigrations = configuration.getJavaMigrations();
+    if (javaMigrations != null && javaMigrations.length != 0) {
+      throw new FlywayException("Recovery Flyway must not use Java migrations");
+    }
     if (configuration.isSkipExecutingMigrations()) {
       throw new FlywayException("Recovery Flyway must execute migrations before recording them");
     }

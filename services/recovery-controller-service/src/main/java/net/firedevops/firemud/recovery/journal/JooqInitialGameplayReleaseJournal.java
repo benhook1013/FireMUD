@@ -354,6 +354,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
 
   private Optional<OutboxEntry> findReconciliationEffect(
       UUID operationId, boolean preparationRefreshOnly) {
+    requireIndependentTransaction("effect reconciliation");
     // Surface an incomplete retained dispatch to the typed row validator before normal work.
     // The operation key bounds this selection; valid acknowledged rows still do not queue work.
     // Reconcile an existing handoff before a preparation hold. A hold can block the next

@@ -5,7 +5,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.intThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -22,6 +21,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
@@ -58,7 +58,7 @@ class RecoveryJournalHealthIndicatorTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"0,2000,false", "5000,2000,true", "750,750,false"})
+  @CsvSource({"0,1600,false", "5000,1600,true", "750,750,false"})
   void readinessBoundsTheProbeAndRestoresTheBorrowedConnection(
       int originalTimeout, int expectedTimeout, boolean queryFails) throws SQLException {
     DataSource source = mock(DataSource.class);
@@ -67,7 +67,12 @@ class RecoveryJournalHealthIndicatorTest {
         PreparedStatement statement = mock(PreparedStatement.class);
         ResultSet rows = mock(ResultSet.class)) {
       String canonicalSql = "SET LOCAL quote_all_identifiers = 'off'";
-      when(source.getConnection()).thenReturn(connection);
+      var monotonicNanos = new AtomicLong();
+      when(source.getConnection())
+          .thenAnswer(ignored -> {
+            monotonicNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(400));
+            return connection;
+          });
       when(connection.getAutoCommit()).thenReturn(true);
       when(connection.getNetworkTimeout()).thenReturn(originalTimeout);
       when(connection.prepareStatement(anyString())).thenReturn(statement);
@@ -80,24 +85,14 @@ class RecoveryJournalHealthIndicatorTest {
         when(rows.getBoolean(1)).thenReturn(true);
       }
 
-      boolean preserveShorterTimeout = originalTimeout == expectedTimeout;
       var indicator =
-          preserveShorterTimeout
-              ? new RecoveryJournalHealthIndicator(source, TimeUnit.SECONDS.toNanos(15))
-              : new RecoveryJournalHealthIndicator(source);
+          new RecoveryJournalHealthIndicator(source, CALLER_DEADLINE_NANOS, monotonicNanos::get);
       try {
         var health = indicator.health();
 
         assertThat(health.getStatus()).isEqualTo(queryFails ? Status.DOWN : Status.UP);
         var sequence = inOrder(connection, canonicalDeparse, statement);
-        sequence
-            .verify(connection)
-            .setNetworkTimeout(
-                any(),
-                intThat(timeout ->
-                    preserveShorterTimeout
-                        ? timeout == expectedTimeout
-                        : timeout > 0 && timeout <= expectedTimeout));
+        sequence.verify(connection).setNetworkTimeout(any(), eq(expectedTimeout));
         sequence.verify(connection).setAutoCommit(false);
         assertThat(sequence.verify(connection).prepareStatement(canonicalSql)).isNull();
         assertThat(sequence.verify(canonicalDeparse).execute()).isFalse();

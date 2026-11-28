@@ -265,14 +265,16 @@ public final class InitialGameplayReleaseController {
       return prior.orElseThrow();
     }
     try {
-      verifyFreshEvidence(operation, evidenceProvider.read(operation.scope()));
+      verifyFreshEvidence(
+          operation, tuple.evidenceDigest(), evidenceProvider.read(operation.scope()));
     } catch (RuntimeException evidenceFailure) {
       return journal.findTransition(tuple).orElseThrow(() -> evidenceFailure);
     }
     return journal.transition(tuple, clock.instant());
   }
 
-  private void verifyFreshEvidence(Operation operation, EvidenceResolution resolution) {
+  private void verifyFreshEvidence(
+      Operation operation, String retainedEvidenceDigest, EvidenceResolution resolution) {
     if (resolution.status() != ResolutionStatus.AVAILABLE) {
       throw unavailable("INITIAL_GAMEPLAY_RELEASE_EVIDENCE_" + resolution.status().name());
     }
@@ -280,7 +282,7 @@ public final class InitialGameplayReleaseController {
     currentEvidence.validateFor(operation.scope());
     tupleCodec.requireBoundedEvidence(currentEvidence);
     if (!operation.evidence().evidenceIdentity().equals(currentEvidence.evidenceIdentity())
-        || !tupleCodec.digest(operation.evidence()).equals(tupleCodec.digest(currentEvidence))) {
+        || !retainedEvidenceDigest.equals(tupleCodec.digest(currentEvidence))) {
       throw new InitialGameplayReleaseConflictException(
           "IDEMPOTENCY_CONFLICT: owner evidence changed after readiness was recorded");
     }

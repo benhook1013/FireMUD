@@ -10,6 +10,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import javax.sql.DataSource;
 import net.firedevops.firemud.recovery.journal.JooqInitialGameplayReleaseJournal;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -159,9 +160,10 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                 AND b.attnum = i.indkey[1] AND NOT b.attisdropped
               WHERE i.indrelid = 'recovery_control.initial_gameplay_release_attempt_local_no_send'::regclass
                 AND i.indisunique AND i.indisready AND i.indislive
-                AND a.attname IN ('outbox_id', 'attempt_id')
-                AND (i.indnkeyatts = 1 OR (i.indnkeyatts = 2
-                  AND b.attname IN ('outbox_id', 'attempt_id'))))
+                AND ((i.indnkeyatts = 1
+                    AND a.attname IN ('outbox_id', 'attempt_id', 'attempt_ordinal'))
+                  OR (i.indnkeyatts = 2 AND a.attname IN ('outbox_id', 'attempt_id')
+                    AND b.attname IN ('outbox_id', 'attempt_id'))))
             AND NOT EXISTS (
               SELECT 1
               FROM (VALUES
@@ -210,6 +212,11 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                 AND i.indpred IS NULL AND i.indnkeyatts = 1
                 AND a.atttypid = 'pg_catalog.uuid'::regtype AND a.attnotnull
                 AND a.attname IN ('operation_id', 'maintenance_lock_identity'))
+            AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_index i
+              WHERE i.indrelid = 'recovery_control.initial_gameplay_release_operation'::regclass
+                AND (i.indisunique OR i.indisexclusion)
+                AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indimmediate)
             AND (SELECT count(DISTINCT effect.attname) = 2
               FROM pg_catalog.pg_index i
               JOIN pg_catalog.pg_attribute op ON op.attrelid = i.indrelid
@@ -401,10 +408,10 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                 AND attname IN ('acknowledged_at', 'last_dispatched_at')
                 AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef
                 AND atttypid = 'pg_catalog.timestamptz'::regtype AND atttypmod = -1)
-            AND EXISTS (
-              SELECT 1 FROM pg_catalog.pg_attribute
+            AND (SELECT count(*) = 2
+              FROM pg_catalog.pg_attribute
               WHERE attrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
-                AND attname = 'updated_at' AND NOT attisdropped AND attnotnull
+                AND attname IN ('created_at', 'updated_at') AND NOT attisdropped AND attnotnull
                 AND atttypid = 'pg_catalog.timestamptz'::regtype AND atttypmod IN (-1, 6))
             AND (SELECT count(*) = 2
               FROM pg_catalog.pg_attribute
@@ -499,6 +506,7 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
   private final DataSource dataSource;
   private final boolean startupMigrationEnabled;
   private final long probeTimeoutNanos;
+  private final LongSupplier monotonicNanos;
   private final AtomicReference<CompletableFuture<Boolean>> inFlightProbe = new AtomicReference<>();
   private final ThreadPoolExecutor probes =
       new ThreadPoolExecutor(
@@ -517,7 +525,7 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
   RecoveryJournalHealthIndicator(
       DataSource dataSource,
       @Value("${spring.flyway.enabled:true}") boolean startupMigrationEnabled) {
-    this(dataSource, PROBE_TIMEOUT_NANOS, startupMigrationEnabled);
+    this(dataSource, PROBE_TIMEOUT_NANOS, startupMigrationEnabled, System::nanoTime);
   }
 
   RecoveryJournalHealthIndicator(DataSource dataSource) {
@@ -525,17 +533,26 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
   }
 
   RecoveryJournalHealthIndicator(DataSource dataSource, long probeTimeoutNanos) {
-    this(dataSource, probeTimeoutNanos, true);
+    this(dataSource, probeTimeoutNanos, System::nanoTime);
+  }
+
+  RecoveryJournalHealthIndicator(
+      DataSource dataSource, long probeTimeoutNanos, LongSupplier monotonicNanos) {
+    this(dataSource, probeTimeoutNanos, true, monotonicNanos);
   }
 
   private RecoveryJournalHealthIndicator(
-      DataSource dataSource, long probeTimeoutNanos, boolean startupMigrationEnabled) {
+      DataSource dataSource,
+      long probeTimeoutNanos,
+      boolean startupMigrationEnabled,
+      LongSupplier monotonicNanos) {
     this.dataSource = dataSource;
     this.startupMigrationEnabled = startupMigrationEnabled;
     if (probeTimeoutNanos <= 0) {
       throw new IllegalArgumentException("Probe timeout must be positive");
     }
     this.probeTimeoutNanos = probeTimeoutNanos;
+    this.monotonicNanos = monotonicNanos;
   }
 
   @Override
@@ -543,14 +560,14 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
     if (!startupMigrationEnabled || !JooqInitialGameplayReleaseJournal.driverLoggingIsRedacted()) {
       return Health.down().build();
     }
-    long requestDeadline = System.nanoTime() + probeTimeoutNanos;
+    long requestDeadline = monotonicNanos.getAsLong() + probeTimeoutNanos;
     CompletableFuture<Boolean> probe = currentProbe();
     try {
-      long remaining = requestDeadline - System.nanoTime();
+      long remaining = requestDeadline - monotonicNanos.getAsLong();
       return remaining > 0
               && probe.get(remaining, TimeUnit.NANOSECONDS)
               && JooqInitialGameplayReleaseJournal.driverLoggingIsRedacted()
-              && requestDeadline - System.nanoTime() > 0
+              && requestDeadline - monotonicNanos.getAsLong() > 0
           ? Health.up().build()
           : Health.down().build();
     } catch (InterruptedException interrupted) {
@@ -584,7 +601,7 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
   private void runProbe(CompletableFuture<Boolean> probe) {
     boolean ready = false;
     try {
-      ready = checkJournal(System.nanoTime() + probeTimeoutNanos);
+      ready = checkJournal(monotonicNanos.getAsLong() + probeTimeoutNanos);
     } catch (SQLException | RuntimeException unavailable) {
       ready = false;
     } finally {
@@ -603,7 +620,7 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
   private boolean checkJournal(long deadline) throws SQLException {
     // The worker retains custody of the connection even after the caller's deadline expires.
     // No queued probe can accumulate behind an in-flight acquisition or JDBC cleanup.
-    if (deadline - System.nanoTime() <= 0) {
+    if (deadline - monotonicNanos.getAsLong() <= 0) {
       return false;
     }
     boolean ready;
@@ -612,7 +629,8 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
         return false;
       }
       int originalTimeout = connection.getNetworkTimeout();
-      int remainingMillis = (int) TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+      int remainingMillis =
+          (int) TimeUnit.NANOSECONDS.toMillis(deadline - monotonicNanos.getAsLong());
       if (remainingMillis <= 0) {
         return false;
       }
@@ -638,6 +656,6 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
         connection.setNetworkTimeout(Runnable::run, originalTimeout);
       }
     }
-    return ready && deadline - System.nanoTime() > 0;
+    return ready && deadline - monotonicNanos.getAsLong() > 0;
   }
 }

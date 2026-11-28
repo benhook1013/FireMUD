@@ -3,6 +3,7 @@ package net.firedevops.firemud.recovery.config;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -884,7 +885,7 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"versioned:*", "*:missing", "*:future,*:pending"})
+  @ValueSource(strings = {"versioned:*", "*:missing", "*:future,*:pending", "VERSIONED:future"})
   void rejectsFlywayIgnorePatternsThatCouldSkipAppliedMigrations(String pattern) {
     var environment =
         fixtureEnvironment().withProperty("spring.flyway.ignore-migration-patterns", pattern);
@@ -903,6 +904,32 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
         fixtureEnvironment().withProperty("spring.flyway.ignore-migration-patterns[0]", pattern);
     assertThatCode(() -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
         .doesNotThrowAnyException();
+  }
+
+  @Test
+  void ignorePatternTokensMatchFlywaysLocaleSensitiveCasingRule() {
+    Locale previous = Locale.getDefault();
+    try {
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+      assertThatThrownBy(() ->
+              postProcessor.postProcessEnvironment(
+                  fixtureEnvironment()
+                      .withProperty(
+                          "spring.flyway.ignore-migration-patterns[0]", "VERSIONED:future"),
+                  new SpringApplication()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageStartingWith("spring.flyway.ignore-migration-patterns may only ignore future")
+          .hasNoCause();
+      assertThatCode(() ->
+              postProcessor.postProcessEnvironment(
+                  fixtureEnvironment()
+                      .withProperty(
+                          "spring.flyway.ignore-migration-patterns[0]", "versioned : future"),
+                  new SpringApplication()))
+          .doesNotThrowAnyException();
+    } finally {
+      Locale.setDefault(previous);
+    }
   }
 
   private static MockEnvironment fixtureEnvironment() {

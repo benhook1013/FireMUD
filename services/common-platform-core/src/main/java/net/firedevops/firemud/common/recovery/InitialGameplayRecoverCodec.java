@@ -38,6 +38,7 @@ public final class InitialGameplayRecoverCodec {
   public static final int MAX_DECODED_STRING_UTF16_UNITS = 4096;
 
   private static final int MAX_DECODED_STRING_UTF8_BYTES = 4096;
+  private static final int MAX_MEMBER_NAME_BYTES = "releaseAttestationEvidenceDigest".length();
   public static final int MAX_DEPTH = 4;
   public static final int MAX_OBJECT_MEMBERS = 8;
   public static final int MAX_CANONICAL_SEGMENT_BYTES = 8192;
@@ -50,6 +51,7 @@ public final class InitialGameplayRecoverCodec {
               StreamReadConstraints.builder()
                   .maxNestingDepth(MAX_DEPTH)
                   .maxStringLength(MAX_DECODED_STRING_UTF16_UNITS)
+                  .maxNameLength(MAX_MEMBER_NAME_BYTES)
                   .maxNumberLength(1)
                   .build())
           .build();

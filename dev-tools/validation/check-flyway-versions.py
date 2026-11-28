@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
+from itertools import product
 from pathlib import Path
 
 try:
@@ -53,6 +54,7 @@ RECOVERY_SCHEMA = "recovery_control"
 POSTGRESQL_DRIVER = "org.postgresql.Driver"
 JAVA_TRIM_CHARACTERS = "".join(map(chr, range(0x21)))
 JAVA_UNICODE_ESCAPE_RE = re.compile(r"\\u+([0-9a-fA-F]{4})")
+JAVA_MIGRATION_TOKEN_RE = re.compile(r"(?<![\w$])(?:JavaMigration|BaseJavaMigration)(?![\w$])")
 RECOVERY_DATASOURCE_URL = (
     "jdbc:postgresql://${FIREMUD_RECOVERY_CONTROL_DB_HOST}:${FIREMUD_RECOVERY_CONTROL_DB_PORT:5432}"
     "/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s"
@@ -70,18 +72,26 @@ RUNTIME_DEPENDENCY_CALL_RE = re.compile(
     rf'|\b(?:dependencies\.)?add\s*\(\s*"{RUNTIME_CONFIGURATIONS}"\s*,\s*'
 )
 GRADLE_DEPENDENCY_TOKENS_RE = re.compile(
-    r"(?P<block>\bdependencies\s*\{)|(?P<qualified_add>\bdependencies\s*\.\s*add\s*\()"
-    r"|(?P<bare_add>(?<![\w$.])add\s*\()|[{}]"
+    r"(?P<block>\bdependencies\s*\{)|(?:(?P<qualified_add>\bdependencies\s*\.\s*)|(?<![\w$.]))"
+    r"(?P<add_method>add(?:Provider(?:Convertible)?)?)\s*\(|[{}]"
 )
-GRADLE_ADD_LITERAL_CONFIGURATION_RE = re.compile(r'\s*"[\w.-]+"\s*,')
+GRADLE_ADD_LITERAL_CONFIGURATION_RE = re.compile(r'\s*"([\w.-]+)"\s*,')
+GRADLE_NON_RUNTIME_CONFIGURATION_RE = re.compile(
+    r"(?:compileOnly(?:Api)?|annotationProcessor|jooqCodegen|"
+    r"(?:test|testFixtures|integrationTest|crossServiceTest)(?:Implementation|RuntimeOnly|CompileOnly|AnnotationProcessor|Api))"
+)
+KOTLIN_ARGUMENT_END = r"\s*(?:,\s*)?\)"
 RUNTIME_PROJECT_ARGUMENT_RE = re.compile(
-    r'(?:project\.)?project\s*\(\s*":([\w-]+)"\s*\)\s*\)'
+    rf'(?:project\.)?project\s*\(\s*":([\w-]+)"{KOTLIN_ARGUMENT_END}{KOTLIN_ARGUMENT_END}'
 )
 EXTERNAL_RUNTIME_DEPENDENCY_RE = re.compile(
     r'(?:"[\w.+-]+:[\w.+-]+(?::[\w.+-]+)?"|libs\.[\w.]+'
-    r'|libs\.findLibrary\("[\w.-]+"\)\.get\(\))\s*\)'
+    rf'|libs\.findLibrary\("[\w.-]+"{KOTLIN_ARGUMENT_END}\.get\(\)){KOTLIN_ARGUMENT_END}'
 )
 RUNTIME_DEPENDENCY_OPTIONS_RE = re.compile(r"\s*\{")
+CLASSPATH_PREFIX_RE = re.compile(r"^classpath:", re.IGNORECASE)
+SAGA_CONDITIONAL_PROFILE_LIMIT = 8
+SAGA_PROFILE_ACTIVATION_RE = re.compile(r"!?[A-Za-z0-9][A-Za-z0-9._-]*")
 LEGACY_RECOVERY_LOCATION_RE = re.compile(r"classpath:db/migration(?:/[\w-]+)*")
 REPLACEMENT_FLYWAY_RE = re.compile(
     r'(?<![\w$])(?:FlywayMigrationInitializer\b|(?:new\s+(?:org\.flywaydb\.core\.)?Flyway\s*\()'
@@ -273,6 +283,18 @@ def relevant_path(path: str) -> bool:
     ) or (path.startswith("buildSrc/") and path.endswith((".kt", ".kts")))
 
 
+def recovery_dependency_java_roots(dependencies: set[str]) -> tuple[str, ...]:
+    return tuple(f"services/{project}/src/main/java/" for project in sorted(dependencies))
+
+
+def collect_dependency_java_migration(snapshot: Snapshot, path: str, data: bytes) -> None:
+    # Retain only Flyway type references across the resolved production graph.
+    if (b"JavaMigration" in data or b"\\u" in data) and JAVA_MIGRATION_TOKEN_RE.search(
+        java_code_tokens(data.decode("utf-8", errors="replace"))
+    ):
+        snapshot[path] = data
+
+
 def current_snapshot(repo_root: Path) -> Snapshot:
     symlinks = current_recovery_migration_symlinks(repo_root)
     config_directory = repo_root / RECOVERY_CONFIG_DIRECTORY
@@ -303,6 +325,11 @@ def current_snapshot(repo_root: Path) -> Snapshot:
         elif path.is_file():
             snapshot[relative] = path.read_bytes()
     snapshot.update({path: SYMLINK_SNAPSHOT for path in symlinks})
+    dependencies = runtime_project_dependencies(snapshot).get(RECOVERY_PROJECT, set())
+    for directory in recovery_dependency_java_roots(dependencies):
+        for source in (repo_root / directory).rglob("*.java"):
+            if source.is_file():
+                collect_dependency_java_migration(snapshot, source.relative_to(repo_root).as_posix(), source.read_bytes())
     return snapshot
 
 
@@ -360,6 +387,24 @@ def parent_snapshot(repo_root: Path, base_ref: str) -> Snapshot:
             snapshot[path] = SYMLINK_SNAPSHOT if mode == b"120000" else git(
                 repo_root, "show", f"{commit}:{path}"
             )
+    dependencies = runtime_project_dependencies(snapshot).get(RECOVERY_PROJECT, set())
+    java_roots = recovery_dependency_java_roots(dependencies)
+    if java_roots:
+        # Git filters the immutable tree before we fetch the small set of
+        # possible sources. Java Unicode escapes can hide either type name.
+        candidates = subprocess.run(
+            ["git", "-C", str(repo_root), "grep", "-l", "-z", "-I", "--no-textconv", "-F",
+             "-e", "JavaMigration", "-e", r"\u", commit, "--",
+             *(f":(glob){root}**/*.java" for root in java_roots)],
+            capture_output=True, check=False,
+        )
+        if candidates.returncode not in (0, 1):
+            raise ValueError("cannot inspect Recovery dependency Java sources in the receiving parent: "
+                             + candidates.stderr.decode(errors="replace").strip())
+        for entry in candidates.stdout.split(b"\0"):
+            if entry:
+                path = os.fsdecode(entry).removeprefix(commit + ":")
+                collect_dependency_java_migration(snapshot, path, git(repo_root, "show", f"{commit}:{path}"))
     return snapshot
 
 
@@ -449,6 +494,7 @@ def java_code_tokens(source: str) -> str:
 def recovery_input_issues(snapshot: Snapshot, dependencies: set[str]) -> list[str]:
     """Apply the SQL-only Recovery input policy to either side of a comparison."""
     issues = []
+    dependency_java_roots = recovery_dependency_java_roots(dependencies)
     for path in sorted(snapshot):
         if BOOT_CONFIG_NAME_RE.search(path) and path.split("/")[1] in dependencies:
             # Classpath config is discovered from the packaged libraries too.
@@ -457,10 +503,15 @@ def recovery_input_issues(snapshot: Snapshot, dependencies: set[str]) -> list[st
         match = MIGRATION_PATH_RE.match(path)
         if match and match.group(2) == "recovery-control-migration" and match.group(1) in dependencies:
             issues.append(f"{path}: Recovery runtime dependency contributes to its reserved migration location")
+        if path.startswith(dependency_java_roots) and path.endswith(".java") and JAVA_MIGRATION_TOKEN_RE.search(
+            java_code_tokens(snapshot[path].decode("utf-8", errors="replace"))
+        ):
+            issues.append(f"{path}: Recovery runtime dependency provides unsupported JavaMigration source; "
+                          "migration version authority must remain SQL-only")
         if path.startswith(RECOVERY_MAIN_JAVA_ROOT) and path.endswith(".java"):
             source = snapshot[path].decode("utf-8", errors="replace")
             tokens = java_code_tokens(source)
-            if re.search(r"(?<![\w$])(?:JavaMigration|BaseJavaMigration)(?![\w$])", tokens):
+            if JAVA_MIGRATION_TOKEN_RE.search(tokens):
                 issues.append(
                     f"{path}: Recovery JavaMigration classes and beans are unsupported; "
                     "migration version authority must remain SQL-only"
@@ -557,7 +608,7 @@ def kotlin_source(source: str, path: str) -> tuple[str, str, set[int]]:
     return "".join(arguments), "".join(code), literal_starts
 
 
-def unresolved_gradle_add_positions(source: str, code: str) -> Iterator[int]:
+def unresolved_gradle_adds(source: str, code: str) -> Iterator[tuple[int, str]]:
     # Braces and call names in comments and strings have already been masked.
     depth = 0
     dependency_blocks = set()
@@ -570,10 +621,14 @@ def unresolved_gradle_add_positions(source: str, code: str) -> Iterator[int]:
         elif token.group() == "}":
             dependency_blocks.discard(depth)
             depth -= 1
-        elif (token.lastgroup == "qualified_add" or dependency_blocks) and not (
-            GRADLE_ADD_LITERAL_CONFIGURATION_RE.match(source, token.end())
-        ):
-            yield token.start()
+        elif token.group("qualified_add") or dependency_blocks:
+            configuration = GRADLE_ADD_LITERAL_CONFIGURATION_RE.match(source, token.end())
+            if configuration is None:
+                yield token.start(), "configuration in Gradle add; use a literal configuration name"
+            elif token.group("add_method") != "add" and not (
+                GRADLE_NON_RUNTIME_CONFIGURATION_RE.fullmatch(configuration.group(1))
+            ):
+                yield token.start(), "from a provider-backed Gradle declaration; use literal production dependency notation"
 
 
 def runtime_project_dependencies(
@@ -606,10 +661,9 @@ def runtime_project_dependencies(
     def collect(path: str, visited: set[str], dependencies: set[str], qualifying_recovery: bool) -> None:
         source, code, literal_starts = kotlin_source(snapshot[path].decode(), path)
         if qualifying_recovery and recovery_issues is not None:
-            for position in unresolved_gradle_add_positions(source, code):
+            for position, detail in unresolved_gradle_adds(source, code):
                 line = source.count("\n", 0, position) + 1
-                recovery_issues.append(f"{path}:{line}: cannot resolve Recovery production runtime dependency "
-                                       "configuration in Gradle add; use a literal configuration name")
+                recovery_issues.append(f"{path}:{line}: cannot resolve Recovery production runtime dependency {detail}")
         for call in RUNTIME_DEPENDENCY_CALL_RE.finditer(source):
             if code[call.start()].isspace() and call.start() not in literal_starts:
                 continue
@@ -655,6 +709,71 @@ def saga_flyway_activation(value: object) -> bool | None:
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class SagaFlywayDocument:
+    profile: str
+    activation: str
+    enabled: bool | None
+    loads_saga: bool | None
+
+
+def saga_loads_with_profiles(
+    documents: list[SagaFlywayDocument], active_profiles: set[str] | None,
+) -> bool:
+    """Resolve one active set, or optional profile files when nothing is conditional."""
+    enabled_by_profile: dict[str, bool] = {}
+    saga_by_profile: dict[str, bool] = {}
+    for document in documents:
+        if active_profiles is not None:
+            if document.profile and document.profile not in active_profiles:
+                continue
+            if document.activation:
+                profile = document.activation.removeprefix("!")
+                if (profile in active_profiles) == document.activation.startswith("!"):
+                    continue
+        if document.enabled is not None:
+            enabled_by_profile[document.profile] = document.enabled
+        if document.loads_saga is not None:
+            saga_by_profile[document.profile] = document.loads_saga
+
+    base_enabled = enabled_by_profile.pop("", True)
+    base_saga = saga_by_profile.pop("", True)
+    overrides = {
+        (enabled_by_profile.get(profile), saga_by_profile.get(profile))
+        for profile in enabled_by_profile.keys() | saga_by_profile.keys()
+    }
+    if not overrides:
+        return base_enabled and base_saga
+    if active_profiles is None and base_enabled and base_saga:
+        return True
+
+    # The last contributing profile supplies one or both properties. If it
+    # supplies only one, any earlier contributor can supply the other. For a
+    # fixed active set the base supplies a property only when none overrides it.
+    earlier_enabled = (
+        any(enabled_by_profile.values())
+        or (base_enabled and (active_profiles is None or not enabled_by_profile))
+    )
+    earlier_saga = (
+        any(saga_by_profile.values())
+        or (base_saga and (active_profiles is None or not saga_by_profile))
+    )
+    return any(
+        (earlier_enabled if enabled is None else enabled) and (earlier_saga if saga is None else saga)
+        for enabled, saga in overrides
+    )
+
+
+def saga_classpath_location(location: str) -> bool:
+    # Flyway defaults to classpath and scans each selected directory recursively.
+    # Only the prefix ignores case, and a nonempty ancestor must end at a slash.
+    location = location.strip(JAVA_TRIM_CHARACTERS)
+    if not location:
+        return False
+    path = CLASSPATH_PREFIX_RE.sub("", location).removeprefix("/").removesuffix("/")
+    return not path or "db/migration/saga/".startswith(path + "/")
+
+
 def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]]) -> set[str]:
     adopters = set()
     location_property = "spring.flyway.locations"
@@ -673,8 +792,8 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
         for path in snapshot:
             if non_yaml.fullmatch(path):
                 raise ValueError(f"{path}: cannot resolve packaged Saga Flyway settings outside YAML")
-        saga_by_profile: dict[str, bool] = {}
-        enabled_by_profile: dict[str, bool] = {}
+        documents: list[SagaFlywayDocument] = []
+        profile_expansion = False
         for path in [*base_paths, *profile_paths]:
             profile_match = profiles.fullmatch(path)
             profile = profile_match.group("profile") if profile_match else ""
@@ -685,59 +804,59 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                 if any(name == "spring.config.import" or name.startswith(("spring.config.import.", "spring.config.import["))
                        for name in properties):
                     raise ValueError(f"{path}: cannot resolve imported packaged Saga Flyway settings")
-                conditional = any(property_name.startswith("spring.config.activate.")
-                                  for property_name in properties)
+                profile_expansion |= any(
+                    name == key or name.startswith((key + ".", key + "["))
+                    for name in properties for key in ("spring.profiles.include", "spring.profiles.group")
+                )
+                enabled = None
                 if enable_property in properties:
                     enabled = saga_flyway_activation(properties[enable_property])
                     if enabled is None or enable_property in ambiguous:
                         raise ValueError(f"{path}: cannot resolve packaged Saga Flyway enabled setting")
-                    if enabled or not conditional:
-                        enabled_by_profile[profile] = enabled
                 if not decode_indexed_string_list(properties, ambiguous, location_property):
                     raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
-                if location_property not in properties:
+                loads_saga = None
+                if location_property in properties:
+                    locations = properties[location_property]
+                    if locations is None:
+                        locations = []
+                    if isinstance(locations, str):
+                        locations = locations.split(",")
+                    if (location_property in ambiguous or not isinstance(locations, list) or not all(
+                        isinstance(location, str) and "${" not in location for location in locations
+                    )):
+                        raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
+                    loads_saga = any(saga_classpath_location(location) for location in locations)
+                if enabled is None and loads_saga is None:
                     continue
-                if location_property in ambiguous:
-                    raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
-                locations = properties[location_property]
-                if locations is None:
-                    locations = []
-                if isinstance(locations, str):
-                    locations = locations.split(",")
-                if not isinstance(locations, list) or not all(
-                    isinstance(location, str) and "${" not in location for location in locations
-                ):
-                    raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
-                # Flyway defaults to classpath and removes one slash at each path edge.
-                # The default migration root also exposes its nested Saga resources.
-                loads_saga = any(
-                    location.strip(JAVA_TRIM_CHARACTERS).removeprefix("classpath:").removeprefix("/").removesuffix("/")
-                    in {"db/migration", "db/migration/saga"}
-                    for location in locations
-                )
-                if loads_saga or not conditional:
-                    # Without runtime profile selection, retain possible Saga history
-                    # from conditional documents, and fold unconditional overrides in order.
-                    saga_by_profile[profile] = loads_saga
-        base_enabled = enabled_by_profile.pop("", True)
-        base_saga = saga_by_profile.pop("", True)
-        overrides = {
-            (enabled_by_profile.get(profile), saga_by_profile.get(profile))
-            for profile in enabled_by_profile.keys() | saga_by_profile.keys()
-        }
-        # Each setting inherits independently. For any ordered active profile
-        # list, at most its last contributor to each setting affects the result.
-        # Check zero, one and two contributing profiles without enumerating lists.
-        overrides.add((None, None))
-        earlier_settings = {
-            (base_enabled if enabled is None else enabled, base_saga if saga is None else saga)
-            for enabled, saga in overrides
-        }
+                activation_keys = {
+                    name for name in properties if name.startswith(("spring.config.activate.", "spring.config.activate["))
+                }
+                activation = ""
+                if activation_keys or "spring.config.activate" in properties:
+                    on_profile = "spring.config.activate.onprofile"
+                    selector = properties.get(on_profile)
+                    if (activation_keys != {on_profile} or {on_profile, "spring.config.activate"} & ambiguous
+                            or not isinstance(selector, str) or not SAGA_PROFILE_ACTIVATION_RE.fullmatch(selector)):
+                        raise ValueError(f"{path}: cannot resolve packaged Saga Flyway profile activation")
+                    activation = selector
+                documents.append(SagaFlywayDocument(profile, activation, enabled, loads_saga))
+        if not any(document.activation for document in documents):
+            if saga_loads_with_profiles(documents, None):
+                adopters.add(project)
+            continue
+        relevant_profiles = sorted(
+            {document.activation.removeprefix("!") for document in documents if document.activation}
+            | {document.profile for document in documents if document.profile}
+        )
+        if profile_expansion or len(relevant_profiles) > SAGA_CONDITIONAL_PROFILE_LIMIT:
+            raise ValueError(f"{resource_root}: cannot resolve conditional Saga Flyway profiles "
+                             "with profile includes, groups, or too many relevant profiles")
         if any(
-            (enabled if later_enabled is None else later_enabled)
-            and (saga if later_saga is None else later_saga)
-            for enabled, saga in earlier_settings
-            for later_enabled, later_saga in overrides
+            saga_loads_with_profiles(
+                documents, {name for name, active in zip(relevant_profiles, flags, strict=True) if active},
+            )
+            for flags in product((False, True), repeat=len(relevant_profiles))
         ):
             adopters.add(project)
     return adopters
@@ -1159,7 +1278,7 @@ def recovery_flyway_config(
     if not isinstance(ignore_patterns, list) or any(
             not isinstance(pattern, str)
             or ":".join(token.strip(JAVA_TRIM_CHARACTERS)
-                        for token in pattern.lower().split(":"))
+                        for token in pattern.split(":"))
             not in {"*:future", "versioned:future", "repeatable:future"}
             for pattern in ignore_patterns):
         return None
@@ -1357,8 +1476,31 @@ def run_self_test() -> None:
     check("Saga history in config/ sets the effective parent frontier",
           {**nested_saga_history, local + "V2__new.sql": b"-- new"},
           nested_saga_history, "frontier V1002")
+    for dependency in (
+        b'implementation(project(":common-saga"))',
+        b'implementation(project(":common-saga",))',
+        b'implementation(project(":common-saga"),)',
+        b'implementation(project(":common-saga",),)',
+        b'add("runtimeOnly", project(":common-saga",),)',
+    ):
+        gradle_path = "services/example-service/build.gradle.kts"
+        adopter = {**history, gradle_path: b"dependencies { " + dependency + b" }"}
+        check("literal Kotlin project dependencies retain the same Saga history", adopter, history, None)
+        check("optional Kotlin trailing commas preserve the receiving frontier",
+              {**adopter, local + "V2__new.sql": b"-- new"}, adopter, "frontier V1002")
+    test_with_commas = {
+        **history,
+        "services/example-service/build.gradle.kts": b'dependencies { testImplementation(project(":common-saga",),) }',
+    }
+    check("Kotlin trailing commas do not make test-only dependencies runtime inputs",
+          {**test_with_commas, local + "V2__new.sql": b"-- new"}, test_with_commas, None)
     for config in (
         b"spring.flyway.locations: classpath:db/migration\n",
+        b"spring.flyway.locations: classpath:db\n",
+        b"spring.flyway.locations: 'classpath:/'\n",
+        b"spring.flyway.locations: db/\n",
+        b"spring.flyway.locations: CLASSPATH:db/migration\n",
+        b"spring.flyway.locations: ClAsSpAtH:/db/migration/saga/\n",
         b"spring.flyway.locations: db/migration\n",
         b"spring.flyway.locations: classpath:/db/migration/\n",
         b"spring.flyway.locations: [/db/migration/saga/]\n",
@@ -1378,7 +1520,12 @@ def run_self_test() -> None:
         b"spring.flyway.enabled: 1\n",
         b"spring.flyway.enabled: ' true '\n",
         b"spring.flyway.locations: classpath:other\n",
+        b"spring.flyway.locations: classpath:d\n",
+        b"spring.flyway.locations: classpath:db/migration/local\n",
+        b"spring.flyway.locations: classpath:db/migration/sag\n",
+        b"spring.flyway.locations: filesystem:db\n",
         b"spring.flyway.locations: filesystem:db/migration\n",
+        b"spring.flyway.locations: CLASSPATH:DB/MIGRATION\n",
     ):
         isolated_history = {**history, root_saga_config: config}
         check("Disabled or explicitly separate Flyway does not adopt Saga history",
@@ -1409,6 +1556,29 @@ def run_self_test() -> None:
     }
     check("each profile replaces both settings in either order",
           {**conflicting_profiles, **low_migration}, conflicting_profiles, None)
+    prod_document = b"---\nspring.config.activate.on-profile: prod\n"
+    outside_prod_document = b"---\nspring.config.activate.on-profile: '!prod'\n"
+    prod_enabled = disabled_local_history[root_saga_config] + prod_document + enabled
+    incompatible = {**disabled_local_history, root_saga_config: prod_enabled + outside_prod_document + saga_locations}
+    check("mutually exclusive Saga settings do not share a frontier",
+          {**incompatible, **low_migration}, incompatible, None)
+    ops_document = b"---\nspring.config.activate.on-profile: ops\n"
+    compatible = {**disabled_local_history, root_saga_config: prod_enabled + ops_document + saga_locations}
+    check("co-active conditional Saga settings retain the shared frontier",
+          {**compatible, **low_migration}, compatible, "frontier V1002")
+    disabled_later = {
+        **compatible,
+        root_saga_config: compatible[root_saga_config] + prod_document + b"spring.flyway.enabled: false\n",
+    }
+    check("a later active document can disable Flyway",
+          {**disabled_later, **low_migration}, disabled_later, None)
+    prod_file = root_saga_config.replace("application.yml", "application-prod.yml")
+    impossible_profile_file = {
+        **disabled_local_history, root_saga_config: saga_locations + b"spring.flyway.enabled: false\n",
+        prod_file: outside_prod_document + enabled,
+    }
+    check("a profile file cannot load a document that excludes that profile",
+          {**impossible_profile_file, **low_migration}, impossible_profile_file, None)
     shadowed_enable = nested_saga_config.replace("application.yml", "application-enable.yaml")
     shadowed = {**split_profiles, shadowed_enable: b"spring.flyway.enabled: false\n"}
     check("config/ wins over a root file for the same active profile",
@@ -1416,6 +1586,10 @@ def run_self_test() -> None:
     for path, config, error_text in (
         (saga_profile, b"spring.flyway.locations: ${custom.locations}\n", "cannot resolve packaged Saga Flyway locations"),
         (enable_profile, b"spring.flyway.enabled: ${enable}\n", "cannot resolve packaged Saga Flyway enabled"),
+        (enable_profile, b"spring.config.activate.on-profile: 'prod & ops'\n" + enabled,
+         "cannot resolve packaged Saga Flyway profile activation"),
+        (enable_profile, b"spring.config.activate.on-cloud-platform: kubernetes\n" + enabled,
+         "cannot resolve packaged Saga Flyway profile activation"),
         (saga_profile, b"spring.config.import: optional:file:./overrides.yaml\n", "cannot resolve imported packaged Saga"),
         (saga_profile.replace(".yaml", ".properties"), b"spring.flyway.enabled=true\n", "outside YAML"),
     ):
@@ -1540,6 +1714,27 @@ def run_self_test() -> None:
               dynamic_wiring, recovery_history, "configuration in Gradle add")
         check("dynamic Gradle add in the receiving parent cannot qualify Recovery history",
               recovery_history, dynamic_wiring, "configuration in Gradle add")
+    provider = b'providers.provider { ' + dependency + b' }'
+    for provider_wiring in (
+        b'dependencies { addProvider("runtimeOnly", ' + provider + b') }',
+        b'project.dependencies.addProviderConvertible("implementation", libs.customProject)',
+    ):
+        candidate = {**foreign_resource, recovery_build_path: provider_wiring}
+        check("provider-backed production wiring cannot qualify current Recovery history",
+              candidate, recovery_history, "provider-backed Gradle declaration")
+        check("provider-backed production wiring cannot qualify receiving Recovery history",
+              recovery_history, candidate, "provider-backed Gradle declaration")
+    check("unresolved provider-backed configuration cannot qualify Recovery history", {
+        **foreign_resource,
+        recovery_build_path: b'project.dependencies.addProvider(configuration, ' + provider + b')',
+    }, recovery_history, "configuration in Gradle add")
+    check("literal test-only providers stay outside the production dependency graph", {
+        **foreign_resource,
+        recovery_build_path: (
+            b'dependencies { addProvider("testRuntimeOnly", ' + provider + b') }\n'
+            b'project.dependencies.addProviderConvertible("integrationTestImplementation", libs.customProject)'
+        ),
+    }, recovery_history, None)
     check("literal runtime Gradle add includes the reserved dependency location", {
         **foreign_resource,
         recovery_build_path: b'dependencies { add("runtimeOnly", ' + dependency + b') }',
@@ -1645,6 +1840,56 @@ def run_self_test() -> None:
             b"@Bean JavaMigration recoveryMigration() { return migration; }\n"
         ),
     }, recovery_history, "JavaMigration classes and beans are unsupported")
+    dependency_java_path = "services/common-platform-core/src/main/java/example/V2__SharedJournal.java"
+    ordinary_java_path = "services/common-platform-core/src/main/java/example/Unrelated.java"
+    dependency_migration = {
+        **recovery_history,
+        recovery_build_path: b'dependencies { implementation(project(":common-platform-core")) }',
+        dependency_java_path: (
+            b"package example;\n"
+            b"import org.flywaydb.core.api.migration.BaseJavaMigration;\n"
+            b"abstract class V2__SharedJournal extends BaseJavaMigration {}\n"
+        ),
+        recovery_java_migration: (
+            b"@Bean example.V2__SharedJournal migration() { return sharedJournal; }\n"
+        ),
+    }
+    migration_diagnostic = f"{dependency_java_path}: Recovery runtime dependency provides unsupported JavaMigration source"
+    check("a dependency migration type cannot qualify Recovery's SQL history",
+          dependency_migration, recovery_history, migration_diagnostic)
+    test_dependency_migration = {
+        **dependency_migration,
+        recovery_build_path: b'dependencies { testImplementation(project(":common-platform-core")) }',
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for relative, source in {
+            **dependency_migration,
+            ordinary_java_path: b'class Unrelated { String name = "JavaMigration"; }\n',
+        }.items():
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source)
+        git(root, "init", "-q")
+        git(root, "add", ".")
+        git(root, "-c", "user.name=Flyway fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "Recovery dependency fixture")
+        base = git(root, "rev-parse", "HEAD").decode().strip()
+        immutable_parent = parent_snapshot(root, base)
+        candidate = current_snapshot(root)
+        for snapshot in (candidate, immutable_parent):
+            if snapshot.get(dependency_java_path) != dependency_migration[dependency_java_path] or ordinary_java_path in snapshot:
+                raise AssertionError("snapshot must retain only relevant Recovery dependency Java sources")
+        check("current packaged Recovery dependency migration files are rejected",
+              candidate, recovery_history, migration_diagnostic)
+        check("prior packaged Recovery dependency migration files are rejected",
+              recovery_history, immutable_parent, migration_diagnostic)
+        (root / recovery_build_path).write_bytes(test_dependency_migration[recovery_build_path])
+        test_snapshot = current_snapshot(root)
+        if dependency_java_path in test_snapshot:
+            raise AssertionError("test-only Java dependency must not be collected")
+        check("test-only Java dependency stays outside the Recovery qualification",
+              test_snapshot, recovery_history, None)
     check("Recovery migration strategy cannot replace the default Flyway initializer", {
         **recovery_history,
         recovery_java_migration: (
@@ -2639,12 +2884,14 @@ def run_self_test() -> None:
             **recovery_history,
             recovery_config: recovery_settings + f"    encoding: {alias}\n".encode(),
         }, recovery_history, None)
-    for ignored_patterns in ("['versioned:*']", "['*:missing']", "['*:future', '*:pending']"):
+    for ignored_patterns in (
+        "['versioned:*']", "['*:missing']", "['*:future', '*:pending']", "['Versioned:future']", "['*:FUTURE']",
+    ):
         check("custom Flyway ignore patterns cannot disable applied checksum validation", {
             **recovery_history,
             recovery_config: recovery_settings + f"    ignore-migration-patterns: {ignored_patterns}\n".encode(),
         }, recovery_history, "historical effective migration no longer applied")
-    for ignored_patterns in ("[]", "['*:future']", "['versioned:future']"):
+    for ignored_patterns in ("[]", "['*:future']", "['versioned:future']", "[' repeatable : future ']"):
         check("Flyway ignore pattern leaves applied checksum validation intact", {
             **recovery_history,
             recovery_config: recovery_settings + f"    ignore-migration-patterns: {ignored_patterns}\n".encode(),

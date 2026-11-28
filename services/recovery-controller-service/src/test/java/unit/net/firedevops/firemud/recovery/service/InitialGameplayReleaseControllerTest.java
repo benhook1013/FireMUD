@@ -871,6 +871,7 @@ class InitialGameplayReleaseControllerTest {
     order.verify(codec).requireBoundedEvidence(ownerEvidence);
     order.verify(codec).digest(ownerEvidence);
     order.verify(journal).transition(tuple, now);
+    verify(codec).digest(retainedEvidence);
     verifyNoInteractions(effectPort);
   }
 

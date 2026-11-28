@@ -46,6 +46,17 @@ class InitialGameplayRecoverCodecTest {
   }
 
   @Test
+  void longestMemberNameRetainsTheSameMeaningWhenEscaped() {
+    var escaped =
+        decode(
+            WIRE.replace(
+                "\"releaseAttestationEvidenceDigest\":",
+                "\"\\u0072eleaseAttestationEvidenceDigest\":"));
+    assertThat(escaped).isEqualTo(decode(WIRE));
+    assertThat(InitialGameplayRecoverCodec.mutationDigest(escaped)).isEqualTo(DIGEST);
+  }
+
+  @Test
   void evidenceReferenceMustBeRepresentableInTheJournal() {
     for (String noncharacter : List.of("\\uFDD0", "\\uD83F\\uDFFF")) {
       assertThatThrownBy(

@@ -33,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import tools.jackson.databind.exc.UnrecognizedPropertyException;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -770,6 +771,25 @@ class InitialGameplayReleaseModelTest {
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> codec.readEvidence(nullJson))
         .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void persistedEvidenceRejectsAnUnknownNestedField() {
+    JsonMapper mapper = JsonMapper.builder().findAndAddModules().build();
+    InitialGameplayReleaseTupleCodec codec = new InitialGameplayReleaseTupleCodec();
+    var original = evidence(scope(UUID.randomUUID()));
+    String json = codec.toJson(original);
+    var retained = codec.readEvidence(json);
+    assertThat(retained).isEqualTo(original);
+    assertThat(codec.digest(retained)).isEqualTo(codec.digest(original));
+
+    ObjectNode altered = (ObjectNode) mapper.readTree(json);
+    ((ObjectNode) altered.get("issuerLayout")).put("description", "fixture note");
+    String alteredJson = mapper.writeValueAsString(altered);
+    assertThatThrownBy(() -> codec.readEvidence(alteredJson))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Unable to read persisted initial gameplay release evidence")
+        .hasCauseInstanceOf(UnrecognizedPropertyException.class);
   }
 
   @Test

@@ -55,6 +55,7 @@ class RecoveryControllerPackagedWiringTest {
             .web(WebApplicationType.NONE)
             .run(
                 "--spring.config.location=classpath:/application.yml",
+                "--spring.autoconfigure.exclude=org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration",
                 "--FIREMUD_RECOVERY_CONTROL_DB_HOST=recovery-control.invalid",
                 "--FIREMUD_RECOVERY_CONTROL_DB_PORT=5432",
                 "--FIREMUD_RECOVERY_CONTROL_DB_USER=recovery",

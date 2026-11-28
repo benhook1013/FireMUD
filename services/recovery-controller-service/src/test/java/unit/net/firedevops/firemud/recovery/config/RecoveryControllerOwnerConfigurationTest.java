@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseJournal;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseTupleCodec;
@@ -23,6 +24,7 @@ import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEffectPort;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEvidenceProvider;
 import net.firedevops.firemud.recovery.service.OwnerBoundaryUnavailableException;
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.migration.JavaMigration;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -114,7 +116,8 @@ class RecoveryControllerOwnerConfigurationTest {
 
   @Test
   void dedicatedDatasourceOwnsFlywayAndJooq() {
-    databaseWiringRunner(null)
+    AtomicInteger migrationCalls = new AtomicInteger();
+    databaseWiringRunner(null, migrationCalls)
         .run(context -> {
           assertThat(context).hasNotFailed();
           assertThat(context).hasSingleBean(DataSource.class);
@@ -133,6 +136,7 @@ class RecoveryControllerOwnerConfigurationTest {
           var proxy = (TransactionAwareDataSourceProxy) provider.dataSource();
           assertThat(proxy.getTargetDataSource()).isSameAs(datasource);
         });
+    assertThat(migrationCalls).hasValue(1);
   }
 
   @Test
@@ -149,17 +153,40 @@ class RecoveryControllerOwnerConfigurationTest {
         "Recovery Flyway must execute each migration in a transaction");
   }
 
+  @Test
+  void effectiveInitSqlCustomizerIsRejectedBeforeMigration() {
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.initSql("SET lock_timeout = 0"),
+        "Recovery Flyway init SQL must be empty");
+  }
+
+  @Test
+  void effectiveBaselineOnMigrateCustomizerIsRejectedBeforeMigration() {
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.baselineOnMigrate(true),
+        "Recovery Flyway must not baseline on migrate");
+  }
+
+  @Test
+  void effectiveJavaMigrationCustomizerIsRejectedBeforeMigration() {
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.javaMigrations(mock(JavaMigration.class)),
+        "Recovery Flyway must not use Java migrations");
+  }
+
   private void assertEffectiveFlywayOverrideRejected(
       FlywayConfigurationCustomizer customizer, String expectedMessage) {
-    databaseWiringRunner(customizer)
+    AtomicInteger migrationCalls = new AtomicInteger();
+    databaseWiringRunner(customizer, migrationCalls)
         .run(context -> {
           assertThat(context).hasFailed();
           assertThat(context.getStartupFailure()).hasStackTraceContaining(expectedMessage);
         });
+    assertThat(migrationCalls).hasValue(0);
   }
 
   private ApplicationContextRunner databaseWiringRunner(
-      FlywayConfigurationCustomizer flywayCustomizer) {
+      FlywayConfigurationCustomizer flywayCustomizer, AtomicInteger migrationCalls) {
     var runner =
         new ApplicationContextRunner()
             .withInitializer(context -> {
@@ -189,7 +216,8 @@ class RecoveryControllerOwnerConfigurationTest {
                 "spring.jooq.sql-dialect=POSTGRES")
             .withBean(InitialGameplayReleaseTupleCodec.class, InitialGameplayReleaseTupleCodec::new)
             // Wiring proof must not depend on a running PostgreSQL or apply migrations.
-            .withBean(FlywayMigrationStrategy.class, () -> flyway -> {});
+            .withBean(
+                FlywayMigrationStrategy.class, () -> flyway -> migrationCalls.incrementAndGet());
     if (flywayCustomizer != null) {
       runner = runner.withBean(FlywayConfigurationCustomizer.class, () -> flywayCustomizer);
     }

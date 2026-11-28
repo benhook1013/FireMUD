@@ -1433,16 +1433,19 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         "closure_ordinal_type",
         "closure_ordinal_nullable",
         "local_no_send_attempt_type",
+        "local_no_send_ordinal_unique",
         "history_unlogged",
         "rejection_outbox_unique",
         "pending_readback_shape",
         "local_no_send_key",
         "maintenance_lock",
+        "operation_deferrable_conflict",
         "finalized_at_default",
         "evidence_snapshot_default",
         "evidence_identity_default",
         "evidence_digest_default",
         "outbox_effect_identity",
+        "outbox_created_at_type",
         "outbox_dispatch",
         "weakened_outbox_dispatch",
         "weakened_retry_provenance",
@@ -1494,6 +1497,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         packaged.execute(
             "ALTER TABLE recovery_control.initial_gameplay_release_attempt_local_no_send"
                 + " ALTER COLUMN attempt_id TYPE text USING attempt_id::text");
+      } else if ("local_no_send_ordinal_unique".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_attempt_local_no_send"
+                + " ADD UNIQUE (attempt_ordinal)");
       } else if ("history_unlogged".equals(drift)) {
         packaged.execute(
             "ALTER TABLE recovery_control.flyway_schema_history_recovery_control SET UNLOGGED");
@@ -1526,6 +1533,14 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                 + column
                 + " SET DEFAULT "
                 + expression);
+      } else if ("outbox_created_at_type".equals(drift)) {
+        packaged.execute(
+            """
+            ALTER TABLE recovery_control.initial_gameplay_release_outbox
+              ALTER COLUMN created_at DROP DEFAULT,
+              ALTER COLUMN created_at TYPE integer USING 0,
+              ALTER COLUMN created_at SET DEFAULT 0
+            """);
       } else if ("outbox_effect_identity".equals(drift)) {
         String effectIdentityKey =
             packaged
@@ -1581,6 +1596,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         packaged.execute(
             "ALTER TABLE recovery_control.initial_gameplay_release_attempt_closure"
                 + " ADD UNIQUE (outbox_id)");
+      } else if ("operation_deferrable_conflict".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_operation"
+                + " ADD UNIQUE (scope_digest) DEFERRABLE");
       } else {
         String lockKey =
             packaged
@@ -4997,6 +5016,31 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @Test
+  void reconciliationRefusesCallerOwnedJooqTransactionBeforeReadback() {
+    OutboxEntry dispatched = authorizedDispatch(Instant.parse("2026-09-01T00:00:00Z"));
+    UUID operationId = dispatched.effect().operationId();
+    UUID effectId = dispatched.effect().effectId();
+    String retained = storedOutbox(operationId, effectId);
+    var port = mock(InitialGameplayReleaseEffectPort.class);
+    var evidenceProvider = mock(InitialGameplayReleaseEvidenceProvider.class);
+
+    dsl.transaction(configuration -> {
+      var transactionBoundJournal =
+          new JooqInitialGameplayReleaseJournal(DSL.using(configuration), tupleCodec);
+      var controller =
+          new InitialGameplayReleaseController(
+              transactionBoundJournal, tupleCodec, evidenceProvider, port);
+      assertThatThrownBy(() -> controller.reconcileNextEffect(operationId))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining("effect reconciliation requires its own transaction");
+    });
+
+    verifyNoInteractions(port, evidenceProvider);
+    assertThat(journal.findNextEffect(operationId)).contains(dispatched);
+    assertThat(storedOutbox(operationId, effectId)).isEqualTo(retained);
+  }
+
+  @Test
   void exactLocalNoSendCanBeRetainedAfterTheClockMovesBackward() {
     Instant base = Instant.parse("2026-09-01T00:00:00Z");
     OutboxEntry dispatched = authorizedDispatch(base);
@@ -7076,7 +7120,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
           assertThat(
                   legacyDsl.fetchSingle(
                       """
-                      SELECT (to_jsonb(o) - 'retry_provenance')::text AS old_shape,
+                      SELECT (to_jsonb(o) - 'retry_provenance')::text || ':' || o.xmin::text AS old_shape,
                              retry_provenance
                       FROM recovery_control.initial_gameplay_release_outbox o WHERE outbox_id=?
                       """,
@@ -7199,6 +7243,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                           """
                           SELECT (to_jsonb(o) - 'preparation_observation_payload'
                                   - 'preparation_observation_digest')::text
+                                  || ':' || o.xmin::text
                           FROM recovery_control.initial_gameplay_release_outbox o WHERE outbox_id=?
                           """,
                           V1_OUTBOX_ID)
@@ -7596,7 +7641,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   private static String retainedOutboxRow(DSLContext fixtureDsl) {
     return fixtureDsl
         .fetchSingle(
-            "SELECT to_jsonb(o)::text FROM recovery_control.initial_gameplay_release_outbox o"
+            "SELECT to_jsonb(o)::text || ':' || o.xmin::text"
+                + " FROM recovery_control.initial_gameplay_release_outbox o"
                 + " WHERE outbox_id=?",
             V1_OUTBOX_ID)
         .get(0, String.class);
