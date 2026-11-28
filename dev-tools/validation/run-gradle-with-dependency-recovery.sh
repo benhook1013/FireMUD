@@ -250,7 +250,8 @@ classify_failure_body() {
         jar_version = jar_coordinate[3]
         # Gradle may report the requested Guava Android coordinate while
         # the JVM variant resolves its matching JRE artifact and URL.
-        if ((fixtures_resolver || (cache_jar_resolver && !checkstyle_configuration)) &&
+        if ((fixtures_resolver || (cache_jar_resolver && !checkstyle_configuration) ||
+             (compile_classpath_wrapper && resolved_configuration == expected_compile_configuration)) &&
             jar_coordinate[1] == "com.google.guava" &&
             jar_coordinate[2] == "guava" && jar_version ~ /-android$/) {
           jre_version = jar_version

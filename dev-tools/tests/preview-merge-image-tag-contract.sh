@@ -37,6 +37,10 @@ if [[ "$*" == *"/git/ref/heads/"* ]]; then
     branch_newer_noop|branch_older_jobs_transient)
       printf '{"ref":"refs/heads/develop","object":{"sha":"%s"}}' "$base_sha"
       ;;
+    branch_promotion_after_ref_read|branch_inventory_unavailable_after_ref_read)
+      touch "$GH_FIXTURE_STATE"
+      printf '%s' '{"ref":"refs/heads/develop","object":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}'
+      ;;
     branch_wrong|branch_runs|branch_unpromoted_current|branch_manual_unproved|branch_newer_failed|branch_newer_ambiguous|branch_older_mismatch|branch_older_unproved)
       printf '{"ref":"refs/heads/develop","object":{"sha":"%s"}}' "$head_sha"
       ;;
@@ -85,9 +89,15 @@ case "${GH_FIXTURE:-}" in
   empty)
     printf '%s' '[[]]'
     ;;
-  branch_runs|branch_obsolete|branch_unpromoted_current|branch_ref_unavailable|branch_ref_malformed|branch_ref_wrong_branch)
+  branch_runs|branch_obsolete|branch_unpromoted_current|branch_ref_unavailable|branch_ref_malformed|branch_ref_wrong_branch|branch_promotion_after_ref_read|branch_inventory_unavailable_after_ref_read)
     source="$(printf '{"id":103,"run_attempt":2,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/103","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2026-09-21T00:02:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
     case "$*" in
+      *actions/runs/104)
+        jq -c '.id = 104 | .created_at = "2026-09-21T00:03:00Z" | .html_url = "https://example.test/runtime/104"' <<<"$source"
+        ;;
+      *actions/runs/104/attempts/2/jobs?per_page=100)
+        printf '%s' '{"total_count":1,"jobs":[{"run_id":104,"run_attempt":2,"name":"Promote Smoke-Tested Runtime Images","status":"completed","conclusion":"success","steps":[{"name":"Promote smoke-tested service digests","status":"completed","conclusion":"success"}]}]}'
+        ;;
       *actions/runs/103)
         printf '%s' "$source"
         ;;
@@ -99,7 +109,14 @@ case "${GH_FIXTURE:-}" in
         fi
         ;;
       *actions/workflows/runtime-images.yml/runs?*)
-        printf '[{"total_count":1,"workflow_runs":[%s]}]' "$source"
+        if [[ "$GH_FIXTURE" == branch_promotion_after_ref_read && -e "$GH_FIXTURE_STATE" ]]; then
+          jq -c '[{total_count:2,workflow_runs:[., (.id = 104 | .created_at = "2026-09-21T00:03:00Z"
+            | .html_url = "https://example.test/runtime/104")]}]' <<<"$source"
+        elif [[ "$GH_FIXTURE" == branch_inventory_unavailable_after_ref_read && -e "$GH_FIXTURE_STATE" ]]; then
+          exit 1
+        else
+          printf '[{"total_count":1,"workflow_runs":[%s]}]' "$source"
+        fi
         ;;
       *)
         echo "Unexpected branch runtime-image API request in $GH_FIXTURE fixture" >&2
@@ -258,7 +275,7 @@ case "${GH_FIXTURE:-}" in
         ;;
     esac
     ;;
-  success_runs|wrong_runs|publisher_steps_absent|publisher_duplicate_steps|typed_publisher_success|typed_publisher_step_absent|publisher_failed_with_active_alternate|source_failure_with_alternate_rerun|source_inventory_*|source_alternate_inventory_*|publisher_callback_*|publisher_pr_merge_head|publisher_replacement_handoff*|publisher_producer_rerun_at_acceptance|publisher_stale_receipt*|publisher_exact_retry|publisher_expired_producer|publisher_missing_producer|publisher_explicit_*|publisher_native_before_other)
+  success_runs|wrong_runs|publisher_steps_absent|publisher_duplicate_steps|typed_publisher_success|typed_publisher_step_absent|publisher_failed_with_active_alternate|source_failure_with_alternate_rerun|source_inventory_*|source_alternate_inventory_*|publisher_callback_*|publisher_pr_merge_head|publisher_replacement_handoff*|publisher_producer_rerun_at_acceptance|publisher_stale_receipt*|publisher_exact_retry|publisher_expired_producer|publisher_missing_producer|publisher_explicit_*|publisher_native_before_other|publisher_bound_*|publisher_failure_same_tuple)
     source_title="Build Runtime Images secure-pr-artifact pr-7 base-${base_sha} head-${head_sha} merge-${merge_sha} mode-required"
     source_event=pull_request
     publisher_merge="$merge_sha"
@@ -277,6 +294,12 @@ case "${GH_FIXTURE:-}" in
     [[ "$GH_FIXTURE" != publisher_stale_receipt* ]] || source_attempt=2
     if [[ "$GH_FIXTURE" == publisher_exact_retry ]]; then
       source_attempt=2 publisher_id=103 recorded_attempt=2
+    fi
+    if [[ "$GH_FIXTURE" == publisher_bound_* ]]; then
+      source_attempt=2 recorded_attempt=2
+      if [[ "$GH_FIXTURE" == *typed* ]]; then
+        source_event=repository_dispatch
+      fi
     fi
     receipt_zip() {
       python3 - "${1:-$publisher_id}" "$recorded_attempt" "${2:-101}" <<'PY_RECEIPT'
@@ -310,10 +333,29 @@ PY_RECEIPT
     if [[ "$GH_FIXTURE" == publisher_explicit_* ]]; then
       publisher="$(jq -c '.event="repository_dispatch" | .display_title="Publish PR Runtime Images source-run-101"' <<<"$publisher")"
     fi
+    if [[ "$GH_FIXTURE" == publisher_bound_* ]]; then
+      case "$GH_FIXTURE" in
+        publisher_bound_explicit_*) publisher="$(jq -c '.event="repository_dispatch" | .display_title="Publish PR Runtime Images"' <<<"$publisher")" ;;
+      esac
+      title_run=101 title_attempt="$source_attempt"
+      [[ "$GH_FIXTURE" != *wrong_attempt ]] || title_attempt=1
+      [[ "$GH_FIXTURE" != *wrong_run ]] || title_run=105
+      publisher="$(jq -c --arg run "$title_run" --arg attempt "$title_attempt" '
+        .display_title += (" source-run-" + $run + " attempt-" + $attempt)
+      ' <<<"$publisher")"
+      [[ "$GH_FIXTURE" != *failure ]] || publisher="$(jq -c '.conclusion="failure"' <<<"$publisher")"
+    fi
+    if [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
+      older_peer="$(jq -c '.id=105' <<<"$source")"
+      source="$(jq -c '.created_at="2026-09-21T00:01:00Z"' <<<"$source")"
+      unbound_failed_publisher="$(jq -c '.id=106 | .conclusion="failure" | .created_at="2026-09-21T00:02:00Z"' <<<"$publisher")"
+      publisher="$(jq -c '.display_title += " source-run-101 attempt-1" | .created_at="2026-09-21T00:03:00Z"' <<<"$publisher")"
+    fi
     if [[ "$GH_FIXTURE" == source_alternate_inventory_* ]]; then
       last_alternate=109
       [[ "$GH_FIXTURE" != source_alternate_inventory_ninth ]] || last_alternate=110
-      alternate_publisher="$(jq -c '.id=120 | .created_at="2026-09-21T00:21:00Z"' <<<"$publisher")"
+      alternate_publisher="$(jq -c '.id=120 | .created_at="2026-09-21T00:21:00Z"
+        | .display_title += " source-run-110 attempt-1"' <<<"$publisher")"
       alternate_inventory="$(jq -cn --argjson source "$source" --argjson last "$last_alternate" '
         [$source, (range(102; $last + 1) as $id |
           $source | .id=$id | .conclusion="success"
@@ -354,8 +396,14 @@ PY_RECEIPT
         *actions/workflows/publish-pr-runtime-images.yml/runs?*event=workflow_run*)
           if [[ "$GH_FIXTURE" == source_alternate_inventory_ninth && "$*" == *created=2026-09-21T00:11:00Z* ]]; then
             jq -c '{total_count:1,workflow_runs:[.]}' <<<"$alternate_publisher"
+          elif [[ "$*" =~ created=2026-09-21T00:([0-9]{2}):00Z ]]; then
+            candidate_id=$((121 - 10#${BASH_REMATCH[1]}))
+            jq -c --arg id "$candidate_id" '
+              .display_title |= sub("source-run-110"; "source-run-" + $id) |
+              {total_count:1,workflow_runs:[. | .conclusion="failure"]}
+            ' <<<"$alternate_publisher"
           else
-            jq -c '{total_count:1,workflow_runs:[. | .conclusion="failure"]}' <<<"$alternate_publisher"
+            exit 2
           fi
           exit
           ;;
@@ -380,6 +428,9 @@ PY_RECEIPT
         .created_at="2026-09-21T00:03:00Z" | .conclusion="success"' <<<"$publisher")"
       if (( reads <= 3 )); then
         alt_publisher="$(jq -c '.status="queued" | .conclusion=null' <<<"$alt_publisher")"
+      fi
+      if [[ "$GH_FIXTURE" == publisher_replacement_handoff_workflow_forbidden || "$GH_FIXTURE" == publisher_replacement_handoff_repo_malformed ]]; then
+        publisher="$(jq -c '.display_title += " source-run-101 attempt-1"' <<<"$publisher")"
       fi
     fi
     case "$*" in
@@ -415,6 +466,12 @@ PY_RECEIPT
         jq -cn --arg name "pr-runtime-images-pr-merge-${merge_sha}-attempt-${source_attempt}" \
           --argjson attempt "$source_attempt" --argjson expired "$expired" \
           '{total_count:1,artifacts:[{name:$name,id:(300+$attempt),expired:$expired,workflow_run:{id:101},digest:("sha256:"+("8"*64))}]}'
+        ;;
+      *actions/runs/105/artifacts?*)
+        printf '%s' '{"total_count":0,"artifacts":[]}'
+        ;;
+      *actions/runs/105)
+        printf '%s' "$older_peer"
         ;;
       *actions/runs/103/artifacts?*)
         if [[ "$GH_FIXTURE" != publisher_replacement_handoff* ]]; then
@@ -507,8 +564,12 @@ PY_RECEIPT
       *actions/workflows/publish-pr-runtime-images.yml/runs?*event=workflow_run*)
         if [[ "$GH_FIXTURE" == publisher_explicit_stalled ]]; then
           exec /bin/sleep 60
-        elif [[ "$GH_FIXTURE" == publisher_explicit_* ]]; then
+        elif [[ "$GH_FIXTURE" == publisher_explicit_* || "$GH_FIXTURE" == publisher_bound_explicit_* ]]; then
           printf '%s' '{"total_count":0,"workflow_runs":[]}'
+        elif [[ "$GH_FIXTURE" == publisher_failure_same_tuple &&
+          ( ! -e "$GH_FIXTURE_STATE" || "$*" == *created=2026-09-21T00:00:00Z* ) ]]; then
+          touch "$GH_FIXTURE_STATE"
+          printf '{"total_count":1,"workflow_runs":[%s]}' "$unbound_failed_publisher"
         elif [[ "$GH_FIXTURE" == publisher_exact_retry && ! -e "$GH_FIXTURE_STATE" ]]; then
           touch "$GH_FIXTURE_STATE"
           jq -c '{total_count:1,workflow_runs:[. | .id=102 | .conclusion="failure"]}' <<<"$publisher"
@@ -521,7 +582,7 @@ PY_RECEIPT
         fi
         ;;
       *actions/workflows/publish-pr-runtime-images.yml/runs?*event=repository_dispatch*)
-        if [[ "$GH_FIXTURE" == publisher_explicit_* ]]; then
+        if [[ "$GH_FIXTURE" == publisher_explicit_* || "$GH_FIXTURE" == publisher_bound_explicit_* ]]; then
           printf '{"total_count":1,"workflow_runs":[%s]}' "$publisher"
         else
           if [[ "$GH_FIXTURE" == publisher_native_before_other ]]; then
@@ -532,7 +593,9 @@ PY_RECEIPT
         fi
         ;;
       *actions/workflows/runtime-images.yml/runs?*)
-        if [[ "$GH_FIXTURE" == source_inventory_* ]]; then
+        if [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
+          printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$older_peer"
+        elif [[ "$GH_FIXTURE" == source_inventory_* ]]; then
           failed_source="$(jq -c '.conclusion="failure"' <<<"$source")"
           if [[ ! -e "$GH_FIXTURE_STATE" ]]; then
             touch "$GH_FIXTURE_STATE"
@@ -665,10 +728,10 @@ grep -Fq 'Trusted PR image publisher 102 succeeded' "$TEMP_DIR/publisher-source-
 # expected, but an immediate publisher failure is not.
 alternate_status=0
 alternate_output="$(
-  GH_FIXTURE=publisher_failed_with_active_alternate GH_FIXTURE_STATE="$TEMP_DIR/active-alternate-state" GH_FIXTURE_CLOCK_STEP=6 \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS=12 \
+  GH_FIXTURE=publisher_failed_with_active_alternate GH_FIXTURE_STATE="$TEMP_DIR/active-alternate-state" GH_FIXTURE_CLOCK_STEP=12 \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=24 HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS=24 \
     HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-    timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+    timeout 30s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
 )" || alternate_status=$?
 test "$alternate_status" = 1
 grep -Fq 'Another exact runtime-images producer is still active' <<<"$alternate_output"
@@ -790,11 +853,51 @@ for publisher_fixture in publisher_explicit_pr publisher_explicit_typed publishe
   grep -Fq 'Trusted PR image publisher 102 succeeded' "$TEMP_DIR/$publisher_fixture.out"
   test ! -e "$TEMP_DIR/$publisher_fixture.state"
 done
-BASH_ENV= GH_FIXTURE=publisher_explicit_stalled \
+BASH_ENV='' GH_FIXTURE=publisher_explicit_stalled \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS=12 \
   HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
   timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/publisher-explicit-stalled.out" 2>&1
 grep -Fq 'Trusted PR image publisher 102 succeeded' "$TEMP_DIR/publisher-explicit-stalled.out"
+
+for publisher_fixture in publisher_bound_native_pr publisher_bound_native_typed \
+  publisher_bound_explicit_pr publisher_bound_explicit_typed; do
+  GH_FIXTURE="$publisher_fixture" HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 \
+    HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+    timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/$publisher_fixture.out"
+  grep -Fq 'Trusted PR image publisher 102 succeeded' "$TEMP_DIR/$publisher_fixture.out"
+done
+
+# Both fixtures retain a positive attempt-2 receipt. Their displayed run or
+# attempt does not bind to the selected producer, so it cannot supply proof.
+for publisher_fixture in publisher_bound_native_wrong_attempt publisher_bound_explicit_wrong_attempt \
+  publisher_bound_native_wrong_run publisher_bound_explicit_wrong_run; do
+  publisher_status=0
+  publisher_output="$(
+    GH_FIXTURE="$publisher_fixture" HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 \
+      HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+      timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+  )" || publisher_status=$?
+  test "$publisher_status" -eq 1
+  grep -Fq 'No trusted PR image publisher appeared' <<<"$publisher_output"
+done
+
+# The older producer has the same tuple but its legacy failed callback cannot
+# end the wait. The selected current attempt still publishes successfully.
+GH_FIXTURE=publisher_failure_same_tuple GH_FIXTURE_STATE="$TEMP_DIR/publisher-failure-same-tuple.state" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=20 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+  timeout 40s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/publisher-failure-same-tuple.out" 2>&1
+grep -Fq 'Trusted PR image publisher 102 succeeded' "$TEMP_DIR/publisher-failure-same-tuple.out"
+
+publisher_status=0
+publisher_output="$(
+  GH_FIXTURE=publisher_bound_native_failure HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 \
+    HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+    timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+)" || publisher_status=$?
+test "$publisher_status" -eq 1
+grep -Fxq "Trusted PR image publisher 102 completed with failure for pr-merge-${merge_sha}." <<<"$publisher_output"
+if grep -Fq 'Timed out waiting' <<<"$publisher_output"; then exit 1; fi
 
 # New producer attempt cannot borrow the old receipt; its own exact publisher can qualify.
 GH_FIXTURE=publisher_exact_retry GH_FIXTURE_STATE="$TEMP_DIR/publisher-exact-retry.state" \
@@ -931,7 +1034,7 @@ done
 
 branch_obsolete_status=0
 branch_obsolete_output="$(
-  GH_FIXTURE=branch_obsolete HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=2 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  GH_FIXTURE=branch_obsolete HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
     timeout 15s bash "$WAITER" "$head_sha" 2>&1
 )" || branch_obsolete_status=$?
 if [[ "$branch_obsolete_status" != 1 ]]; then
@@ -942,6 +1045,29 @@ grep -Fq 'Trusted branch runtime-image run 103 has no verified promotion' <<<"$b
 grep -Fq "Branch runtime-image target develop@${head_sha} is obsolete: current head is ${base_sha}; refusing deployment without verified promotion." <<<"$branch_obsolete_output"
 if grep -Fq 'Timed out waiting' <<<"$branch_obsolete_output"; then
   echo "obsolete branch waiter exhausted its deadline instead of refusing immediately" >&2
+  exit 1
+fi
+
+branch_ref_state="$TEMP_DIR/promotion-after-ref-read.state"
+GH_FIXTURE=branch_promotion_after_ref_read GH_FIXTURE_STATE="$branch_ref_state" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=10 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  timeout 20s bash "$WAITER" "$head_sha" >"$TEMP_DIR/promotion-after-ref-read.out" 2>&1
+test -f "$branch_ref_state"
+grep -Fq "Matching runtime-images workflow 104 succeeded for ${head_sha}" "$TEMP_DIR/promotion-after-ref-read.out"
+
+branch_ref_state="$TEMP_DIR/inventory-unavailable-after-ref-read.state"
+branch_ref_status=0
+branch_ref_output="$(
+  GH_FIXTURE=branch_inventory_unavailable_after_ref_read GH_FIXTURE_STATE="$branch_ref_state" \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 GH_FIXTURE_CLOCK_STEP=12 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    timeout 25s bash "$WAITER" "$head_sha" 2>&1
+)" || branch_ref_status=$?
+test "$branch_ref_status" = 1
+test -f "$branch_ref_state"
+grep -Fq 'rechecking branch promotion after its ref moved' <<<"$branch_ref_output"
+grep -Fq "Timed out waiting for runtime-images workflow for ${head_sha}" <<<"$branch_ref_output"
+if grep -Fq 'is obsolete:' <<<"$branch_ref_output"; then
+  echo "branch waiter inferred obsolescence after the promotion inventory was unavailable" >&2
   exit 1
 fi
 

@@ -628,7 +628,7 @@ jobs:
             }
 
             // Current producer definition; the contract test reports fingerprint upkeep.
-            const canonicalRuntimeWorkflowSha256 = "740c1b49a3917cdfcc6db2aaed0a4290b9ba44350f708c091e675303e36154cf";
+            const canonicalRuntimeWorkflowSha256 = "2fad09b59a4c081fb8531c3e9bed9d805ca95c0d82b8de78d8163f8ef7b4a277";
             // The previous archive format does not change this definition's independently valid smoke proof.
             const canonicalMergeOnlyArtifactRuntimeWorkflowSha256 = "004af984d2aa7ab023758cbc38c6c20f92976b8f07040c9a4965bda6616d5dd5";
             const outgoingTrustedRefreshRuntimeWorkflowSha256 = new Set([
@@ -760,13 +760,24 @@ jobs:
               // The earlier claim target does not invalidate already established smoke proof.
               const canonicalMergeTargetRuntimeWorkflowSha256 = "ad7ae1a525621952060f824752e96491c3d5b5973b29bcac7ad83c45f03ec45a";
               const canonicalPreviousClaimReadRuntimeWorkflowSha256 = "064d6a9ea063be682e1eb5f93dcea04ae96ae766bc6a6d760286bb9044689a1e";
+              const canonicalPreviousPublicationRuntimeWorkflowSha256 = "740c1b49a3917cdfcc6db2aaed0a4290b9ba44350f708c091e675303e36154cf";
               return definitionHash === canonicalRuntimeWorkflowSha256 ||
                 definitionHash === canonicalMergeTargetRuntimeWorkflowSha256 ||
                 definitionHash === canonicalPreviousClaimReadRuntimeWorkflowSha256 ||
+                definitionHash === canonicalPreviousPublicationRuntimeWorkflowSha256 ||
                 definitionHash === canonicalMergeOnlyArtifactRuntimeWorkflowSha256 ||
                 (sourceEvent === "repository_dispatch" &&
                   (definitionHash === canonicalPreviousTrustedRefreshRuntimeWorkflowSha256 ||
                    outgoingTrustedRefreshRuntimeWorkflowSha256.has(definitionHash)));
+            }
+
+            function canonicalJobMatchesAttempt(source, job) {
+              if (Object.hasOwn(job, "run_attempt")) return job.run_attempt === source.run_attempt;
+              const [start, jobStart, jobEnd, end] =
+                [source.run_started_at, job.started_at, job.completed_at, source.updated_at].map(Date.parse);
+              if (![start, jobStart, jobEnd, end].every(Number.isFinite)) return false;
+              const earliest = jobStart % 1000 === 0 ? Math.floor(start / 1000) * 1000 : start;
+              return earliest <= jobStart && jobStart <= jobEnd && jobEnd <= end;
             }
 
             async function verifyCanonicalSmokeProducer(run, candidate, identity) {
@@ -814,7 +825,7 @@ jobs:
               const job = producers[0];
               if (
                 !positiveInteger(job.id) || job.id !== candidate.id ||
-                job.run_id !== source.id || job.run_attempt !== source.run_attempt ||
+                job.run_id !== source.id || !canonicalJobMatchesAttempt(source, job) ||
                 job.head_sha !== source.head_sha || job.status !== "completed" || job.conclusion !== "success" ||
                 job.check_run_url !== `https://api.github.com/repos/${repositoryName}/check-runs/${job.id}`
               ) return false;
@@ -1159,6 +1170,8 @@ jobs:
                 logObsoletePullRequest(label, currentPullRequest);
                 return { obsolete: true };
               }
+              const canonicalPlayEligible = Array.isArray(currentPullRequest.labels) &&
+                currentPullRequest.labels.some(label => label?.name === "canonical-play-transition");
 
               try {
                 // Edited events can omit a usable test-merge SHA. Only immutable
@@ -1183,6 +1196,7 @@ jobs:
                     headSha,
                     mergeSha: eventMergeSha,
                     sourceEvent: "pull_request",
+                    canonicalPlayEligible,
                   };
                 }
 
@@ -1227,6 +1241,7 @@ jobs:
                   headSha,
                   mergeSha: currentMergeSha,
                   sourceEvent: "repository_dispatch",
+                  canonicalPlayEligible,
                 };
               } catch (error) {
                 if (error instanceof TerminalGitHubRequestError) throw error;
@@ -1327,7 +1342,7 @@ jobs:
                   "repository_dispatch", replacementTitle, replacementIdentity, selection
                 );
                 if (!replacement) {
-                  if (Date.now() - cancelledWait.observedAt >= cancelledReplacementTimeoutMs) {
+                  if (replacementIdentity && Date.now() - cancelledWait.observedAt >= cancelledReplacementTimeoutMs) {
                     if (await isCurrentPullRequestObsolete("Stopping obsolete cancelled-run smoke gate for")) {
                       return;
                     }
@@ -1389,6 +1404,55 @@ jobs:
                   core.info("Trusted refresh proof is unavailable; retain the native wait.");
                 }
               }
+              async function confirmCanonicalPlayAcceptance() {
+                const pendingOrder = [selection.pendingPrimary, selection.pendingRefresh].filter(Boolean);
+                try {
+                  for (const original of [...pendingOrder, ...(cancelledNative ? [cancelledNative] : [])]) {
+                    const native = original.event === "pull_request";
+                    const ordered = await findMatchingRuntimeImagesRun(
+                      original.event, native ? expectedDisplayTitle : selectedDisplayTitle,
+                      native ? eventIdentity : selectedIdentity,
+                      {allowCompletedFallback: false, fallbackFence: matching}
+                    );
+                    if (ordered?.id !== original.id || ordered.run_attempt !== original.run_attempt) return "retry";
+                    const {data: current} = await withTransientGitHubRetry("PLAY fallback ordering attempt", () =>
+                      github.rest.actions.getWorkflowRun({owner, repo, run_id: original.id}));
+                    if (current?.id !== original.id || current.run_attempt !== original.run_attempt) return "retry";
+                    if (original === cancelledNative) {
+                      if (current.status !== "completed" || current.conclusion !== "cancelled") return "retry";
+                    } else if (!["requested", "queued", "waiting", "pending", "in_progress"].includes(current.status) ||
+                        (current.conclusion != null && current.conclusion !== "")) {
+                      return "retry";
+                    }
+                  }
+                  if (matching.event === "repository_dispatch" && (cancelledNative || selection.pendingPrimary?.event === "pull_request") &&
+                      !pendingOrder.some(run => run.event === "repository_dispatch")) {
+                    const ordered = await findMatchingRuntimeImagesRun("repository_dispatch", selectedDisplayTitle,
+                      selectedIdentity, {allowCompletedFallback: false, fallbackFence: matching});
+                    if (ordered?.id !== matching.id || ordered.run_attempt !== matching.run_attempt ||
+                        ordered.status !== "completed" || ordered.conclusion !== matching.conclusion) return "retry";
+                  }
+                  const compare = async () => {
+                    const fresh = await resolveCurrentIdentity("Stopping stale canonical transition PLAY exception",
+                      matching.event === "repository_dispatch");
+                    if (fresh?.obsolete) return "obsolete";
+                    if (!fresh || identityKey(fresh) !== identityKey(selectedIdentity)) {
+                      if (currentIdentity.sourceEvent === "repository_dispatch") currentIdentity = fresh;
+                      return "retry";
+                    }
+                    return fresh.canonicalPlayEligible ? "current" : "withdrawn";
+                  };
+                  const beforeAttempt = await compare();
+                  if (beforeAttempt !== "current") return beforeAttempt;
+                  if (!await currentCanonicalPlayAttempt(matching)) return "retry";
+                  const afterAttempt = await compare();
+                  return Date.now() - started < timeoutMs ? afterAttempt : "retry";
+                } catch (error) {
+                  if (error instanceof TerminalGitHubRequestError) throw error;
+                  if (!isTransientGitHubFailure(error)) throw error;
+                  return "retry";
+                }
+              }
               if (matching) {
                 core.info(`Found runtime-images run ${matching.id} with status=${matching.status} conclusion=${matching.conclusion}`);
                 if (matching.status !== "completed") {
@@ -1416,16 +1480,13 @@ jobs:
                       core.warning(`Canonical PLAY transition exception proof is unavailable: ${error?.message ?? String(error)}`);
                     }
                     if (knownPlayVerified) {
-                      const freshIdentity = await resolveCurrentIdentity(
-                        "Stopping stale canonical transition PLAY exception",
-                        matching.event === "repository_dispatch"
-                      );
-                      if (freshIdentity?.obsolete) return;
-                      if (!freshIdentity || identityKey(freshIdentity) !== identityKey(selectedIdentity)) {
-                        if (currentIdentity.sourceEvent === "repository_dispatch") currentIdentity = freshIdentity;
-                        continue smokeGatePolling;
+                      const finalPlay = await confirmCanonicalPlayAcceptance();
+                      if (finalPlay === "obsolete") return;
+                      if (finalPlay === "withdrawn") {
+                        core.setFailed("Canonical PLAY transition exception label is absent.");
+                        return;
                       }
-                      if (!await currentCanonicalPlayAttempt(matching)) {
+                      if (finalPlay !== "current") {
                         if (await retryExactSelection(
                           "Canonical PLAY attempt changed after the final comparison; retry exact selection.",
                           { requirePendingPrimary: false }
@@ -1607,16 +1668,13 @@ jobs:
                       core.setFailed("Canonical PLAY transition exception could not be verified; runtime qualification remains blocked.");
                       return;
                     }
-                    const freshIdentity = await resolveCurrentIdentity(
-                      "Stopping stale canonical transition PLAY exception",
-                      matching.event === "repository_dispatch"
-                    );
-                    if (freshIdentity?.obsolete) return;
-                    if (!freshIdentity || identityKey(freshIdentity) !== identityKey(selectedIdentity)) {
-                      if (currentIdentity.sourceEvent === "repository_dispatch") currentIdentity = freshIdentity;
-                      continue smokeGatePolling;
+                    const finalPlay = await confirmCanonicalPlayAcceptance();
+                    if (finalPlay === "obsolete") return;
+                    if (finalPlay === "withdrawn") {
+                      core.setFailed("Canonical PLAY transition exception label is absent.");
+                      return;
                     }
-                    if (!await currentCanonicalPlayAttempt(matching)) {
+                    if (finalPlay !== "current") {
                       if (await retryExactSelection(
                         "Canonical PLAY attempt changed after the final comparison; retry exact selection.",
                         { requirePendingPrimary: false }

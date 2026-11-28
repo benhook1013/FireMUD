@@ -476,7 +476,7 @@ def push_branch_matches(push_config, branch):
         raise ValueError("Unsupported push branch exclusion syntax")
     branches = push_config.get("branches")
     if branches is None:
-        return True
+        return "tags" not in push_config and "tags-ignore" not in push_config
     if not isinstance(branches, list) or any(not isinstance(pattern, str) for pattern in branches):
         raise ValueError("Unsupported push branch filter shape")
     for pattern in branches:
@@ -490,6 +490,9 @@ def push_branch_matches(push_config, branch):
 
 
 assert push_branch_matches({"branches": ["main", "release/*"]}, "main")
+assert push_branch_matches({}, "main")
+assert not push_branch_matches({"tags": ["release-*"]}, "main")
+assert not push_branch_matches({"tags-ignore": ["next-*"]}, "develop")
 assert push_branch_matches({"branches": ["main", "release/*"]}, "release/2026")
 assert not push_branch_matches({"branches": ["main", "release/*"]}, "release/2026/hotfix")
 for unsupported_filter in (
@@ -767,8 +770,11 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     data = yaml.load(text, Loader=yaml.BaseLoader)
     if data.get("name") != workflow_name:
         raise SystemExit(f"{workflow} must keep workflow name {workflow_name!r}")
-    if set(data["on"]["pull_request"]["types"]) != {"opened", "synchronize", "reopened", "edited"}:
-        raise SystemExit(f"{workflow} must still trigger on edited so base retargets rerun the gate")
+    pr_trigger = data["on"]["pull_request"]
+    if not isinstance(pr_trigger, dict) or set(pr_trigger) != {"types"} or set(pr_trigger["types"]) != {
+        "opened", "synchronize", "reopened", "edited"
+    }:
+        raise SystemExit(f"{workflow} must trigger on all supported PR comparisons, including base retargets")
     expected_title = (
         f"{workflow_name} ${{{{ github.event_name == 'pull_request' && format('pr-{{0}} base-{{1}} head-{{2}}', "
         "github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.head.sha) || github.ref_name }}"
@@ -1104,6 +1110,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const start = now;
   const movedBase = "f".repeat(40), movedMerge = "e".repeat(40);
   const baseMoved = () => selectionCase === "cancelled-live-tuple-moves" && now - start >= 4 * 60 * 1000;
+  const baseUnavailable = () => selectionCase === "cancelled-live-tuple-unavailable" && now - start < 7 * 60 * 1000;
   const failures = [];
   const cancelledReads = new Set();
   const listRuns = async () => {}, listJobs = async () => {};
@@ -1125,6 +1132,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     repos: { getCommit: async ({ref}) => ({ data: { sha: ref, parents: [{ sha: ref === movedMerge ? movedBase : base }, { sha: head }] } }) },
     git: { getRef: async ({ref}) => {
       assert.equal(ref, "heads/develop");
+      if (baseUnavailable()) return {data: {object: null}};
       return {data: {object: {sha: baseMoved() ? movedBase : base}}};
     } },
     actions: { listWorkflowRuns: listRuns, listJobsForWorkflowRun: listJobs,
@@ -1252,6 +1260,11 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.equal(cancelled.failures.length, 1);
   assert.match(cancelled.failures[0], /cancelled/i);
   assert.ok(cancelled.minutes <= 5.25, "cancelled source without an exact replacement remains bounded");
+  const unavailableComparison = await scenario("cancelled", 0, "cancelled-live-tuple-unavailable");
+  assert.equal(unavailableComparison.failures.length, 1);
+  assert.match(unavailableComparison.failures[0], /has no exact repository_dispatch replacement/);
+  assert.ok(unavailableComparison.minutes >= 7 && unavailableComparison.minutes <= 7.25,
+    "the replacement absence cutoff requires a successfully resolved comparison");
   const movedCancellation = await scenario("cancelled", 0, "cancelled-live-tuple-moves");
   assert.equal(movedCancellation.failures.length, 1);
   assert.match(movedCancellation.failures[0], /cancelled/i);
@@ -4729,11 +4742,17 @@ async function failedLegacyProof(stage, error, event = "pull_request") {
 
 const finalPlayFence = script.slice(script.indexOf("async function currentCanonicalPlayAttempt("),
   script.indexOf("// Canonical-transition diagnostic acceptance"));
+const playOrderingSource = script.slice(script.indexOf("async function confirmCanonicalPlayAcceptance("));
+const playOrderingEnd = playOrderingSource.search(/\n\s*if \(matching\) \{\n\s*core.info\(/);
+assert.ok(playOrderingEnd > 0);
+const playOrderingFence = playOrderingSource.slice(0, playOrderingEnd);
 
 async function verifyFinalPlayFence(conclusion, event, change) {
   const matching = {...source, event, conclusion};
   const latest = {...matching};
   const order = [], outputs = [], failed = [];
+  const fallback = change === "stable-fallback" || change.startsWith("ordering-");
+  const cancelledNative = fallback ? {...source, id: 98, event: "pull_request", conclusion: "cancelled"} : null;
   let now = 0;
   const summary = {addHeading: () => summary, addRaw: () => summary, write: async () => {}};
   const core = {
@@ -4743,8 +4762,16 @@ async function verifyFinalPlayFence(conclusion, event, change) {
   const github = {
     paginate: async () => [candidate],
     rest: {actions: {getWorkflowRun: async ({run_id}) => {
+      if (run_id === cancelledNative?.id) {
+        order.push("native-attempt");
+        return {data: change === "ordering-rerun" ? {...cancelledNative, run_attempt: 3} : cancelledNative};
+      }
       assert.equal(run_id, matching.id);
       order.push("attempt");
+      if (change === "deadline-during-attempt") {
+        assert(now < 10_000);
+        now = 10_000;
+      }
       return {data: latest};
     }}},
   };
@@ -4754,15 +4781,19 @@ async function verifyFinalPlayFence(conclusion, event, change) {
       const {matching, fullSmokeJob, canonicalSmokeJobName, currentIdentity, selectedIdentity, repositoryName,
         github, owner, repo, started, timeoutMs, core, TerminalGitHubRequestError, verifyKnownPlayFailure,
         resolveCurrentIdentity, isCurrentPullRequestObsolete, identityKey, retryExactSelection,
-        withTransientGitHubRetry} = options;
+        withTransientGitHubRetry, findMatchingRuntimeImagesRun, cancelledNative, selection} = options;
+      const eventIdentity = selectedIdentity, expectedDisplayTitle = "native", selectedDisplayTitle = "selected";
+      const isTransientGitHubFailure = () => false;
       ${finalPlayFence}
-      smokeGatePolling: for (let selection = 0; selection < 1; selection++) {
+      smokeGatePolling: for (let iteration = 0; iteration < 1; iteration++) {
+        ${playOrderingFence}
         ${branch}
       }
     })();
   `);
   await execute({
     matching, fullSmokeJob: candidate, canonicalSmokeJobName, currentIdentity: identity, selectedIdentity: identity,
+    cancelledNative, selection: {},
     repositoryName, github, owner: "benhook1013", repo: "FireMUD", started: 0, timeoutMs: 10_000, core,
     TerminalGitHubRequestError, withTransientGitHubRetry: (_label, call) => call(),
     verifyKnownPlayFailure: async () => {order.push("proof"); return true;},
@@ -4772,20 +4803,39 @@ async function verifyFinalPlayFence(conclusion, event, change) {
       if (change === "nonterminal") Object.assign(latest, {status: "in_progress", conclusion: null});
       if (change === "conclusion") latest.conclusion = "cancelled";
       if (change === "deadline") now = 10_000;
-      return identity;
+      return {...identity, canonicalPlayEligible: change !== "withdrawn" &&
+        !(change === "late-withdrawn" && order.filter(value => value === "comparison").length === 2)};
+    },
+    findMatchingRuntimeImagesRun: async sourceEvent => {
+      order.push(sourceEvent === "pull_request" ? "native-order" : "refresh-order");
+      const selected = sourceEvent === "pull_request" ? cancelledNative : matching;
+      return change === "ordering-new-refresh" && sourceEvent === "repository_dispatch"
+        ? {...selected, id: selected.id + 10} : selected;
     },
     isCurrentPullRequestObsolete: async () => false,
-    identityKey: value => JSON.stringify(value),
+    identityKey: ({canonicalPlayEligible, ...tuple}) => JSON.stringify(tuple),
     retryExactSelection: async (_message, options) => {
       assert.deepEqual(options, {requirePendingPrimary: false});
       order.push("retry");
-      return change !== "deadline";
+      return change !== "deadline" && change !== "deadline-during-attempt";
     },
   }, {now: () => now});
-  assert.deepEqual(failed, []);
-  assert.deepEqual(outputs, change === "stable" ? [["known_play_exception", "true"]] : []);
-  assert.deepEqual(order, ["proof", "comparison", ...(change === "deadline" ? [] : ["attempt"]),
-    change === "stable" ? "accept" : "retry"]);
+  const accepted = ["stable", "stable-fallback"].includes(change);
+  const withdrawn = ["withdrawn", "late-withdrawn"].includes(change);
+  assert.deepEqual(failed, withdrawn ? ["Canonical PLAY transition exception label is absent."] : []);
+  assert.deepEqual(outputs, accepted ? [["known_play_exception", "true"]] : []);
+  if (fallback) {
+    assert.deepEqual(order.slice(0, 3), ["proof", "native-order", "native-attempt"]);
+    if (change === "ordering-rerun") assert.deepEqual(order.slice(3), ["retry"]);
+    if (change === "ordering-new-refresh") assert.deepEqual(order.slice(3), ["refresh-order", "retry"]);
+  }
+  if (accepted || change === "late-withdrawn") {
+    assert.deepEqual(order.filter(item => ["comparison", "attempt"].includes(item)), ["comparison", "attempt", "comparison"]);
+  }
+  if (change === "deadline") assert(!order.includes("attempt"));
+  if (change === "deadline-during-attempt") {
+    assert.deepEqual(order.filter(item => ["comparison", "attempt"].includes(item)), ["comparison", "attempt"]);
+  }
 }
 
 const markerExpression = fs.readFileSync(process.argv[2] + ".marker", "utf8").trim().slice(3, -2);
@@ -4819,11 +4869,28 @@ function markerAccepted(overrides = {}) {
       await failedLegacyProof(stage, Object.assign(new Error("unavailable"), {status: 404}), event);
     }
     for (const conclusion of ["success", "failure"]) {
-      for (const change of ["stable", "attempt", "nonterminal", "conclusion", "deadline"]) {
+      const changes = ["stable", "attempt", "nonterminal", "conclusion", "deadline", "deadline-during-attempt",
+        "withdrawn", "late-withdrawn"];
+      if (event === "repository_dispatch") changes.push("stable-fallback", "ordering-rerun", "ordering-new-refresh");
+      for (const change of changes) {
         await verifyFinalPlayFence(conclusion, event, change);
       }
     }
   }
+  const retainedJobWindow = data => {
+    Object.assign(data.source, {run_started_at: "2026-09-01T00:00:01.245Z", updated_at: "2026-09-01T00:02:00Z"});
+    Object.assign(data.jobs[0], {started_at: "2026-09-01T00:00:01Z", completed_at: "2026-09-01T00:01:00Z"});
+    delete data.jobs[0].run_attempt;
+  };
+  assert.equal(await verify(retainedJobWindow, "repository_dispatch", false), true);
+  assert.equal(await verify(data => {
+    retainedJobWindow(data);
+    data.jobs[0].started_at = "2026-09-01T00:00:00Z";
+  }, "repository_dispatch", false), false);
+  assert.equal(await verify(data => {
+    retainedJobWindow(data);
+    data.jobs[0].run_attempt = 1;
+  }, "repository_dispatch", false), false);
   await failedLegacyProof("proof", null);
   for (const event of ["pull_request", "repository_dispatch"]) {
     await failedProof(Object.assign(new Error("unavailable"), {status: 404}), event);

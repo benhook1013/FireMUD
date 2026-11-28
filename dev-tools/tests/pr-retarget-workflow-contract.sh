@@ -1587,9 +1587,10 @@ done
 
 require_contains "$pr_image_publisher_path" 'workflow_run:'
 require_exact_line "$pr_image_publisher_path" 'permissions: {}'
-# shellcheck disable=SC2016 # This assertion intentionally matches the typed callback source ID binding.
-require_contains "$pr_image_publisher_path" "run-name: Publish PR Runtime Images \${{ github.event.workflow_run.event == 'repository_dispatch' && format('{0} source-run-{1}',"
-require_contains "$pr_image_publisher_path" "github.event.workflow_run.id) || github.event.workflow_run.display_title || format('source-run-{0}', github.event.client_payload.source_run_id) }}"
+# shellcheck disable=SC2016 # This assertion intentionally matches the native callback source-attempt binding.
+require_contains "$pr_image_publisher_path" "run-name: Publish PR Runtime Images \${{ github.event_name == 'workflow_run' && format('{0} source-run-{1} attempt-{2}',"
+require_contains "$pr_image_publisher_path" "github.event.workflow_run.id, github.event.workflow_run.run_attempt)"
+require_contains "$pr_image_publisher_path" "format('source-run-{0} attempt-{1}', github.event.client_payload.source_run_id, github.event.client_payload.source_run_attempt)"
 require_contains "$pr_image_publisher_path" "github.event.workflow_run.event == 'pull_request'"
 require_contains "$pr_image_publisher_path" "github.event.workflow_run.conclusion == 'success'"
 require_contains "$pr_image_publisher_path" 'github.event.workflow_run.head_repository.full_name == github.repository'
@@ -1679,7 +1680,8 @@ require_contains "$image_wait_path" 'tokens[9] == f"base-{base_sha}"'
 require_contains "$image_wait_path" 'tokens[10] == f"head-{head_sha}"'
 require_contains "$image_wait_path" 'tokens[11] == f"merge-{merge_sha}"'
 require_contains "$image_wait_path" 'tokens[12] == "mode-required"'
-require_contains "$image_wait_path" 'tokens[13:] == [f"source-run-{source_run_id}"]'
+require_contains "$image_wait_path" 'tokens[13:] == [run_token, attempt_token]'
+require_contains "$image_wait_path" 'if exact or tokens[13:] == legacy_native_suffix:'
 require_contains "$image_wait_path" 'wait_for_pr_publisher'
 # shellcheck disable=SC2016 # This assertion intentionally matches a literal shell default expression.
 require_contains "$image_wait_path" 'publisher_timeout_seconds="${HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS:-${timeout_seconds}}"'
@@ -1916,6 +1918,9 @@ if [[ -n "${CONTRACT_DUPLICATE_DIR:-}" ]]; then
       if [[ -n "${CONTRACT_PUBLISHER_LOOKUP_LOG:-}" ]]; then
         printf '%s\n' 203 >>"$CONTRACT_PUBLISHER_LOOKUP_LOG"
       fi
+      if [[ "${CONTRACT_STALL_NEWER_PUBLISHER:-false}" == true ]]; then
+        exec sleep 60
+      fi
       cat "$CONTRACT_DUPLICATE_DIR/duplicate-jobs-203.json"; exit 0 ;;
     *actions/runs/203)
       cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-203.json"; exit 0 ;;
@@ -2100,7 +2105,7 @@ else
     exit 0
   fi
   cat <<'JSON'
-[{"total_count":2,"workflow_runs":[{"id":102,"status":"completed","conclusion":"skipped","html_url":"https://example.test/runtime/102","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","display_title":"Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-metadata","created_at":"2026-07-24T00:02:00Z"},{"id":101,"status":"completed","conclusion":"success","html_url":"https://example.test/runtime/101","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","display_title":"Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","created_at":"2026-07-24T00:01:00Z"}]}]
+[{"total_count":2,"workflow_runs":[{"id":102,"status":"completed","conclusion":"skipped","html_url":"https://example.test/runtime/102","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","display_title":"Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-metadata","created_at":"2026-07-24T00:02:00Z"},{"id":101,"run_attempt":1,"status":"completed","conclusion":"success","html_url":"https://example.test/runtime/101","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","display_title":"Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","created_at":"2026-07-24T00:01:00Z"}]}]
 JSON
 fi
 EOF
@@ -2160,11 +2165,11 @@ from pathlib import Path
 root = Path(sys.argv[1])
 waiter = Path(sys.argv[2]).read_text()
 source_parser = waiter.split("read_run_state() {\n  python3 -c '\n", 1)[1].split("\n' \"${wait_mode}\"", 1)[0]
-source = {"id": 101, "event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": "a" * 40, "html_url": "https://example.test/runtime/101", "display_title": "Build Runtime Images secure-pr-artifact pr-1 base-" + "b" * 40 + " head-" + "a" * 40 + " merge-" + "c" * 40 + " mode-required", "created_at": "2026-07-24T00:01:00Z"}
+source = {"id": 101, "run_attempt": 1, "event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": "a" * 40, "html_url": "https://example.test/runtime/101", "display_title": "Build Runtime Images secure-pr-artifact pr-1 base-" + "b" * 40 + " head-" + "a" * 40 + " merge-" + "c" * 40 + " mode-required", "created_at": "2026-07-24T00:01:00Z"}
 for created_at in [source["created_at"], "2026-02-31T00:01:00Z", "2026-07-24T00:01:00+00:00", "not-a-date", None]:
     result = subprocess.run([sys.executable, "-c", source_parser, "pull-request", "pr-merge-" + "c" * 40, "c" * 40, "b" * 40, "a" * 40], input=json.dumps({"workflow_runs": [{**source, "created_at": created_at}]}), capture_output=True, text=True)
     if created_at == source["created_at"]:
-        assert result.returncode == 0 and result.stdout.rstrip().endswith("\tpull_request\t" + created_at)
+        assert result.returncode == 0 and result.stdout.rstrip().endswith("\tpull_request\t" + created_at + "\t1")
     else:
         assert result.returncode != 0, "source creation time must be a real UTC timestamp"
 def parse_source(run):
@@ -2184,7 +2189,7 @@ assert parse_duplicates(pending_duplicate, source, completed_alternative=True)[1
 wrong_tuple = {**source, "display_title": source["display_title"].replace("merge-" + "c" * 40, "merge-" + "d" * 40)}
 assert parse_duplicates(pending_duplicate, wrong_tuple, completed_alternative=True) == ["missing\n"]
 
-for field, values in {"id": [None, 0, True, "101"], "status": [None, "", "completed\t"], "html_url": [None, "", "https://example.test/\t101"], "conclusion": [None, "", "success\n"]}.items():
+for field, values in {"id": [None, 0, True, "101"], "run_attempt": [None, 0, True, "1"], "status": [None, "", "completed\t"], "html_url": [None, "", "https://example.test/\t101"], "conclusion": [None, "", "success\n"]}.items():
     for value in values:
         assert parse_source({**source, field: value}).returncode != 0, f"malformed source {field} must be rejected"
 for name, run in {"missing-url": {key: value for key, value in source.items() if key != "html_url"}, "empty-url": {**source, "html_url": ""}}.items():
@@ -2193,8 +2198,8 @@ for name, run in {"missing-url": {key: value for key, value in source.items() if
 for conclusion in [None, ""]:
     result = parse_source({**source, "status": "in_progress", "conclusion": conclusion})
     assert result.returncode == 0
-    split = subprocess.run(["bash", "-c", "IFS=$'\\t' read -r state id status conclusion url event created; printf '%s\\n' \"$state\" \"$id\" \"$status\" \"$conclusion\" \"$url\" \"$event\" \"$created\""], input=result.stdout, capture_output=True, text=True)
-    assert split.stdout.splitlines() == ["found", "101", "in_progress", "pending", source["html_url"], source["event"], source["created_at"]], "optional conclusion must preserve Bash field positions"
+    split = subprocess.run(["bash", "-c", "IFS=$'\\t' read -r state id status conclusion url event created attempt; printf '%s\\n' \"$state\" \"$id\" \"$status\" \"$conclusion\" \"$url\" \"$event\" \"$created\" \"$attempt\""], input=result.stdout, capture_output=True, text=True)
+    assert split.stdout.splitlines() == ["found", "101", "in_progress", "pending", source["html_url"], source["event"], source["created_at"], "1"], "optional conclusion must preserve Bash field positions"
 
 base = {"id": 202, "event": "repository_dispatch", "status": "completed", "conclusion": "success", "html_url": "https://example.test/publisher/202", "display_title": "Publish PR Runtime Images source-run-101", "created_at": "2026-07-24T00:04:00Z"}
 repository = {"full_name": "example/FireMUD"}
@@ -2368,7 +2373,9 @@ fixtures = {
     "dispatch-wrong-source": {**base, "display_title": "Publish PR Runtime Images source-run-999"},
     "dispatch-wrong-event": {**base, "event": "push"},
     "dispatch-malformed-title": {**base, "display_title": "Publish PR Runtime Images source-run-101 extra"},
-    "dispatch-failure": {**base, "conclusion": "failure"},
+    "dispatch-failure": {**base, "conclusion": "failure",
+                         "display_title": base["display_title"] + " attempt-1"},
+    "dispatch-legacy-failure": {**base, "conclusion": "failure"},
     "callback-wrong-tuple": {**base, "event": "workflow_run", "display_title": "Publish PR Runtime Images Build Runtime Images secure-pr-artifact pr-1 base-" + "d" * 40 + " head-" + "a" * 40 + " merge-" + "c" * 40 + " mode-required"},
 }
 for name, run in fixtures.items():
@@ -2455,6 +2462,26 @@ fi
   exit 1
 }
 
+if BASH_ENV='' CONTRACT_DUPLICATE_EVENT=typed CONTRACT_STALL_NEWER_PUBLISHER=true \
+  CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
+  CONTRACT_PUBLISHER_LOOKUP_LOG="$contract_fixture_dir/stalled-publisher-lookups" \
+  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
+  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-multiple-publishers.json" \
+  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  timeout 40s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    >"$contract_fixture_dir/stalled-publisher.output" 2>"$contract_fixture_dir/stalled-publisher.error"; then
+  require_contains "$contract_fixture_dir/stalled-publisher.output" 'Trusted PR image publisher 202 succeeded'
+else
+  cat "$contract_fixture_dir/stalled-publisher.error" >&2
+  exit 1
+fi
+if [[ "$(cat "$contract_fixture_dir/stalled-publisher-lookups")" != $'203\n202' ]]; then
+  echo "The stalled newer publisher must leave time to prove its older sibling" >&2
+  exit 1
+fi
+
 for variant in terminal multi terminal-no-proof; do
   if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
     CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
@@ -2468,7 +2495,12 @@ for variant in terminal multi terminal-no-proof; do
     [[ "$variant" != "terminal-no-proof" ]]
     require_contains "$contract_fixture_dir/competing-$variant.output" 'Trusted PR image publisher 202 succeeded'
   else
-    [[ "$variant" == "terminal-no-proof" ]] || { cat "$contract_fixture_dir/competing-$variant.error" >&2; exit 1; }
+    result=$?
+    if [[ "$variant" != terminal-no-proof || "$result" != 1 ]]; then
+      printf 'Publisher fixture %s exited with status %s.\n' "$variant" "$result" >&2
+      cat "$contract_fixture_dir/competing-$variant.error" >&2
+      exit 1
+    fi
     require_contains "$contract_fixture_dir/competing-$variant.error" 'completed with failure'
   fi
 done
@@ -2747,7 +2779,7 @@ for fixture in missing-url empty-url; do
     exit 1
   fi
 done
-for fixture in dispatch-success dispatch-wrong-source dispatch-wrong-event dispatch-malformed-title dispatch-failure callback-wrong-tuple dispatch-second-page dispatch-overflow dispatch-incomplete dispatch-unstable dispatch-outside-window dispatch-invalid-date; do
+for fixture in dispatch-success dispatch-wrong-source dispatch-wrong-event dispatch-malformed-title dispatch-failure dispatch-legacy-failure callback-wrong-tuple dispatch-second-page dispatch-overflow dispatch-incomplete dispatch-unstable dispatch-outside-window dispatch-invalid-date; do
   if [[ "$fixture" == dispatch-* ]]; then
     source_inventory="$contract_fixture_dir/typed-source-inventory.json"
   else
@@ -2767,6 +2799,13 @@ for fixture in dispatch-success dispatch-wrong-source dispatch-wrong-event dispa
     [[ "$fixture" != "dispatch-success" && "$fixture" != "dispatch-second-page" ]] || { cat "$contract_fixture_dir/$fixture.error" >&2; exit 1; }
     if [[ "$fixture" == "dispatch-failure" ]]; then
       require_contains "$contract_fixture_dir/$fixture.error" 'completed with failure'
+      if grep -Fq 'Waiting for exact current-attempt proof.' "$contract_fixture_dir/$fixture.error"; then
+        echo 'exact current publisher failure should be conclusive after revalidation' >&2
+        exit 1
+      fi
+    elif [[ "$fixture" == "dispatch-legacy-failure" ]]; then
+      require_contains "$contract_fixture_dir/$fixture.error" 'Waiting for exact current-attempt proof.'
+      require_contains "$contract_fixture_dir/$fixture.error" 'Timed out waiting for trusted PR image publisher'
     elif [[ "$fixture" == "dispatch-wrong-event" || "$fixture" == "dispatch-overflow" || "$fixture" == "dispatch-incomplete" || "$fixture" == "dispatch-unstable" || "$fixture" == "dispatch-outside-window" || "$fixture" == "dispatch-invalid-date" ]]; then
       require_contains "$contract_fixture_dir/$fixture.error" 'Publisher coverage unavailable'
       if grep -Fq 'No trusted PR image publisher appeared' "$contract_fixture_dir/$fixture.error"; then

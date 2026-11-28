@@ -2032,6 +2032,7 @@ def validate_metadata(
     image_tag: str,
     hostname: str,
     certificate_identity_mode: str = "hosted-controller",
+    expected_source_run_attempt: str | None = None,
 ) -> None:
     _validate_certificate_identity_mode(certificate_identity_mode)
     metadata = _require_mapping(json.loads(path.read_text(encoding="utf-8")), "metadata")
@@ -2082,7 +2083,14 @@ def validate_metadata(
         attempt = metadata["sourceRunAttempt"]
         if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
             fail("metadata sourceRunAttempt must be a positive integer")
+        if expected_source_run_attempt is not None and (
+            not re.fullmatch(r"[1-9][0-9]*", expected_source_run_attempt)
+            or attempt != int(expected_source_run_attempt)
+        ):
+            fail("metadata sourceRunAttempt does not match the current source run attempt")
         allowed_fields.add("sourceRunAttempt")
+    elif expected_source_run_attempt is not None:
+        fail("metadata sourceRunAttempt is required for the current source run attempt")
     unexpected_fields = set(metadata) - allowed_fields
     if unexpected_fields:
         fail(f"metadata contains unsupported fields: {sorted(unexpected_fields)}")
@@ -2193,11 +2201,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"preview retry receipt rejected: {exc}", file=sys.stderr)
             return 1
         return 0
-    if len(args) != 12:
+    if len(args) not in {12, 13}:
         print(
             "usage: validate-preview-artifact.py <metadata> <manifest> <repository> "
             "<source-run-id> <pr-number> <base-sha> <head-sha> <merge-sha> "
-            "<image-tag> <hostname> <standalone|hosted-controller>\n"
+            "<image-tag> <hostname> <standalone|hosted-controller> [source-run-attempt]\n"
             "       validate-preview-artifact.py sanitize <render> <output>\n"
             "       validate-preview-artifact.py inject <render> <output> <namespace> <port> <standalone|hosted-controller> <private|public>\n"
             "       validate-preview-artifact.py runtime-target <render> <namespace> <port> <standalone|hosted-controller> <private|public>\n"

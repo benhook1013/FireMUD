@@ -180,6 +180,7 @@ jobs:
               return typeof ref === "string" && ref.trim() ? ref : null;
             };
 
+            let remainingJobInventories = 24;
             const workflowRunFor = async (workflowId, gateName) => {
               const workflowName = workflowId === "codeql.yml" ? "CodeQL Analysis" : "License Gate";
               const expectedTitle = `${workflowName} pr-${issueNumber} base-${baseSha} head-${headSha}`;
@@ -203,6 +204,11 @@ jobs:
                     !Number.isSafeInteger(candidate.run_attempt) || candidate.run_attempt <= 0) {
                   throw new Error("Static summary candidate identity is unavailable.");
                 }
+                if (remainingJobInventories === 0) {
+                  core.info("Static analysis job inventory budget exhausted. Current evidence is unavailable.");
+                  return {status: "unavailable", jobs: []};
+                }
+                remainingJobInventories -= 1;
                 const { data } = await github.request(
                   "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
                   { ...context.repo, run_id: candidate.id, attempt_number: candidate.run_attempt, per_page: 100 }
@@ -400,21 +406,9 @@ jobs:
               return Number(comment.id) < Number(oldest.id) ? comment : oldest;
             }, null);
 
-            if (passing) {
-              const latest = await selectWorkflowRuns();
-              const latestChecks = resolveStatuses(latest);
-              if (Object.entries(workflowRuns).some(([name, selected]) =>
-                ["id", "run_attempt", "status", "conclusion"].some(field =>
-                  selected?.[field] !== latest[name]?.[field])) ||
-                  checks.some(([, result], index) => result !== latestChecks[index][1])) {
-                core.info("A producer selection or check result changed before publishing the passing summary.");
-                return;
-              }
-            }
-
-            // Read both producer attempts after both final selections.
+            // Check attempt continuity before looking for newer eligible producers.
             for (const run of Object.values(workflowRuns)) {
-              if (!run) continue;
+              if (!run?.id) continue;
               const { data: current } = await github.rest.actions.getWorkflowRun({
                 ...context.repo,
                 run_id: run.id,
@@ -424,6 +418,17 @@ jobs:
                   current.display_title !== run.display_title || associatedBaseRef(current) !== baseRef ||
                   (passing && (current.status !== run.status || current.conclusion !== run.conclusion))) {
                 core.info("A selected producer attempt changed while static analysis was being summarized.");
+                return;
+              }
+            }
+            if (passing) {
+              const latest = await selectWorkflowRuns();
+              const latestChecks = resolveStatuses(latest);
+              if (Object.entries(workflowRuns).some(([name, selected]) =>
+                ["id", "run_attempt", "status", "conclusion"].some(field =>
+                  selected?.[field] !== latest[name]?.[field])) ||
+                  checks.some(([, result], index) => result !== latestChecks[index][1])) {
+                core.info("A producer selection or check result changed before publishing the passing summary.");
                 return;
               }
             }

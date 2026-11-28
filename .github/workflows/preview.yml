@@ -129,6 +129,10 @@ jobs:
                 ;;
             esac
             if [[ -n "${CLIENT_PROOF_RETRY_NAMESPACE_UID:-}" ]]; then
+              if [[ -z "${CLIENT_PROOF_RETRY_NONCE:-}" ]]; then
+                echo "::error title=Invalid preview proof retry::A Namespace UID fence requires its reservation nonce." >&2
+                exit 1
+              fi
               if [[ "$ACTION" != deploy || ! "$CLIENT_PROOF_RETRY_NAMESPACE_UID" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ ]]; then
                 echo "::error title=Invalid preview proof retry::Expected a canonical Namespace UID on a deploy request." >&2
                 exit 1
@@ -577,6 +581,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     concurrency:
       group: preview-readonly-render-${{ (needs.preview-plan.outputs.proof_retry_nonce != '') && format('retry-{0}', github.run_id) || needs.preview-plan.outputs.pr_number }}
       cancel-in-progress: ${{ !(needs.preview-plan.outputs.proof_retry_nonce != '') }}
@@ -602,6 +607,10 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Set up canonical GitHub CLI for proof retry
+        if: ${{ needs.preview-plan.outputs.proof_retry_nonce != '' }}
+        uses: ./.github/actions/setup-gh
+
       - name: Set up canonical Helm
         uses: ./.github/actions/setup-helm
 
@@ -611,7 +620,9 @@ jobs:
           requirements: yaml
 
       - name: Render and sanitize preview without credentials
+        id: render-preview
         env:
+          GH_TOKEN: ${{ needs.preview-plan.outputs.proof_retry_nonce != '' && github.token || '' }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ needs.preview-plan.outputs.pr_number }}
           NAMESPACE: ${{ needs.preview-plan.outputs.namespace }}
@@ -626,6 +637,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          retry_read_token="${GH_TOKEN:-}"
+          unset GH_TOKEN
           if ! MERGE_SHA="$(git -C candidate rev-parse --verify 'HEAD^{commit}')"; then
             echo "::error title=Invalid preview merge ref::The checked-out pull request merge ref is not a commit." >&2
             exit 1
@@ -636,6 +649,36 @@ jobs:
           fi
           expected_merge_parents="$MERGE_SHA $BASE_SHA $HEAD_SHA"
           if [[ "$MERGE_SHA" != "$PLANNED_MERGE_SHA" || "$merge_parents" != "$expected_merge_parents" ]]; then
+            if [[ -n "$PROOF_RETRY_NONCE" ]]; then
+              current_pr="$(GH_TOKEN="$retry_read_token" timeout 20s gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")" || {
+                echo "::error title=Stale preview merge ref::Could not positively re-read the retry's current PR comparison." >&2
+                exit 1
+              }
+              current_base_ref="$(jq -er '.base.ref | select(type == "string" and test("^[A-Za-z0-9._/-]+$"))' <<<"$current_pr")" || exit 1
+              current_base_json="$(GH_TOKEN="$retry_read_token" timeout 20s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${current_base_ref}")" || exit 1
+              current_base="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_base_json")" || exit 1
+              current_head="$(jq -er '.head.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_pr")" || exit 1
+              current_merge="$(jq -er '.merge_commit_sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_pr")" || exit 1
+              current_base="${current_base,,}"
+              current_head="${current_head,,}"
+              current_merge="${current_merge,,}"
+              current_merge_json="$(GH_TOKEN="$retry_read_token" timeout 20s gh api "repos/${GITHUB_REPOSITORY}/commits/${current_merge}")" || exit 1
+              if jq -e --arg repo "$GITHUB_REPOSITORY" --arg base "$current_base" --arg head "$current_head" --arg merge "$current_merge" '
+                .state == "open" and .base.repo.full_name == $repo and .head.repo.full_name == $repo
+                and .mergeable == true and (.mergeable_state | type == "string" and IN("clean", "unstable", "blocked", "behind"))
+                and (.base.sha | ascii_downcase) == $base and (.head.sha | ascii_downcase) == $head
+                and (.merge_commit_sha | ascii_downcase) == $merge
+              ' <<<"$current_pr" >/dev/null && jq -e \
+                --arg base "$current_base" --arg head "$current_head" --arg merge "$current_merge" '
+                .sha == $merge and (.parents | type) == "array" and (.parents | length) == 2
+                and .parents[0].sha == $base and .parents[1].sha == $head
+              ' <<<"$current_merge_json" >/dev/null &&
+                { [[ "$current_base" != "$BASE_SHA" ]] || [[ "$current_head" != "$HEAD_SHA" ]] || [[ "$current_merge" != "$PLANNED_MERGE_SHA" ]]; }; then
+                echo "The exact retry tuple is stale after a fresh same-repository PR comparison; no render or artifact was created."
+                echo 'no_handoff=true' >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
             echo "::error title=Stale preview merge ref::The checked-out merge ref is not the planned two-parent merge of the planned base and head SHAs." >&2
             exit 1
           fi
@@ -722,7 +765,12 @@ jobs:
             echo '- Artifact contains no cluster, runtime, identity, or repository write credential.'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Preview retry no handoff stale-comparison nonce-${{ needs.preview-plan.outputs.proof_retry_nonce }}
+        if: ${{ steps.render-preview.outputs.no_handoff == 'true' }}
+        run: ':'
+
       - name: Upload sanitized render artifact
+        if: ${{ steps.render-preview.outputs.no_handoff != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: preview-render-pr-${{ needs.preview-plan.outputs.pr_number }}-${{ needs.preview-plan.outputs.head_sha }}-attempt-${{ github.run_attempt }}

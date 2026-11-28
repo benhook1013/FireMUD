@@ -37,8 +37,10 @@ jq -e --argjson snapshot "$snapshot" '
   ]
 ' calls >/dev/null
 snapshot=$(holder 524287)
+before_overflow_invocations="$(wc -l <kubectl-invocations)"
 if write_preview_retry_entry "$snapshot" "$ns" "$record" > blocked 2>diagnostic; then exit 1; fi
 test "$(wc -l <calls)" = 1
+test "$(wc -l <kubectl-invocations)" = "$before_overflow_invocations"
 grep -F 'would exceed the Kubernetes 1 MiB data limit' diagnostic >/dev/null
 snapshot=$(holder 524287 | jq -c --arg rec "$record" '.data["pr-123"]=$rec')
 write_preview_retry_entry "$snapshot" "$ns" null > retired
@@ -89,9 +91,11 @@ snapshot=$(holder 0 | jq -c --argjson bytes "$((1048576 - 1 - record_bytes))" --
 write_preview_retry_entry "$snapshot" "$ns" "$record" > boundary
 test "$(wc -l <calls)" = 3
 snapshot=$(jq -c '.binaryData={one:"YQ=="}' <<<"$snapshot")
+before_overflow_invocations="$(wc -l <kubectl-invocations)"
 if write_preview_retry_entry "$snapshot" "$ns" "$record" > blocked_binary 2>diagnostic_binary; then exit 1; fi
 test ! -s blocked_binary
 test "$(wc -l <calls)" = 3
+test "$(wc -l <kubectl-invocations)" = "$before_overflow_invocations"
 grep -F 'prospective stored values: 1048577 bytes' diagnostic_binary >/dev/null
 
 echo "Read-only preview proof retry capacity checks passed"

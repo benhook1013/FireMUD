@@ -30,6 +30,8 @@ module.exports = async function admitPrRuntimeRefresh({
   const fail = message => { throw new Error(message); };
   const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const isPositiveInteger = value => Number.isSafeInteger(value) && value > 0;
+  const isCanonicalId = value => typeof value === 'string' &&
+    isPositiveInteger(Number(value)) && String(Number(value)) === value;
   const isSafeBranchRef = value => {
     if (typeof value !== 'string' || value.length === 0 || value === '@' ||
         value.startsWith('/') || value.endsWith('/') || value.endsWith('.') ||
@@ -40,7 +42,18 @@ module.exports = async function admitPrRuntimeRefresh({
   const isNotFound = error => error?.status === 404 || error?.response?.status === 404;
   const transientIdentityRead = error => {
     const status = error?.status ?? error?.response?.status;
-    if ([408, 429, 500, 502, 503, 504].includes(status)) return {error};
+    if (status === 429) {
+      const headers = error?.response?.headers;
+      const retryAfter = isRecord(headers)
+        ? Object.entries(headers).filter(([name]) => name.toLowerCase() === 'retry-after') : [];
+      const value = retryAfter[0]?.[1];
+      const seconds = Number(value);
+      const delayMs = seconds * 1000;
+      if (retryAfter.length !== 1 || typeof value !== 'string' || String(seconds) !== value ||
+          seconds < 0 || !Number.isSafeInteger(delayMs)) throw error;
+      return {error, delayMs};
+    }
+    if ([408, 500, 502, 503, 504].includes(status)) return {error};
     throw error;
   };
   const dataOf = response => response && isRecord(response.data) ? response.data : null;
@@ -131,16 +144,18 @@ module.exports = async function admitPrRuntimeRefresh({
         mergeBase !== input.base_sha ? null : false;
     }
     if (mergeBase !== input.base_sha) return false;
+    let fresh;
+    try {
+      fresh = dataOf(await github.rest.pulls.get({...contextRepo, pull_number: pullNumber,
+        ...identityRequest(deadline)}));
+    } catch (error) {
+      if (isNotFound(error)) return false;
+      return transientIdentityRead(error);
+    }
+    if (!pullMatches(fresh)) return false;
+    if (fresh.mergeable === null || fresh.mergeable_state === 'unknown' || fresh.merge_commit_sha === null) return null;
+    if (fresh.merge_commit_sha !== reportedMerge) return false;
     if (Object.hasOwn(input, 'preview_only')) {
-      let fresh;
-      try {
-        fresh = dataOf(await github.rest.pulls.get({...contextRepo, pull_number: pullNumber,
-          ...identityRequest(deadline)}));
-      } catch (error) {
-        if (isNotFound(error)) return false;
-        return transientIdentityRead(error);
-      }
-      if (!pullMatches(fresh) || fresh.merge_commit_sha !== reportedMerge) return false;
       try {
         execFileSync('python3', [
           resolve(__dirname, '../../dev-tools/hosted/preview/preview-eligibility.py'), '--revalidate-deploy',
@@ -167,10 +182,12 @@ module.exports = async function admitPrRuntimeRefresh({
       if (typeof result === 'boolean') return result;
       if (result !== null && observation === 5) throw result.error;
       if (observation < 5) {
-        if (deadline !== undefined && now() + 2000 >= deadline) {
+        const delayMs = result?.delayMs ?? 2000;
+        if (result?.delayMs !== undefined) deadline ??= await admissionJobDeadline();
+        if (deadline !== undefined && delayMs >= deadline - now()) {
           throw new Error('Exact runtime comparison read deadline expired.');
         }
-        await sleep(2000);
+        await sleep(delayMs);
       }
     }
     throw new Error('Exact runtime comparison is still unavailable after bounded merge computation.');
@@ -332,7 +349,7 @@ module.exports = async function admitPrRuntimeRefresh({
           if (claim) {
             for (const run of completed) {
               if (Date.parse(run.created_at) >= Date.parse(claim.date) &&
-                  await receiverProvesClaim(run, claim) && await completedReceiverStillCurrent(run)) {
+                  await receiverClaimJobs(run, claim) && await completedReceiverStillCurrent(run)) {
                 activeRuns.push(run);
               }
             }
@@ -369,7 +386,7 @@ module.exports = async function admitPrRuntimeRefresh({
       // exact-base claim and its attempt-bound metadata can identify this receiver.
       const claim = await latestClaim();
       if (claim === null || Date.parse(latest.created_at) < Date.parse(claim.date) ||
-          !await receiverProvesClaim(latest, claim)) return false;
+          !await receiverClaimJobs(latest, claim)) return false;
       // The attempt can finish or change while its claim/marker is read.
       const afterClaim = dataOf(await github.rest.actions.getWorkflowRun({
         ...contextRepo, run_id: newestExact.id,
@@ -390,8 +407,6 @@ module.exports = async function admitPrRuntimeRefresh({
     `${JSON.stringify({...tuple, generation: String(generation), witness_sha256, owner_revision})}\n`;
   const tagger = {name: 'FireMUD Runtime Refresh', email: 'runtime-refresh@firemud.dev'};
   const isSha = value => typeof value === 'string' && value.length === 40 && shaPattern.test(value);
-  const isCanonicalId = value => typeof value === 'string' &&
-    isPositiveInteger(Number(value)) && String(Number(value)) === value;
   const unsent = {kind: 'unsent', description: 'Pre-dispatch refusal'};
   const dispatchRejection = {kind: 'rejected', description: 'Dispatch rejection'};
   const preSendUnavailable = {kind: 'pre-send-unavailable', description: 'Final identity read failure'};
@@ -593,10 +608,11 @@ module.exports = async function admitPrRuntimeRefresh({
         (Array.isArray(detail.value) && detail.value.every(value => typeof value === 'string' && !throttling.test(value)))));
   };
 
-  const receiverProvesClaim = async (run, claim) => {
+  const receiverClaimJobs = async (run, claim) => {
     if (!isSha(run.head_sha)) fail('Invalid terminal runtime receiver head.');
     let total;
     const jobIds = new Set();
+    const attemptJobs = [];
     let metadataJob;
     for (let page = 1; page <= inventoryPages; page++) {
       const jobs = dataOf(await github.rest.actions.listJobsForWorkflowRunAttempt({
@@ -615,6 +631,7 @@ module.exports = async function admitPrRuntimeRefresh({
           fail('Invalid runtime receiver job identity.');
         }
         jobIds.add(job.id);
+        attemptJobs.push(job);
         if (job.name !== 'Derive Runtime Image Metadata') continue;
         if (metadataJob) fail('Duplicate runtime receiver metadata job.');
         metadataJob = job;
@@ -637,7 +654,7 @@ module.exports = async function admitPrRuntimeRefresh({
       if (metadataJob.status !== 'completed' || marker.status !== 'completed' || marker.conclusion !== 'success') {
         fail('Unsuccessful runtime receiver claim marker.');
       }
-      return true;
+      return attemptJobs;
     }
 
     const suffix = marker.name.slice(markerPrefix.length);
@@ -656,7 +673,7 @@ module.exports = async function admitPrRuntimeRefresh({
     return false;
   };
 
-  const terminalReceiverProven = async claim => {
+  const terminalReceiver = async claim => {
     const runs = [];
     const ranges = [[Date.parse(claim.date) / 1000, Math.floor(Date.now() / 1000)]];
     // Search the entire observed claim interval, including its creation second.
@@ -675,21 +692,160 @@ module.exports = async function admitPrRuntimeRefresh({
     if (new Set(runs.map(run => run.id)).size !== runs.length) fail('Duplicate terminal runtime receiver run.');
     let receiver;
     for (const run of runs) {
-      if (!await receiverProvesClaim(run, claim)) continue;
+      const jobs = await receiverClaimJobs(run, claim);
+      if (!jobs) continue;
       if (receiver) fail('Multiple terminal runtime receivers for the same claim.');
-      receiver = run;
+      receiver = {run, jobs};
     }
-    if (!receiver) return false;
-
-    return completedReceiverStillCurrent(receiver);
+    return receiver && await completedReceiverStillCurrent(receiver.run) ? receiver : null;
   };
 
-  const completedReceiverStillCurrent = async receiver => {
-    const latest = dataOf(await github.rest.actions.getWorkflowRun({...contextRepo, run_id: receiver.id}));
+  const completedReceiverStillCurrent = async (receiver, deadline) => {
+    const latest = dataOf(await github.rest.actions.getWorkflowRun({
+      ...contextRepo, run_id: receiver.id, ...identityRequest(deadline),
+    }));
     return exactNativeTuple(latest) && latest.event === 'repository_dispatch' && latest.id === receiver.id &&
       latest.run_attempt === receiver.run_attempt && latest.head_sha === receiver.head_sha &&
       latest.created_at === receiver.created_at && latest.status === 'completed' &&
-      latest.conclusion === receiver.conclusion;
+      latest.conclusion === receiver.conclusion &&
+      (deadline === undefined || sameRunAttemptIdentity(receiver, latest));
+  };
+
+  const expiredUploadCanBeRebuilt = async ({run, jobs}, deadline) => {
+    const producerName = /^PR Full-Stack Smoke \(runtime-required=(?:true|false)\)$/;
+    const producers = jobs.filter(job => producerName.test(job.name));
+    const [producer] = producers;
+    if (producers.length !== 1 || producer.status !== 'completed' || producer.conclusion !== 'success' ||
+        !['Build Runtime Images', expectedTitle].includes(producer.workflow_name) || !Array.isArray(producer.steps)) return false;
+    const successfulStep = (job, name) => {
+      const steps = job.steps.filter(step => step?.name === name);
+      return steps.length === 1 && steps[0].status === 'completed' && steps[0].conclusion === 'success' ? steps[0] : null;
+    };
+    const diagnostic = producer.steps.filter(step =>
+      step?.name === 'Known canonical transition PLAY failure with successful authenticated cleanup');
+    const upload = successfulStep(producer, 'Upload preview image artifact');
+    if (diagnostic.length !== 1 || diagnostic[0].status !== 'completed' || diagnostic[0].conclusion !== 'skipped' || !upload ||
+        producer.steps.some(step => step?.status !== 'completed' || !['success', 'skipped'].includes(step.conclusion)) ||
+        producer.name.endsWith('=true)') && !['Run credential-free full-stack smoke', 'Stop smoke stack',
+          'Require successful runtime smoke and authenticated cleanup'].every(name => successfulStep(producer, name))) return false;
+    const timestamp = value => {
+      if (!validChronology(value)) return NaN;
+      const time = Date.parse(value);
+      return secondsUtc(time) === value.replace(/\.\d+Z$/, 'Z') ? time : NaN;
+    };
+    const [runCreated, jobStart, uploadStart, uploadEnd, jobEnd] =
+      [run.created_at, producer.started_at, upload.started_at, upload.completed_at, producer.completed_at].map(timestamp);
+    if (![runCreated, jobStart, uploadStart, uploadEnd, jobEnd].every(Number.isFinite) ||
+        runCreated > jobStart || jobStart > uploadStart || uploadStart > uploadEnd || uploadEnd > jobEnd) return false;
+
+    const request = fields => ({...contextRepo, ...fields, ...identityRequest(deadline)});
+    const completeRows = (data, key) => Array.isArray(data?.[key]) && data[key].length <= pageSize &&
+      data.total_count === data[key].length && data[key].every(row => isPositiveInteger(row?.id)) &&
+      new Set(data[key].map(row => row.id)).size === data[key].length;
+    const artifactName = `pr-runtime-images-pr-merge-${input.merge_sha}-attempt-${run.run_attempt}`;
+    const artifacts = dataOf(await github.rest.actions.listWorkflowRunArtifacts(request({
+      run_id: run.id, name: artifactName, per_page: pageSize, page: 1,
+    })));
+    if (!completeRows(artifacts, 'artifacts') || artifacts.total_count !== 1) return false;
+    const [artifact] = artifacts.artifacts;
+    const artifactTime = timestamp(artifact?.created_at);
+    if (!isPositiveInteger(artifact?.id) || artifact.name !== artifactName || artifact.expired !== true ||
+        artifact.workflow_run?.id !== run.id || artifact.workflow_run.head_sha !== run.head_sha ||
+        !/^sha256:[0-9a-f]{64}$/.test(artifact.digest ?? '') || !Number.isFinite(artifactTime) ||
+        artifactTime < Math.floor(uploadStart / 1000) * 1000 || artifactTime > Math.floor(uploadEnd / 1000) * 1000 + 999) return false;
+    const nativeAttempt = dataOf(await github.rest.actions.getWorkflowRunAttempt(request({
+      run_id: run.id, attempt_number: run.run_attempt,
+    })));
+    const [attemptCreated, attemptStart, attemptEnd] =
+      [nativeAttempt?.created_at, nativeAttempt?.run_started_at, nativeAttempt?.updated_at].map(timestamp);
+    if (!nativeAttempt || !sameRunAttemptIdentity(run, {...nativeAttempt, created_at: run.created_at}) ||
+        !['Build Runtime Images', expectedTitle].includes(nativeAttempt.name) ||
+        nativeAttempt.status !== 'completed' || nativeAttempt.conclusion !== 'success' ||
+        ![attemptCreated, attemptStart, attemptEnd].every(Number.isFinite) ||
+        attemptCreated < runCreated || attemptCreated > attemptEnd || attemptStart < runCreated || attemptStart > attemptEnd ||
+        jobStart < Math.floor(attemptStart / 1000) * 1000 || jobEnd > Math.floor(attemptEnd / 1000) * 1000 + 999) return false;
+
+    const publisherName = 'Publish PR Runtime Images';
+    const publisherFile = 'publish-pr-runtime-images.yml';
+    const publisherPath = `.github/workflows/${publisherFile}`;
+    const owner = dataOf(await github.rest.actions.getWorkflow(request({workflow_id: publisherFile})));
+    if (!isPositiveInteger(owner?.id) || owner.path !== publisherPath || owner.name !== publisherName) return false;
+    const dispatchTitle = `${publisherName} source-run-${run.id}`;
+    const callbackTitle = `${publisherName} ${run.display_title}`;
+    const callbackSource = `${callbackTitle} source-run-${run.id}`;
+    const suffix = ` attempt-${run.run_attempt}`;
+    const readPublisher = async () => {
+      // A publisher can accept a handoff before the runtime artifact is uploaded.
+      const listing = dataOf(await github.rest.actions.listWorkflowRuns(request({
+        workflow_id: owner.id, created: `${run.created_at}..*`, per_page: pageSize, page: 1,
+      })));
+      if (!completeRows(listing, 'workflow_runs')) return null;
+      const possible = listing.workflow_runs.filter(candidate =>
+        [dispatchTitle, callbackTitle, callbackSource, dispatchTitle + suffix, callbackSource + suffix].includes(candidate?.display_title));
+      return possible.length === 1 ? possible[0] : null;
+    };
+    const publisher = await readPublisher();
+    if (!isPositiveInteger(publisher?.id) || publisher.workflow_id !== owner.id || publisher.run_attempt !== 1 ||
+        publisher.head_branch !== defaultBranch || !isSha(publisher.head_sha) || timestamp(publisher.created_at) < artifactTime ||
+        !Number.isFinite(timestamp(publisher.created_at)) || publisher.status !== 'completed' || publisher.conclusion !== 'failure' ||
+        ![publisherPath, `${publisherPath}@${defaultBranch}`, `${publisherPath}@refs/heads/${defaultBranch}`].includes(publisher.path) ||
+        (publisher.event === 'repository_dispatch' ? publisher.display_title !== dispatchTitle + suffix :
+          publisher.event !== 'workflow_run' || publisher.display_title !== callbackSource + suffix)) return false;
+    const samePublisher = other => other && [publisherName, publisher.display_title].includes(other.name) &&
+      other.repository?.full_name === fullName && other.head_repository?.full_name === fullName &&
+      ['id', 'workflow_id', 'run_attempt', 'path', 'display_title', 'event', 'head_branch',
+        'head_sha', 'created_at', 'status', 'conclusion'].every(field => other[field] === publisher[field]);
+    if (!samePublisher(publisher)) return false;
+    const evidence = dataOf(await github.rest.actions.listJobsForWorkflowRunAttempt(request({
+      run_id: publisher.id, attempt_number: publisher.run_attempt, per_page: pageSize, page: 1,
+    })));
+    if (!completeRows(evidence, 'jobs')) return false;
+    const exactJob = name => {
+      const matching = evidence.jobs.filter(job => job?.name === name);
+      const [job] = matching;
+      return matching.length === 1 && isPositiveInteger(job.id) && job.run_id === publisher.id &&
+        (!Object.hasOwn(job, 'run_attempt') || job.run_attempt === publisher.run_attempt) &&
+        job.head_sha === publisher.head_sha && job.status === 'completed' ? job : null;
+    };
+    const fixed = exactJob('Publish Fixed PR Merge Image Tags');
+    if (!Array.isArray(fixed?.steps)) return false;
+    const neverStarted = step => {
+      if (step?.status !== 'completed' || step.conclusion !== 'skipped' ||
+          Object.hasOwn(step, 'started_at') !== Object.hasOwn(step, 'completed_at')) return false;
+      if (step.started_at == null || step.completed_at == null) {
+        return step.started_at === step.completed_at && step.started_at == null;
+      }
+      // GitHub can give an unexecuted conditional step the same start and end instant.
+      const started = timestamp(step.started_at);
+      return Number.isFinite(started) && started >= timestamp(publisher.created_at) &&
+        started === timestamp(step.completed_at);
+    };
+    if (fixed.conclusion === 'skipped') {
+      if (!fixed.steps.every(neverStarted)) return false;
+      const resolver = exactJob('Resolve Exact Runtime Publication Source');
+      if (resolver?.conclusion !== 'failure' || !Array.isArray(resolver.steps) ||
+          !successfulStep(resolver, 'Resolve successful exact source run')) return false;
+      const markers = resolver.steps.filter(step => step?.name?.startsWith('Exact runtime artifact expired'));
+      if (markers.length !== 1 || markers[0].status !== 'completed' || markers[0].conclusion !== 'failure' ||
+          markers[0].name !== `Exact runtime artifact expired source-${run.id}-${run.run_attempt} artifact-${artifact.id} ${artifact.digest}`) return false;
+    } else {
+      if (fixed.conclusion !== 'failure') return false;
+      const exactStep = name => {
+        const matching = fixed.steps.filter(step => step?.name === name);
+        return matching.length === 1 ? matching[0] : null;
+      };
+      const validation = exactStep('Validate exact PR source and artifact before registry login');
+      const login = exactStep('Login to GHCR');
+      const write = exactStep('Publish fixed PR image tags');
+      if (validation?.status !== 'completed' || validation.conclusion !== 'failure' ||
+          !neverStarted(login) || !neverStarted(write) ||
+          fixed.steps.indexOf(validation) >= fixed.steps.indexOf(login) ||
+          fixed.steps.indexOf(login) >= fixed.steps.indexOf(write) || fixed.steps.some(step =>
+        step?.name?.startsWith('PR runtime publication receipt') && !neverStarted(step))) return false;
+    }
+    if (!samePublisher(await readPublisher())) return false;
+    return samePublisher(dataOf(await github.rest.actions.getWorkflowRun(request({run_id: publisher.id})))) &&
+      await completedReceiverStillCurrent(run, deadline);
   };
 
   // Preserve observed run identities for the later dispatch visibility check.
@@ -713,20 +869,34 @@ module.exports = async function admitPrRuntimeRefresh({
   let witness;
   try {
     const prior = await latestClaim();
+    let jobDeadline;
     if (prior) {
       const provenPreSendOutcome = await ownerReceiptProven(prior, unsent) ||
         await ownerReceiptProven(prior, dispatchRejection) ||
         await ownerReceiptProven(prior, preSendUnavailable);
-      if (!provenPreSendOutcome && !await terminalReceiverProven(prior)) {
+      const receiver = provenPreSendOutcome ? null : await terminalReceiver(prior);
+      if (!provenPreSendOutcome && !receiver) {
         core.info('Runtime refresh claim has no proven terminal receiver or trusted owner outcome; no dispatch.');
         return 'claim-held';
+      }
+      if (receiver?.run.conclusion === 'success') {
+        jobDeadline = await admissionJobDeadline();
+        const proofDeadline = jobDeadline - minimumClaimBudgetMs;
+        if (now() >= proofDeadline || !await expiredUploadCanBeRebuilt(receiver, proofDeadline)) {
+          core.info('The exact runtime producer already succeeded. Retaining its claim without proven pre-write expiry.');
+          return 'already-complete';
+        }
+        if (!await currentIdentity(proofDeadline) || !await completedReceiverStillCurrent(receiver.run, proofDeadline)) {
+          core.info('Runtime refresh tuple or producer changed during expiry verification; no dispatch.');
+          return 'obsolete';
+        }
       }
       if (provenPreSendOutcome && !await currentIdentity()) {
         core.info('Runtime refresh tuple changed during owner outcome verification; no dispatch.');
         return 'obsolete';
       }
     }
-    const jobDeadline = await admissionJobDeadline();
+    jobDeadline ??= await admissionJobDeadline();
     if (jobDeadline - now() < minimumClaimBudgetMs) {
       core.info('Insufficient admission job time remains to claim and record a pre-send outcome; no dispatch.');
       return 'admission-budget-exhausted';

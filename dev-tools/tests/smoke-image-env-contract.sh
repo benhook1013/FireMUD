@@ -127,7 +127,10 @@ docker() {
             [[ "$protected_options_match" == true && $# -eq 3 && "$2" == -d && "$3" == --remove-orphans &&
               -f "$config_marker" && "$(<"$config_marker")" == "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" ]] || return 94
             printf '%s\n' up >>"$startup_marker"
-            [[ "${SMOKE_TEST_PROTECTED_DRIFT:-}" != retry ]] || return 95
+            if [[ "${SMOKE_TEST_PROTECTED_DRIFT:-}" == retry ]]; then
+              touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
+              return 95
+            fi
           fi
         fi
         if [[ "$operation" == up ]]; then
@@ -470,7 +473,7 @@ run_protected_digest_regressions() {
   # starting containers or resolving any of the synthetic registry digests.
   if ! (
     while IFS= read -r image_ref; do
-      export "$image_ref"
+      export "${image_ref:?}"
     done < <(jq -r 'to_entries[] |
       "SMOKE_IMAGE_REF_" + (.key | ascii_upcase | gsub("-"; "_")) +
       "=ghcr.io/benhook1013/" + .key + "@" + .value' <<<"$digest_map")
@@ -494,11 +497,12 @@ run_protected_digest_regressions() {
   [[ -s "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-pinned.up" ]]
   for drift in image build retry; do
     FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
-      SMOKE_TEST_PROTECTED_DRIFT="$drift" SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS=0 \
+      SMOKE_TEST_PROTECTED_DRIFT="$drift" SMOKE_COMPOSE_UP_ATTEMPTS=2 SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS=0 \
       run_diagnostic_smoke_case "digest-$drift" false 0 false 1
     grep -Fq 'Effective smoke Compose does not select the fixed digest without a build for spring-cloud-gateway' "$ERR_FILE"
     if [[ "$drift" == retry ]]; then
       [[ "$(<"$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.up")" == up ]]
+      [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.resources" ]]
     else
       [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.up" ]]
     fi

@@ -37,7 +37,7 @@ grep -Fq 'current.base?.sha === baseSha' "$workflow"
 grep -Fq 'run?.display_title === expectedTitle' "$workflow"
 grep -Fq 'comment.user?.login === "github-actions[bot]"' "$workflow"
 grep -Fq 'if (comment.id === existing?.id) continue;' "$workflow"
-grep -Fq 'Source: base ${baseRef}@${baseSha}, head ${headSha}' "$workflow"
+grep -Fq "Source: base \${baseRef}@\${baseSha}, head \${headSha}" "$workflow"
 
 if grep -Fq 'listWorkflowRunsForRepo' "$workflow"; then
   echo "static analysis summary must query the CodeQL workflow directly" >&2
@@ -736,11 +736,57 @@ async function assertProducerSelectionRace() {
     jobRequests.length = 0;
   }
 }
+async function assertSharedJobInventoryBudget() {
+  const assert = require("node:assert/strict");
+  const savedPaginate = github.paginate;
+  const savedRequest = github.request;
+  const start = calls.updated.length;
+  let syntheticInventories = 0;
+  const initialRealInventories = jobRequests.length;
+  currentHeadSha = headSha; currentBaseSha = baseSha;
+  currentBaseRef = "develop"; pullRequestReads = 0;
+  existingBody = "### Static Analysis Summary\nold";
+  Object.assign(context.payload.workflow_run, {
+    name: "CodeQL Analysis", path: ".github/workflows/codeql.yml", head_sha: headSha,
+    display_title: `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`,
+    head_repository: {id: 123}, head_branch: "feature", pull_requests: [{number: 42}],
+  });
+  github.paginate = async (method, input) => {
+    const rows = await savedPaginate(method, input);
+    if (method !== codeqlListWorkflowRuns) return rows;
+    if (input.workflow_id === "codeql.yml") return rows.filter(row => row.id === 200);
+    const substantive = rows.find(row => row.id === 300);
+    assert(substantive);
+    const laterMetadata = Array.from({length: 30}, (_, offset) => ({
+      ...substantive, id: 8000 + offset, created_at: "2026-09-25T00:00:00Z",
+      status: "completed", conclusion: "skipped",
+    }));
+    return rememberWorkflowRuns([substantive, ...laterMetadata]);
+  };
+  github.request = async (route, input) => {
+    if (input.run_id < 8000) return savedRequest(route, input);
+    syntheticInventories += 1;
+    return {data: {total_count: 1, jobs: [{
+      id: input.run_id * 10, run_id: input.run_id, run_attempt: input.attempt_number,
+      head_sha: headSha, name: "PR Metadata Edit (License Gate)", status: "completed", conclusion: "skipped",
+    }]}};
+  };
+  try {
+    await run(github, context, core);
+    assert.equal(jobRequests.length - initialRealInventories, 1);
+    assert.equal(syntheticInventories, 23, "both selections share the callback budget");
+    assert(calls.updated.slice(start).some(row => row.body.includes("License gate: \`unavailable\`")));
+  } finally {
+    github.paginate = savedPaginate;
+    github.request = savedRequest;
+  }
+}
+
 async function assertFinalProducerRead() {
   const originalPaginate = github.paginate;
   const originalRequest = github.request;
   const originalGetRun = github.rest.actions.getWorkflowRun;
-  for (const change of ["codeql-attempt", "license-outcome", "stable"]) {
+  for (const change of ["codeql-attempt", "license-outcome", "superseding-codeql", "stable"]) {
     currentHeadSha = headSha; currentBaseSha = baseSha;
     currentBaseRef = "develop"; pullRequestReads = 0;
     let licenseJobReads = 0;
@@ -751,7 +797,12 @@ async function assertFinalProducerRead() {
         return rows.map(row => ({...row, status: "completed", conclusion: "success"}));
       }
       if (method !== codeqlListWorkflowRuns) return rows;
-      return rows.filter(row => row.id === (input.workflow_id === "codeql.yml" ? 200 : 300));
+      const selected = rows.filter(row => row.id === (input.workflow_id === "codeql.yml" ? 200 : 300));
+      if (change !== "superseding-codeql" || input.workflow_id !== "codeql.yml" || !directReads.includes(300)) {
+        return selected;
+      }
+      return rememberWorkflowRuns([...selected, {...selected[0], id: 999, created_at: "2026-09-24T00:00:00Z",
+        status: "in_progress", conclusion: null}]);
     };
     github.request = async (route, input) => {
       const result = await originalRequest(route, input);
@@ -760,7 +811,7 @@ async function assertFinalProducerRead() {
     };
     github.rest.actions.getWorkflowRun = async (input) => {
       const result = await originalGetRun(input);
-      if (licenseJobReads !== 2) throw new Error("direct read preceded the final producer selections");
+      if (licenseJobReads !== 1) throw new Error("direct read must precede the final producer selections");
       const {run_id: id} = input;
       directReads.push(id);
       if (change === "codeql-attempt" && id === 200) return {data: {...result.data, run_attempt: 2}};
@@ -787,6 +838,9 @@ async function assertFinalProducerRead() {
       const changedId = change === "codeql-attempt" ? 200 : 300;
       if (!directReads.includes(changedId) || mutationsChanged(before)) {
         throw new Error("changed producer attempt or outcome must preserve the existing summary");
+      }
+      if (change === "superseding-codeql" && !jobRequests.some(({run_id}) => run_id === 999)) {
+        throw new Error("a newer CodeQL run was not checked after the final License attempt read");
       }
     }
   }
@@ -1208,6 +1262,7 @@ run(github, context, core).then(async () => {
                  await assertCompletionOrders();
                 await assertAttemptEvidencePinnedWhenLiveHeadAdvances();
                 await assertProducerSelectionRace();
+                await assertSharedJobInventoryBudget();
                 await assertFinalProducerRead();
                 await assertLicenseSetupFailureClassification();
                 await assertCodeqlSetupFailureClassification();

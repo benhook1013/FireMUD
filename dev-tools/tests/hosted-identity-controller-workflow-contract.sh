@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2030,SC2031 # PATH overrides are deliberately confined to fixture subprocesses.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -41,6 +42,16 @@ runner_label_validator="$ROOT_DIR/dev-tools/tests/preview_runner_labels.py"
 
 python3 "$runner_label_validator" --self-test
 python3 "$runner_label_validator" "$trusted" "$preview_reconciler" "$janitor"
+python3 - "$ROOT_DIR/dev-tools/hosted/preview/revalidate-preview-source-binding.sh" <<'PY_SOURCE_FENCE'
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1]).read_text(encoding="utf-8")
+comparison = source.index('merge_commit_json="$(gh api')
+attempt_fence = source.index('require_current_run_attempt "$6" "$7"')
+assert comparison < attempt_fence
+assert 'timeout 15s bash "${BASH_SOURCE[0]}"' not in source
+PY_SOURCE_FENCE
 python3 - "$preview_reconciler" "$janitor" <<'PY'
 import sys
 from pathlib import Path
@@ -1476,7 +1487,24 @@ assert "${#published_digests[@]}" in digest_selector_run
 assert 'echo "digest=' in digest_selector_run
 assert "github.event_name != 'pull_request'" in trusted_build["if"]
 matrix_entries = trusted_build["strategy"]["matrix"]["service"]
-assert "hosted-environment-identity-controller" not in matrix_entries
+assert matrix_entries == (
+    "${{ fromJSON(needs.select-protected-runtime-digests.outputs.missing_services) }}"
+)
+runtime_registry_path = (
+    Path(sys.argv[9]).resolve().parents[2]
+    / "dev-tools/hosted/shared/protected-runtime-image-registry.sh"
+)
+runtime_registry = runtime_registry_path.read_text(encoding="utf-8")
+runtime_services_match = re.search(
+    r"^services=\(\n(?P<services>(?:\s+[a-z0-9-]+\n)+)\)$",
+    runtime_registry,
+    re.MULTILINE,
+)
+assert runtime_services_match, "trusted runtime selector service list is not parseable"
+runtime_services = [
+    line.strip() for line in runtime_services_match.group("services").splitlines()
+]
+assert "hosted-environment-identity-controller" not in runtime_services
 controller_build_job = runtime_jobs["build-hosted-identity-controller"]
 assert controller_build_job["needs"] == ["image-meta", "build-base-image"]
 assert controller_build_job["timeout-minutes"] == 25
@@ -1743,6 +1771,9 @@ assert 'case "$exposure_mode" in' in target_script
 assert 'private|public) ;;' in target_script
 assert 'Private bridge proof requires hosted-controller identity.' in target_script
 assert '"${{ steps.certificate-identity.outputs.mode }}"' in target_script
+validation_start = target_script.index('python3 ./dev-tools/hosted/preview/validate-preview-artifact.py')
+validation_end = target_script.index('proof_retry_namespace_uid=', validation_start)
+assert '"$SOURCE_RUN_ATTEMPT"' in target_script[validation_start:validation_end]
 assert target_script.count('download_source_artifact "$ARTIFACT_ID" "$ARTIFACT_KIND"') == 1
 assert target_script.count('metadata_event="$(jq -r') == 1
 workflow_run_start = target_script.index('if [[ "$EVENT_NAME" == workflow_run ]]; then')
@@ -2327,6 +2358,12 @@ assert apply_lines[dry_run_line + 2] == '"$PR_NUMBER" "$EXPECTED_HEAD_SHA"'
 assert actual_apply_line == dry_run_line + 3
 assert apply_run.count(source_binding_helper) == 2
 assert '"before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in apply_run
+final_source_check = apply_run.index(
+    '"before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"'
+)
+final_source_binding = apply_run.rfind(source_binding_helper, 0, actual_apply_position)
+assert final_source_binding < final_source_check < actual_apply_position
+assert apply_run[final_source_binding:actual_apply_position].count(source_binding_helper) == 1
 for fence_name in (
     "Revalidate exact PR source binding before privileged mutations",
     "Revalidate exact PR source binding before capacity reclaim",
@@ -2357,6 +2394,7 @@ deploy_failure = next(
 )
 assert deploy_failure["if"] == (
     "${{ !cancelled() && failure() && "
+    "steps.recheck-proof-retry.outcome != 'failure' && "
     "steps.recheck-proof-retry.outputs.proceed != 'false' && "
     "(steps.allocate-capacity.outputs.allocation_status != 'unavailable' || "
     "steps.publish-capacity-unavailable.outcome == 'failure') }}"
@@ -5591,8 +5629,8 @@ fi
 if [[ "$1" == api && "$2" == repos/example/FireMUD/git/ref/heads/develop ]]; then
   branch_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
   if [[ "${TEST_APPLY_SCENARIO:?}" == wrong-base ]] ||
-    { [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-source-read ]] &&
-      grep -Fxq 'source-attempt-1' "${TEST_APPLY_LOG:?}"; }; then
+    { [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-comparison && -f "${TEST_GH_COUNT:?}" ]] &&
+      (( $(<"$TEST_GH_COUNT") >= 2 )); }; then
     branch_sha=dddddddddddddddddddddddddddddddddddddddd
   fi
   jq -nc --arg sha "$branch_sha" '{ref:"refs/heads/develop",object:{sha:$sha}}'
@@ -5619,6 +5657,9 @@ fi
 count=$((count + 1))
 printf '%s\n' "$count" >"$TEST_GH_COUNT"
 printf 'gh-%s\n' "$count" >>"${TEST_APPLY_LOG:?}"
+if [[ "${TEST_APPLY_SCENARIO:?}" == source-reran-before-apply && $count -ge 4 ]]; then
+  printf '2\n' >"${TEST_SOURCE_ATTEMPT_FILE:?}"
+fi
 
 state=open
 head_sha="${TEST_EXPECTED_HEAD:?}"
@@ -5626,7 +5667,7 @@ repository_name=example/FireMUD
 base_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
 merge_sha="${TEST_EXPECTED_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}"
 case "${TEST_APPLY_SCENARIO:?}" in
-  success|source-reran|base-advanced-during-source-read)
+  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison)
     ;;
   closed-first)
     state=closed
@@ -5704,11 +5745,13 @@ run_apply_fixture() {
   local expected_error="${3:-}"
   local apply_log="$TEMP_DIR/apply-${scenario}.log"
   local gh_count="$TEMP_DIR/apply-${scenario}.gh-count"
+  local source_attempt_file="$TEMP_DIR/apply-${scenario}.source-attempt"
   local apply_error="$TEMP_DIR/apply-${scenario}.error"
   local head_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   local status
 
   : >"$apply_log"
+  printf '1\n' >"$source_attempt_file"
   set +e
   (
     cd "$ROOT_DIR"
@@ -5731,6 +5774,7 @@ run_apply_fixture() {
       TEST_EXPECTED_HEAD="$head_sha" \
       TEST_GH_COUNT="$gh_count" \
       TEST_APPLY_LOG="$apply_log" \
+      TEST_SOURCE_ATTEMPT_FILE="$source_attempt_file" \
       bash "$apply_runtime_step"
   ) >"$TEMP_DIR/apply-${scenario}.output" 2>"$apply_error"
   status=$?
@@ -5781,11 +5825,14 @@ run_apply_fixture wrong-merge \
 run_apply_fixture source-reran \
   "gh-1 gh-2 dry-run gh-3 gh-4 source-attempt-2" \
   "Preview source attempt changed"
-run_apply_fixture base-advanced-during-source-read \
-  "gh-1 gh-2 dry-run gh-3 gh-4 source-attempt-1 gh-5" \
+run_apply_fixture base-advanced-during-final-comparison \
+  "gh-1 gh-2 dry-run gh-3 gh-4" \
   "Preview source binding changed"
+run_apply_fixture source-reran-before-apply \
+  "gh-1 gh-2 dry-run gh-3 gh-4 source-attempt-2" \
+  "Preview source attempt changed"
 run_apply_fixture success \
-  "gh-1 gh-2 dry-run gh-3 gh-4 source-attempt-1 gh-5 apply deployed-tuple"
+  "gh-1 gh-2 dry-run gh-3 gh-4 source-attempt-1 apply deployed-tuple"
 
 # The old source attempt was current before DELETE. The mocked wait completion
 # advances GitHub's native attempt while the PR tuple stays identical.

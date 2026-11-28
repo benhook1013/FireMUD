@@ -195,7 +195,7 @@ def format_run(run):
         raise SystemExit(1)
     if created > datetime.now(timezone.utc):
         raise SystemExit(1)
-    return (
+    line = (
         "found\t{}\t{}\t{}\t{}\t{}\t{}".format(
             run_id,
             run["status"],
@@ -205,6 +205,12 @@ def format_run(run):
             created_at,
         )
     )
+    if wait_mode == "pull-request":
+        attempt = run.get("run_attempt")
+        if type(attempt) is not int or attempt < 1:
+            raise SystemExit(1)
+        line += f"\t{attempt}"
+    return line
 
 # The branch fallback retains its one-page rule. PR receipt verification
 # walks the complete matching inventory within the overall time budget.
@@ -297,8 +303,8 @@ import json
 import re
 import sys
 
-wait_mode, image_tag, merge_sha, base_sha, head_sha, source_run_id, source_event = sys.argv[1:8]
-if not re.fullmatch(r"[1-9][0-9]*", source_run_id):
+wait_mode, image_tag, merge_sha, base_sha, head_sha, source_run_id, source_event, source_attempt = sys.argv[1:9]
+if any(not re.fullmatch(r"[1-9][0-9]*", value) for value in (source_run_id, source_attempt)):
     raise SystemExit(1)
 if source_event not in {"pull_request", "repository_dispatch"}:
     raise SystemExit(1)
@@ -319,10 +325,17 @@ workflow_runs = [
 ]
 if any(not isinstance(run, dict) for run in workflow_runs):
     raise SystemExit(1)
+matching_runs = []
 if wait_mode == "pull-request":
-    matching_runs = []
+    run_token = f"source-run-{source_run_id}"
+    attempt_token = f"attempt-{source_attempt}"
+    explicit_title = f"Publish PR Runtime Images {run_token}"
+    legacy_native_suffix = [] if source_event == "pull_request" else [run_token]
     for run in workflow_runs:
-        tokens = run.get("display_title", "").split()
+        title = run.get("display_title")
+        if not isinstance(title, str):
+            continue
+        tokens = title.split()
         tuple_matches = (
             tokens[:8] == [
                 "Publish", "PR", "Runtime", "Images", "Build", "Runtime", "Images",
@@ -336,26 +349,31 @@ if wait_mode == "pull-request":
             and tokens[12] == "mode-required"
         )
         if run.get("event") == "repository_dispatch":
-            if run.get("display_title") == f"Publish PR Runtime Images source-run-{source_run_id}":
-                matching_runs.append(run)
-        elif run.get("event") == "workflow_run" and tuple_matches and (
-            (source_event == "pull_request" and len(tokens) == 13)
-            or (source_event == "repository_dispatch" and tokens[13:] == [f"source-run-{source_run_id}"])
-        ):
-            matching_runs.append(run)
-else:
-    matching_runs = []
-selectors = sys.argv[8:]
+            exact = title == f"{explicit_title} {attempt_token}"
+            if exact or title == explicit_title:
+                matching_runs.append((run, exact))
+        elif run.get("event") == "workflow_run" and tuple_matches:
+            exact = tokens[13:] == [run_token, attempt_token]
+            if exact or tokens[13:] == legacy_native_suffix:
+                matching_runs.append((run, exact))
+selectors = sys.argv[9:]
 all_statuses = selectors[-1:] == ["all-statuses"]
 all_candidates = all_statuses or selectors[-1:] == ["all"]
 if all_candidates:
     selectors.pop()
-polling = selectors == ["poll"]
+poll_exact = selectors == ["poll-exact"]
+polling = poll_exact or selectors == ["poll"]
+if poll_exact:
+    matching_runs = [(run, exact) for run, exact in matching_runs if exact]
 if selectors and not polling:
-    event, title = selectors
-    matching_runs = [run for run in matching_runs if run.get("event") == event
-                     and run.get("display_title") == title
-                     and (all_statuses or (run.get("status") == "completed" and run.get("conclusion") == "success"))]
+    event, historic_title, attempt_title = selectors
+    matching_runs = [
+        (run, exact)
+        for run, exact in matching_runs
+        if run.get("event") == event and run.get("display_title") in (historic_title, attempt_title)
+        and (run.get("status") == "completed" and run.get("conclusion") == "success"
+             or all_statuses and (exact or run.get("status") != "completed"))
+    ]
 if not matching_runs:
     print("missing")
     raise SystemExit(0)
@@ -368,9 +386,10 @@ def poll_priority(run):
     return 2 if run.get("conclusion") == "success" else 0
 
 ranked = sorted(matching_runs,
-                key=lambda run: (poll_priority(run) if polling else 0, run.get("created_at", "")),
+                key=lambda entry: (poll_priority(entry[0]) if polling else 0,
+                                   entry[1], entry[0].get("created_at", "")),
                 reverse=True)
-for run in ranked if all_candidates else ranked[:1]:
+for run, _ in ranked if all_candidates else ranked[:1]:
     print(
         "found\t{}\t{}\t{}\t{}".format(
             run.get("id", ""),
@@ -528,22 +547,22 @@ confirm_publication_source_attempt() {
     [[ "$(jq -c '{workflow_runs:[.]}' <<<"$latest" | read_run_state)" == "$source_state" ]]
 }
 
-# PR callbacks bind the immutable source tuple. Typed native and explicit
-# publishers bind the exact source run ID as well as the tuple. Every path
-# needs a positive publication step in the exact current attempt.
+# The current publisher title binds the producer run and attempt. Historic
+# titles still need the same exact attempt receipt and positive job step.
 use_completed_duplicate_publication() {
   local state older_id older_created source_event inventory upper publisher_lines publisher_id publisher_status publisher_conclusion
   local source_state="$1" lookup_deadline="$2"
   local proof_origin="${3:-alternate}"
   local observed_inventory="${4:-}"
   local observed_event="${5:-}"
-  local source source_attempt source_title source_branch callback_branch publisher_event expected_title
+  local source source_attempt source_title source_branch callback_branch publisher_event historic_title attempt_title
+  local publisher_title
   local run attempt jobs latest publisher_path publisher_branch default_branch repository_info
   local source_workflow source_workflow_id source_pr producer_artifact publisher_artifact expected_receipt artifact_status
   local -a publisher_events=(workflow_run repository_dispatch)
   local pending_handoff=false publisher_seen=false publisher_selector=all
   [[ "$proof_origin" != "handoff" ]] || publisher_selector=all-statuses
-  IFS=$'\t' read -r state older_id _ _ _ source_event older_created <<<"$source_state"
+  IFS=$'\t' read -r state older_id _ _ _ source_event older_created _ <<<"$source_state"
   [[ "$state" == "found" ]] || return 1
   source="$(fetch_alternate_run_metadata "$lookup_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${older_id}")" || {
     if [[ "$proof_origin" == "handoff" ]]; then return 2; fi
@@ -594,10 +613,12 @@ use_completed_duplicate_publication() {
     event_deadline=$((SECONDS + event_share))
     (( event_deadline <= lookup_deadline )) || event_deadline="$lookup_deadline"
     if [[ "$publisher_event" == "workflow_run" ]]; then
-      expected_title="Publish PR Runtime Images ${source_title}"
-      [[ "$source_event" != "repository_dispatch" ]] || expected_title+=" source-run-${older_id}"
+      historic_title="Publish PR Runtime Images ${source_title}"
+      attempt_title="${historic_title} source-run-${older_id} attempt-${source_attempt}"
+      [[ "$source_event" != "repository_dispatch" ]] || historic_title+=" source-run-${older_id}"
     else
-      expected_title="Publish PR Runtime Images source-run-${older_id}"
+      historic_title="Publish PR Runtime Images source-run-${older_id}"
+      attempt_title="${historic_title} attempt-${source_attempt}"
     fi
     if [[ -n "$observed_inventory" ]]; then
       inventory="$observed_inventory"
@@ -608,7 +629,8 @@ use_completed_duplicate_publication() {
         continue
       fi
     fi
-    if ! publisher_lines="$(read_publisher_state "$older_id" "$source_event" "$publisher_event" "$expected_title" "$publisher_selector" <<<"$inventory")"; then
+    if ! publisher_lines="$(read_publisher_state "$older_id" "$source_event" "$source_attempt" \
+      "$publisher_event" "$historic_title" "$attempt_title" "$publisher_selector" <<<"$inventory")"; then
       [[ "$proof_origin" != "handoff" ]] || pending_handoff=true
       continue
     fi
@@ -616,6 +638,8 @@ use_completed_duplicate_publication() {
       continue
     fi
     publisher_seen=true
+    local publisher_candidates_left candidate_share candidate_deadline
+    publisher_candidates_left="$(grep -Ec $'^found\t[1-9][0-9]*\tcompleted\tsuccess\t' <<<"$publisher_lines" || true)"
     while IFS=$'\t' read -r state publisher_id publisher_status publisher_conclusion _; do
       if [[ "$proof_origin" == "handoff" && "$state" == "found" &&
             "$publisher_id" =~ ^[1-9][0-9]*$ ]]; then
@@ -627,8 +651,13 @@ use_completed_duplicate_publication() {
       fi
       [[ "$state" == "found" && "$publisher_id" =~ ^[1-9][0-9]*$ &&
          "$publisher_status" == "completed" && "$publisher_conclusion" == "success" ]] || continue
-      (( SECONDS < event_deadline )) || break
-      run="$(fetch_alternate_run_metadata "$event_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}")" || continue
+      (( SECONDS < event_deadline && publisher_candidates_left > 0 )) || break
+      candidate_share="$(publisher_event_budget "$event_deadline" "$publisher_candidates_left")"
+      publisher_candidates_left=$((publisher_candidates_left - 1))
+      (( candidate_share > 0 )) || break
+      candidate_deadline=$((SECONDS + candidate_share))
+      (( candidate_deadline <= event_deadline )) || candidate_deadline="$event_deadline"
+      run="$(fetch_alternate_run_metadata "$candidate_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}")" || continue
       publisher_path="$(jq -er '.path | select(type == "string")' <<<"$run")" || continue
       # Either event runs on the default branch; a qualified path must agree.
       [[ "$publisher_path" == ".github/workflows/publish-pr-runtime-images.yml" ||
@@ -644,15 +673,18 @@ use_completed_duplicate_publication() {
       publisher_branch="$(jq -er --arg default "$default_branch" --arg callback "$callback_branch" '
         .head_branch | select(. == $default or ($callback != "" and . == $callback))
       ' <<<"$run")" || continue
+      publisher_title="$(jq -er --arg historic "$historic_title" --arg bound "$attempt_title" '
+        .display_title | select(. == $historic or . == $bound)
+      ' <<<"$run")" || continue
       attempt="$(jq -er --argjson id "$publisher_id" --arg repo "$GITHUB_REPOSITORY" --arg path "$publisher_path" \
-        --arg title "$expected_title" --arg event "$publisher_event" '
-          select(.id == $id and .event == $event and .display_title == $title
+        --arg event "$publisher_event" '
+          select(.id == $id and .event == $event
             and .path == $path
             and .repository.full_name == $repo and .head_repository.full_name == $repo
             and .status == "completed" and .conclusion == "success")
           | .run_attempt | select(type == "number" and . >= 1 and floor == .)
         ' <<<"$run")" || continue
-      jobs="$(fetch_alternate_run_metadata "$event_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}/attempts/${attempt}/jobs?per_page=100")" || continue
+      jobs="$(fetch_alternate_run_metadata "$candidate_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}/attempts/${attempt}/jobs?per_page=100")" || continue
       jq -e --argjson id "$publisher_id" --argjson attempt "$attempt" '
         (.jobs | type == "array") and (.total_count == (.jobs | length)) and
         ([.jobs[] | select(.name == "Publish Fixed PR Merge Image Tags")] as $jobs |
@@ -663,7 +695,7 @@ use_completed_duplicate_publication() {
             ([.steps[] | select(.name == "Publish fixed PR image tags")] as $steps |
               ($steps | length) == 1 and $steps[0].status == "completed" and $steps[0].conclusion == "success")))
       ' <<<"$jobs" >/dev/null || continue
-      publisher_artifact="$(read_exact_run_artifact "$event_deadline" "$publisher_id" "pr-runtime-publication-${publisher_id}-attempt-${attempt}")" || continue
+      publisher_artifact="$(read_exact_run_artifact "$candidate_deadline" "$publisher_id" "pr-runtime-publication-${publisher_id}-attempt-${attempt}")" || continue
       expected_receipt="$(jq -cn --arg repo "$GITHUB_REPOSITORY" --argjson pr "$source_pr" \
         --arg base "$base_sha" --arg head "$head_sha" --arg merge "$merge_sha" --arg tag "$image_tag" \
         --argjson workflow "$source_workflow_id" --argjson source "$older_id" --argjson sourceAttempt "$source_attempt" \
@@ -674,22 +706,22 @@ use_completed_duplicate_publication() {
          producerArtifactId:$artifact.id, producerArtifactDigest:$artifact.digest, publisherWorkflowRef:$publisherRef,
          publisherRunId:$publisher, publisherAttempt:$attempt, publishJob:"Publish Fixed PR Merge Image Tags",
          publishStep:"Publish fixed PR image tags"}')" || continue
-      verify_exact_publication_receipt "$event_deadline" "$(jq -r '.id' <<<"$publisher_artifact")" \
+      verify_exact_publication_receipt "$candidate_deadline" "$(jq -r '.id' <<<"$publisher_artifact")" \
         "$(jq -r '.digest' <<<"$publisher_artifact")" "$expected_receipt" || continue
-      confirm_publication_source_attempt "$event_deadline" "$older_id" "$source_workflow_id" \
+      confirm_publication_source_attempt "$candidate_deadline" "$older_id" "$source_workflow_id" \
         "$source_attempt" "$source_title" "$source_state" "$source_branch" || continue
-      latest="$(fetch_alternate_run_metadata "$event_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}")" || continue
+      latest="$(fetch_alternate_run_metadata "$candidate_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}")" || continue
       jq -e --argjson id "$publisher_id" --argjson attempt "$attempt" --arg path "$publisher_path" --arg branch "$publisher_branch" \
-        --arg title "$expected_title" --arg event "$publisher_event" --arg repo "$GITHUB_REPOSITORY" '
+        --arg title "$publisher_title" --arg event "$publisher_event" --arg repo "$GITHUB_REPOSITORY" '
         .id == $id and .run_attempt == $attempt and .status == "completed" and .conclusion == "success"
         and .path == $path and .head_branch == $branch and .event == $event and .display_title == $title
         and .repository.full_name == $repo and .head_repository.full_name == $repo
       ' <<<"$latest" >/dev/null || continue
       # Observe the producer attempt last. A publisher read and a producer read
       # are separate observations; a newly observed producer attempt withholds proof.
-      confirm_publication_source_attempt "$event_deadline" "$older_id" "$source_workflow_id" \
+      confirm_publication_source_attempt "$candidate_deadline" "$older_id" "$source_workflow_id" \
         "$source_attempt" "$source_title" "$source_state" "$source_branch" || continue
-      (( SECONDS < event_deadline )) || break
+      (( SECONDS < candidate_deadline )) || continue
       if [[ "$proof_origin" == "direct" ]]; then
         printf 'Trusted PR image publisher %s succeeded for %s as the direct source.\n' "$publisher_id" "$image_tag"
       else
@@ -831,16 +863,42 @@ find_earlier_branch_publication() {
   return 1
 }
 
+verify_branch_candidate() {
+  local run_id="$1" selected_state="$2" inventory="$3" proof_status=0
+  verify_branch_publication "$run_id" "$selected_state" || proof_status=$?
+  case "$proof_status" in
+    0)
+      printf 'Matching runtime-images workflow %s succeeded for %s after %ss.\n' \
+        "$run_id" "$image_tag" "$((SECONDS - start_epoch))"
+      ;;
+    1) find_earlier_branch_publication "$run_id" "$selected_state" "$inventory" ;;
+    *) return "$proof_status" ;;
+  esac
+}
+
+recheck_branch_publication_after_ref_move() {
+  local inventory selected_state state run_id status conclusion
+  local remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || return 2
+  inventory="$(fetch_workflow_runs \
+    "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
+    "rechecking branch promotion after its ref moved" "$remaining")" || return 2
+  selected_state="$(read_run_state <<<"$inventory")" || return 2
+  IFS=$'\t' read -r state run_id status conclusion _ <<<"$selected_state"
+  [[ "$state" == "found" && "$status" == "completed" && "$conclusion" == "success" ]] || return 2
+  verify_branch_candidate "$run_id" "$selected_state" "$inventory"
+}
+
 wait_for_pr_publisher() {
   local source_state="$1"
   local alternate_sources="$2"
-  local source_state_name source_run_id source_status source_conclusion source_state_event source_created_at
+  local source_state_name source_run_id source_status source_conclusion source_state_event source_created_at source_attempt
   local coverage_unavailable=false
   local reported_publisher_failure=""
   local publisher_start_epoch="${SECONDS}"
   local publisher_deadline=$((SECONDS + publisher_timeout_seconds))
   local -a direct_publisher_events=(workflow_run repository_dispatch)
-  IFS=$'\t' read -r source_state_name source_run_id source_status source_conclusion _ source_state_event source_created_at <<<"$source_state"
+  IFS=$'\t' read -r source_state_name source_run_id source_status source_conclusion _ source_state_event source_created_at source_attempt <<<"$source_state"
   if [[ "$source_state_name" != "found" || "$source_status" != "completed" || "$source_conclusion" != "success" ]]; then
     printf 'Refusing publisher wait without the selected successful runtime source state.\n' >&2
     exit 1
@@ -871,7 +929,7 @@ wait_for_pr_publisher() {
         continue
       fi
       publisher_payload+="${publisher_payload:+,}${event_payload}"
-      if ! event_state="$(read_publisher_state "$source_run_id" "$source_state_event" poll <<<"$event_payload")"; then
+      if ! event_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll <<<"$event_payload")"; then
         fetch_failed=true
         continue
       fi
@@ -883,7 +941,7 @@ wait_for_pr_publisher() {
     done
     publisher_payload="[${publisher_payload}]"
     publisher_state=""
-    if publisher_state="$(read_publisher_state "${source_run_id}" "${source_state_event}" poll <<<"${publisher_payload}")"; then
+    if publisher_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll <<<"$publisher_payload")"; then
       IFS=$'\t' read -r state run_id run_status run_conclusion run_url <<<"${publisher_state}"
     fi
     # An inventory refresh can consume the rest of the deadline. Give
@@ -892,7 +950,7 @@ wait_for_pr_publisher() {
       return 0
     fi
     local refreshed_source_payload refreshed_alternates new_alternates active_replacement
-    local selected_source selected_id selected_status selected_conclusion selected_event selected_created_at
+    local selected_source selected_id selected_status selected_conclusion selected_event selected_created_at selected_attempt
     local source_refresh_unavailable=true
     active_replacement=""
     local source_refresh_remaining=$((publisher_deadline - SECONDS))
@@ -901,7 +959,7 @@ wait_for_pr_publisher() {
       "refreshing alternate runtime-image sources while waiting for publication" "$source_refresh_remaining")"; then
       selected_source="$(read_run_state "$source_run_id" selected <<<"$refreshed_source_payload")" || selected_source=""
       if [[ "$selected_source" == found$'\t'* ]]; then
-        IFS=$'\t' read -r _ selected_id selected_status selected_conclusion _ selected_event selected_created_at <<<"$selected_source"
+        IFS=$'\t' read -r _ selected_id selected_status selected_conclusion _ selected_event selected_created_at selected_attempt <<<"$selected_source"
         if [[ "$selected_id" == "$source_run_id" && "$selected_event" == "$source_state_event" ]]; then
           case "$selected_status" in
             requested|queued|in_progress|waiting|pending)
@@ -913,6 +971,7 @@ wait_for_pr_publisher() {
               if [[ "$selected_conclusion" == success && "$selected_source" != "$source_state" ]]; then
                 source_state="$selected_source"
                 source_created_at="$selected_created_at"
+                source_attempt="$selected_attempt"
                 continue
               fi
               ;;
@@ -986,17 +1045,30 @@ wait_for_pr_publisher() {
         sleep "${sleep_seconds}"
         continue
       fi
-      # Publication callbacks alone do not identify which source attempt
-      # failed once the source has rerun. Retain the first-attempt failure
-      # diagnostic only while a fresh exact source still has no prior attempt.
-      local latest_source latest_source_state
-      if latest_source="$(fetch_alternate_run_metadata "$publisher_deadline" \
-        "repos/${GITHUB_REPOSITORY}/actions/runs/${source_run_id}")" &&
+      # Only an attempt-bound callback can prove failure for this source.
+      # Recheck the source last so a newly observed attempt keeps waiting.
+      local bound_state latest_publisher latest_source latest_source_state
+      if bound_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-exact \
+          <<<"$publisher_payload")" &&
+        [[ "$bound_state" == "$publisher_state" && "$run_id" =~ ^[1-9][0-9]*$ ]] &&
+        latest_publisher="$(fetch_alternate_run_metadata "$publisher_deadline" \
+          "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" &&
+        latest_source="$(fetch_alternate_run_metadata "$publisher_deadline" \
+          "repos/${GITHUB_REPOSITORY}/actions/runs/${source_run_id}")" &&
         latest_source_state="$(jq -c '{workflow_runs:[.]}' <<<"$latest_source" | read_run_state)" &&
         [[ "$latest_source_state" == "$source_state" ]] &&
-        jq -e --arg repo "$GITHUB_REPOSITORY" '.run_attempt == 1
-          and .repository.full_name == $repo and .head_repository.full_name == $repo' \
-          <<<"$latest_source" >/dev/null; then
+        jq -en --arg repo "$GITHUB_REPOSITORY" --argjson id "$run_id" --arg conclusion "$run_conclusion" \
+          --arg source_id "$source_run_id" --arg source_attempt "$source_attempt" \
+          --argjson source "$latest_source" --argjson publisher "$latest_publisher" '
+            def owns_run: .repository.full_name == $repo and .head_repository.full_name == $repo;
+            (" source-run-" + $source_id + " attempt-" + $source_attempt) as $binding
+            | ($source | owns_run)
+              and ($publisher | owns_run and .id == $id and .status == "completed" and .conclusion == $conclusion
+                and (.run_attempt | type == "number" and . >= 1 and floor == .)
+                and (.path | split("@")[0]) == ".github/workflows/publish-pr-runtime-images.yml"
+                and ((.event == "workflow_run" and .display_title == ("Publish PR Runtime Images " + $source.display_title + $binding))
+                     or (.event == "repository_dispatch" and .display_title == ("Publish PR Runtime Images" + $binding))))
+          ' >/dev/null; then
         printf 'Trusted PR image publisher %s completed with %s for %s.\n' \
           "${run_id}" "${run_conclusion}" "${image_tag}" >&2
         [[ -z "${run_url}" ]] || printf 'Workflow URL: %s\n' "${run_url}" >&2
@@ -1065,18 +1137,13 @@ while (( SECONDS < deadline )); do
   if [[ "${run_status}" == "completed" && "${run_conclusion}" == "success" ]]; then
     branch_proof_status=0
     if [[ "${wait_mode}" == "branch" ]]; then
-      verify_branch_publication "$run_id" "$run_state" || branch_proof_status=$?
+      verify_branch_candidate "$run_id" "$run_state" "$workflow_payload" || branch_proof_status=$?
+      if (( branch_proof_status == 0 )); then exit 0; fi
     fi
     if (( branch_proof_status != 0 )); then
-      if (( branch_proof_status == 1 )); then
-        branch_proof_status=0
-        find_earlier_branch_publication "$run_id" "$run_state" "$workflow_payload" || branch_proof_status=$?
-        if (( branch_proof_status == 0 )); then exit 0; fi
-      fi
       printf 'Trusted branch runtime-image run %s has no verified promotion for %s yet.\n' "$run_id" "$image_tag" >&2
-      # A successful no-op can never provide promotion proof for an obsolete
-      # target. Without promotion proof, only a positive trusted ref read can
-      # end this wait early.
+      # Promotion can complete between the first inventory and the ref read.
+      # Read promotion evidence again before making a terminal decision.
       if (( branch_proof_status == 1 )) &&
         current_branch_ref="$(fetch_alternate_run_metadata "$deadline" "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch_name}")" &&
         current_branch_sha="$(jq -ser --arg ref "refs/heads/${branch_name}" '
@@ -1085,9 +1152,16 @@ while (( SECONDS < deadline )); do
           | ascii_downcase
         ' <<<"$current_branch_ref")" &&
         [[ "$current_branch_sha" =~ ^[0-9a-f]{40}$ && "$current_branch_sha" != "${head_sha,,}" ]]; then
-        printf 'Branch runtime-image target %s@%s is obsolete: current head is %s; refusing deployment without verified promotion.\n' \
-          "$branch_name" "$head_sha" "$current_branch_sha" >&2
-        exit 1
+        refreshed_branch_status=0
+        recheck_branch_publication_after_ref_move || refreshed_branch_status=$?
+        case "$refreshed_branch_status" in
+          0) exit 0 ;;
+          1)
+            printf 'Branch runtime-image target %s@%s is obsolete: current head is %s; refusing deployment without verified promotion.\n' \
+              "$branch_name" "$head_sha" "$current_branch_sha" >&2
+            exit 1
+            ;;
+        esac
       fi
       sleep "${sleep_seconds}"
       continue

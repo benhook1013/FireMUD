@@ -3949,12 +3949,13 @@ with tempfile.TemporaryDirectory() as directory:
         "manifestSha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
         "proofRetryNamespaceUid": "namespace-42",
         "proofRetryNonce": "01234567-0123-4123-8123-0123456789ab",
+        "sourceRunAttempt": 2,
     }
 
     def validate_bound_render():
         validator.validate_metadata(
             metadata_path, manifest, "example/FireMUD", "123", "42",
-            base, head, merge, image_tag, host,
+            base, head, merge, image_tag, host, expected_source_run_attempt="2",
         )
 
     with patch.object(validator, "validate_manifest") as validate_manifest:
@@ -3966,6 +3967,14 @@ with tempfile.TemporaryDirectory() as directory:
         metadata_path.write_text(json.dumps(candidate), encoding="utf-8")
         validate_bound_render()
         validate_manifest.assert_called_once()
+        stale_attempt = dict(candidate, sourceRunAttempt=1)
+        metadata_path.write_text(json.dumps(stale_attempt), encoding="utf-8")
+        validate_manifest.reset_mock()
+        assert_rejected(
+            validate_bound_render,
+            "metadata sourceRunAttempt does not match the current source run attempt",
+        )
+        validate_manifest.assert_not_called()
 
 
 missing_application_deployments = sorted(validator.SERVICE_IMAGES)

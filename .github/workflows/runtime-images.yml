@@ -146,7 +146,7 @@ jobs:
             }
           done
 
-          claim_witness="$(jq -er '.client_payload.runtime_refresh_claim_witness // "" | select(type == "string")' "$GITHUB_EVENT_PATH")"
+          claim_witness="$(jq -er '.client_payload.runtime_refresh_claim_witness | select(type == "string" and test("\\A[0-9a-f]{64}\\z"))' "$GITHUB_EVENT_PATH")"
           if [[ ! "${EVENT_RUNTIME_REFRESH_CLAIM:-}" =~ ^[1-9][0-9]{0,15}$ ]] ||
             (( EVENT_RUNTIME_REFRESH_CLAIM > 9007199254740991 )) ||
             [[ ! "$claim_witness" =~ ^[0-9a-f]{64}$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
@@ -230,7 +230,6 @@ jobs:
                   if (( 10#$primary_remaining == 0 )); then
                     now_epoch="$(date -u +%s)"
                     reset_wait=$((10#$primary_reset - now_epoch))
-                    (( reset_wait > 0 )) || break
                     (( reset_wait > retry_wait )) && retry_wait=$reset_wait
                   fi
                 fi
@@ -1923,6 +1922,9 @@ jobs:
       - name: Verify trusted runtime selection revision
         run: test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
 
+      - name: Set up canonical GitHub CLI
+        uses: ./.github/actions/setup-gh
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -1950,7 +1952,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      # This trusted no-checkout job only sends an exact source-run handoff.
+      # This trusted no-checkout job only sends an exact source-attempt handoff.
       contents: write
     steps:
       - name: Harden runner
@@ -1962,10 +1964,14 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
+            const attempt = process.env.GITHUB_RUN_ATTEMPT;
+            if (!/^[1-9][0-9]*$/.test(attempt ?? "") || !Number.isSafeInteger(Number(attempt))) {
+              throw new Error("Runtime publication handoff requires the current native attempt.");
+            }
             await github.rest.repos.createDispatchEvent({
               ...context.repo,
               event_type: "pr-runtime-image-publication",
-              client_payload: { source_run_id: String(context.runId) },
+              client_payload: { source_run_id: String(context.runId), source_run_attempt: attempt },
             });
 
   pin-protected-runtime-digests:
@@ -1993,6 +1999,9 @@ jobs:
 
       - name: Verify trusted digest inventory revision
         run: test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+
+      - name: Set up canonical GitHub CLI
+        uses: ./.github/actions/setup-gh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -2101,6 +2110,9 @@ jobs:
                 echo "Fixed runtime tag $target disappeared after smoke qualification." >&2
                 exit 1
               fi
+              if [[ "$fixed" != true ]]; then
+                assert_current_branch_head
+              fi
               docker buildx imagetools create --prefer-index=false --tag "$target" "$source"
             else
               existing_digest="$(registry_digest "$target")"
@@ -2109,6 +2121,7 @@ jobs:
                 exit 1
               fi
               if [[ "$existing_digest" != "$source_digest" ]]; then
+                assert_current_branch_head
                 docker buildx imagetools create --prefer-index=false --tag "$target" "$source"
               fi
             fi
@@ -2127,10 +2140,8 @@ jobs:
 
             assert_current_branch_head
             promote_alias "$candidate" "$sha_tag" true "${retained_fixed[$service]}"
-            assert_current_branch_head
             promote_alias "$candidate" "$branch_tag" false
             if [[ "$HEAD_BRANCH" == develop ]]; then
-              assert_current_branch_head
               promote_alias "$candidate" "ghcr.io/benhook1013/${service}:latest" false
             fi
           done

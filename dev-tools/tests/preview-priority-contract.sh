@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2030,SC2031 # Repository identity overrides are deliberately confined to helper-fixture subshells.
 set -euo pipefail
 report_contract_failure() {
   printf 'Preview priority contract failed at line %s (exit %s)\n' "$2" "$1" >&2
@@ -1930,6 +1931,52 @@ run_proof_retry_contract() (
   local obsolete_jobs
   obsolete_jobs="$(jq -c --arg nonce "$old_nonce" '
     .jobs[0].steps[0].name = ("Preview retry no handoff stale-comparison nonce-" + $nonce)' <<<"$source_jobs")"
+  local render_no_handoff_jobs
+  render_no_handoff_jobs="$(jq -cn --arg head "$base" --arg nonce "$old_nonce" --arg base "$base" --arg prhead "$head" --arg merge "$merge" '
+    def step($name;$conclusion): {name:$name,status:"completed",conclusion:$conclusion};
+    {total_count:2,jobs:[
+      {name:"Preview Plan",run_id:5255,run_attempt:1,head_sha:$head,status:"completed",conclusion:"success",
+       steps:[step(("Preview resolved tuple pr-901 base-"+$base+" head-"+$prhead+" merge-"+$merge);"success")]},
+      {name:"Render Sanitized Preview Artifact",run_id:5255,run_attempt:1,head_sha:$head,status:"completed",conclusion:"success",
+       steps:[step("Render and sanitize preview without credentials";"success"),
+         step(("Preview retry no handoff stale-comparison nonce-"+$nonce);"success"),
+         step("Upload sanitized render artifact";"skipped")]}
+    ]}')"
+  reset_case
+  seed_staged_holder
+  old_nonce="$(jq -er '.data["pr-901"] | fromjson | .nonce' "$FAKE_RETRY_HOLDER")"
+  # Rebuild after reseeding so the trusted marker names this reservation's exact nonce.
+  render_no_handoff_jobs="$(jq -c --arg nonce "$old_nonce" '
+    .jobs[1].steps[1].name = ("Preview retry no handoff stale-comparison nonce-"+$nonce)' <<<"$render_no_handoff_jobs")"
+  FAKE_PREVIEW_DISPATCH_JOBS_JSON="$render_no_handoff_jobs" \
+    FAKE_PREVIEW_DISPATCH_LATEST_JSON="$source_latest" \
+    FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$source_inventory" \
+    fixture_reconcile >"$case_output"
+  test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 3
+  test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+  jq -se --arg old_nonce "$old_nonce" 'length == 3 and
+    (.[0][2].value | fromjson | .nonce == $old_nonce and (has("phase") | not))'     "$FAKE_RETRY_PATCH_LOG" >/dev/null
+
+  for render_no_handoff_case in wrong-nonce uploaded missing-marker; do
+    reset_case
+    seed_staged_holder
+    local current_nonce
+    current_nonce="$(jq -er '.data["pr-901"] | fromjson | .nonce' "$FAKE_RETRY_HOLDER")"
+    local invalid_render_jobs="$render_no_handoff_jobs"
+    case "$render_no_handoff_case" in
+      wrong-nonce) invalid_render_jobs="$(jq -c --arg nonce "$current_nonce" '.jobs[1].steps[1].name = ("Preview retry no handoff stale-comparison nonce-"+$nonce+"-other")' <<<"$invalid_render_jobs")" ;;
+      uploaded) invalid_render_jobs="$(jq -c '.jobs[1].steps[2].conclusion = "success"' <<<"$invalid_render_jobs")" ;;
+      missing-marker) invalid_render_jobs="$(jq -c 'del(.jobs[1].steps[1])' <<<"$invalid_render_jobs")" ;;
+    esac
+    FAKE_PREVIEW_DISPATCH_JOBS_JSON="$invalid_render_jobs" \
+      FAKE_PREVIEW_DISPATCH_LATEST_JSON="$source_latest" \
+      FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$source_inventory" \
+      fixture_reconcile >"$case_output" 2>&1
+    test ! -e "$FAKE_RETRY_PATCH_LOG"
+    test ! -e "$FAKE_DISPATCH_LOG"
+    assert_retry_count 2
+  done
+
   FAKE_PREVIEW_DISPATCH_JOBS_JSON="$obsolete_jobs" \
     FAKE_PREVIEW_DISPATCH_LATEST_JSON="$source_latest" \
     FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$source_inventory" \
@@ -2421,6 +2468,7 @@ run_retry_retirement_cursor_contract() (
       {number:$n,state:"closed",merged:$m,head:{repo:{full_name:$repo}},base:{repo:{full_name:"owner/fixture"}}}'
   }
   # shellcheck disable=SC2329 # Invoked indirectly by the sourced retry helper.
+  # shellcheck disable=SC2329 # Called indirectly by the sourced retirement helper.
   kubectl() {
     case "$*" in
       '-n firemud-system get configmap firemud-preview-proof-retries -o json --request-timeout=10s')
@@ -2524,7 +2572,9 @@ run_reserved_retry_retirement_contract() (
     : >"$holder_read_log"
   }
 
+  # shellcheck disable=SC2329 # Called indirectly by the sourced retirement helper.
   timeout() { [[ "$1" == 10s ]] || return 2; shift; "$@"; }
+  # shellcheck disable=SC2329 # Called indirectly by the sourced retirement helper.
   gh() {
     [[ "$1" == api && "$2" == repos/owner/fixture/pulls/* ]] || return 2
     local ns="pr-${2##*/}" state merged
@@ -2535,6 +2585,7 @@ run_reserved_retry_retirement_contract() (
       {number:($ns|ltrimstr("pr-")|tonumber),state:$state,merged:$merged,
        head:{repo:{full_name:"owner/fixture"}},base:{repo:{full_name:"owner/fixture"}}}'
   }
+  # shellcheck disable=SC2329 # Called indirectly by the sourced retirement helper.
   kubectl() {
     case "$*" in
       '-n firemud-system get configmap firemud-preview-proof-retries -o json --request-timeout=10s')
@@ -2580,7 +2631,7 @@ run_reserved_retry_retirement_contract() (
     and .[0][2]=={op:"remove",path:"/data/pr-131"}' "$patch_log" >/dev/null
 
   seed_row pr-132 RESERVED
-  mode=phase-change
+  mode="phase-change"
   retire_merged_preview_retry_entries >"$TEMP_DIR/c23-phase-change.log"
   if grep -Fq 'Retired the proof-retry record for merged PR #132' "$TEMP_DIR/c23-phase-change.log"; then
     echo 'Retirement removed a reused reservation after it entered SEND_STARTED' >&2
@@ -4342,7 +4393,7 @@ for manual_case in unresolved exact previous-comparison; do
   manual_title="Preview dispatch pr-901-base-unknown-head-${preview_head_sha}-merge-unknown"
   manual_tuple="Preview resolved tuple pr-901 base-${preview_base_sha} head-${preview_head_sha} merge-${preview_merge_sha}"
   make_recent_dispatch_source_evidence "$(date -u +%Y-%m-%dT%H:%M:%SZ)" render
-  if [[ "$manual_case" == previous-comparison ]]; then manual_tuple="${manual_tuple%${preview_merge_sha}}$(printf '%040d' 9)"; fi
+  if [[ "$manual_case" == previous-comparison ]]; then manual_tuple="${manual_tuple%"$preview_merge_sha"}$(printf '%040d' 9)"; fi
   FAKE_PREVIEW_DISPATCH_LATEST_JSON="$(jq -c --arg title "$manual_title" '
     .display_title = $title | .status = "in_progress" | del(.conclusion)
   ' <<<"$FAKE_PREVIEW_DISPATCH_LATEST_JSON")"
@@ -4434,8 +4485,60 @@ grep -Fqx \
 test ! -e "$FAKE_ANNOTATE_LOG"
 test ! -e "$FAKE_DISPATCH_LOG"
 
+# A completed manual dispatch keeps its unknown tuple in the run title. Defer
+# only when its trusted Plan tuple and artifact upload prove this exact tuple.
+for manual_completed_case in exact wrong-tuple missing-upload; do
+  reset_case
+  recent_source_updated_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  make_recent_dispatch_source_evidence "$recent_source_updated_at" render
+  manual_title="Preview dispatch pr-901-base-unknown-head-${preview_head_sha}-merge-unknown"
+  FAKE_PREVIEW_DISPATCH_LATEST_JSON="$(jq -c --arg title "$manual_title" '.display_title=$title' <<<"$FAKE_PREVIEW_DISPATCH_LATEST_JSON")"
+  FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$(jq -c --arg title "$manual_title" '.workflow_runs[0].display_title=$title' <<<"$FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON")"
+  case "$manual_completed_case" in
+    wrong-tuple)
+      FAKE_PREVIEW_DISPATCH_JOBS_JSON="$(jq -c --arg tuple "Preview resolved tuple pr-901 base-${preview_base_sha} head-${preview_head_sha} merge-dddddddddddddddddddddddddddddddddddddddd"         '.jobs[0].steps = [{name:$tuple,status:"completed",conclusion:"success"}]' <<<"$FAKE_PREVIEW_DISPATCH_JOBS_JSON")"
+      ;;
+    exact)
+      FAKE_PREVIEW_DISPATCH_JOBS_JSON="$(jq -c --arg tuple "Preview resolved tuple pr-901 base-${preview_base_sha} head-${preview_head_sha} merge-${preview_merge_sha}"         '.jobs[0].steps = [{name:$tuple,status:"completed",conclusion:"success"}]' <<<"$FAKE_PREVIEW_DISPATCH_JOBS_JSON")"
+      ;;
+    missing-upload)
+      FAKE_PREVIEW_DISPATCH_JOBS_JSON="$(jq -c --arg tuple "Preview resolved tuple pr-901 base-${preview_base_sha} head-${preview_head_sha} merge-${preview_merge_sha}"         '.jobs[0].steps = [{name:$tuple,status:"completed",conclusion:"success"}] | .jobs[1].steps[0].conclusion="skipped"' <<<"$FAKE_PREVIEW_DISPATCH_JOBS_JSON")"
+      ;;
+  esac
+  manual_completed_output="$TEMP_DIR/reconciler-manual-completed-${manual_completed_case}.out"
+  (
+    cd "$ROOT_DIR"
+    FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+      FAKE_PR_901_HEAD=head-901 FAKE_PR_901_REQUESTED_HEAD=head-901 FAKE_PR_901_PROOF_COMPLETE=false \
+      FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[]}]' \
+      PREVIEW_MAX_ACTIVE=2 bash "$RECONCILER_RUN"
+  ) >"$manual_completed_output" 2>&1
+  case "$manual_completed_case" in
+    exact)
+      grep -Fq 'Deferring proof retry for PR #901: exact successful preview source run 5255 is within the 600-second trusted-consumer handoff window.' "$manual_completed_output"
+      test ! -e "$FAKE_DISPATCH_LOG"
+      ;;
+    wrong-tuple)
+      test -s "$FAKE_DISPATCH_LOG"
+      ;;
+    missing-upload)
+      grep -Fq 'recent preview handoff lookup unavailable; retry budget unchanged.' "$manual_completed_output"
+      test ! -e "$FAKE_DISPATCH_LOG"
+      ;;
+  esac
+done
+
 # Capped all-history listings split by creation across the full history. The
 # matching old-created attempt still counts when it finished this cycle.
+reset_case
+recent_source_updated_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+make_recent_dispatch_source_evidence "$recent_source_updated_at" render
+manual_title="Preview dispatch pr-901-base-unknown-head-${preview_head_sha}-merge-unknown"
+manual_tuple="Preview resolved tuple pr-901 base-${preview_base_sha} head-${preview_head_sha} merge-${preview_merge_sha}"
+FAKE_PREVIEW_DISPATCH_LATEST_JSON="$(jq -c --arg title "$manual_title" '.display_title=$title' <<<"$FAKE_PREVIEW_DISPATCH_LATEST_JSON")"
+FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$(jq -c --arg title "$manual_title" '.workflow_runs[0].display_title=$title' <<<"$FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON")"
+FAKE_PREVIEW_DISPATCH_JOBS_JSON="$(jq -c --arg tuple "$manual_tuple" '.jobs[0].steps=[{name:$tuple,status:"completed",conclusion:"success"}]' <<<"$FAKE_PREVIEW_DISPATCH_JOBS_JSON")"
+export FAKE_PREVIEW_DISPATCH_LATEST_JSON FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON FAKE_PREVIEW_DISPATCH_JOBS_JSON
 completed_history="$TEMP_DIR/completed-history.json"
 jq -c '
   .workflow_runs[0] as $current

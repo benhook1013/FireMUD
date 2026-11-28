@@ -470,9 +470,9 @@ FAILURE: Build failed with an exception.
 * What went wrong:
 Configuration cache state could not be cached: field `classpath` of task `:account-service:compileJava` of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration'
 > Could not resolve all files for configuration ':account-service:compileClasspath'.
-   > Could not download spring-boot-4.2.0.jar (org.springframework.boot:spring-boot:4.2.0)
-      > Could not get resource 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot/4.2.0/spring-boot-4.2.0.jar'.
-         > Could not GET 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot/4.2.0/spring-boot-4.2.0.jar'.
+   > Could not download guava-33.6.0-jre.jar (com.google.guava:guava:33.6.0-android)
+      > Could not get resource 'https://repo.maven.apache.org/maven2/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar'.
+         > Could not GET 'https://repo.maven.apache.org/maven2/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar'.
             > Received status code 429 from server: Too Many Requests
    > Could not download spring-data-commons-4.1.0.jar (org.springframework.data:spring-data-commons:4.1.0)
       > Could not get resource 'https://repo.maven.apache.org/maven2/org/springframework/data/spring-data-commons/4.1.0/spring-data-commons-4.1.0.jar'.
@@ -511,13 +511,14 @@ assert_call_count 2
 assert_rate_limit_delay
 assert_output_contains "refreshed-compile-classpath"
 
-for mutation in auth wrong-module compile-started; do
+for mutation in auth wrong-module compile-started unrelated-guava-artifact; do
   new_case "compile-classpath-429-$mutation"
   write_compile_classpath_429_cause
   case "$mutation" in
     auth) sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
     wrong-module) sed -i 's/:account-service:compileClasspath/:common-platform-core:compileClasspath/' "$CASE_DIR/cause.log" ;;
     compile-started) sed -i '1i > Task :account-service:compileJava FAILED' "$CASE_DIR/cause.log" ;;
+    unrelated-guava-artifact) sed -i 's/guava-33.6.0-jre.jar/guava-33.6.0-unrelated.jar/g' "$CASE_DIR/cause.log" ;;
   esac
   # shellcheck disable=SC2016
   write_wrapper 'cat "$CASE_DIR/cause.log"; exit 1'

@@ -12,7 +12,7 @@ python3 -c 'import sys; sys.exit(0 if __debug__ else "Runtime image publication 
 
 # Evaluate the workflow's actual string/boolean concurrency expression against fixed event fixtures.
 # This bounded expression uses only property reads, equality, boolean operators and format.
-python3 - "$RUNTIME_WORKFLOW" <<'PY_CONCURRENCY'
+python3 - "$RUNTIME_WORKFLOW" "$WORKFLOW" <<'PY_CONCURRENCY'
 import copy
 import json
 import os
@@ -37,12 +37,37 @@ assert re.search(
     r"      cancel-in-progress: false\n"
     r"      queue: max$", promotion, re.MULTILINE
 )
-assert re.search(r'assert_current_branch_head\n\s+promote_alias "\$candidate" "\$branch_tag"', promotion)
+assert re.search(r'if \[\[ "\$fixed" != true \]\]; then\n\s+assert_current_branch_head\n\s+fi\n\s+docker buildx imagetools create', promotion)
+assert re.search(r'if \[\[ "\$existing_digest" != "\$source_digest" \]\]; then\n\s+assert_current_branch_head\n\s+docker buildx imagetools create', promotion)
 
 # Exercise each complete parsed job guard rather than matching one branch clause.
 import yaml
 
 jobs = yaml.load(source, Loader=yaml.BaseLoader)["jobs"]
+
+class Context:
+    def __init__(self, value=None):
+        self.value = value
+    def __getattr__(self, key):
+        value = self.value.get(key) if isinstance(self.value, dict) else None
+        return Context(value)
+    def __bool__(self):
+        return bool(self.value)
+    def __eq__(self, other):
+        other = other.value if isinstance(other, Context) else other
+        left = self.value
+        if type(left) is type(other):
+            return left.lower() == other.lower() if isinstance(left, str) else left == other
+        def number(value):
+            if value is None or value == "": return 0
+            if isinstance(value, bool): return int(value)
+            try: return float(value)
+            except (ValueError, TypeError): return float("nan")
+        return number(left) == number(other)
+    def __str__(self):
+        return "" if self.value is None else str(self.value).lower() if isinstance(self.value, bool) else str(self.value)
+    def __format__(self, spec):
+        return format(str(self), spec)
 
 def admitted_branch_job(condition, event, branch, *, missing='["account-service"]', pinned="complete",
                         results=None, dependencies=(), cancelled=False):
@@ -51,16 +76,22 @@ def admitted_branch_job(condition, event, branch, *, missing='["account-service"
     expression = expression.replace("&&", " and ").replace("||", " or ")
     expression = expression.replace("always()", "True")
     expression = expression.replace("!cancelled()", "True" if not cancelled else "False")
-    expression = expression.replace("github.event_name", repr(event))
-    expression = expression.replace("needs.image-meta.outputs.head_branch", repr(branch))
-    expression = expression.replace("needs.select-protected-runtime-digests.outputs.missing_services", repr(missing))
-    expression = expression.replace("needs.pin-protected-runtime-digests.outputs.runtime_digests", repr(pinned))
+    values = {
+        "event": Context(event), "branch": Context(branch),
+        "missing": Context(missing), "pinned": Context(pinned),
+        "results": {name: Context(value) for name, value in (results or {}).items()},
+        "default_success": Context("success"),
+    }
+    expression = expression.replace("github.event_name", "event")
+    expression = expression.replace("needs.image-meta.outputs.head_branch", "branch")
+    expression = expression.replace("needs.select-protected-runtime-digests.outputs.missing_services", "missing")
+    expression = expression.replace("needs.pin-protected-runtime-digests.outputs.runtime_digests", "pinned")
     expression = re.sub(r"needs\.([a-z0-9-]+)\.result",
-                        lambda match: repr((results or {}).get(match[1], "success")), expression)
-    admitted = bool(eval(expression, {"__builtins__": {}}))
+                        lambda match: f"results.get({match[1]!r}, default_success)", expression)
+    admitted = bool(eval(expression, {"__builtins__": {}}, values))
     has_status_check = bool(re.search(r"\b(?:success|failure|cancelled|always)\(\)", condition))
     if admitted and not has_status_check:
-        admitted = not cancelled and all((results or {}).get(dependency, "success") == "success"
+        admitted = not cancelled and all(Context((results or {}).get(dependency, "success")) == "success"
                                          for dependency in dependencies)
     return admitted
 
@@ -69,7 +100,7 @@ for job in ("build-base-image", "build-runtime-images", "build-backup-verifier",
             "build-hosted-identity-controller", "publish-hosted-identity-controller", "publish-runtime-images"):
     guard = jobs[job]["if"]
     assert not admitted_branch_job(guard, "workflow_run", "", dependencies=jobs[job].get("needs", [])), (job, guard)
-    for branch in ("develop", "main"):
+    for branch in ("develop", "main", "Develop"):
         assert admitted_branch_job(guard, "workflow_run", branch, dependencies=jobs[job].get("needs", [])), (job, guard, branch)
 
 for job, definition in jobs.items():
@@ -197,30 +228,6 @@ with tempfile.TemporaryDirectory() as temporary:
                 assert not output.read_text(), output.read_text()
 assert "github.event_name == 'workflow_dispatch' && steps.meta.outputs.head_sha != ''" in source
 
-class Context:
-    def __init__(self, value=None):
-        self.value = value
-    def __getattr__(self, key):
-        value = self.value.get(key) if isinstance(self.value, dict) else None
-        return Context(value)
-    def __bool__(self):
-        return bool(self.value)
-    def __eq__(self, other):
-        other = other.value if isinstance(other, Context) else other
-        left = self.value
-        if type(left) is type(other):
-            return left.lower() == other.lower() if isinstance(left, str) else left == other
-        def number(value):
-            if value is None or value == "": return 0
-            if isinstance(value, bool): return int(value)
-            try: return float(value)
-            except (ValueError, TypeError): return float("nan")
-        return number(left) == number(other)
-    def __str__(self):
-        return "" if self.value is None else str(self.value).lower() if isinstance(self.value, bool) else str(self.value)
-    def __format__(self, spec):
-        return format(str(self), spec)
-
 base = {
     "event_name": "pull_request", "workflow": "Build Runtime Images",
     "repository": "owner/repo", "run_id": 100, "sha": "merge1", "ref": "refs/pull/7/merge",
@@ -311,7 +318,19 @@ callback = {**base, "event_name": "workflow_run", "event": {
 check(callback, "ci-pr-run-90-attempt-2-required")
 check({**base, "event_name": "push", "event": {}, "ref": "refs/heads/develop"},
       "refs/heads/develop-required")
-print("Runtime concurrency: non-replacing exact PR/dispatch queue and branch isolation passed")
+publisher = yaml.load(Path(sys.argv[2]).read_text(), Loader=yaml.BaseLoader)
+publisher_name = publisher["run-name"]
+for trigger in ("pull_request", "repository_dispatch"):
+    assert evaluate({"event_name": "workflow_run", "event": {"workflow_run": {
+        "event": trigger, "display_title": "Exact producer title", "id": 4242, "run_attempt": 2,
+    }}}, publisher_name) == "Publish PR Runtime Images Exact producer title source-run-4242 attempt-2"
+for payload, expected in (
+    ({"source_run_id": "4242", "source_run_attempt": "2"}, "source-run-4242 attempt-2"),
+    ({"source_run_id": "4242"}, "source-run-4242"),
+):
+    assert evaluate({"event_name": "repository_dispatch", "event": {"client_payload": payload}},
+                    publisher_name) == f"Publish PR Runtime Images {expected}"
+print("Runtime concurrency, publisher handoff titles and branch isolation passed")
 PY_CONCURRENCY
 
 require_contains() {
@@ -322,9 +341,8 @@ require_contains() {
   }
 }
 
-require_contains "run-name: Publish PR Runtime Images \${{ github.event.workflow_run.event == 'repository_dispatch' && format('{0} source-run-{1}',"
-require_contains 'github.event.workflow_run.display_title || format'
-require_contains 'github.event.client_payload.source_run_id'
+require_contains "run-name: Publish PR Runtime Images \${{ github.event_name == 'workflow_run' && format('{0} source-run-{1} attempt-{2}',"
+require_contains "format('source-run-{0} attempt-{1}', github.event.client_payload.source_run_id, github.event.client_payload.source_run_attempt)"
 require_contains 'pr-merge-'
 require_contains 'pr-runtime-provenance.json'
 require_contains 'source run title does not contain exact PR/base/head/merge/mode metadata'
@@ -515,26 +533,45 @@ const path = require("node:path");
 const assert = require("assert/strict");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const resolver = new AsyncFunction("github", "context", "core", "Date", "setTimeout", fs.readFileSync(process.argv[2], "utf8"));
-const dispatch = new AsyncFunction("github", "context", fs.readFileSync(process.argv[3], "utf8"));
+const dispatch = new AsyncFunction("github", "context", "process", fs.readFileSync(process.argv[3], "utf8"));
 const smokeScope = new AsyncFunction("github", "context", "core", fs.readFileSync(process.argv[7], "utf8"));
 const refreshSelector = new AsyncFunction("github", "context", "core", `${fs.readFileSync(process.argv[8], "utf8")}\nreturn hasRuntimeChange;`);
 const sha = character => character.repeat(40);
 const title = `Build Runtime Images secure-pr-artifact pr-42 base-${sha("b")} head-${sha("a")} merge-${sha("c")} mode-required`;
 const repository = { full_name: "benhook1013/FireMUD", default_branch: "develop" };
 const source = { id: 4242, run_attempt: 2, workflow_id: 777, path: ".github/workflows/runtime-images.yml", name: title, display_title: title, event: "repository_dispatch", repository, head_repository: repository, head_branch: "develop", head_sha: sha("b"), status: "completed", conclusion: "success" };
-const baseContext = { eventName: "repository_dispatch", ref: "refs/heads/develop", repo: {owner: "benhook1013", repo: "FireMUD"}, runId: 4242, payload: { repository, action: "pr-runtime-image-publication", client_payload: { source_run_id: "4242" } } };
+const baseContext = { eventName: "repository_dispatch", ref: "refs/heads/develop", repo: {owner: "benhook1013", repo: "FireMUD"}, runId: 4242, payload: { repository, action: "pr-runtime-image-publication", client_payload: { source_run_id: "4242", source_run_attempt: "2" } } };
+const legacyContext = {...baseContext, payload: {...baseContext.payload, client_payload: {source_run_id: "4242"}}};
+const upload = {name: "Upload preview image artifact", number: 5, status: "completed", conclusion: "success",
+  started_at: "2026-10-15T12:02:00Z", completed_at: "2026-10-15T12:03:00Z"};
+const playMarker = {name: "Known canonical transition PLAY failure with successful authenticated cleanup",
+  number: 4, status: "completed", conclusion: "skipped"};
 const producer = run => ({id: 8, run_id: run.id, run_attempt: run.run_attempt, head_sha: run.head_sha,
-  name: "PR Full-Stack Smoke (runtime-required=true)", status: "completed", conclusion: "success"});
-async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifactOverride = {}, missingAttempt = false, legacyArchive = false } = {}) {
-  let reads = 0, clock = 0;
+  name: "PR Full-Stack Smoke (runtime-required=true)", workflow_name: run.name, status: "completed", conclusion: "success",
+  started_at: "2026-10-15T12:01:00Z", completed_at: "2026-10-15T12:04:00Z", steps: [playMarker, upload]});
+const digest = "sha256:" + "a".repeat(64);
+async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifactOverride = {}, attemptOverride = {}, missingAttempt = false, legacyArchive = false, expectExpiry = false } = {}) {
+  let reads = 0, attemptReads = 0, clock = 0;
+  const notices = [];
+  class TestDate extends Date { static now() { return clock; } }
   const output = {};
   const lastRead = () => runs[Math.min(reads - 1, runs.length - 1)];
   const github = { paginate: async (route, params) => {
     assert.equal(route, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs");
-    assert.deepEqual(params, {...baseContext.repo, run_id: 4242, attempt_number: lastRead().run_attempt, per_page: 100});
-    return jobs ?? [producer(lastRead())];
+    const {request, ...lookup} = params;
+    assert.deepEqual(lookup, {...baseContext.repo, run_id: 4242, attempt_number: lastRead().run_attempt, per_page: 100});
+    if (request) assert.ok(request.signal instanceof AbortSignal);
+    return typeof jobs === "function" ? jobs(lastRead(), reads, request) : jobs ?? [producer(lastRead())];
   }, rest: { actions: {
     getWorkflow: async () => ({data: workflow}),
+    getWorkflowRunAttempt: async ({run_id, attempt_number, request}) => {
+      assert.equal(run_id, 4242);
+      assert.equal(attempt_number, lastRead().run_attempt);
+      assert.ok(request.signal instanceof AbortSignal);
+      attemptReads++;
+      return {data: {...lastRead(), run_started_at: "2026-10-15T12:00:00Z",
+        updated_at: "2026-10-15T12:05:00Z", ...attemptOverride}};
+    },
     listWorkflowRunArtifacts: async ({run_id, name, per_page}) => {
       assert.equal(run_id, 4242);
       assert.equal(per_page, 100);
@@ -548,16 +585,34 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
       assert.equal(name, `${legacyName}-attempt-${lastRead().run_attempt}`);
       if (missingAttempt) return {data: {total_count: 0, artifacts: []}};
       return {data: {total_count: 1, artifacts: [{id: 71, name, expired: false,
-        workflow_run: {id: run_id}, digest: "sha256:" + "a".repeat(64), ...artifactOverride}]}};
+        workflow_run: {id: run_id, head_sha: lastRead().head_sha},
+        created_at: "2026-10-15T12:02:30Z", digest, ...artifactOverride}]}};
     },
     getWorkflowRun: async request => { assert.equal(request.run_id, 4242); reads++; if (error) throw Error("API unavailable"); return {data: runs[Math.min(reads - 1, runs.length - 1)]}; },
   } } };
-  await resolver(github, context, {notice: () => {}, setOutput: (key, value) => {output[key] = value;}}, {now: () => {clock += 60000; return clock;}}, fn => fn());
-  if (jobs?.some(job => (job.steps ?? []).some(step => step.conclusion === "success"))) {
+  try {
+    await resolver(github, context, {notice: message => notices.push(message), setOutput: (key, value) => {output[key] = value;}},
+      TestDate, (fn, delay) => {clock += Math.max(delay, 60000); fn();});
+  } catch (error) {
+    assert.deepEqual(output, {}, "unproved source must expose neither publication nor expiry output");
+    throw error;
+  }
+  if (expectExpiry) {
+    assert.equal(attemptReads, 1);
+    assert.equal(reads, 2, "expiry proof must recheck the current source attempt after verifying the upload");
+    assert.deepEqual(output, {expired_artifact: `source-4242-2 artifact-71 ${digest}`},
+      "positive expiry must expose only the exact pre-write marker");
+    return {reads, output};
+  }
+  if (notices.length) {
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /canonical PLAY transition exception/);
     assert.deepEqual(output, {}, "exception attempts must expose no publication source");
     return {reads, output};
   }
   assert.equal(output.title, title);
+  assert.equal(output.expired_artifact, undefined);
+  assert.equal(attemptReads, 0, "fresh exact uploads retain the normal resolver path");
   assert.equal(output.artifact_name, `pr-runtime-images-pr-merge-${sha("c")}-attempt-${lastRead().run_attempt}`);
   assert.equal(output.artifact_id, "71");
   assert.equal(output.artifact_digest, "sha256:" + "a".repeat(64));
@@ -623,8 +678,15 @@ for (const publishable of ["false", "", undefined]) {
     assert.equal(await refreshDecision([path]), true, `${path} must continue to select a runtime refresh`);
   }
   let dispatched;
-  await dispatch({rest: {repos: {createDispatchEvent: async payload => {dispatched = payload;}}}}, baseContext);
-  assert.deepEqual(dispatched, {...baseContext.repo, event_type: "pr-runtime-image-publication", client_payload: {source_run_id: "4242"}});
+  const dispatchClient = {rest: {repos: {createDispatchEvent: async payload => {dispatched = payload;}}}};
+  await dispatch(dispatchClient, baseContext, {env: {GITHUB_RUN_ATTEMPT: "2"}});
+  assert.deepEqual(dispatched, {...baseContext.repo, event_type: "pr-runtime-image-publication",
+    client_payload: {source_run_id: "4242", source_run_attempt: "2"}});
+  for (const attempt of [undefined, "0", "02", "1.5", "9007199254740992"]) {
+    dispatched = undefined;
+    await assert.rejects(dispatch(dispatchClient, baseContext, {env: {GITHUB_RUN_ATTEMPT: attempt}}), /native attempt/);
+    assert.equal(dispatched, undefined);
+  }
   const direct = await resolve();
   const exceptionJob = {...producer(source), steps: [{
     name: "Known canonical transition PLAY failure with successful authenticated cleanup",
@@ -645,7 +707,9 @@ for (const publishable of ["false", "", undefined]) {
   assert.equal(callback.output.artifact_name, direct.output.artifact_name);
   const prSource = {...source, event: "pull_request", head_sha: sha("a"), head_branch: "feature/ci"};
   const prCallback = {...callbackContext, payload: {repository, workflow_run: prSource}};
-  assert.equal((await resolve({runs: [prSource]})).output.artifact_name, direct.output.artifact_name);
+  assert.equal((await resolve({runs: [prSource], context: legacyContext})).output.artifact_name, direct.output.artifact_name);
+  await assert.rejects(resolve({runs: [prSource]}), /source run provenance/);
+  assert.equal((await resolve({context: legacyContext})).output.artifact_name, direct.output.artifact_name);
   assert.equal((await resolve({runs: [prSource], context: prCallback})).output.artifact_name, direct.output.artifact_name);
   const attemptOne = {...source, run_attempt: 1};
   await assert.rejects(resolve({context: {...callbackContext, payload: {repository, workflow_run: attemptOne}}}), /current publication source attempt differs/);
@@ -655,19 +719,63 @@ for (const publishable of ["false", "", undefined]) {
     await assert.rejects(resolve({context: {...callbackContext, payload: {repository, workflow_run: {...source, run_attempt}}}}), /callback source attempt/);
   }
   const publisherWorkflow = fs.readFileSync(process.argv[5], "utf8");
-  assert.ok(publisherWorkflow.includes("if: ${{ needs.source.outputs.source != '' }}"), "no source must skip privileged publication");
+  const publishGuard = "if: ${{ needs.source.outputs.source != '' && needs.source.outputs.expired_artifact == '' }}";
+  assert.ok(publisherWorkflow.includes(publishGuard), "expiry or missing source must skip privileged publication");
+  assert.ok(publisherWorkflow.includes(
+    "- name: Exact runtime artifact expired ${{ steps.resolve.outputs.expired_artifact }}\n" +
+    "        if: ${{ success() && steps.resolve.outputs.expired_artifact != '' }}\n" +
+    "        run: exit 1"
+  ), "expiry must remain a native pre-write failure step");
   const inputs = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[6]), "download-inputs.parsed.json"), "utf8"));
-  for (const artifactOverride of [{expired:true}, {digest:"not-sha256"}, {id:0}, {workflow_run:{id:4243}}]) {
+  for (const artifactOverride of [{expired:"true"}, {digest:"not-sha256"}, {id:0}, {workflow_run:{id:4243}}]) {
     await assert.rejects(resolve({artifactOverride}), /immutable exact-attempt artifact and SHA256/);
   }
+  const expired = {expired: true};
+  for (const [context, run] of [[baseContext, source], [callbackContext, source], [prCallback, prSource]]) {
+    await resolve({context, runs: [run], artifactOverride: expired, expectExpiry: true});
+  }
+  await assert.rejects(resolve({context: legacyContext, artifactOverride: expired}), /legacy source-run handoff/);
+  for (const source_run_attempt of [null, 2, ["2"], "0", "02", "bad", "9007199254740992"]) {
+    await assert.rejects(resolve({context: {...baseContext,
+      payload: {...baseContext.payload, client_payload: {source_run_id: "4242", source_run_attempt}}}}),
+      /handoff source attempt/);
+  }
+  for (const steps of [[], [upload, upload], [{...upload, conclusion: "skipped"}]]) {
+    await assert.rejects(resolve({jobs: [{...producer(source), steps}], artifactOverride: expired}),
+      /exact successful native artifact upload/);
+  }
+  await assert.rejects(resolve({artifactOverride: {...expired, digest: ""}}), /immutable exact-attempt artifact/);
+  await assert.rejects(resolve({artifactOverride: {...expired, workflow_run: {id: source.id, head_sha: sha("d")}}}),
+    /exact successful native artifact upload/);
+  await assert.rejects(resolve({artifactOverride: {...expired, created_at: "2026-10-15T12:01:00Z"}}),
+    /did not originate in the exact attempt upload/);
+  await assert.rejects(resolve({artifactOverride: expired, attemptOverride: {run_attempt: 1}}),
+    /attempt differs from the selected run/);
+  await assert.rejects(resolve({artifactOverride: expired, attemptOverride: {run_started_at: "2026-10-15T12:02:00Z"}}),
+    /did not originate in the exact attempt upload/);
+  await assert.rejects(resolve({runs: [source, {...source, run_attempt: 3}], artifactOverride: expired}),
+    /source attempt changed/);
+  const delayedPlay = await resolve({missingAttempt: true, jobs: (run, reads, request) => {
+    if (reads === 1) return [{...producer(run), steps: undefined}];
+    assert.ok(request?.signal instanceof AbortSignal, "exact missing-step refresh shares the source read deadline");
+    return [{...producer(run), steps: [{...playMarker, conclusion: "success"}]}];
+  }});
+  assert.equal(delayedPlay.reads, 2);
+  assert.deepEqual(delayedPlay.output, {}, "the verified delayed exception never exposes a publication source");
+  let sparseReads = 0;
+  await assert.rejects(resolve({missingAttempt: true, jobs: run => {
+    sparseReads++;
+    return [{...producer(run), steps: []}];
+  }}), /PLAY exception step evidence is unavailable within the bounded wait/);
+  assert.equal(sparseReads, 2, "the missing exact-step reread is bounded");
   await assert.rejects(resolve({missingAttempt: true, legacyArchive: true}), /Start a fresh build for the exact current PR tuple/);
   await assert.rejects(resolve({missingAttempt: true}), /Re-run all jobs/);
   assert.ok(publisherWorkflow.includes("artifact_name: ${{ steps.resolve.outputs.artifact_name }}"));
-  const upload = runtimeWorkflow.split("      - name: Upload preview image artifact\n")[1]
+  const uploadStepSource = runtimeWorkflow.split("      - name: Upload preview image artifact\n")[1]
     .split("      - name: Summarize secure PR runtime artifact\n")[0];
-  assert.ok(upload.includes("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"));
-  assert.equal(upload.includes("overwrite: true"), false);
-  const uploadName = upload.match(/^          name: (.+)$/m)[1];
+  assert.ok(uploadStepSource.includes("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"));
+  assert.equal(uploadStepSource.includes("overwrite: true"), false);
+  const uploadName = uploadStepSource.match(/^          name: (.+)$/m)[1];
   const uploaded = run_attempt => ({run_id: source.id, name: uploadName
     .replace("${{ needs.image-meta.outputs.image_tag }}", `pr-merge-${sha("c")}`)
     .replace("${{ github.run_attempt }}", String(run_attempt))});
@@ -861,7 +969,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 from urllib.parse import quote
 
 fixture = Path(os.environ["FIXTURE_DIR"])
@@ -995,24 +1102,39 @@ try:
         assert ("runtime_refresh_claim_attempt=1" in claim_output) == succeeds, claim_output
         if not succeeds:
             assert "positively identified as the original receiver" in retried_claim.stderr, retried_claim.stderr
-    rate_reset = str(int(time.time()) + 3)
+    fixture_clock = fixture / "claim-clock"
+    fixture_clock.mkdir()
+    for name, body in {
+        "date": '#!/usr/bin/env bash\n[[ "$*" == "-u +%s" ]] || exit 2\nprintf "%s\\n" 1770000000\n',
+        "sleep": '#!/usr/bin/env bash\n[[ "$#" == 1 && "$1" =~ ^[0-9]+$ ]] || exit 2\nprintf "%s\\n" "$1" >> "$CLAIM_CLOCK_WAITS"\n',
+    }.items():
+        executable = fixture_clock / name
+        executable.write_text(body)
+        executable.chmod(0o700)
+    waits = fixture_clock / "waits"
+    rate_reset = "1770000003"
     for headers, count, succeeds in [
         (f"X-RateLimit-Remaining: 0\\nX-RateLimit-Reset: {rate_reset}", 2, True),
         ("Retry-After: 1", 2, True),
+        ("Retry-After: 1\\nX-RateLimit-Remaining: 0\\nX-RateLimit-Reset: 1", 2, True),
+        ("X-RateLimit-Remaining: 0\\nX-RateLimit-Reset: 1", 1, False),
         ("Retry-After: 1\\nX-RateLimit-Remaining: 1\\nX-RateLimit-Reset: 9999999999", 2, True),
         ("Retry-After: 1.5", 1, False),
         ("Retry-After: 1\\nRetry-After: 2", 1, False),
         ("X-RateLimit-Remaining: 1\\nX-RateLimit-Reset: 9999999999", 1, False),
     ]:
         claim_lookups.unlink(missing_ok=True)
+        waits.write_text("")
         retried_claim = admit(request, merge, branch, {
             **claim_request, "RUNTIME_CLAIM_LOOKUPS": str(claim_lookups),
+            "PATH": f"{fixture_clock}:{env['PATH']}", "CLAIM_CLOCK_WAITS": str(waits),
             "MOCK_RUNTIME_CLAIM_REF_HTTP_STATUS": "403",
             "MOCK_RUNTIME_CLAIM_REF_RATE_HEADERS": headers,
         })
         assert (retried_claim.returncode == 0) == succeeds, retried_claim.stderr
         assert claim_lookups.read_text().splitlines() == [claim_request["EXPECTED_RUNTIME_CLAIM_REF"]] * count
         assert ("runtime_refresh_claim_attempt=1" in Path(env["GITHUB_OUTPUT"]).read_text()) == succeeds
+        assert waits.read_text().splitlines() == (["3" if rate_reset in headers else "1"] if count == 2 else [])
     unavailable_base = admit(request, merge, branch, {**claim_request, "MOCK_BASE_REF_MISSING": "true"})
     assert unavailable_base.returncode != 0
     assert Path(env["GITHUB_OUTPUT"]).read_text().splitlines() == [
@@ -1020,6 +1142,11 @@ try:
     ]
     assert admit(request, merge, branch, {**claim_request, "TEST_RUNTIME_CLAIM_WITNESS": "b" * 64}).returncode != 0
     assert admit(request, merge, branch, {**claim_request, "TEST_RUNTIME_CLAIM_WITNESS": ""}).returncode != 0
+    noncanonical_witness = admit(request, merge, branch, {
+        **claim_request, "TEST_RUNTIME_CLAIM_WITNESS": claim_witness + "\n",
+    })
+    assert noncanonical_witness.returncode != 0
+    assert not Path(env["GITHUB_OUTPUT"]).read_text()
     assert admit(request, merge, branch, {**claim_request, "EVENT_RUNTIME_REFRESH_CLAIM": ""}).returncode != 0
     malformed_owner = admission_revision + "\n"
     malformed_annotation = {**json.loads(claim_tag["message"]), "owner_revision": malformed_owner}
@@ -1908,6 +2035,12 @@ current_sha="$HEAD_SHA"
 prior_reads="$(wc -l < "$RUNTIME_HEAD_READ_LOG")"
 if [[ "$RUNTIME_HEAD_MODE" == advance && "$prior_reads" -ge 1 ]] ||
    [[ "$RUNTIME_HEAD_MODE" == advance-before-latest && "$prior_reads" -ge 2 ]]; then
+  alias_name=develop
+  [[ "$RUNTIME_HEAD_MODE" != advance-before-latest ]] || alias_name=latest
+  grep -Fxq "benhook1013/account-service/manifests/$alias_name" "$RUNTIME_MANIFEST_LOG"
+  if [[ "$RUNTIME_TARGET_MODE" == alias-different ]]; then
+    grep -Fxq "ghcr.io/benhook1013/account-service:$alias_name" "$RUNTIME_INSPECT_LOG"
+  fi
   current_sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
   : > "$RUNTIME_HEAD_MOVED_MARKER"
 fi
@@ -1945,6 +2078,13 @@ fi
 case "${RUNTIME_TARGET_MODE:-}" in
   missing|denied-package|candidate-moved|source-digest-mismatch|target-digest-mismatch|partial-retained-missing) printf '404\n' ;;
   matching|different|fixed-reuse|inspect-failure) printf '200\n' ;;
+  alias-different)
+    if [[ "$image_url" == */manifests/develop ]]; then
+      printf '200\n'
+    else
+      printf '404\n'
+    fi
+    ;;
   late-fixed-conflict)
     if [[ "$*" == *world-management-service/manifests/"$HEAD_SHA" ]]; then
       printf '200\n'
@@ -1988,6 +2128,7 @@ if [[ "${1:-}" == buildx && "${2:-}" == imagetools && "${3:-}" == inspect ]]; th
     fi
     if [[ "$mode" == candidate-moved ]]; then digest="$fixed"; fi
   else
+    if [[ "$mode" == alias-different && "$tag" == develop ]]; then digest="$fixed"; fi
     if [[ -f "$RUNTIME_REGISTRY_MARKER" ]]; then
       written="$(awk -v target="$image" '$6 == target { print $7 }' "$RUNTIME_REGISTRY_MARKER" | tail -n 1)"
       if [[ -n "$written" ]]; then digest="${written##*@}"; fi
@@ -2170,6 +2311,16 @@ if [[ ! -f "$fixture_dir/runtime-registry-marker" || \
   echo "runtime publisher must permit only the immutable A tag before rejecting movement, never develop/latest after it" >&2
   exit 1
 fi
+
+# An existing alias with a different digest requires the same post-read branch check.
+rm -f "$fixture_dir/runtime-registry-marker"
+movement_status=0
+run_runtime alias-different advance >"$fixture_dir/runtime-head-movement.output" \
+  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
+[[ "$movement_status" -eq 1 && -f "$fixture_dir/runtime-head-moved" ]]
+grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
+  "$fixture_dir/runtime-head-movement.error"
+[[ "$(cat "$fixture_dir/runtime-registry-marker")" == "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}" ]]
 
 # A third-read movement must independently fence the latest alias.
 rm -f "$fixture_dir/runtime-registry-marker"

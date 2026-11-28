@@ -324,7 +324,7 @@ test('a newer exact failure visible during live identity lookup defeats stale ac
   const readPull = api.get;
   let identityReads = 0;
   api.get = async (...args) => {
-    if (++identityReads === 2) {
+    if (++identityReads === 3) {
       assert.ok(f.state.lookups.some(({status, runIds}) => status === 'queued' && runIds.includes(old.id)));
       assert.deepEqual(f.state.producerReads, [], 'the first inventory does not authorize reuse');
       f.runs.push(failed);
@@ -343,7 +343,7 @@ test('an exact native active producer appearing during live identity validation 
   const readPull = api.get;
   let identityReads = 0;
   api.get = async (...args) => {
-    if (++identityReads === 2) {
+    if (++identityReads === 3) {
       assert.ok(f.state.lookups.length > 0);
       assert.ok(f.state.lookups.every(({runIds}) => runIds.length === 0));
       f.runs.push(producer);
@@ -352,7 +352,7 @@ test('an exact native active producer appearing during live identity validation 
   };
   assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
   assert.deepEqual(f.state.producerReads, [producer.id]);
-  assert.equal(identityReads, 2);
+  assert.equal(identityReads, 4);
   assert.deepEqual(f.sent, []);
   assert.equal(f.claimTags.size, 0);
   assert.equal(f.claimRefs.size, 0);
@@ -525,6 +525,21 @@ test('the preview comparison uses fresh priority after the final merge read', as
   assert.ok([...f.claimRefs.keys()].some(ref => ref.startsWith('refs/tags/firemud-runtime-refresh-unsent/')));
 });
 
+test('an ordinary refresh notices closure during the final merge read', async () => {
+  const f = admissionFixture();
+  let claimed = false;
+  f.state.afterClaim = () => { claimed = true; };
+  const getCommit = f.admission.github.rest.repos.getCommit;
+  f.admission.github.rest.repos.getCommit = async options => {
+    const commit = await getCommit(options);
+    if (claimed) f.state.pullObservations.push({state: 'closed'});
+    return commit;
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
+  assert.deepEqual(f.sent, []);
+  assert.ok([...f.claimRefs.keys()].some(ref => ref.startsWith('refs/tags/firemud-runtime-refresh-unsent/')));
+});
+
 test('a bounded dispatch POST preserves custody on an ambiguous timeout', async () => {
   const f = admissionFixture();
   let posts = 0;
@@ -582,6 +597,49 @@ test('admission rereads PR and base through pending mergeability, a stale base p
   assert.equal(f.state.baseReads, 8);
   assert.deepEqual(f.state.waits, [2000, 2000, 2000, 2000, 2000]);
   assert.equal(f.sent[0].client_payload.merge_sha, A);
+});
+
+test('admission identity reads honor a supported provider Retry-After', async () => {
+  const f = admissionFixture();
+  const read = f.admission.github.rest.pulls.get;
+  const wait = f.admission.sleep;
+  let observedRetries = 0;
+  f.admission.github.rest.pulls.get = async request => {
+    if (observedRetries++ === 0) throw Object.assign(new Error('rate limited'), {
+      status: 429, response: {headers: {'retry-after': '7'}},
+    });
+    return read(request);
+  };
+  f.admission.sleep = async milliseconds => {
+    f.state.now += milliseconds;
+    await wait(milliseconds);
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(f.state.waits[0], 7000);
+  assert.equal(f.sent.length, 1);
+});
+
+test('a final rate-limited recheck with insufficient retry time records no send', async () => {
+  const f = admissionFixture();
+  const read = f.admission.github.rest.pulls.get;
+  let claimed = false;
+  let limitedReads = 0;
+  f.state.afterClaim = () => {
+    claimed = true;
+    f.state.now += 200_000;
+  };
+  f.admission.github.rest.pulls.get = async request => {
+    if (claimed) {
+      limitedReads++;
+      throw Object.assign(new Error('rate limited'), {status: 429, response: {headers: {'retry-after': '30'}}});
+    }
+    return read(request);
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'pre-send-unavailable');
+  assert.equal(limitedReads, 1);
+  assert.deepEqual(f.state.waits, []);
+  assert.deepEqual(f.sent, []);
+  assert.ok(f.outputs.get('pre-send-unavailable_claim'));
 });
 
 test('admission bounds waiting for merge computation and aborts immediately on definitive drift', async () => {
@@ -657,7 +715,7 @@ test('a stale or unavailable selected producer leaves an exact refresh eligible'
 test('a producer that completes while the final live tuple is pending cannot suppress repair', async () => {
   const f = admissionFixture();
   f.runs.push(f.makePullRequestRun());
-  f.state.pullObservations = [{}, {mergeable: null, merge_commit_sha: null}];
+  f.state.pullObservations = [{}, {}, {mergeable: null, merge_commit_sha: null}];
   f.state.afterWait = () => { f.runs[0] = {...f.runs[0], status: 'completed', conclusion: 'failure'}; };
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
   assert.deepEqual(f.state.producerReads, []);
@@ -1214,6 +1272,173 @@ test('a successful marker carried from another attempt cannot advance the claim'
   assert.equal(f.sent.length, 1);
 });
 
+test('an ordinary stale wake reuses the successful exact receiver while publication is pending', async () => {
+  const f = admissionFixture();
+  const receiver = f.makeRun({status: 'completed', conclusion: 'success'});
+  f.runs.push(receiver);
+  proveFixtureDispatchBase(f, receiver);
+  f.admission.github.rest.actions.listWorkflowRunArtifacts = async () => assert.fail('no upload evidence to verify');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-complete');
+  assert.equal(f.claimRefs.size, 1);
+  assert.deepEqual(f.sent, []);
+});
+
+function expiredPublicationFixture(previewOnly = false) {
+  const f = admissionFixture();
+  const start = Math.floor(f.state.now / 1000) * 1000 - 120000;
+  const time = offset => new Date(start + offset).toISOString();
+  const receiver = f.makeRun({id: 300, run_attempt: 2, created_at: time(0), status: 'completed', conclusion: 'success'});
+  f.runs.push(receiver);
+  proveFixtureDispatchBase(f, receiver);
+  if (previewOnly) f.admission.input.preview_only = true;
+  const attempt = {...receiver, name: 'Build Runtime Images', created_at: time(10000),
+    run_started_at: time(10000), updated_at: time(50000)};
+  f.receiverJobs.get('300:2').push({id: 2, run_id: 300, run_attempt: 2, head_sha: receiver.head_sha,
+    name: 'PR Full-Stack Smoke (runtime-required=false)', workflow_name: attempt.name, status: 'completed', conclusion: 'success',
+    started_at: time(11000), completed_at: time(45000), steps: [
+      {name: 'Known canonical transition PLAY failure with successful authenticated cleanup', status: 'completed', conclusion: 'skipped'},
+      {name: 'Upload preview image artifact', status: 'completed', conclusion: 'success', started_at: time(35000), completed_at: time(36000)},
+    ]});
+  const artifact = {id: 9001, name: `pr-runtime-images-pr-merge-${A}-attempt-2`, expired: true,
+    digest: `sha256:${'e'.repeat(64)}`, workflow_run: {id: 300, head_sha: receiver.head_sha}, created_at: time(35500)};
+  const publisherPath = '.github/workflows/publish-pr-runtime-images.yml';
+  const publisher = {id: 302, workflow_id: 44, run_attempt: 1, event: 'repository_dispatch', path: publisherPath,
+    head_branch: 'develop', head_sha: D, status: 'completed', conclusion: 'failure', created_at: time(60000),
+    name: 'Publish PR Runtime Images', display_title: 'Publish PR Runtime Images source-run-300 attempt-2',
+    repository: receiver.repository, head_repository: receiver.head_repository};
+  const job = {run_id: publisher.id, run_attempt: publisher.run_attempt, head_sha: publisher.head_sha, status: 'completed'};
+  const fixed = {...job, id: 3, name: 'Publish Fixed PR Merge Image Tags', conclusion: 'skipped', steps: []};
+  const marker = {name: `Exact runtime artifact expired source-300-2 artifact-9001 ${artifact.digest}`,
+    status: 'completed', conclusion: 'failure'};
+  f.receiverJobs.set('302:1', [fixed, {...job, id: 4, name: 'Resolve Exact Runtime Publication Source', conclusion: 'failure', steps: [
+    {name: 'Resolve successful exact source run', status: 'completed', conclusion: 'success'}, marker,
+  ]}]);
+  const {actions} = f.admission.github.rest;
+  const {getWorkflow, getWorkflowRun, getWorkflowRunAttempt, listWorkflowRuns} = actions;
+  const publicationRuns = [publisher];
+  actions.getWorkflow = request => request.workflow_id === 'publish-pr-runtime-images.yml'
+    ? {data: {id: publisher.workflow_id, path: publisherPath, name: publisher.name}} : getWorkflow(request);
+  actions.getWorkflowRun = request => request.run_id === publisher.id
+    ? {data: {...publisher, ...f.state.currentPublisher}} : getWorkflowRun(request);
+  actions.getWorkflowRunAttempt = request => {
+    if (request.run_id !== receiver.id) return getWorkflowRunAttempt(request);
+    assert.equal(request.attempt_number, receiver.run_attempt);
+    return {data: attempt};
+  };
+  actions.listWorkflowRuns = request => {
+    if (request.workflow_id !== publisher.workflow_id) return listWorkflowRuns(request);
+    assert.ok(request.request.signal instanceof AbortSignal);
+    assert.equal(request.request.retries, 0);
+    const createdSince = request.created.slice(0, -3);
+    const runs = publicationRuns.filter(run => Date.parse(run.created_at) >= Date.parse(createdSince));
+    (f.state.publisherCensus ??= []).push({createdSince, ids: runs.map(run => run.id)});
+    return {data: {total_count: runs.length, workflow_runs: runs}};
+  };
+  actions.listWorkflowRunArtifacts = async request => {
+    assert.deepEqual([request.run_id, request.name], [receiver.id, `pr-runtime-images-pr-merge-${A}-attempt-2`]);
+    assert.ok(request.request.signal instanceof AbortSignal);
+    return {data: {total_count: 1, artifacts: [artifact]}};
+  };
+  return {...f, artifact, publisher, publicationRuns, receiver, attempt, fixed, marker};
+}
+
+test('exact retained expired upload and publisher refusal admit one replacement', async t => {
+  for (const previewOnly of [false, true]) {
+    await t.test(previewOnly ? 'preview-only' : 'ordinary', async () => {
+      const f = expiredPublicationFixture(previewOnly);
+      assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+      assert.equal(f.claimRefs.size, 2);
+      assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['2']);
+      assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
+      assert.equal(f.sent.length, 1);
+    });
+  }
+});
+
+function failedPublisherSteps(f) {
+  const observed = f.publisher.created_at;
+  return [
+    {name: 'Validate exact PR source and artifact before registry login', status: 'completed', conclusion: 'failure'},
+    ...['Login to GHCR', 'Publish fixed PR image tags'].map(name => ({
+      name, status: 'completed', conclusion: 'skipped', started_at: observed, completed_at: observed,
+    })),
+  ];
+}
+
+test('native skipped tag step with equal timestamps proves no write after preflight failure', async () => {
+  const f = expiredPublicationFixture();
+  Object.assign(f.fixed, {conclusion: 'failure', steps: failedPublisherSteps(f)});
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(f.sent.length, 1);
+});
+
+test('a successful producer stays held when expiry or the pre-write publisher outcome is uncertain', async t => {
+  for (const [name, change] of Object.entries({
+    'available archive': f => {f.artifact.expired = false;},
+    'different source attempt': f => {f.attempt.run_attempt = 1;},
+    'wrong artifact identifier': f => {f.marker.name = f.marker.name.replace('artifact-9001', 'artifact-9002');},
+    'possibly partial publication': f => {Object.assign(f.fixed, {conclusion: 'failure', steps: [
+      {name: 'Publish fixed PR image tags', status: 'completed', conclusion: 'failure', started_at: f.publisher.created_at},
+    ]});},
+    'contradictory skipped publication': f => {f.fixed.steps.push({name: 'Publish fixed PR image tags',
+      status: 'completed', conclusion: 'success', started_at: f.publisher.created_at});},
+    'incomplete skipped tag timestamps': f => {
+      const steps = failedPublisherSteps(f);
+      delete steps[2].completed_at;
+      Object.assign(f.fixed, {conclusion: 'failure', steps});
+    },
+    'nonmatching skipped tag timestamps': f => {
+      const steps = failedPublisherSteps(f);
+      steps[2].completed_at = new Date(Date.parse(f.publisher.created_at) + 1000).toISOString();
+      Object.assign(f.fixed, {conclusion: 'failure', steps});
+    },
+    'registry access after validation failure': f => {
+      const steps = failedPublisherSteps(f);
+      steps[1].conclusion = 'success';
+      Object.assign(f.fixed, {conclusion: 'failure', steps});
+    },
+    'publisher rerun': f => {f.state.currentPublisher = {run_attempt: 2};},
+    'second publisher': f => {f.publicationRuns.push({...f.publisher, id: 303});},
+    'source-ID-only publisher': f => {f.publisher.display_title = 'Publish PR Runtime Images source-run-300';},
+  })) {
+    await t.test(name, async () => {
+      const f = expiredPublicationFixture();
+      change(f);
+      assert.equal(await admitRuntimeRefresh(f.admission), 'already-complete');
+      assert.equal(f.claimRefs.size, 1);
+      assert.deepEqual(f.sent, []);
+    });
+  }
+});
+
+test('preview-only wake holds a successful receiver with a live artifact or possible publication', async t => {
+  for (const [name, change] of Object.entries({
+    'available archive': f => {f.artifact.expired = false;},
+    'possible prior write': f => {Object.assign(f.fixed, {conclusion: 'failure', steps: [
+      {name: 'Publish fixed PR image tags', status: 'completed', conclusion: 'failure', started_at: f.publisher.created_at},
+    ]});},
+    'successful publisher': f => {f.publisher.conclusion = 'success';},
+  })) {
+    await t.test(name, async () => {
+      const f = expiredPublicationFixture(true);
+      change(f);
+      assert.equal(await admitRuntimeRefresh(f.admission), 'already-complete');
+      assert.equal(f.claimRefs.size, 1);
+      assert.deepEqual(f.sent, []);
+    });
+  }
+});
+
+test('publisher census includes a matching handoff created before the upload', async () => {
+  const f = expiredPublicationFixture();
+  assert.ok(Date.parse(f.attempt.run_started_at) < Date.parse(f.artifact.created_at));
+  f.publicationRuns.push({...f.publisher, id: 303, conclusion: 'success', created_at: f.attempt.run_started_at});
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-complete');
+  assert.deepEqual(f.state.publisherCensus, [{createdSince: f.receiver.created_at, ids: [302, 303]}]);
+  assert.equal(f.claimRefs.size, 1);
+  assert.deepEqual(f.sent, []);
+});
+
 test('an equal commit on a different base ref gets an independent exact claim', async () => {
   const f = admissionFixture();
   f.state.keepHidden = true;
@@ -1226,6 +1451,7 @@ test('an equal commit on a different base ref gets an independent exact claim', 
 
 test('a claim with inconsistent annotation or tag target stays held despite a native terminal receiver', async t => {
   const variants = {
+    'unmodified annotation': null,
     'different target': record => { record.object.sha = A; },
     'malformed owner revision': record => {
       record.message = JSON.stringify({...JSON.parse(record.message), owner_revision: null}) + '\n';
@@ -1234,24 +1460,36 @@ test('a claim with inconsistent annotation or tag target stays held despite a na
     'noncanonical annotation bytes': record => { record.message += '\n'; },
   };
   for (const [name, change] of Object.entries(variants)) {
-    await t.test(name, async () => {
+    await t.test(name, async fixtureTest => {
+      let clock = Date.parse('2026-11-22T12:00:00.750Z');
+      fixtureTest.mock.method(Date, 'now', () => clock);
       const f = admissionFixture();
+      f.state.dispatchCreatedAt = '2026-11-22T12:00:01Z';
       assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+      clock += 2000;
+      f.state.now = clock;
       const [run] = f.runs;
       run.status = 'completed';
-      run.conclusion = 'success';
+      run.conclusion = 'failure';
       proveFixtureDispatchBase(f, run);
       const [record] = f.claimTags.values();
-      change(record);
-      assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
-      assert.equal(f.sent.length, 1);
+      if (change) {
+        change(record);
+        assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
+        assert.equal(f.sent.length, 1);
+      } else {
+        f.state.dispatchCreatedAt = '2026-11-22T12:00:03Z';
+        assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+        assert.ok(f.state.receiverJobReads.includes(`${run.id}:${run.run_attempt}`));
+        assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['1', '2']);
+      }
     });
   }
 });
 
-test('an ambiguous legacy merge-target claim retains its generation until a terminal receiver proves it', async () => {
+test('an ambiguous legacy merge-target claim permits retry after an exact failed receiver proves it', async () => {
   const f = admissionFixture();
-  const legacyRun = f.makeRun({status: 'completed', conclusion: 'success'});
+  const legacyRun = f.makeRun({status: 'completed', conclusion: 'failure'});
   proveFixtureDispatchBase(f, legacyRun);
   const prior = structuredClone(f.claimTags.get(E));
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
@@ -1647,7 +1885,6 @@ for (const [name, mutate] of Object.entries({
   fork: r => r.head_repository.full_name = 'fork/FireMUD',
   wrongEvent: r => r.event = 'workflow_dispatch',
   wrongDispatchBranch: r => r.head_branch = 'attacker',
-  completed: r => {r.status = 'completed'; r.conclusion = 'success';},
   inconsistentConclusion: r => r.conclusion = 'failure',
 })) test(`unrelated/untrusted producer cannot suppress recovery: ${name}`, async () => {
   const f = admissionFixture();
@@ -1659,7 +1896,7 @@ for (const [name, mutate] of Object.entries({
     assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
   }
   mutate(r);
-  const expected = event === 'pull_request' || name === 'completed' ? 'dispatched-observed' : 'claim-held';
+  const expected = event === 'pull_request' ? 'dispatched-observed' : 'claim-held';
   assert.equal(await admitRuntimeRefresh(f.admission), expected);
   assert.equal(f.sent.length, expected === 'dispatched-observed' ? 1 : 0);
 });

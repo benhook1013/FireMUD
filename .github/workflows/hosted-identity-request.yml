@@ -513,7 +513,8 @@ jobs:
               "$GITHUB_REPOSITORY" "$SOURCE_RUN_ID" "$PR_NUMBER" "$base_sha" \
               "$current_head_sha" "$merge_sha" "$effective_image_tag" \
               "pr-${PR_NUMBER}.preview.firedevops.net" \
-              "${{ steps.certificate-identity.outputs.mode }}"
+              "${{ steps.certificate-identity.outputs.mode }}" \
+              "$SOURCE_RUN_ATTEMPT"
             proof_retry_namespace_uid="$(jq -r '.proofRetryNamespaceUid // empty' "$ARTIFACT_DIRECTORY/preview-metadata.json")"
             exposure_mode="$(python3 ./dev-tools/hosted/preview/validate-preview-artifact.py \
               exposure-mode "$ARTIFACT_DIRECTORY/preview-rendered-sanitized.yaml" \
@@ -1346,7 +1347,7 @@ jobs:
           echo "uid=$runtime_uid" >> "$GITHUB_OUTPUT"
 
       - name: Publish trusted preview deployment failure
-        if: ${{ !cancelled() && failure() && steps.recheck-proof-retry.outputs.proceed != 'false' && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
+        if: ${{ !cancelled() && failure() && steps.recheck-proof-retry.outcome != 'failure' && steps.recheck-proof-retry.outputs.proceed != 'false' && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}

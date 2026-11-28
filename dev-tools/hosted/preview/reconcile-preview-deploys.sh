@@ -621,7 +621,7 @@ automatic_preview_has_tuple() {
   elif [[ -n "$manual_title" ]]; then
     dispatch_title="$manual_title"
   fi
-  # 0: exact active tuple, 1: proven nonmatch, 2: unavailable proof, 3: completed upload.
+  # 0: exact active tuple, 1: proven nonmatch, 2: unavailable proof, 3: completed upload, 5: exact stale-retry no-handoff.
   jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100")" || jobs_available=false
   latest="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
   jq -e '
@@ -682,6 +682,32 @@ automatic_preview_has_tuple() {
             and (.status | type == "string") and (.conclusion | type == "string"))
           and ([.steps[] | select(.name == "Explain preview skip")] | length) <= 1)
     ' <<<"$jobs" >/dev/null || return 2
+    if [[ -n "$nonce" ]] && jq -e '.status == "completed" and .conclusion == "success"' <<<"$latest" >/dev/null &&
+      jq -e --arg nonce "$nonce" --arg tuple "$tuple" --argjson id "$run_id" --argjson attempt "$attempt" --arg head "$head" '
+        .jobs as $jobs
+        | [.jobs[] | select(.name == "Preview Plan")] as $plans
+        | [.jobs[] | select(.name == "Render Sanitized Preview Artifact")] as $renders
+        | ($plans | length) == 1 and ($renders | length) == 1
+          and ($plans[0] | .status == "completed" and .conclusion == "success"
+            and .run_id == $id and ((has("run_attempt") | not) or .run_attempt == $attempt)
+            and .head_sha == $head
+            and any(.steps[]; .name == $tuple
+              and .status == "completed" and .conclusion == "success"))
+          and ($renders[0] | .status == "completed" and .conclusion == "success"
+            and .run_id == $id and ((has("run_attempt") | not) or .run_attempt == $attempt)
+            and .head_sha == $head and (.steps | type) == "array"
+            and all(.steps[]; type == "object" and (.name | type == "string")
+              and (.status | type == "string") and (.conclusion | type == "string"))
+            and ([.steps[] | select(.name == ("Preview retry no handoff stale-comparison nonce-" + $nonce)
+              and .status == "completed" and .conclusion == "success")] | length) == 1
+            and ([.steps[] | select(.name == "Render and sanitize preview without credentials"
+              and .status == "completed" and .conclusion == "success")] | length) == 1
+            and ([.steps[] | select(.name == "Upload sanitized render artifact"
+              and .status == "completed" and .conclusion == "skipped")] | length) == 1
+            and ([.steps[] | select(.name == "Upload sanitized render artifact")] | length) == 1)
+      ' <<<"$jobs" >/dev/null; then
+      return 5
+    fi
     if jq -e '.status == "completed" and .conclusion == "success"' <<<"$latest" >/dev/null &&
       jq -e --arg nonce "$nonce" '
         "Preview retry no handoff stale-comparison nonce-" as $prefix
@@ -914,7 +940,7 @@ verify_terminal_preview_retry() {
       fi
       return 1
     fi
-  elif [[ "$source_status" != 4 ]]; then
+  elif [[ "$source_status" != 4 && "$source_status" != 5 ]]; then
     echo "Exact preview receiver ${run_id}/${attempt} did not prove a terminal no-handoff or rendered handoff; reservation stays charged." >&2
     return 1
   fi
@@ -1139,17 +1165,18 @@ recent_successful_source_handoff() {
 evaluate_recent_source_handoff() {
   local pr_number="$1" head_sha="$2" tuple_step="$3" source_runs="$4" dispatch_source_runs="$5"
   local source_candidates source_candidate_count source_inventory_now
-  local run_id run_attempt run_event run_head run_updated_at lookup_status source_updated_epoch now_epoch source_age
+  local run_id run_attempt run_event run_head run_updated_at run_display_title lookup_status source_updated_epoch now_epoch source_age
   local consumer_runs consumer_candidates consumer_candidate_count
   local consumer_run_id consumer_attempt consumer_head consumer_status consumer_created_after
   local run_name="Preview dispatch pr-${pr_number}-base-${base_sha}-head-${head_sha}-merge-${merge_sha}"
+  local manual_run_name="Preview dispatch pr-${pr_number}-base-unknown-head-${head_sha}-merge-unknown"
   local pr_title="PR preview ${pr_number}"
 
   source_inventory_now="$(date -u +%s)"
   if ! source_candidates="$(printf '%s\n' "$source_runs" "$dispatch_source_runs" | jq -r -s \
     --arg repository "$GITHUB_REPOSITORY" --arg head "$head_sha" \
     --arg default_branch "$DEFAULT_BRANCH" --arg workflow_name "$preview_workflow_name" \
-    --arg pr_title "$pr_title" --arg run_name "$run_name" \
+    --arg pr_title "$pr_title" --arg run_name "$run_name" --arg manual_run_name "$manual_run_name" \
     --argjson workflow_id "$preview_workflow_id" \
     --argjson now "$source_inventory_now" --argjson window "$preview_handoff_window_seconds" \
     --argjson pr_number "$pr_number" --arg merge "$merge_sha" "$preview_native_pr_binding_jq"'
@@ -1168,13 +1195,13 @@ evaluate_recent_source_handoff() {
           and .workflow_id == $workflow_id and .event == "repository_dispatch"
           and .status == "completed" and .conclusion == "success"
           and (.name == $workflow_name or .name == .display_title)
-          and .display_title == $run_name
+          and (.display_title == $run_name or .display_title == $manual_run_name)
           and .repository.full_name == $repository and .head_repository.full_name == $repository
           and .head_branch == $default_branch
           and (.path | IN(".github/workflows/preview.yml",
             ".github/workflows/preview.yml@" + $default_branch,
             ".github/workflows/preview.yml@refs/heads/" + $default_branch)))
-        | [.id, .run_attempt, .event, .head_sha, .updated_at])
+        | [.id, .run_attempt, .event, .head_sha, .updated_at, .display_title])
       ]
       | map(.[4] as $updated_at
         | ($updated_at | fromdateiso8601) as $updated
@@ -1191,11 +1218,15 @@ evaluate_recent_source_handoff() {
     return 2
   fi
 
-  while IFS=$'\t' read -r run_id run_attempt run_event run_head run_updated_at; do
+  while IFS=$'\t' read -r run_id run_attempt run_event run_head run_updated_at run_display_title; do
     [[ -n "$run_id" ]] || continue
     completed_preview_source_updated_at=""
     lookup_status=0
-    automatic_preview_has_tuple "$run_id" "$run_attempt" "$run_head" "$tuple_step" "$pr_number" "$run_event" || lookup_status=$?
+    local manual_title=""
+    if [[ "$run_event" == repository_dispatch && "$run_display_title" == "$manual_run_name" ]]; then
+      manual_title="$manual_run_name"
+    fi
+    automatic_preview_has_tuple "$run_id" "$run_attempt" "$run_head" "$tuple_step" "$pr_number" "$run_event" "" "$manual_title" || lookup_status=$?
     if [[ "$lookup_status" -eq 2 ]]; then
       echo "Recent preview-source attempt ${run_id} could not be verified; retry budget unchanged." >&2
       return 2
