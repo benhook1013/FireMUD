@@ -570,9 +570,10 @@ def unresolved_gradle_add_positions(source: str, code: str) -> Iterator[int]:
         elif token.group() == "}":
             dependency_blocks.discard(depth)
             depth -= 1
-        elif token.lastgroup == "qualified_add" or dependency_blocks:
-            if not GRADLE_ADD_LITERAL_CONFIGURATION_RE.match(source, token.end()):
-                yield token.start()
+        elif (token.lastgroup == "qualified_add" or dependency_blocks) and not (
+            GRADLE_ADD_LITERAL_CONFIGURATION_RE.match(source, token.end())
+        ):
+            yield token.start()
 
 
 def runtime_project_dependencies(
@@ -644,6 +645,16 @@ def runtime_project_dependencies(
     return projects
 
 
+def saga_flyway_activation(value: object) -> bool | None:
+    # Boot's conditional property compares the resolved scalar with "true",
+    # ignoring case. It does not use the relaxed Boolean Binder.
+    if isinstance(value, str):
+        return None if "${" in value else value.lower() == "true"
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value is True
+    return None
+
+
 def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]]) -> set[str]:
     adopters = set()
     location_property = "spring.flyway.locations"
@@ -677,7 +688,7 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                 conditional = any(property_name.startswith("spring.config.activate.")
                                   for property_name in properties)
                 if enable_property in properties:
-                    enabled = spring_boolean(properties[enable_property])
+                    enabled = saga_flyway_activation(properties[enable_property])
                     if enabled is None or enable_property in ambiguous:
                         raise ValueError(f"{path}: cannot resolve packaged Saga Flyway enabled setting")
                     if enabled or not conditional:
@@ -692,15 +703,18 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                 if locations is None:
                     locations = []
                 if isinstance(locations, str):
-                    locations = [location.strip(JAVA_TRIM_CHARACTERS) for location in locations.split(",")]
+                    locations = locations.split(",")
                 if not isinstance(locations, list) or not all(
                     isinstance(location, str) and "${" not in location for location in locations
                 ):
                     raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
+                # Flyway defaults to classpath and removes one slash at each path edge.
                 # The default migration root also exposes its nested Saga resources.
-                loads_saga = any(location.startswith("classpath:") and
-                                 location.removeprefix("classpath:").strip("/")
-                                 in {"db/migration", "db/migration/saga"} for location in locations)
+                loads_saga = any(
+                    location.strip(JAVA_TRIM_CHARACTERS).removeprefix("classpath:").removeprefix("/").removesuffix("/")
+                    in {"db/migration", "db/migration/saga"}
+                    for location in locations
+                )
                 if loads_saga or not conditional:
                     # Without runtime profile selection, retain possible Saga history
                     # from conditional documents, and fold unconditional overrides in order.
@@ -1343,12 +1357,29 @@ def run_self_test() -> None:
     check("Saga history in config/ sets the effective parent frontier",
           {**nested_saga_history, local + "V2__new.sql": b"-- new"},
           nested_saga_history, "frontier V1002")
-    for config in (b"spring.flyway.locations: classpath:/db/migration/\n", b"spring.flyway.enabled: true\n"):
+    for config in (
+        b"spring.flyway.locations: classpath:db/migration\n",
+        b"spring.flyway.locations: db/migration\n",
+        b"spring.flyway.locations: classpath:/db/migration/\n",
+        b"spring.flyway.locations: [/db/migration/saga/]\n",
+        b"spring.flyway.enabled: true\n",
+        b"spring.flyway.enabled: 'TrUe'\n",
+        b"spring.flyway.enabled: yes\n",
+    ):
         inherited_saga = {**history, root_saga_config: config}
-        check("Flyway classpath aliases and default locations include Saga history",
+        check("Flyway classpath and activation forms retain Saga from the same parent", inherited_saga, history, None)
+        check("Flyway classpath and activation forms retain the inherited Saga frontier",
               {**inherited_saga, local + "V2__new.sql": b"-- new"},
               inherited_saga, "frontier V1002")
-    for config in (b"spring.flyway.enabled: false\n", b"spring.flyway.locations: classpath:other\n"):
+    for config in (
+        b"spring.flyway.enabled: false\n",
+        b"spring.flyway.enabled: 'yes'\n",
+        b"spring.flyway.enabled: 'on'\n",
+        b"spring.flyway.enabled: 1\n",
+        b"spring.flyway.enabled: ' true '\n",
+        b"spring.flyway.locations: classpath:other\n",
+        b"spring.flyway.locations: filesystem:db/migration\n",
+    ):
         isolated_history = {**history, root_saga_config: config}
         check("Disabled or explicitly separate Flyway does not adopt Saga history",
               {**isolated_history, local + "V2__new.sql": b"-- new"}, isolated_history, None)
@@ -1384,6 +1415,7 @@ def run_self_test() -> None:
           {**shadowed, **low_migration}, shadowed, None)
     for path, config, error_text in (
         (saga_profile, b"spring.flyway.locations: ${custom.locations}\n", "cannot resolve packaged Saga Flyway locations"),
+        (enable_profile, b"spring.flyway.enabled: ${enable}\n", "cannot resolve packaged Saga Flyway enabled"),
         (saga_profile, b"spring.config.import: optional:file:./overrides.yaml\n", "cannot resolve imported packaged Saga"),
         (saga_profile.replace(".yaml", ".properties"), b"spring.flyway.enabled=true\n", "outside YAML"),
     ):

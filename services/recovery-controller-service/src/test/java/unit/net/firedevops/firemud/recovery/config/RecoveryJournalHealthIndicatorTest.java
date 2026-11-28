@@ -57,17 +57,6 @@ class RecoveryJournalHealthIndicatorTest {
     DRIVER_PROTOCOL_LOGGER.setLevel(previousDriverProtocolLoggerLevel);
   }
 
-  @Test
-  void readinessSchemaGuardRequiresNonNullIntegerRejectionOrdinals() {
-    String check =
-        (String) ReflectionTestUtils.getField(RecoveryJournalHealthIndicator.class, "CHECK");
-
-    assertThat(check)
-        .contains("attname = 'attempt_ordinal'")
-        .contains("attnotnull")
-        .contains("atttypid = 'pg_catalog.int4'::regtype");
-  }
-
   @ParameterizedTest
   @CsvSource({"0,2000,false", "5000,2000,true", "750,750,false"})
   void readinessBoundsTheProbeAndRestoresTheBorrowedConnection(
@@ -143,7 +132,15 @@ class RecoveryJournalHealthIndicatorTest {
     var acquiring = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     var borrowFinished = new CountDownLatch(1);
+    var connectionClosed = new CountDownLatch(1);
     try (Connection connection = mock(Connection.class)) {
+      doAnswer(
+              ignored -> {
+                connectionClosed.countDown();
+                return null;
+              })
+          .when(connection)
+          .close();
       when(source.getConnection())
           .thenAnswer(ignored -> {
             acquiring.countDown();
@@ -165,10 +162,12 @@ class RecoveryJournalHealthIndicatorTest {
         assertThat(probes).isNotNull();
         assertThat(probes.getTaskCount()).isEqualTo(1);
         assertThat(verify(source, times(1)).getConnection()).isNull();
+        release.countDown();
+        assertThat(connectionClosed.await(5, TimeUnit.SECONDS)).isTrue();
+        verify(connection).close();
       } finally {
         release.countDown();
         indicator.stopProbes();
-        connection.close();
       }
     }
   }

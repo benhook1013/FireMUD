@@ -62,6 +62,10 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                    AND script = 'V11__retain_owner_rejection_refresh_floor.sql'))) = 11
              FROM recovery_control.flyway_schema_history_recovery_control
              WHERE version IS NOT NULL OR type <> 'SCHEMA')
+            AND EXISTS (
+              SELECT 1 FROM pg_catalog.pg_class
+              WHERE oid = 'recovery_control.flyway_schema_history_recovery_control'::regclass
+                AND relpersistence = 'p')
             AND has_table_privilege(
               'recovery_control.initial_gameplay_release_attempt_local_no_send', 'INSERT')
             AND has_table_privilege(
@@ -139,6 +143,13 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                   WHERE a.attrelid = c.conrelid AND NOT a.attisdropped
                     AND a.attname IN ('outbox_id', 'attempt_id', 'attempt_ordinal')
                   ORDER BY CASE a.attname WHEN 'outbox_id' THEN 0 WHEN 'attempt_id' THEN 1 ELSE 2 END))
+            AND (SELECT count(*) = 3
+              FROM pg_catalog.pg_attribute
+              WHERE attrelid = 'recovery_control.initial_gameplay_release_attempt_local_no_send'::regclass
+                AND NOT attisdropped AND attnotnull
+                AND ((attname = 'outbox_id' AND atttypid = 'pg_catalog.uuid'::regtype)
+                  OR (attname = 'attempt_id' AND atttypid = 'pg_catalog.uuid'::regtype)
+                  OR (attname = 'attempt_ordinal' AND atttypid = 'pg_catalog.int4'::regtype)))
             AND NOT EXISTS (
               SELECT 1
               FROM pg_catalog.pg_index i

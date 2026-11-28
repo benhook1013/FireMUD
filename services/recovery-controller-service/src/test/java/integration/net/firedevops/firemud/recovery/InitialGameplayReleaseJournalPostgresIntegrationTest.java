@@ -1429,7 +1429,11 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
       strings = {
         "rejection_key",
         "rejection_ordinal_type",
+        "rejection_ordinal_nullable",
         "closure_ordinal_type",
+        "closure_ordinal_nullable",
+        "local_no_send_attempt_type",
+        "history_unlogged",
         "rejection_outbox_unique",
         "pending_readback_shape",
         "local_no_send_key",
@@ -1471,6 +1475,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               DROP COLUMN attempt_ordinal,
               ADD COLUMN attempt_ordinal text NOT NULL
             """);
+      } else if ("rejection_ordinal_nullable".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_attempt_rejection"
+                + " ALTER COLUMN attempt_ordinal DROP NOT NULL");
       } else if ("closure_ordinal_type".equals(drift)) {
         packaged.execute(
             """
@@ -1478,6 +1486,17 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               DROP COLUMN attempt_ordinal,
               ADD COLUMN attempt_ordinal text NOT NULL
             """);
+      } else if ("closure_ordinal_nullable".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_attempt_closure"
+                + " ALTER COLUMN attempt_ordinal DROP NOT NULL");
+      } else if ("local_no_send_attempt_type".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_attempt_local_no_send"
+                + " ALTER COLUMN attempt_id TYPE text USING attempt_id::text");
+      } else if ("history_unlogged".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.flyway_schema_history_recovery_control SET UNLOGGED");
       } else if ("pending_readback_shape".equals(drift)) {
         packaged.execute(
             """
@@ -5090,55 +5109,55 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void retainedPartialMustBeAtOrAfterItsStoredDispatch(boolean ownerRejected) {
-    Instant base = Instant.parse("2026-09-01T00:00:00Z");
-    OutboxEntry dispatch = authorizedDispatch(base);
-    UUID operationId = dispatch.effect().operationId();
-    UUID effectId = dispatch.effect().effectId();
-    UUID attemptId = dispatch.lastAttemptId();
-    if (ownerRejected) {
+    for (boolean partialAtDispatch : List.of(false, true)) {
+      clearJournal();
+      Instant base = Instant.parse("2026-09-01T00:00:00Z");
+      OutboxEntry dispatch = authorizedDispatch(base);
+      UUID operationId = dispatch.effect().operationId();
+      UUID effectId = dispatch.effect().effectId();
+      UUID attemptId = dispatch.lastAttemptId();
+      if (ownerRejected) {
+        assertThat(
+                journal.recordRetryableEffectForDispatch(
+                    dispatch, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(6)))
+            .isTrue();
+      }
+      Instant partialAt = base.plusSeconds(partialAtDispatch ? 6 : 5);
+      var partial =
+          readbackFor(
+              dispatch, attemptId, EffectReadbackState.UNKNOWN_OR_PARTIAL, "partial", partialAt);
+      var newerPartial =
+          readbackFor(
+              dispatch,
+              attemptId,
+              EffectReadbackState.UNKNOWN_OR_PARTIAL,
+              "newer-partial",
+              base.plusSeconds(7));
+      Operation operation =
+          journal.recordEffectReadback(dispatch, partial, partialAt.plusSeconds(1));
+      String updateDispatch =
+          "UPDATE recovery_control.initial_gameplay_release_outbox"
+              + " SET last_dispatched_at = CAST(? AS timestamptz) WHERE outbox_id = ?";
       assertThat(
-              journal.recordRetryableEffectForDispatch(
-                  dispatch, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(4)))
-          .isTrue();
+              dsl.execute(
+                  updateDispatch,
+                  base.plusSeconds(6).atOffset(ZoneOffset.UTC),
+                  dispatch.outboxId()))
+          .isEqualTo(1);
+      String retained = storedOutbox(operationId, effectId);
+      if (!partialAtDispatch) {
+        assertThatThrownBy(
+                () -> journal.recordEffectReadback(dispatch, newerPartial, base.plusSeconds(8)))
+            .isInstanceOf(InitialGameplayReleaseConflictException.class)
+            .hasMessageContaining("effect readback is stale");
+        assertThat(storedOutbox(operationId, effectId)).isEqualTo(retained);
+        assertThat(journal.find(operationId)).contains(operation);
+      } else {
+        assertThat(journal.recordEffectReadback(dispatch, newerPartial, base.plusSeconds(8)))
+            .isEqualTo(operation);
+        assertThat(storedOutbox(operationId, effectId)).contains(tupleCodec.digest(newerPartial));
+      }
     }
-    var partial =
-        readbackFor(
-            dispatch,
-            attemptId,
-            EffectReadbackState.UNKNOWN_OR_PARTIAL,
-            "partial",
-            base.plusSeconds(5));
-    var newerPartial =
-        readbackFor(
-            dispatch,
-            attemptId,
-            EffectReadbackState.UNKNOWN_OR_PARTIAL,
-            "newer-partial",
-            base.plusSeconds(7));
-    Operation operation = journal.recordEffectReadback(dispatch, partial, base.plusSeconds(6));
-    String updateDispatch =
-        "UPDATE recovery_control.initial_gameplay_release_outbox"
-            + " SET last_dispatched_at = CAST(? AS timestamptz) WHERE outbox_id = ?";
-    assertThat(
-            dsl.execute(
-                updateDispatch, base.plusSeconds(6).atOffset(ZoneOffset.UTC), dispatch.outboxId()))
-        .isEqualTo(1);
-    String retained = storedOutbox(operationId, effectId);
-    assertThatThrownBy(
-            () -> journal.recordEffectReadback(dispatch, newerPartial, base.plusSeconds(8)))
-        .isInstanceOf(InitialGameplayReleaseConflictException.class)
-        .hasMessageContaining("effect readback is stale");
-    assertThat(storedOutbox(operationId, effectId)).isEqualTo(retained);
-    assertThat(journal.find(operationId)).contains(operation);
-
-    // An observation from the exact stored dispatch instant is a valid floor.
-    assertThat(
-            dsl.execute(
-                updateDispatch, partial.observedAt().atOffset(ZoneOffset.UTC), dispatch.outboxId()))
-        .isEqualTo(1);
-    assertThat(journal.recordEffectReadback(dispatch, newerPartial, base.plusSeconds(8)))
-        .isEqualTo(operation);
-    assertThat(storedOutbox(operationId, effectId)).contains(tupleCodec.digest(newerPartial));
   }
 
   @ParameterizedTest
