@@ -28,7 +28,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.Ordered;
-import org.springframework.core.env.Environment;
+import org.springframework.core.env.ConfigurableEnvironment;
 
 @AutoConfiguration(afterName = "org.springframework.boot.jooq.autoconfigure.JooqAutoConfiguration")
 @AutoConfigureOrder(Ordered.LOWEST_PRECEDENCE)
@@ -36,11 +36,19 @@ public class RecoveryControllerOwnerConfiguration {
   private static final MigrationVersion JOURNAL_BASELINE = MigrationVersion.fromVersion("1");
 
   @Bean
-  static BeanPostProcessor recoveryFlywayConfigurationGuard(
-      ObjectProvider<DataSource> journalDataSource, Environment environment) {
+  static BeanPostProcessor recoveryDatabaseConfigurationGuard(
+      ObjectProvider<DataSource> journalDataSource, ConfigurableEnvironment environment) {
     return new BeanPostProcessor() {
       @Override
       public Object postProcessAfterInitialization(Object bean, String beanName) {
+        if (bean instanceof HikariDataSource hikari && "dataSource".equals(beanName)) {
+          String expectedJdbcUrl = environment.getProperty("spring.datasource.url");
+          if (expectedJdbcUrl != null && expectedJdbcUrl.equals(hikari.getJdbcUrl())) {
+            // Apply the literal credential after Boot has bound the pool's other properties.
+            hikari.setPassword(
+                RecoveryControlDatabaseHostEnvironmentPostProcessor.databasePassword(environment));
+          }
+        }
         if (bean instanceof Flyway flyway) {
           validateEffectiveFlywayConfiguration(
               flyway,

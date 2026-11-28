@@ -141,7 +141,9 @@ CREATE TABLE recovery_control.initial_gameplay_release_attempt_closure (
     readback_digest CHAR(64) NOT NULL,
     dispatched_at TIMESTAMPTZ NOT NULL,
     recorded_at TIMESTAMPTZ NOT NULL,
+    preparation_refresh_after TIMESTAMPTZ NOT NULL,
     CHECK (recorded_at >= dispatched_at),
+    CHECK (preparation_refresh_after >= recorded_at),
     PRIMARY KEY (outbox_id, attempt_id)
 );
 

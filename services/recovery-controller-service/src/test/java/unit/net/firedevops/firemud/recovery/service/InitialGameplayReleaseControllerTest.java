@@ -154,7 +154,8 @@ class InitialGameplayReleaseControllerTest {
     assertThatThrownBy(
             () -> new InitialGameplayReleaseEvidenceProvider.EvidenceResolution(null, null))
         .isInstanceOf(NullPointerException.class);
-    assertThatThrownBy(() -> new InitialGameplayReleaseEffectPort.EffectApplyResult(null, null))
+    assertThatThrownBy(
+            () -> new InitialGameplayReleaseEffectPort.EffectApplyResult(null, null, null))
         .isInstanceOf(NullPointerException.class);
     assertThatThrownBy(
             () -> new InitialGameplayReleaseEffectPort.EffectReadbackResolution(null, null, null))
@@ -540,7 +541,10 @@ class InitialGameplayReleaseControllerTest {
   @Test
   void pendingEffectDefinitiveOwnerRejectionRecordsOwnerRetryProvenance() {
     assertPendingClaimHandling(
-        true, EffectApplyResult.retryableNoEffect("OWNER_REJECTED"), RetrySource.OWNER_REJECTED);
+        true,
+        EffectApplyResult.retryableNoEffect(
+            "OWNER_REJECTED", Instant.parse("2026-09-01T00:00:00Z")),
+        RetrySource.OWNER_REJECTED);
   }
 
   private enum FailedOutcomeWrite {
@@ -549,7 +553,8 @@ class InitialGameplayReleaseControllerTest {
     LOCAL_NO_SEND_SUPERSEDED_ON_RETRY,
     LOCAL_NO_SEND_CONFLICTS_ON_RETRY,
     LOCAL_NO_SEND_STILL_UNAVAILABLE,
-    UNKNOWN_OWNER_OUTCOME
+    UNKNOWN_OWNER_OUTCOME,
+    INCOMPARABLE_OWNER_REJECTION
   }
 
   @ParameterizedTest
@@ -598,6 +603,10 @@ class InitialGameplayReleaseControllerTest {
       when(journal.recordAmbiguousEffectForDispatch(
               dispatched, "EFFECT_CALL_OUTCOME_UNKNOWN", observedAt))
           .thenThrow(unavailable);
+    } else if (scenario == FailedOutcomeWrite.INCOMPARABLE_OWNER_REJECTION) {
+      when(port.apply(eq(effect), any(), eq(ordinal)))
+          .thenReturn(
+              EffectApplyResult.retryableNoEffect("OWNER_REJECTED", observedAt.plusSeconds(1)));
     } else {
       when(port.apply(eq(effect), any(), eq(ordinal)))
           .thenReturn(EffectApplyResult.notDispatched("TRANSPORT_REFUSED"));
@@ -633,7 +642,9 @@ class InitialGameplayReleaseControllerTest {
             port,
             clock);
     switch (scenario) {
-      case LOCAL_NO_SEND_RECORDED_ON_RETRY, LOCAL_NO_SEND_ALREADY_RECORDED ->
+      case LOCAL_NO_SEND_RECORDED_ON_RETRY,
+          LOCAL_NO_SEND_ALREADY_RECORDED,
+          INCOMPARABLE_OWNER_REJECTION ->
           assertThat(controller.reconcileNextEffect(operationId)).isSameAs(operation);
       case LOCAL_NO_SEND_SUPERSEDED_ON_RETRY ->
           assertThat(controller.reconcileNextEffect(operationId)).isSameAs(newerOperation);
@@ -644,11 +655,17 @@ class InitialGameplayReleaseControllerTest {
               .isSameAs(unavailable);
     }
     assertThat(attempt.get()).isNotNull();
+    verify(journal).claimEffect(eq(operationId), eq(effectId), eq(attempt.get()), any());
     verify(port, org.mockito.Mockito.only()).apply(effect, attempt.get(), ordinal);
     verify(clock).instant();
     if (scenario == FailedOutcomeWrite.UNKNOWN_OWNER_OUTCOME) {
       verify(journal)
           .recordAmbiguousEffectForDispatch(dispatched, "EFFECT_CALL_OUTCOME_UNKNOWN", observedAt);
+      verify(journal, never()).recordRetryableEffectForDispatch(any(), any(), any(), any());
+    } else if (scenario == FailedOutcomeWrite.INCOMPARABLE_OWNER_REJECTION) {
+      verify(journal)
+          .recordAmbiguousEffectForDispatch(
+              dispatched, "OWNER_REJECTION_TIME_UNVERIFIED", observedAt);
       verify(journal, never()).recordRetryableEffectForDispatch(any(), any(), any(), any());
     } else {
       var dispatches = ArgumentCaptor.forClass(OutboxEntry.class);
@@ -791,7 +808,9 @@ class InitialGameplayReleaseControllerTest {
               org.mockito.ArgumentMatchers.same(claimed),
               org.mockito.ArgumentMatchers.eq(expectedRetrySource),
               org.mockito.ArgumentMatchers.eq(applyResult.outcomeCode()),
-              any());
+              expectedRetrySource == RetrySource.OWNER_REJECTED
+                  ? eq(applyResult.rejectedAt())
+                  : any());
     }
     verify(journal, never()).recordEffectReadback(any(), any(), any());
     if (!ownsClaim) {
@@ -815,8 +834,9 @@ class InitialGameplayReleaseControllerTest {
   void applyOutcomeCodesUseJournalContract() {
     for (String invalid :
         java.util.List.of("owner_busy", "owner-unavailable", "X".repeat(65), "")) {
-      assertThatThrownBy(
-              () -> InitialGameplayReleaseEffectPort.EffectApplyResult.retryableNoEffect(invalid))
+      assertThatThrownBy(() ->
+              InitialGameplayReleaseEffectPort.EffectApplyResult.retryableNoEffect(
+                  invalid, Instant.EPOCH))
           .isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(
               () -> InitialGameplayReleaseEffectPort.EffectApplyResult.notDispatched(invalid))
@@ -826,7 +846,8 @@ class InitialGameplayReleaseControllerTest {
           .isInstanceOf(IllegalArgumentException.class);
     }
     assertThat(
-            InitialGameplayReleaseEffectPort.EffectApplyResult.retryableNoEffect("OWNER_BUSY")
+            InitialGameplayReleaseEffectPort.EffectApplyResult.retryableNoEffect(
+                    "OWNER_BUSY", Instant.EPOCH)
                 .outcomeCode())
         .isEqualTo("OWNER_BUSY");
   }

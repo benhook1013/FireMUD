@@ -13,9 +13,11 @@ public interface InitialGameplayReleaseEffectPort {
   /**
    * Applies the effect for its exact attempt and dispatch ordinal. RETRYABLE_NO_EFFECT is a
    * definitive owner rejection for this exact attempt, never a timeout or absence observation. The
-   * owner must not apply the rejected attempt later. NOT_DISPATCHED means the local adapter can
-   * prove it never sent this attempt; it is retryable without owner evidence. A possibly
-   * transmitted request must not be classified as NOT_DISPATCHED.
+   * owner must not apply the rejected attempt later. Preserve the authenticated owner rejection
+   * time, comparable to the controller clock and the owner preparation observation times. If the
+   * adapter cannot establish that relationship, return AMBIGUOUS. NOT_DISPATCHED means the local
+   * adapter can prove it never sent this attempt; it is retryable without owner evidence. A
+   * possibly transmitted request must not be classified as NOT_DISPATCHED.
    *
    * <p>For COMMIT_OWNER_AUTHORIZED_HANDOFF, Game Session must verify that the definitive
    * preparation fence is current as part of applying the mutation. The recovery journal's dispatch
@@ -44,9 +46,12 @@ public interface InitialGameplayReleaseEffectPort {
    */
   EffectReadbackResolution readback(TypedEffect effect, UUID attemptId, int attemptOrdinal);
 
-  record EffectApplyResult(ApplyStatus status, String outcomeCode) {
+  record EffectApplyResult(ApplyStatus status, String outcomeCode, Instant rejectedAt) {
     public EffectApplyResult {
       Objects.requireNonNull(status, "status");
+      if ((status == ApplyStatus.RETRYABLE_NO_EFFECT) != (rejectedAt != null)) {
+        throw new IllegalArgumentException("rejectedAt is required exactly for an owner rejection");
+      }
       if (status != ApplyStatus.APPLIED) {
         net.firedevops.firemud.recovery.model.InitialGameplayReleaseModel.requiredOutcomeCode(
             outcomeCode);
@@ -54,19 +59,19 @@ public interface InitialGameplayReleaseEffectPort {
     }
 
     public static EffectApplyResult applied() {
-      return new EffectApplyResult(ApplyStatus.APPLIED, null);
+      return new EffectApplyResult(ApplyStatus.APPLIED, null, null);
     }
 
     public static EffectApplyResult notDispatched(String outcomeCode) {
-      return new EffectApplyResult(ApplyStatus.NOT_DISPATCHED, outcomeCode);
+      return new EffectApplyResult(ApplyStatus.NOT_DISPATCHED, outcomeCode, null);
     }
 
-    public static EffectApplyResult retryableNoEffect(String outcomeCode) {
-      return new EffectApplyResult(ApplyStatus.RETRYABLE_NO_EFFECT, outcomeCode);
+    public static EffectApplyResult retryableNoEffect(String outcomeCode, Instant rejectedAt) {
+      return new EffectApplyResult(ApplyStatus.RETRYABLE_NO_EFFECT, outcomeCode, rejectedAt);
     }
 
     public static EffectApplyResult ambiguous(String outcomeCode) {
-      return new EffectApplyResult(ApplyStatus.AMBIGUOUS, outcomeCode);
+      return new EffectApplyResult(ApplyStatus.AMBIGUOUS, outcomeCode, null);
     }
   }
 

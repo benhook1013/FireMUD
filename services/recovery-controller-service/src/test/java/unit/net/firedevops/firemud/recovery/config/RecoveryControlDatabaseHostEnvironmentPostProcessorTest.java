@@ -825,6 +825,20 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
         .doesNotThrowAnyException();
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"spring.datasource.password", "spring.datasource.hikari.password"})
+  void comparesPasswordOverridesWithoutExpandingTheDedicatedCredential(String property) {
+    var environment =
+        fixtureEnvironment()
+            .withProperty("FIREMUD_RECOVERY_CONTROL_DB_PASSWORD", "fixture${region}tail")
+            .withProperty("region", "west")
+            .withProperty(property, "fixturewesttail");
+    assertThatThrownBy(
+            () -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
+        .hasMessage(property + " must match the dedicated recovery datasource")
+        .hasNoCause();
+  }
+
   @Test
   void refusesEvenAnIdenticalExplicitFlywayEndpoint() {
     var environment =

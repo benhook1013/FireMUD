@@ -88,7 +88,7 @@ class RecoveryJournalHealthIndicatorTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"SCHEMA,SUCCESS,", "SQL,FAILED,1", "SQL,SUCCESS,2"})
+  @CsvSource({"SCHEMA,SUCCESS,", "JDBC,SUCCESS,1", "SQL,FAILED,1", "SQL,SUCCESS,2"})
   void otherHistoryDoesNotQualifyReadiness(
       CoreMigrationType type, MigrationState state, String version) {
     var gate = new RecoveryJournalHealthIndicator();

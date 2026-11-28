@@ -157,6 +157,8 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
         tx.fetchOne(
             """
             SELECT current_setting('log_error_verbosity') = 'terse'
+               AND current_setting('log_destination') ~
+                   '^[[:space:]]*(stderr|syslog)([[:space:]]*,[[:space:]]*(stderr|syslog))*[[:space:]]*$'
                AND current_setting('log_parameter_max_length_on_error') = '0'
                AND current_setting('log_parameter_max_length') = '0' AS redacted,
               current_setting('fsync') = 'on'
@@ -388,7 +390,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                                      AND h.effect_kind = 'commit_owner_authorized_handoff'
                                      AND h.state = 'retryable'
                                      AND (r.preparation_refresh_after < h.last_dispatched_at
-                                          OR COALESCE(r.preparation_refresh_after, c.recorded_at) >= COALESCE(
+                                          OR COALESCE(r.preparation_refresh_after, c.preparation_refresh_after) >= COALESCE(
                                             regexp_replace(
                                               COALESCE(e.preparation_observation_payload ->> 'observedAt',
                                                        e.readback_payload ->> 'observedAt'),
@@ -976,12 +978,20 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
             if (hasRetainedClosure(tx, current, readback.attemptId(), null)) {
               throw conflict("effect attempt closure already exists outside exact replay");
             }
+            Instant refreshAfter = now;
+            if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF
+                && !hasRetainedOwnerRejection(
+                    tx, current, current.lastAttemptId(), current.attemptCount())) {
+              refreshAfter = preparationRefreshFloor(tx, operation, now);
+            }
             int inserted =
                 tx.execute(
                     """
                     INSERT INTO recovery_control.initial_gameplay_release_attempt_closure
-                        (outbox_id, attempt_id, attempt_ordinal, readback_payload, readback_digest, dispatched_at, recorded_at)
-                    VALUES (?, ?, ?, CAST(? AS jsonb), ?, CAST(? AS timestamptz), CAST(? AS timestamptz))
+                        (outbox_id, attempt_id, attempt_ordinal, readback_payload, readback_digest,
+                         dispatched_at, recorded_at, preparation_refresh_after)
+                    VALUES (?, ?, ?, CAST(? AS jsonb), ?, CAST(? AS timestamptz), CAST(? AS timestamptz),
+                            CAST(? AS timestamptz))
                     """,
                     current.outboxId(),
                     readback.attemptId(),
@@ -989,7 +999,8 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                     JSONB.valueOf(tupleCodec.toJson(readback)),
                     readbackDigest,
                     dispatchTime,
-                    toOffsetDateTime(now.truncatedTo(ChronoUnit.MICROS)));
+                    toOffsetDateTime(now.truncatedTo(ChronoUnit.MICROS)),
+                    toOffsetDateTime(refreshAfter.truncatedTo(ChronoUnit.MICROS)));
             if (inserted != 1) {
               throw conflict("effect attempt closure was not inserted");
             }
@@ -1588,7 +1599,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
   }
 
   private record RetainedClosure(
-      EffectReadback readback, Instant dispatchedAt, Instant recordedAt) {}
+      EffectReadback readback, Instant dispatchedAt, Instant preparationRefreshAfter) {}
 
   private RetainedClosure findRetainedClosure(
       DSLContext tx, OutboxEntry current, UUID attemptId, Integer expectedOrdinal) {
@@ -1596,7 +1607,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
         tx.fetchOne(
             """
             SELECT c.attempt_ordinal, c.readback_payload, c.readback_digest, c.dispatched_at,
-                   c.recorded_at, o.last_dispatched_at
+                   c.recorded_at, c.preparation_refresh_after, o.last_dispatched_at
             FROM recovery_control.initial_gameplay_release_attempt_closure c
             JOIN recovery_control.initial_gameplay_release_outbox o ON o.outbox_id=c.outbox_id
             WHERE c.outbox_id=? AND c.attempt_id=?
@@ -1607,12 +1618,15 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     Integer ordinal = row.get("attempt_ordinal", Integer.class);
     OffsetDateTime dispatchedAt = row.get("dispatched_at", OffsetDateTime.class);
     OffsetDateTime recordedAt = row.get("recorded_at", OffsetDateTime.class);
+    OffsetDateTime refreshAfter = row.get("preparation_refresh_after", OffsetDateTime.class);
     if (ordinal == null
         || ordinal < 1
         || ordinal > current.attemptCount()
         || (expectedOrdinal != null && !expectedOrdinal.equals(ordinal))
         || dispatchedAt == null
-        || recordedAt == null) {
+        || recordedAt == null
+        || refreshAfter == null
+        || refreshAfter.isBefore(recordedAt)) {
       throw conflict("retained effect dispatch generation changed");
     }
     if (attemptId.equals(current.lastAttemptId())) {
@@ -1640,7 +1654,19 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
             .isAfter(recordedAt.toInstant())) {
       throw conflict("retained attempt closure does not match the exact dispatched tuple");
     }
-    return new RetainedClosure(retained, dispatchedAt.toInstant(), recordedAt.toInstant());
+    return new RetainedClosure(retained, dispatchedAt.toInstant(), refreshAfter.toInstant());
+  }
+
+  private Instant preparationRefreshFloor(DSLContext tx, Operation operation, Instant outcomeAt) {
+    // Both the outcome and preparation refresh hold the operation lock. An observation already
+    // retained when the outcome is recorded cannot qualify again if the controller clock moved
+    // back.
+    Instant preparationAt =
+        requireAcknowledgedObservation(
+                tx, operation, EffectKind.PREPARE_PLAYABLE_STATE_FENCED, true)
+            .readback()
+            .observedAt();
+    return preparationAt.isAfter(outcomeAt) ? preparationAt : outcomeAt;
   }
 
   private void retainOwnerRejection(
@@ -1650,15 +1676,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
       if (hasRetainedOwnerRejection(tx, current, current.lastAttemptId(), current.attemptCount())) {
         return;
       }
-      // Both the preparation refresh and rejection hold the operation lock. An observation
-      // already retained at rejection cannot qualify again if the controller clock moved back.
-      var preparation =
-          requireAcknowledgedObservation(
-                  tx, operation, EffectKind.PREPARE_PLAYABLE_STATE_FENCED, true)
-              .readback();
-      if (preparation.observedAt().isAfter(floor)) {
-        floor = preparation.observedAt();
-      }
+      floor = preparationRefreshFloor(tx, operation, observedAt);
     }
     int retained =
         tx.execute(
@@ -1828,7 +1846,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     // Exact closure alone does not establish why an earlier handoff did not apply.
     if (rejectionFloor == null
         && current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
-      return closure.recordedAt();
+      return closure.preparationRefreshAfter();
     }
     return rejectionFloor;
   }
