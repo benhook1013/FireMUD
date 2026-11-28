@@ -40,15 +40,18 @@ missing_workflow_timeout_seconds="${HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_S
 publisher_timeout_seconds="${HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS:-${timeout_seconds}}"
 start_epoch="${SECONDS}"
 deadline=$((SECONDS + timeout_seconds))
+utc_timestamp='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
 
 fetch_workflow_runs() {
   local endpoint="$1"
   local wait_context="$2"
   local remaining_seconds="${3:-}"
-  local payload
+  local inventory_kind="${4:-producer}"
+  local payload inventory_deadline
   local -a bound=()
   if [[ -n "$remaining_seconds" ]]; then
     (( remaining_seconds > 0 )) || return 1
+    inventory_deadline=$((SECONDS + remaining_seconds))
     bound=(timeout --signal=KILL "$remaining_seconds")
   fi
 
@@ -60,12 +63,18 @@ fetch_workflow_runs() {
 
   # REST pages are separate observations. Reject gaps, duplicates and changing
   # totals before any caller infers absence from the listed runs.
-  if ! jq -se '
+  if [[ -n "$remaining_seconds" ]]; then
+    remaining_seconds=$((inventory_deadline - SECONDS))
+    (( remaining_seconds > 0 )) || return 1
+    bound=(timeout --signal=KILL "$remaining_seconds")
+  fi
+  if ! "${bound[@]}" jq -se --arg kind "$inventory_kind" '
       length == 1 and (.[0] |
         type == "array" and length > 0 and
         all(.[]; type == "object" and (.workflow_runs | type == "array")) and
         (.[0].total_count as $total |
           ($total | type == "number" and floor == . and . >= 0) and
+          ($kind != "publisher" or $total <= 1000) and
           length == ([1, (($total / 100) | ceil)] | max) and
           all(to_entries[]; .key as $page | .value |
             .total_count == $total and
@@ -74,8 +83,8 @@ fetch_workflow_runs() {
             all($ids[]; type == "number" and floor == . and . > 0) and
             ($ids | unique | length) == $total)))
     ' <<<"$payload" >/dev/null; then
-    printf 'GitHub runtime-image producer inventory is incomplete or inconsistent while %s.\n' \
-      "$wait_context" >&2
+    printf 'GitHub runtime-image %s inventory is incomplete or inconsistent while %s.\n' \
+      "$inventory_kind" "$wait_context" >&2
     return 1
   fi
 
@@ -230,71 +239,48 @@ if (alternates or branch_alternates) and len(ranked) > limit:
 }
 
 fetch_publisher_runs() {
-  local remaining_seconds="${4:-}"
-  local -a bound=()
-  if [[ -n "$remaining_seconds" ]]; then
-    (( remaining_seconds > 0 )) || return 1
-    bound=(timeout --signal=KILL "$remaining_seconds")
+  local event="$1" lower="$2" upper="$3" remaining_seconds="$4"
+  local inventory_deadline=$((SECONDS + remaining_seconds)) pages
+  # The source parser validates the lower timestamp and date supplies the upper.
+  if [[ "$event" != workflow_run && "$event" != repository_dispatch ]] ||
+    [[ ! "$lower" =~ $utc_timestamp || ! "$upper" =~ $utc_timestamp || "$lower" > "$upper" ]]; then
+    printf 'Publisher coverage unavailable: creation window or event is invalid.\n' >&2
+    return 1
   fi
-  "${bound[@]}" python3 - "${GITHUB_REPOSITORY}" "$1" "$2" "$3" <<'PY_PUBLISHERS'
+  if ! pages="$(fetch_workflow_runs \
+    "repos/${GITHUB_REPOSITORY}/actions/workflows/publish-pr-runtime-images.yml/runs?event=${event}&created=${lower}..${upper}&per_page=100" \
+    'listing exact-window publishers' "$((inventory_deadline - SECONDS))" publisher)" ||
+    (( SECONDS >= inventory_deadline )) ||
+    ! timeout --signal=KILL "$((inventory_deadline - SECONDS))" python3 -c '
 import json
 import re
-import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 
-repository, event, lower_text, upper_text = sys.argv[1:]
-
-def unavailable(reason):
-    print(f"Publisher coverage unavailable: {reason}.", file=sys.stderr)
-    raise SystemExit(1)
+event, lower, upper, grammar = sys.argv[1:]
 
 def timestamp(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
-        unavailable("creation-window timestamp is malformed")
-    try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except ValueError:
-        unavailable("creation-window timestamp is invalid")
+    if not isinstance(value, str) or not re.fullmatch(grammar, value):
+        raise ValueError("expected an exact UTC timestamp")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
 
-lower, upper = timestamp(lower_text), timestamp(upper_text)
-if lower > upper or event not in {"workflow_run", "repository_dispatch"}:
-    unavailable("creation window or event is invalid")
-endpoint = f"repos/{repository}/actions/workflows/publish-pr-runtime-images.yml/runs?event={event}&created={lower_text}..{upper_text}&per_page=100"
-records, seen, total = [], set(), None
-page_number = 1
-while True:
-    result = subprocess.run(["gh", "api", f"{endpoint}&page={page_number}"], capture_output=True, text=True)
-    if result.returncode:
-        unavailable("exact-window GitHub API lookup failed")
-    try:
-        page = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        unavailable("exact-window API response is malformed")
-    if not isinstance(page, dict) or type(page.get("total_count")) is not int or not isinstance(page.get("workflow_runs"), list):
-        unavailable("exact-window API envelope is malformed")
-    count = page["total_count"]
-    if count < 0 or count > 1000:
-        unavailable("exact-window run count exceeds the 1000-record filtered API ceiling")
-    if total is None:
-        total = count
-    elif total != count:
-        unavailable("exact-window page totals changed")
-    runs = page["workflow_runs"]
-    if len(runs) != min(100, total - len(records)):
-        unavailable("exact-window page coverage is incomplete")
-    for run in runs:
-        if not isinstance(run, dict) or type(run.get("id")) is not int or run["id"] <= 0 or run["id"] in seen or run.get("event") != event:
-            unavailable("exact-window run identity or event is malformed")
-        if not lower <= timestamp(run.get("created_at")) <= upper:
-            unavailable("run creation time is outside the exact window")
-        seen.add(run["id"])
-        records.append(run)
-    if len(records) == total:
-        break
-    page_number += 1
-print(json.dumps({"workflow_runs": records}))
-PY_PUBLISHERS
+try:
+    lower, upper = timestamp(lower), timestamp(upper)
+    pages = json.load(sys.stdin)
+    runs = [run for page in pages for run in page["workflow_runs"]]
+    if any(type(page["total_count"]) is not int for page in pages) or any(
+        type(run["id"]) is not int or run.get("event") != event
+        or not lower <= timestamp(run.get("created_at")) <= upper for run in runs
+    ):
+        raise ValueError("invalid publisher inventory")
+except (KeyError, TypeError, ValueError):
+    print("Publisher exact-window records are malformed or out of scope.", file=sys.stderr)
+    raise SystemExit(1)
+print(json.dumps({"workflow_runs": runs}))
+    ' "$event" "$lower" "$upper" "$utc_timestamp" <<<"$pages"; then
+    printf 'Publisher coverage unavailable: incomplete or invalid exact-window inventory.\n' >&2
+    return 1
+  fi
 }
 
 read_publisher_state() {
