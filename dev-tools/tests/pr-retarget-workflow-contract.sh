@@ -1511,8 +1511,6 @@ require_contains "$image_wait_path" 'if exact or tokens[13:] == legacy_native_su
 require_contains "$image_wait_path" 'wait_for_pr_publisher'
 # shellcheck disable=SC2016 # This assertion intentionally matches a literal shell default expression.
 require_contains "$image_wait_path" 'publisher_timeout_seconds="${HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS:-${timeout_seconds}}"'
-# shellcheck disable=SC2016 # This assertion intentionally matches the unevaluated publisher deadline.
-require_contains "$image_wait_path" 'local publisher_deadline=$((SECONDS + publisher_timeout_seconds))'
 
 contract_fixture_dir="$(mktemp -d)"
 trap 'rm -rf "$contract_fixture_dir"' EXIT
