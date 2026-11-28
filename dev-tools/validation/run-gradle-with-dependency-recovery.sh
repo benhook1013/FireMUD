@@ -181,11 +181,17 @@ classify_failure_body() {
         pom_candidate_429 = 1
       }
       if (pom_download_step) {
+        if (pom_download_step == 3 && !pom_chain_disabled &&
+            line == "> Repository MavenRepo is disabled due to earlier error below:") {
+          pom_chain_disabled = 1
+          return
+        }
         if (line != pom_chain[pom_download_step]) {
           pom_mismatch = 1
           pom_download_step = 0
-        } else if (pom_download_step == 6) {
+        } else if (pom_download_step == 7 || (pom_download_step == 6 && !pom_chain_disabled)) {
           pom_downloads++
+          pom_disabled_downloads += pom_chain_disabled
           pom_download_step = 0
         } else {
           pom_download_step++
@@ -206,6 +212,8 @@ classify_failure_body() {
         pom_chain[4] = "> Could not get resource " quote pom_url quote "."
         pom_chain[5] = "> Could not GET " quote pom_url quote "."
         pom_chain[6] = "> Received status code 429 from server: Too Many Requests"
+        pom_chain[7] = "> There is 1 more failure with an identical cause."
+        pom_chain_disabled = 0
         pom_download_step = 1
         pom_candidate = 1
       }
@@ -332,7 +340,7 @@ classify_failure_body() {
         mavenrepo_disabled++
         next
       }
-      if (wrapped_cache_cause && mavenrepo_disabled == 1 &&
+      if ((wrapped_cache_cause || pom_disabled_downloads == 1) && mavenrepo_disabled == 1 &&
           line == "> There is 1 more failure with an identical cause.") {
         next
       }
@@ -566,10 +574,14 @@ classify_failure_body() {
         print "before-compile-cached-configuration-only"
         exit 0
       }
-      if (pom_downloads && !invalid && !pom_mismatch && !pom_download_step &&
+      # Repository disablement can wrap one matching POM failure with one
+      # exact duplicate-cause summary. Keep it distinct from mixed chains.
+      valid_pom_shape = !mavenrepo_disabled ||
+        (mavenrepo_disabled == 1 && pom_disabled_downloads == 1 && pom_downloads == 1)
+      if (pom_downloads && valid_pom_shape && !invalid && !pom_mismatch && !pom_download_step &&
           !jar_downloads && !jar_download_step &&
           compile_classpath_wrapper == 1 && resolved_configuration == expected_compile_configuration &&
-          resolver_roots == 1 && other_cause_lines == 2 + 7 * pom_downloads && cache_summary <= 1) {
+          resolver_roots == 1 && other_cause_lines == 2 + 7 * pom_downloads + 2 * pom_disabled_downloads && cache_summary <= 1) {
         print "before-compile-cached-configuration-only"
         exit 0
       }

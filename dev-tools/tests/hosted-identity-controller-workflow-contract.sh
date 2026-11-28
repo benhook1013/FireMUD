@@ -851,14 +851,18 @@ waiter = Path(sys.argv[12])
 telnet_port_resolver = Path(sys.argv[13])
 staged_dev_demo_rollout = Path(sys.argv[14]).read_text(encoding="utf-8")
 
-for job_name in ("validate-target", "prepare-runtime", "deploy-runtime"):
+canonical_python = {"name": "Set up canonical Python", "uses": "./.github/actions/setup-python"}
+expected_caller_python = {
+    "validate-target": [{**canonical_python, "with": {"requirements": "yaml"}}],
+    "prepare-runtime": [],
+    "deploy-runtime": [canonical_python],
+}
+for job_name, expected_steps in expected_caller_python.items():
     caller_python_steps = [
         step for step in workflow["jobs"][job_name]["steps"]
         if step.get("uses") == "./.github/actions/setup-python"
     ]
-    expected_python_steps = [{"name": "Set up canonical Python", "uses": "./.github/actions/setup-python",
-                              "with": {"requirements": "yaml"}}] if job_name == "validate-target" else []
-    assert caller_python_steps == expected_python_steps, (job_name, caller_python_steps)
+    assert caller_python_steps == expected_steps, (job_name, caller_python_steps)
 assert any(
     step.get("uses") == "./.github/actions/resolve-certificate-identity-mode"
     for step in workflow["jobs"]["validate-target"]["steps"]
@@ -1888,6 +1892,15 @@ for artifact_job_name in ("prepare-runtime", "deploy-runtime"):
     assert artifact_job_steps.index(trusted_checkout) < artifact_job_steps.index(
         artifact_call
     )
+    if artifact_job_name == "deploy-runtime":
+        assert (
+            deploy_steps.index(trusted_checkout)
+            < deploy_steps.index(canonical_python)
+            < deploy_steps.index(deploy_by_name["Validate kubectl client/server skew"])
+            < deploy_steps.index(deploy_by_name["Revalidate open PR before privileged deployment"])
+            < deploy_steps.index(deploy_by_name["Recheck proof retry under the preview allocation lock"])
+            < deploy_steps.index(artifact_call)
+        )
 assert trusted_source.count("./.github/actions/download-validated-preview-artifact") == 2
 assert "actions/download-artifact@" not in trusted_source
 active_request = deploy_by_name["Apply canonical Active request"]

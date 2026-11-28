@@ -579,6 +579,66 @@ for mutation in auth wrong-project wrong-coordinate wrong-origin wrong-pom missi
   assert_no_retry
 done
 
+# Maven Central can disable the repository and repeat the same exact failure
+# once while Gradle serializes the Gateway compile classpath.
+write_disabled_compile_classpath_pom_429_cause() {
+  cat > "$CASE_DIR/cause.log" <<'LOG'
+> Task :buildSrc:compileKotlin FROM-CACHE
+> Task :buildSrc:jar
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Configuration cache state could not be cached: field `classpath` of task `:spring-cloud-gateway:compileJava` of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration'
+> Could not resolve all files for configuration ':spring-cloud-gateway:compileClasspath'.
+   > Could not resolve org.springframework.cloud:spring-cloud-starter-gateway-server-webflux:5.1.0.
+     Required by:
+         project ':spring-cloud-gateway'
+      > Repository MavenRepo is disabled due to earlier error below:
+         > Could not resolve org.springframework.cloud:spring-cloud-starter-gateway-server-webflux:5.1.0.
+            > Could not get resource 'https://repo.maven.apache.org/maven2/org/springframework/cloud/spring-cloud-starter-gateway-server-webflux/5.1.0/spring-cloud-starter-gateway-server-webflux-5.1.0.pom'.
+               > Could not GET 'https://repo.maven.apache.org/maven2/org/springframework/cloud/spring-cloud-starter-gateway-server-webflux/5.1.0/spring-cloud-starter-gateway-server-webflux-5.1.0.pom'.
+                  > Received status code 429 from server: Too Many Requests
+> There is 1 more failure with an identical cause.
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+LOG
+}
+
+for retry_status in 0 1; do
+  new_case "compile-classpath-disabled-repository-429-retry-$retry_status"
+  write_disabled_compile_classpath_pom_429_cause
+  # shellcheck disable=SC2016
+  write_wrapper 'if [[ "$call_count" -eq 1 || '"$retry_status"' -ne 0 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
+  run_case spring-cloud-gateway "$retry_status"
+  assert_call_count 2
+  for attempt in 1 2; do
+    assert_call "$attempt" "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :spring-cloud-gateway:check -PfullCheck --profile --info --console=plain"
+  done
+  assert_rate_limit_delay
+  assert_output_contains "with cached dependency metadata"
+done
+
+for mutation in wrong-module wrong-coordinate wrong-repository wrong-origin wrong-pom missing-duplicate extra-cause auth test-started; do
+  new_case "compile-classpath-disabled-repository-429-$mutation"
+  write_disabled_compile_classpath_pom_429_cause
+  case "$mutation" in
+    wrong-module) sed -i 's/:spring-cloud-gateway:compileClasspath/:account-service:compileClasspath/' "$CASE_DIR/cause.log" ;;
+    wrong-coordinate) sed -i '/^         > Could not resolve/s/webflux:5.1.0/webflux:5.1.1/' "$CASE_DIR/cause.log" ;;
+    wrong-repository) sed -i 's/Repository MavenRepo/Repository OtherRepo/' "$CASE_DIR/cause.log" ;;
+    wrong-origin) sed -i 's/repo.maven.apache.org/repository.invalid/g' "$CASE_DIR/cause.log" ;;
+    wrong-pom) sed -i '/Could not GET/s/webflux-5.1.0.pom/webflux-5.1.1.pom/' "$CASE_DIR/cause.log" ;;
+    missing-duplicate) sed -i '/There is 1 more failure/d' "$CASE_DIR/cause.log" ;;
+    extra-cause) sed -i '/^[*] Try:/i > A second unrelated failure.' "$CASE_DIR/cause.log" ;;
+    auth) sed -i 's/429 from server: Too Many Requests/403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
+    test-started) sed -i '1i > Task :spring-cloud-gateway:test FAILED' "$CASE_DIR/cause.log" ;;
+  esac
+  # shellcheck disable=SC2016
+  write_wrapper 'cat "$CASE_DIR/cause.log"; exit 1'
+  run_case spring-cloud-gateway 1
+  assert_no_retry
+done
+
 new_case annotation-processor-disabled-repository-429
 write_disabled_processor_pom_429_cause
 # shellcheck disable=SC2016
