@@ -33,6 +33,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.env.YamlPropertySourceLoader;
@@ -42,6 +44,7 @@ import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
 import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration;
+import org.springframework.boot.jdbc.autoconfigure.JdbcConnectionDetails;
 import org.springframework.boot.jooq.autoconfigure.JooqAutoConfiguration;
 import org.springframework.boot.jooq.autoconfigure.SpringTransactionProvider;
 import org.springframework.boot.test.context.TestComponent;
@@ -123,7 +126,9 @@ class RecoveryControllerOwnerConfigurationTest {
           HikariDataSource datasource = context.getBean(HikariDataSource.class);
           assertThat(datasource.getJdbcUrl())
               .isEqualTo(
-                  "jdbc:postgresql://recovery-control.invalid:5544/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s");
+                  "jdbc:postgresql://recovery-control.invalid:5544/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s&socketTimeout=30");
+          assertThat(datasource.isReadOnly()).isFalse();
+          assertThat(datasource.isAutoCommit()).isTrue();
           Flyway flyway = context.getBean(Flyway.class);
           assertThat(flyway.getConfiguration().getDataSource()).isSameAs(datasource);
           assertThat(flyway.getConfiguration().getLocations())
@@ -135,10 +140,49 @@ class RecoveryControllerOwnerConfigurationTest {
           var proxy = (TransactionAwareDataSourceProxy) provider.dataSource();
           assertThat(proxy.getTargetDataSource()).isSameAs(datasource);
           assertThat(flyway.getConfiguration().getIgnoreMigrationPatterns()).isEmpty();
+          assertThat(flyway.getConfiguration().isSkipDefaultCallbacks()).isTrue();
+          assertThat(flyway.getConfiguration().getCallbackLocations()).isEmpty();
           assertThat(context.getBean(RecoveryJournalHealthIndicator.class).health().getStatus())
               .isEqualTo(Status.DOWN);
         });
     assertThat(migrationCalls).hasValue(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "spring.datasource.hikari.read-only=true",
+        "spring.datasource.hikari.auto-commit=false"
+      })
+  void jdbcPoolRequiresWritesAndAutocommitBeforeMigration(String property) {
+    AtomicInteger migrationCalls = new AtomicInteger();
+    databaseWiringRunner(null, migrationCalls)
+        .withPropertyValues(property)
+        .run(context -> {
+          assertThat(context).hasFailed();
+          assertThat(context.getStartupFailure())
+              .hasStackTraceContaining(
+                  "Recovery Flyway requires a writable journal datasource with autocommit enabled");
+        });
+    assertThat(migrationCalls).hasValue(0);
+  }
+
+  @Test
+  void alternateJdbcConnectionDetailsAreRejectedBeforeMigration() {
+    var details = mock(JdbcConnectionDetails.class);
+    when(details.getJdbcUrl())
+        .thenReturn("jdbc:postgresql://other-recovery.invalid:5544/firemud_recovery_control");
+    when(details.getDriverClassName()).thenReturn("org.postgresql.Driver");
+    AtomicInteger migrationCalls = new AtomicInteger();
+    databaseWiringRunner(null, migrationCalls)
+        .withBean(JdbcConnectionDetails.class, () -> details)
+        .run(context -> {
+          assertThat(context).hasFailed();
+          assertThat(context.getStartupFailure())
+              .hasStackTraceContaining(
+                  "Recovery Flyway must use the configured dedicated JDBC endpoint");
+        });
+    assertThat(migrationCalls).hasValue(0);
   }
 
   @Test
@@ -181,6 +225,15 @@ class RecoveryControllerOwnerConfigurationTest {
     assertEffectiveFlywayOverrideRejected(
         configuration -> configuration.ignoreMigrationPatterns("*:future"),
         "Recovery Flyway must validate the complete migration history");
+  }
+
+  @Test
+  void effectiveCallbackDiscoveryCustomizersAreRejectedBeforeMigration() {
+    String diagnostic = "Recovery Flyway requires only the transactional migration callback";
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.skipDefaultCallbacks(false), diagnostic);
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.callbackLocations("classpath:db/callbacks"), diagnostic);
   }
 
   @Test

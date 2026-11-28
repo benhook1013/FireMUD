@@ -7,7 +7,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import org.springframework.boot.EnvironmentPostProcessor;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.properties.bind.Bindable;
@@ -74,7 +73,7 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
               + host
               + ":"
               + port
-              + "/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s";
+              + "/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s&socketTimeout=30";
       var primaryUrl = binder.bind("spring.datasource.url", String.class);
       if (!primaryUrl.isBound() || !Objects.equals(primaryUrl.get(), url)) {
         throw new SafeOverrideException(
@@ -226,19 +225,13 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
       throw new SafeOverrideException(
           "spring.flyway.callback-locations is unsupported for the recovery migrations");
     }
-    List<String> ignoreMigrationPatterns =
-        binder
-            .bind("spring.flyway.ignore-migration-patterns", Bindable.listOf(String.class))
-            .orElse(List.of("*:future"));
-    Set<String> futureOnlyPatterns = Set.of("*:future", "versioned:future", "repeatable:future");
-    if (ignoreMigrationPatterns == null
-        || ignoreMigrationPatterns.stream()
-            .anyMatch(pattern ->
-                pattern == null
-                    || !futureOnlyPatterns.contains(
-                        pattern.trim().replaceFirst("[\\x00-\\x20]*:[\\x00-\\x20]*", ":")))) {
+    if (!List.of()
+        .equals(
+            binder
+                .bind("spring.flyway.ignore-migration-patterns", Bindable.listOf(String.class))
+                .orElse(List.of()))) {
       throw new SafeOverrideException(
-          "spring.flyway.ignore-migration-patterns may only ignore future migrations");
+          "spring.flyway.ignore-migration-patterns must be empty for complete recovery migration validation");
     }
     if (!"flyway_schema_history_recovery_control"
         .equals(binder.bind("spring.flyway.table", String.class).orElse(null))) {

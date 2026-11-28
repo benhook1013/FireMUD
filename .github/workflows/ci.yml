@@ -110,14 +110,24 @@ jobs:
               const eventPr = context.payload?.pull_request;
               const base = eventPr?.base?.sha;
               const head = eventPr?.head?.sha;
+              const merge = context.sha;
               const validSha = sha => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) &&
                 sha !== "0".repeat(40);
-              if (!validSha(base) || !validSha(head) || base === head ||
+              if (!validSha(base) || !validSha(head) || !validSha(merge) ||
+                  new Set([base, head, merge]).size !== 3 ||
                   !Number.isInteger(eventPr.changed_files) || eventPr.changed_files <= 0 ||
                   eventPr.changed_files >= 300) {
                 return null;
               }
               try {
+                const { data: checkout } = await github.rest.repos.getCommit({
+                  ...context.repo,
+                  ref: merge,
+                });
+                if (checkout?.sha !== merge || checkout.parents?.length !== 2 ||
+                    checkout.parents[0]?.sha !== base || checkout.parents[1]?.sha !== head) {
+                  return null;
+                }
                 const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
                   ...context.repo,
                   basehead: base + "..." + head,

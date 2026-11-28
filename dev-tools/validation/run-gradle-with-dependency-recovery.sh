@@ -65,6 +65,7 @@ has_substantive_failure() {
   local resolution_boundary="$2"
 
   grep -Eq '(^|[[:space:]])(Compilation failed|Compilation error|error:|e: file:|There were failing tests)' "$log_path" && return 0
+  grep -Fxq '# A fatal error has been detected by the Java Runtime Environment:' "$log_path" && return 0
 
   awk -v resolution_boundary="$resolution_boundary" '
     /^> Task / {

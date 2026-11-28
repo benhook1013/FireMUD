@@ -64,6 +64,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -545,6 +546,7 @@ class InitialGameplayReleaseControllerTest {
   private enum FailedOutcomeWrite {
     LOCAL_NO_SEND_RECORDED_ON_RETRY,
     LOCAL_NO_SEND_ALREADY_RECORDED,
+    LOCAL_NO_SEND_SUPERSEDED_ON_RETRY,
     LOCAL_NO_SEND_CONFLICTS_ON_RETRY,
     LOCAL_NO_SEND_STILL_UNAVAILABLE,
     UNKNOWN_OWNER_OUTCOME
@@ -557,6 +559,8 @@ class InitialGameplayReleaseControllerTest {
     var port = mock(InitialGameplayReleaseEffectPort.class);
     var clock = mock(Clock.class);
     var operation = mock(Operation.class);
+    var newerOperation = mock(Operation.class);
+    var currentOperation = new AtomicReference<>(operation);
     var scope = mock(Scope.class);
     var effect = mock(PreparePlayableStateFencedEffect.class);
     var pending = mock(OutboxEntry.class);
@@ -574,7 +578,7 @@ class InitialGameplayReleaseControllerTest {
     when(dispatched.state()).thenReturn(EffectOutboxState.DISPATCHED);
     when(dispatched.effect()).thenReturn(effect);
     when(dispatched.attemptCount()).thenReturn(ordinal);
-    when(journal.find(operationId)).thenReturn(Optional.of(operation));
+    when(journal.find(operationId)).thenAnswer(ignored -> Optional.of(currentOperation.get()));
     when(journal.findNextEffect(operationId)).thenReturn(Optional.of(pending));
     var attempt = new AtomicReference<UUID>();
     when(journal.claimEffect(eq(operationId), eq(effectId), any(), any()))
@@ -600,7 +604,8 @@ class InitialGameplayReleaseControllerTest {
       when(journal.recordRetryableEffectForDispatch(
               dispatched, RetrySource.NOT_DISPATCHED, "TRANSPORT_REFUSED", observedAt))
           .thenAnswer(invocation -> {
-            if (scenario == FailedOutcomeWrite.LOCAL_NO_SEND_ALREADY_RECORDED) {
+            if (scenario == FailedOutcomeWrite.LOCAL_NO_SEND_ALREADY_RECORDED
+                || scenario == FailedOutcomeWrite.LOCAL_NO_SEND_SUPERSEDED_ON_RETRY) {
               retained.set(true);
             }
             throw unavailable;
@@ -613,6 +618,10 @@ class InitialGameplayReleaseControllerTest {
               retained.set(true);
             }
             assertThat(retained.get()).isTrue();
+            if (scenario == FailedOutcomeWrite.LOCAL_NO_SEND_SUPERSEDED_ON_RETRY) {
+              currentOperation.set(newerOperation);
+              return false;
+            }
             return true;
           });
     }
@@ -626,6 +635,8 @@ class InitialGameplayReleaseControllerTest {
     switch (scenario) {
       case LOCAL_NO_SEND_RECORDED_ON_RETRY, LOCAL_NO_SEND_ALREADY_RECORDED ->
           assertThat(controller.reconcileNextEffect(operationId)).isSameAs(operation);
+      case LOCAL_NO_SEND_SUPERSEDED_ON_RETRY ->
+          assertThat(controller.reconcileNextEffect(operationId)).isSameAs(newerOperation);
       case LOCAL_NO_SEND_CONFLICTS_ON_RETRY ->
           assertThatThrownBy(() -> controller.reconcileNextEffect(operationId)).isSameAs(conflict);
       case LOCAL_NO_SEND_STILL_UNAVAILABLE, UNKNOWN_OWNER_OUTCOME ->
@@ -640,9 +651,18 @@ class InitialGameplayReleaseControllerTest {
           .recordAmbiguousEffectForDispatch(dispatched, "EFFECT_CALL_OUTCOME_UNKNOWN", observedAt);
       verify(journal, never()).recordRetryableEffectForDispatch(any(), any(), any(), any());
     } else {
+      var dispatches = ArgumentCaptor.forClass(OutboxEntry.class);
+      var sources = ArgumentCaptor.forClass(RetrySource.class);
+      var outcomes = ArgumentCaptor.forClass(String.class);
+      var observations = ArgumentCaptor.forClass(Instant.class);
       verify(journal, times(2))
           .recordRetryableEffectForDispatch(
-              dispatched, RetrySource.NOT_DISPATCHED, "TRANSPORT_REFUSED", observedAt);
+              dispatches.capture(), sources.capture(), outcomes.capture(), observations.capture());
+      assertThat(dispatches.getAllValues()).containsExactly(dispatched, dispatched);
+      assertThat(sources.getAllValues())
+          .containsExactly(RetrySource.NOT_DISPATCHED, RetrySource.NOT_DISPATCHED);
+      assertThat(outcomes.getAllValues()).containsExactly("TRANSPORT_REFUSED", "TRANSPORT_REFUSED");
+      assertThat(observations.getAllValues()).containsExactly(observedAt, observedAt);
       verify(journal, never()).recordAmbiguousEffectForDispatch(any(), any(), any());
     }
   }
@@ -1257,8 +1277,18 @@ class InitialGameplayReleaseControllerTest {
           .hasMessage("EFFECT_READBACK_OBSERVED_IN_FUTURE");
       verify(journal, never()).recordEffectReadback(any(), any(), any());
     } else {
-      when(journal.recordEffectReadback(outbox, readback, t2)).thenReturn(operation);
-      assertThat(controller.reconcileNextEffect(scope.operationId())).isSameAs(operation);
+      var recorded =
+          new Operation(
+              scope,
+              operation.maintenanceLockIdentity(),
+              Phase.RELEASING,
+              2,
+              operation.evidence(),
+              t0,
+              t2,
+              null);
+      when(journal.recordEffectReadback(outbox, readback, t2)).thenReturn(recorded);
+      assertThat(controller.reconcileNextEffect(scope.operationId())).isSameAs(recorded);
       verify(journal).recordEffectReadback(outbox, readback, t2);
     }
   }

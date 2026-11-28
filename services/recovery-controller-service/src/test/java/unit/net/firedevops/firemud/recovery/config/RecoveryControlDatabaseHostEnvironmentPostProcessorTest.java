@@ -3,7 +3,6 @@ package net.firedevops.firemud.recovery.config;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -237,11 +236,17 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"spring.datasource.url", "spring.datasource.hikari.jdbc-url"})
-  void requiresExtendedQueryModeOnTheRecoveryDatasource(String property) {
+  @CsvSource({
+    "spring.datasource.url, extended, simple",
+    "spring.datasource.hikari.jdbc-url, extended, simple",
+    "spring.datasource.url, socketTimeout=30, socketTimeout=0",
+    "spring.datasource.hikari.jdbc-url, socketTimeout=30, socketTimeout=0"
+  })
+  void requiresExactRecoveryJdbcSettings(String property, String expected, String alternative) {
     var environment =
         fixtureEnvironment()
-            .withProperty(property, recoveryUrl("localhost", "5432").replace("extended", "simple"));
+            .withProperty(
+                property, recoveryUrl("localhost", "5432").replace(expected, alternative));
     assertThatThrownBy(
             () -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
         .isInstanceOf(IllegalStateException.class)
@@ -851,7 +856,7 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
         + host
         + ":"
         + port
-        + "/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s";
+        + "/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s&socketTimeout=30";
   }
 
   @Test
@@ -885,55 +890,41 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"versioned:*", "*:missing", "*:future,*:pending", "VERSIONED:future"})
-  void rejectsFlywayIgnorePatternsThatCouldSkipAppliedMigrations(String pattern) {
+  @ValueSource(
+      strings = {
+        "*:future",
+        "versioned:future",
+        "repeatable:future",
+        "*:missing",
+        "*:future,*:pending"
+      })
+  void rejectsNonemptyFlywayIgnorePatterns(String pattern) {
     var environment =
         fixtureEnvironment().withProperty("spring.flyway.ignore-migration-patterns", pattern);
     assertThatThrownBy(
             () -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessageStartingWith("spring.flyway.ignore-migration-patterns may only ignore future")
+        .hasMessageStartingWith("spring.flyway.ignore-migration-patterns must be empty")
         .hasNoCause();
   }
 
-  @ParameterizedTest
-  @ValueSource(
-      strings = {"*:future", "versioned:future", "repeatable:future", "versioned : future"})
-  void acceptsFutureOnlyIgnorePattern(String pattern) {
+  @Test
+  void rejectsAnIndexedFlywayIgnorePattern() {
     var environment =
-        fixtureEnvironment().withProperty("spring.flyway.ignore-migration-patterns[0]", pattern);
-    assertThatCode(() -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
-        .doesNotThrowAnyException();
+        fixtureEnvironment().withProperty("spring.flyway.ignore-migration-patterns[0]", "*:future");
+    assertThatThrownBy(
+            () -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageStartingWith("spring.flyway.ignore-migration-patterns must be empty")
+        .hasNoCause();
   }
 
   @Test
-  void ignorePatternTokensMatchFlywaysLocaleSensitiveCasingRule() {
-    Locale previous = Locale.getDefault();
-    Locale previousDisplay = Locale.getDefault(Locale.Category.DISPLAY);
-    Locale previousFormat = Locale.getDefault(Locale.Category.FORMAT);
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
-      assertThatThrownBy(() ->
-              postProcessor.postProcessEnvironment(
-                  fixtureEnvironment()
-                      .withProperty(
-                          "spring.flyway.ignore-migration-patterns[0]", "VERSIONED:future"),
-                  new SpringApplication()))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessageStartingWith("spring.flyway.ignore-migration-patterns may only ignore future")
-          .hasNoCause();
-      assertThatCode(() ->
-              postProcessor.postProcessEnvironment(
-                  fixtureEnvironment()
-                      .withProperty(
-                          "spring.flyway.ignore-migration-patterns[0]", "versioned : future"),
-                  new SpringApplication()))
-          .doesNotThrowAnyException();
-    } finally {
-      Locale.setDefault(previous);
-      Locale.setDefault(Locale.Category.DISPLAY, previousDisplay);
-      Locale.setDefault(Locale.Category.FORMAT, previousFormat);
-    }
+  void acceptsExplicitEmptyFlywayIgnorePatterns() {
+    var environment =
+        fixtureEnvironment().withProperty("spring.flyway.ignore-migration-patterns", "");
+    assertThatCode(() -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
+        .doesNotThrowAnyException();
   }
 
   private static MockEnvironment fixtureEnvironment() {

@@ -1280,7 +1280,7 @@ for scope in buildsrc buf checkstyle; do
       wrong-classifier) sed -i 's/xmlresolver-6\.1\.0-data\.jar/xmlresolver-6.1.0-sources.jar/g' "$CASE_DIR/cause.log" ;;
       wrong-classifier-coordinate) sed -i 's/org\.xmlresolver:/example:/g; s,/org/xmlresolver/xmlresolver/,/example/xmlresolver/,g' "$CASE_DIR/cause.log" ;;
       checkstyle-started) sed -i '1i > Task :recovery-controller-service:checkstyleMain FAILED' "$CASE_DIR/cause.log" ;;
-      jooq-jvm-crash) sed -i '1i > Task :recovery-controller-service:generateJooq\n# A fatal error has been detected by the Java Runtime Environment:\n# SIGSEGV (0xb)' "$CASE_DIR/cause.log" ;;
+      jooq-jvm-crash) sed -i '1i # A fatal error has been detected by the Java Runtime Environment:\n# SIGSEGV (0xb)' "$CASE_DIR/cause.log" ;;
     esac
     # shellcheck disable=SC2016
     write_wrapper 'if [[ "$call_count" -eq 1 || "$FIXTURE_RETRY_EXIT" -ne 0 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'

@@ -3,9 +3,11 @@ package net.firedevops.firemud.recovery.model;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -524,6 +526,19 @@ class InitialGameplayReleaseModelTest {
     String legacyNumericFenceJson = mapper.writeValueAsString(legacyEvidence);
     assertThatThrownBy(() -> codec.readEvidence(legacyNumericFenceJson))
         .isInstanceOf(RuntimeException.class);
+
+    UUID fence = proof.issuerLayout().coverageFence();
+    byte[] fenceBytes =
+        ByteBuffer.allocate(16)
+            .putLong(fence.getMostSignificantBits())
+            .putLong(fence.getLeastSignificantBits())
+            .array();
+    ((ObjectNode) legacyEvidence.get("issuerLayout"))
+        .put("coverageFence", Base64.getEncoder().encodeToString(fenceBytes));
+    String alternateFenceJson = mapper.writeValueAsString(legacyEvidence);
+    assertThatThrownBy(() -> codec.readEvidence(alternateFenceJson))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("noncanonical shape");
   }
 
   @Test
