@@ -1014,7 +1014,8 @@ require_contains(
 require_contains(
     "design/architecture/system-architecture-cicd.md",
     [
-        "builds pull-request images locally and runs the explicit held-admission qualification without a registry-write token",
+        "builds pull-request images locally and runs held-admission qualification when required by runtime scope, without a registry-write token",
+        "A build-only archive carries no held-admission smoke proof.",
         "Successful smoke preserves direct backend `LOGIN` -> `PLAY` -> `LOOK` proof and verifies Gateway/Telnet fail closed; it does not establish successful public admission.",
         "The diagnostic exception below provides no passing `PLAY` or `LOOK` proof.",
         "image export and upload must be skipped",
