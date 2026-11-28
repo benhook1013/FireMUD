@@ -173,6 +173,19 @@ class RecoveryControllerOwnerConfigurationTest {
   }
 
   @Test
+  void effectiveAlternateNamingCustomizersAreRejectedBeforeMigration() {
+    String diagnostic = "Recovery Flyway requires the default SQL migration naming";
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.sqlMigrationPrefix("X"), diagnostic);
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.sqlMigrationSeparator("_"), diagnostic);
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.repeatableSqlMigrationPrefix("Q"), diagnostic);
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.sqlMigrationSuffixes(".ddl"), diagnostic);
+  }
+
+  @Test
   void effectiveJavaMigrationCustomizerIsRejectedBeforeMigration() {
     assertEffectiveFlywayOverrideRejected(
         configuration -> configuration.javaMigrations(mock(JavaMigration.class)),

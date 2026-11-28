@@ -223,7 +223,7 @@ class RecoveryJournalHealthIndicatorTest {
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void readinessChecksDriverTracingAgainAfterSuccessfulProbe(boolean enableTracingDuringProbe)
-      throws SQLException {
+      throws Exception {
     DataSource source = mock(DataSource.class);
     try (Connection connection = mock(Connection.class);
         PreparedStatement statement = mock(PreparedStatement.class);
@@ -246,12 +246,14 @@ class RecoveryJournalHealthIndicatorTest {
             return true;
           });
 
-      var indicator = new RecoveryJournalHealthIndicator(source);
+      var indicator =
+          new RecoveryJournalHealthIndicator(
+              source, CALLER_DEADLINE_NANOS, () -> 0L, (probe, unusedDeadline) -> probe.get());
       try {
         synchronized (tracingLock) {
           DRIVER_PROTOCOL_LOGGER.setLevel(Level.INFO);
         }
-        assertThat(indicator.health().getStatus())
+        assertThat(boundedHealth(indicator).getStatus())
             .isEqualTo(enableTracingDuringProbe ? Status.DOWN : Status.UP);
         verify(connection).close();
       } finally {

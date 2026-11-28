@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import net.firedevops.firemud.recovery.RecoveryControllerServiceApplication;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseConflictException;
@@ -104,6 +105,7 @@ import org.springframework.boot.availability.ApplicationAvailability;
 import org.springframework.boot.availability.LivenessState;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.flyway.autoconfigure.FlywayConfigurationCustomizer;
+import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
 import org.springframework.boot.health.actuate.endpoint.HealthEndpoint;
 import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.health.contributor.Status;
@@ -123,6 +125,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @ResourceLock("postgresql-driver-protocol-logger")
 @SuppressWarnings("resource")
 class InitialGameplayReleaseJournalPostgresIntegrationTest {
+  private static final AtomicInteger FIXTURE_MIGRATION_STRATEGY_CALLS = new AtomicInteger();
   private static final String SCHEMA = "recovery_control";
   private static final List<String> EXPECTED_MIGRATIONS =
       List.of(
@@ -1033,6 +1036,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
       boolean alreadyMigrated = "mixed".equals(option) || "no-transaction".equals(option);
       if (alreadyMigrated) {
         journalFlyway(packagedUrl, null).migrate();
+        FIXTURE_MIGRATION_STRATEGY_CALLS.set(0);
       }
       assertThatThrownBy(
               () -> {
@@ -1049,6 +1053,9 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                 }
               })
           .hasStackTraceContaining(diagnostic);
+      if (alreadyMigrated) {
+        assertThat(FIXTURE_MIGRATION_STRATEGY_CALLS.get()).isZero();
+      }
       try (var connection =
               DriverManager.getConnection(
                   packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword());
@@ -1085,6 +1092,14 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
 
   @TestConfiguration(proxyBeanMethods = false)
   static class DriftedFlywayConfiguration {
+    @Bean
+    FlywayMigrationStrategy countingMigrationStrategy() {
+      return flyway -> {
+        FIXTURE_MIGRATION_STRATEGY_CALLS.incrementAndGet();
+        flyway.migrate();
+      };
+    }
+
     @Bean
     FlywayConfigurationCustomizer driftedFlyway(Environment environment) {
       return configuration -> {
@@ -1490,6 +1505,9 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         "evidence_identity_default",
         "evidence_digest_default",
         "outbox_effect_identity",
+        "transition_extra_required",
+        "preparation_receipt_deferrable_unique",
+        "operation_extra_required",
         "outbox_created_at_type",
         "outbox_extra_required",
         "outbox_extra_check",
@@ -1595,6 +1613,19 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         packaged.execute(
             "ALTER TABLE recovery_control.initial_gameplay_release_outbox"
                 + " ADD COLUMN fixture_required text NOT NULL");
+      } else if ("transition_extra_required".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_transition"
+                + " ADD COLUMN fixture_required text NOT NULL");
+      } else if ("operation_extra_required".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_operation"
+                + " ADD COLUMN fixture_required text NOT NULL");
+      } else if ("preparation_receipt_deferrable_unique".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_preparation_receipt"
+                + " ADD CONSTRAINT fixture_deferrable_receipt_identity"
+                + " UNIQUE (outbox_id, identity_digest) DEFERRABLE");
       } else if (drift.startsWith("outbox_extra_check")) {
         String notValid = drift.endsWith("not_valid") ? " NOT VALID" : "";
         packaged.execute(
@@ -1702,7 +1733,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               packaged
                   .fetchSingle(
                       "SELECT (SELECT count(*) FROM recovery_control.initial_gameplay_release_operation) = 0"
-                          + " AND (SELECT count(*) FROM recovery_control.initial_gameplay_release_outbox) = 0")
+                          + " AND (SELECT count(*) FROM recovery_control.initial_gameplay_release_outbox) = 0"
+                          + " AND (SELECT count(*) FROM recovery_control.initial_gameplay_release_transition) = 0")
                   .get(0, Boolean.class))
           .isTrue();
       assertThat(journalHealth(application).health().getStatus()).isEqualTo(Status.DOWN);
@@ -1729,6 +1761,102 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             .isEqualTo(Status.UP);
         assertCompletePackagedMigrationReceipts(packagedUrl);
       }
+    } finally {
+      dsl.execute("DROP DATABASE " + database);
+    }
+  }
+
+  @Test
+  @ResourceLock("packaged-recovery-control-fixture-database")
+  void migratedPackagedDatabaseWithDefaultedTransitionColumnRemainsReady() throws Exception {
+    String database = "firemud_recovery_control";
+    String fixtureUrl = POSTGRES.getJdbcUrl();
+    String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
+    dsl.execute("CREATE DATABASE " + database);
+    try (var application = startPackagedApplication(true);
+        var connection =
+            DriverManager.getConnection(
+                packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      DSL.using(connection, SQLDialect.POSTGRES)
+          .execute(
+              "ALTER TABLE recovery_control.initial_gameplay_release_transition"
+                  + " ADD COLUMN fixture_defaulted text NOT NULL DEFAULT 'fixture'");
+      assertCompletePackagedMigrationReceipts(packagedUrl);
+      assertThat(journalHealth(application).health().getStatus()).isEqualTo(Status.UP);
+      assertThat(application.getBean(HealthEndpoint.class).healthForPath("readiness"))
+          .isNotNull()
+          .extracting(result -> result.getStatus())
+          .isEqualTo(Status.UP);
+    } finally {
+      dsl.execute("DROP DATABASE " + database);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"nullable", "defaulted"})
+  @ResourceLock("packaged-recovery-control-fixture-database")
+  void migratedPackagedDatabaseWithOptionalOperationColumnRemainsReady(String columnMode)
+      throws Exception {
+    String database = "firemud_recovery_control";
+    String fixtureUrl = POSTGRES.getJdbcUrl();
+    String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
+    dsl.execute("CREATE DATABASE " + database);
+    try (var application = startPackagedApplication(true);
+        var connection =
+            DriverManager.getConnection(
+                packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      String definition =
+          "nullable".equals(columnMode) ? "text" : "text NOT NULL DEFAULT 'fixture'";
+      DSL.using(connection, SQLDialect.POSTGRES)
+          .execute(
+              "ALTER TABLE recovery_control.initial_gameplay_release_operation"
+                  + " ADD COLUMN fixture_optional "
+                  + definition);
+      assertCompletePackagedMigrationReceipts(packagedUrl);
+      assertThat(journalHealth(application).health().getStatus()).isEqualTo(Status.UP);
+      assertThat(application.getBean(HealthEndpoint.class).healthForPath("readiness"))
+          .isNotNull()
+          .extracting(result -> result.getStatus())
+          .isEqualTo(Status.UP);
+    } finally {
+      dsl.execute("DROP DATABASE " + database);
+    }
+  }
+
+  @Test
+  @ResourceLock("packaged-recovery-control-fixture-database")
+  void migratedPackagedDatabaseAcceptsReversedOutboxEffectIdentityKey() throws Exception {
+    String database = "firemud_recovery_control";
+    String fixtureUrl = POSTGRES.getJdbcUrl();
+    String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
+    dsl.execute("CREATE DATABASE " + database);
+    try (var application = startPackagedApplication(true);
+        var connection =
+            DriverManager.getConnection(
+                packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      var packaged = DSL.using(connection, SQLDialect.POSTGRES);
+      String effectIdentityKey =
+          packaged
+              .fetchSingle(
+                  """
+                  SELECT conname FROM pg_catalog.pg_constraint
+                  WHERE conrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
+                    AND contype = 'u'
+                    AND pg_get_constraintdef(oid) = 'UNIQUE (operation_id, effect_id)'
+                  """)
+              .get(0, String.class);
+      packaged.execute(
+          "ALTER TABLE recovery_control.initial_gameplay_release_outbox DROP CONSTRAINT "
+              + DSL.name(effectIdentityKey).quotedName());
+      packaged.execute(
+          "ALTER TABLE recovery_control.initial_gameplay_release_outbox"
+              + " ADD CONSTRAINT fixture_reversed_effect_identity UNIQUE (effect_id, operation_id)");
+      assertCompletePackagedMigrationReceipts(packagedUrl);
+      assertThat(journalHealth(application).health().getStatus()).isEqualTo(Status.UP);
+      assertThat(application.getBean(HealthEndpoint.class).healthForPath("readiness"))
+          .isNotNull()
+          .extracting(result -> result.getStatus())
+          .isEqualTo(Status.UP);
     } finally {
       dsl.execute("DROP DATABASE " + database);
     }
@@ -2964,8 +3092,12 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
 
     Operation result = controller.reconcileNextEffect(operationId);
 
-    verify(port).readback(handoff.effect(), handoff.lastAttemptId(), handoff.attemptCount());
-    verify(port)
+    var readbackOrder = org.mockito.Mockito.inOrder(port);
+    readbackOrder
+        .verify(port)
+        .readback(handoff.effect(), handoff.lastAttemptId(), handoff.attemptCount());
+    readbackOrder
+        .verify(port)
         .readback(preparation.effect(), preparation.lastAttemptId(), preparation.attemptCount());
     verifyNoMoreInteractions(port);
     if (finalizeDuringRefresh) {
@@ -3599,7 +3731,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                 RetrySource.OWNER_REJECTED,
                 "LATE_OWNER_REJECTION",
                 base.plusSeconds(7)))
-        .isFalse();
+        .isTrue();
     assertThat(
             journal.recordRetryableEffectForDispatch(
                 dispatched, RetrySource.NOT_DISPATCHED, "LATE_NO_SEND", base.plusSeconds(7)))
@@ -4058,46 +4190,68 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @Test
-  void pendingEffectMustNotRetainADispatchTimestamp() {
-    Instant base = Instant.parse("2026-09-01T00:00:00Z");
-    OutboxEntry pending = authorizedPending(journal, base);
-    UUID operationId = pending.effect().operationId();
-    UUID effectId = pending.effect().effectId();
-    String setDispatchTime =
-        "UPDATE recovery_control.initial_gameplay_release_outbox"
-            + " SET last_dispatched_at = CAST(? AS timestamptz) WHERE outbox_id = ?";
-    assertThatThrownBy(
-            () -> dsl.execute(setDispatchTime, base.atOffset(ZoneOffset.UTC), pending.outboxId()))
-        .isInstanceOf(DataAccessException.class)
-        .hasMessageContaining("ck_release_outbox_pending_dispatch_timestamp");
-
-    // Simulate disposable schema drift to exercise the journal checks as well.
-    String table = "recovery_control.initial_gameplay_release_outbox";
-    String constraint = "ck_release_outbox_pending_dispatch_timestamp";
-    String definition = installedConstraintDefinition(table, constraint);
-    dsl.execute("ALTER TABLE " + table + " DROP CONSTRAINT " + constraint);
-    try {
-      dsl.execute(setDispatchTime, base.atOffset(ZoneOffset.UTC), pending.outboxId());
-      String malformed = storedOutbox(operationId, effectId);
-      assertThatThrownBy(() -> journal.findNextEffect(operationId))
-          .isInstanceOf(InitialGameplayReleaseConflictException.class)
-          .hasMessageContaining("pending effect has a dispatch timestamp");
+  @ResourceLock("packaged-recovery-control-fixture-database")
+  void pendingEffectMustNotRetainADispatchTimestamp() throws Exception {
+    String database = "firemud_recovery_control";
+    String fixtureUrl = POSTGRES.getJdbcUrl();
+    String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
+    dsl.execute("CREATE DATABASE " + database);
+    try (var application = startPackagedApplication(true);
+        var packagedConnection =
+            DriverManager.getConnection(
+                packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      var packaged = DSL.using(packagedConnection, SQLDialect.POSTGRES);
+      var packagedJournal = application.getBean(InitialGameplayReleaseJournal.class);
+      Instant base = Instant.parse("2026-09-01T00:00:00Z");
+      OutboxEntry pending = authorizedPending(packagedJournal, base);
+      UUID operationId = pending.effect().operationId();
+      UUID effectId = pending.effect().effectId();
+      String setDispatchTime =
+          "UPDATE recovery_control.initial_gameplay_release_outbox"
+              + " SET last_dispatched_at = CAST(? AS timestamptz) WHERE outbox_id = ?";
       assertThatThrownBy(() ->
-              journal.claimEffect(
-                  operationId, effectId, UUID.randomUUID(), () -> base.plusSeconds(4)))
-          .isInstanceOf(InitialGameplayReleaseConflictException.class)
-          .hasMessageContaining("pending effect has a dispatch timestamp");
-      assertThat(storedOutbox(operationId, effectId)).isEqualTo(malformed);
+              packaged.execute(setDispatchTime, base.atOffset(ZoneOffset.UTC), pending.outboxId()))
+          .isInstanceOf(DataAccessException.class)
+          .hasMessageContaining("ck_release_outbox_pending_dispatch_timestamp");
+
+      // Simulate disposable schema drift to exercise the journal checks as well.
+      String table = "recovery_control.initial_gameplay_release_outbox";
+      String constraint = "ck_release_outbox_pending_dispatch_timestamp";
+      String definition =
+          packaged
+              .fetchSingle(
+                  "SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint"
+                      + " WHERE conrelid = ?::regclass AND conname = ?",
+                  table,
+                  constraint)
+              .get(0, String.class);
+      packaged.execute("ALTER TABLE " + table + " DROP CONSTRAINT " + constraint);
+      try {
+        packaged.execute(setDispatchTime, base.atOffset(ZoneOffset.UTC), pending.outboxId());
+        String malformed = storedOutbox(packaged, operationId, effectId);
+        assertThatThrownBy(() -> packagedJournal.findNextEffect(operationId))
+            .isInstanceOf(InitialGameplayReleaseConflictException.class)
+            .hasMessageContaining("pending effect has a dispatch timestamp");
+        assertThatThrownBy(() ->
+                packagedJournal.claimEffect(
+                    operationId, effectId, UUID.randomUUID(), () -> base.plusSeconds(4)))
+            .isInstanceOf(InitialGameplayReleaseConflictException.class)
+            .hasMessageContaining("pending effect has a dispatch timestamp");
+        assertThat(storedOutbox(packaged, operationId, effectId)).isEqualTo(malformed);
+      } finally {
+        packaged.execute(setDispatchTime, null, pending.outboxId());
+        packaged.execute(
+            "ALTER TABLE " + table + " ADD CONSTRAINT " + constraint + " " + definition);
+      }
+      assertThat(packagedJournal.findNextEffect(operationId)).contains(pending);
+      assertThat(
+              packagedJournal
+                  .claimEffect(operationId, effectId, UUID.randomUUID(), () -> base.plusSeconds(4))
+                  .attemptCount())
+          .isEqualTo(1);
     } finally {
-      dsl.execute(setDispatchTime, null, pending.outboxId());
-      dsl.execute("ALTER TABLE " + table + " ADD CONSTRAINT " + constraint + " " + definition);
+      dsl.execute("DROP DATABASE " + database);
     }
-    assertThat(journal.findNextEffect(operationId)).contains(pending);
-    assertThat(
-            journal
-                .claimEffect(operationId, effectId, UUID.randomUUID(), () -> base.plusSeconds(4))
-                .attemptCount())
-        .isEqualTo(1);
   }
 
   @Test
@@ -6421,6 +6575,29 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               "closed-rejected-handoff",
               base.plusSeconds(9));
       journal.recordEffectReadback(claimed, closure, closure.observedAt());
+      String closedOutbox = storedOutbox(operationId, handoffId);
+      assertThat(
+              journal.recordRetryableEffectForDispatch(
+                  claimed, RetrySource.OWNER_REJECTED, "DEFINITIVE_NO_EFFECT", base.plusSeconds(9)))
+          .isTrue();
+      assertThat(storedOutbox(operationId, handoffId)).isEqualTo(closedOutbox);
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT count(*) FROM recovery_control.initial_gameplay_release_attempt_closure"
+                          + " WHERE outbox_id = ? AND attempt_id = ?",
+                      claimed.outboxId(),
+                      claimed.lastAttemptId())
+                  .get(0, Long.class))
+          .isEqualTo(1L);
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT count(*) FROM recovery_control.initial_gameplay_release_attempt_rejection"
+                          + " WHERE outbox_id = ? AND attempt_id = ? AND attempt_ordinal = ?",
+                      claimed.outboxId(),
+                      claimed.lastAttemptId(),
+                      claimed.attemptCount())
+                  .get(0, Long.class))
+          .isEqualTo(1L);
     }
     String retry = storedOutbox(operationId, handoffId);
     OutboxEntry held = journal.findNextEffect(operationId).orElseThrow();
@@ -6553,8 +6730,14 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         assertThat(
                 journal.recordRetryableEffectForDispatch(
                     original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(10)))
-            .isFalse();
+            .isTrue();
         floor = base.plusSeconds(10);
+        String closedOutbox = storedOutbox(operationId, handoffId);
+        assertThat(
+                journal.recordRetryableEffectForDispatch(
+                    original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(11)))
+            .isTrue();
+        assertThat(storedOutbox(operationId, handoffId)).isEqualTo(closedOutbox);
       }
     }
     if (!"closure-only".equals(scenario)) {
@@ -6678,8 +6861,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     }
   }
 
-  @Test
-  void pendingClaimAndStartupMigrationPreserveContradictoryAttemptHistory() throws Exception {
+  @ParameterizedTest(name = "pending claim and V10 refuse retained {0} receipt")
+  @ValueSource(strings = {"closure", "rejection", "local_no_send", "preparation"})
+  void pendingClaimAndStartupMigrationPreserveContradictoryAttemptHistory(String family)
+      throws Exception {
     String database = "recovery_pending_attempt_history";
     String sourceUrl = POSTGRES.getJdbcUrl();
     String journalUrl = sourceUrl.substring(0, sourceUrl.lastIndexOf('/') + 1) + database;
@@ -6693,16 +6878,46 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         seedImmutableV1Journal(fixture, false, base);
         journalFlyway(journalUrl, "9").migrate();
         var receipt = UUID.randomUUID();
-        fixture.execute(
-            """
-            INSERT INTO recovery_control.initial_gameplay_release_attempt_local_no_send
-                (outbox_id, attempt_id, attempt_ordinal, dispatched_at, recorded_at)
-            VALUES (?, ?, 1, CAST(? AS timestamptz), CAST(? AS timestamptz))
-            """,
-            V1_OUTBOX_ID,
-            receipt,
-            base.plusSeconds(3).atOffset(ZoneOffset.UTC),
-            base.plusSeconds(4).atOffset(ZoneOffset.UTC));
+        switch (family) {
+          case "closure" ->
+              fixture.execute(
+                  """
+                  INSERT INTO recovery_control.initial_gameplay_release_attempt_closure
+                      (outbox_id, attempt_id, attempt_ordinal, readback_payload, readback_digest,
+                       dispatched_at, recorded_at)
+                  VALUES (?, ?, 1, CAST(? AS jsonb), ?, CAST(? AS timestamptz), CAST(? AS timestamptz))
+                  """,
+                  V1_OUTBOX_ID,
+                  receipt,
+                  "{}",
+                  "0".repeat(64),
+                  base.plusSeconds(3).atOffset(ZoneOffset.UTC),
+                  base.plusSeconds(4).atOffset(ZoneOffset.UTC));
+          case "rejection" ->
+              fixture.execute(
+                  "INSERT INTO recovery_control.initial_gameplay_release_attempt_rejection"
+                      + " (outbox_id, attempt_id, attempt_ordinal) VALUES (?, ?, 1)",
+                  V1_OUTBOX_ID,
+                  receipt);
+          case "local_no_send" ->
+              fixture.execute(
+                  """
+                  INSERT INTO recovery_control.initial_gameplay_release_attempt_local_no_send
+                      (outbox_id, attempt_id, attempt_ordinal, dispatched_at, recorded_at)
+                  VALUES (?, ?, 1, CAST(? AS timestamptz), CAST(? AS timestamptz))
+                  """,
+                  V1_OUTBOX_ID,
+                  receipt,
+                  base.plusSeconds(3).atOffset(ZoneOffset.UTC),
+                  base.plusSeconds(4).atOffset(ZoneOffset.UTC));
+          case "preparation" ->
+              fixture.execute(
+                  "INSERT INTO recovery_control.initial_gameplay_release_preparation_receipt"
+                      + " (outbox_id, identity_digest) VALUES (?, ?)",
+                  V1_OUTBOX_ID,
+                  "0".repeat(64));
+          default -> throw new IllegalArgumentException("Unknown receipt family: " + family);
+        }
         String retained = retainedOutboxRow(fixture);
         var restoredJournal = new JooqInitialGameplayReleaseJournal(fixture, tupleCodec);
         assertThatThrownBy(() ->
@@ -6715,13 +6930,23 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             .hasStackTraceContaining("Pending Recovery effect has retained attempt evidence");
         assertThat(upgrade.info().current().getVersion().getVersion()).isEqualTo("9");
         assertThat(retainedOutboxRow(fixture)).isEqualTo(retained);
+        String receiptTable =
+            switch (family) {
+              case "closure" -> "initial_gameplay_release_attempt_closure";
+              case "rejection" -> "initial_gameplay_release_attempt_rejection";
+              case "local_no_send" -> "initial_gameplay_release_attempt_local_no_send";
+              case "preparation" -> "initial_gameplay_release_preparation_receipt";
+              default -> throw new IllegalArgumentException("Unknown receipt family: " + family);
+            };
         assertThat(
                 fixture
                     .fetchSingle(
-                        "SELECT attempt_id FROM recovery_control.initial_gameplay_release_attempt_local_no_send WHERE outbox_id = ?",
+                        "SELECT count(*) FROM recovery_control."
+                            + receiptTable
+                            + " WHERE outbox_id = ?",
                         V1_OUTBOX_ID)
-                    .get(0, UUID.class))
-            .isEqualTo(receipt);
+                    .get(0, Long.class))
+            .isEqualTo(1L);
       }
     } finally {
       dsl.execute("DROP DATABASE " + database);
@@ -6934,6 +7159,45 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                 "CURRENT_TRANSPORT_REFUSED",
                 base.plusSeconds(8)))
         .isTrue();
+  }
+
+  @Test
+  void exactOlderLocalNoSendReplayCannotMutateNewerDispatch() {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    OutboxEntry original = authorizedDispatch(base);
+    UUID operationId = original.effect().operationId();
+    UUID effectId = original.effect().effectId();
+    Instant noSendObservedAt = base.plusSeconds(5);
+
+    assertThat(
+            journal.recordRetryableEffectForDispatch(
+                original, RetrySource.NOT_DISPATCHED, "TRANSPORT_REFUSED", noSendObservedAt))
+        .isTrue();
+    var firstReceipt = localNoSendReceipts(original);
+    assertThat(firstReceipt).hasSize(1);
+    OutboxEntry newer =
+        journal.claimEffect(operationId, effectId, UUID.randomUUID(), () -> base.plusSeconds(6));
+    String newerOutbox = storedOutbox(operationId, effectId);
+    Operation newerOperation = journal.find(operationId).orElseThrow();
+
+    assertThat(
+            journal.recordRetryableEffectForDispatch(
+                original, RetrySource.NOT_DISPATCHED, "TRANSPORT_REFUSED", noSendObservedAt))
+        .isFalse();
+
+    assertThat(journal.findEffect(operationId, original.effect().kind())).contains(newer);
+    assertThat(storedOutbox(operationId, effectId)).isEqualTo(newerOutbox);
+    assertThat(journal.find(operationId)).contains(newerOperation);
+    assertThat(localNoSendReceipts(original)).isEqualTo(firstReceipt);
+    assertThatThrownBy(() ->
+            journal.recordRetryableEffectForDispatch(
+                original,
+                RetrySource.NOT_DISPATCHED,
+                "TRANSPORT_REFUSED",
+                noSendObservedAt.plusSeconds(2)))
+        .isInstanceOf(InitialGameplayReleaseConflictException.class);
+    assertThat(storedOutbox(operationId, effectId)).isEqualTo(newerOutbox);
+    assertThat(localNoSendReceipts(original)).isEqualTo(firstReceipt);
   }
 
   @Test
@@ -7968,8 +8232,12 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   private static String storedOutbox(UUID operationId, UUID effectId) {
+    return storedOutbox(dsl, operationId, effectId);
+  }
+
+  private static String storedOutbox(DSLContext context, UUID operationId, UUID effectId) {
     return java.util.Objects.requireNonNull(
-            dsl.fetchOne(
+            context.fetchOne(
                 "SELECT row_to_json(o)::text || ':' || o.xmin::text AS row_json FROM recovery_control.initial_gameplay_release_outbox o"
                     + " WHERE operation_id = ? AND effect_id = ?",
                 operationId,

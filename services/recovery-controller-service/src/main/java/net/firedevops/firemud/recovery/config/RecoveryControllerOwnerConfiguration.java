@@ -1,5 +1,6 @@
 package net.firedevops.firemud.recovery.config;
 
+import java.util.Arrays;
 import javax.sql.DataSource;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseJournal;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseTupleCodec;
@@ -68,6 +69,12 @@ public class RecoveryControllerOwnerConfiguration {
     }
     if (configuration.isSkipDefaultResolvers()) {
       throw new FlywayException("Recovery Flyway requires the default migration resolvers");
+    }
+    if (!"V".equals(configuration.getSqlMigrationPrefix())
+        || !"__".equals(configuration.getSqlMigrationSeparator())
+        || !"R".equals(configuration.getRepeatableSqlMigrationPrefix())
+        || !Arrays.equals(configuration.getSqlMigrationSuffixes(), new String[] {".sql"})) {
+      throw new FlywayException("Recovery Flyway requires the default SQL migration naming");
     }
     var javaMigrations = configuration.getJavaMigrations();
     if (javaMigrations != null && javaMigrations.length != 0) {

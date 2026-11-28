@@ -96,11 +96,9 @@ class RecoveryControllerPackagedWiringTest {
           "org.springframework.data.redis.connection.RedisConnectionFactory";
       ClassLoader loader = context.getClassLoader();
       // common-data-runtime puts Redis on the runtime classpath, not the test compile classpath.
-      if (ClassUtils.isPresent(redisConnectionFactory, loader)) {
-        assertThat(
-                context.getBeansOfType(ClassUtils.resolveClassName(redisConnectionFactory, loader)))
-            .isEmpty();
-      }
+      assertThat(
+              context.getBeansOfType(ClassUtils.resolveClassName(redisConnectionFactory, loader)))
+          .isEmpty();
     }
   }
 }

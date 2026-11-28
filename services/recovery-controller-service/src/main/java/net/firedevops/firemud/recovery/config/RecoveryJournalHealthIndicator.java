@@ -208,6 +208,16 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                 AND (a.attname NOT IN ('evidence_snapshot', 'evidence_identity', 'evidence_digest', 'finalized_at')
                      OR NOT a.atthasdef)
               WHERE a.attnum IS NULL)
+            AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = 'recovery_control.initial_gameplay_release_operation'::regclass
+                AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull
+                AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = ''
+                -- These are the columns supplied explicitly by create.
+                AND a.attname NOT IN ('operation_id', 'operation_kind', 'target_namespace',
+                  'playable_state_namespace_id', 'peer_storage_binding', 'scope_payload',
+                  'evidence_ref', 'scope_digest', 'maintenance_lock_identity', 'phase', 'revision',
+                  'created_at', 'updated_at'))
             AND (SELECT count(DISTINCT pg_catalog.pg_get_expr(c.conbin, c.conrelid)) = 3
               FROM pg_catalog.pg_constraint c
               WHERE c.conrelid = 'recovery_control.initial_gameplay_release_operation'::regclass
@@ -228,25 +238,44 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                 AND a.atttypid = 'pg_catalog.uuid'::regtype AND a.attnotnull
                 AND a.attname IN ('operation_id', 'maintenance_lock_identity'))
             AND NOT EXISTS (
+              -- Targetless ON CONFLICT DO NOTHING requires immediate arbiters on both tables.
               SELECT 1 FROM pg_catalog.pg_index i
-              WHERE i.indrelid = 'recovery_control.initial_gameplay_release_operation'::regclass
+              WHERE i.indrelid IN (
+                'recovery_control.initial_gameplay_release_operation'::regclass,
+                'recovery_control.initial_gameplay_release_preparation_receipt'::regclass)
                 AND (i.indisunique OR i.indisexclusion)
                 AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indimmediate)
-            AND (SELECT count(DISTINCT effect.attname) = 2
+            AND EXISTS (
+              SELECT 1
               FROM pg_catalog.pg_index i
-              JOIN pg_catalog.pg_attribute op ON op.attrelid = i.indrelid
-                 AND op.attnum = i.indkey[0] AND NOT op.attisdropped
-              JOIN pg_catalog.pg_attribute effect ON effect.attrelid = i.indrelid
-                 AND effect.attnum = i.indkey[1] AND NOT effect.attisdropped
+              JOIN pg_catalog.pg_attribute first_key ON first_key.attrelid = i.indrelid
+                 AND first_key.attnum = i.indkey[0] AND NOT first_key.attisdropped
+              JOIN pg_catalog.pg_attribute second_key ON second_key.attrelid = i.indrelid
+                 AND second_key.attnum = i.indkey[1] AND NOT second_key.attisdropped
               WHERE i.indrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
                 AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
                 AND i.indpred IS NULL AND i.indnkeyatts = 2
-                AND op.attname = 'operation_id' AND op.attnotnull
-                AND op.atttypid = 'pg_catalog.uuid'::regtype
-                AND effect.attnotnull
-                AND ((effect.attname = 'effect_kind'
-                      AND effect.atttypid = 'pg_catalog.varchar'::regtype AND effect.atttypmod = 52)
-                  OR (effect.attname = 'effect_id' AND effect.atttypid = 'pg_catalog.uuid'::regtype)))
+                AND first_key.attnotnull AND second_key.attnotnull
+                AND first_key.attname = 'operation_id'
+                AND first_key.atttypid = 'pg_catalog.uuid'::regtype
+                AND second_key.attname = 'effect_kind'
+                AND second_key.atttypid = 'pg_catalog.varchar'::regtype
+                AND second_key.atttypmod = 52)
+            AND EXISTS (
+              SELECT 1
+              FROM pg_catalog.pg_index i
+              JOIN pg_catalog.pg_attribute first_key ON first_key.attrelid = i.indrelid
+                 AND first_key.attnum = i.indkey[0] AND NOT first_key.attisdropped
+              JOIN pg_catalog.pg_attribute second_key ON second_key.attrelid = i.indrelid
+                 AND second_key.attnum = i.indkey[1] AND NOT second_key.attisdropped
+              WHERE i.indrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
+                AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+                AND i.indpred IS NULL AND i.indnkeyatts = 2
+                AND first_key.attnotnull AND second_key.attnotnull
+                AND ((first_key.attname = 'operation_id' AND second_key.attname = 'effect_id')
+                  OR (first_key.attname = 'effect_id' AND second_key.attname = 'operation_id'))
+                AND first_key.atttypid = 'pg_catalog.uuid'::regtype
+                AND second_key.atttypid = 'pg_catalog.uuid'::regtype)
             AND EXISTS (
               SELECT 1
               FROM pg_catalog.pg_index i
@@ -291,6 +320,14 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                 AND a.attname NOT IN ('outbox_id', 'operation_id', 'effect_id', 'effect_kind',
                   'operation_tuple_digest', 'payload_digest', 'payload', 'state', 'attempt_count',
                   'created_at', 'updated_at'))
+            AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = 'recovery_control.initial_gameplay_release_transition'::regclass
+                AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull
+                AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = ''
+                -- These are the columns supplied explicitly by recordTransition.
+                AND a.attname NOT IN ('operation_id', 'verb', 'tuple_digest', 'tuple_payload',
+                  'expected_phase', 'result_phase'))
             AND EXISTS (
               SELECT 1 FROM pg_catalog.pg_attribute
               WHERE attrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass

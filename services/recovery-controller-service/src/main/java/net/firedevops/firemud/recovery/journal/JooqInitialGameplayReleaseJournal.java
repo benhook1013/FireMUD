@@ -578,6 +578,11 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
               || !sameEffect(dispatch, current)) {
             throw conflict("effect dispatch tuple changed");
           }
+          if (retrySource == RetrySource.NOT_DISPATCHED
+              && dispatch.attemptCount() < current.attemptCount()
+              && hasRetainedLocalNoSendReplay(tx, dispatch, now)) {
+            return false;
+          }
           if (!Objects.equals(current.lastAttemptId(), attemptId)) {
             if (hasRetainedClosure(tx, current, attemptId, dispatch.attemptCount())
                 || hasRetainedOwnerRejection(tx, current, attemptId, dispatch.attemptCount())) {
@@ -646,12 +651,14 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                   origin == null ? null : origin.get("retry_provenance", String.class);
               if ("owner_closure".equals(retainedSource)) {
                 Instant refreshFloor = requireExactClosureBeforeRetry(tx, current);
-                if (retrySource == RetrySource.OWNER_REJECTED
-                    && current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
+                if (retrySource == RetrySource.NOT_DISPATCHED) {
+                  return false;
+                }
+                if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
                   requireQualifiedWriteSession(tx);
                   retainOwnerRejection(tx, current, now.isAfter(refreshFloor) ? now : refreshFloor);
                 }
-                return false;
+                return true;
               }
               if (!retryProvenance(retrySource).equals(retainedSource)) {
                 throw conflict("effect retry source changed for the exact dispatch");
@@ -1693,6 +1700,26 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
       }
     }
     return retainedFloor;
+  }
+
+  private static boolean hasRetainedLocalNoSendReplay(
+      DSLContext tx, OutboxEntry dispatch, Instant observedAt) {
+    // The historical receipt stores local no-send custody and its recording time. The
+    // superseded dispatch may only replay that receipt, never change the current outcome.
+    return Boolean.TRUE.equals(
+        tx.fetchSingle(
+                """
+                SELECT EXISTS (
+                  SELECT 1 FROM recovery_control.initial_gameplay_release_attempt_local_no_send
+                  WHERE outbox_id = ? AND attempt_id = ? AND attempt_ordinal = ?
+                    AND recorded_at = GREATEST(dispatched_at, CAST(? AS timestamptz))
+                )
+                """,
+                dispatch.outboxId(),
+                dispatch.lastAttemptId(),
+                dispatch.attemptCount(),
+                toOffsetDateTime(observedAt))
+            .get(0, Boolean.class));
   }
 
   private static boolean hasRetainedLocalNoSend(

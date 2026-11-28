@@ -297,6 +297,14 @@ class InitialGameplayRecoverCodecTest {
   }
 
   @Test
+  void rejectsAuditDetailThatExceedsTheLimitOnlyAfterNormalization() {
+    String accepted = "q" + "\u0344".repeat(255);
+    assertThat(decode(WIRE.replace("\"initial\"", "\"" + accepted + "\"")).auditReason().detail())
+        .isEqualTo(java.text.Normalizer.normalize(accepted, java.text.Normalizer.Form.NFC));
+    rejects(WIRE.replace("\"initial\"", "\"" + accepted + "\u0344\""));
+  }
+
+  @Test
   void rejectsUtf16AndUtf32EvenWhenTheirBytesAreValidUtf8() {
     for (String encoding : List.of("UTF-16BE", "UTF-16LE", "UTF-32BE", "UTF-32LE")) {
       assertThatThrownBy(() ->
