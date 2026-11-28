@@ -6,7 +6,11 @@ import org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoC
 
 @SpringBootApplication(
     exclude = DataSourceInitializationAutoConfiguration.class,
-    excludeName = "net.firedevops.firemud.common.config.DatabaseAutoConfiguration")
+    excludeName = {
+      "net.firedevops.firemud.common.config.DatabaseAutoConfiguration",
+      "org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration",
+      "org.springframework.boot.data.redis.autoconfigure.DataRedisReactiveAutoConfiguration"
+    })
 public class RecoveryControllerServiceApplication {
   public static void main(String[] args) {
     SpringApplication.run(RecoveryControllerServiceApplication.class, args);

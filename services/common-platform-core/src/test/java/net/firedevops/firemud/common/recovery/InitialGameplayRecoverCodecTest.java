@@ -46,6 +46,17 @@ class InitialGameplayRecoverCodecTest {
   }
 
   @Test
+  void longestMemberNameRetainsTheSameMeaningWhenEscaped() {
+    var escaped =
+        decode(
+            WIRE.replace(
+                "\"releaseAttestationEvidenceDigest\":",
+                "\"\\u0072eleaseAttestationEvidenceDigest\":"));
+    assertThat(escaped).isEqualTo(decode(WIRE));
+    assertThat(InitialGameplayRecoverCodec.mutationDigest(escaped)).isEqualTo(DIGEST);
+  }
+
+  @Test
   void evidenceReferenceMustBeRepresentableInTheJournal() {
     for (String noncharacter : List.of("\\uFDD0", "\\uD83F\\uDFFF")) {
       assertThatThrownBy(
@@ -283,6 +294,14 @@ class InitialGameplayRecoverCodecTest {
   void rejectsRawFieldsThatShrinkBelowTheirLimitOnlyAfterNormalization() {
     rejects(WIRE.replace("\"world\"", "\"" + "e\u0301".repeat(43) + "\""));
     rejects(WIRE.replace("\"initial\"", "\"" + "e\u0301".repeat(342) + "\""));
+  }
+
+  @Test
+  void rejectsAuditDetailThatExceedsTheLimitOnlyAfterNormalization() {
+    String accepted = "q" + "\u0344".repeat(255);
+    assertThat(decode(WIRE.replace("\"initial\"", "\"" + accepted + "\"")).auditReason().detail())
+        .isEqualTo(java.text.Normalizer.normalize(accepted, java.text.Normalizer.Form.NFC));
+    rejects(WIRE.replace("\"initial\"", "\"" + accepted + "\u0344\""));
   }
 
   @Test

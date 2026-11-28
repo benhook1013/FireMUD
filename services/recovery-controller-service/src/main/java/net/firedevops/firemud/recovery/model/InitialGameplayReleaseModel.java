@@ -751,9 +751,10 @@ public final class InitialGameplayReleaseModel {
       if (lastAttemptId != null) {
         lastAttemptId = requiredUuid(lastAttemptId, "lastAttemptId");
       }
-      if (state == EffectOutboxState.PENDING && (attemptCount != 0 || lastAttemptId != null)) {
+      if (state == EffectOutboxState.PENDING
+          && (attemptCount != 0 || lastAttemptId != null || lastOutcomeCode != null)) {
         throw new IllegalArgumentException(
-            "pending outbox states must not retain a dispatch attempt");
+            "pending outbox states must not retain a dispatch attempt or outcome");
       }
       if (state != EffectOutboxState.PENDING && (attemptCount == 0 || lastAttemptId == null)) {
         throw new IllegalArgumentException("dispatched outbox states require an attempt identity");

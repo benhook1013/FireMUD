@@ -1,5 +1,6 @@
 package net.firedevops.firemud.recovery.config;
 
+import java.util.Arrays;
 import javax.sql.DataSource;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseJournal;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseTupleCodec;
@@ -21,6 +22,7 @@ import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureOrder;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.Ordered;
 
@@ -53,7 +55,42 @@ public class RecoveryControllerOwnerConfiguration {
     if (!configuration.isValidateOnMigrate()) {
       throw new FlywayException("Recovery Flyway must validate migrations before applying them");
     }
-    if (configuration.isSkipExecutingMigrations()) {
+    if (configuration.isMixed()) {
+      throw new FlywayException("Recovery Flyway must not use mixed migration mode");
+    }
+    if (!configuration.isExecuteInTransaction()) {
+      throw new FlywayException("Recovery Flyway must execute each migration in a transaction");
+    }
+    String initSql = configuration.getInitSql();
+    if (initSql != null && !initSql.isBlank()) {
+      throw new FlywayException("Recovery Flyway init SQL must be empty");
+    }
+    if (configuration.isBaselineOnMigrate()) {
+      throw new FlywayException("Recovery Flyway must not baseline on migrate");
+    }
+    if (configuration.isSkipDefaultResolvers() || configuration.getResolvers().length != 0) {
+      throw new FlywayException("Recovery Flyway requires the default migration resolvers");
+    }
+    if (configuration.getIgnoreMigrationPatterns().length != 0) {
+      throw new FlywayException("Recovery Flyway must validate the complete migration history");
+    }
+    if (configuration.isPlaceholderReplacement()) {
+      throw new FlywayException("Recovery Flyway must not replace migration placeholders");
+    }
+    if (!configuration.isCreateSchemas()) {
+      throw new FlywayException("Recovery Flyway must create its dedicated schema");
+    }
+    if (!"V".equals(configuration.getSqlMigrationPrefix())
+        || !"__".equals(configuration.getSqlMigrationSeparator())
+        || !"R".equals(configuration.getRepeatableSqlMigrationPrefix())
+        || !Arrays.equals(configuration.getSqlMigrationSuffixes(), new String[] {".sql"})) {
+      throw new FlywayException("Recovery Flyway requires the default SQL migration naming");
+    }
+    var javaMigrations = configuration.getJavaMigrations();
+    if (javaMigrations != null && javaMigrations.length != 0) {
+      throw new FlywayException("Recovery Flyway must not use Java migrations");
+    }
+    if (configuration.isSkipExecutingMigrations() || configuration.getDryRunOutput() != null) {
       throw new FlywayException("Recovery Flyway must execute migrations before recording them");
     }
     Location[] locations = configuration.getLocations();
@@ -97,6 +134,25 @@ public class RecoveryControllerOwnerConfiguration {
     }
     // Session locking lets PostgreSQL commit migration DDL and its history on one connection.
     postgres.setTransactionalLock(false);
+  }
+
+  @Bean
+  RecoveryJournalHealthIndicator recoveryJournalHealthIndicator() {
+    return new RecoveryJournalHealthIndicator();
+  }
+
+  @Bean
+  @ConditionalOnMissingBean(FlywayMigrationStrategy.class)
+  FlywayMigrationStrategy recoveryFlywayMigrationStrategy(
+      RecoveryJournalHealthIndicator journalHealth) {
+    return flyway -> {
+      flyway.migrate();
+      var validation = flyway.validateWithResult();
+      if (!validation.validationSuccessful || validation.validateCount == 0) {
+        throw new FlywayException("Recovery Flyway must validate a nonempty migration history");
+      }
+      journalHealth.markMigrationsValidated();
+    };
   }
 
   @Bean

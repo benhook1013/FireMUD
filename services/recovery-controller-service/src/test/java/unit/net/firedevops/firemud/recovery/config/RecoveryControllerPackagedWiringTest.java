@@ -12,14 +12,39 @@ import net.firedevops.firemud.recovery.service.DeniedInitialGameplayReleaseEvide
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseController;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEffectPort;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEvidenceProvider;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.springframework.beans.BeanWrapperImpl;
 import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.autoconfigure.condition.ConditionEvaluationReport;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.health.contributor.Status;
+import org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.util.ClassUtils;
 
+@Isolated("Tests packaged startup while isolating the native Hikari configuration JVM property")
 class RecoveryControllerPackagedWiringTest {
+  private static final String HIKARICP_CONFIGURATION_FILE = "hikaricp.configurationFile";
+  private String priorHikariConfigurationFile;
+
+  @BeforeEach
+  void clearAmbientHikariConfigurationFile() {
+    priorHikariConfigurationFile = System.getProperty(HIKARICP_CONFIGURATION_FILE);
+    System.clearProperty(HIKARICP_CONFIGURATION_FILE);
+  }
+
+  @AfterEach
+  void restoreAmbientHikariConfigurationFile() {
+    if (priorHikariConfigurationFile == null) {
+      System.clearProperty(HIKARICP_CONFIGURATION_FILE);
+    } else {
+      System.setProperty(HIKARICP_CONFIGURATION_FILE, priorHikariConfigurationFile);
+    }
+  }
+
   @Test
   void packagedApplicationDiscoversDeniedOwnerAndIsolatedJournalWithoutRedis() {
     var environment = new StandardEnvironment();
@@ -44,6 +69,8 @@ class RecoveryControllerPackagedWiringTest {
                 "--spring.ssl.bundle.pem.firemud-grpc.keystore.certificate=classpath:certs/dev-cert.pem",
                 "--spring.ssl.bundle.pem.firemud-grpc.keystore.private-key=classpath:certs/dev-key.pem",
                 "--spring.ssl.bundle.pem.firemud-grpc.truststore.certificate=classpath:certs/dev-ca.pem")) {
+      assertThat(ConditionEvaluationReport.get(context.getBeanFactory()).getExclusions())
+          .contains(DataSourceInitializationAutoConfiguration.class.getName());
       assertThat(context.getBean(InitialGameplayReleaseEvidenceProvider.class))
           .isInstanceOf(DeniedInitialGameplayReleaseEvidenceProvider.class);
       assertThat(context.getBean(InitialGameplayReleaseEffectPort.class))
@@ -60,7 +87,10 @@ class RecoveryControllerPackagedWiringTest {
               context
                   .getEnvironment()
                   .getProperty("management.endpoint.health.group.readiness.include"))
-          .isEqualTo("readinessState,recoveryJournal");
+          .isEqualTo("readinessState,db,recoveryJournal");
+      assertThat(context.containsBean("dbHealthContributor")).isTrue();
+      assertThat(context.getBean(RecoveryJournalHealthIndicator.class).health().getStatus())
+          .isEqualTo(Status.DOWN);
       assertThat(
               context
                   .getEnvironment()
@@ -70,11 +100,9 @@ class RecoveryControllerPackagedWiringTest {
           "org.springframework.data.redis.connection.RedisConnectionFactory";
       ClassLoader loader = context.getClassLoader();
       // common-data-runtime puts Redis on the runtime classpath, not the test compile classpath.
-      if (ClassUtils.isPresent(redisConnectionFactory, loader)) {
-        assertThat(
-                context.getBeansOfType(ClassUtils.resolveClassName(redisConnectionFactory, loader)))
-            .isEmpty();
-      }
+      assertThat(
+              context.getBeansOfType(ClassUtils.resolveClassName(redisConnectionFactory, loader)))
+          .isEmpty();
     }
   }
 }

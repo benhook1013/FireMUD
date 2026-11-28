@@ -273,7 +273,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                   tuple.operationId(),
                   tuple.verb().wireValue());
           if (previous != null) {
-            requireRetainedTransition(previous, tuple, tupleDigest);
+            requireRetainedTransition(previous, tuple, tupleDigest, current.phase());
             requireFinalizedHandoff(tx, current);
             return result;
           }
@@ -337,7 +337,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     }
     Operation operation = toOperation(previous);
     requireTransitionMatchesOperation(tuple, operation);
-    requireRetainedTransition(previous, tuple, tupleCodec.digest(tuple));
+    requireRetainedTransition(previous, tuple, tupleCodec.digest(tuple), operation.phase());
     requireFinalizedHandoff(dsl, operation);
     return Optional.of(new PublicTransitionResult(tuple.operationId(), tuple.verb().resultPhase()));
   }
@@ -354,6 +354,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
 
   private Optional<OutboxEntry> findReconciliationEffect(
       UUID operationId, boolean preparationRefreshOnly) {
+    requireIndependentTransaction("effect reconciliation");
     // Surface an incomplete retained dispatch to the typed row validator before normal work.
     // The operation key bounds this selection; valid acknowledged rows still do not queue work.
     // Reconcile an existing handoff before a preparation hold. A hold can block the next
@@ -386,12 +387,13 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                                    WHERE h.operation_id = e.operation_id
                                      AND h.effect_kind = 'commit_owner_authorized_handoff'
                                      AND h.state = 'retryable'
-                                     AND COALESCE(r.preparation_refresh_after, c.recorded_at) >= COALESCE(
-                                       regexp_replace(
-                                         COALESCE(e.preparation_observation_payload ->> 'observedAt',
-                                                  e.readback_payload ->> 'observedAt'),
-                                         '([.][0-9]{6})[0-9]+Z$', '\\1Z')::timestamptz,
-                                       '-infinity'::timestamptz)))
+                                     AND (r.preparation_refresh_after < h.last_dispatched_at
+                                          OR COALESCE(r.preparation_refresh_after, c.recorded_at) >= COALESCE(
+                                            regexp_replace(
+                                              COALESCE(e.preparation_observation_payload ->> 'observedAt',
+                                                       e.readback_payload ->> 'observedAt'),
+                                              '([.][0-9]{6})[0-9]+Z$', $fraction$\\1Z$fraction$)::timestamptz,
+                                            '-infinity'::timestamptz))))
                          THEN 'ambiguous'
                        ELSE e.state
                      END AS reconciliation_state
@@ -429,6 +431,10 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                    operation.phase = 'resume_authorized' AND NOT EXISTS (
                      SELECT 1 FROM outbox WHERE effect_kind = 'prepare_playable_state_fenced'
                    ) AS missing_preparation,
+                   operation.phase = 'resume_authorized' AND EXISTS (
+                     SELECT 1 FROM outbox WHERE effect_kind = 'prepare_playable_state_fenced'
+                       AND state = 'acknowledged'
+                   ) AS acknowledged_preparation_before_release,
                    operation.phase = 'releasing' AND NOT EXISTS (
                      SELECT 1 FROM outbox WHERE effect_kind = 'commit_owner_authorized_handoff'
                    ) AS missing_handoff,
@@ -441,6 +447,11 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
             operationId, preparationRefreshOnly);
     if (record != null && Boolean.TRUE.equals(record.get("missing_preparation", Boolean.class))) {
       throw conflict("authorized resume has no retained preparation effect");
+    }
+    if (record != null
+        && Boolean.TRUE.equals(
+            record.get("acknowledged_preparation_before_release", Boolean.class))) {
+      throw conflict("authorized resume has an acknowledged preparation before release");
     }
     if (record != null && Boolean.TRUE.equals(record.get("missing_handoff", Boolean.class))) {
       throw conflict("releasing operation has no retained handoff effect");
@@ -567,6 +578,11 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
               || !sameEffect(dispatch, current)) {
             throw conflict("effect dispatch tuple changed");
           }
+          if (retrySource == RetrySource.NOT_DISPATCHED
+              && dispatch.attemptCount() < current.attemptCount()
+              && hasRetainedLocalNoSendReplay(tx, dispatch, now)) {
+            return false;
+          }
           if (!Objects.equals(current.lastAttemptId(), attemptId)) {
             if (hasRetainedClosure(tx, current, attemptId, dispatch.attemptCount())
                 || hasRetainedOwnerRejection(tx, current, attemptId, dispatch.attemptCount())) {
@@ -635,12 +651,14 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                   origin == null ? null : origin.get("retry_provenance", String.class);
               if ("owner_closure".equals(retainedSource)) {
                 Instant refreshFloor = requireExactClosureBeforeRetry(tx, current);
-                if (retrySource == RetrySource.OWNER_REJECTED
-                    && current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
+                if (retrySource == RetrySource.NOT_DISPATCHED) {
+                  return false;
+                }
+                if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
                   requireQualifiedWriteSession(tx);
                   retainOwnerRejection(tx, current, now.isAfter(refreshFloor) ? now : refreshFloor);
                 }
-                return false;
+                return true;
               }
               if (!retryProvenance(retrySource).equals(retainedSource)) {
                 throw conflict("effect retry source changed for the exact dispatch");
@@ -1408,7 +1426,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
   }
 
   private void requireRetainedTransition(
-      Record row, PublicTransitionTuple requested, String digest) {
+      Record row, PublicTransitionTuple requested, String digest, Phase currentPhase) {
     JSONB payload = row.get("tuple_payload", JSONB.class);
     PublicTransitionTuple retained;
     try {
@@ -1427,6 +1445,15 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
             .databaseValue()
             .equals(row.get("result_phase", String.class))) {
       throw conflict("retained public transition tuple changed");
+    }
+    boolean phaseFollowsReceipt =
+        switch (currentPhase) {
+          case COLLECTING, READY_TO_REOPEN -> false;
+          case AWAITING_RESUME -> retained.verb() == TransitionVerb.CONTINUE_RECOVERY;
+          case RESUME_AUTHORIZED, RELEASING, FINALIZED -> true;
+        };
+    if (!phaseFollowsReceipt) {
+      throw conflict("current operation phase predates retained public transition receipt");
     }
   }
 
@@ -1644,9 +1671,10 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     Record row =
         tx.fetchOne(
             """
-            SELECT attempt_ordinal, preparation_refresh_after
-            FROM recovery_control.initial_gameplay_release_attempt_rejection
-            WHERE outbox_id = ? AND attempt_id = ?
+            SELECT r.attempt_ordinal, r.preparation_refresh_after, o.last_dispatched_at
+            FROM recovery_control.initial_gameplay_release_attempt_rejection r
+            JOIN recovery_control.initial_gameplay_release_outbox o ON o.outbox_id = r.outbox_id
+            WHERE r.outbox_id = ? AND r.attempt_id = ?
             """,
             current.outboxId(),
             attemptId);
@@ -1664,7 +1692,34 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     if (floor == null) {
       throw conflict("retained owner rejection has no preparation refresh floor");
     }
-    return floor.toInstant();
+    Instant retainedFloor = floor.toInstant();
+    if (attemptId.equals(current.lastAttemptId())) {
+      OffsetDateTime dispatchedAt = row.get("last_dispatched_at", OffsetDateTime.class);
+      if (dispatchedAt == null || retainedFloor.isBefore(dispatchedAt.toInstant())) {
+        throw conflict("retained owner rejection refresh floor predates its dispatch");
+      }
+    }
+    return retainedFloor;
+  }
+
+  private static boolean hasRetainedLocalNoSendReplay(
+      DSLContext tx, OutboxEntry dispatch, Instant observedAt) {
+    // The historical receipt stores local no-send custody and its recording time. The
+    // superseded dispatch may only replay that receipt, never change the current outcome.
+    return Boolean.TRUE.equals(
+        tx.fetchSingle(
+                """
+                SELECT EXISTS (
+                  SELECT 1 FROM recovery_control.initial_gameplay_release_attempt_local_no_send
+                  WHERE outbox_id = ? AND attempt_id = ? AND attempt_ordinal = ?
+                    AND recorded_at = GREATEST(dispatched_at, CAST(? AS timestamptz))
+                )
+                """,
+                dispatch.outboxId(),
+                dispatch.lastAttemptId(),
+                dispatch.attemptCount(),
+                toOffsetDateTime(observedAt))
+            .get(0, Boolean.class));
   }
 
   private static boolean hasRetainedLocalNoSend(

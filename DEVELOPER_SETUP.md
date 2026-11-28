@@ -24,7 +24,7 @@ The following tools are not strictly required to build or run the stack, but the
 
 ## Python Dependencies for Gradle Checks
 
-Local `checkFlywayVersions` and the root `check` task that runs it require `python3` and PyYAML to read packaged Spring configuration. Local `:game-design-service:crossServiceTest` and `:game-design-service:check` use the same dependencies for the runtime installation inventory producer.
+Local `checkFlywayVersions` uses Python 3 to compare migration files. Local `:game-design-service:crossServiceTest` and `:game-design-service:check` also require PyYAML for the runtime installation inventory producer.
 
 From the repository root, create the virtual environment if needed, activate it, and install the pinned YAML profile:
 

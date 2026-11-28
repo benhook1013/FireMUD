@@ -52,7 +52,12 @@ public interface InitialGameplayReleaseJournal {
   OutboxEntry claimEffect(
       UUID operationId, UUID effectId, UUID attemptId, Supplier<Instant> claimTime);
 
-  /** False only for an exact dispatch superseded after definitive owner rejection or closure. */
+  /**
+   * Returns false for an exact superseded dispatch with a retained owner rejection, owner closure,
+   * or matching local no-send receipt. Replaying that receipt preserves the newer dispatch. Also
+   * returns false when exact owner closure takes precedence over a local no-send report for the
+   * current dispatch.
+   */
   boolean recordRetryableEffectForDispatch(
       OutboxEntry dispatch, RetrySource source, String outcomeCode, Instant now);
 

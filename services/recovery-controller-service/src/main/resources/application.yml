@@ -1,7 +1,4 @@
 spring:
-  autoconfigure:
-    exclude:
-      - org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration
   application:
     name: recovery-controller-service
   datasource:
@@ -19,6 +16,7 @@ spring:
     table: flyway_schema_history_recovery_control
     locations: classpath:db/recovery-control-migration
     placeholder-replacement: false
+    ignore-migration-patterns: []
     placeholders:
       serviceSchema: recovery_control
   ssl:
@@ -57,7 +55,7 @@ management:
         liveness:
           include: livenessState
         readiness:
-          include: readinessState,recoveryJournal
+          include: readinessState,db,recoveryJournal
 
 firemud:
   grpc:
