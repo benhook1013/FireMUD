@@ -20,6 +20,7 @@ import org.springframework.beans.BeanWrapperImpl;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.condition.ConditionEvaluationReport;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.util.ClassUtils;
@@ -86,7 +87,10 @@ class RecoveryControllerPackagedWiringTest {
               context
                   .getEnvironment()
                   .getProperty("management.endpoint.health.group.readiness.include"))
-          .isEqualTo("readinessState,recoveryJournal");
+          .isEqualTo("readinessState,db,recoveryJournal");
+      assertThat(context.containsBean("dbHealthContributor")).isTrue();
+      assertThat(context.getBean(RecoveryJournalHealthIndicator.class).health().getStatus())
+          .isEqualTo(Status.DOWN);
       assertThat(
               context
                   .getEnvironment()

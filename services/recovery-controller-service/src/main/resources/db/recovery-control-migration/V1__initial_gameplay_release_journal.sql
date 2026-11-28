@@ -1,3 +1,9 @@
+-- Recovery's first schema is created in its final fresh-install shape. Upgrade-only guards
+-- from the former V2-V10 chain are unnecessary because this migration has no preexisting rows.
+-- [jooq ignore start]
+SET LOCAL lock_timeout = '5s';
+-- [jooq ignore stop]
+
 CREATE SCHEMA IF NOT EXISTS recovery_control;
 
 CREATE TABLE recovery_control.initial_gameplay_release_operation (
@@ -63,9 +69,13 @@ CREATE TABLE recovery_control.initial_gameplay_release_outbox (
     last_attempt_id UUID,
     last_dispatched_at TIMESTAMPTZ,
     last_outcome_code VARCHAR(64),
+    retry_provenance TEXT,
+    send_outcome_uncertain BOOLEAN,
     readback_identity TEXT,
     readback_payload JSONB,
     readback_digest CHAR(64),
+    preparation_observation_payload JSONB,
+    preparation_observation_digest CHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     acknowledged_at TIMESTAMPTZ,
@@ -76,7 +86,88 @@ CREATE TABLE recovery_control.initial_gameplay_release_outbox (
         OR
         (readback_identity IS NOT NULL AND readback_payload IS NOT NULL AND readback_digest IS NOT NULL)
     ),
-    CHECK ((state = 'acknowledged') = (acknowledged_at IS NOT NULL))
+    CHECK ((state = 'acknowledged') = (acknowledged_at IS NOT NULL)),
+    CONSTRAINT ck_release_outbox_non_pending_attempt
+        CHECK (
+            state = 'pending' OR (
+                attempt_count > 0
+                AND last_attempt_id IS NOT NULL
+                AND last_attempt_id <> '00000000-0000-0000-0000-000000000000'::uuid
+                AND last_dispatched_at IS NOT NULL
+            )
+        ),
+    CONSTRAINT ck_release_outbox_retry_provenance_shape
+        CHECK (
+            retry_provenance IS NULL OR
+            (state = 'retryable' AND retry_provenance IN ('local_no_send', 'owner_rejected', 'owner_closure'))
+        ),
+    CONSTRAINT ck_release_outbox_pending_outcome
+        CHECK (
+            state <> 'pending' OR (
+                last_outcome_code IS NULL
+                AND send_outcome_uncertain IS NOT TRUE
+                AND readback_identity IS NULL
+                AND readback_payload IS NULL
+                AND readback_digest IS NULL
+            )
+        ),
+    CONSTRAINT ck_release_outbox_preparation_observation
+        CHECK (
+            (preparation_observation_payload IS NULL AND preparation_observation_digest IS NULL)
+            OR
+            (preparation_observation_payload IS NOT NULL
+                AND preparation_observation_digest IS NOT NULL
+                AND effect_kind = 'prepare_playable_state_fenced'
+                AND state = 'acknowledged')
+        ),
+    CONSTRAINT ck_release_outbox_pending_dispatch_timestamp
+        CHECK (
+            state <> 'pending' OR
+            (attempt_count = 0 AND last_attempt_id IS NULL AND last_dispatched_at IS NULL)
+        )
+);
+
+-- Keep the fresh-install lock boundary equivalent to the former attempt-closure migration.
+-- [jooq ignore start]
+LOCK TABLE recovery_control.initial_gameplay_release_outbox IN ACCESS EXCLUSIVE MODE;
+-- [jooq ignore stop]
+
+CREATE TABLE recovery_control.initial_gameplay_release_attempt_closure (
+    outbox_id UUID NOT NULL
+        REFERENCES recovery_control.initial_gameplay_release_outbox(outbox_id) ON DELETE RESTRICT,
+    attempt_id UUID NOT NULL,
+    attempt_ordinal INTEGER NOT NULL CHECK (attempt_ordinal > 0),
+    readback_payload JSONB NOT NULL,
+    readback_digest CHAR(64) NOT NULL,
+    dispatched_at TIMESTAMPTZ NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    CHECK (recorded_at >= dispatched_at),
+    PRIMARY KEY (outbox_id, attempt_id)
+);
+
+CREATE TABLE recovery_control.initial_gameplay_release_attempt_rejection (
+    outbox_id UUID NOT NULL
+        REFERENCES recovery_control.initial_gameplay_release_outbox(outbox_id) ON DELETE RESTRICT,
+    attempt_id UUID NOT NULL,
+    attempt_ordinal INTEGER NOT NULL CHECK (attempt_ordinal > 0),
+    preparation_refresh_after TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (outbox_id, attempt_id)
+);
+
+CREATE TABLE recovery_control.initial_gameplay_release_attempt_local_no_send (
+    outbox_id UUID NOT NULL
+        REFERENCES recovery_control.initial_gameplay_release_outbox(outbox_id) ON DELETE RESTRICT,
+    attempt_id UUID NOT NULL,
+    attempt_ordinal INTEGER NOT NULL CHECK (attempt_ordinal > 0),
+    dispatched_at TIMESTAMPTZ NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL CHECK (recorded_at >= dispatched_at),
+    PRIMARY KEY (outbox_id, attempt_id, attempt_ordinal)
+);
+
+CREATE TABLE recovery_control.initial_gameplay_release_preparation_receipt (
+    outbox_id UUID NOT NULL REFERENCES recovery_control.initial_gameplay_release_outbox(outbox_id),
+    identity_digest CHAR(64) NOT NULL,
+    PRIMARY KEY (outbox_id, identity_digest)
 );
 
 CREATE INDEX idx_initial_gameplay_release_outbox_pending

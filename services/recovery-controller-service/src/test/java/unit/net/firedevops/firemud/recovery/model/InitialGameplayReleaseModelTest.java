@@ -128,7 +128,7 @@ class InitialGameplayReleaseModelTest {
   }
 
   @Test
-  void pendingOutboxEntryCannotRetainPriorDispatchIdentityOrCount() {
+  void pendingOutboxEntryCannotRetainPriorDispatchIdentityCountOrOutcome() {
     Scope scope = scope(UUID.randomUUID());
     var effect =
         new InitialGameplayReleaseModel.PreparePlayableStateFencedEffect(
@@ -170,6 +170,19 @@ class InitialGameplayReleaseModelTest {
                 null))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("pending outbox states must not retain a dispatch attempt");
+    assertThatThrownBy(() ->
+            new InitialGameplayReleaseModel.OutboxEntry(
+                UUID.randomUUID(),
+                effect,
+                DIGEST,
+                InitialGameplayReleaseModel.EffectOutboxState.PENDING,
+                0,
+                null,
+                "OWNER_REJECTED",
+                null))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(
+            "pending outbox states must not retain a dispatch attempt or outcome");
   }
 
   @Test

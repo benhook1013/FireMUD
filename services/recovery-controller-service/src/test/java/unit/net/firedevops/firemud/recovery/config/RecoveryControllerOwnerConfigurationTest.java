@@ -39,6 +39,7 @@ import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration;
 import org.springframework.boot.flyway.autoconfigure.FlywayConfigurationCustomizer;
 import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
+import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration;
 import org.springframework.boot.jooq.autoconfigure.JooqAutoConfiguration;
@@ -133,6 +134,9 @@ class RecoveryControllerOwnerConfigurationTest {
                   context.getBean(DSLContext.class).configuration().connectionProvider();
           var proxy = (TransactionAwareDataSourceProxy) provider.dataSource();
           assertThat(proxy.getTargetDataSource()).isSameAs(datasource);
+          assertThat(flyway.getConfiguration().getIgnoreMigrationPatterns()).isEmpty();
+          assertThat(context.getBean(RecoveryJournalHealthIndicator.class).health().getStatus())
+              .isEqualTo(Status.DOWN);
         });
     assertThat(migrationCalls).hasValue(1);
   }
@@ -170,6 +174,27 @@ class RecoveryControllerOwnerConfigurationTest {
     assertEffectiveFlywayOverrideRejected(
         configuration -> configuration.skipDefaultResolvers(true),
         "Recovery Flyway requires the default migration resolvers");
+  }
+
+  @Test
+  void effectiveIgnorePatternCustomizerIsRejectedBeforeMigration() {
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.ignoreMigrationPatterns("*:future"),
+        "Recovery Flyway must validate the complete migration history");
+  }
+
+  @Test
+  void effectivePlaceholderCustomizerIsRejectedBeforeMigration() {
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.placeholderReplacement(true),
+        "Recovery Flyway must not replace migration placeholders");
+  }
+
+  @Test
+  void effectiveCreateSchemasCustomizerIsRejectedBeforeMigration() {
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.createSchemas(false),
+        "Recovery Flyway must create its dedicated schema");
   }
 
   @Test
