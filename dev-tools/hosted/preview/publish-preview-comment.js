@@ -108,6 +108,7 @@ async function publishPreviewComment({
   failureStage = "unknown",
   staleDescription = "preview result",
   summaryExecutor = execFileSync,
+  verifySourceAttempt,
 }) {
   if (!PREVIEW_STATE_POLICIES.has(statePolicy)) {
     throw new Error(`Unknown preview pull request state policy: ${statePolicy}`);
@@ -269,6 +270,20 @@ async function publishPreviewComment({
         `expected ${headSha}, current ${latestPullRequest?.state}/${latestPullRequest?.head?.sha}`
     );
     return;
+  }
+
+  if (verifySourceAttempt) {
+    let currentAttemptVerified = false;
+    try {
+      currentAttemptVerified = await verifySourceAttempt();
+    } catch {
+      core.info(`Unable to verify the current source attempt for ${staleDescription} on PR #${prNumber}.`);
+      return;
+    }
+    if (currentAttemptVerified !== true) {
+      core.info(`Skipping ${staleDescription} for PR #${prNumber}: the pinned source attempt is no longer verified.`);
+      return;
+    }
   }
 
   const reclaimedComment = previewComments.find((comment) =>

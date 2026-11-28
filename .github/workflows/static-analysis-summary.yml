@@ -396,7 +396,7 @@ jobs:
               const latest = await selectWorkflowRuns();
               const latestChecks = resolveStatuses(latest);
               if (jobInventoryExhausted) {
-                checks = latestChecks;
+                checks = checks.map(([label]) => [label, "unavailable"]);
               } else if (Object.entries(workflowRuns).some(([name, selected]) =>
                 ["id", "run_attempt", "status", "conclusion"].some(field =>
                   selected?.[field] !== latest[name]?.[field])) ||

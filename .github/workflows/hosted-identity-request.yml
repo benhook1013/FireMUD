@@ -1249,6 +1249,8 @@ jobs:
           # a label change after this read can still race the apply.
           bash ./dev-tools/hosted/preview/revalidate-preview-deploy.sh \
             "$PR_NUMBER" "$EXPECTED_HEAD_SHA"
+          bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh \
+            --run-attempt "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" "immediately before applying the preview runtime"
           kubectl apply --server-side --field-manager=trusted-hosted-preview -n "$RUNTIME_NAMESPACE" -f "$ARTIFACT_PATH"
 
       - name: Record exact deployed preview tuple
@@ -1355,9 +1357,11 @@ jobs:
           echo "uid=$runtime_uid" >> "$GITHUB_OUTPUT"
 
       - name: Publish trusted preview deployment failure
-        if: ${{ !cancelled() && failure() && steps.recheck-proof-retry.outcome == 'success' && steps.recheck-proof-retry.outputs.proceed == 'true' && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
+        if: ${{ !cancelled() && failure() && (needs.validate-target.outputs.proof_retry_namespace_uid == '' || (steps.recheck-proof-retry.outcome == 'success' && steps.recheck-proof-retry.outputs.proceed == 'true')) && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
+          SOURCE_RUN_ID: ${{ needs.validate-target.outputs.render_run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ needs.validate-target.outputs.render_run_attempt }}
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}
           PREVIEW_HEAD_SHA: ${{ needs.validate-target.outputs.head_sha }}
           PREVIEW_BASE_SHA: ${{ needs.validate-target.outputs.base_sha }}
@@ -1380,6 +1384,23 @@ jobs:
               telnetPort: "unavailable",
               failureStage: "deploy-runtime",
               staleDescription: "trusted preview deployment failure",
+              verifySourceAttempt: async () => {
+                const runId = Number(process.env.SOURCE_RUN_ID);
+                const attempt = Number(process.env.SOURCE_RUN_ATTEMPT);
+                if (
+                  !Number.isSafeInteger(runId) || runId <= 0 || String(runId) !== process.env.SOURCE_RUN_ID ||
+                  !Number.isSafeInteger(attempt) || attempt <= 0 || String(attempt) !== process.env.SOURCE_RUN_ATTEMPT
+                ) {
+                  return false;
+                }
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...context.repo,
+                  run_id: runId,
+                });
+                return run?.id === runId && run.run_attempt === attempt &&
+                  run.repository?.full_name === `${context.repo.owner}/${context.repo.repo}` &&
+                  run.status === "completed" && run.conclusion === "success";
+              },
             });
 
       - name: Remove runtime kubeconfig

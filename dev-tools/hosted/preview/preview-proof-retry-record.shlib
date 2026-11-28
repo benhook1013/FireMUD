@@ -296,7 +296,7 @@ retire_merged_preview_retry_entries() {
     runtime="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)" || continue
     [[ -z "$runtime" ]] || continue
     if ! holder="$(write_preview_retry_entry "$holder" "$namespace" null)"; then
-      echo "Unable to retire preview proof-retry row for merged PR #${pr_number}; retaining it and continuing the bounded sweep." >&2
+      echo "Unable to confirm retirement of the preview proof-retry row for merged PR #${pr_number}; continuing the bounded sweep." >&2
       retirement_failed=true
       continue
     fi

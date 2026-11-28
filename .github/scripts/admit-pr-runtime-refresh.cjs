@@ -921,11 +921,12 @@ module.exports = async function admitPrRuntimeRefresh({
   try {
     const prior = await latestClaim();
     let jobDeadline;
+    let receiver;
     if (prior) {
       const provenPreSendOutcome = await ownerReceiptProven(prior, unsent) ||
         await ownerReceiptProven(prior, dispatchRejection) ||
         await ownerReceiptProven(prior, preSendUnavailable);
-      const receiver = provenPreSendOutcome ? null : await terminalReceiver(prior);
+      if (!provenPreSendOutcome) receiver = await terminalReceiver(prior);
       if (!provenPreSendOutcome && !receiver) {
         core.info('Runtime refresh claim has no proven terminal receiver or trusted owner outcome; no dispatch.');
         return 'claim-held';
@@ -945,9 +946,8 @@ module.exports = async function admitPrRuntimeRefresh({
           core.info('The exact runtime producer already succeeded. Retaining its claim without proven pre-write expiry.');
           return 'already-complete';
         }
-        if ((!diagnostic && !await currentIdentity(proofDeadline)) ||
-            !await completedReceiverStillCurrent(receiver.run, proofDeadline)) {
-          core.info('Runtime refresh tuple or producer changed during replacement verification; no dispatch.');
+        if (!diagnostic && !await currentIdentity(proofDeadline)) {
+          core.info('Runtime refresh tuple changed during replacement verification; no dispatch.');
           return 'obsolete';
         }
         replacingDiagnostic = Boolean(diagnostic);
@@ -982,6 +982,10 @@ module.exports = async function admitPrRuntimeRefresh({
       fail('Runtime claim tag creation is unproven.');
     }
     const ref = `refs/tags/${tagName(generation)}`;
+    if (receiver && !await completedReceiverStillCurrent(receiver.run, jobDeadline - ownerReceiptReserveMs)) {
+      core.info('Runtime refresh predecessor attempt changed before claiming a successor; no dispatch.');
+      return 'obsolete';
+    }
     const created = await github.rest.git.createRef({...contextRepo, ref, sha: tag.data.sha,
       ...boundedRequest(jobDeadline - ownerReceiptReserveMs, claimWriteTimeoutMs)});
     if (created?.status !== 201 || created.data?.ref !== ref ||

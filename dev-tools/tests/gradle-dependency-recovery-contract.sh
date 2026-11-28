@@ -1690,6 +1690,13 @@ esac'
   assert_call_count 7
   assert_call 1 ":common-saga:test -PfullCheck --dry-run --no-configuration-cache"
   assert_call 2 "--refresh-dependencies :common-saga:test -PfullCheck --dry-run --no-configuration-cache"
+  assert_call 3 ":common-saga:check -PfullCheck --dry-run --no-configuration-cache"
+  assert_call 4 ":common-saga:jacocoTestReport -PfullCheck --dry-run --no-configuration-cache"
+  aggregate_call=5
+  for aggregate in account-service game-session-service world-management-service; do
+    assert_call "$aggregate_call" ":$aggregate:jacocoTestReport -PfullCheck -PslowServiceCiCoverageAggregate=$aggregate -PslowServiceCiCoverageClassesDirectory=build/slow-service-ci-verified-classes --dry-run --configuration-cache --configuration-cache-problems=fail"
+    aggregate_call=$((aggregate_call + 1))
+  done
   [[ "$(grep -c '^--refresh-dependencies ' "$CASE_DIR/calls")" -eq 1 ]] || fail "JaCoCo repeated dependency refresh"
   assert_rate_limit_delay
   cmp "$CASE_DIR/calls" "$CASE_DIR/locked-calls" || fail "JaCoCo bypassed the existing locked runner"

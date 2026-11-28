@@ -80,6 +80,7 @@ jobs:
       canonical_play_transition: ${{ steps.meta.outputs.canonical_play_transition }}
       runtime_smoke_required: ${{ steps.smoke_scope.outputs.runtime_smoke_required }}
       controller_smoke_required: ${{ steps.smoke_scope.outputs.controller_smoke_required }}
+      runtime_refresh_claim_tag: ${{ steps.claim.outputs.runtime_refresh_claim_tag }}
     permissions:
       actions: read
       contents: read
@@ -1535,6 +1536,49 @@ jobs:
         with:
           egress-policy: audit
 
+      - &verify-current-runtime-claim
+        name: Verify runtime refresh claim is current
+        if: ${{ github.event_name == 'repository_dispatch' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          VERIFIED_CLAIM_TAG: ${{ needs.image-meta.outputs.runtime_refresh_claim_tag }}
+        with:
+          script: |
+            // A failed-job rerun can reuse metadata from an earlier attempt.
+            // Confirm its verified claim still owns this tuple before building.
+            const { createHash } = require("node:crypto");
+            const payload = context.payload.client_payload;
+            const generation = Number(payload.runtime_refresh_claim);
+            const isSha = value => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+            if (!Number.isSafeInteger(generation) || generation < 1 || generation > 300 ||
+                String(generation) !== payload.runtime_refresh_claim ||
+                typeof payload.pr_number !== "string" || !/^[1-9][0-9]{0,50}$/.test(payload.pr_number) ||
+                !isSha(payload.merge_sha) || typeof payload.base_ref !== "string" || !payload.base_ref ||
+                !isSha(process.env.VERIFIED_CLAIM_TAG)) {
+              throw new Error("Runtime PR refresh has no verified claim for this comparison.");
+            }
+            const baseRefHash = createHash("sha256").update(payload.base_ref).digest("hex");
+            const prefix = `tags/firemud-runtime-refresh-intent/v1/pr-${payload.pr_number}/${payload.merge_sha}/${baseRefHash}/`;
+            const response = await github.rest.git.listMatchingRefs({
+              ...context.repo, ref: prefix,
+              request: { retries: 0, signal: AbortSignal.timeout(15000) },
+            });
+            if (response.status !== 200 || !response.headers ||
+                Object.keys(response.headers).some(name => name.toLowerCase() === "link") ||
+                !Array.isArray(response.data) || response.data.length !== generation) {
+              throw new Error("Runtime PR refresh claim is superseded or its ref inventory is incomplete.");
+            }
+            const refs = new Map(response.data.map(entry => [entry?.ref, entry?.object]));
+            const targets = new Set();
+            for (let index = 1; index <= generation; index++) {
+              const object = refs.get(`refs/${prefix}g${index}`);
+              if (object?.type !== "tag" || !isSha(object.sha) || targets.has(object.sha) ||
+                  (index === generation && object.sha !== process.env.VERIFIED_CLAIM_TAG)) {
+                throw new Error("Runtime PR refresh claim ref inventory does not match its verified generation.");
+              }
+              targets.add(object.sha);
+            }
+
       - name: Checkout PR merge
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1839,6 +1883,8 @@ jobs:
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+
+      - *verify-current-runtime-claim
 
       - name: Checkout PR merge
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

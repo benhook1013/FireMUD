@@ -280,7 +280,7 @@ case "${GH_FIXTURE:-}" in
         ;;
     esac
     ;;
-  success_runs|wrong_runs|publisher_steps_absent|publisher_duplicate_steps|typed_publisher_success|typed_publisher_step_absent|publisher_failed_with_active_alternate|source_failure_with_alternate_rerun*|source_inventory_*|source_alternate_inventory_*|publisher_inventory_*|publisher_callback_*|publisher_pr_merge_head|publisher_replacement_handoff*|publisher_producer_rerun_at_acceptance|publisher_stale_receipt*|publisher_exact_retry|publisher_expired_producer|publisher_missing_producer|publisher_explicit_*|publisher_native_before_other|publisher_bound_*|publisher_failure_same_tuple)
+  success_runs|wrong_runs|publisher_steps_absent|publisher_duplicate_steps|typed_publisher_success|typed_publisher_step_absent|publisher_failed_with_active_alternate|source_failure_with_alternate_rerun*|source_inventory_*|source_alternate_inventory_*|publisher_inventory_*|publisher_callback_*|publisher_pr_merge_head|publisher_replacement_handoff*|publisher_*rerun_at_acceptance|publisher_stale_receipt*|publisher_exact_retry|publisher_expired_producer|publisher_missing_producer|publisher_explicit_*|publisher_native_before_other|publisher_bound_*|publisher_failure_same_tuple)
     source_title="Build Runtime Images secure-pr-artifact pr-7 base-${base_sha} head-${head_sha} merge-${merge_sha} mode-required"
     source_event=pull_request
     publisher_merge="$merge_sha"
@@ -526,16 +526,33 @@ PY_RECEIPT
       *actions/runs/101)
         if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun* ]]; then
           : >"$GH_FIXTURE_STATE.detail"
-          jq -c '.run_attempt=2 | .status="in_progress" | .conclusion=null' <<<"$source"
+          if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun_post_check ]]; then
+            jq -c '.run_attempt=2 | .conclusion="failure"' <<<"$source"
+          else
+            jq -c '.run_attempt=2 | .status="in_progress" | .conclusion=null' <<<"$source"
+          fi
         elif [[ "$GH_FIXTURE" == publisher_producer_rerun_at_acceptance && -e "$GH_FIXTURE_STATE" ]]; then
           printf '%s\n' 'mock observed producer attempt 2' >&2
           jq -c '.run_attempt=2 | .status="in_progress" | .conclusion=null' <<<"$source"
         else
+          if [[ "$GH_FIXTURE" == publisher_publisher_rerun_at_acceptance && -e "$GH_FIXTURE_STATE.publisher-confirmed" ]]; then
+            : >"$GH_FIXTURE_STATE"
+          fi
           printf '%s' "$source"
         fi
         ;;
       *actions/runs/"$publisher_id")
-        if [[ "$GH_FIXTURE" == publisher_producer_rerun_at_acceptance ]]; then
+        if [[ "$GH_FIXTURE" == publisher_publisher_rerun_at_acceptance ]]; then
+          if [[ -e "$GH_FIXTURE_STATE" ]]; then
+            printf '%s\n' 'mock observed publisher attempt 3' >&2
+            jq -c '.run_attempt=3 | .status="in_progress" | .conclusion=null' <<<"$publisher"
+            exit
+          fi
+          if [[ -e "$GH_FIXTURE_STATE.publisher-read" ]]; then
+            : >"$GH_FIXTURE_STATE.publisher-confirmed"
+          fi
+          : >"$GH_FIXTURE_STATE.publisher-read"
+        elif [[ "$GH_FIXTURE" == publisher_producer_rerun_at_acceptance ]]; then
           if [[ -e "$GH_FIXTURE_STATE.publisher-read" ]]; then
             touch "$GH_FIXTURE_STATE"
           fi
@@ -641,12 +658,18 @@ PY_RECEIPT
               else {total_count:101,workflow_runs:[{id:299}]} end)]'
         elif [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun* ]]; then
           failed_source="$(jq -c '.id=105 | .created_at="2026-09-21T00:03:00Z" | .conclusion="failure"' <<<"$source")"
-          if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun_terminal && ! -e "$GH_FIXTURE_STATE" ]]; then
+          if [[ "$GH_FIXTURE" != source_failure_with_alternate_rerun && ! -e "$GH_FIXTURE_STATE" ]]; then
             : >"$GH_FIXTURE_STATE"
             printf '[{"total_count":1,"workflow_runs":[%s]}]' "$failed_source"
             exit
           fi
           if [[ -e "$GH_FIXTURE_STATE.detail" ]]; then
+            if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun_post_check ]]; then
+              replacement="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:02:00Z"' <<<"$source")"
+              source="$(jq -c '.run_attempt=2 | .conclusion="failure"' <<<"$source")"
+              printf '[{"total_count":3,"workflow_runs":[%s,%s,%s]}]' "$failed_source" "$source" "$replacement"
+              exit
+            fi
             source="$(jq -c '.run_attempt=2 | .status="in_progress" | .conclusion=null' <<<"$source")"
           fi
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$failed_source" "$source"
@@ -662,8 +685,16 @@ PY_RECEIPT
           elif (( reads == 0 )); then
             printf '[{"total_count":1,"workflow_runs":[%s]}]' "$source"
           else
+            if [[ "$GH_FIXTURE" == publisher_replacement_handoff_selected_failed* ]]; then
+              source="$(jq -c '.run_attempt=2 | .conclusion="failure"' <<<"$source")"
+              if [[ "$GH_FIXTURE" == publisher_replacement_handoff_selected_failed_only ]]; then
+                printf '[{"total_count":1,"workflow_runs":[%s]}]' "$source"
+                exit
+              fi
+            fi
             if { [[ "$GH_FIXTURE" == publisher_replacement_handoff ||
                     "$GH_FIXTURE" == publisher_replacement_handoff_missing_direct ]] && (( reads == 1 )); } ||
+               { [[ "$GH_FIXTURE" == publisher_replacement_handoff_selected_failed ]] && (( reads <= 2 )); } ||
                [[ "$GH_FIXTURE" == publisher_replacement_handoff_inventory_transient && "$reads" == 2 ]]; then
               alt_source="$(jq -c '.status="in_progress" | .conclusion=null' <<<"$alt_source")"
             fi
@@ -850,7 +881,8 @@ grep -Fq 'Trusted PR image publisher 120 succeeded' "$TEMP_DIR/ninth-publisher.o
 
 # A stale success in the first list can turn into a rerun before its detail read.
 # That replacement is still active even while the newer exact producer stays red.
-for rerun_fixture in source_failure_with_alternate_rerun source_failure_with_alternate_rerun_terminal; do
+for rerun_fixture in source_failure_with_alternate_rerun source_failure_with_alternate_rerun_terminal \
+  source_failure_with_alternate_rerun_post_check; do
   alternate_rerun_status=0
   alternate_rerun_output="$(
     GH_FIXTURE="$rerun_fixture" GH_FIXTURE_STATE="$TEMP_DIR/$rerun_fixture" \
@@ -865,6 +897,22 @@ for rerun_fixture in source_failure_with_alternate_rerun source_failure_with_alt
     grep -Fq 'Waiting for publication of an exact replacement producer' <<<"$alternate_rerun_output"
   fi
 done
+
+# A failed selected-source rerun returns to producer selection. An active
+# exact replacement can publish, while complete coverage can report a failure.
+GH_FIXTURE=publisher_replacement_handoff_selected_failed GH_FIXTURE_STATE="$TEMP_DIR/selected-rerun" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=24 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  timeout 30s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/selected-rerun.out" 2>&1
+grep -Fq 'Waiting for runtime-images workflow 103' "$TEMP_DIR/selected-rerun.out"
+grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/selected-rerun.out"
+selected_rerun_status=0
+selected_rerun_output="$(
+  GH_FIXTURE=publisher_replacement_handoff_selected_failed_only GH_FIXTURE_STATE="$TEMP_DIR/selected-rerun-only" \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=24 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    timeout 30s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+)" || selected_rerun_status=$?
+test "$selected_rerun_status" = 1
+grep -Fq 'Matching runtime-images workflow 101 completed with failure' <<<"$selected_rerun_output"
 
 for handoff_fixture in publisher_replacement_handoff publisher_replacement_handoff_unobserved \
   publisher_replacement_handoff_transient publisher_replacement_handoff_artifact_transient \
@@ -986,6 +1034,7 @@ done
 
 for publisher_fixture in publisher_steps_absent publisher_duplicate_steps typed_publisher_step_absent \
   publisher_stale_receipt publisher_stale_receipt_missing_producer publisher_producer_rerun_at_acceptance \
+  publisher_publisher_rerun_at_acceptance \
   publisher_callback_bad_receipt publisher_callback_other_branch publisher_pr_merge_head; do
   publisher_status=0
   publisher_output="$(
@@ -1001,6 +1050,8 @@ for publisher_fixture in publisher_steps_absent publisher_duplicate_steps typed_
   grep -Fq 'publisher 102 completed successfully, but its exact current-attempt fixed-tag publication proof is unavailable' <<<"$publisher_output"
   if [[ "$publisher_fixture" == publisher_producer_rerun_at_acceptance ]]; then
     grep -Fq 'mock observed producer attempt 2' <<<"$publisher_output"
+  elif [[ "$publisher_fixture" == publisher_publisher_rerun_at_acceptance ]]; then
+    grep -Fq 'mock observed publisher attempt 3' <<<"$publisher_output"
   fi
 done
 

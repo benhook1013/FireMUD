@@ -542,16 +542,17 @@ test('an ordinary refresh notices closure during the final merge read', async ()
 
 test('a bounded dispatch POST preserves custody on an ambiguous timeout', async () => {
   const f = admissionFixture();
-  let posts = 0;
+  const requests = [];
   f.admission.github.rest.repos.createDispatchEvent = async ({request}) => {
-    posts++;
-    assert.ok(request.signal instanceof AbortSignal);
-    assert.equal(request.retries, 0);
-    assert.equal(request.redirect, 'error');
+    requests.push(request);
     throw new DOMException('Synthetic dispatch timeout', 'TimeoutError');
   };
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
-  assert.equal(posts, 1);
+  assert.equal(requests.length, 1);
+  const [request] = requests;
+  assert.ok(request.signal instanceof AbortSignal);
+  assert.equal(request.retries, 0);
+  assert.equal(request.redirect, 'error');
   assert.equal(f.claimRefs.size, 1);
   assert.equal(f.outputs.size, 0);
 });
@@ -1276,6 +1277,24 @@ test('advancing a generation requires one exact terminal receiver with a success
   assert.equal(f.sent.length, 2);
 });
 
+test('a predecessor rerun during local claim preparation prevents claiming a successor', async () => {
+  const f = admissionFixture();
+  const run = f.makeRun({status: 'completed', conclusion: 'failure'});
+  f.runs.push(run);
+  proveFixtureDispatchBase(f, run);
+  const git = f.admission.github.rest.git;
+  const createTag = git.createTag;
+  git.createTag = async options => {
+    const tag = await createTag(options);
+    Object.assign(run, {run_attempt: 2, status: 'queued', conclusion: null});
+    return tag;
+  };
+
+  assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
+  assert.deepEqual([...f.claimRefs.keys()].map(ref => ref.split('/').at(-1)), ['g1']);
+  assert.deepEqual(f.sent, []);
+});
+
 test('terminal receiver search subdivides a crowded creation interval', async () => {
   const f = admissionFixture();
   f.state.keepHidden = true;
@@ -1720,6 +1739,50 @@ test('both wake inputs retain intent in one non-replacing exact tuple queue on t
     assert.equal(marker.if, `\${{ success() && ${output} != '' }}`);
     assert.equal(marker['continue-on-error'], undefined);
   }
+});
+
+test('runtime jobs refuse superseded claims before checking out candidate code', async () => {
+  const runtime = JSON.parse(execFileSync('python3', ['-c',
+    'import yaml,json,sys; print(json.dumps(yaml.load(open(sys.argv[1]), Loader=yaml.BaseLoader)))',
+    path.join(root, '.github/workflows/runtime-images.yml')], {encoding: 'utf8'}));
+  assert.equal(runtime.jobs['image-meta'].outputs.runtime_refresh_claim_tag,
+    '${{ steps.claim.outputs.runtime_refresh_claim_tag }}');
+  const guardName = 'Verify runtime refresh claim is current';
+  const guard = runtime.jobs['pr-local-smoke'].steps.find(step => step.name === guardName);
+  for (const job of ['pr-local-smoke', 'pr-controller-smoke']) {
+    const steps = runtime.jobs[job].steps;
+    const index = steps.findIndex(step => step.name === guardName);
+    assert.ok(index >= 0 && index < steps.findIndex(step => step.name === 'Checkout PR merge'));
+    assert.deepEqual(steps[index], guard);
+  }
+  assert.equal(guard.if, "${{ github.event_name == 'repository_dispatch' }}");
+  assert.deepEqual(guard.env, {VERIFIED_CLAIM_TAG: '${{ needs.image-meta.outputs.runtime_refresh_claim_tag }}'});
+
+  const verify = new AsyncFunction('github', 'context', 'require', 'process', guard.with.script);
+  const payload = {pr_number: '7', merge_sha: A, base_ref: 'develop', runtime_refresh_claim: '2'};
+  const base = createHash('sha256').update(payload.base_ref).digest('hex');
+  const prefix = `tags/firemud-runtime-refresh-intent/v1/pr-7/${A}/${base}/`;
+  const ref = (generation, sha) => ({ref: `refs/${prefix}g${generation}`, object: {type: 'tag', sha}});
+  const current = {status: 200, headers: {}, data: [ref(2, D), ref(1, E)]};
+  async function exercise(response, verifiedTag = D) {
+    const reads = [];
+    await verify({rest: {git: {listMatchingRefs: async request => {
+      reads.push(request);
+      return response;
+    }}}}, {repo: {owner: 'example', repo: 'FireMUD'}, payload: {client_payload: payload}}, require,
+    {env: {VERIFIED_CLAIM_TAG: verifiedTag}});
+    assert.equal(reads.length, 1);
+    const [{owner, repo, ref: requestedRef, request}] = reads;
+    assert.deepEqual({owner, repo, requestedRef}, {owner: 'example', repo: 'FireMUD', requestedRef: prefix});
+    assert.equal(request.retries, 0);
+    assert.ok(request.signal instanceof AbortSignal);
+  }
+
+  await exercise(current);
+  await assert.rejects(exercise({...current, data: [...current.data, ref(3, C)]}), /superseded/);
+  await assert.rejects(exercise({...current, headers: {link: 'a next page'}}), /inventory is incomplete/);
+  await assert.rejects(exercise({...current, data: [ref(2, D)]}), /inventory is incomplete/);
+  await assert.rejects(exercise(current, B), /does not match/);
 });
 
 const tupleStep = (kind, base, merge) => ({

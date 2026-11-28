@@ -132,8 +132,10 @@ for branch in ("develop", "main"):
         assert not admitted_branch_job(guard, "workflow_run", branch,
                                        results={"pin-protected-runtime-digests": "failure"})
         assert not admitted_branch_job(guard, "workflow_run", branch, cancelled=True)
-    assert not admitted_branch_job(jobs["publish-runtime-images"]["if"], "workflow_run", branch,
-                                   results={"smoke-full": "failure"})
+    promotion = jobs["publish-runtime-images"]
+    for dependency in promotion["needs"]:
+        assert not admitted_branch_job(promotion["if"], "workflow_run", branch,
+                                       dependencies=promotion["needs"], results={dependency: "failure"})
 
 assert jobs["build-runtime-images"]["strategy"]["matrix"]["service"] == (
     "${{ fromJSON(needs.select-protected-runtime-digests.outputs.missing_services) }}"

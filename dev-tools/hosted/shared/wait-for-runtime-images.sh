@@ -533,6 +533,16 @@ confirm_publication_source_attempt() {
     [[ "$(jq -c '{workflow_runs:[.]}' <<<"$latest" | read_run_state)" == "$source_state" ]]
 }
 
+confirm_publication_publisher_attempt() {
+  local lookup_deadline="$1" run_id="$2" original="$3" latest
+  latest="$(fetch_alternate_run_metadata "$lookup_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 1
+  jq -se --argjson original "$original" '
+    def identity: {id, run_attempt, status, conclusion, path, head_branch, event, display_title,
+      repository: .repository.full_name, head_repository: .head_repository.full_name};
+    length == 1 and (.[0] | identity == ($original | identity))
+  ' <<<"$latest" >/dev/null
+}
+
 # The current publisher title binds the producer run and attempt. Historic
 # titles still need the same exact attempt receipt and positive job step.
 use_completed_duplicate_publication() {
@@ -542,8 +552,7 @@ use_completed_duplicate_publication() {
   local observed_inventory="${4:-}"
   local observed_event="${5:-}"
   local source source_attempt source_title source_branch callback_branch publisher_event historic_title attempt_title
-  local publisher_title
-  local run attempt jobs latest publisher_path publisher_branch default_branch repository_info
+  local run attempt jobs publisher_path default_branch repository_info
   local source_workflow source_workflow_id source_pr producer_artifact publisher_artifact expected_receipt artifact_status
   local -a publisher_events=(workflow_run repository_dispatch)
   local pending_handoff=false publisher_seen=false publisher_selector=all
@@ -659,16 +668,13 @@ use_completed_duplicate_publication() {
       if [[ "$publisher_event" == "workflow_run" && "$source_event" == "pull_request" ]]; then
         callback_branch="$source_branch"
       fi
-      publisher_branch="$(jq -er --arg default "$default_branch" --arg callback "$callback_branch" '
-        .head_branch | select(. == $default or ($callback != "" and . == $callback))
-      ' <<<"$run")" || continue
-      publisher_title="$(jq -er --arg historic "$historic_title" --arg bound "$attempt_title" '
-        .display_title | select(. == $historic or . == $bound)
-      ' <<<"$run")" || continue
       attempt="$(jq -er --argjson id "$publisher_id" --arg repo "$GITHUB_REPOSITORY" --arg path "$publisher_path" \
-        --arg event "$publisher_event" '
+        --arg event "$publisher_event" --arg default "$default_branch" --arg callback "$callback_branch" \
+        --arg historic "$historic_title" --arg bound "$attempt_title" '
           select(.id == $id and .event == $event
             and .path == $path
+            and (.head_branch == $default or ($callback != "" and .head_branch == $callback))
+            and (.display_title == $historic or .display_title == $bound)
             and .repository.full_name == $repo and .head_repository.full_name == $repo
             and .status == "completed" and .conclusion == "success")
           | .run_attempt | select(type == "number" and . >= 1 and floor == .)
@@ -697,19 +703,12 @@ use_completed_duplicate_publication() {
          publishStep:"Publish fixed PR image tags"}')" || continue
       verify_exact_publication_receipt "$candidate_deadline" "$(jq -r '.id' <<<"$publisher_artifact")" \
         "$(jq -r '.digest' <<<"$publisher_artifact")" "$expected_receipt" || continue
+      # The producer read can overlap a publisher rerun. Require the same
+      # exact publisher attempt on both sides before accepting its receipt.
+      confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" || continue
       confirm_publication_source_attempt "$candidate_deadline" "$older_id" "$source_workflow_id" \
         "$source_attempt" "$source_title" "$source_state" "$source_branch" || continue
-      latest="$(fetch_alternate_run_metadata "$candidate_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}")" || continue
-      jq -e --argjson id "$publisher_id" --argjson attempt "$attempt" --arg path "$publisher_path" --arg branch "$publisher_branch" \
-        --arg title "$publisher_title" --arg event "$publisher_event" --arg repo "$GITHUB_REPOSITORY" '
-        .id == $id and .run_attempt == $attempt and .status == "completed" and .conclusion == "success"
-        and .path == $path and .head_branch == $branch and .event == $event and .display_title == $title
-        and .repository.full_name == $repo and .head_repository.full_name == $repo
-      ' <<<"$latest" >/dev/null || continue
-      # Observe the producer attempt last. A publisher read and a producer read
-      # are separate observations; a newly observed producer attempt withholds proof.
-      confirm_publication_source_attempt "$candidate_deadline" "$older_id" "$source_workflow_id" \
-        "$source_attempt" "$source_title" "$source_state" "$source_branch" || continue
+      confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" || continue
       (( SECONDS < candidate_deadline )) || continue
       if [[ "$proof_origin" == "direct" ]]; then
         printf 'Trusted PR image publisher %s succeeded for %s as the direct source.\n' "$publisher_id" "$image_tag"
@@ -881,11 +880,11 @@ recheck_branch_publication_after_ref_move() {
 wait_for_pr_publisher() {
   local source_state="$1"
   local alternate_sources="$2"
+  local publisher_deadline="$3"
   local source_state_name source_run_id source_status source_conclusion source_state_event source_created_at source_attempt
   local coverage_unavailable=false
   local reported_publisher_failure=""
   local publisher_start_epoch="${SECONDS}"
-  local publisher_deadline=$((SECONDS + publisher_timeout_seconds))
   local -a direct_publisher_events=(workflow_run repository_dispatch)
   IFS=$'\t' read -r source_state_name source_run_id source_status source_conclusion _ source_state_event source_created_at source_attempt <<<"$source_state"
   if [[ "$source_state_name" != "found" || "$source_status" != "completed" || "$source_conclusion" != "success" ]]; then
@@ -962,6 +961,11 @@ wait_for_pr_publisher() {
                 source_created_at="$selected_created_at"
                 source_attempt="$selected_attempt"
                 continue
+              fi
+              if [[ "$selected_conclusion" != success ]] && (( selected_attempt > source_attempt )); then
+                # A failed rerun must use the ordinary producer and alternate
+                # selection before the waiter can report a terminal failure.
+                return 2
               fi
               ;;
           esac
@@ -1086,6 +1090,7 @@ wait_for_pr_publisher() {
   exit 1
 }
 
+publication_deadline=0
 while (( SECONDS < deadline )); do
   if ! workflow_payload="$(
     fetch_workflow_runs \
@@ -1162,12 +1167,22 @@ while (( SECONDS < deadline )); do
       if [[ "$SECONDS" -lt "$deadline" ]]; then
         older_states="$(read_run_state "$run_id" alternates <<<"${workflow_payload}")" || older_states=""
       fi
-      wait_for_pr_publisher "${run_state}" "$older_states"
+      if (( publication_deadline == 0 )); then
+        publication_deadline=$((SECONDS + publisher_timeout_seconds))
+      fi
+      publisher_status=0
+      wait_for_pr_publisher "$run_state" "$older_states" "$publication_deadline" || publisher_status=$?
+      if (( publisher_status == 2 )); then
+        deadline="$publication_deadline"
+        continue
+      fi
+      exit "$publisher_status"
     fi
     exit 0
   fi
 
   alternate_status=1
+  older_states=""
   if [[ "$wait_mode" == "pull-request" && "$SECONDS" -lt "$deadline" ]] &&
     older_states="$(read_run_state "$run_id" alternates <<<"$workflow_payload")"; then
     alternate_scope=alternate
@@ -1179,28 +1194,30 @@ while (( SECONDS < deadline )); do
 
   if [[ "${run_status}" == "completed" ]]; then
     if [[ "$wait_mode" == "pull-request" ]] && (( SECONDS < deadline )); then
-      terminal_alternates=""
       # A successful alternate can start a rerun during publication lookup.
       # Only a fresh, complete inventory can justify a terminal decision.
-      if ! terminal_inventory="$(fetch_workflow_runs \
-        "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-        "confirming terminal runtime-image failure" "$((deadline - SECONDS))")" ||
-        ! terminal_state="$(read_run_state <<<"$terminal_inventory")" ||
-        ! active_alternates="$(read_run_state "$run_id" active-alternates <<<"$terminal_inventory")" ||
-        ! terminal_alternates="$(read_run_state "$run_id" alternates <<<"$terminal_inventory")"; then
-        sleep "${sleep_seconds}"
-        continue
-      fi
-      if [[ "$terminal_state" != "$run_state" || "$active_alternates" == found$'\t'* ]]; then
-        printf 'Exact runtime-images producer ordering changed or a replacement is active for %s; continuing bounded wait.\n' "$image_tag"
-        sleep "${sleep_seconds}"
-        continue
-      fi
-      if [[ "$terminal_alternates" != "$older_states" && "$terminal_alternates" != missing ]]; then
+      while (( SECONDS < deadline )); do
+        if ! terminal_inventory="$(fetch_workflow_runs \
+          "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
+          "confirming terminal runtime-image failure" "$((deadline - SECONDS))")" ||
+          ! terminal_state="$(read_run_state <<<"$terminal_inventory")" ||
+          ! active_alternates="$(read_run_state "$run_id" active-alternates <<<"$terminal_inventory")" ||
+          ! terminal_alternates="$(read_run_state "$run_id" alternates <<<"$terminal_inventory")"; then
+          sleep "${sleep_seconds}"
+          continue 2
+        fi
+        if [[ "$terminal_state" != "$run_state" || "$active_alternates" == found$'\t'* ]]; then
+          printf 'Exact runtime-images producer ordering changed or a replacement is active for %s; continuing bounded wait.\n' "$image_tag"
+          sleep "${sleep_seconds}"
+          continue 2
+        fi
+        [[ "$terminal_alternates" != "$older_states" && "$terminal_alternates" != missing ]] || break
+        older_states="$terminal_alternates"
         alternate_status=0
-        find_completed_alternate_publication "$terminal_alternates" "$deadline" handoff || alternate_status=$?
+        find_completed_alternate_publication "$older_states" "$deadline" handoff || alternate_status=$?
         if (( alternate_status == 0 )); then exit 0; fi
-      fi
+        (( alternate_status != 2 )) || break
+      done
     fi
     if (( alternate_status == 2 )); then
       printf 'Waiting for publication of an exact replacement producer for %s.\n' "$image_tag"

@@ -917,11 +917,13 @@ for branch in ("main", "develop"):
             continue
         if not push_branch_matches(data["on"]["push"] or {}, branch):
             continue
-        rendered_groups.append((
-            workflow,
-            ("push", branch),
-            effective_group(data["concurrency"]["group"], None, None, data["name"], push_branch=branch),
-        ))
+        groups = [
+            effective_group(data["concurrency"]["group"], None, None, data["name"],
+                            push_branch=branch, run_id=run_id)
+            for run_id in ("123", "456")
+        ]
+        assert groups[0].casefold() == groups[1].casefold(), (workflow, branch, groups)
+        rendered_groups.append((workflow, ("push", branch), groups[0]))
 missing_pr_collision = "${{ github.event.pull_request.number == null && 'protected-main' || github.ref }}"
 assert effective_group(missing_pr_collision, None, None, push_branch="develop") == effective_group(
     missing_pr_collision, None, None, push_branch="main"
@@ -1279,12 +1281,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.match(cancelled.failures[0], /cancelled/i);
   assert.ok(cancelled.minutes <= 5.25, "cancelled source without an exact replacement remains bounded");
   const unavailableComparison = await scenario("cancelled", 0, "cancelled-live-tuple-unavailable");
-  assert.equal(unavailableComparison.failures.length, 1);
-  assert.match(unavailableComparison.failures[0], /has no exact repository_dispatch replacement/);
-  assert.ok(unavailableComparison.minutes >= 7 && unavailableComparison.minutes <= 7.25,
-    "the replacement absence cutoff requires a successfully resolved comparison");
-  assert.deepEqual(unavailableComparison.replacementSearchMinutes, [7],
-    "the five-minute budget elapsed from observing cancellation, before the replacement becomes visible at minute eight");
+  assert.deepEqual(unavailableComparison.failures, []);
+  assert.equal(unavailableComparison.replacementSearchMinutes[0], 7);
+  assert.equal(unavailableComparison.minutes, 8,
+    "the replacement receives a fresh wait once its comparison first resolves");
   const visibleOnFirstComparison = await scenario("cancelled", 0, "cancelled-replacement-visible-on-first-comparison");
   assert.equal(visibleOnFirstComparison.minutes, 8);
   assert(visibleOnFirstComparison.replacementSearchMinutes.every(minute => minute === 8));

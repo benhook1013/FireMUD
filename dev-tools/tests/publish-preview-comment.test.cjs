@@ -160,6 +160,7 @@ async function publish(options = {}) {
     refErrors,
     commitErrors,
     environment = {},
+    verifySourceAttempt,
     ...publisherOptions
   } = options;
   const { github, calls } = makeGithub({
@@ -199,6 +200,7 @@ async function publish(options = {}) {
         core,
         mode: "success",
         summaryExecutor,
+        verifySourceAttempt: verifySourceAttempt && (() => verifySourceAttempt(calls)),
         ...publisherOptions,
       });
     },
@@ -424,6 +426,50 @@ test("final stale check prevents a changed parent or merge tuple from publishing
     assert.deepEqual(result.calls.deleted, []);
     assert.deepEqual(result.calls.updates, []);
     assert.deepEqual(result.calls.creates, []);
+  }
+});
+
+test("requires current successful render custody after the final comparison before publishing a failure", async () => {
+  const current = {
+    state: "open",
+    head: { sha: "head-123" },
+    base: { sha: BASE_SHA },
+    merge_commit_sha: MERGE_SHA,
+  };
+  for (const result of ["current", "changed", "unavailable"]) {
+    for (const comments of [
+      [],
+      [
+        previewComment("201", "<!-- firemud-preview-summary -->\nold", "2026-09-01T00:00:00Z"),
+        previewComment("202", "<!-- firemud-preview-summary -->\nduplicate", "2026-09-02T00:00:00Z"),
+      ],
+    ]) {
+      let observedAtGuard;
+      const { calls } = await publish({
+        pullRequests: [current],
+        comments,
+        previewBaseSha: BASE_SHA,
+        previewMergeSha: MERGE_SHA,
+        previewImageTag: `pr-merge-${MERGE_SHA}`,
+        mode: "failure",
+        statePolicy: "expected-open",
+        verifySourceAttempt: async (observed) => {
+          observedAtGuard = Object.fromEntries(
+            Object.entries(observed).map(([name, requests]) => [name, requests.length]),
+          );
+          if (result === "unavailable") throw new Error("run read unavailable");
+          return result === "current";
+        },
+      });
+
+      assert.deepEqual(observedAtGuard, {
+        get: 2, refs: 2, commits: 2, paginate: 1, deleted: 0, updates: 0, creates: 0,
+      });
+      const currentAttempt = result === "current";
+      assert.equal(calls.updates.length, currentAttempt && comments.length ? 1 : 0);
+      assert.equal(calls.creates.length, currentAttempt && !comments.length ? 1 : 0);
+      assert.deepEqual(calls.deleted, currentAttempt && comments.length ? ["202"] : []);
+    }
   }
 });
 

@@ -2327,7 +2327,7 @@ assert apply_run.count(revalidate_target) == 2, apply_run.count(revalidate_targe
 source_binding_helper = (
     "bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh"
 )
-assert trusted_source.count(source_binding_helper) == 12
+assert trusted_source.count(source_binding_helper) == 13
 assert create_step["run"].index(source_binding_helper) < create_step["run"].index("kubectl create namespace")
 assert '"before recreating the preview namespace" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in create_step["run"]
 assert trusted_source.count('pull_request_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"') == 1
@@ -2357,6 +2357,7 @@ assert (
     < dry_run_position
     < second_source_binding
     < second_revalidation
+    < apply_run.index('--run-attempt "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"')
     < actual_apply_position
 )
 apply_lines = []
@@ -2377,14 +2378,11 @@ assert apply_lines[dry_run_line - 1] == '"$PR_NUMBER" "$EXPECTED_HEAD_SHA"'
 assert apply_lines[dry_run_line + 1] == revalidate_target + " \\"
 assert apply_lines[dry_run_line + 2] == '"$PR_NUMBER" "$EXPECTED_HEAD_SHA"'
 assert actual_apply_line == dry_run_line + 3
-assert apply_run.count(source_binding_helper) == 2
+assert apply_run.count(source_binding_helper) == 3
 assert '"before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in apply_run
-final_source_check = apply_run.index(
-    '"before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"'
+assert apply_run.splitlines()[-2].strip() == (
+    '--run-attempt "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" "immediately before applying the preview runtime"'
 )
-final_source_binding = apply_run.rfind(source_binding_helper, 0, actual_apply_position)
-assert final_source_binding < final_source_check < actual_apply_position
-assert apply_run[final_source_binding:actual_apply_position].count(source_binding_helper) == 1
 for fence_name in (
     "Revalidate exact PR source binding before privileged mutations",
     "Revalidate exact PR source binding before capacity reclaim",
@@ -2415,13 +2413,16 @@ deploy_failure = next(
 )
 assert deploy_failure["if"] == (
     "${{ !cancelled() && failure() && "
-    "steps.recheck-proof-retry.outcome == 'success' && "
-    "steps.recheck-proof-retry.outputs.proceed == 'true' && "
+    "(needs.validate-target.outputs.proof_retry_namespace_uid == '' || "
+    "(steps.recheck-proof-retry.outcome == 'success' && "
+    "steps.recheck-proof-retry.outputs.proceed == 'true')) && "
     "(steps.allocate-capacity.outputs.allocation_status != 'unavailable' || "
     "steps.publish-capacity-unavailable.outcome == 'failure') }}"
 ), deploy_failure["if"]
 assert_immutable_action_pin(deploy_failure, "actions/github-script")
 assert deploy_failure["env"] == {
+    "SOURCE_RUN_ID": "${{ needs.validate-target.outputs.render_run_id }}",
+    "SOURCE_RUN_ATTEMPT": "${{ needs.validate-target.outputs.render_run_attempt }}",
     "PREVIEW_PR_NUMBER": "${{ needs.validate-target.outputs.pr_number }}",
     "PREVIEW_HEAD_SHA": "${{ needs.validate-target.outputs.head_sha }}",
     "PREVIEW_BASE_SHA": "${{ needs.validate-target.outputs.base_sha }}",
@@ -2437,6 +2438,9 @@ for fragment in (
     'statePolicy: "expected-open"',
     'telnetPort: "unavailable"',
     'failureStage: "deploy-runtime"',
+    'verifySourceAttempt: async () =>',
+    'github.rest.actions.getWorkflowRun',
+    'run.run_attempt === attempt',
 ):
     assert fragment in deploy_failure_script, fragment
 
@@ -5682,7 +5686,8 @@ fi
 count=$((count + 1))
 printf '%s\n' "$count" >"$TEST_GH_COUNT"
 printf 'gh-%s\n' "$count" >>"${TEST_APPLY_LOG:?}"
-if [[ "${TEST_APPLY_SCENARIO:?}" == source-reran-before-apply && $count -ge 3 ]]; then
+if [[ "${TEST_APPLY_SCENARIO:?}" == source-reran-before-apply && $count -ge 3 ]] ||
+  [[ "$TEST_APPLY_SCENARIO" == source-reran-during-final-eligibility && $count -ge 5 ]]; then
   printf '2\n' >"${TEST_SOURCE_ATTEMPT_FILE:?}"
 fi
 
@@ -5692,7 +5697,7 @@ repository_name=example/FireMUD
 base_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
 merge_sha="${TEST_EXPECTED_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}"
 case "${TEST_APPLY_SCENARIO:?}" in
-  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison|base-advanced-during-final-attempt)
+  success|source-reran|source-reran-before-apply|source-reran-during-final-eligibility|base-advanced-during-final-comparison|base-advanced-during-final-attempt)
     ;;
   closed-first)
     state=closed
@@ -5860,8 +5865,11 @@ run_apply_fixture base-advanced-during-final-attempt \
 run_apply_fixture source-reran-before-apply \
   "gh-1 gh-2 dry-run gh-3 source-attempt-2" \
   "Preview source attempt changed"
+run_apply_fixture source-reran-during-final-eligibility \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 source-attempt-2" \
+  "Preview source attempt changed"
 run_apply_fixture success \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 apply deployed-tuple"
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 source-attempt-1 apply deployed-tuple"
 
 # The old source attempt was current before DELETE. The mocked wait completion
 # advances GitHub's native attempt while the PR tuple stays identical.

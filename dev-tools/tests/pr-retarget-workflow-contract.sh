@@ -3605,6 +3605,7 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
     const originalRun = actions.getWorkflowRun;
     const jobStart = jobQueries.length;
     let advancedDuringOrdering = false;
+    const finalAttemptReads = [];
     availableRuns = [native, earlierRefresh];
     actions.getWorkflowRun = async (input) => {
       const run = await originalRun(input);
@@ -3615,13 +3616,24 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
         currentMergeParents = [{ sha: nextBase }, { sha: headSha }];
         availableRuns.push(currentRefresh);
       }
+      if (input.run_id === currentRefresh.id && jobQueries.at(-1)?.run_id === currentRefresh.id) {
+        finalAttemptReads.push(run.data.run_attempt);
+        if (run.data.run_attempt === 1) {
+          const rerun = {...run.data, run_attempt: 2};
+          availableRuns = availableRuns.map(candidate => candidate.id === rerun.id ? rerun : candidate);
+          return {data: rerun};
+        }
+      }
       return run;
     };
     try {
       await check("success", false);
       assert.ok(advancedDuringOrdering, "the comparison should advance during the cancelled native ordering read");
-      assert.deepEqual(jobQueries.slice(jobStart).map((job) => job.run_id), [672, 673],
-        "after ordering exposes a move, only the current replacement may satisfy smoke");
+      assert.deepEqual(jobQueries.slice(jobStart).map(job => [job.run_id, job.attempt_number]),
+        [[672, 1], [673, 1], [673, 2]], "a rerun at the final selected attempt read needs fresh evidence");
+      assert.equal(finalAttemptReads[0], 1);
+      assert.equal(finalAttemptReads.at(-1), 2,
+        "only the final read of the reselected current attempt can qualify smoke");
     } finally {
       actions.getWorkflowRun = originalRun;
       currentBaseSha = liveBaseSha = baseSha;

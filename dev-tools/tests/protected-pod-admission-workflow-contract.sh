@@ -44,6 +44,7 @@ p.write_text("\\n".join([*calls, policy]) + "\\n")
 if os.environ["CASE"]=="api-error":sys.exit(1)
 case=os.environ["CASE"]
 if case == "transient-error" and n == 0:sys.exit(1)
+if case == "invalid-then-ready" and n == 0:pathlib.Path(os.environ["CLOCK"]).write_text("89")
 if case == "timely-ready":pathlib.Path(os.environ["CLOCK"]).write_text("89")
 if case == "late-ready":pathlib.Path(os.environ["CLOCK"]).write_text("90")
 if case == "shared-deadline" and n == 0 and policy == "firemud-trust-runtime-namespace-boundary":
@@ -76,9 +77,6 @@ if case in ("stale", "warnings", "ignore", "api-error"):
     n=int(calls.read_text()) if calls.exists() else 0
     calls.write_text(str(n+1))
     print("0" if n < 2 else "90")
-elif case == "invalid-then-ready":
-    p.write_text("89")
-    print("89")
 else:
     print(p.read_text() if p.exists() else "0")
 ''')

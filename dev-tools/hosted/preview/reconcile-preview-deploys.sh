@@ -285,7 +285,11 @@ prepare_preview_dispatch() {
   fi
   phase="$(jq -r '.phase // empty' <<<"$prior")" || return 1
   if [[ "$phase" == RESERVED ]] && {
-    [[ -z "$snapshot" ]] || ! jq -e --arg base "$base_sha" --arg head "$head_sha" \
+    [[ -z "$snapshot" ]] ||
+      [[ "$deployed_exact" != true && "$deployed_base" =~ ^[0-9a-f]{40}$ &&
+        "$deployed_head" =~ ^[0-9a-f]{40}$ && "$deployed_merge" =~ ^[0-9a-f]{40}$ &&
+        "$deployed_image" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] ||
+      ! jq -e --arg base "$base_sha" --arg head "$head_sha" \
       --arg merge "$merge_sha" --arg image "$image_tag" --arg uid "$namespace_uid" '
         .base == $base and .head == $head and .merge == $merge and .image == $image
         and ($uid == "" or .namespaceUid == $uid)
@@ -894,13 +898,24 @@ PYCODE
     "$receipt_dir/preview-metadata.json" "$GITHUB_REPOSITORY" "$@"
 )
 
+current_terminal_preview_consumer() {
+  local consumer_id="$1" consumer_attempt="$2" consumer_title="$3" consumer_head="$4" consumer_status="$5"
+  local consumer_latest
+  consumer_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${consumer_id}")" || return 1
+  jq -e --argjson id "$consumer_id" --argjson attempt "$consumer_attempt" --arg title "$consumer_title" \
+    --arg head "$consumer_head" --argjson status "$consumer_status" '
+    .id == $id and .run_attempt == $attempt and .display_title == $title and .head_sha == $head
+      and .status == "completed" and ($status != 4 or .conclusion == "success")
+  ' <<<"$consumer_latest" >/dev/null
+}
+
 verify_terminal_preview_retry() {
   local pr_number="$1" row="$2"
   local PREVIEW_RETRY_LOOKUP_DEADLINE=$((SECONDS + 30))
   local nonce base head merge image uid inventory title matches run_id attempt run_head tuple_step
   local source_status=0 consumer_status=0
   local consumer_inventory consumer_title consumer_matches consumer_id consumer_attempt consumer_head
-  local source_latest consumer_latest
+  local source_latest
   if [[ ! "${DEFAULT_BRANCH:-}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
     echo "Terminal preview receiver lookup requires a valid repository default branch." >&2
     return 1
@@ -988,12 +1003,7 @@ verify_terminal_preview_retry() {
   fi
 
   if [[ "$source_status" == 3 ]]; then
-    consumer_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${consumer_id}")" || return 1
-    jq -e --argjson id "$consumer_id" --argjson attempt "$consumer_attempt" --arg title "$consumer_title" \
-      --argjson status "$consumer_status" '
-      .id == $id and .run_attempt == $attempt and .display_title == $title
-        and .status == "completed" and ($status != 4 or .conclusion == "success")
-      ' <<<"$consumer_latest" >/dev/null || return 1
+    current_terminal_preview_consumer "$consumer_id" "$consumer_attempt" "$consumer_title" "$consumer_head" "$consumer_status" || return 1
   fi
   # A new source attempt can start while the trusted consumer is being checked.
   source_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 1
@@ -1007,6 +1017,10 @@ verify_terminal_preview_retry() {
       and (.path | IN(".github/workflows/preview.yml", ".github/workflows/preview.yml@" + $branch,
         ".github/workflows/preview.yml@refs/heads/" + $branch))
     ' <<<"$source_latest" >/dev/null || return 1
+  # A new consumer attempt can start during the final source read.
+  if [[ "$source_status" == 3 ]]; then
+    current_terminal_preview_consumer "$consumer_id" "$consumer_attempt" "$consumer_title" "$consumer_head" "$consumer_status" || return 1
+  fi
 }
 
 settle_terminal_preview_retry() {
