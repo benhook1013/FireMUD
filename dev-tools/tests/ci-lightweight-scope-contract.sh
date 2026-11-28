@@ -140,6 +140,7 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
     [[{filename: "dev-tools/validation/another_test.py", status: "renamed",
       previous_filename: "dev-tools/validation/test_validate_preview_artifact.py"}], true, true, false, true],
     [[{filename: "dev-tools/validation/gradle-run-supervisor.py"}], false],
+    [[{filename: "services/account-service/src/main/java/Example.java"}], false],
     [[{filename: "services/recovery-controller-service/src/main/java/Example.java"}], false],
     [[{filename: "README.md", status: "renamed", previous_filename: "services/new-service/Main.java"}], false],
     [[{filename: "services/new-service/README.md"}], false],

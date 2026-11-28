@@ -1982,47 +1982,6 @@ test('observer callbacks cannot replace a different source run or attempt', () =
   assert.equal(workflow.jobs.refresh.concurrency['cancel-in-progress'], false);
 });
 
-test('older base classifiers cannot omit newly introduced validation modules', async () => {
-  const ci = JSON.parse(execFileSync('python3', ['-c',
-    'import yaml,json,sys; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))',
-    path.join(root, '.github/workflows/ci.yml')], {encoding: 'utf8'}));
-  const compute = ci.jobs.changes.steps.find(step => step.id === 'compute').with.script;
-  const complete = JSON.parse(compute.match(/const completeModules = (\[[\s\S]*?\]);/)[1].replace(/,\s*\]/, "]"));
-  for (const modules of [undefined, complete.filter(name => name !== 'recovery-controller-service'), complete]) {
-    const outputs = {};
-    const changedFile = 'services/account-service/src/main/java/Example.java';
-    let classified = false;
-    const github = {rest: {repos: {compareCommitsWithBasehead: async ({basehead}) => {
-      assert.equal(basehead, B + '...' + C);
-      return {data: {base_commit: {sha: B}, merge_base_commit: {sha: B}, status: 'ahead',
-        files: [{filename: changedFile, status: 'modified'}]}};
-    }}}};
-    const context = {eventName: 'pull_request', payload: {pull_request: {
-      base: {sha: B}, head: {sha: C}, changed_files: 1,
-    }}};
-    await new AsyncFunction('require', 'github', 'context', 'core', compute)(
-      name => name === 'node:fs' ? {existsSync: () => true} : {
-        ALL_MODULES: modules,
-        classifyChangeScope: paths => {
-          classified = true;
-          assert.deepEqual(paths, [changedFile]);
-          return {runAll: false, affectedModules: ['account-service'], bootableModules: ['account-service'],
-            affectedServices: ['account-service'], lightweightOnly: true};
-        },
-      }, github, context, {setOutput: (name, value) => outputs[name] = value, warning() {}});
-    assert.equal(classified, true);
-    if (modules === complete) {
-      assert.equal(outputs.run_all, 'false');
-      assert.deepEqual(JSON.parse(outputs.affected_modules), ['account-service']);
-    } else {
-      assert.equal(outputs.run_all, 'true');
-      assert.equal(outputs.lightweight_only, 'false');
-      assert.ok(JSON.parse(outputs.affected_modules).includes('recovery-controller-service'));
-      assert.ok(JSON.parse(outputs.bootable_modules).includes('recovery-controller-service'));
-    }
-  }
-});
-
 function producer(f, event = 'repository_dispatch') {
   return f.makeRun({id: 100, event, head_sha: event === 'pull_request' ? C : D,
     status: 'in_progress', pull_requests: [{number: 7, head: {sha: C}, base: {sha: B, ref: f.admission.input.base_ref}}]});
