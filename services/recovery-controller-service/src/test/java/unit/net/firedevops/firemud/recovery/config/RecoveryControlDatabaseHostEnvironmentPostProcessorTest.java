@@ -909,6 +909,8 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
   @Test
   void ignorePatternTokensMatchFlywaysLocaleSensitiveCasingRule() {
     Locale previous = Locale.getDefault();
+    Locale previousDisplay = Locale.getDefault(Locale.Category.DISPLAY);
+    Locale previousFormat = Locale.getDefault(Locale.Category.FORMAT);
     try {
       Locale.setDefault(Locale.forLanguageTag("tr-TR"));
       assertThatThrownBy(() ->
@@ -929,6 +931,8 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
           .doesNotThrowAnyException();
     } finally {
       Locale.setDefault(previous);
+      Locale.setDefault(Locale.Category.DISPLAY, previousDisplay);
+      Locale.setDefault(Locale.Category.FORMAT, previousFormat);
     }
   }
 

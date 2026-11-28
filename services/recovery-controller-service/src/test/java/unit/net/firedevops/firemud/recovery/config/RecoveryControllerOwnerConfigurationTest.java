@@ -35,7 +35,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
-import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration;
 import org.springframework.boot.flyway.autoconfigure.FlywayConfigurationCustomizer;
@@ -45,7 +44,6 @@ import org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerA
 import org.springframework.boot.jooq.autoconfigure.JooqAutoConfiguration;
 import org.springframework.boot.jooq.autoconfigure.SpringTransactionProvider;
 import org.springframework.boot.test.context.TestComponent;
-import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.io.ClassPathResource;
@@ -207,7 +205,12 @@ class RecoveryControllerOwnerConfigurationTest {
                 throw new IllegalStateException(exception);
               }
             })
-            .withUserConfiguration(DatabaseWiring.class)
+            .withConfiguration(
+                AutoConfigurations.of(
+                    DataSourceAutoConfiguration.class,
+                    FlywayAutoConfiguration.class,
+                    JooqAutoConfiguration.class,
+                    RecoveryControllerOwnerConfiguration.class))
             .withPropertyValues(
                 "FIREMUD_RECOVERY_CONTROL_DB_HOST=recovery-control.invalid",
                 "FIREMUD_RECOVERY_CONTROL_DB_PORT=5544",
@@ -268,15 +271,6 @@ class RecoveryControllerOwnerConfigurationTest {
           verifyNoInteractions(journal, effectPort);
         });
   }
-
-  @TestConfiguration(proxyBeanMethods = false)
-  @ImportAutoConfiguration({
-    DataSourceAutoConfiguration.class,
-    FlywayAutoConfiguration.class,
-    JooqAutoConfiguration.class,
-    RecoveryControllerOwnerConfiguration.class
-  })
-  static class DatabaseWiring {}
 
   @TestComponent
   @AutoConfiguration

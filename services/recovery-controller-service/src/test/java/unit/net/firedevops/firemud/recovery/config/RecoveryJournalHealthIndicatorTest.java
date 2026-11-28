@@ -91,7 +91,7 @@ class RecoveryJournalHealthIndicatorTest {
         var health = indicator.health();
 
         assertThat(health.getStatus()).isEqualTo(queryFails ? Status.DOWN : Status.UP);
-        var sequence = inOrder(connection, canonicalDeparse, statement);
+        var sequence = inOrder(connection, canonicalDeparse, statement, rows);
         sequence.verify(connection).setNetworkTimeout(any(), eq(expectedTimeout));
         sequence.verify(connection).setAutoCommit(false);
         assertThat(sequence.verify(connection).prepareStatement(canonicalSql)).isNull();
@@ -104,9 +104,14 @@ class RecoveryJournalHealthIndicatorTest {
         sequence.verify(statement).setQueryTimeout(2);
         assertThat(sequence.verify(statement).executeQuery()).isNull();
         if (queryFails) {
+          sequence.verify(statement).close();
+          sequence.verify(canonicalDeparse).close();
           sequence.verify(connection).rollback();
         } else {
+          sequence.verify(rows).close();
+          sequence.verify(statement).close();
           sequence.verify(connection).commit();
+          sequence.verify(canonicalDeparse).close();
         }
         sequence.verify(connection).setAutoCommit(true);
         sequence.verify(connection).setNetworkTimeout(any(), eq(originalTimeout));

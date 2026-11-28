@@ -625,10 +625,12 @@ def unresolved_gradle_adds(source: str, code: str) -> Iterator[tuple[int, str]]:
             configuration = GRADLE_ADD_LITERAL_CONFIGURATION_RE.match(source, token.end())
             if configuration is None:
                 yield token.start(), "configuration in Gradle add; use a literal configuration name"
-            elif token.group("add_method") != "add" and not (
-                GRADLE_NON_RUNTIME_CONFIGURATION_RE.fullmatch(configuration.group(1))
-            ):
-                yield token.start(), "from a provider-backed Gradle declaration; use literal production dependency notation"
+            elif not GRADLE_NON_RUNTIME_CONFIGURATION_RE.fullmatch(configuration.group(1)):
+                name = configuration.group(1)
+                if token.group("add_method") != "add":
+                    yield token.start(), "from a provider-backed Gradle declaration; use literal production dependency notation"
+                elif re.fullmatch(RUNTIME_CONFIGURATIONS, name) is None:
+                    yield token.start(), f"from unmodeled Gradle configuration {name!r}"
 
 
 def runtime_project_dependencies(
@@ -714,15 +716,17 @@ class SagaFlywayDocument:
     profile: str
     activation: str
     enabled: bool | None
-    loads_saga: bool | None
+    migrations: frozenset[MigrationFile] | None
 
 
-def saga_loads_with_profiles(
-    documents: list[SagaFlywayDocument], active_profiles: set[str] | None,
-) -> bool:
+def saga_migrations_with_profiles(
+    documents: list[SagaFlywayDocument],
+    active_profiles: set[str] | None,
+    shared: frozenset[MigrationFile],
+) -> set[MigrationFile]:
     """Resolve one active set, or optional profile files when nothing is conditional."""
     enabled_by_profile: dict[str, bool] = {}
-    saga_by_profile: dict[str, bool] = {}
+    migrations_by_profile: dict[str, frozenset[MigrationFile]] = {}
     for document in documents:
         if active_profiles is not None:
             if document.profile and document.profile not in active_profiles:
@@ -733,19 +737,14 @@ def saga_loads_with_profiles(
                     continue
         if document.enabled is not None:
             enabled_by_profile[document.profile] = document.enabled
-        if document.loads_saga is not None:
-            saga_by_profile[document.profile] = document.loads_saga
+        if document.migrations is not None:
+            migrations_by_profile[document.profile] = document.migrations
 
     base_enabled = enabled_by_profile.pop("", True)
-    base_saga = saga_by_profile.pop("", True)
-    overrides = {
-        (enabled_by_profile.get(profile), saga_by_profile.get(profile))
-        for profile in enabled_by_profile.keys() | saga_by_profile.keys()
-    }
-    if not overrides:
-        return base_enabled and base_saga
-    if active_profiles is None and base_enabled and base_saga:
-        return True
+    base_migrations = migrations_by_profile.pop("", shared)
+    profiles = enabled_by_profile.keys() | migrations_by_profile.keys()
+    if not profiles:
+        return set(base_migrations) if base_enabled else set()
 
     # The last contributing profile supplies one or both properties. If it
     # supplies only one, any earlier contributor can supply the other. For a
@@ -754,28 +753,32 @@ def saga_loads_with_profiles(
         any(enabled_by_profile.values())
         or (base_enabled and (active_profiles is None or not enabled_by_profile))
     )
-    earlier_saga = (
-        any(saga_by_profile.values())
-        or (base_saga and (active_profiles is None or not saga_by_profile))
-    )
-    return any(
-        (earlier_enabled if enabled is None else enabled) and (earlier_saga if saga is None else saga)
-        for enabled, saga in overrides
-    )
+    earlier_migrations = frozenset().union(*migrations_by_profile.values())
+    if active_profiles is None or not migrations_by_profile:
+        earlier_migrations |= base_migrations
+    selected = set(base_migrations) if active_profiles is None and base_enabled else set()
+    for profile in profiles:
+        if enabled_by_profile.get(profile, earlier_enabled):
+            selected.update(migrations_by_profile.get(profile, earlier_migrations))
+    return selected
 
 
-def saga_classpath_location(location: str) -> bool:
+def saga_classpath_prefix(location: str) -> str | None:
     # Flyway defaults to classpath and scans each selected directory recursively.
     # Only the prefix ignores case, and a nonempty ancestor must end at a slash.
     location = location.strip(JAVA_TRIM_CHARACTERS)
     if not location:
-        return False
+        return None
     path = CLASSPATH_PREFIX_RE.sub("", location).removeprefix("/").removesuffix("/")
-    return not path or "db/migration/saga/".startswith(path + "/")
+    return path + "/" if path else ""
 
 
-def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]]) -> set[str]:
-    adopters = set()
+def saga_migrations_by_adopter(
+    snapshot: Snapshot, runtime_dependencies: dict[str, set[str]], shared: list[MigrationFile],
+) -> dict[str, set[MigrationFile]]:
+    adopted = {}
+    shared_set = frozenset(shared)
+    shared_resources = [(item, item.path.split("/", 5)[5]) for item in shared]
     location_property = "spring.flyway.locations"
     enable_property = "spring.flyway.enabled"
     for project, dependencies in runtime_dependencies.items():
@@ -815,7 +818,7 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                         raise ValueError(f"{path}: cannot resolve packaged Saga Flyway enabled setting")
                 if not decode_indexed_string_list(properties, ambiguous, location_property):
                     raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
-                loads_saga = None
+                selected_migrations = None
                 if location_property in properties:
                     locations = properties[location_property]
                     if locations is None:
@@ -826,8 +829,13 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                         isinstance(location, str) and "${" not in location for location in locations
                     )):
                         raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
-                    loads_saga = any(saga_classpath_location(location) for location in locations)
-                if enabled is None and loads_saga is None:
+                    prefixes = tuple(
+                        prefix for location in locations if (prefix := saga_classpath_prefix(location)) is not None
+                    )
+                    selected_migrations = frozenset(
+                        item for item, resource in shared_resources if resource.startswith(prefixes)
+                    )
+                if enabled is None and selected_migrations is None:
                     continue
                 activation_keys = {
                     name for name in properties if name.startswith(("spring.config.activate.", "spring.config.activate["))
@@ -840,10 +848,9 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                             or not isinstance(selector, str) or not SAGA_PROFILE_ACTIVATION_RE.fullmatch(selector)):
                         raise ValueError(f"{path}: cannot resolve packaged Saga Flyway profile activation")
                     activation = selector
-                documents.append(SagaFlywayDocument(profile, activation, enabled, loads_saga))
+                documents.append(SagaFlywayDocument(profile, activation, enabled, selected_migrations))
         if not any(document.activation for document in documents):
-            if saga_loads_with_profiles(documents, None):
-                adopters.add(project)
+            adopted[project] = saga_migrations_with_profiles(documents, None, shared_set)
             continue
         relevant_profiles = sorted(
             {document.activation.removeprefix("!") for document in documents if document.activation}
@@ -852,14 +859,12 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
         if profile_expansion or len(relevant_profiles) > SAGA_CONDITIONAL_PROFILE_LIMIT:
             raise ValueError(f"{resource_root}: cannot resolve conditional Saga Flyway profiles "
                              "with profile includes, groups, or too many relevant profiles")
-        if any(
-            saga_loads_with_profiles(
-                documents, {name for name, active in zip(relevant_profiles, flags, strict=True) if active},
-            )
-            for flags in product((False, True), repeat=len(relevant_profiles))
-        ):
-            adopters.add(project)
-    return adopters
+        selected = set()
+        for flags in product((False, True), repeat=len(relevant_profiles)):
+            active_profiles = {name for name, active in zip(relevant_profiles, flags, strict=True) if active}
+            selected.update(saga_migrations_with_profiles(documents, active_profiles, shared_set))
+        adopted[project] = selected
+    return adopted
 
 
 def is_recovery_sql_migration(item: MigrationFile) -> bool:
@@ -892,8 +897,9 @@ def effective_sets(
         ):
             grouped.setdefault(RECOVERY_PROJECT, []).append(item)
     shared = grouped.get("common-saga", [])
-    for adopter in saga_adopters(snapshot, runtime_dependencies):
-        grouped.setdefault(adopter, []).extend(shared)
+    for adopter, selected in saga_migrations_by_adopter(snapshot, runtime_dependencies, shared).items():
+        if selected:
+            grouped.setdefault(adopter, []).extend(item for item in shared if item in selected)
     return grouped
 
 
@@ -1531,6 +1537,26 @@ def run_self_test() -> None:
         check("Disabled or explicitly separate Flyway does not adopt Saga history",
               {**isolated_history, local + "V2__new.sql": b"-- new"}, isolated_history, None)
     split_local = local + "local/"
+    region = shared + "region/V1002__region.sql"
+    sibling = shared + "regions/V1100__regions.sql"
+    nested_history = {
+        **wiring,
+        split_local + "V1__init.sql": b"-- local",
+        region: b"-- regional Saga migration",
+        sibling: b"-- sibling Saga migration",
+        root_saga_config: (
+            b"spring.flyway.locations: classpath:db/migration/local,classpath:db/migration/saga/region\n"
+        ),
+    }
+    check("a nested Saga location retains the receiving frontier",
+          {**nested_history, split_local + "V2__new.sql": b"-- new"}, nested_history, "frontier V1002")
+    check("a nested Saga location leaves sibling migrations outside the frontier",
+          {**nested_history, split_local + "V1003__new.sql": b"-- new"}, nested_history, None)
+    ancestor_history = {**nested_history, root_saga_config: b"spring.flyway.locations: classpath:db\n"}
+    check("a classpath ancestor retains the nested and sibling Saga migrations",
+          {**ancestor_history, split_local + "V1003__new.sql": b"-- new"}, ancestor_history, "frontier V1100")
+    check("narrowing a Saga location cannot remove an applied sibling",
+          nested_history, ancestor_history, f"historical effective migration no longer applied: {sibling}")
     disabled_local_history = {
         **history,
         root_saga_config: b"spring.flyway.enabled: false\nspring.flyway.locations: classpath:db/migration/local\n",
@@ -1714,6 +1740,21 @@ def run_self_test() -> None:
               dynamic_wiring, recovery_history, "configuration in Gradle add")
         check("dynamic Gradle add in the receiving parent cannot qualify Recovery history",
               recovery_history, dynamic_wiring, "configuration in Gradle add")
+    unmodeled_configuration = (
+        b'val journalInputs by configurations.creating\n'
+        b'configurations.runtimeClasspath.get().extendsFrom(journalInputs)\n'
+        b'dependencies { add("journalInputs", ' + dependency + b') }'
+    )
+    unmodeled_wiring = {**foreign_resource, recovery_build_path: unmodeled_configuration}
+    unmodeled_message = "from unmodeled Gradle configuration 'journalInputs'"
+    check("a custom Kotlin add configuration cannot qualify current Recovery history",
+          unmodeled_wiring, recovery_history, unmodeled_message)
+    check("a custom Kotlin add configuration cannot qualify receiving Recovery history",
+          recovery_history, unmodeled_wiring, unmodeled_message)
+    check("the Recovery configuration guard does not restrict unrelated services", {
+        **foreign_resource,
+        "services/example-service/build.gradle.kts": unmodeled_configuration,
+    }, recovery_history, None)
     provider = b'providers.provider { ' + dependency + b' }'
     for provider_wiring in (
         b'dependencies { addProvider("runtimeOnly", ' + provider + b') }',

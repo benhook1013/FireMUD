@@ -18,7 +18,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.springframework.beans.BeanWrapperImpl;
 import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.autoconfigure.condition.ConditionEvaluationReport;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.util.ClassUtils;
 
@@ -55,7 +57,6 @@ class RecoveryControllerPackagedWiringTest {
             .web(WebApplicationType.NONE)
             .run(
                 "--spring.config.location=classpath:/application.yml",
-                "--spring.autoconfigure.exclude=org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration",
                 "--FIREMUD_RECOVERY_CONTROL_DB_HOST=recovery-control.invalid",
                 "--FIREMUD_RECOVERY_CONTROL_DB_PORT=5432",
                 "--FIREMUD_RECOVERY_CONTROL_DB_USER=recovery",
@@ -67,6 +68,8 @@ class RecoveryControllerPackagedWiringTest {
                 "--spring.ssl.bundle.pem.firemud-grpc.keystore.certificate=classpath:certs/dev-cert.pem",
                 "--spring.ssl.bundle.pem.firemud-grpc.keystore.private-key=classpath:certs/dev-key.pem",
                 "--spring.ssl.bundle.pem.firemud-grpc.truststore.certificate=classpath:certs/dev-ca.pem")) {
+      assertThat(ConditionEvaluationReport.get(context.getBeanFactory()).getExclusions())
+          .contains(DataSourceInitializationAutoConfiguration.class.getName());
       assertThat(context.getBean(InitialGameplayReleaseEvidenceProvider.class))
           .isInstanceOf(DeniedInitialGameplayReleaseEvidenceProvider.class);
       assertThat(context.getBean(InitialGameplayReleaseEffectPort.class))

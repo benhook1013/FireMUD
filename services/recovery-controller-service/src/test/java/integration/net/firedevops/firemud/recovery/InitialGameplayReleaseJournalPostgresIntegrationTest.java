@@ -1018,7 +1018,13 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     String database = "firemud_recovery_control";
     String fixtureUrl = POSTGRES.getJdbcUrl();
     String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
+    String alternateDatabase = "firemud_recovery_control_alternate";
+    String alternateUrl =
+        fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + alternateDatabase;
     dsl.execute("CREATE DATABASE " + database);
+    if ("datasource".equals(option)) {
+      dsl.execute("CREATE DATABASE " + alternateDatabase);
+    }
     try {
       boolean alreadyMigrated = "mixed".equals(option) || "no-transaction".equals(option);
       if (alreadyMigrated) {
@@ -1026,25 +1032,44 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
       }
       assertThatThrownBy(
               () -> {
+                String[] overrides =
+                    "datasource".equals(option)
+                        ? new String[] {
+                          "--fixture.flyway.drift=" + option,
+                          "--fixture.flyway.datasource-url=" + alternateUrl
+                        }
+                        : new String[] {"--fixture.flyway.drift=" + option};
                 try (var ignored =
-                    startPackagedApplication(
-                        true,
-                        DriftedFlywayConfiguration.class,
-                        "--fixture.flyway.drift=" + option)) {
+                    startPackagedApplication(true, DriftedFlywayConfiguration.class, overrides)) {
                   throw new AssertionError("Effective Flyway drift must refuse startup");
                 }
               })
           .hasStackTraceContaining(diagnostic);
       try (var connection =
-          DriverManager.getConnection(
-              packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword())) {
+              DriverManager.getConnection(
+                  packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword());
+          var alternateConnection =
+              "datasource".equals(option)
+                  ? DriverManager.getConnection(
+                      alternateUrl, POSTGRES.getUsername(), POSTGRES.getPassword())
+                  : null) {
         assertThat(
                 DSL.using(connection, SQLDialect.POSTGRES)
                     .fetchSingle("SELECT to_regnamespace('recovery_control') IS NULL")
                     .get(0, Boolean.class))
             .isEqualTo(!alreadyMigrated);
+        if (alternateConnection != null) {
+          assertThat(
+                  DSL.using(alternateConnection, SQLDialect.POSTGRES)
+                      .fetchSingle("SELECT to_regnamespace('recovery_control') IS NULL")
+                      .get(0, Boolean.class))
+              .isTrue();
+        }
       }
     } finally {
+      if ("datasource".equals(option)) {
+        dsl.execute("DROP DATABASE " + alternateDatabase);
+      }
       dsl.execute("DROP DATABASE " + database);
     }
   }
@@ -1061,7 +1086,9 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
           case "no-transaction" -> configuration.executeInTransaction(false);
           case "datasource" ->
               configuration.dataSource(
-                  POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+                  environment.getRequiredProperty("fixture.flyway.datasource-url"),
+                  POSTGRES.getUsername(),
+                  POSTGRES.getPassword());
           case "validate" -> configuration.validateOnMigrate(false);
           case "skip" -> configuration.skipExecutingMigrations(true);
           case "lock" -> configuration.lockRetryCount(-1);
@@ -1451,6 +1478,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         "weakened_retry_provenance",
         "pending_dispatch_timestamp",
         "weakened_pending_dispatch_timestamp",
+        "outbox_dispatch_not_valid",
         "closure_primary_key",
         "closure_outbox_unique"
       })
@@ -1560,6 +1588,23 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         packaged.execute(
             "ALTER TABLE recovery_control.initial_gameplay_release_outbox"
                 + " DROP CONSTRAINT ck_release_outbox_non_pending_attempt");
+      } else if ("outbox_dispatch_not_valid".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_outbox"
+                + " DROP CONSTRAINT ck_release_outbox_non_pending_attempt");
+        packaged.execute(
+            """
+            ALTER TABLE recovery_control.initial_gameplay_release_outbox
+              ADD CONSTRAINT ck_release_outbox_non_pending_attempt
+              CHECK (
+                state = 'pending' OR (
+                  attempt_count > 0
+                  AND last_attempt_id IS NOT NULL
+                  AND last_attempt_id <> '00000000-0000-0000-0000-000000000000'::uuid
+                  AND last_dispatched_at IS NOT NULL
+                )
+              ) NOT VALID
+            """);
       } else if ("weakened_outbox_dispatch".equals(drift)) {
         packaged.execute(
             """
@@ -1626,6 +1671,21 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
           .isNotNull()
           .extracting(result -> result.getStatus())
           .isEqualTo(Status.UP);
+      if ("outbox_dispatch_not_valid".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_outbox"
+                + " VALIDATE CONSTRAINT ck_release_outbox_non_pending_attempt");
+        assertThat(journalHealth(application).health().getStatus()).isEqualTo(Status.UP);
+        assertThat(application.getBean(HealthEndpoint.class).healthForPath("readiness"))
+            .isNotNull()
+            .extracting(result -> result.getStatus())
+            .isEqualTo(Status.UP);
+        assertThat(application.getBean(HealthEndpoint.class).healthForPath("liveness"))
+            .isNotNull()
+            .extracting(result -> result.getStatus())
+            .isEqualTo(Status.UP);
+        assertCompletePackagedMigrationReceipts(packagedUrl);
+      }
     } finally {
       dsl.execute("DROP DATABASE " + database);
     }
