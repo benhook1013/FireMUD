@@ -59,34 +59,91 @@ assert_rejected() {
 
 # The automatic reset must authorize deletion from the fresh owned snapshot.
 (
+  unset PREVIEW_EXPECTED_NAMESPACE_UID
+  export PREVIEW_NAMESPACE_DELETE_TIMEOUT_SECONDS=180
   delete_helper="$ROOT_DIR/dev-tools/hosted/shared/delete-hosted-namespace.sh"
   delete_request="$fixture_dir/delete-request.json"
+  delete_attempt="$fixture_dir/delete-attempt"
+  delete_wait="$fixture_dir/delete-wait"
   base_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   namespace_for_head "$base_sha"
-  export FAKE_NAMESPACE_JSON DELETE_REQUEST="$delete_request"
-  FAKE_NAMESPACE_JSON="$(jq -c '.metadata.resourceVersion = "7"' <<<"$FAKE_NAMESPACE_JSON")"
+  RESET_NAMESPACE_JSON="$(jq -c '.metadata.resourceVersion = "7"' <<<"$FAKE_NAMESPACE_JSON")"
+  export RESET_NAMESPACE_JSON DELETE_REQUEST="$delete_request" DELETE_ATTEMPT="$delete_attempt" DELETE_WAIT="$delete_wait"
+  # shellcheck disable=SC2329 # Exported to the delete helper's child Bash as its kubectl mock.
   kubectl() {
+    if [[ ${1:-} == delete ]]; then
+      printf '%s\n' attempted >>"$DELETE_ATTEMPT"
+    fi
     case "$*" in
       'get namespace dev --ignore-not-found -o json')
-        [[ -s "$DELETE_REQUEST" ]] || printf '%s\n' "$FAKE_NAMESPACE_JSON"
+        if [[ ! -s "$DELETE_REQUEST" ]]; then
+          printf '%s\n' "$RESET_NAMESPACE_JSON"
+        elif [[ ! -e "$DELETE_WAIT" ]]; then
+          case "${RESET_DELETE_OUTCOME:-success}" in
+            lost-response-active) printf '%s\n' "$RESET_NAMESPACE_JSON" ;;
+            lost-response-terminating)
+              jq -c '.metadata.deletionTimestamp = "2026-01-01T00:00:00Z"' <<<"$RESET_NAMESPACE_JSON" ;;
+            lost-response-replacement)
+              jq -c '.metadata.uid = "replacement" | .metadata.deletionTimestamp = "2026-01-01T00:00:00Z"' <<<"$RESET_NAMESPACE_JSON" ;;
+            lost-response-unavailable) return 1 ;;
+          esac
+        fi
         ;;
-      'delete --raw /api/v1/namespaces/dev -f -') cat >"$DELETE_REQUEST" ;;
-      'wait --for=delete namespace/dev --timeout=180s') ;;
+      'get namespace dev --ignore-not-found -o name')
+        case "${RESET_DELETE_OUTCOME:-success}" in
+          lost-response-original|lost-response-replacement) printf '%s\n' 'namespace/dev' ;;
+          lost-response-unavailable) return 1 ;;
+        esac ;;
+      'delete --raw /api/v1/namespaces/dev -f -')
+        cat >"$DELETE_REQUEST"
+        [[ "${RESET_DELETE_OUTCOME:-success}" == success ]] ;;
+      'wait --for=delete namespace/dev --timeout=180s') : >"$DELETE_WAIT" ;;
       *) return 2 ;;
     esac
   }
   export -f kubectl
-  clean_snapshot="$FAKE_NAMESPACE_JSON"
-  for change in     '.metadata.uid = "replacement"'     '.metadata.annotations["firemud.dev/last-dev-demo-head-sha"] = "changed"'     '.metadata.annotations["firemud.dev/pending-dev-demo-deployment"] = ""'     'del(.metadata.resourceVersion)'; do
-    FAKE_NAMESPACE_JSON="$(jq -c "$change" <<<"$clean_snapshot")"
+  clean_snapshot="$RESET_NAMESPACE_JSON"
+  for change in     '.metadata.uid = "replacement"'     '.metadata.annotations["firemud.dev/last-dev-demo-head-sha"] = "changed"'     '.metadata.annotations["firemud.dev/pending-dev-demo-deployment"] = ""'     '.metadata.annotations["firemud.dev/pending-dev-demo-bootstrap"] = "123:1"'     'del(.metadata.resourceVersion)'; do
+    RESET_NAMESPACE_JSON="$(jq -c "$change" <<<"$clean_snapshot")"
     if bash "$delete_helper" dev dev fixture-dev-uid "$base_sha" >"$fixture_dir/reset.stdout" 2>"$fixture_dir/reset.stderr" ||
-      [[ -e "$delete_request" ]]; then
+      [[ -e "$delete_attempt" ]]; then
       echo "automatic reset did not refuse changed namespace evidence: $change" >&2
       exit 1
     fi
   done
-  FAKE_NAMESPACE_JSON="$clean_snapshot"
+  for hold in pending-dev-demo-deployment pending-dev-demo-bootstrap; do
+    RESET_NAMESPACE_JSON="$(jq -c --arg key "firemud.dev/$hold" '.metadata.annotations[$key] = ""' <<<"$clean_snapshot")"
+    if bash "$delete_helper" dev dev >"$fixture_dir/reset.stdout" 2>"$fixture_dir/reset.stderr" ||
+      [[ -e "$delete_attempt" ]]; then
+      echo "explicit destroy did not preserve the namespace with $hold" >&2
+      exit 1
+    fi
+  done
+  RESET_NAMESPACE_JSON="$clean_snapshot"
   bash "$delete_helper" dev dev fixture-dev-uid "$base_sha" >"$fixture_dir/reset.stdout"
+  jq -e '.preconditions == {uid:"fixture-dev-uid",resourceVersion:"7"}' "$delete_request" >/dev/null
+  for outcome in lost-response-absent lost-response-terminating lost-response-active lost-response-replacement lost-response-unavailable; do
+    rm -f -- "$delete_request" "$delete_wait"
+    prior_attempts="$(wc -l <"$delete_attempt")"
+    reset_status=0
+    RESET_DELETE_OUTCOME="$outcome" bash "$delete_helper" dev dev fixture-dev-uid "$base_sha" \
+      >"$fixture_dir/reset.stdout" 2>"$fixture_dir/reset.stderr" || reset_status=$?
+    [[ "$(wc -l <"$delete_attempt")" -eq $((prior_attempts + 1)) ]]
+    jq -e '.preconditions == {uid:"fixture-dev-uid",resourceVersion:"7"}' "$delete_request" >/dev/null
+    if [[ "$outcome" == lost-response-absent || "$outcome" == lost-response-terminating ]]; then
+      test "$reset_status" -eq 0
+      grep -Fq 'Hosted namespace dev is absent.' "$fixture_dir/reset.stdout"
+    else
+      test "$reset_status" -ne 0
+    fi
+    if [[ "$outcome" == lost-response-terminating ]]; then
+      test -e "$delete_wait"
+    else
+      test ! -e "$delete_wait"
+    fi
+  done
+  rm "$delete_request"
+  bash "$delete_helper" dev dev >"$fixture_dir/reset.stdout"
   jq -e '.preconditions == {uid:"fixture-dev-uid",resourceVersion:"7"}' "$delete_request" >/dev/null
 )
 
@@ -142,7 +199,12 @@ FAKE_NAMESPACE_JSON="$(jq -c --arg base "$game_session_v2_sha" --arg target "$su
   .metadata.annotations["firemud.dev/pending-dev-demo-deployment"] = ("123:1:" + $base + ":" + $target)
 ' <<<"$FAKE_NAMESPACE_JSON")"
 for target in "$supported_v2_sha" "$later_push_sha"; do
-  assert_rejected --reason 'unresolved retained deployment requires owner verification' repository_dispatch "" "$target"
+  assert_rejected --reason 'unresolved retained deployment or bootstrap requires owner verification' repository_dispatch "" "$target"
+done
+namespace_for_head "$game_session_v2_sha"
+FAKE_NAMESPACE_JSON="$(jq -c '.metadata.annotations["firemud.dev/pending-dev-demo-bootstrap"] = "123:1"' <<<"$FAKE_NAMESPACE_JSON")"
+for target in "$supported_v2_sha" "$later_push_sha"; do
+  assert_rejected --reason 'unresolved retained deployment or bootstrap requires owner verification' repository_dispatch "" "$target"
 done
 namespace_for_head "$supported_v2_sha"
 assert_rejected --reason 'the namespace already records the target SHA' repository_dispatch "" "$supported_v2_sha"

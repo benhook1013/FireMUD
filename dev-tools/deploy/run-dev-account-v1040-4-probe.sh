@@ -33,6 +33,44 @@ fi
 [[ "$(git -C "$helper_dir" rev-parse HEAD)" == "$target_sha" ]] ||
   fail "the checked-out probe source does not match the target"
 
+migration_directory=services/account-service/src/main/resources/db/migration
+verify_deployed_migration() {
+  local path="$1" expected_sha="$2" actual_sha
+  actual_sha="$(git -C "$helper_dir" show "$deployed_sha:$path" | sha256sum | cut -d ' ' -f 1)" ||
+    fail "deployed migration content is unavailable for ${path##*/}"
+  [[ "$actual_sha" == "$expected_sha" ]] ||
+    fail "deployed migration content differs from the qualified Flyway checksum for ${path##*/}"
+}
+
+deployed_migrations="$(git -C "$helper_dir" ls-tree -r --full-tree --name-only "$deployed_sha" -- "$migration_directory")" ||
+  fail "the deployed Account migration tree is unavailable"
+verify_deployed_migration "$migration_directory/V1040__account_tenant_capacity_owner.sql" \
+  b4f3d08e6272eb1757331fcfed187ab3035fdbc900274506b1d710ac5daf543e
+deployed_prefix=0
+while IFS= read -r migration; do
+  case "${migration##*/}" in
+    V1040.1__account_capacity_origin_decisions.sql)
+      next=1
+      migration_sha=a81c98c6f192abace2b98c7ebac89926f68978bd9d911077d0b2aa7a666e6aa0
+      ;;
+    V1040.2__bound_capacity_origin_refusals.sql)
+      next=2
+      migration_sha=fc049730afe251b4b7c79b282cc647ec88da0ecebb4c0041bbf3045fd2b0c7f3
+      ;;
+    V1040.3__validate_only_inserted_refusal_budgets.sql)
+      next=3
+      migration_sha=4a50e0c7e6ac24d7862daedd8448b0c793a1bd5b2664e8bce79e2461388fe3d6
+      ;;
+    V1040.*__*.sql) fail "the deployed Account migration tree is outside the supported V1040 prefix" ;;
+    *) continue ;;
+  esac
+  (( next == deployed_prefix + 1 )) || fail "the deployed Account migration prefix is incomplete"
+  verify_deployed_migration "$migration" "$migration_sha"
+  deployed_prefix=$next
+done <<<"$deployed_migrations"
+[[ "$origin_prefix" == "$deployed_prefix" ]] ||
+  fail "the supplied Account migration prefix disagrees with the deployed revision"
+
 cluster_route() {
   kubectl --kubeconfig "$1" config view --raw --flatten --minify -o json |
     jq -ce '
@@ -64,7 +102,11 @@ verify_namespace() {
 
 verify_held_source() {
   verify_namespace || fail "the namespace identity or deployed head changed"
-  bash "$helper_dir/quiesce-v2-schema-migrations.sh" --verify-only "$namespace"
+  local quiescence_source
+  quiescence_source="$(git -C "$helper_dir" show "$target_sha:dev-tools/deploy/quiesce-v2-schema-migrations.sh")" ||
+    fail "cannot read the writer-quiescence helper from the reviewed target"
+  [[ -n "$quiescence_source" ]] || fail "the reviewed writer-quiescence helper is empty"
+  bash -s -- --verify-only "$namespace" <<<"$quiescence_source"
 }
 
 if [[ "$check_permissions" == true ]]; then
@@ -72,20 +114,27 @@ if [[ "$check_permissions" == true ]]; then
 else
   verify_held_source
 fi
-image="$(kubectl --request-timeout=10s -n "$namespace" get deployment postgres -o json |
+# Select executable bytes from the same reviewed values used by the dev-demo chart.
+# A retained Deployment may confirm this identity, but cannot approve a client image.
+approved_image="$(
+  git -C "$helper_dir" show "$target_sha:k8s/helm/firemud/values-hosted-shared.example.yaml" |
+    python3 -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["previewStack"]["postgres"]["image"])'
+)" || fail "cannot read the approved PostgreSQL client image from reviewed hosted values"
+[[ "$approved_image" =~ ^postgres:18([.][0-9]+)*@sha256:[0-9a-f]{64}$ ]] ||
+  fail "the reviewed hosted values lack a digest-pinned official PostgreSQL client image"
+
+retained_image="$(kubectl --request-timeout=10s -n "$namespace" get deployment postgres -o json |
   jq -er --arg namespace "$namespace" '
     select(.kind == "Deployment" and .metadata.name == "postgres" and .metadata.namespace == $namespace)
     | .spec.template.spec.containers | map(select(.name == "postgres"))
     | select(length == 1) | .[0].image | select(type == "string")')" ||
   fail "the retained PostgreSQL image is unavailable"
-image_ref="${image%@sha256:*}"
-image_basename="${image_ref##*/}"
-image_tag="${image_basename##*:}"
-[[ "$image" =~ @sha256:[0-9a-f]{64}$ &&
-  "$image_basename" == postgres:* && "$image_tag" =~ ^[0-9][a-zA-Z0-9._-]*$ ]] ||
-  fail "the retained PostgreSQL image is not an approved digest-pinned client"
+[[ "$retained_image" == "$approved_image" ]] ||
+  fail "the retained PostgreSQL image differs from the approved client image"
 
-probe_source="$(<"$helper_dir/probe-dev-account-v1040-4.sh")"
+probe_source="$(git -C "$helper_dir" show "$target_sha:dev-tools/deploy/probe-dev-account-v1040-4.sh")" ||
+  fail "cannot read the database probe from the reviewed target"
+[[ -n "$probe_source" ]] || fail "the reviewed database probe is empty"
 probe_id="$(openssl rand -hex 16)"
 [[ "$probe_id" =~ ^[0-9a-f]{32}$ ]] || fail "the probe job identity could not be generated"
 job_name="firemud-account-v1040-4-$probe_id"
@@ -189,7 +238,7 @@ trap cleanup EXIT
 if ! job_manifest="$(jq -n \
   --arg name "$job_name" \
   --arg namespace "$namespace" --arg uid "$namespace_uid" --arg deployed "$deployed_sha" \
-  --arg target "$target_sha" --arg prefix "$origin_prefix" --arg image "$image" --arg probe "$probe_source" '
+  --arg target "$target_sha" --arg prefix "$origin_prefix" --arg image "$approved_image" --arg probe "$probe_source" '
     {
       apiVersion: "batch/v1", kind: "Job",
       metadata: {namespace: $namespace, name: $name, annotations: {

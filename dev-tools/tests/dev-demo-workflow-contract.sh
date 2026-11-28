@@ -884,6 +884,49 @@ if (
     or "/tmp/dev-demo-values.yaml" not in workflow_deploy_run
 ):
     raise SystemExit("dev-demo must invoke the staged rollout script with namespace, release, and values path")
+if deploy_by_name["Deploy dev-demo release"]["env"].get("RETAINED_ACTIVATION") != (
+    "${{ steps.v2-migration-mode.outputs.activation }}"
+):
+    raise SystemExit("the final writer readback must be bound to retained activation")
+with tempfile.TemporaryDirectory() as directory:
+    rollout_calls = Path(directory) / "rollout-calls"
+    rollout_command = workflow_deploy_run.replace(
+        "${{ needs.dev-demo-plan.outputs.namespace }}", "dev",
+    ).replace("${{ needs.dev-demo-plan.outputs.release_name }}", "dev")
+    fake_bash = """
+bash() {
+  if [[ "$#" == 3 && "$1" == ./dev-tools/deploy/quiesce-v2-schema-migrations.sh &&
+    "$2" == --verify-only && "$3" == dev ]]; then
+    echo verify >>"$ROLLOUT_CALLS"
+    [[ "$WRITER_STATE" == quiescent ]]
+  elif [[ "$#" == 4 && "$1" == ./dev-tools/hosted/dev-demo/deploy-staged-dev-demo.sh &&
+    "$2" == dev && "$3" == dev && "$4" == /tmp/dev-demo-values.yaml ]]; then
+    echo helm >>"$ROLLOUT_CALLS"
+  else
+    return 2
+  fi
+}
+"""
+    for retained, writer_state, expected_status, expected_calls in (
+        ("true", "quiescent", 0, ["verify", "helm"]),
+        ("true", "rescaled", 1, ["verify"]),
+        ("false", "rescaled", 0, ["helm"]),
+    ):
+        rollout_calls.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", fake_bash + rollout_command],
+            env={
+                **os.environ, "RETAINED_ACTIVATION": retained, "RUNTIME_NAMESPACE": "dev",
+                "WRITER_STATE": writer_state, "ROLLOUT_CALLS": str(rollout_calls),
+            },
+            capture_output=True,
+            check=False,
+        )
+        if (
+            result.returncode != expected_status
+            or rollout_calls.read_text(encoding="utf-8").splitlines() != expected_calls
+        ):
+            raise SystemExit("retained activation must stop before Helm if a writer restarts")
 if deploy_run.count("helm upgrade --install") != 2:
     raise SystemExit("dev-demo must use separate participant-first and publication restore chart upgrades")
 if deploy_run.count("game_design_service_index=") != 1 or "previewStack.services[3].replicaCount=0" in deploy_run:
@@ -1318,11 +1361,15 @@ expected_classified_paths = {
     "Record exact dev-demo runtime target": "",
     "Bind scoped runtime and certificate roles": "",
     "Verify migration writer inventory access": " && steps.v2-migration-mode.outputs.activation == 'true'",
-    "Retain migration deployment intent": " && steps.v2-migration-mode.outputs.activation == 'true'",
+    "Retain dev-demo deployment intent":
+        " && steps.prepare-namespace.outcome == 'success' && "
+        "(steps.v2-migration-mode.outputs.activation == 'false' || "
+        "steps.migration-writer-access.outcome == 'success')",
     quiesce["name"]: " && steps.v2-migration-mode.outputs.activation == 'true' && "
         "steps.retain-deployment-intent.outcome == 'success'",
     "Deploy dev-demo release":
-        " && (steps.v2-migration-mode.outputs.activation != 'true' || "
+        " && steps.retain-deployment-intent.outcome == 'success' && "
+        "(steps.v2-migration-mode.outputs.activation == 'false' || "
         "steps.quiesce-writers.outcome == 'success')",
 }
 for step_name, condition in expected_classified_paths.items():
@@ -1332,22 +1379,50 @@ for step_name, condition in expected_classified_paths.items():
         raise SystemExit(f"{step_name} must require successful migration classification and its activation guard")
 if not (
     deploy_names.index("Verify migration writer inventory access")
-    < deploy_names.index("Retain migration deployment intent") < deploy_names.index(quiesce["name"])
+    < deploy_names.index("Retain dev-demo deployment intent") < deploy_names.index(quiesce["name"])
     < deploy_names.index("Deploy dev-demo release")
 ):
     raise SystemExit("dev-demo must retain its deployment intent and quiesce writers before Helm activation")
 inventory_access = deploy_by_name["Verify migration writer inventory access"]
 if (
-    inventory_access["env"].get("KUBECONFIG") != "${{ runner.temp }}/dev-demo-runtime.kubeconfig"
+    inventory_access.get("id") != "migration-writer-access"
+    or inventory_access["env"].get("RUNTIME_NAMESPACE") != "${{ needs.dev-demo-plan.outputs.namespace }}"
+    or inventory_access["env"].get("KUBECONFIG") != "${{ runner.temp }}/dev-demo-runtime.kubeconfig"
     or "auth can-i list replicasets.apps" not in inventory_access["run"]
 ):
     raise SystemExit("dev-demo must verify the actual writer inventory credentials before retaining intent")
-if deploy_by_name["Retain migration deployment intent"]["env"]["KUBECONFIG"] != (
+retain_deployment = deploy_by_name["Retain dev-demo deployment intent"]
+prepare_namespace = deploy_by_name["Ensure dev-demo namespace exists"]
+if retain_deployment["env"]["KUBECONFIG"] != (
     "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig"
 ):
     raise SystemExit("retained deployment intent must use the scoped namespace manager")
+if not (
+    deploy_names.index("Reset dev-demo namespace for clean deploy")
+    < deploy_names.index(prepare_namespace["name"])
+    < deploy_names.index("Bind scoped runtime and certificate roles")
+    < deploy_names.index(retain_deployment["name"])
+    and prepare_namespace.get("id") == "prepare-namespace"
+    and retain_deployment["env"].get("NAMESPACE_UID") == "${{ steps.prepare-namespace.outputs.namespace_uid }}"
+):
+    raise SystemExit("dev-demo must fence the prepared namespace after authorization and before Helm")
+for permission, expected_status in (("yes", 0), ("no", 1)):
+    inventory_check = subprocess.run(
+        ["bash", "-e", "-c", """
+kubectl() {
+  [[ "$*" == '--request-timeout=10s -n dev auth can-i list replicasets.apps' ]] || return 2
+  echo "$INVENTORY_PERMISSION"
+  [[ "$INVENTORY_PERMISSION" == yes ]]
+}
+""" + inventory_access["run"]],
+        env={**os.environ, "RUNTIME_NAMESPACE": "dev", "INVENTORY_PERMISSION": permission},
+        capture_output=True,
+    )
+    if inventory_check.returncode != expected_status:
+        raise SystemExit("writer inventory access must preserve the authorization result")
 for obsolete in (
     "dev-account-v1040-4-probe.sh",
+    "probe-dev-account-v1040-4.sh",
     "account_origin_",
     "account-probe-access",
     "account-v1040-4-preflight",
@@ -1431,6 +1506,15 @@ if ("steps.v2-migration-mode.outputs.activation == 'false'" not in clean_reset["
         '"$EXPECTED_NAMESPACE_UID" "$EXPECTED_DEPLOYED_HEAD"' not in clean_reset["run"]):
     raise SystemExit("automatic dev-demo reset must carry the classified UID and deployed head")
 deployed_head_step = deploy_by_name["Record exact deployed dev-demo head"]
+deployed_head_env = deployed_head_step.get("env", {})
+for variable, output in {
+    "RETAINED_ACTIVATION": "activation",
+    "DEPLOYED_BASE_SHA": "deployed_base_sha",
+}.items():
+    if deployed_head_env.get(variable) != "${{ steps.v2-migration-mode.outputs." + output + " }}":
+        raise SystemExit(f"deployed-head recording must receive the classifier's {output} output as {variable}")
+if deployed_head_env.get("NAMESPACE_UID") != "${{ steps.prepare-namespace.outputs.namespace_uid }}":
+    raise SystemExit("deployed-head recording must use the same prepared namespace UID as the hold")
 if "steps.deploy-release.outcome == 'success'" not in deployed_head_step.get("if", ""):
     raise SystemExit("deployed-head evidence is not gated on successful Helm completion")
 if "firemud.dev/last-dev-demo-head-sha=${HEAD_SHA}" not in deployed_head_step["run"]:
@@ -1455,81 +1539,217 @@ with tempfile.TemporaryDirectory() as directory:
 kubectl() {
   case "$*" in
     '--request-timeout=10s get namespace dev -o json') cat "$NAMESPACE_SNAPSHOT" ;;
+    '--request-timeout=10s create -f - -o json')
+      cat > "$NAMESPACE_CREATE"
+      [[ "$CREATE_ALLOWED" == true ]] || return 1
+      cat "$NAMESPACE_CREATED_SNAPSHOT"
+      ;;
     *'annotate namespace dev'*)
-      printf '%s\\n' "$*" >> "$ANNOTATION_CALLS"
-      [[ "$*" == '--request-timeout=10s annotate namespace dev --resource-version='* && "$ANNOTATION_ALLOWED" == true ]]
+      printf '%s\\n' "$#" "$@" >> "$ANNOTATION_CALLS"
+      [[ "${5:-}" == --resource-version=* && "$ANNOTATION_ALLOWED" == true ]]
       ;;
     *) return 2 ;;
   esac
 }
 """
 
-    def run_retained_step(step, annotations, allowed=True, namespace_uid="namespace-uid"):
+    def run_namespace_step(
+        step, annotations, allowed=True, namespace_uid="namespace-uid", retained=True,
+        prepared_uid="namespace-uid", creating=True, created_uid=None,
+    ):
         calls.write_text("", encoding="utf-8")
+        creation = fixture / "create"
+        output = fixture / "out"
+        creation.write_text("", encoding="utf-8")
+        output.write_text("", encoding="utf-8")
         snapshot.write_text(json.dumps({
+            "kind": "Namespace",
             "metadata": {
                 **metadata, "uid": namespace_uid, "annotations": {**metadata["annotations"], **annotations},
             }
         }), encoding="utf-8")
+        created_snapshot = fixture / "created-snapshot.json"
+        created_snapshot.write_text(json.dumps({
+            "kind": "Namespace",
+            "metadata": {**metadata, "uid": created_uid if created_uid is not None else namespace_uid},
+        }), encoding="utf-8")
         result = subprocess.run(
             ["bash", "-e", "-c", fake_kubectl + step["run"]],
             env={
-                **os.environ, "GITHUB_ENV": str(fixture / "env"), "GITHUB_RUN_ID": "123",
-                "GITHUB_RUN_ATTEMPT": "2", "RUNTIME_NAMESPACE": "dev", "NAMESPACE_UID": "namespace-uid",
-                "RETAINED_ACTIVATION": "true", "DEPLOYED_BASE_SHA": base_sha, "HEAD_SHA": target_sha,
+                **os.environ, "GITHUB_ENV": str(fixture / "env"), "GITHUB_OUTPUT": str(output),
+                "GITHUB_RUN_ID": "123",
+                "GITHUB_RUN_ATTEMPT": "2", "RUNTIME_NAMESPACE": "dev", "NAMESPACE_UID": prepared_uid,
+                "PREVIOUS_NAMESPACE_UID": "namespace-uid", "NAMESPACE_CREATE": str(creation),
+                "CREATE_ALLOWED": str(creating).lower(),
+                "NAMESPACE_CREATED_SNAPSHOT": str(created_snapshot),
+                "RETAINED_ACTIVATION": str(retained).lower(), "DEPLOYED_BASE_SHA": base_sha, "HEAD_SHA": target_sha,
                 "ANNOTATION_CALLS": str(calls), "NAMESPACE_SNAPSHOT": str(snapshot),
                 "ANNOTATION_ALLOWED": str(allowed).lower(),
             },
             capture_output=True,
         )
-        return result.returncode, calls.read_text(encoding="utf-8").splitlines()
+        arguments = iter(calls.read_text(encoding="utf-8").splitlines())
+        mutations = [[next(arguments) for _ in range(int(count))] for count in arguments]
+        return result.returncode, mutations
 
-    retain_deployment = deploy_by_name["Retain migration deployment intent"]
-    retained_call = f"--request-timeout=10s annotate namespace dev --resource-version=7 {pending_key}={pending_value}"
-    if run_retained_step(retain_deployment, {}) != (0, [retained_call]):
+    fresh_uid = "fresh-namespace-uid"
+    if run_namespace_step(
+        prepare_namespace, {}, retained=False, namespace_uid="later-get-uid", created_uid=fresh_uid,
+    ) != (0, []):
+        raise SystemExit("a clean deploy must bind the UID returned by Namespace creation")
+    if (fixture / "out").read_text(encoding="utf-8") != f"namespace_uid={fresh_uid}\n":
+        raise SystemExit("the clean-deploy UID must come from the Namespace creation response")
+    created = json.loads((fixture / "create").read_text(encoding="utf-8"))
+    if created != {
+        "apiVersion": "v1", "kind": "Namespace",
+        "metadata": {"name": "dev", "labels": metadata["labels"]},
+    }:
+        raise SystemExit("the clean path must create the exact owned dev namespace")
+    for scenario in (
+        {"retained": False, "namespace_uid": fresh_uid, "creating": False},
+        {"retained": False, "namespace_uid": "namespace-uid"},
+        {"retained": True, "namespace_uid": fresh_uid},
+    ):
+        status, mutations = run_namespace_step(prepare_namespace, {}, **scenario)
+        if status == 0 or mutations or (fixture / "out").read_text(encoding="utf-8"):
+            raise SystemExit("unconfirmed creation or a replacement retained namespace cannot authorize deploy")
+
+    annotation_prefix = ["--request-timeout=10s", "annotate", "namespace", "dev", "--resource-version=7"]
+    retained_call = [*annotation_prefix, f"{pending_key}={pending_value}"]
+    if run_namespace_step(retain_deployment, {}) != (0, [retained_call]):
         raise SystemExit("migration deployment intent must bind the exact namespace version and attempt before Helm")
-    for annotations, uid in (({pending_key: pending_value}, "namespace-uid"), ({}, "different-uid")):
-        status, mutations = run_retained_step(retain_deployment, annotations, namespace_uid=uid)
+    for annotations, uid in (
+        ({pending_key: pending_value}, "namespace-uid"),
+        ({"firemud.dev/pending-dev-demo-bootstrap": "123:1"}, "namespace-uid"),
+        ({}, "different-uid"),
+    ):
+        status, mutations = run_namespace_step(retain_deployment, annotations, namespace_uid=uid)
         if status == 0 or mutations:
             raise SystemExit("migration deployment intent must preserve an existing hold and refuse namespace replacement")
 
-    record_call = (
-        f"--request-timeout=10s annotate namespace dev --resource-version=7 "
-        f"firemud.dev/last-dev-demo-head-sha={target_sha} {pending_key}- --overwrite"
-    )
-    if run_retained_step(deployed_head_step, {pending_key: pending_value}) != (0, [record_call]):
+    bootstrap_annotation = f"firemud.dev/pending-dev-demo-bootstrap={pending_value}:dev-demo-smoke-bootstrap-123-2"
+    record_call = [
+        *annotation_prefix, f"firemud.dev/last-dev-demo-head-sha={target_sha}", bootstrap_annotation,
+        f"{pending_key}-", "--overwrite",
+    ]
+    def require_record_outputs(uid):
+        expected = f"bootstrap_hold={bootstrap_annotation.split('=', 1)[1]}\nnamespace_uid={uid}\n"
+        if (fixture / "out").read_text(encoding="utf-8") != expected:
+            raise SystemExit("recording the target must publish its exact hold and Namespace UID")
+
+    if run_namespace_step(deployed_head_step, {pending_key: pending_value}) != (0, [record_call]):
         raise SystemExit("recording the retained target must settle the exact hold in the same version-fenced request")
-    status, mutations = run_retained_step(deployed_head_step, {pending_key: pending_value}, allowed=False)
+    require_record_outputs("namespace-uid")
+    status, mutations = run_namespace_step(deployed_head_step, {pending_key: pending_value}, allowed=False)
     if status == 0 or mutations != [record_call]:
         raise SystemExit("ambiguous retained-head recording must fail without an unfenced follow-up write")
-    for annotations in ({}, {pending_key: "other-attempt"}):
-        status, mutations = run_retained_step(deployed_head_step, annotations)
+    for annotations in ({}, {pending_key: "other-attempt"}, {
+        pending_key: pending_value, "firemud.dev/pending-dev-demo-bootstrap": "competing-attempt",
+    }):
+        status, mutations = run_namespace_step(deployed_head_step, annotations)
         if status == 0 or mutations:
             raise SystemExit("retained-head recording must require this attempt's exact deployment intent")
+    clean_snapshot = {"firemud.dev/last-dev-demo-head-sha": None}
+    clean = {"retained": False, "namespace_uid": fresh_uid, "prepared_uid": fresh_uid}
+    if run_namespace_step(retain_deployment, clean_snapshot, **clean) != (0, [retained_call]):
+        raise SystemExit("a clean deployment must retain its own intent before Helm")
+    clean_held = {**clean_snapshot, pending_key: pending_value}
+    if run_namespace_step(deployed_head_step, clean_held, **clean) != (0, [record_call]):
+        raise SystemExit("recording the clean target must transfer the exact hold in the same update")
+    require_record_outputs(fresh_uid)
+    for step, annotations, observed_uid in (
+        (retain_deployment, clean_snapshot, "replacement"),
+        (retain_deployment, clean_held, fresh_uid),
+        (deployed_head_step, clean_held, "replacement"),
+        (deployed_head_step, clean_snapshot, fresh_uid),
+        (deployed_head_step, {**clean_held, pending_key: "other-attempt"}, fresh_uid),
+    ):
+        status, mutations = run_namespace_step(
+            step, annotations, retained=False, namespace_uid=observed_uid, prepared_uid=fresh_uid,
+        )
+        if status == 0 or mutations:
+            raise SystemExit("clean-deploy hold transitions must refuse replacement or competing custody")
 bootstrap_step = deploy_by_name["Create dev-demo smoke account"]
 intent_step = deploy_by_name["Capture dev-demo bootstrap intent"]
 retain_intent = deploy_by_name["Retain dev-demo bootstrap intent before sending"]
 retain_result = deploy_by_name["Retain successful dev-demo bootstrap result"]
+preserve_result = deploy_by_name["Preserve validated dev-demo receipt in its namespace hold on upload failure"]
+cleanup_pod = deploy_by_name["Clean completed dev-demo bootstrap Pod after retained result"]
+clear_bootstrap_hold = deploy_by_name["Clear dev-demo bootstrap hold after retained result"]
+cleanup_evidence = deploy_by_name["Clean local dev-demo bootstrap evidence"]
 if not (
     deploy_steps.index(deployed_head_step) < deploy_steps.index(intent_step)
     < deploy_steps.index(retain_intent) < deploy_steps.index(bootstrap_step)
-    < deploy_steps.index(retain_result)
+    < deploy_steps.index(retain_result) < deploy_steps.index(preserve_result)
+    < deploy_steps.index(cleanup_pod) < deploy_steps.index(clear_bootstrap_hold)
+    < deploy_steps.index(cleanup_evidence)
 ):
     raise SystemExit("dev-demo bootstrap custody ordering is incorrect")
 if intent_step["if"] != "${{ success() && steps.record-deployed-head.outcome == 'success' }}":
     raise SystemExit("dev-demo bootstrap intent must follow successful deployment recording")
+if intent_step["env"].get("NAMESPACE_KUBECONFIG") != "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig":
+    raise SystemExit("dev-demo bootstrap intent must use the namespace-manager kubeconfig")
+if (intent_step["env"].get("BOOTSTRAP_HOLD") != "${{ steps.record-deployed-head.outputs.bootstrap_hold }}"
+        or intent_step["env"].get("EXPECTED_NAMESPACE_UID") != "${{ steps.record-deployed-head.outputs.namespace_uid }}"
+        or '["firemud.dev/pending-dev-demo-bootstrap"] == $hold' not in intent_step["run"]
+        or 'kubectl annotate' in intent_step["run"]):
+    raise SystemExit("dev-demo bootstrap intent must verify the same hold and namespace recorded with the target")
 if bootstrap_step["if"] != "${{ success() && steps.retain-bootstrap-intent.outcome == 'success' }}":
     raise SystemExit("dev-demo bootstrap must wait for durable intent retention")
 if bootstrap_step["env"]["BOOTSTRAP_REQUEST_ID"] != "${{ steps.bootstrap-intent.outputs.request_id }}":
     raise SystemExit("dev-demo bootstrap request must consume the captured attempt identity")
+if bootstrap_step["env"].get("BOOTSTRAP_HOLD") != "${{ steps.bootstrap-intent.outputs.bootstrap_hold }}":
+    raise SystemExit("dev-demo bootstrap must consume the exact durable namespace hold")
+if bootstrap_step["env"].get("NAMESPACE_KUBECONFIG") != "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig":
+    raise SystemExit("dev-demo bootstrap must use the namespace manager for hold custody")
+if clear_bootstrap_hold["if"] != "${{ success() && steps.retain-bootstrap-result.outcome == 'success' }}":
+    raise SystemExit("dev-demo bootstrap hold must clear only after durable result retention")
+if clear_bootstrap_hold["env"].get("NAMESPACE_KUBECONFIG") != "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig":
+    raise SystemExit("dev-demo bootstrap hold clear must use the namespace manager")
+if clear_bootstrap_hold["env"].get("BOOTSTRAP_HOLD") != "${{ steps.bootstrap-intent.outputs.bootstrap_hold }}":
+    raise SystemExit("dev-demo bootstrap hold clear must use the exact durable hold")
+if "firemud.dev/pending-dev-demo-bootstrap-" not in clear_bootstrap_hold["run"]:
+    raise SystemExit("dev-demo bootstrap hold must clear in the post-retention step")
+if "firemud.dev/pending-dev-demo-bootstrap-" in bootstrap_step["run"]:
+    raise SystemExit("dev-demo bootstrap must not clear its hold before result retention")
 if retain_result["if"] != "${{ always() && steps.bootstrap-smoke.outputs.result_ready == 'true' }}":
     raise SystemExit("validated bootstrap evidence must upload even when cleanup fails")
+if preserve_result["if"] != "${{ always() && steps.bootstrap-smoke.outputs.result_ready == 'true' && steps.retain-bootstrap-result.outcome != 'success' }}":
+    raise SystemExit("a failed result upload must attempt namespace-held receipt preservation")
+if preserve_result["env"]["KUBECONFIG"] != "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig":
+    raise SystemExit("the exact namespace manager must own receipt preservation")
+if not all(fragment in preserve_result["run"] for fragment in (
+    "pending-dev-demo-bootstrap-result",
+    "pending-dev-demo-bootstrap",
+    "last-dev-demo-head-sha",
+    "--resource-version=",
+    '"$BOOTSTRAP_EVIDENCE_DIR/result.json"',
+    '"${#receipt}" -le 8192',
+)):
+    raise SystemExit("namespace-held receipt must be bounded and fenced to the exact held deployment")
+if cleanup_evidence["if"] != (
+    "${{ always() && steps.bootstrap-intent.outcome == 'success' && "
+    "(steps.retain-bootstrap-result.outcome == 'success' || "
+    "steps.preserve-bootstrap-result.outcome == 'success') }}"
+):
+    raise SystemExit("local verified receipt cleanup must follow one successful retention path")
 if not (
     bootstrap_step["run"].index("write-bootstrap-result.py")
     < bootstrap_step["run"].index('echo "result_ready=true"')
-    < bootstrap_step["run"].rindex('delete pod dev-demo-bootstrap')
+    and "trap cleanup_bootstrap_resources EXIT" in bootstrap_step["run"]
+    and "if ! cleanup_bootstrap_script; then\n    status=1" in bootstrap_step["run"]
+    and "cleanup_bootstrap_secret" in bootstrap_step["run"]
+    and "delete pod" not in bootstrap_step["run"]
+    and "--ignore-not-found --wait=true --timeout=15s" in bootstrap_step["run"]
+    and 'echo "bootstrap_pod_uid=$pod_uid"' in bootstrap_step["run"]
 ):
-    raise SystemExit("dev-demo must validate and write the bootstrap result before resource cleanup")
+    raise SystemExit("dev-demo must capture the verified result and fail closed on resource cleanup")
+if cleanup_pod["if"] != (
+    "${{ always() && steps.bootstrap-smoke.outputs.result_ready == 'true' && "
+    "(steps.retain-bootstrap-result.outcome == 'success' || steps.preserve-bootstrap-result.outcome == 'success') }}"
+):
+    raise SystemExit("the exact completed bootstrap Pod must be retained until its result is durable")
+
 if "dev-demo-smoke-bootstrap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" not in intent_step["run"]:
     raise SystemExit("dev-demo bootstrap intent must use a stable native run/attempt identity")
 for key in ("workflowSha", "headSha", "deployedBaseSha", "namespaceUid", "helmRevision",
@@ -1556,6 +1776,17 @@ bootstrap_python = bootstrap_step["run"].split("<<'PY'\n", 1)[1].split("\nPY\n",
 compile(bootstrap_python, "dev-demo-bootstrap.py", "exec")
 if 'account_file.write(str(account_id))' not in bootstrap_python:
     raise SystemExit("dev-demo Account UUID file must contain the canonical UUID without a line ending")
+session_sources = repository_root / (
+    "services/game-session-service/src/main/java/net/firedevops/firemud/gamesession"
+)
+session_dto = (session_sources / "dto/StartSessionRequest.java").read_text(encoding="utf-8")
+session_controller = (session_sources / "controller/GameInstanceController.java").read_text(encoding="utf-8")
+if (
+    '@RequestMapping("/sessions")' not in session_controller
+    or "@Valid @RequestBody StartSessionRequest request" not in session_controller
+    or "@NotNull @Positive Long ownerAccountId" not in session_dto
+):
+    raise SystemExit("the Game Session owner ID contract changed; qualify the exact workflow request again")
 session_function = "def bootstrap_session(" + bootstrap_python.split(
     "def bootstrap_session(", 1
 )[1].split("\ndef ensure_demo_account(", 1)[0]
@@ -1574,7 +1805,7 @@ for response_status in (200, 400, 503):
     }
     exec(session_function, context)
     try:
-        result = context["bootstrap_session"]("account")
+        result = context["bootstrap_session"](3)
     except SystemExit as failure:
         if response_status == 200 or not str(failure).endswith(f"status {response_status}"):
             raise SystemExit("dev-demo bootstrap must report the unsuccessful session status")
@@ -1585,9 +1816,18 @@ for response_status in (200, 400, 503):
         "tenantId": 1,
         "gameTemplateId": 2,
         "controlPlaneRequestId": "original-attempt",
-        "ownerAccountId": "account",
+        "ownerAccountId": 3,
     })]:
         raise SystemExit("dev-demo bootstrap must send the original session request exactly once")
+for unproved_owner in ("12345678-1234-1234-1234-123456789abc", 0, True, 1 << 63):
+    sends.clear()
+    try:
+        context["bootstrap_session"](unproved_owner)
+    except SystemExit as failure:
+        if "Account-owned numeric Game Session owner ID" not in str(failure) or sends:
+            raise SystemExit("unproved owner identity must be refused before sending") from failure
+    else:
+        raise SystemExit("dev-demo must not treat an Account UUID as a numeric Game Session owner")
 with tempfile.TemporaryDirectory() as directory:
     evidence = Path(directory)
     account_uuid = "12345678-1234-1234-1234-123456789abc"
@@ -1644,7 +1884,191 @@ with tempfile.TemporaryDirectory() as directory:
     verified = subprocess.run(verify_command, capture_output=True, text=True)
     if verified.returncode != 0 or verified.stdout != "bootstrap receipt verified\n":
         raise SystemExit("dev-demo offline receipt verification must accept the exact synthetic receipt")
+    hold = f"123:2:{intent['deployedBaseSha']}:{intent['headSha']}:{request_id}"
+    snapshot = evidence / "namespace.json"
+    snapshot.write_text(json.dumps({
+        "kind": "Namespace",
+        "metadata": {
+            "name": "dev", "uid": intent["namespaceUid"], "resourceVersion": "17",
+            "annotations": {
+                "firemud.dev/last-dev-demo-head-sha": intent["headSha"],
+                "firemud.dev/pending-dev-demo-bootstrap": hold,
+            },
+        },
+    }), encoding="utf-8")
+    pod_snapshot = {
+        "kind": "Pod", "metadata": {
+            "name": "dev-demo-bootstrap", "namespace": "dev", "uid": "pod-uid", "resourceVersion": "11",
+            "annotations": {"firemud.dev/bootstrap-request-id": request_id},
+        }, "status": {"phase": "Succeeded"},
+    }
+    pod_file = evidence / "pod.json"
+    pod_file.write_text(json.dumps(pod_snapshot), encoding="utf-8")
+    fixture_bootstrap = r"""
+kubectl() {
+  case "$*" in
+    '-n dev --request-timeout=10s get pod dev-demo-bootstrap --ignore-not-found -o name')
+      if [[ "$SCENARIO" == retained-pod ]]; then printf '%s\n' 'pod/dev-demo-bootstrap'; fi ;;
+    '-n dev port-forward --address 127.0.0.1 service/spring-cloud-gateway :80')
+      printf '%s\n' 'Forwarding from 127.0.0.1:31234 -> 80'
+      exec sleep 10 ;;
+    '--request-timeout=10s get namespace dev -o json') cat "$NAMESPACE_SNAPSHOT" ;;
+    '-n dev create configmap dev-demo-bootstrap-script '*)
+      printf '%s\n' 'kind: ConfigMap' ;;
+    'apply -f -') cat >/dev/null ;;
+    '-n dev --request-timeout=10s delete secret dev-demo-bootstrap-env --ignore-not-found')
+      printf '%s\n' 'secret-delete' >>"$CALLS" ;;
+    '-n dev --request-timeout=10s get secret dev-demo-bootstrap-env --ignore-not-found -o name')
+      printf '%s\n' 'secret-absent' >>"$CALLS" ;;
+    '-n dev create secret generic dev-demo-bootstrap-env '*)
+      printf '%s\n' 'secret-create' >>"$CALLS" ;;
+    '-n dev --request-timeout=20s create -f - -o json')
+      input="$(cat)"
+      [[ "$input" == *"firemud.dev/bootstrap-request-id: \"$BOOTSTRAP_REQUEST_ID\""* ]]
+      printf '%s\n' 'pod-create' >>"$CALLS"
+      cat "$POD_SNAPSHOT" ;;
+    '-n dev wait --for=jsonpath={.status.phase}=Succeeded pod/dev-demo-bootstrap --timeout=120s')
+      printf '%s\n' 'pod-succeeded' >>"$CALLS" ;;
+    '-n dev --request-timeout=10s get pod dev-demo-bootstrap -o json')
+      cat "$POD_SNAPSHOT" ;;
+    '-n dev --request-timeout=10s logs dev-demo-bootstrap')
+      printf '%s\n' 'log-read' >>"$CALLS"
+      [[ "$SCENARIO" == retry-log && "$(grep -c '^log-read$' "$CALLS")" == 2 ]] || return 1
+      cat "$LOG_PAYLOAD" ;;
+    '-n dev --request-timeout=20s delete configmap/dev-demo-bootstrap-script --ignore-not-found --wait=true --timeout=15s')
+      printf '%s\n' 'configmap-delete' >>"$CALLS" ;;
+    *' delete '*)
+      printf '%s\n' 'unexpected-delete' >>"$CALLS"
+      return 2 ;;
+    *) printf 'Unexpected fixture kubectl call: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+python3() {
+  if [[ "${BOOTSTRAP_MODE:-}" == account ]]; then
+    printf '%s' "$SYNTHETIC_ACCOUNT_ID" > "$BOOTSTRAP_ACCOUNT_ID_FILE"
+    printf '%s\n' 'account-bootstrap' >>"$CALLS"
+  else
+    command python3 "$@"
+  fi
+}
+"""
+    for scenario, retries in (("retry-log", 2), ("lost-logs", 3), ("retained-pod", 0)):
+        fixture = evidence / scenario
+        fixture.mkdir()
+        (fixture / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
+        calls, output = fixture / "calls", fixture / "output"
+        calls.touch()
+        output.touch()
+        run = bootstrap_step["run"].replace("/tmp/dev-demo-", str(fixture / "dev-demo-"))
+        executed = subprocess.run(["bash", "-c", fixture_bootstrap + run], cwd=repository_root, env={
+            **os.environ, "SCENARIO": scenario, "CALLS": str(calls), "GITHUB_OUTPUT": str(output),
+            "GITHUB_ENV": str(fixture / "env"), "GITHUB_RUN_ID": intent["runId"],
+            "GITHUB_RUN_ATTEMPT": intent["attempt"], "PREVIEW_NAMESPACE": "dev",
+            "BOOTSTRAP_HEAD": intent["headSha"], "BOOTSTRAP_HOLD": hold,
+            "BOOTSTRAP_NAMESPACE_UID": intent["namespaceUid"], "BOOTSTRAP_REQUEST_ID": request_id,
+            "BOOTSTRAP_EVIDENCE_DIR": str(fixture), "NAMESPACE_KUBECONFIG": "synthetic-namespace-access",
+            "KUBECONFIG": "synthetic-runtime-access", "TMPDIR": str(fixture),
+            "NAMESPACE_SNAPSHOT": str(snapshot), "POD_SNAPSHOT": str(pod_file),
+            "SYNTHETIC_ACCOUNT_ID": account_uuid, "LOG_PAYLOAD": str(log),
+            "DEMO_SMOKE_EMAIL": "synthetic@example.test", "DEMO_SMOKE_USERNAME": "synthetic",
+            "DEMO_SMOKE_PASSWORD": "synthetic",
+        }, capture_output=True, timeout=15)
+        observed = calls.read_text(encoding="utf-8").splitlines()
+        published = output.read_text(encoding="utf-8")
+        local_result = fixture / "result.json"
+        if scenario == "retry-log":
+            if (executed.returncode != 0 or not local_result.exists()
+                    or json.loads(local_result.read_text(encoding="utf-8")) != expected
+                    or published != "bootstrap_pod_uid=pod-uid\nresult_ready=true\n"):
+                raise SystemExit(f"transient log failure did not recover the original result: {observed}: {executed.stderr}")
+        elif executed.returncode == 0 or published or local_result.exists():
+            raise SystemExit(f"unproved bootstrap produced a result: {scenario}: {observed}")
+        if scenario == "retained-pod":
+            if observed:
+                raise SystemExit(f"pre-existing Pod allowed a replacement bootstrap: {observed}")
+        elif (
+            observed.count("account-bootstrap") != 1
+            or observed.count("pod-create") != 1
+            or observed.count("log-read") != retries
+            or "unexpected-delete" in observed
+            or observed[-3:] != ["configmap-delete", "secret-delete", "secret-absent"]
+            or any(path.is_dir() for path in fixture.iterdir())
+            or (fixture / "dev-demo-account-id").exists()
+        ):
+            raise SystemExit(f"bootstrap retry or separated cleanup failed: {scenario}: {observed}: {executed.stderr}")
+    delete_request = evidence / "pod-delete-options.json"
+    cleanup_environment = {
+        **os.environ, "NAMESPACE_SNAPSHOT": str(snapshot), "POD_SNAPSHOT": str(pod_file),
+        "BOOTSTRAP_NAMESPACE_UID": intent["namespaceUid"], "BOOTSTRAP_POD_UID": "pod-uid",
+        "BOOTSTRAP_REQUEST_ID": request_id, "NAMESPACE_KUBECONFIG": "synthetic-namespace-access",
+        "KUBECONFIG": "synthetic-runtime-access", "DELETE_REQUEST": str(delete_request),
+    }
+    cleanup_command = ["bash", "-c", r"""
+kubectl() {
+  case "$*" in
+    '--request-timeout=10s get namespace dev -o json') cat "$NAMESPACE_SNAPSHOT" ;;
+    '-n dev --request-timeout=10s get pod dev-demo-bootstrap --ignore-not-found -o json')
+      cat "$POD_SNAPSHOT" ;;
+    '--request-timeout=10s delete --raw /api/v1/namespaces/dev/pods/dev-demo-bootstrap -f -')
+      cat >"$DELETE_REQUEST" ;;
+    *) return 2 ;;
+  esac
+}
+""" + cleanup_pod["run"]]
+    subprocess.run(cleanup_command, cwd=repository_root, env=cleanup_environment, check=True, capture_output=True)
+    if json.loads(delete_request.read_text(encoding="utf-8")) != {
+        "apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": "pod-uid", "resourceVersion": "11"},
+    }:
+        raise SystemExit("cleanup must delete only the exact completed Pod and verified resource version")
+    delete_request.unlink()
+    for mismatch in (
+        {"metadata": {**pod_snapshot["metadata"], "uid": "replacement"}},
+        {"status": {"phase": "Running"}},
+    ):
+        pod_file.write_text(json.dumps({**pod_snapshot, **mismatch}), encoding="utf-8")
+        refused = subprocess.run(cleanup_command, cwd=repository_root, env=cleanup_environment, capture_output=True)
+        if refused.returncode == 0 or delete_request.exists():
+            raise SystemExit("receipt-gated cleanup must refuse an unproved original Pod")
+    stored = evidence / "namespace-result.json"
+    preserve_command = ["bash", "-e", "-c", """
+kubectl() {
+  case "$*" in
+    '--request-timeout=10s get namespace dev -o json') cat "$NAMESPACE_SNAPSHOT" ;;
+    '--request-timeout=10s annotate namespace dev --resource-version=17 firemud.dev/pending-dev-demo-bootstrap-result='*)
+      [[ "$#" == 7 && "$7" == --overwrite ]]
+      printf '%s' "${6#firemud.dev/pending-dev-demo-bootstrap-result=}" > "$NAMESPACE_RESULT"
+      ;;
+    *) return 2 ;;
+  esac
+}
+""" + preserve_result["run"]]
+    preserve_env = {
+        **os.environ, "NAMESPACE_SNAPSHOT": str(snapshot), "NAMESPACE_RESULT": str(stored),
+        "BOOTSTRAP_EVIDENCE_DIR": str(evidence), "BOOTSTRAP_HOLD": hold,
+        "BOOTSTRAP_NAMESPACE_UID": intent["namespaceUid"], "HEAD_SHA": intent["headSha"],
+        "GITHUB_RUN_ID": intent["runId"], "GITHUB_RUN_ATTEMPT": intent["attempt"], "LC_ALL": "C",
+    }
+    subprocess.run(preserve_command, cwd=repository_root, env=preserve_env, check=True, capture_output=True)
+    raw_stored = stored.read_bytes()
+    if b"\n" in raw_stored or len(raw_stored) > 8192 or json.loads(raw_stored) != expected:
+        raise SystemExit("namespace retention must preserve exact integers in a compact verified receipt")
+    stored_verify = [str(stored) if arg == str(receipt) else arg for arg in verify_command]
+    subprocess.run(stored_verify, check=True, capture_output=True)
+    stored.unlink()
+    for override in ({"GITHUB_RUN_ATTEMPT": "3"}, {"BOOTSTRAP_HOLD": "foreign-hold"}):
+        refused = subprocess.run(
+            preserve_command, cwd=repository_root, env={**preserve_env, **override}, capture_output=True,
+        )
+        if refused.returncode == 0 or stored.exists():
+            raise SystemExit("namespace retention must refuse a foreign deployment attempt or hold")
+
     original_receipt = receipt.read_bytes()
+    terminating = json.loads(snapshot.read_text(encoding="utf-8"))
+    terminating["metadata"]["deletionTimestamp"] = "2026-09-01T00:00:00Z"
+    snapshot.write_text(json.dumps(terminating), encoding="utf-8")
+    refused = subprocess.run(preserve_command, cwd=repository_root, env=preserve_env, capture_output=True)
+    if refused.returncode == 0 or stored.exists() or receipt.read_bytes() != original_receipt:
+        raise SystemExit("a terminating Namespace must not accept the only copy of the bootstrap result")
     if subprocess.run(command, capture_output=True).returncode == 0:
         raise SystemExit("dev-demo result was allowed to overwrite its immutable receipt")
     if receipt.read_bytes() != original_receipt:
@@ -1700,6 +2124,8 @@ if failure_summary["env"] != {
     "BOOTSTRAP_OUTCOME": "${{ steps." + bootstrap_step["id"] + ".outcome }}",
     "BOOTSTRAP_RESULT_READY": "${{ steps." + bootstrap_step["id"] + ".outputs.result_ready }}",
     "BOOTSTRAP_RETENTION_OUTCOME": "${{ steps." + deploy_by_name["Retain successful dev-demo bootstrap result"]["id"] + ".outcome }}",
+    "BOOTSTRAP_NAMESPACE_RETENTION_OUTCOME": "${{ steps." + preserve_result["id"] + ".outcome }}",
+    "BOOTSTRAP_HOLD_CLEAR_OUTCOME": "${{ steps." + clear_bootstrap_hold["id"] + ".outcome }}",
 }:
     raise SystemExit("recorded-target verification advice must use this attempt's native outcomes")
 failure_summary_run = failure_summary["run"]
@@ -1714,18 +2140,20 @@ for name, value in {
     )
 with tempfile.TemporaryDirectory() as directory:
     summary = Path(directory) / "summary.md"
-    for deployed, recorded, bootstrap, ready, retention, stage, expected in (
-        ("failure", "skipped", "skipped", "", "skipped", "deploy", None),
-        ("skipped", "skipped", "skipped", "", "skipped", "unknown", None),
-        ("success", "failure", "skipped", "", "skipped", "deploy", None),
-        ("success", "skipped", "skipped", "", "skipped", "deploy", None),
-        ("success", "success", "failure", "", "skipped", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "skipped", "", "skipped", "runtime-readiness", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "cancelled", "", "skipped", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "success", "true", "failure", "bootstrap", "obtain owner readback of the original bootstrap"),
-        ("success", "success", "success", "true", "success", "smoke", "before repeating readiness or smoke"),
-        ("success", "success", "failure", "true", "success", "bootstrap", "original smoke bootstrap result was retained"),
-        ("success", "success", "failure", "true", "failure", "bootstrap", "obtain owner readback of the original bootstrap"),
+    for deployed, recorded, bootstrap, ready, retention, hold_clear, stage, expected in (
+        ("failure", "skipped", "skipped", "", "skipped", "skipped", "deploy", None),
+        ("skipped", "skipped", "skipped", "", "skipped", "skipped", "unknown", None),
+        ("success", "failure", "skipped", "", "skipped", "skipped", "deploy", None),
+        ("success", "skipped", "skipped", "", "skipped", "skipped", "deploy", None),
+        ("success", "success", "failure", "", "skipped", "skipped", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
+        ("success", "success", "skipped", "", "skipped", "skipped", "runtime-readiness", "refer bootstrap recovery to the affected owners"),
+        ("success", "success", "cancelled", "", "skipped", "skipped", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
+        ("success", "success", "success", "true", "failure", "skipped", "bootstrap", "obtain owner readback of the original bootstrap"),
+        ("success", "success", "success", "true", "namespace", "skipped", "bootstrap", "exact verified receipt was retained on the held dev Namespace"),
+        ("success", "success", "success", "true", "success", "success", "smoke", "before repeating readiness or smoke"),
+        ("success", "success", "success", "true", "success", "failure", "bootstrap", "Verify the exact dev namespace UID and retained result"),
+        ("success", "success", "failure", "true", "success", "skipped", "bootstrap", "original smoke bootstrap result was retained"),
+        ("success", "success", "failure", "true", "failure", "skipped", "bootstrap", "obtain owner readback of the original bootstrap"),
     ):
         summary.write_text("", encoding="utf-8")
         subprocess.run(
@@ -1742,7 +2170,9 @@ with tempfile.TemporaryDirectory() as directory:
                 "RECORD_OUTCOME": recorded,
                 "BOOTSTRAP_OUTCOME": bootstrap,
                 "BOOTSTRAP_RESULT_READY": ready,
-                "BOOTSTRAP_RETENTION_OUTCOME": retention,
+                "BOOTSTRAP_RETENTION_OUTCOME": "failure" if retention == "namespace" else retention,
+                "BOOTSTRAP_NAMESPACE_RETENTION_OUTCOME": "success" if retention == "namespace" else "skipped",
+                "BOOTSTRAP_HOLD_CLEAR_OUTCOME": hold_clear,
             },
             check=True,
         )
@@ -1756,6 +2186,8 @@ with tempfile.TemporaryDirectory() as directory:
                 raise SystemExit("dev-demo summary omitted the independent cleanup failure")
         elif ready == "true" and retention != "success":
             expected_stage = "retain-bootstrap-result"
+        elif hold_clear == "failure":
+            expected_stage = "clear-bootstrap-hold"
         if f"Failed stage: `{expected_stage}`" not in evidence:
             raise SystemExit("dev-demo failure summary misidentified the failed stage")
         if unconfirmed_recording:
@@ -1776,6 +2208,12 @@ with tempfile.TemporaryDirectory() as directory:
         elif expected not in evidence or guide not in evidence or "Do not replay Helm or bootstrap" not in evidence:
             raise SystemExit("recorded target lacks the correct verification boundary")
         if deployed == "success" and recorded == "success":
+            if retention == "namespace" and (
+                "firemud.dev/pending-dev-demo-bootstrap-result" not in evidence
+                or "Keep the hold in place" not in evidence
+                or "result was not retained" in evidence
+            ):
+                raise SystemExit("dev-demo must distinguish the retained namespace receipt from missing evidence")
             if (ready != "true" or retention != "success") and "before repeating readiness or smoke" in evidence:
                 raise SystemExit("incomplete original bootstrap must not receive smoke verification advice")
             if ready == "true" and "refer bootstrap recovery to the affected owners" in evidence:
@@ -1847,10 +2285,14 @@ if not (
     )
 game_design_warning_run = game_design_warning.get("run", "")
 for required_warning in (
+    "firemud.dev/pending-dev-demo-deployment",
+    "the original Helm release and revision",
+    "the exact dev Namespace UID",
+    "retained Flyway history",
+    "current writer state",
     "may have left Game Design unavailable",
     "scaled to zero",
     "publication endpoints drained",
-    "Inspect and repair",
     "Game Design Deployment, Pods, Service, and EndpointSlices",
 ):
     if required_warning not in game_design_warning_run:
@@ -1878,7 +2320,8 @@ if quiesced_writer_warning.get("if") != expected_quiesced_writer_warning_conditi
 quiesced_writer_warning_run = quiesced_writer_warning.get("run", "")
 for required_warning in (
     "Account, Game Session, and Automation writer Deployments may be partially quiesced",
-    "Inspect their current state before retrying",
+    "as part of deployment-owner reconciliation",
+    "keep the unresolved deployment intent in place",
     "writer quiescence fails",
     "Helm deploy fails partway through",
     "a partial deployment may have re-enabled some writers",
@@ -2713,6 +3156,21 @@ cat >"$deployment_stub_dir/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${TEST_DEPLOYMENT_SCENARIO:-}" == writer-returned ]]; then
+  if [[ "$#" == 7 && "$1" == --request-timeout=10s && "$2" == -n && "$3" == dev &&
+    "$4" == get && "$5" == hpa && "$6" == -o && "$7" == json ]]; then
+    [[ -e "${TEST_DEPLOYMENT_STATE:?}/scaled" ]]
+    printf 'late-writer-hpa-readback\n' >>"${TEST_DEPLOYMENT_LOG:?}"
+    printf '{"kind":"HorizontalPodAutoscalerList","items":[]}\n'
+    exit 0
+  elif [[ "$#" == 9 && "$1" == --request-timeout=10s && "$2" == -n && "$3" == dev &&
+    "$4" == get && "$5" == deployment && "$6" == account-service &&
+    "$7" == --ignore-not-found && "$8" == -o && "$9" == json ]]; then
+    printf 'late-account-writer-returned\n' >>"${TEST_DEPLOYMENT_LOG:?}"
+    printf '{"kind":"Deployment","metadata":{"name":"account-service","generation":2},"spec":{"replicas":1},"status":{"observedGeneration":2}}\n'
+    exit 0
+  fi
+fi
 if [[ "$1" == -n && "$3" == get && "$4" == service ]]; then
   if [[ "${TEST_DEPLOYMENT_SCENARIO:?}" == first-install ||
     "${TEST_DEPLOYMENT_SCENARIO:?}" == leftover-deployment ||
@@ -2815,13 +3273,16 @@ if [[ "$1" == -n && "$3" == get && "$4" == endpointslices.discovery.k8s.io ]]; t
   fi
   exit 0
 fi
-[[ $# -eq 5 ]]
-[[ "$1" == annotate ]]
-[[ "$2" == namespace ]]
-[[ "$3" == dev ]]
-[[ "$4" == "firemud.dev/last-dev-demo-head-sha=${TEST_EXPECTED_HEAD:?}" ]]
-[[ "$5" == --overwrite ]]
-printf 'kubectl-deployed-head=%s\n' "$4" >>"${TEST_DEPLOYMENT_LOG:?}"
+if [[ "$*" == '--request-timeout=10s get namespace dev -o json' ]]; then
+  jq -n --arg head "${TEST_EXPECTED_HEAD:?}" --arg base "${TEST_BASE_SHA:?}" '
+    {kind:"Namespace", metadata:{name:"dev", uid:"fresh-namespace", resourceVersion:"7",
+      labels:{"firemud.dev/dev-demo":"true", "firemud.dev/environment-class":"dev-demo-cluster"},
+      annotations:{"firemud.dev/requested-dev-demo-head-sha":$head,
+        "firemud.dev/pending-dev-demo-deployment":("123:2:" + $base + ":" + $head)}}}'
+  exit 0
+fi
+[[ "$*" == "--request-timeout=10s annotate namespace dev --resource-version=7 firemud.dev/last-dev-demo-head-sha=${TEST_EXPECTED_HEAD:?} firemud.dev/pending-dev-demo-bootstrap=123:2:${TEST_BASE_SHA:?}:${TEST_EXPECTED_HEAD}:dev-demo-smoke-bootstrap-123-2 firemud.dev/pending-dev-demo-deployment- --overwrite" ]]
+printf 'kubectl-deployed-head=%s\n' "$6" >>"${TEST_DEPLOYMENT_LOG:?}"
 SH
 chmod +x "$deployment_stub_dir/helm" "$deployment_stub_dir/kubectl"
 
@@ -2830,6 +3291,7 @@ run_deployment_evidence_fixture() {
   local deployment_log="$fixture_dir/deployment-${scenario}.log"
   local github_env="$fixture_dir/deployment-${scenario}.env"
   local head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  local base_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   local deploy_status
   local deploy_script="$deploy_release_step"
 
@@ -2841,6 +3303,9 @@ run_deployment_evidence_fixture() {
     : >"$deployment_state/service-closed"
   fi
   : >"$github_env"
+  local retained=false
+  [[ "$scenario" != writer-returned ]] || retained=true
+
   set +e
   (
     cd "$ROOT_DIR"
@@ -2850,6 +3315,7 @@ run_deployment_evidence_fixture() {
       TEST_DEPLOYMENT_LOG="$deployment_log" \
       TEST_DEPLOYMENT_STATE="$deployment_state" \
       TEST_DEPLOYMENT_SCENARIO="$scenario" \
+      RETAINED_ACTIVATION="$retained" \
       TEST_RENDERED_VALUES_PATH="$deployment_values_path" \
       TEST_GAME_DESIGN_INDEX=1 \
       TEST_HELM_RESULT="$scenario" \
@@ -2865,10 +3331,28 @@ run_deployment_evidence_fixture() {
         PATH="$deployment_stub_dir:$PATH" \
         RUNTIME_NAMESPACE=dev \
         HEAD_SHA="$head_sha" \
+        DEPLOYED_BASE_SHA="$base_sha" \
+        NAMESPACE_UID=fresh-namespace \
+        RETAINED_ACTIVATION=false \
+        GITHUB_RUN_ID=123 \
+        GITHUB_RUN_ATTEMPT=2 \
+        GITHUB_OUTPUT="$fixture_dir/deployment-${scenario}.output" \
         TEST_DEPLOYMENT_LOG="$deployment_log" \
         TEST_EXPECTED_HEAD="$head_sha" \
+        TEST_BASE_SHA="$base_sha" \
         bash "$record_deployed_head_step"
     )
+  fi
+
+  if [[ "$scenario" == writer-returned ]]; then
+    [[ "$deploy_status" -ne 0 ]]
+    grep -Fxq 'late-writer-hpa-readback' "$deployment_log"
+    grep -Fxq 'late-account-writer-returned' "$deployment_log"
+    if grep -Eq '^helm-start$|^kubectl-deployed-head=' "$deployment_log"; then
+      echo "a writer returned after Game Design drain and the retained rollout still started" >&2
+      exit 1
+    fi
+    return
   fi
 
   if [[ "$scenario" == failure ]]; then
@@ -2965,6 +3449,7 @@ run_deployment_evidence_fixture() {
 }
 
 run_deployment_evidence_fixture failure
+run_deployment_evidence_fixture writer-returned
 run_deployment_evidence_fixture quiescence-failure
 run_deployment_evidence_fixture first-install
 run_deployment_evidence_fixture first-install-failure

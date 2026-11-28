@@ -85,8 +85,9 @@ dispatch_script="$fixture_dir/dispatch.js"
 smoke_scope_script="$fixture_dir/runtime-smoke-scope.js"
 refresh_selector_script="$fixture_dir/runtime-refresh-selector.js"
 failed_reconcile_script="$fixture_dir/failed-runtime-reconcile.js"
+source_fence_script="$fixture_dir/publisher-source-fence.sh"
 
-python3 - "$WORKFLOW" "$RUNTIME_WORKFLOW" "$validation_script" "$publisher_script" "$runtime_script" "$resolver_script" "$dispatch_script" "$smoke_scope_script" "$refresh_selector_script" "$failed_reconcile_script" <<'PY'
+python3 - "$WORKFLOW" "$RUNTIME_WORKFLOW" "$validation_script" "$publisher_script" "$runtime_script" "$resolver_script" "$dispatch_script" "$smoke_scope_script" "$refresh_selector_script" "$failed_reconcile_script" "$source_fence_script" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -107,6 +108,12 @@ login = workflow.index("- name: Login to GHCR")
 publish = workflow.index("- name: Publish fixed PR image tags")
 if not download < validate < login < publish:
     raise SystemExit("source/artifact validation must precede registry login and publication")
+login_index = next(i for i, step in enumerate(publisher_steps) if step.get("name") == "Login to GHCR")
+source_fence = publisher_steps[login_index - 1]
+if (source_fence.get("name") != "Confirm current source attempt before registry login" or "if" in source_fence
+        or publisher_steps[login_index - 2].get("name") != "Load fixed-tag images"):
+    raise SystemExit("the final source check must be unconditional and immediately before registry login, after image load")
+Path(sys.argv[11]).write_text(source_fence["run"], encoding="utf-8")
 if "github.event.workflow_run.head_repository.full_name == github.repository" not in workflow:
     raise SystemExit("publisher must reject fork-owned source runs")
 validation_section = workflow[validate:login]
@@ -210,15 +217,16 @@ function producerFor(run, required = true) {
     steps: [{name: "Upload preview image artifact", number: 20, status: "completed", conclusion: "success",
       started_at: at(120), completed_at: at(122)}]};
 }
-function artifactFor(run) {
-  return {id: 9001, name: `pr-runtime-images-pr-merge-${sha("c")}`,
+function artifactFor(run, legacy = false) {
+  const name = `pr-runtime-images-pr-merge-${sha("c")}` + (legacy ? "" : `-attempt-${run.run_attempt}`);
+  return {id: 9000 + run.run_attempt, name,
     digest: `sha256:${"d".repeat(64)}`, expired: false,
     created_at: producerFor(run).steps[0].started_at,
     workflow_run: {id: run.id, head_sha: run.head_sha}};
 }
 async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path },
   error = false, jobs = null, nativeAttempt, jobPages = null, attemptError = false, jobError = false,
-  artifactInventory, artifactError = false,
+  artifactInventory, legacyArtifactInventory, artifactError = false,
   expectException = false, expireAfterAttempt = false, expireAfterJobs = false,
   expireAfterWorkflow = false, expireAfterRun = false, requestMillis = 0 } = {}) {
   let reads = 0, clock = 0;
@@ -272,10 +280,12 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
       return {data: {total_count: inventory.length, jobs: inventory.slice((options.page - 1) * 100, options.page * 100)}};
     },
     listWorkflowRunArtifacts: async options => {
+      const legacy = requests.some(row => row.method === "listWorkflowRunArtifacts");
       recordRequest("listWorkflowRunArtifacts", options, {...baseContext.repo, run_id: selected.id,
-        name: `pr-runtime-images-pr-merge-${sha("c")}`, per_page: 100, page: 1});
+        name: artifactFor(selected, legacy).name, per_page: 100, page: 1});
       if (artifactError) throw Error("native artifacts unavailable");
-      return {data: artifactInventory ?? {total_count: 1, artifacts: [artifactFor(nativeAttempt ?? selected)]}};
+      return {data: legacy ? legacyArtifactInventory ?? {total_count: 0, artifacts: []}
+        : artifactInventory ?? {total_count: 1, artifacts: [artifactFor(nativeAttempt ?? selected)]}};
     },
     listJobsForWorkflowRun: async () => { throw Error("run-wide jobs cannot prove an artifact producer attempt"); },
   } } };
@@ -298,8 +308,8 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
     return {reads, output, proofRequests, requests};
   }
   assert.equal(output.title, title);
-  assert.equal(output.artifact_name, `pr-runtime-images-pr-merge-${sha("c")}`);
-  assert.equal(output.artifact_id, "9001");
+  assert.equal(output.artifact_name, artifactFor(selected, Boolean(legacyArtifactInventory)).name);
+  assert.equal(output.artifact_id, String(artifactFor(selected).id));
   assert.equal(output.artifact_digest, `sha256:${"d".repeat(64)}`);
   assert.equal(JSON.parse(output.source).status, "completed");
   return {reads, output, proofRequests, requests};
@@ -464,6 +474,10 @@ for (const publishable of ["false", "", undefined]) {
   const rerunResult = await resolve({runs: [rerun], context: rerunContext, nativeAttempt: attempt2, jobs: [rerunProducer]});
   assert.deepEqual(JSON.parse(rerunResult.output.source), rerun,
     "exact valid rerun proof preserves the selected source projection and existing artifact identity");
+  assert.equal(rerunResult.output.artifact_name,
+    direct.output.artifact_name.replace(/-attempt-1$/, "-attempt-2"));
+  assert.notEqual(rerunResult.output.artifact_name, direct.output.artifact_name);
+  assert.notEqual(rerunResult.output.artifact_id, direct.output.artifact_id);
   assert.deepEqual(rerunResult.proofRequests.map(({method, attempt_number}) => [method, attempt_number]),
     [["getWorkflowRunAttempt", 2], ["listJobsForWorkflowRunAttempt", 2]]);
   assert.equal((await resolve({runs: [rerun], context: rerunContext, nativeAttempt: attempt2, jobs: [producerFor(attempt2, false)]})).output.title,
@@ -479,8 +493,14 @@ for (const publishable of ["false", "", undefined]) {
   /exactly one artifact created within the selected upload step/,
   "an attempt-1 artifact cannot qualify a fresh upload step on attempt 2");
   assert.equal((await resolve({runs: [rerun], context: rerunContext, nativeAttempt: attempt2, jobs: [rerunProducer],
-    artifactInventory: {total_count: 2, artifacts: [{...artifact, id: 9002}, artifactFor(attempt2)]}})).output.artifact_id, "9001",
-    "a prior attempt's same-name artifact does not mask the selected upload");
+    artifactInventory: {total_count: 0, artifacts: []},
+    legacyArtifactInventory: {total_count: 2, artifacts: [artifactFor(source, true), artifactFor(attempt2, true)]},
+  })).output.artifact_id, "9002", "a retained merge-only artifact still requires the selected upload's own window");
+  await rejectsResolver(resolve({runs: [rerun], context: rerunContext, nativeAttempt: attempt2, jobs: [rerunProducer],
+    artifactInventory: {total_count: 0, artifacts: []},
+    legacyArtifactInventory: {total_count: 1, artifacts: [artifactFor(source, true)]},
+  }), /exactly one artifact created within the selected upload step/,
+  "an earlier merge-only artifact cannot satisfy the new attempt");
   const rerunException = {...rerunProducer, steps: exceptionJob.steps};
   assert.deepEqual((await resolve({runs: [rerun], context: rerunContext, nativeAttempt: attempt2,
     jobs: [rerunException], expectException: true})).output, {},
@@ -526,8 +546,14 @@ for (const publishable of ["false", "", undefined]) {
   for (const change of [
     {created_at: "2026-01-08T00:00:02Z"}, {updated_at: "2026-01-07T23:59:59Z"},
   ]) await assert.rejects(resolve({nativeAttempt: {...source, ...change}}), /chronology/);
+  const {run_attempt: ignoredAttempt, ...producerFromAttemptEndpoint} = producer;
+  const namesOnlySibling = {...producerFromAttemptEndpoint, id: producer.id + 1, name: "Other exact job"};
+  for (const jobs of [[producerFromAttemptEndpoint], [producer, namesOnlySibling]]) {
+    assert.equal((await resolve({jobs})).output.title, title,
+      "the exact native attempt endpoint can omit job-level attempt metadata");
+  }
   for (const change of [
-    {id: 0}, {id: "8001"}, {run_id: 4243}, {run_attempt: 2}, {run_attempt: undefined},
+    {id: 0}, {id: "8001"}, {run_id: 4243}, {run_attempt: 2}, {run_attempt: null},
     {head_sha: sha("a")}, {head_sha: undefined}, {workflow_name: "other"},
     {name: "PR Full-Stack Smoke (runtime-required=unknown)"}, {status: "in_progress"},
     {conclusion: "skipped"}, {conclusion: "failure"}, {conclusion: "cancelled"},
@@ -602,6 +628,8 @@ for (const publishable of ["false", "", undefined]) {
   await rejectsResolver(resolve({context: requalification}), /provenance is not trusted/);
   await rejectsResolver(resolve({context: requalification, runs: [prSource],
     jobs: [{...producerFor(prSource), steps: []}]}), /actual successful Upload/);
+  await rejectsResolver(resolve({context: requalification, runs: [prSource],
+    jobs: [{...producerFor(prSource), steps: exceptionJob.steps}]}), /no publishable upload/);
   const expiredRequalification = await resolve({context: requalification, runs: [prSource],
     artifactInventory: {total_count: 1, artifacts: [{...artifactFor(prSource), expired: true}]}});
   assert.deepEqual(expiredRequalification.output, {
@@ -689,6 +717,7 @@ for (const publishable of ["false", "", undefined]) {
     .split("      - name: Summarize secure PR runtime artifact\n")[0];
   assert.ok(upload.includes("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"));
   assert.equal(upload.includes("overwrite: true"), false);
+  assert.ok(upload.includes("name: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}-attempt-${{ github.run_attempt }}"));
   fs.writeFileSync(process.argv[6], JSON.stringify({inputs, output: direct.output}));
   for (const suffix of ["refs/heads/develop", "refs/pull/42/merge", sha("b")]) {
     const suffixed = {...source, path: `${source.path}@${suffix}`};
@@ -711,7 +740,8 @@ for (const publishable of ["false", "", undefined]) {
   await rejectsResolver(resolve({runs: [pending]}), /bounded deadline/);
   await assert.rejects(resolve({error: true}), /API unavailable/);
   await rejectsResolver(resolve({context: {...baseContext, ref: "refs/heads/feature"}}), /closed default-branch source-run payload/);
-  await rejectsResolver(resolve({context: {...baseContext, payload: {...baseContext.payload, client_payload: {source_run_id: "4242", extra: true}}}}),
+  await rejectsResolver(resolve({context: {...baseContext, payload: {...baseContext.payload,
+    client_payload: {...baseContext.payload.client_payload, extra: true}}}}),
     /closed default-branch source-run payload/);
   await rejectsResolver(resolve({context: {...baseContext, payload: {...baseContext.payload, client_payload: {source_run_id: "../4242", source_run_attempt: "1"}}}}),
     /source run ID is not a positive safe integer/);
@@ -778,14 +808,15 @@ async function runReconcile({
   ambiguousPost = true, expireFirstRequest = false, initialDiscoveryUnavailable = false,
   ciRuns = [ciRun], ciNativeRuns = {}, ciJobsByRun = {}, postVisibilityRuns = null,
   postVisibilityFailures = [], preflightRefreshRuns = [], refreshNativeRuns = {}, refreshAttemptJobs = {},
-  refreshNativeAttempts = {}, sourceRun = source, sourceCallback = sourceRun,
-  postNativePrRuns = [], postNativePrSnapshots = {},
+  refreshNativeAttempts = {}, priorClaimTag = "b".repeat(40), sourceRun = source, sourceCallback = sourceRun,
+  postNativePrRuns = [], postNativePrSnapshots = {}, postNativePrJobs = {}, visibleMarkerAfter = 0,
 } = {}) {
   let now = Date.parse("2026-01-08T00:00:00Z");
   let expire = expireFirstRequest;
   let failInitialDiscovery = initialDiscoveryUnavailable;
   let visibleRun = null;
   let postAttempts = 0;
+  let visibleMarkerReads = 0;
   const requests = [];
   const inventoryRequests = [];
   const nativeJobRunIds = [];
@@ -867,13 +898,17 @@ async function runReconcile({
             if (response instanceof Error) throw response;
             return {data: response};
           }
+          const posted = visibleRun && (postVisibilityRuns ?? [visibleRun]).find(run => run?.id === options.run_id);
+          if (posted) return {data: posted};
           return {data: ciNativeRuns[options.run_id] ?? ciRun};
         },
         getWorkflowRunAttempt: async options => {
           const {run_id, attempt_number} = options;
           record("actions.getWorkflowRunAttempt", options, {owner, repo, run_id, attempt_number});
-          const run = preflightRefreshRuns.find(run => run.id === run_id);
-          assert(run, "native attempt proof must address an inventoried typed refresh");
+          const selected = postNativePrRuns.find(run => run.id === run_id);
+          const run = preflightRefreshRuns.find(run => run.id === run_id) ??
+            (selected && (postNativePrSnapshots[run_id] ?? selected));
+          assert(run, "native attempt proof must address an inventoried producer");
           assert.equal(attempt_number, run.run_attempt, "native attempt proof must retain the selected attempt");
           const attempt = Object.hasOwn(refreshNativeAttempts, run_id) ? refreshNativeAttempts[run_id] : run;
           if (attempt instanceof Error) throw attempt;
@@ -888,7 +923,31 @@ async function runReconcile({
           if (refresh) {
             assert.equal(attempt_number, refresh.run_attempt);
             assert.equal(page, 1);
-            return {data: refreshAttemptJobs[run_id] ?? {total_count: 0, jobs: []}};
+            const claimStep = {
+              name: `Runtime refresh claim generation 1 attempt ${attempt_number} tag ${priorClaimTag}`,
+              status: "completed", conclusion: "success",
+            };
+            const claimJob = {id: 20000 + run_id, run_id, run_attempt: attempt_number, head_sha: refresh.head_sha,
+              name: "Derive Runtime Image Metadata", status: "completed", conclusion: "success", steps: [claimStep]};
+            const canSuppress = refresh.status !== "completed" || !["cancelled", "timed_out", "failure"].includes(refresh.conclusion);
+            return {data: refreshAttemptJobs[run_id] ??
+              (canSuppress ? {total_count: 1, jobs: [claimJob]} : {total_count: 0, jobs: []})};
+          }
+          if (postNativePrRuns.some(run => run.id === run_id)) {
+            assert.equal(page, 1);
+            const jobs = postNativePrJobs[run_id] ?? [];
+            return {data: {total_count: jobs.length, jobs}};
+          }
+          const posted = visibleRun && (postVisibilityRuns ?? [visibleRun]).find(run => run?.id === run_id);
+          if (posted) {
+            assert.equal(attempt_number, posted.run_attempt);
+            if (visibleMarkerReads++ < visibleMarkerAfter) return {data: {total_count: 0, jobs: []}};
+            return {data: {total_count: 1, jobs: [{
+              id: 20000 + run_id, run_id, run_attempt: attempt_number, head_sha: posted.head_sha,
+              name: "Derive Runtime Image Metadata", status: "completed", conclusion: "success",
+              steps: [{name: `Runtime refresh claim generation 1 attempt ${attempt_number} tag ${"b".repeat(40)}`,
+                status: "completed", conclusion: "success"}],
+            }]}};
           }
           assert.equal(attempt_number, (ciNativeRuns[run_id] ?? ciRun).run_attempt);
           assert(Number.isInteger(page) && page > 0);
@@ -942,6 +1001,12 @@ async function runReconcile({
       },
       git: {
         getRef: async options => {
+          if (options.ref.startsWith("tags/")) {
+            const baseRefHash = require("node:crypto").createHash("sha256").update("develop").digest("hex");
+            const ref = `tags/firemud-runtime-refresh-intent/v1/pr-42/${merge}/${baseRefHash}/g1`;
+            record("git.getRef", options, {owner, repo, ref});
+            return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: "b".repeat(40)}}};
+          }
           record("git.getRef", options, {owner, repo, ref: "heads/develop"});
           return {data: {ref: "refs/heads/develop", object: {sha: base}}};
         },
@@ -992,7 +1057,7 @@ async function runReconcile({
   }
   assert.deepEqual(mockFailures, [], "mock contract assertion failures never count as production refusals");
   return {failure, now, requests, signals, inventoryRequests, nativeJobRunIds, nativeRefreshRunIds,
-    dispatchRequests, postAttempts, warnings, infos};
+    dispatchRequests, postAttempts, visibleMarkerReads, warnings, infos};
 }
 
 (async () => {
@@ -1007,6 +1072,13 @@ async function runReconcile({
     message.includes("separate from admission")));
   assert(uncertainPost.requests.some(({name}) => name === "actions.listWorkflowRuns"),
     "the one-shot handoff must be followed by source-derived visibility observation");
+  const lateMarker = await runReconcile({visibleMarkerAfter: 1});
+  assert.equal(lateMarker.failure, null);
+  assert.equal(lateMarker.postAttempts, 1);
+  assert.equal(lateMarker.visibleMarkerReads, 2);
+  const markerUnavailable = await runReconcile({visibleMarkerAfter: Infinity});
+  assert(markerUnavailable.failure, "a receiver without exact claim proof cannot complete visibility");
+  assert.equal(markerUnavailable.postAttempts, 1);
   const postVisibilityFloor = "2026-01-08T00:00:00.000Z..*";
   const assertExactPostVisibilityFilter = result => {
     const observationReads = result.inventoryRequests.filter(request =>
@@ -1046,7 +1118,8 @@ async function runReconcile({
     ciJobsByRun: {[ciRun.id]: [...Array.from({length: 100}, (_, i) => ({id: 500 + i, name: "Sibling"})), gate]},
   });
   assert.equal(pagedJobs.failure, null);
-  const jobPages = pagedJobs.requests.filter(row => row.name === "actions.listJobsForWorkflowRunAttempt");
+  const jobPages = pagedJobs.requests.filter(row =>
+    row.name === "actions.listJobsForWorkflowRunAttempt" && row.options.run_id === ciRun.id);
   assert.deepEqual(jobPages.map(row => row.options.page), [1, 2, 1, 2]);
   assert.equal(new Set(jobPages.map(row => row.signal)).size, jobPages.length);
   assert.equal(pagedJobs.postAttempts, 1);
@@ -1101,6 +1174,29 @@ async function runReconcile({
     assert.equal(noReuse.postAttempts, 1);
     assert(!noReuse.infos.some(message => message.includes("native PR producer is reusable")));
   }
+  const readyNative = {...liveNative, status: "completed", conclusion: "success",
+    run_started_at: "2026-01-08T00:00:00.100Z", updated_at: "2026-01-08T00:00:00.900Z"};
+  const readyJob = {
+    id: 9003, run_id: readyNative.id, run_attempt: readyNative.run_attempt, head_sha: head,
+    workflow_name: "Build Runtime Images", name: "PR Full-Stack Smoke (runtime-required=true)",
+    status: "completed", conclusion: "success", started_at: "2026-01-08T00:00:00.200Z",
+    completed_at: "2026-01-08T00:00:00.800Z",
+    steps: [
+      ...["Run credential-free full-stack smoke", "Stop smoke stack",
+        "Require successful runtime smoke and authenticated cleanup"].map(name =>
+          ({name, status: "completed", conclusion: "success"})),
+      {name: "Known canonical transition PLAY failure with successful authenticated cleanup",
+        status: "completed", conclusion: "skipped"},
+    ],
+  };
+  for (const origin of [liveNative, readyNative]) {
+    const proven = await runReconcile({postVisibilityRuns: [], postNativePrRuns: [origin],
+      postNativePrSnapshots: {[readyNative.id]: readyNative}, postNativePrJobs: {[readyNative.id]: [readyJob]}});
+    assert.equal(proven.failure, null);
+    assert(proven.infos.some(message => message.includes("newer exact successful native PR producer is reusable")));
+  }
+  const unproved = await runReconcile({postVisibilityRuns: [], postNativePrRuns: [readyNative]});
+  assert.match(unproved.failure?.message, /visibility is unknown/, "success conclusion alone cannot supply visibility");
   for (const conclusion of ["cancelled", "timed_out"]) {
     for (const ambiguousPost of [false, true]) {
       const unusable = {...typedRefresh, conclusion, run_attempt: 2};
@@ -1167,8 +1263,14 @@ async function runReconcile({
     const held = await runReconcile({preflightRefreshRuns: [{...typedRefresh, ...change}]});
     assert.equal(held.failure, null);
     assert.equal(held.postAttempts, 0, "all other exact typed results continue suppressing recovery");
-    assert.deepEqual(held.nativeRefreshRunIds, [], "only cancelled/timed_out results enter native verification");
+    assert.deepEqual(held.nativeRefreshRunIds, [typedRefresh.id],
+      "same-base reusable runs also require current native attempt proof");
   }
+  const previousBase = await runReconcile({preflightRefreshRuns: [{...typedRefresh, status: "queued", conclusion: null}],
+    priorClaimTag: "e".repeat(40)});
+  assert.equal(previousBase.failure, null);
+  assert.equal(previousBase.postAttempts, 1,
+    "a same-tip older base claim cannot suppress an admission request for the current ref");
   const legacyFailedPlay = {...typedRefresh, id: typedRefresh.id + 1, conclusion: "failure",
     created_at: "2026-01-05T23:59:59Z", run_started_at: "2026-01-06T00:00:00Z", updated_at: "2026-01-06T00:03:00Z"};
   const marker = {name: "Known canonical transition PLAY failure with successful authenticated cleanup", status: "completed",
@@ -1202,6 +1304,17 @@ async function runReconcile({
   assert.equal(reversed.postAttempts, 0, "a failed run cannot execute before it was created");
   assert(reversed.warnings.some(message => /explicit investigation, not automatic replay/.test(message)));
   const rerunAttempt = {...legacyFailedPlay, run_started_at: "2026-01-06T01:00:00Z", updated_at: "2026-01-06T01:03:00Z"};
+  const failedRerun = {...legacyFailedPlay, run_attempt: 2};
+  const failedRerunJob = {...failedJob, run_attempt: 2, started_at: "2026-01-06T01:00:01Z",
+    completed_at: "2026-01-06T01:02:00Z", steps: [{...marker, started_at: null, completed_at: null}]};
+  for (const [seconds, expectedPosts] of [[1, 1], [2, 0]]) {
+    const result = await runReconcile({preflightRefreshRuns: [failedRerun],
+      refreshNativeAttempts: {[failedRerun.id]: {...rerunAttempt, run_attempt: 2,
+        created_at: `2026-01-06T01:00:0${seconds}Z`}},
+      refreshAttemptJobs: {[failedRerun.id]: {total_count: 1, jobs: [failedRerunJob]}}});
+    assert.equal(result.failure, null);
+    assert.equal(result.postAttempts, expectedPosts, "only the bounded rerun timestamp skew is supported");
+  }
   for (const attempt of [rerunAttempt, {...legacyFailedPlay, run_attempt: 2},
     {...legacyFailedPlay, created_at: "2026-01-06T00:01:00Z"},
     {...legacyFailedPlay, created_at: "2026-01-05T23:59:58Z"},
@@ -1249,7 +1362,13 @@ async function runReconcile({
   const equivalentCi = await runReconcile({ciNativeRuns: {[ciRun.id]: {...ciRun, path: `${ciPath}@refs/pull/42/merge`}}});
   assert.equal(equivalentCi.failure, null);
   assert.equal(equivalentCi.postAttempts, 1, "exact native CI merge paths can differ from their bare inventory projection");
-  const legacyFailureHold = await runReconcile({preflightRefreshRuns: [typedRefresh, legacyFailedPlay]});
+  const legacyFailureHold = await runReconcile({preflightRefreshRuns: [typedRefresh, legacyFailedPlay],
+    refreshAttemptJobs: {[legacyFailedPlay.id]: {total_count: 1, jobs: [
+      {...failedJob, steps: [{...marker, conclusion: "success"}]},
+    ]}}});
+  assert(legacyFailureHold.requests.some(({name, options}) => name === "actions.listJobsForWorkflowRunAttempt" &&
+    options.run_id === legacyFailedPlay.id && options.attempt_number === legacyFailedPlay.run_attempt),
+  "the combined hold must inspect the legacy diagnostic's exact attempt jobs");
   assert.equal(legacyFailureHold.failure, null);
   assert.equal(legacyFailureHold.postAttempts, 0,
     "a legacy failed PLAY typed refresh retains its hold even alongside a verified cancelled result");
@@ -1769,7 +1888,21 @@ path.write_text(json.dumps(payload), encoding="utf-8")
 PY
 }
 
+run_source_fence() {
+  PATH="$fake_bin:$PATH" FIXTURE_DIR="$fixture_dir" \
+    CURRENT_REPOSITORY="$repository" SOURCE_RUN_ID="$source_run_id" \
+    SOURCE_RUN_ATTEMPT=1 SOURCE_WORKFLOW_ID="$workflow_id" bash "$source_fence_script"
+}
+
 run_validation
+run_source_fence
+set_source_run_attempt 2
+if run_source_fence >"$fixture_dir/fence-output" 2>"$fixture_dir/fence-error"; then
+  echo "publisher accepted a new source attempt after artifact validation" >&2
+  exit 1
+fi
+grep -Fq 'Could not confirm the selected current successful source attempt' "$fixture_dir/fence-error"
+set_source_run_attempt 1
 run_validation pull_request feature/ci "$head_sha" pr-runtime-image-requalification
 if SOURCE_RUN_ATTEMPT=2 run_validation >/dev/null 2>"$fixture_dir/attempt-error"; then
   echo "publisher accepted an artifact after the resolved source attempt changed" >&2
@@ -1782,7 +1915,10 @@ if run_validation >/dev/null 2>"$fixture_dir/newer-attempt-error"; then
   exit 1
 fi
 grep -Fq 'source workflow attempt changed before artifact validation' "$fixture_dir/newer-attempt-error"
+rerun_artifact_dir="${artifact_dir%-attempt-1}-attempt-2"
+mv "$artifact_dir" "$rerun_artifact_dir"
 SOURCE_RUN_ATTEMPT=2 run_validation
+mv "$rerun_artifact_dir" "$artifact_dir"
 set_source_run_attempt 1
 if run_validation pull_request feature/ci "$head_sha" repository_dispatch 2>"$fixture_dir/typed-source-error"; then
   echo "typed publication accepted a pull-request producer" >&2
@@ -2310,5 +2446,176 @@ if [[ -e "$fixture_dir/runtime-registry-marker" ]]; then
   echo "runtime publisher published after an unknown registry preflight failure" >&2
   exit 1
 fi
+
+waiter_bin="$fixture_dir/waiter-bin"
+mkdir "$waiter_bin"
+cat >"$fixture_dir/waiter-clock.sh" <<'EOF'
+# Hold the test clock across all proof reads and advance at the poll boundary.
+unset SECONDS
+SECONDS=0
+sleep() { SECONDS=$((SECONDS + 30)); }
+EOF
+jq -n --arg repo "$repository" --arg title "$source_title" --arg sha "$head_sha" '
+  {id:4242, workflow_id:777, event:"pull_request", display_title:$title, head_sha:$sha,
+   created_at:"2025-01-01T00:00:00Z", html_url:"https://example.test/runs/4242",
+   status:"completed", conclusion:"success", run_attempt:1,
+   repository:{full_name:$repo}, head_repository:{full_name:$repo}}
+' >"$fixture_dir/waiter-source.json"
+jq -n --arg title "Publish PR Runtime Images $source_title source-run-4242 attempt-1" '
+  {total_count:2, workflow_runs:[
+    (6001,6002) | {id:., event:"workflow_run", display_title:$title, created_at:"2025-01-01T00:00:01Z"}
+  ]}
+' >"$fixture_dir/waiter-publishers.json"
+cat >"$waiter_bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${@: -1}" in
+  */actions/workflows/runtime-images.yml/runs\?*)
+    if [[ "$WAIT_SCENARIO" == superseded && -e "$WAIT_FIXTURE_DIR/waiter-native-read" ]]; then
+      jq '{workflow_runs:[. + {run_attempt:2, conclusion:"failure"}]}' "$WAIT_FIXTURE_DIR/waiter-source.json"
+    else
+      jq '{workflow_runs:[.]}' "$WAIT_FIXTURE_DIR/waiter-source.json"
+    fi
+    ;;
+  */actions/workflows/publish-pr-runtime-images.yml/runs\?event=workflow_run\&*)
+    cat "$WAIT_FIXTURE_DIR/waiter-publishers.json"
+    ;;
+  */actions/workflows/publish-pr-runtime-images.yml/runs\?event=repository_dispatch\&*)
+    printf '%s\n' '{"total_count":0,"workflow_runs":[]}'
+    ;;
+  */actions/runs/4242)
+    touch "$WAIT_FIXTURE_DIR/waiter-native-read"
+    if [[ "$WAIT_SCENARIO" == superseded ]]; then
+      jq '.run_attempt = 2' "$WAIT_FIXTURE_DIR/waiter-source.json"
+    else
+      cat "$WAIT_FIXTURE_DIR/waiter-source.json"
+    fi
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod +x "$waiter_bin/gh"
+for scenario in stable superseded; do
+  rm -f "$fixture_dir/waiter-native-read"
+  waiter_status=0
+  PATH="$waiter_bin:$PATH" GH_TOKEN='test-token' GITHUB_REPOSITORY="$repository" \
+    BASH_ENV="$fixture_dir/waiter-clock.sh" WAIT_FIXTURE_DIR="$fixture_dir" WAIT_SCENARIO="$scenario" \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=90 \
+    HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0.1 bash "$ROOT_DIR/dev-tools/hosted/shared/wait-for-runtime-images.sh" \
+      "$merge_sha" "$base_sha" "$head_sha" >"$fixture_dir/waiter-output" 2>&1 || waiter_status=$?
+  if [[ "$waiter_status" != 1 || ! -e "$fixture_dir/waiter-native-read" ]]; then
+    echo "waiter did not verify the $scenario runtime producer with the fixture clock" >&2
+    cat "$fixture_dir/waiter-output" >&2
+    exit 1
+  fi
+  if [[ "$scenario" == superseded ]]; then
+    grep -Fq 'advanced from attempt 1 to 2' "$fixture_dir/waiter-output"
+    grep -Fq 'completed with failure' "$fixture_dir/waiter-output"
+  else
+    grep -Fq 'Publisher coverage unavailable at the wait deadline' "$fixture_dir/waiter-output"
+  fi
+done
+
+requalification_title='Publish PR Runtime Images requalification source-run-4242 attempt-1'
+retained_digest="sha256:$(printf 'd%.0s' {1..64})"
+python3 - "$fixture_dir" "$requalification_title" "$retained_digest" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+fixture = Path(sys.argv[1])
+requalification_title, digest = sys.argv[2:]
+source = json.loads((fixture / "waiter-source.json").read_text())
+title = f"Publish PR Runtime Images {source['display_title']} source-run-4242 attempt-1"
+common = dict(source, path=".github/workflows/publish-pr-runtime-images.yml", workflow_id=778,
+              name="Publish PR Runtime Images", head_branch="develop")
+original = dict(common, id=6001, event="workflow_run", display_title=title, created_at="2025-01-01T00:00:01Z")
+failures = [dict(common, id=run_id, event="repository_dispatch", conclusion="failure",
+                 display_title=requalification_title, created_at=f"2025-01-01T00:00:0{second}Z")
+            for run_id, second in [(6002, 2), (6003, 3)]]
+
+def store(name, data):
+    (fixture / f"waiter-{name}.json").write_text(json.dumps(data))
+
+def step(name, number, conclusion="success", **other):
+    return dict(name=name, number=number, status="completed", conclusion=conclusion, **other)
+
+def job(run, job_id, name, conclusion, steps):
+    return dict(id=job_id, run_id=run["id"], run_attempt=1, head_sha=run["head_sha"],
+                name=name, conclusion=conclusion, status="completed", steps=steps)
+
+def jobs(run, *entries):
+    store(f"jobs-{run['id']}", dict(total_count=len(entries), jobs=entries))
+
+for event, runs in [("workflow_run", [original]), ("repository_dispatch", failures)]:
+    store(event, dict(total_count=len(runs), workflow_runs=runs))
+    for run in runs:
+        store(f"attempt-{run['id']}", run)
+publish = "Publish Fixed PR Merge Image Tags"
+tag_step = "Publish fixed PR image tags"
+jobs(original, job(original, 1, publish, "success", [
+    step("Download successful PR image artifacts", 1),
+    step("Validate exact PR source and artifact before registry login", 2),
+    step(tag_step, 3),
+    step(f"PR runtime publication receipt v1 source-4242-1 publisher-6001-1 artifact-88 {digest}", 4),
+]))
+early_expiry, skipped_tags = failures
+jobs(early_expiry, job(early_expiry, 2, publish, "skipped", []),
+     job(early_expiry, 3, "Resolve Exact Runtime Publication Source", "failure", [
+         step("Resolve successful exact source run", 1),
+         step(f"Exact runtime artifact expired source-4242-1 artifact-88 {digest}", 2, "failure"),
+     ]))
+jobs(skipped_tags, dict(job(skipped_tags, 4, publish, "failure", [
+    step("Validate exact PR source and artifact before registry login", 1, "failure",
+         started_at="2025-01-01T00:00:04Z", completed_at="2025-01-01T00:00:05Z"),
+    step("Login to GHCR", 2, "skipped",
+         started_at="2025-01-01T00:00:05Z", completed_at="2025-01-01T00:00:05Z"),
+    step(tag_step, 3, "skipped",
+         started_at="2025-01-01T00:00:05Z", completed_at="2025-01-01T00:00:05Z"),
+]), started_at="2025-01-01T00:00:03Z", completed_at="2025-01-01T00:00:06Z"))
+PY
+cat >"$waiter_bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${@: -1}" in
+  */actions/workflows/runtime-images.yml/runs\?*) jq '{workflow_runs:[.]}' "$WAIT_FIXTURE_DIR/waiter-source.json" ;;
+  */actions/workflows/publish-pr-runtime-images.yml/runs\?event=workflow_run\&*) cat "$WAIT_FIXTURE_DIR/waiter-workflow_run.json" ;;
+  */actions/workflows/publish-pr-runtime-images.yml/runs\?event=repository_dispatch\&*) cat "$WAIT_FIXTURE_DIR/waiter-repository_dispatch.json" ;;
+  */actions/runs/4242) cat "$WAIT_FIXTURE_DIR/waiter-source.json" ;;
+  */actions/runs/*/attempts/1/jobs\?*)
+    if [[ "$WAIT_SCENARIO" == unsafe && "$2" == */runs/6003/* ]]; then
+      jq '.jobs[0].steps[2].started_at = "2025-01-01T00:00:04Z"' "$WAIT_FIXTURE_DIR/waiter-jobs-6003.json"
+    else
+      run="${2#*/runs/}"
+      cat "$WAIT_FIXTURE_DIR/waiter-jobs-${run%%/*}.json"
+    fi
+    ;;
+  */actions/runs/*/attempts/1)
+    run="${2#*/runs/}"
+    cat "$WAIT_FIXTURE_DIR/waiter-attempt-${run%%/*}.json"
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+for scenario in retained unsafe; do
+  waiter_status=0
+  PATH="$waiter_bin:$PATH" GH_TOKEN='test-token' GITHUB_REPOSITORY="$repository" \
+    BASH_ENV="$fixture_dir/waiter-clock.sh" WAIT_FIXTURE_DIR="$fixture_dir" WAIT_SCENARIO="$scenario" \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=90 bash "$ROOT_DIR/dev-tools/hosted/shared/wait-for-runtime-images.sh" \
+      "$merge_sha" "$base_sha" "$head_sha" >"$fixture_dir/waiter-output" 2>&1 || waiter_status=$?
+  if [[ "$scenario" == retained ]]; then
+    if [[ "$waiter_status" != 0 ]] ||
+        ! grep -Fq "using source artifact 88 ($retained_digest)" "$fixture_dir/waiter-output"; then
+      cat "$fixture_dir/waiter-output" >&2
+      exit 1
+    fi
+  else
+    if [[ "$waiter_status" != 1 ]] ||
+        ! grep -Fq 'failed requalification has no proof it skipped fixed-tag checks' "$fixture_dir/waiter-output"; then
+      cat "$fixture_dir/waiter-output" >&2
+      exit 1
+    fi
+  fi
+done
 
 echo 'PR runtime image publication contract checks passed (live GitHub and registry operations are not run)'
