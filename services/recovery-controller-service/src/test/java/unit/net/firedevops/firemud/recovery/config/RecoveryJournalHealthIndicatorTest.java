@@ -20,6 +20,9 @@ import org.springframework.boot.health.contributor.Status;
 
 @ResourceLock("postgresql-driver-protocol-logger")
 class RecoveryJournalHealthIndicatorTest {
+  private static final Logger DRIVER_LOGGER =
+      Logger.getLogger("org.postgresql.core.v3.QueryExecutorImpl");
+
   @Test
   void onlySuccessfulStartupValidationQualifiesReadiness() {
     var gate = new RecoveryJournalHealthIndicator();
@@ -30,20 +33,19 @@ class RecoveryJournalHealthIndicatorTest {
           assertThat(gate.health().getStatus()).isEqualTo(Status.DOWN);
           return validation(true, 1);
         });
-    Logger driver = Logger.getLogger("org.postgresql.core.v3.QueryExecutorImpl");
-    Level priorLevel = driver.getLevel();
+    Level priorLevel = DRIVER_LOGGER.getLevel();
     try {
-      driver.setLevel(Level.INFO);
+      DRIVER_LOGGER.setLevel(Level.INFO);
       assertThat(gate.health().getStatus()).isEqualTo(Status.DOWN);
       strategy.migrate(flyway);
       var sequence = inOrder(flyway);
       sequence.verify(flyway).migrate();
       sequence.verify(flyway).validateWithResult();
       assertThat(gate.health().getStatus()).isEqualTo(Status.UP);
-      driver.setLevel(Level.FINEST);
+      DRIVER_LOGGER.setLevel(Level.FINEST);
       assertThat(gate.health().getStatus()).isEqualTo(Status.DOWN);
     } finally {
-      driver.setLevel(priorLevel);
+      DRIVER_LOGGER.setLevel(priorLevel);
     }
   }
 
