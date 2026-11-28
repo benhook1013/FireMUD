@@ -477,6 +477,35 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"csvlog", "jsonlog"})
+  void credentialWritesRequireTextOnlyLogging(String destination) throws Exception {
+    dsl.execute("ALTER SYSTEM SET log_destination TO 'stderr, " + destination + "'");
+    try {
+      awaitLogDestination("stderr, " + destination);
+      Scope scope = scope();
+      assertThatThrownBy(() -> journal.create(scope, UUID.randomUUID()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Recovery journal requires redacted PostgreSQL logs");
+      assertThat(journal.find(scope.operationId())).isEmpty();
+    } finally {
+      dsl.execute("ALTER SYSTEM RESET log_destination");
+      awaitLogDestination("stderr");
+    }
+  }
+
+  private static void awaitLogDestination(String expected) throws InterruptedException {
+    dsl.execute("SELECT pg_reload_conf()");
+    long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+    while (System.nanoTime() < deadline) {
+      if (expected.equals(dsl.fetchSingle("SHOW log_destination").get(0, String.class))) {
+        return;
+      }
+      Thread.sleep(25);
+    }
+    assertThat(dsl.fetchSingle("SHOW log_destination").get(0, String.class)).isEqualTo(expected);
+  }
+
   @Test
   @ResourceLock("packaged-recovery-control-fixture-database")
   void packagedApplicationMigratesAndPersistsThroughTheInjectedJournal() throws Exception {
@@ -5402,6 +5431,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     "retained-preparation,on",
     "legacy-floor,on",
     "closure-only,on",
+    "closure-retained-preparation,on",
     "rejection-after-closure,on"
   })
   void handoffRetryRefreshesPreparationAcrossDefinitiveOutcomes(
@@ -5434,7 +5464,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     OutboxEntry original =
         journal.claimEffect(operationId, handoffId, UUID.randomUUID(), () -> base.plusSeconds(7));
 
-    boolean closureOnly = "closure-only".equals(scenario);
+    boolean closureWithRetainedPreparation = "closure-retained-preparation".equals(scenario);
+    boolean closureOnly = "closure-only".equals(scenario) || closureWithRetainedPreparation;
     boolean retainedPreparation = "retained-preparation".equals(scenario);
     boolean preciseFloor = closureOnly || retainedPreparation;
     Instant floor;
@@ -5492,9 +5523,38 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               "durable-handoff-closure",
               base.plusSeconds(9).plusNanos(900));
       Instant closureRecordedAt = base.plusSeconds(9).plusMillis(500).plusNanos(900);
+      Instant retainedPreparationAt = base.plusSeconds(10).plusNanos(400);
+      if (closureWithRetainedPreparation) {
+        var retained =
+            readbackFor(
+                preparation,
+                preparation.lastAttemptId(),
+                EffectReadbackState.PREPARED_FENCED,
+                "retained-before-closure",
+                retainedPreparationAt);
+        journal.recordEffectReadback(preparation, retained, retainedPreparationAt);
+      }
       journal.recordEffectReadback(original, closure, closureRecordedAt);
-      assertThat(storedClosure(original)).contains(tupleCodec.digest(closure));
-      floor = closureRecordedAt.truncatedTo(ChronoUnit.MICROS);
+      String retainedClosure = storedClosure(original);
+      assertThat(retainedClosure).contains(tupleCodec.digest(closure));
+      floor =
+          (closureWithRetainedPreparation ? retainedPreparationAt : closureRecordedAt)
+              .truncatedTo(ChronoUnit.MICROS);
+      var closureTimes =
+          dsl.fetchSingle(
+              """
+              SELECT recorded_at, preparation_refresh_after
+              FROM recovery_control.initial_gameplay_release_attempt_closure
+              WHERE outbox_id = ? AND attempt_id = ?
+              """,
+              original.outboxId(),
+              original.lastAttemptId());
+      assertThat(closureTimes.get("recorded_at", OffsetDateTime.class).toInstant())
+          .isEqualTo(closureRecordedAt.truncatedTo(ChronoUnit.MICROS));
+      assertThat(closureTimes.get("preparation_refresh_after", OffsetDateTime.class).toInstant())
+          .isEqualTo(floor);
+      journal.recordEffectReadback(original, closure, base.plusSeconds(11));
+      assertThat(storedClosure(original)).isEqualTo(retainedClosure);
       if ("rejection-after-closure".equals(scenario)) {
         assertThat(
                 journal.recordRetryableEffectForDispatch(
@@ -5594,14 +5654,16 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               """
               INSERT INTO recovery_control.initial_gameplay_release_attempt_closure
                   (outbox_id, attempt_id, attempt_ordinal, readback_payload, readback_digest,
-                   dispatched_at, recorded_at)
-              VALUES (?, ?, 1, CAST(? AS jsonb), ?, CAST(? AS timestamptz), CAST(? AS timestamptz))
+                   dispatched_at, recorded_at, preparation_refresh_after)
+              VALUES (?, ?, 1, CAST(? AS jsonb), ?, CAST(? AS timestamptz), CAST(? AS timestamptz),
+                      CAST(? AS timestamptz))
               """,
               pending.outboxId(),
               receipt,
               "{}",
               "0".repeat(64),
               base.plusSeconds(3).atOffset(ZoneOffset.UTC),
+              base.plusSeconds(4).atOffset(ZoneOffset.UTC),
               base.plusSeconds(4).atOffset(ZoneOffset.UTC));
       case "rejection" ->
           dsl.execute(

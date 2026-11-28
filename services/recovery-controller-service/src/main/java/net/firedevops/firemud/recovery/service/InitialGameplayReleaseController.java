@@ -183,9 +183,18 @@ public final class InitialGameplayReleaseController {
       return requireOperation(operation.scope().operationId());
     }
     if (applyResult.status() == ApplyStatus.RETRYABLE_NO_EFFECT) {
-      // An exact, durably closed prior dispatch can be superseded while the apply call was pending.
-      journal.recordRetryableEffectForDispatch(
-          dispatched, RetrySource.OWNER_REJECTED, applyResult.outcomeCode(), clock.instant());
+      Instant receivedAt = clock.instant();
+      if (applyResult.rejectedAt().isAfter(receivedAt)) {
+        journal.recordAmbiguousEffectForDispatch(
+            dispatched, "OWNER_REJECTION_TIME_UNVERIFIED", receivedAt);
+      } else {
+        // A durably closed prior dispatch can be superseded while the apply call was pending.
+        journal.recordRetryableEffectForDispatch(
+            dispatched,
+            RetrySource.OWNER_REJECTED,
+            applyResult.outcomeCode(),
+            applyResult.rejectedAt());
+      }
       return requireOperation(operation.scope().operationId());
     }
     if (applyResult.status() == ApplyStatus.AMBIGUOUS) {

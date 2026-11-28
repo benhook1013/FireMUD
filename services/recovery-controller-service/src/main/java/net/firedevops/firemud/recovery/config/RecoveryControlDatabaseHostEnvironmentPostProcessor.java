@@ -11,6 +11,8 @@ import org.springframework.boot.EnvironmentPostProcessor;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.bind.PlaceholdersResolver;
+import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
 import org.springframework.core.Ordered;
@@ -23,6 +25,7 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
     implements EnvironmentPostProcessor, Ordered {
   public static final String HOST_PROPERTY = "FIREMUD_RECOVERY_CONTROL_DB_HOST";
   static final String PORT_PROPERTY = "FIREMUD_RECOVERY_CONTROL_DB_PORT";
+  private static final String PASSWORD_PROPERTY = "FIREMUD_RECOVERY_CONTROL_DB_PASSWORD";
 
   @Override
   public void postProcessEnvironment(
@@ -81,11 +84,13 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
       }
       requireMatchingOverride(binder, "spring.datasource.hikari.jdbc-url", url);
       String user = environment.getProperty("FIREMUD_RECOVERY_CONTROL_DB_USER");
-      String password = environment.getProperty("FIREMUD_RECOVERY_CONTROL_DB_PASSWORD");
       requireMatchingOverride(binder, "spring.datasource.username", user);
-      requireMatchingOverride(binder, "spring.datasource.password", password);
       requireMatchingOverride(binder, "spring.datasource.hikari.username", user);
-      requireMatchingOverride(binder, "spring.datasource.hikari.password", password);
+      String password = databasePassword(environment);
+      var literalBinder =
+          new Binder(ConfigurationPropertySources.get(environment), PlaceholdersResolver.NONE);
+      requireMatchingOverride(literalBinder, "spring.datasource.password", password);
+      requireMatchingOverride(literalBinder, "spring.datasource.hikari.password", password);
       requireMatchingOverride(
           binder, "spring.datasource.type", "com.zaxxer.hikari.HikariDataSource");
       requireAbsent(binder, "spring.datasource.jndi-name");
@@ -118,6 +123,19 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
           "Recovery database overrides must retain the dedicated datasource and shared Flyway"
               + " connection");
     }
+  }
+
+  static String databasePassword(ConfigurableEnvironment environment) {
+    for (var propertySource : environment.getPropertySources()) {
+      Object value = propertySource.getProperty(PASSWORD_PROPERTY);
+      if (value instanceof String password) {
+        return password;
+      }
+      if (value != null) {
+        break;
+      }
+    }
+    throw new SafeOverrideException(PASSWORD_PROPERTY + " must be set as a string");
   }
 
   private static void requireMigrationExecution(Binder binder) {

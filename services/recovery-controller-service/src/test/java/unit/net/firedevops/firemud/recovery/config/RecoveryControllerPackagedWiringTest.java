@@ -2,6 +2,7 @@ package net.firedevops.firemud.recovery.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.zaxxer.hikari.HikariDataSource;
 import javax.sql.DataSource;
 import net.firedevops.firemud.common.config.DatabaseAutoConfiguration;
 import net.firedevops.firemud.recovery.RecoveryControllerServiceApplication;
@@ -16,7 +17,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
-import org.springframework.beans.BeanWrapperImpl;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.condition.ConditionEvaluationReport;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -47,6 +47,7 @@ class RecoveryControllerPackagedWiringTest {
 
   @Test
   void packagedApplicationDiscoversDeniedOwnerAndIsolatedJournalWithoutRedis() {
+    String password = "fixture${recovery.password-region}tail";
     var environment = new StandardEnvironment();
     // Isolate datasource settings before Boot runs the packaged environment guard.
     var propertySources = environment.getPropertySources();
@@ -61,7 +62,9 @@ class RecoveryControllerPackagedWiringTest {
                 "--FIREMUD_RECOVERY_CONTROL_DB_HOST=recovery-control.invalid",
                 "--FIREMUD_RECOVERY_CONTROL_DB_PORT=5432",
                 "--FIREMUD_RECOVERY_CONTROL_DB_USER=recovery",
-                "--FIREMUD_RECOVERY_CONTROL_DB_PASSWORD=test-only",
+                "--FIREMUD_RECOVERY_CONTROL_DB_PASSWORD=" + password,
+                "--spring.datasource.hikari.password=" + password,
+                "--recovery.password-region=west",
                 "--firemud.auth.jwt-secret=fixture-only-4c5f8d93e7ad4f58a8d81235cb7521b0d8439508",
                 "--spring.jooq.sql-dialect=POSTGRES",
                 "--spring.flyway.enabled=false",
@@ -80,7 +83,9 @@ class RecoveryControllerPackagedWiringTest {
       assertThat(context.getBeansOfType(InitialGameplayReleaseController.class)).hasSize(1);
       assertThat(context.getBeansOfType(DatabaseAutoConfiguration.class)).isEmpty();
       assertThat(context.getBeansOfType(DataSource.class)).hasSize(1);
-      assertThat(new BeanWrapperImpl(context.getBean(DataSource.class)).getPropertyValue("jdbcUrl"))
+      var dataSource = context.getBean(HikariDataSource.class);
+      assertThat(dataSource.getPassword()).isEqualTo(password);
+      assertThat(dataSource.getJdbcUrl())
           .isEqualTo(
               "jdbc:postgresql://recovery-control.invalid:5432/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s&socketTimeout=30");
       assertThat(
