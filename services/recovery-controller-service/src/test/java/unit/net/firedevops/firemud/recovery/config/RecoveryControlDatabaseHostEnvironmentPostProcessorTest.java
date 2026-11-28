@@ -236,11 +236,17 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"spring.datasource.url", "spring.datasource.hikari.jdbc-url"})
-  void requiresExtendedQueryModeOnTheRecoveryDatasource(String property) {
+  @CsvSource({
+    "spring.datasource.url, extended, simple",
+    "spring.datasource.hikari.jdbc-url, extended, simple",
+    "spring.datasource.url, socketTimeout=30, socketTimeout=0",
+    "spring.datasource.hikari.jdbc-url, socketTimeout=30, socketTimeout=0"
+  })
+  void requiresExactRecoveryJdbcSettings(String property, String expected, String alternative) {
     var environment =
         fixtureEnvironment()
-            .withProperty(property, recoveryUrl("localhost", "5432").replace("extended", "simple"));
+            .withProperty(
+                property, recoveryUrl("localhost", "5432").replace(expected, alternative));
     assertThatThrownBy(
             () -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
         .isInstanceOf(IllegalStateException.class)
@@ -850,7 +856,7 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
         + host
         + ":"
         + port
-        + "/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s";
+        + "/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s&socketTimeout=30";
   }
 
   @Test

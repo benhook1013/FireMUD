@@ -656,7 +656,8 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                 }
                 if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
                   requireQualifiedWriteSession(tx);
-                  retainOwnerRejection(tx, current, now.isAfter(refreshFloor) ? now : refreshFloor);
+                  retainOwnerRejection(
+                      tx, operation, current, now.isAfter(refreshFloor) ? now : refreshFloor);
                 }
                 return true;
               }
@@ -717,7 +718,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
             }
           }
           if (retrySource == RetrySource.OWNER_REJECTED) {
-            retainOwnerRejection(tx, current, now);
+            retainOwnerRejection(tx, operation, current, now);
           }
           int changed =
               tx.execute(
@@ -1464,6 +1465,28 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
       Supplier<Instant> timeBound,
       boolean forUpdate,
       Instant ownerRejectionAt) {
+    var acknowledged = requireAcknowledgedObservation(context, operation, kind, forUpdate);
+    EffectReadback observation = acknowledged.readback();
+    Instant upperBound = timeBound.get();
+    if (acknowledged.acknowledgedAt().isAfter(upperBound)
+        || (kind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED
+            && (observation.state() != EffectReadbackState.PREPARED_FENCED
+                || observation.observedAt().isAfter(upperBound)
+                || ownerRejectionAt != null
+                    && !observation
+                        .observedAt()
+                        .truncatedTo(ChronoUnit.MICROS)
+                        .isAfter(ownerRejectionAt)))) {
+      String label = kind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED ? "preparation" : "handoff";
+      throw conflict("retained " + label + " acknowledgement is unavailable");
+    }
+    return upperBound;
+  }
+
+  private record AcknowledgedObservation(Instant acknowledgedAt, EffectReadback readback) {}
+
+  private AcknowledgedObservation requireAcknowledgedObservation(
+      DSLContext context, Operation operation, EffectKind kind, boolean forUpdate) {
     UUID operationId = operation.scope().operationId();
     String label = kind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED ? "preparation" : "handoff";
     Record stored =
@@ -1490,19 +1513,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
         kind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED
             ? latestPreparationObservation(context, stored, effect, acknowledgement)
             : acknowledgement;
-    Instant upperBound = timeBound.get();
-    if (effect.acknowledgedAt().isAfter(upperBound)
-        || (kind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED
-            && (observation.state() != EffectReadbackState.PREPARED_FENCED
-                || observation.observedAt().isAfter(upperBound)
-                || ownerRejectionAt != null
-                    && !observation
-                        .observedAt()
-                        .truncatedTo(ChronoUnit.MICROS)
-                        .isAfter(ownerRejectionAt)))) {
-      throw conflict("retained " + label + " acknowledgement is unavailable");
-    }
-    return upperBound;
+    return new AcknowledgedObservation(effect.acknowledgedAt(), observation);
   }
 
   private EffectReadback requireReadbackReceipt(Record stored, OutboxEntry effect) {
@@ -1636,7 +1647,23 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     return new RetainedClosure(retained, dispatchedAt.toInstant(), recordedAt.toInstant());
   }
 
-  private static void retainOwnerRejection(DSLContext tx, OutboxEntry current, Instant observedAt) {
+  private void retainOwnerRejection(
+      DSLContext tx, Operation operation, OutboxEntry current, Instant observedAt) {
+    Instant floor = observedAt;
+    if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
+      if (hasRetainedOwnerRejection(tx, current, current.lastAttemptId(), current.attemptCount())) {
+        return;
+      }
+      // Both the preparation refresh and rejection hold the operation lock. An observation
+      // already retained at rejection cannot qualify again if the controller clock moved back.
+      var preparation =
+          requireAcknowledgedObservation(
+                  tx, operation, EffectKind.PREPARE_PLAYABLE_STATE_FENCED, true)
+              .readback();
+      if (preparation.observedAt().isAfter(floor)) {
+        floor = preparation.observedAt();
+      }
+    }
     int retained =
         tx.execute(
             """
@@ -1649,7 +1676,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
               AND last_dispatched_at IS NOT NULL
             ON CONFLICT (outbox_id, attempt_id) DO NOTHING
             """,
-            toOffsetDateTime(observedAt.truncatedTo(ChronoUnit.MICROS)),
+            toOffsetDateTime(floor.truncatedTo(ChronoUnit.MICROS)),
             current.outboxId(),
             current.lastAttemptId(),
             current.attemptCount());

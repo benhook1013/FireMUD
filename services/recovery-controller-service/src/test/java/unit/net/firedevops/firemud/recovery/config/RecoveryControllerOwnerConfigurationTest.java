@@ -33,6 +33,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.env.YamlPropertySourceLoader;
@@ -124,8 +126,9 @@ class RecoveryControllerOwnerConfigurationTest {
           HikariDataSource datasource = context.getBean(HikariDataSource.class);
           assertThat(datasource.getJdbcUrl())
               .isEqualTo(
-                  "jdbc:postgresql://recovery-control.invalid:5544/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s");
+                  "jdbc:postgresql://recovery-control.invalid:5544/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s&socketTimeout=30");
           assertThat(datasource.isReadOnly()).isFalse();
+          assertThat(datasource.isAutoCommit()).isTrue();
           Flyway flyway = context.getBean(Flyway.class);
           assertThat(flyway.getConfiguration().getDataSource()).isSameAs(datasource);
           assertThat(flyway.getConfiguration().getLocations())
@@ -145,15 +148,21 @@ class RecoveryControllerOwnerConfigurationTest {
     assertThat(migrationCalls).hasValue(1);
   }
 
-  @Test
-  void readOnlyJdbcPoolIsRejectedBeforeMigration() {
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "spring.datasource.hikari.read-only=true",
+        "spring.datasource.hikari.auto-commit=false"
+      })
+  void jdbcPoolRequiresWritesAndAutocommitBeforeMigration(String property) {
     AtomicInteger migrationCalls = new AtomicInteger();
     databaseWiringRunner(null, migrationCalls)
-        .withPropertyValues("spring.datasource.hikari.read-only=true")
+        .withPropertyValues(property)
         .run(context -> {
           assertThat(context).hasFailed();
           assertThat(context.getStartupFailure())
-              .hasStackTraceContaining("Recovery Flyway requires a writable journal datasource");
+              .hasStackTraceContaining(
+                  "Recovery Flyway requires a writable journal datasource with autocommit enabled");
         });
     assertThat(migrationCalls).hasValue(0);
   }

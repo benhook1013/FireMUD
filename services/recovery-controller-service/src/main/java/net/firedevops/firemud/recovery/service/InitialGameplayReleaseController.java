@@ -28,12 +28,17 @@ import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEffectPort.
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEffectPort.EffectReadbackResolution;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEvidenceProvider.EvidenceResolution;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEvidenceProvider.ResolutionStatus;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Narrow initial-gameplay-release owner. It has no HTTP ingress or autonomous effect dispatcher.
  */
 public final class InitialGameplayReleaseController {
+  private static final Logger LOGGER =
+      LoggerFactory.getLogger(InitialGameplayReleaseController.class);
+
   private final InitialGameplayReleaseJournal journal;
   private final InitialGameplayReleaseTupleCodec tupleCodec;
   private final InitialGameplayReleaseEvidenceProvider evidenceProvider;
@@ -218,6 +223,11 @@ public final class InitialGameplayReleaseController {
               effectPort.readback(outbox.effect(), attemptId, outbox.attemptCount()),
               "readbackResolution");
     } catch (RuntimeException exception) {
+      LOGGER.warn(
+          "Recovery readback deferred for operation {} and effect {} ({})",
+          operation.scope().operationId(),
+          outbox.effect().kind(),
+          exception.getClass().getSimpleName());
       return requireOperation(operation.scope().operationId());
     }
     if (resolution.status() != InitialGameplayReleaseEffectPort.ReadbackStatus.AVAILABLE) {

@@ -64,6 +64,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -650,9 +651,18 @@ class InitialGameplayReleaseControllerTest {
           .recordAmbiguousEffectForDispatch(dispatched, "EFFECT_CALL_OUTCOME_UNKNOWN", observedAt);
       verify(journal, never()).recordRetryableEffectForDispatch(any(), any(), any(), any());
     } else {
+      var dispatches = ArgumentCaptor.forClass(OutboxEntry.class);
+      var sources = ArgumentCaptor.forClass(RetrySource.class);
+      var outcomes = ArgumentCaptor.forClass(String.class);
+      var observations = ArgumentCaptor.forClass(Instant.class);
       verify(journal, times(2))
           .recordRetryableEffectForDispatch(
-              dispatched, RetrySource.NOT_DISPATCHED, "TRANSPORT_REFUSED", observedAt);
+              dispatches.capture(), sources.capture(), outcomes.capture(), observations.capture());
+      assertThat(dispatches.getAllValues()).containsExactly(dispatched, dispatched);
+      assertThat(sources.getAllValues())
+          .containsExactly(RetrySource.NOT_DISPATCHED, RetrySource.NOT_DISPATCHED);
+      assertThat(outcomes.getAllValues()).containsExactly("TRANSPORT_REFUSED", "TRANSPORT_REFUSED");
+      assertThat(observations.getAllValues()).containsExactly(observedAt, observedAt);
       verify(journal, never()).recordAmbiguousEffectForDispatch(any(), any(), any());
     }
   }
@@ -1267,8 +1277,18 @@ class InitialGameplayReleaseControllerTest {
           .hasMessage("EFFECT_READBACK_OBSERVED_IN_FUTURE");
       verify(journal, never()).recordEffectReadback(any(), any(), any());
     } else {
-      when(journal.recordEffectReadback(outbox, readback, t2)).thenReturn(operation);
-      assertThat(controller.reconcileNextEffect(scope.operationId())).isSameAs(operation);
+      var recorded =
+          new Operation(
+              scope,
+              operation.maintenanceLockIdentity(),
+              Phase.RELEASING,
+              2,
+              operation.evidence(),
+              t0,
+              t2,
+              null);
+      when(journal.recordEffectReadback(outbox, readback, t2)).thenReturn(recorded);
+      assertThat(controller.reconcileNextEffect(scope.operationId())).isSameAs(recorded);
       verify(journal).recordEffectReadback(outbox, readback, t2);
     }
   }

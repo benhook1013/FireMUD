@@ -82,7 +82,7 @@ class RecoveryControllerPackagedWiringTest {
       assertThat(context.getBeansOfType(DataSource.class)).hasSize(1);
       assertThat(new BeanWrapperImpl(context.getBean(DataSource.class)).getPropertyValue("jdbcUrl"))
           .isEqualTo(
-              "jdbc:postgresql://recovery-control.invalid:5432/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s");
+              "jdbc:postgresql://recovery-control.invalid:5432/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s&socketTimeout=30");
       assertThat(
               context
                   .getEnvironment()

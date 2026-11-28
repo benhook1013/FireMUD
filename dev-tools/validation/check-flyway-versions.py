@@ -160,7 +160,13 @@ def effective_sets(snapshot: Snapshot) -> tuple[dict[str, list[MigrationFile]], 
 def collect_issues(current: Snapshot, parent: Snapshot | None) -> tuple[list[str], int, int]:
     grouped, migrations = effective_sets(current)
     parent_grouped, parent_migrations = effective_sets(parent) if parent is not None else ({}, [])
-    issues = []
+    issues = [
+        f"Recovery migration must use {RECOVERY_MIGRATION_ROOT}: {path}"
+        for path in sorted(current)
+        if migration_project(path) == RECOVERY_PROJECT
+        and not path.startswith(RECOVERY_MIGRATION_ROOT)
+        and path.endswith((".java", ".sql"))
+    ]
     for project, items in sorted(grouped.items()):
         seen: dict[tuple[int, ...], MigrationFile] = {}
         for item in items:
@@ -316,6 +322,13 @@ def run_self_test() -> None:
     check("moving a historical Recovery migration", {
         journal.replace("recovery-control-migration", "migration"): recovery_history[journal],
     }, recovery_history, f"historical migration removed or renamed: {journal}")
+    forward_recovery = RECOVERY_MIGRATION_ROOT + "V4__receipt_index.sql"
+    check("misplaced forward Recovery migration", {
+        **recovery_history, forward_recovery.replace("recovery-control-migration", "migration"): b"-- index",
+    }, recovery_history, "Recovery migration must use")
+    check("forward Recovery migration in the dedicated directory", {
+        **recovery_history, forward_recovery: b"-- index",
+    }, recovery_history, None)
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

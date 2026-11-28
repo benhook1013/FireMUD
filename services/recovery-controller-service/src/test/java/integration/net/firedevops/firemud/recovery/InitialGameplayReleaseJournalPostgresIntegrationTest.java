@@ -775,6 +775,9 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               .callbacks(callback)
               .executeInTransaction(true)
               .mixed(false);
+      configuration
+          .getConfigurationExtension(PostgreSQLConfigurationExtension.class)
+          .setTransactionalLock(false);
       assertThat(configuration.load().migrate().migrationsExecuted).isEqualTo(1);
       try (var connection = configuration.getDataSource().getConnection()) {
         assertThat(
@@ -785,7 +788,45 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             .isEqualTo("5s");
       }
       Files.writeString(
-          migrations.resolve("V2__requires_nontransactional_mode.sql"),
+          migrations.resolve("V2__history_failure_fixture.sql"),
+          "CREATE TABLE retryable_sample (id integer);");
+      try (var connection = configuration.getDataSource().getConnection()) {
+        var fixture = DSL.using(connection, SQLDialect.POSTGRES);
+        fixture.execute(
+            """
+            ALTER TABLE transactional_fixture.flyway_schema_history
+            ADD CONSTRAINT fixture_reject_v2 CHECK (version IS DISTINCT FROM '2')
+            """);
+        assertThatThrownBy(() -> configuration.load().migrate())
+            .isInstanceOf(FlywayException.class)
+            .hasStackTraceContaining("fixture_reject_v2");
+        assertThat(
+                fixture
+                    .fetchSingle(
+                        """
+                        SELECT to_regclass('transactional_fixture.retryable_sample') IS NULL
+                          AND NOT EXISTS (
+                            SELECT 1 FROM transactional_fixture.flyway_schema_history WHERE version = '2')
+                        """)
+                    .get(0, Boolean.class))
+            .isTrue();
+        fixture.execute(
+            "ALTER TABLE transactional_fixture.flyway_schema_history DROP CONSTRAINT fixture_reject_v2");
+        assertThat(configuration.load().migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(
+                fixture
+                    .fetchSingle(
+                        """
+                        SELECT to_regclass('transactional_fixture.retryable_sample') IS NOT NULL
+                          AND EXISTS (
+                            SELECT 1 FROM transactional_fixture.flyway_schema_history
+                            WHERE version = '2' AND success)
+                        """)
+                    .get(0, Boolean.class))
+            .isTrue();
+      }
+      Files.writeString(
+          migrations.resolve("V3__requires_nontransactional_mode.sql"),
           "CREATE INDEX CONCURRENTLY sample_concurrent_idx ON sample (id);");
       assertThatThrownBy(() -> configuration.load().migrate())
           .isInstanceOf(FlywayException.class)
@@ -5368,6 +5409,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   @CsvSource({
     "backward-clock,on",
     "backward-clock,off",
+    "retained-preparation,on",
     "legacy-floor,on",
     "closure-only,on",
     "rejection-after-closure,on"
@@ -5403,13 +5445,39 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         journal.claimEffect(operationId, handoffId, UUID.randomUUID(), () -> base.plusSeconds(7));
 
     boolean closureOnly = "closure-only".equals(scenario);
+    boolean retainedPreparation = "retained-preparation".equals(scenario);
+    boolean preciseFloor = closureOnly || retainedPreparation;
     Instant floor;
-    if ("backward-clock".equals(scenario) || "legacy-floor".equals(scenario)) {
+    if (retainedPreparation
+        || "backward-clock".equals(scenario)
+        || "legacy-floor".equals(scenario)) {
+      Instant retainedPreparationAt = base.plusSeconds(8).plusNanos(900);
+      if (retainedPreparation) {
+        var retained =
+            readbackFor(
+                preparation,
+                preparation.lastAttemptId(),
+                EffectReadbackState.PREPARED_FENCED,
+                "retained-before-rejection",
+                retainedPreparationAt);
+        journal.recordEffectReadback(preparation, retained, retainedPreparationAt);
+      }
       assertThat(
               journal.recordRetryableEffectForDispatch(
                   original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(4)))
           .isTrue();
-      floor = base.plusSeconds(7);
+      floor =
+          retainedPreparation
+              ? retainedPreparationAt.truncatedTo(ChronoUnit.MICROS)
+              : base.plusSeconds(7);
+      if (retainedPreparation) {
+        String rejectedOutbox = storedOutbox(operationId, handoffId);
+        assertThat(
+                journal.recordRetryableEffectForDispatch(
+                    original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(11)))
+            .isTrue();
+        assertThat(storedOutbox(operationId, handoffId)).isEqualTo(rejectedOutbox);
+      }
       if ("legacy-floor".equals(scenario)) {
         // Retained history can place its floor after observation but before acknowledgement.
         floor = base.plusSeconds(5).plusMillis(500);
@@ -5470,7 +5538,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
 
     boolean invalidRetainedFloor = "legacy-floor".equals(scenario);
     String retainedHandoff = storedOutbox(operationId, handoffId);
-    Instant samePrecisionFloor = closureOnly ? floor.plusNanos(999) : floor;
+    Instant samePrecisionFloor = preciseFloor ? floor.plusNanos(999) : floor;
     var stale =
         readbackFor(
             preparation,
@@ -5511,7 +5579,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             preparation.lastAttemptId(),
             EffectReadbackState.PREPARED_FENCED,
             "later-preparation",
-            closureOnly ? floor.plusNanos(1_100) : base.plusSeconds(12));
+            preciseFloor ? floor.plusNanos(1_100) : base.plusSeconds(12));
     journal.recordEffectReadback(preparation, fresh, base.plusSeconds(12));
     assertThat(journal.findNextEffect(operationId))
         .hasValueSatisfying(next -> assertThat(next.effect().effectId()).isEqualTo(handoffId));
