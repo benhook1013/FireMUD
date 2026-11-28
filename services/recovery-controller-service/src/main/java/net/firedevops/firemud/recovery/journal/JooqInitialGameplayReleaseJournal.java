@@ -988,7 +988,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
                     JSONB.valueOf(tupleCodec.toJson(readback)),
                     readbackDigest,
                     dispatchTime,
-                    toOffsetDateTime(now));
+                    toOffsetDateTime(now.truncatedTo(ChronoUnit.MICROS)));
             if (inserted != 1) {
               throw conflict("effect attempt closure was not inserted");
             }

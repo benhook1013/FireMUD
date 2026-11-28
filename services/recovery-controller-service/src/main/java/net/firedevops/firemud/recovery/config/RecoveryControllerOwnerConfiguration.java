@@ -1,5 +1,6 @@
 package net.firedevops.firemud.recovery.config;
 
+import com.zaxxer.hikari.HikariDataSource;
 import java.util.Arrays;
 import javax.sql.DataSource;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseJournal;
@@ -25,18 +26,22 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.Ordered;
+import org.springframework.core.env.Environment;
 
 @AutoConfiguration(afterName = "org.springframework.boot.jooq.autoconfigure.JooqAutoConfiguration")
 @AutoConfigureOrder(Ordered.LOWEST_PRECEDENCE)
 public class RecoveryControllerOwnerConfiguration {
   @Bean
   static BeanPostProcessor recoveryFlywayConfigurationGuard(
-      ObjectProvider<DataSource> journalDataSource) {
+      ObjectProvider<DataSource> journalDataSource, Environment environment) {
     return new BeanPostProcessor() {
       @Override
       public Object postProcessAfterInitialization(Object bean, String beanName) {
         if (bean instanceof Flyway flyway) {
-          validateEffectiveFlywayConfiguration(flyway, journalDataSource.getObject());
+          validateEffectiveFlywayConfiguration(
+              flyway,
+              journalDataSource.getObject(),
+              environment.getProperty("spring.datasource.url"));
         }
         return bean;
       }
@@ -44,10 +49,18 @@ public class RecoveryControllerOwnerConfiguration {
   }
 
   private static void validateEffectiveFlywayConfiguration(
-      Flyway flyway, DataSource journalDataSource) {
+      Flyway flyway, DataSource journalDataSource, String expectedJdbcUrl) {
     var configuration = flyway.getConfiguration();
     if (configuration.getDataSource() != journalDataSource) {
       throw new FlywayException("Recovery Flyway must use the journal datasource");
+    }
+    if (!(journalDataSource instanceof HikariDataSource hikari)
+        || expectedJdbcUrl == null
+        || !expectedJdbcUrl.equals(hikari.getJdbcUrl())) {
+      throw new FlywayException("Recovery Flyway must use the configured dedicated JDBC endpoint");
+    }
+    if (hikari.isReadOnly()) {
+      throw new FlywayException("Recovery Flyway requires a writable journal datasource");
     }
     if (configuration.isGroup()) {
       throw new FlywayException("Recovery Flyway must commit each migration separately");
@@ -118,7 +131,9 @@ public class RecoveryControllerOwnerConfiguration {
       throw new FlywayException("Recovery Flyway connect retries must be non-negative");
     }
     Callback[] callbacks = configuration.getCallbacks();
-    if (callbacks == null
+    if (!configuration.isSkipDefaultCallbacks()
+        || configuration.getCallbackLocations().length != 0
+        || callbacks == null
         || callbacks.length != 1
         || !(callbacks[0] instanceof RecoveryTransactionalMigrationCallback)) {
       throw new FlywayException(

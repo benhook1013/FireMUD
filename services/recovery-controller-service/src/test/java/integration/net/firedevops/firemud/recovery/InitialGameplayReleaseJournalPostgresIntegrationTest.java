@@ -88,10 +88,12 @@ import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.jooq.tools.LoggerListener;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -120,10 +122,12 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 @Testcontainers(disabledWithoutDocker = false)
+@Isolated("Tests packaged startup while isolating the native Hikari configuration JVM property")
 @ResourceLock("postgresql-driver-protocol-logger")
 @SuppressWarnings("resource")
 class InitialGameplayReleaseJournalPostgresIntegrationTest {
   private static final AtomicInteger FIXTURE_MIGRATION_STRATEGY_CALLS = new AtomicInteger();
+  private static final String HIKARICP_CONFIGURATION_FILE = "hikaricp.configurationFile";
   private static final String SCHEMA = "recovery_control";
   private static final String BASELINE_MIGRATION = "V1__initial_gameplay_release_journal.sql";
   private static final String DIGEST = "b".repeat(64);
@@ -148,6 +152,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   private static DSLContext dsl;
   private static InitialGameplayReleaseTupleCodec tupleCodec;
   private static InitialGameplayReleaseJournal journal;
+  private String priorHikariConfigurationFile;
 
   private static Flyway journalFlyway(String jdbcUrl) {
     var configuration =
@@ -193,6 +198,21 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   static void tearDown() throws Exception {
     if (connection != null) {
       connection.close();
+    }
+  }
+
+  @BeforeEach
+  void clearAmbientHikariConfigurationFile() {
+    priorHikariConfigurationFile = System.getProperty(HIKARICP_CONFIGURATION_FILE);
+    System.clearProperty(HIKARICP_CONFIGURATION_FILE);
+  }
+
+  @AfterEach
+  void restoreAmbientHikariConfigurationFile() {
+    if (priorHikariConfigurationFile == null) {
+      System.clearProperty(HIKARICP_CONFIGURATION_FILE);
+    } else {
+      System.setProperty(HIKARICP_CONFIGURATION_FILE, priorHikariConfigurationFile);
     }
   }
 
@@ -5382,6 +5402,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     OutboxEntry original =
         journal.claimEffect(operationId, handoffId, UUID.randomUUID(), () -> base.plusSeconds(7));
 
+    boolean closureOnly = "closure-only".equals(scenario);
     Instant floor;
     if ("backward-clock".equals(scenario) || "legacy-floor".equals(scenario)) {
       assertThat(
@@ -5411,9 +5432,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               original.lastAttemptId(),
               EffectReadbackState.PROVEN_NO_EFFECT,
               "durable-handoff-closure",
-              base.plusSeconds(9));
+              base.plusSeconds(9).plusNanos(900));
       journal.recordEffectReadback(original, closure, closure.observedAt());
-      floor = base.plusSeconds(9);
+      assertThat(storedClosure(original)).contains(tupleCodec.digest(closure));
+      floor = closure.observedAt().truncatedTo(ChronoUnit.MICROS);
       if ("rejection-after-closure".equals(scenario)) {
         assertThat(
                 journal.recordRetryableEffectForDispatch(
@@ -5428,7 +5450,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         assertThat(storedOutbox(operationId, handoffId)).isEqualTo(closedOutbox);
       }
     }
-    if (!"closure-only".equals(scenario)) {
+    if (!closureOnly) {
       assertThat(
               dsl.fetchSingle(
                       """
@@ -5448,13 +5470,14 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
 
     boolean invalidRetainedFloor = "legacy-floor".equals(scenario);
     String retainedHandoff = storedOutbox(operationId, handoffId);
+    Instant samePrecisionFloor = closureOnly ? floor.plusNanos(999) : floor;
     var stale =
         readbackFor(
             preparation,
             preparation.lastAttemptId(),
             EffectReadbackState.PREPARED_FENCED,
             "stale-preparation",
-            invalidRetainedFloor ? base.plusSeconds(6) : floor);
+            invalidRetainedFloor ? base.plusSeconds(6) : samePrecisionFloor);
     journal.recordEffectReadback(preparation, stale, base.plusSeconds(11));
     assertThat(journal.findNextEffect(operationId)).contains(held);
     assertThatThrownBy(() ->
@@ -5488,8 +5511,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             preparation.lastAttemptId(),
             EffectReadbackState.PREPARED_FENCED,
             "later-preparation",
-            base.plusSeconds(12));
-    journal.recordEffectReadback(preparation, fresh, fresh.observedAt());
+            closureOnly ? floor.plusNanos(1_100) : base.plusSeconds(12));
+    journal.recordEffectReadback(preparation, fresh, base.plusSeconds(12));
     assertThat(journal.findNextEffect(operationId))
         .hasValueSatisfying(next -> assertThat(next.effect().effectId()).isEqualTo(handoffId));
     UUID replacement = UUID.randomUUID();

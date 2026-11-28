@@ -71,12 +71,19 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
   const base = "b".repeat(40);
   const head = "a".repeat(40);
   const otherCommit = "c".repeat(40);
+  const merge = "d".repeat(40);
   async function runPullRequest({entries, scopeClassifier = classifier, count = entries.length,
-    response = {}, eventHead = head, eventBase = base, compareError = false, expectCompare = true}) {
+    response = {}, eventHead = head, eventBase = base, compareError = false,
+    checkout = {sha: merge, parents: [{sha: base}, {sha: head}]},
+    expectCheckout = true, expectCompare = expectCheckout}) {
     const outputs = {};
     const calls = [];
     const githubClient = {
       rest: {repos: {
+        async getCommit(options) {
+          calls.push(options);
+          return {data: checkout};
+        },
         async compareCommitsWithBasehead(options) {
           calls.push(options);
           if (compareError) throw new Error("immutable comparison temporarily unavailable");
@@ -88,7 +95,7 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
         },
       }},
     };
-    const eventContext = {eventName: "pull_request", repo,
+    const eventContext = {eventName: "pull_request", repo, sha: merge,
       payload: {pull_request: {number: 42, changed_files: count,
         head: {sha: eventHead}, base: {sha: eventBase}}}};
     await execute(name => {
@@ -97,8 +104,10 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
       return scopeClassifier;
     }, githubClient, eventContext,
     {setOutput: (name, value) => outputs[name] = value, warning() {}});
-    assert.deepEqual(calls, expectCompare ? [{...repo, basehead: base + "..." + head, per_page: 100}] : [],
-      "classification must use only the immutable event comparison");
+    assert.deepEqual(calls, [
+      ...(expectCheckout ? [{...repo, ref: merge}] : []),
+      ...(expectCompare ? [{...repo, basehead: base + "..." + head, per_page: 100}] : []),
+    ], "classification must prove the exact checkout before reading the event comparison");
     return outputs;
   }
   function assertModuleScope(outputs, runAll, lightweightOnly, modules, bootableModules) {
@@ -168,9 +177,12 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
       "a diverged PR's old source path does not establish the merge checkout's scope");
     for (const changes of [
       {compareError: true},
-      {eventHead: null, eventBase: base, expectCompare: false},
-      {eventHead: undefined, eventBase: "invalid", expectCompare: false},
-      {count: 300, expectCompare: false},
+      {eventHead: null, eventBase: base, expectCheckout: false},
+      {eventHead: undefined, eventBase: "invalid", expectCheckout: false},
+      {count: 300, expectCheckout: false},
+      {checkout: {sha: merge, parents: [{sha: otherCommit}, {sha: head}]}, expectCompare: false},
+      {checkout: {sha: merge, parents: [{sha: head}, {sha: base}]}, expectCompare: false},
+      {checkout: {sha: otherCommit, parents: [{sha: base}, {sha: head}]}, expectCompare: false},
       {count: 2},
       {entries: [...docs, ...docs]},
       {entries: [{...docs[0], status: "renamed"}]},

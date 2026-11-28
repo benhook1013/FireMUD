@@ -545,6 +545,7 @@ class InitialGameplayReleaseControllerTest {
   private enum FailedOutcomeWrite {
     LOCAL_NO_SEND_RECORDED_ON_RETRY,
     LOCAL_NO_SEND_ALREADY_RECORDED,
+    LOCAL_NO_SEND_SUPERSEDED_ON_RETRY,
     LOCAL_NO_SEND_CONFLICTS_ON_RETRY,
     LOCAL_NO_SEND_STILL_UNAVAILABLE,
     UNKNOWN_OWNER_OUTCOME
@@ -557,6 +558,8 @@ class InitialGameplayReleaseControllerTest {
     var port = mock(InitialGameplayReleaseEffectPort.class);
     var clock = mock(Clock.class);
     var operation = mock(Operation.class);
+    var newerOperation = mock(Operation.class);
+    var currentOperation = new AtomicReference<>(operation);
     var scope = mock(Scope.class);
     var effect = mock(PreparePlayableStateFencedEffect.class);
     var pending = mock(OutboxEntry.class);
@@ -574,7 +577,7 @@ class InitialGameplayReleaseControllerTest {
     when(dispatched.state()).thenReturn(EffectOutboxState.DISPATCHED);
     when(dispatched.effect()).thenReturn(effect);
     when(dispatched.attemptCount()).thenReturn(ordinal);
-    when(journal.find(operationId)).thenReturn(Optional.of(operation));
+    when(journal.find(operationId)).thenAnswer(ignored -> Optional.of(currentOperation.get()));
     when(journal.findNextEffect(operationId)).thenReturn(Optional.of(pending));
     var attempt = new AtomicReference<UUID>();
     when(journal.claimEffect(eq(operationId), eq(effectId), any(), any()))
@@ -600,7 +603,8 @@ class InitialGameplayReleaseControllerTest {
       when(journal.recordRetryableEffectForDispatch(
               dispatched, RetrySource.NOT_DISPATCHED, "TRANSPORT_REFUSED", observedAt))
           .thenAnswer(invocation -> {
-            if (scenario == FailedOutcomeWrite.LOCAL_NO_SEND_ALREADY_RECORDED) {
+            if (scenario == FailedOutcomeWrite.LOCAL_NO_SEND_ALREADY_RECORDED
+                || scenario == FailedOutcomeWrite.LOCAL_NO_SEND_SUPERSEDED_ON_RETRY) {
               retained.set(true);
             }
             throw unavailable;
@@ -613,6 +617,10 @@ class InitialGameplayReleaseControllerTest {
               retained.set(true);
             }
             assertThat(retained.get()).isTrue();
+            if (scenario == FailedOutcomeWrite.LOCAL_NO_SEND_SUPERSEDED_ON_RETRY) {
+              currentOperation.set(newerOperation);
+              return false;
+            }
             return true;
           });
     }
@@ -626,6 +634,8 @@ class InitialGameplayReleaseControllerTest {
     switch (scenario) {
       case LOCAL_NO_SEND_RECORDED_ON_RETRY, LOCAL_NO_SEND_ALREADY_RECORDED ->
           assertThat(controller.reconcileNextEffect(operationId)).isSameAs(operation);
+      case LOCAL_NO_SEND_SUPERSEDED_ON_RETRY ->
+          assertThat(controller.reconcileNextEffect(operationId)).isSameAs(newerOperation);
       case LOCAL_NO_SEND_CONFLICTS_ON_RETRY ->
           assertThatThrownBy(() -> controller.reconcileNextEffect(operationId)).isSameAs(conflict);
       case LOCAL_NO_SEND_STILL_UNAVAILABLE, UNKNOWN_OWNER_OUTCOME ->

@@ -12,6 +12,8 @@ import java.util.logging.Logger;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
 import org.flywaydb.core.api.output.ValidateResult;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -23,6 +25,19 @@ class RecoveryJournalHealthIndicatorTest {
   private static final Logger DRIVER_LOGGER =
       Logger.getLogger("org.postgresql.core.v3.QueryExecutorImpl");
 
+  private Level priorDriverLogLevel;
+
+  @BeforeEach
+  void disableDriverTracing() {
+    priorDriverLogLevel = DRIVER_LOGGER.getLevel();
+    DRIVER_LOGGER.setLevel(Level.INFO);
+  }
+
+  @AfterEach
+  void restoreDriverLogLevel() {
+    DRIVER_LOGGER.setLevel(priorDriverLogLevel);
+  }
+
   @Test
   void onlySuccessfulStartupValidationQualifiesReadiness() {
     var gate = new RecoveryJournalHealthIndicator();
@@ -33,20 +48,14 @@ class RecoveryJournalHealthIndicatorTest {
           assertThat(gate.health().getStatus()).isEqualTo(Status.DOWN);
           return validation(true, 1);
         });
-    Level priorLevel = DRIVER_LOGGER.getLevel();
-    try {
-      DRIVER_LOGGER.setLevel(Level.INFO);
-      assertThat(gate.health().getStatus()).isEqualTo(Status.DOWN);
-      strategy.migrate(flyway);
-      var sequence = inOrder(flyway);
-      sequence.verify(flyway).migrate();
-      sequence.verify(flyway).validateWithResult();
-      assertThat(gate.health().getStatus()).isEqualTo(Status.UP);
-      DRIVER_LOGGER.setLevel(Level.FINEST);
-      assertThat(gate.health().getStatus()).isEqualTo(Status.DOWN);
-    } finally {
-      DRIVER_LOGGER.setLevel(priorLevel);
-    }
+    assertThat(gate.health().getStatus()).isEqualTo(Status.DOWN);
+    strategy.migrate(flyway);
+    var sequence = inOrder(flyway);
+    sequence.verify(flyway).migrate();
+    sequence.verify(flyway).validateWithResult();
+    assertThat(gate.health().getStatus()).isEqualTo(Status.UP);
+    DRIVER_LOGGER.setLevel(Level.FINEST);
+    assertThat(gate.health().getStatus()).isEqualTo(Status.DOWN);
   }
 
   @ParameterizedTest

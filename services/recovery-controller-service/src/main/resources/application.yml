@@ -17,6 +17,7 @@ spring:
     locations: classpath:db/recovery-control-migration
     placeholder-replacement: false
     ignore-migration-patterns: []
+    skip-default-callbacks: true
     placeholders:
       serviceSchema: recovery_control
   ssl:
