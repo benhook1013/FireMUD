@@ -141,184 +141,12 @@ PY
   fi
 }
 
-require_ordered_sequence() {
-  local path="$1"
-  shift
-
-  if ! awk -v sequence="$(printf '%s\034' "$@")" '
-    BEGIN {
-      count = split(sequence, expected, "\034") - 1
-      current = 1
-    }
-    {
-      remainder = $0
-      while (current <= count) {
-        matched_at = index(remainder, expected[current])
-        if (!matched_at) {
-          break
-        }
-        remainder = substr(remainder, matched_at + length(expected[current]))
-        current++
-      }
-    }
-    END { exit !(current > count) }
-  ' "$path"; then
-    echo "$path must contain the required sequence in order: $*" >&2
-    exit 1
-  fi
-}
-
-require_branch_return() {
-  local path="$1"
-  local predicate="$2"
-
-  if ! python3 - "$path" "$predicate" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-
-RETURN_STATEMENT_RE = re.compile(
-    r"(?<![A-Za-z0-9_$])return(?![A-Za-z0-9_$])\s*;"
-)
-
-
-def mask_non_code(source: str) -> str:
-    # This lightweight scanner does not parse JavaScript regex literals. Braces
-    # inside regex literals can therefore affect branch-depth tracking.
-    masked = list(source)
-    state = "code"
-    escaped = False
-    block_comment = False
-    syntax_depth = 0
-    template_resume_depths: list[int] = []
-    index = 0
-
-    while index < len(source):
-        char = source[index]
-        next_char = source[index + 1] if index + 1 < len(source) else ""
-
-        if block_comment:
-            if char == "*" and next_char == "/":
-                masked[index] = masked[index + 1] = " "
-                block_comment = False
-                index += 2
-                continue
-            if char != "\n":
-                masked[index] = " "
-            index += 1
-            continue
-
-        if state in {"single", "double"}:
-            if char != "\n":
-                masked[index] = " "
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif (state == "single" and char == "'") or (
-                state == "double" and char == '"'
-            ):
-                state = "code"
-            index += 1
-            continue
-
-        if state == "template":
-            if char == "\\":
-                masked[index] = " "
-                if index + 1 < len(source):
-                    if source[index + 1] != "\n":
-                        masked[index + 1] = " "
-                    index += 2
-                    continue
-            if char == "`":
-                masked[index] = " "
-                state = "code"
-                index += 1
-                continue
-            if char == "$" and next_char == "{":
-                masked[index] = " "
-                template_resume_depths.append(syntax_depth)
-                syntax_depth += 1
-                index += 2
-                state = "code"
-                continue
-            if char != "\n":
-                masked[index] = " "
-            index += 1
-            continue
-
-        if char == "/" and next_char == "/":
-            while index < len(source) and source[index] != "\n":
-                masked[index] = " "
-                index += 1
-            continue
-        if char == "/" and next_char == "*":
-            masked[index] = masked[index + 1] = " "
-            block_comment = True
-            index += 2
-            continue
-        if char == "'":
-            masked[index] = " "
-            state = "single"
-        elif char == '"':
-            masked[index] = " "
-            state = "double"
-        elif char == "`":
-            masked[index] = " "
-            state = "template"
-        elif char == "{":
-            syntax_depth += 1
-        elif char == "}":
-            syntax_depth -= 1
-            if template_resume_depths and syntax_depth == template_resume_depths[-1]:
-                template_resume_depths.pop()
-                state = "template"
-        index += 1
-
-    return "".join(masked)
-
-
-path = Path(sys.argv[1])
-predicate = sys.argv[2]
-# This helper intentionally anchors to the first predicate occurrence and accepts only a return
-# directly inside that branch, not one nested in a child block.
-source = path.read_text(encoding="utf-8")
-predicate_index = source.find(predicate)
-if predicate_index < 0:
-    raise SystemExit(1)
-
-masked = mask_non_code(source[predicate_index:])
-branch_open = masked.find("{")
-if branch_open < 0:
-    raise SystemExit(1)
-
-depth = 0
-found_return = False
-for index in range(branch_open, len(masked)):
-    char = masked[index]
-    if char == "{":
-        depth += 1
-    elif char == "}":
-        depth -= 1
-        if depth == 0:
-            raise SystemExit(0 if found_return else 1)
-    elif depth == 1 and RETURN_STATEMENT_RE.match(masked, index):
-        found_return = True
-
-raise SystemExit(1)
-PY
-  then
-    echo "$path must return within the branch containing: $predicate" >&2
-    exit 1
-  fi
-}
-
 required_condition="github.event.action != 'edited' || github.event.changes.base.ref != null"
 ci_path="$ROOT_DIR/.github/workflows/ci.yml"
 runtime_images_path="$ROOT_DIR/.github/workflows/runtime-images.yml"
 pr_image_publisher_path="$ROOT_DIR/.github/workflows/publish-pr-runtime-images.yml"
 smoke_path="$ROOT_DIR/.github/workflows/smoke.yml"
+smoke_tracker_path="$ROOT_DIR/.github/scripts/track-runtime-smoke.cjs"
 image_wait_path="$ROOT_DIR/dev-tools/hosted/shared/wait-for-runtime-images.sh"
 preview_path="$ROOT_DIR/.github/workflows/preview.yml"
 trusted_preview_path="$ROOT_DIR/.github/workflows/hosted-identity-request.yml"
@@ -611,28 +439,31 @@ assert_job_contains smoke.yml smoke-summary 'const seenCommentIds = new Set();'
 assert_job_contains smoke.yml smoke-summary 'String(comment.id) === String(existing?.id)'
 assert_job_excludes smoke.yml smoke-summary 'comment.updated_at'
 assert_job_contains smoke.yml smoke-gate 'pull-requests: read'
-assert_job_contains smoke.yml smoke-gate 'github.rest.pulls.get'
-assert_job_contains smoke.yml smoke-gate 'pullRequest.state !== "open"'
-assert_job_contains smoke.yml smoke-gate 'pullRequest.head.sha !== headSha'
-assert_job_contains smoke.yml smoke-gate 'pullRequest.base.ref !== baseRef'
-assert_job_contains smoke.yml smoke-gate 'github.rest.repos.getCommit'
-assert_job_contains smoke.yml smoke-gate 'ref: `heads/${baseRef}`'
-assert_job_contains smoke.yml smoke-gate 'const currentMergeSha = currentPullRequest.merge_commit_sha;'
-assert_job_contains smoke.yml smoke-gate 'parents.length === 2'
-assert_job_contains smoke.yml smoke-gate 'parents[0]?.sha === eventBaseSha'
-assert_job_contains smoke.yml smoke-gate 'parents[1]?.sha === headSha'
-assert_job_contains smoke.yml smoke-gate 'currentParents.length !== 2'
-assert_job_contains smoke.yml smoke-gate 'currentParents[0]?.sha !== currentBaseSha'
-assert_job_contains smoke.yml smoke-gate 'currentParents[1]?.sha !== headSha'
-assert_job_contains smoke.yml smoke-gate 'sourceEvent: "pull_request"'
-assert_job_contains smoke.yml smoke-gate 'run.event !== sourceEvent'
-assert_job_contains smoke.yml smoke-gate 'github.rest.git.getRef'
-assert_job_contains smoke.yml smoke-gate 'currentIdentity.sourceEvent === "pull_request"'
-assert_job_contains smoke.yml smoke-gate 'job.name === "PR Full-Stack Smoke"'
-assert_job_contains smoke.yml smoke-gate 'step.name === "Run credential-free full-stack smoke"'
-assert_job_contains smoke.yml smoke-gate 'Stopping stale smoke gate before accepting full-stack proof'
-assert_job_contains smoke.yml smoke-gate 'continue smokeGatePolling'
-assert_job_excludes smoke.yml smoke-gate 'github.rest.repos.createDispatchEvent'
+require_contains "$smoke_tracker_path" 'github.rest.pulls.get'
+require_contains "$smoke_tracker_path" 'pullRequest.state !== "open"'
+require_contains "$smoke_tracker_path" 'pullRequest.head.sha !== headSha'
+require_contains "$smoke_tracker_path" 'pullRequest.base.ref !== baseRef'
+require_contains "$smoke_tracker_path" 'github.rest.repos.getCommit'
+require_contains "$smoke_tracker_path" 'ref: `heads/${baseRef}`'
+require_contains "$smoke_tracker_path" 'const currentMergeSha = currentPullRequest.merge_commit_sha;'
+require_contains "$smoke_tracker_path" 'parents.length === 2'
+require_contains "$smoke_tracker_path" 'parents[0]?.sha === eventBaseSha'
+require_contains "$smoke_tracker_path" 'parents[1]?.sha === headSha'
+require_contains "$smoke_tracker_path" 'currentParents.length !== 2'
+require_contains "$smoke_tracker_path" 'currentParents[0]?.sha !== currentBaseSha'
+require_contains "$smoke_tracker_path" 'currentParents[1]?.sha !== headSha'
+require_contains "$smoke_tracker_path" 'sourceEvent: "pull_request"'
+require_contains "$smoke_tracker_path" 'run.event !== sourceEvent'
+require_contains "$smoke_tracker_path" 'github.rest.git.getRef'
+require_contains "$smoke_tracker_path" 'currentIdentity.sourceEvent === "pull_request"'
+require_contains "$smoke_tracker_path" 'job.name === "PR Full-Stack Smoke"'
+require_contains "$smoke_tracker_path" 'step.name === "Run credential-free full-stack smoke"'
+require_contains "$smoke_tracker_path" 'Stopping stale smoke gate before accepting full-stack proof'
+require_contains "$smoke_tracker_path" 'continue smokeGatePolling'
+if grep -Fq 'github.rest.repos.createDispatchEvent' "$smoke_tracker_path"; then
+  echo "Smoke tracker must leave typed refresh dispatch to the runtime owner" >&2
+  exit 1
+fi
 
 # Every PR base receives the stable Smoke Gate; runtime path filtering is
 # retained by the producer rather than filtering the required gate itself.
@@ -902,6 +733,7 @@ async function runDispatcher({
   fanoutCutoffAfterInventory = false, fanoutCutoffAfterPreviewPr = null, expireAfterFirstApiRequest = false,
   pullGetFailures = {}, lateProducer = null, runtimeWorkflowLookupFailures = [],
   pullListResponse = null, apiRequestMillis = 0, runtimeRunOverrides = {}, runtimeAttemptJobs = {}, runtimeNativeAttempts = {},
+  runtimeClaimJobs = {},
   initialTime = "2026-01-08T00:00:00Z", afterPreviewDispatch = null, publication = {},
 }) {
   const dispatches = [];
@@ -995,6 +827,10 @@ async function runDispatcher({
       ? inventory : [...(inventory.initial ?? inventory.runs ?? []), ...(inventory.refined ?? [])]),
     ...lateProducers, ...postedRuns,
   ];
+  const claimRefFor = tuple => {
+    const baseRefHash = require("node:crypto").createHash("sha256").update(tuple.baseRef).digest("hex");
+    return `tags/firemud-runtime-refresh-intent/v1/pr-${tuple.prNumber}/${tuple.mergeSha}/${baseRefHash}/g1`;
+  };
   const github = {
     rest: {
       git: {
@@ -1002,9 +838,13 @@ async function runDispatcher({
           recordApiRequest("git.getRef", request);
           const {ref} = request;
           refRequests.push(ref);
+          if (ref.startsWith("tags/firemud-runtime-refresh-intent/")) {
+            assert(allTuples.some(tuple => claimRefFor(tuple) === ref), "claim read must use an exact fixture comparison");
+            return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: sha("9")}}};
+          }
           const branchError = typeof branchErrors[ref] === "function" ? branchErrors[ref](refRequests.length) : branchErrors[ref];
           if (branchError) throw Object.assign(new Error("fixture branch lookup failed"), { status: branchError });
-          return { data: { object: {
+          return { data: { ref: `refs/${ref}`, object: {
             sha: branchHeads[ref] ?? allTuples.find((tuple) => `heads/${tuple.baseRef}` === ref)?.baseSha ??
               callback.head_sha ?? currentBaseSha,
           } } };
@@ -1105,6 +945,10 @@ async function runDispatcher({
         },
         getWorkflowRun: async (request) => {
           recordApiRequest("actions.getWorkflowRun", request);
+          if (request.run_id in (publication.additional ?? {})) {
+            const exactPublisher = publication.additional[request.run_id];
+            return {data: exactPublisher.latest ?? exactPublisher.run};
+          }
           if (request.run_id === publication.run?.id) return {data: publication.latest ?? publication.run};
           if (request.run_id !== ciRun.id) {
             runtimeRunReads.push(request.run_id);
@@ -1130,6 +974,11 @@ async function runDispatcher({
         },
         listJobsForWorkflowRunAttempt: async (request) => {
           recordApiRequest("actions.listJobsForWorkflowRunAttempt", request);
+          if (request.run_id in (publication.additional ?? {})) {
+            const exactPublisher = publication.additional[request.run_id];
+            assert.equal(request.attempt_number, exactPublisher.run.run_attempt);
+            return {data: {total_count: exactPublisher.jobs.length, jobs: exactPublisher.jobs}};
+          }
           if (request.run_id === publication.run?.id) {
             assert.equal(request.attempt_number, publication.run.run_attempt);
             const jobs = publication.jobs ?? [publication.job];
@@ -1139,7 +988,13 @@ async function runDispatcher({
             const producer = inventoriedRuntimeRuns().find(run => run?.id === request.run_id);
             assert(producer, "native job listing must address an inventoried producer");
             assert.equal(request.attempt_number, producer.run_attempt, "native jobs must be read from the selected attempt");
-            return {data: runtimeAttemptJobs[request.run_id] ?? {total_count: 0, jobs: []}};
+            const claimJobs = runtimeClaimJobs[producer.id] ?? (producer.event === "repository_dispatch" ? [{
+              id: producer.id + 1000000, run_id: producer.id, run_attempt: producer.run_attempt,
+              name: "Derive Runtime Image Metadata", head_sha: producer.head_sha, status: "completed", conclusion: "success",
+              steps: [{name: `Runtime refresh claim generation 1 attempt ${producer.run_attempt} tag ${sha("9")}`, status: "completed", conclusion: "success"}],
+            }] : []);
+            const proof = runtimeAttemptJobs[request.run_id] ?? {total_count: 0, jobs: []};
+            return {data: {total_count: proof.total_count + claimJobs.length, jobs: [...proof.jobs, ...claimJobs]}};
           }
           ciJobRequests.push(request);
           const jobs = ciEvidence.jobs ?? [ciGate];
@@ -1157,15 +1012,12 @@ async function runDispatcher({
         listWorkflowRuns: async (request) => {
           recordApiRequest("actions.listWorkflowRuns", request);
           if (request.workflow_id === 702) {
-            const workflow_runs = publication.inventory ?? [publication.run];
+            const workflow_runs = (publication.inventory ?? [publication.run])
+              .filter(run => request.event === undefined || run?.event === request.event);
             return {data: {total_count: publication.totalCount ?? workflow_runs.length, workflow_runs}};
           }
           inventoryCalls.push(request);
           observationPostCounts.push(dispatches.filter(item => item.event_type === "pr-runtime-base-refresh-request").length);
-          if (request.event === "pull_request" && observedNativeProducer && dispatches.length > 0 &&
-              request.created === "2026-01-08T00:00:00.000Z..*") {
-            return {data: {total_count: 1, workflow_runs: [observedNativeProducer]}};
-          }
           if (visibilityResponse && request.event === "repository_dispatch" && request.created === "2026-01-08T00:00:00.000Z..*") {
             const response = visibilityResponse(request, postedRuns);
             if (response) return {data: response};
@@ -1184,6 +1036,8 @@ async function runDispatcher({
             : refinement ? inventory.refined : inventory.initial ?? inventory.runs ?? [];
           const runs = [...suppliedRuns,
             ...lateProducers.filter(run => run.event === request.event),
+            ...(request.event === "pull_request" && observedNativeProducer && dispatches.length > 0 &&
+              !suppliedRuns.some(run => run.id === observedNativeProducer.id) ? [observedNativeProducer] : []),
             ...(request.event === "repository_dispatch" ? postedRuns : [])];
           const createdMatch = /^(.+)\.\.\*$/.exec(request.created ?? "");
           const createdFloor = createdMatch ? Date.parse(createdMatch[1]) : Number.NaN;
@@ -1205,7 +1059,7 @@ async function runDispatcher({
           const broadRuntimeInventoryCalls = inventoryCalls.filter(call =>
             call.created !== "2026-01-08T00:00:00.000Z..*"
           ).length;
-          if (lateProducer && !lateProducerAdded && broadRuntimeInventoryCalls === 2) {
+          if (lateProducer && !lateProducerAdded && broadRuntimeInventoryCalls === 1) {
             lateProducerAdded = true;
             lateProducers.push(lateProducer);
           }
@@ -1314,7 +1168,7 @@ async function runDispatcher({
     const payload = runtimeDispatches(reconcile).find((item) => item.client_payload.pr_number === candidate.prNumber).client_payload;
     assert.deepEqual(payload, {
       pr_number: candidate.prNumber, base_ref: candidate.baseRef, base_sha: candidate.baseSha,
-      head_sha: candidate.headSha, merge_sha: candidate.mergeSha,
+      head_sha: candidate.headSha, merge_sha: candidate.mergeSha, require_typed_proof: true,
     }, "CI callback may dispatch only the independently verified exact source or dependent tuple");
   }
   assert.equal(reconcile.ciJobRequests.length, 1, "PR callbacks require one exact current native CI attempt jobs request");
@@ -1324,6 +1178,17 @@ async function runDispatcher({
   assert.deepEqual(Object.keys(ciJobRequestOptions).sort(), ["signal"], "CI job listing carries only its AbortSignal request option");
   assert.equal(reconcile.deadlineSignals[0].timeoutMs, 12 * 60 * 1000, "the first fan-out API call receives the full wall-clock budget");
   assertRequestContracts(reconcile);
+  for (const {attemptField, accept} of [
+    {attemptField: {}, accept: true},
+    {attemptField: {run_attempt: null}, accept: false},
+    {attemptField: {run_attempt: 2}, accept: false},
+  ]) {
+    const projected = await runDispatcher({tuples: [child], sourceTuples: [source], callback: prCallback,
+      ciEvidence: {jobPage: (_request, [{run_attempt: _attempt, ...gate}]) =>
+        ({total_count: 1, jobs: [{...gate, ...attemptField}]})}});
+    assert.deepEqual(runtimeDispatches(projected).map(item => item.client_payload.pr_number).sort(),
+      accept ? [source.prNumber, child.prNumber].sort() : []);
+  }
   const ciPath = ".github/workflows/ci.yml";
   for (const [callbackPath, apiPath] of [[ciPath, `${ciPath}@refs/pull/101/merge`],
     [`${ciPath}@refs/pull/101/merge`, ciPath]]) {
@@ -1549,11 +1414,12 @@ async function runDispatcher({
       tuples: [tuple],
       inventories: { [event]: [producer(tuple, event, status)] },
     });
-    assert.equal(result.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh-request").length, 0,
-      `${event} ${status} exact producer must suppress duplicate runtime dispatch`);
+    assert.equal(result.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh-request").length, event === "repository_dispatch" ? 0 : 1,
+      `${event} ${status} must satisfy only its matching producer proof policy`);
     assert.equal(result.dispatches.filter((item) => item.event_type === "preview-deploy").length, 1,
       "runtime deduplication must retain preview reconciliation");
-    assert.equal(result.inventoryCalls.length, 2, "complete initial inventories require one query per event kind");
+    assert.equal(result.inventoryCalls.length, event === "repository_dispatch" ? 1 : 3,
+      "only typed producer inventory is authoritative for fan-out");
     assert(result.inventoryCalls.every((request) =>
       request.workflow_id === "runtime-images.yml" &&
       request.per_page === 100 &&
@@ -1569,8 +1435,11 @@ async function runDispatcher({
       callback: {updated_at: "2026-01-02T00:00:00Z"},
       inventories: { [event]: [producer(tuple, event, "completed", "success")] },
     });
-    assert.equal(completedSuccess.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh-request").length, 1,
-      `${event} completed source success must preserve recovery dispatch for missing or expired publication`);
+    assert.equal(runtimeDispatches(completedSuccess).length, event === "pull_request" ? 1 : 0,
+      `${event} completed success must retain its event-specific recovery policy without proof of expired, unpublished artifacts`);
+    assert.equal(previewDispatches(completedSuccess).length, 1,
+      "runtime recovery policy must preserve independent preview reconciliation");
+    assert.deepEqual(completedSuccess.errors, []);
   }
 
   for (const validRef of [
@@ -1581,7 +1450,7 @@ async function runDispatcher({
   ]) {
     const refSuffixedPath = await runDispatcher({
       tuples: [tuple],
-      inventories: { pull_request: [producer(tuple, "pull_request", "in_progress", null, {
+      inventories: { repository_dispatch: [producer(tuple, "repository_dispatch", "in_progress", null, {
         path: `.github/workflows/runtime-images.yml@${validRef}`,
       })] },
     });
@@ -1591,7 +1460,7 @@ async function runDispatcher({
   for (const invalidRef of ["@", "refs/heads/trailing.", "refs/heads/feature/.hidden", "refs/heads/feature[/test"]) {
     const invalidRefPath = await runDispatcher({
       tuples: [tuple],
-      inventories: { pull_request: [producer(tuple, "pull_request", "in_progress", null, {
+      inventories: { repository_dispatch: [producer(tuple, "repository_dispatch", "in_progress", null, {
         path: `.github/workflows/runtime-images.yml@${invalidRef}`,
       })] },
     });
@@ -1602,7 +1471,7 @@ async function runDispatcher({
   }
   const wrongWorkflowPath = await runDispatcher({
     tuples: [tuple],
-    inventories: { pull_request: [producer(tuple, "pull_request", "in_progress", null, {
+    inventories: { repository_dispatch: [producer(tuple, "repository_dispatch", "in_progress", null, {
       path: ".github/workflows/other.yml@refs/heads/develop",
     })] },
   });
@@ -1612,12 +1481,12 @@ async function runDispatcher({
     "an exact-tuple producer with an unrelated workflow path must emit an error");
 
   for (const [status, conclusion] of [
-    ["completed", "failure"],
     ["completed", "cancelled"],
+    ["completed", "timed_out"],
   ]) {
     const result = await runDispatcher({
       tuples: [tuple],
-      inventories: { pull_request: [producer(tuple, "pull_request", status, conclusion)] },
+      inventories: { repository_dispatch: [producer(tuple, "repository_dispatch", status, conclusion)] },
     });
     assert.equal(result.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh-request").length, 1,
       `${conclusion} producer must allow an exact-tuple retry`);
@@ -1625,28 +1494,28 @@ async function runDispatcher({
 
   const orderedProducerInventory = async (older, newer, newerConclusion = null) => runDispatcher({
     tuples: [tuple],
-    inventories: { pull_request: [
-      producer(tuple, "pull_request", older[0], older[1], {
+    inventories: { repository_dispatch: [
+      producer(tuple, "repository_dispatch", older[0], older[1], {
         id: 10101,
         created_at: "2026-01-01T00:00:00Z",
       }),
-      producer(tuple, "pull_request", newer[0], newerConclusion, {
+      producer(tuple, "repository_dispatch", newer[0], newerConclusion, {
         id: 10102,
         created_at: "2026-01-02T00:00:00Z",
       }),
     ] },
   });
-  for (const conclusion of ["failure", "cancelled"]) {
+  for (const conclusion of ["timed_out", "cancelled"]) {
     const newestFailure = await orderedProducerInventory(
       ["completed", "success"], ["completed", conclusion], conclusion
     );
-    assert.equal(newestFailure.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh-request").length, 1,
-      `newer ${conclusion} producer must allow refresh despite an older success`);
+    assert.equal(newestFailure.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh-request").length, 0,
+      `newer ${conclusion} producer cannot erase a still-unclassified older typed success`);
   }
   for (const [olderStatus, olderConclusion, newestStatus, newestConclusion, suppress] of [
     ["completed", "failure", "in_progress", null, true],
     ["completed", "success", "in_progress", null, true],
-    ["completed", "failure", "completed", "success", false],
+    ["completed", "failure", "completed", "success", true],
   ]) {
     const newestUsable = await orderedProducerInventory(
       [olderStatus, olderConclusion], [newestStatus, newestConclusion], newestConclusion
@@ -1657,9 +1526,9 @@ async function runDispatcher({
   }
   const ambiguousNewest = await runDispatcher({
     tuples: [tuple],
-    inventories: { pull_request: [
-      producer(tuple, "pull_request", "completed", "success", { id: 10103 }),
-      producer(tuple, "pull_request", "completed", "failure", { id: 10104 }),
+    inventories: { repository_dispatch: [
+      producer(tuple, "repository_dispatch", "completed", "success", { id: 10103 }),
+      producer(tuple, "repository_dispatch", "completed", "failure", { id: 10104 }),
     ] },
   });
   assert.equal(ambiguousNewest.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh-request").length, 0,
@@ -1687,11 +1556,11 @@ async function runDispatcher({
   const numbers = (result) => runtimeDispatches(result).map(item => item.client_payload.pr_number);
   const existingFirst = await runDispatcher({
     tuples: [tuple, sibling],
-    inventories: { pull_request: [producer(tuple, "pull_request", "in_progress")] },
+    inventories: { repository_dispatch: [producer(tuple, "repository_dispatch", "in_progress")] },
   });
   assert.deepEqual(numbers(existingFirst), ["102"], "existing first PR must not starve second");
   assert.equal(existingFirst.errors.length, 0, existingFirst.errors.join("\n"));
-  for (const event of ["pull_request", "repository_dispatch"]) {
+  for (const event of ["repository_dispatch"]) {
     for (const [status, conclusion, earlierActive] of [
       ["completed", "cancelled", false],
       ["completed", "timed_out", false],
@@ -1700,11 +1569,10 @@ async function runDispatcher({
     ]) {
       const laterProducer = producer(sibling, event, "queued", null, {created_at: "2026-01-03T00:00:00Z"});
       const inventories = {
-        pull_request: [producer(tuple, "pull_request", "in_progress")],
-        repository_dispatch: [],
+        repository_dispatch: [producer(tuple, "repository_dispatch", "in_progress")],
       };
       inventories[event].push(laterProducer);
-      if (earlierActive) inventories.pull_request.push(producer(sibling, "pull_request", "in_progress", null, {
+      if (earlierActive) inventories.repository_dispatch.push(producer(sibling, "repository_dispatch", "in_progress", null, {
         id: 90204, created_at: "2026-01-02T00:00:00Z",
       }));
       let transitions = 0;
@@ -1724,21 +1592,21 @@ async function runDispatcher({
         `${event} ${status}/${conclusion} must use target-fresh evidence without duplicating an earlier active exact producer`);
       assert.equal(changedBetweenTargets.inventoryCalls.filter(request =>
         request.created !== "2026-01-08T00:00:00.000Z..*"
-      ).length, needsRefresh ? 6 : 4,
-      "each target gets both event inventories, with another full snapshot only before a required runtime POST");
+      ).length, needsRefresh ? 3 : 2,
+      "each target gets typed inventory, with another full snapshot only before a required runtime POST");
       assert.equal(previewDispatches(changedBetweenTargets).length, 2,
         "fresh producer classification must retain independent preview reconciliation for both targets");
       assert.deepEqual(changedBetweenTargets.errors, [], "fresh terminal or active producer evidence is classifiable");
       assertRequestContracts(changedBetweenTargets);
     }
   }
-  const unavailableLaterInventories = {pull_request: [
-    producer(tuple, "pull_request", "in_progress"), producer(sibling, "pull_request", "queued"),
+  const unavailableLaterInventories = {repository_dispatch: [
+    producer(tuple, "repository_dispatch", "in_progress"), producer(sibling, "repository_dispatch", "queued"),
   ]};
   const unavailableLaterInventory = await runDispatcher({
     tuples: [tuple, sibling], inventories: unavailableLaterInventories,
     afterPreviewDispatch: request => {
-      if (request.client_payload.pr_number === tuple.prNumber) unavailableLaterInventories.pull_request = {malformed: true};
+      if (request.client_payload.pr_number === tuple.prNumber) unavailableLaterInventories.repository_dispatch = {malformed: true};
     },
   });
   assert.deepEqual(numbers(unavailableLaterInventory), [], "unavailable target-fresh evidence cannot authorize a runtime POST");
@@ -1764,14 +1632,14 @@ async function runDispatcher({
   });
   const refreshedAfterEarlierTarget = await runDispatcher({
     tuples: [tuple, sibling],
-    inventories: {pull_request: [producer(tuple, "pull_request", "in_progress")]},
+    inventories: {repository_dispatch: [producer(tuple, "repository_dispatch", "in_progress")]},
     lateProducer: lateSiblingProducer,
   });
   assert.deepEqual(numbers(refreshedAfterEarlierTarget), [],
     "a full fresh inventory for the second target must find a producer absent during the earlier target's decision");
   assert.equal(refreshedAfterEarlierTarget.inventoryCalls.filter(request =>
     request.created !== "2026-01-08T00:00:00.000Z..*"
-  ).length, 4, "both event kinds must be refreshed even when the earlier target reused an existing producer");
+  ).length, 2, "typed inventory must be refreshed even when the earlier target reused an existing producer");
   assert.equal(previewDispatches(refreshedAfterEarlierTarget).length, 2,
     "the later target's producer discovery must not suppress independent preview reconciliation");
   assert.equal(refreshedAfterEarlierTarget.errors.length, 0, refreshedAfterEarlierTarget.errors.join("\n"));
@@ -1781,8 +1649,8 @@ async function runDispatcher({
       id: 90203, created_at: "2026-01-03T00:00:00Z",
     }),
   });
-  assert.deepEqual(numbers(lateNative), [],
-    "a native producer that appears after the first inventory suppresses the exact runtime POST");
+  assert.deepEqual(numbers(lateNative), [tuple.prNumber],
+    "a newly visible native producer cannot supply the required typed proof");
   assert.equal(previewDispatches(lateNative).length, 1,
     "a newly visible runtime producer leaves independent preview reconciliation available");
   assert.equal(lateNative.errors.length, 0, lateNative.errors.join("\n"));
@@ -1866,29 +1734,29 @@ async function runDispatcher({
   assert(vanishedBase.errors.some(message => message.includes("Cannot read current base for PR #101")));
   const unknownFirst = await runDispatcher({
     tuples: [tuple, sibling],
-    inventories: { pull_request: [producer(tuple, "pull_request", "in_progress", null, {
+    inventories: { repository_dispatch: [producer(tuple, "repository_dispatch", "in_progress", null, {
       repository: { full_name: "other/repo" },
     })] },
   });
   assert.deepEqual(numbers(unknownFirst), ["102"], "invalid first PR evidence must not starve second");
   assert(unknownFirst.errors.some(message => message.includes("PR #101") && message.includes("no dispatch issued")));
 
-  const secondPageRuns = runsDescending("pull_request", "2026-01-02T00:00:00Z");
-  secondPageRuns.push(producer(tuple, "pull_request", "in_progress"));
-  const secondPage = await runDispatcher({ tuples: [tuple], inventories: { pull_request: {
+  const secondPageRuns = runsDescending("repository_dispatch", "2026-01-02T00:00:00Z");
+  secondPageRuns.push(producer(tuple, "repository_dispatch", "in_progress"));
+  const secondPage = await runDispatcher({ tuples: [tuple], inventories: { repository_dispatch: {
       initial: secondPageRuns, refined: [], refinedCreated: "2026-01-02T00:00:00Z..*",
     } } });
   assert.deepEqual(numbers(secondPage), [], "exact page-two producer must suppress duplicate");
   assert.equal(secondPage.errors.length, 0, "page two at the original cutoff must not be treated as malformed refinement");
-  assert(secondPage.inventoryCalls.some(request => request.event === "pull_request" && request.page === 2));
+  assert(secondPage.inventoryCalls.some(request => request.event === "repository_dispatch" && request.page === 2));
   assert(secondPage.inventoryCalls.every(request => request.page <= 10));
 
-  const overBoundPage = runsDescending("pull_request", "2026-01-02T00:00:00Z");
-  overBoundPage[0] = producer(tuple, "pull_request", "in_progress", null, {
+  const overBoundPage = runsDescending("repository_dispatch", "2026-01-02T00:00:00Z");
+  overBoundPage[0] = producer(tuple, "repository_dispatch", "in_progress", null, {
     created_at: "2026-01-02T00:00:00Z",
   });
   const refinedBound = await runDispatcher({
-    tuples: [tuple], callback: {updated_at: "2026-01-03T00:00:00Z"}, inventories: { pull_request: {
+    tuples: [tuple], callback: {updated_at: "2026-01-03T00:00:00Z"}, inventories: { repository_dispatch: {
       total_count: 1001, runs: overBoundPage, refinedCreated: "2026-01-02T00:00:00Z..*", refined: [overBoundPage[0]], refinedTotalCount: 1,
     } },
   });
@@ -1896,7 +1764,7 @@ async function runDispatcher({
   assert.equal(refinedBound.errors.length, 0);
   assert(refinedBound.inventoryCalls.some(request => request.created === "2026-01-02T00:00:00Z..*"));
 
-  const unrelatedInflight = producer(sibling, "pull_request", "in_progress", null, {created_at: "2026-01-02T00:00:00Z"});
+  const unrelatedInflight = producer(sibling, "repository_dispatch", "in_progress", null, {created_at: "2026-01-02T00:00:00Z"});
   const completedRefresh = producer(tuple, "repository_dispatch", "completed", "success", {
     created_at: "2026-01-01T12:00:00Z",
     run_started_at: "2026-01-01T12:01:00Z", updated_at: "2026-01-01T12:10:00Z",
@@ -1910,12 +1778,24 @@ async function runDispatcher({
       {name: "Known canonical transition PLAY failure with successful authenticated cleanup", status: "completed", conclusion: "skipped"},
     ]};
   const successfulJobs = {[completedRefresh.id]: {total_count: 1, jobs: [successfulJob]}};
+  const foreignBaseClaim = {
+    id: completedRefresh.id + 1000000, run_id: completedRefresh.id, run_attempt: completedRefresh.run_attempt,
+    name: "Derive Runtime Image Metadata", head_sha: completedRefresh.head_sha, status: "completed", conclusion: "success",
+    steps: [{name: `Runtime refresh claim generation 1 attempt 1 tag ${sha("8")}`,
+      status: "completed", conclusion: "success"}],
+  };
+  for (const claimJobs of [[], [foreignBaseClaim]]) {
+    const unboundSuccess = await runDispatcher({tuples: [tuple], inventories: {repository_dispatch: [completedRefresh]},
+      runtimeAttemptJobs: successfulJobs, runtimeClaimJobs: {[completedRefresh.id]: claimJobs}});
+    assert.deepEqual(numbers(unboundSuccess), ["101"],
+      "an exact successful same-tip run cannot suppress a different or unproven base-ref claim");
+    assert.deepEqual(unboundSuccess.errors, []);
+  }
   const refinedCompleted = await runDispatcher({
     tuples: [tuple], callback: {updated_at: "2026-01-01T06:00:00Z"},
     inventories: {
-      pull_request: {total_count: 1001, runs: [unrelatedInflight], refinedCreated: "2026-01-01T06:00:00Z..*",
-        refined: [unrelatedInflight], refinedTotalCount: 1},
-      repository_dispatch: [completedRefresh],
+      repository_dispatch: {total_count: 1001, runs: [unrelatedInflight, completedRefresh], refinedCreated: "2026-01-01T06:00:00Z..*",
+        refined: [unrelatedInflight, completedRefresh], refinedTotalCount: 2},
     },
     runtimeAttemptJobs: successfulJobs,
   });
@@ -1928,33 +1808,33 @@ async function runDispatcher({
 
   const narrowedAbsence = await runDispatcher({
     tuples: [tuple], callback: {updated_at: "2026-01-03T00:00:00Z"},
-    inventories: {pull_request: {total_count: 1001, runs: [unrelatedInflight], refinedCreated: "2026-01-02T00:00:00Z..*",
+    inventories: {repository_dispatch: {total_count: 1001, runs: [unrelatedInflight], refinedCreated: "2026-01-02T00:00:00Z..*",
       refined: [unrelatedInflight], refinedTotalCount: 1}},
   });
   assert.deepEqual(numbers(narrowedAbsence), [], "narrowed empty exact-producer slice cannot exclude older omitted producers");
   assert(narrowedAbsence.errors.some(message => message.includes("truncated initial inventory")));
 
   for (const args of [
-    { inventories: { pull_request: {
+    { inventories: { repository_dispatch: {
       total_count: 1001, runs: overBoundPage, refinedCreated: "2026-01-02T00:00:00Z..*", refined: overBoundPage, refinedTotalCount: 1001,
     } } },
-    { inventories: { pull_request: {
+    { inventories: { repository_dispatch: {
       total_count: 1001, runs: overBoundPage, refinedCreated: "2026-01-02T00:00:00Z..*", refined: [], refinedTotalCount: 0,
     } } },
-    { inventories: { pull_request: {
+    { inventories: { repository_dispatch: {
       initial: secondPageRuns, initialPageTotals: {1: 101, 2: 102},
     } } },
-    { inventories: { pull_request: { total_count: 1000, runs: [] } } },
-    { inventories: { pull_request: { total_count: 101, runs: [] } } },
-    { inventories: { pull_request: { total_count: 1, runs: [] } } },
-    { apiFailure: "pull_request" },
-    { inventories: { pull_request: { malformed: true } } },
-    { inventories: { pull_request: [null] } },
-    { inventories: { pull_request: [producer(tuple, "pull_request", "completed", "success", {
+    { inventories: { repository_dispatch: { total_count: 1000, runs: [] } } },
+    { inventories: { repository_dispatch: { total_count: 101, runs: [] } } },
+    { inventories: { repository_dispatch: { total_count: 1, runs: [] } } },
+    { apiFailure: "repository_dispatch" },
+    { inventories: { repository_dispatch: { malformed: true } } },
+    { inventories: { repository_dispatch: [null] } },
+    { inventories: { repository_dispatch: [producer(tuple, "repository_dispatch", "completed", "success", {
       created_at: "not-a-workflow-run-timestamp",
     })] } },
-    { inventories: { pull_request: [producer(tuple, "pull_request", "queued"), producer(tuple, "pull_request", "queued")] } },
-    { inventories: { pull_request: { total_count: 1001, runs: runsDescending("pull_request", "2026-01-02T00:00:00Z") } } },
+    { inventories: { repository_dispatch: [producer(tuple, "repository_dispatch", "queued"), producer(tuple, "repository_dispatch", "queued")] } },
+    { inventories: { repository_dispatch: { total_count: 1001, runs: runsDescending("repository_dispatch", "2026-01-02T00:00:00Z") } } },
   ]) {
     const uncertain = await runDispatcher({ tuples: [tuple], ...args });
     assert.deepEqual(numbers(uncertain), [], "unknown inventory must never dispatch runtime work");
@@ -1969,11 +1849,12 @@ async function runDispatcher({
     });
     assert.deepEqual(numbers(result), [], "a usable exact completed refresh suppresses a duplicate even if it completed before Validation");
     assert.deepEqual(result.errors, []);
-    assert.deepEqual(result.runtimeRunReads, [completedRefresh.id, completedRefresh.id], "reuse requires a final current-attempt read");
+    assert.deepEqual(result.runtimeRunReads, [completedRefresh.id, completedRefresh.id, completedRefresh.id],
+      "reuse verifies the same-base claim plus the final current source attempt");
   }
   const upload = {name: "Upload preview image artifact", status: "completed", conclusion: "success",
     started_at: "2026-01-01T12:02:30Z", completed_at: "2026-01-01T12:02:40Z"};
-  const artifact = {id: 404, name: `pr-runtime-images-pr-merge-${tuple.mergeSha}`, expired: true,
+  const artifact = {id: 404, name: `pr-runtime-images-pr-merge-${tuple.mergeSha}-attempt-${completedRefresh.run_attempt}`, expired: true,
     workflow_run: {id: completedRefresh.id, head_sha: completedRefresh.head_sha},
     digest: `sha256:${"b".repeat(64)}`, created_at: "2026-01-01T12:02:35Z"};
   const publisher = {id: 991, workflow_id: 702, run_attempt: 1, name: "Publish PR Runtime Images",
@@ -1992,6 +1873,9 @@ async function runDispatcher({
         status: "completed", conclusion: "failure"},
     ]},
   ];
+  const callbackPublisher = {...publisher, id: 997, event: "workflow_run",
+    display_title: `Publish PR Runtime Images ${completedRefresh.display_title} source-run-${completedRefresh.id} attempt-${completedRefresh.run_attempt}`};
+  const callbackJob = {...publisherJob, id: 998, run_id: callbackPublisher.id};
   for (const [disposition, overrides, expected] of [
     ["expiry rejected by the exact resolver before any tag writer", {jobs: expiredBeforeWrite}, ["101"]],
     ["resolver failure lacks a typed expiry marker", {jobs: [expiredBeforeWrite[0],
@@ -2002,9 +1886,17 @@ async function runDispatcher({
     ["publisher may still be running", {run: {...publisher, status: "in_progress", conclusion: null}}, []],
     ["publisher already succeeded", {run: {...publisher, conclusion: "success"}}, []],
     ["publisher could have written some tags", {job: {...publisherJob, steps: [{...noWrite, conclusion: "failure"}]}}, []],
+    ["sole callback proves failure before writing tags", {run: callbackPublisher, job: callbackJob}, ["101"]],
+    ["sole callback may have written tags", {run: callbackPublisher,
+      job: {...callbackJob, steps: [{...noWrite, started_at: "2026-01-01T12:12:12Z"}]}}, []],
     ["artifact is still retained", {artifact: {...artifact, expired: false}}, []],
     ["artifact is from a different upload window", {artifact: {...artifact, created_at: "2026-01-01T11:58:00Z"}}, []],
-    ["other exact publisher exists", {inventory: [publisher, {...publisher, id: 999}]}, []],
+    ["two exact publishers cannot prove a unique pre-write failure", {inventory: [publisher, callbackPublisher],
+      additional: {[callbackPublisher.id]: {run: callbackPublisher, jobs: [callbackJob]}}}, []],
+    ["one wake path could have written tags", {inventory: [publisher, callbackPublisher],
+      additional: {[callbackPublisher.id]: {run: callbackPublisher,
+        jobs: [{...callbackJob, steps: [{...noWrite, started_at: "2026-01-01T12:12:12Z"}]}]}}}, []],
+    ["other exact publisher for the same wake exists", {inventory: [publisher, {...publisher, id: 999}]}, []],
     ["publisher inventory is incomplete", {totalCount: 101}, []],
     ["publisher rerun became current", {latest: {...publisher, run_attempt: 4}}, []],
     ["legacy publisher cannot be tied to the selected attempt", {run: {...publisher,
@@ -2016,6 +1908,10 @@ async function runDispatcher({
       publication: {run: publisher, artifact, job: publisherJob, ...overrides}});
     assert.deepEqual(numbers(result), expected, disposition);
     assert.deepEqual(result.errors, []);
+    if (overrides.run === callbackPublisher) {
+      assert(result.apiRequestRecords.some(({name, options}) => name === "actions.listJobsForWorkflowRunAttempt" &&
+        options.run_id === callbackPublisher.id && options.attempt_number === callbackPublisher.run_attempt), disposition);
+    }
   }
   const artifactOnly = {...successfulJob, name: "PR Full-Stack Smoke (runtime-required=false)",
     steps: successfulJob.steps.filter(step => !["Run credential-free full-stack smoke", "Stop smoke stack",
@@ -2035,7 +1931,7 @@ async function runDispatcher({
   ]) {
     const result = await runDispatcher({tuples: [tuple], callback: {updated_at: "2026-01-04T00:00:00Z"},
       inventories: {repository_dispatch: [completedRefresh]}, runtimeAttemptJobs: {[completedRefresh.id]: {total_count: 1, jobs: [job]}}});
-    assert.deepEqual(numbers(result), ["101"], "a green but unusable exact attempt must not suppress the refresh");
+    assert.deepEqual(numbers(result), [], "a green exact attempt with unusable proof leaves publication unresolved");
     assert.deepEqual(result.errors, []);
   }
   const recentTransition = await runDispatcher({
@@ -2062,8 +1958,10 @@ async function runDispatcher({
         inventories: {repository_dispatch: [existing]},
       });
       assert.deepEqual(numbers(replaced), ["101"], `${conclusion} exact typed producer permits only one replacement`);
-      assert.deepEqual(replaced.runtimeRunReads, [existing.id, existing.id],
+      assert.deepEqual(replaced.runtimeRunReads.slice(0, 2), [existing.id, existing.id],
         "both initial selection and the final pre-POST fence require fresh native terminal-attempt proof");
+      assert.equal(replaced.runtimeRunReads.length, 3);
+      assert.notEqual(replaced.runtimeRunReads[2], existing.id, "post-POST proof reads the replacement, not the old terminal run");
       assert.equal(previewDispatches(replaced).length, 1, "terminal runtime recovery retains independent preview handoff");
       assert.deepEqual(replaced.errors, []);
       assertRequestContracts(replaced);
@@ -2082,7 +1980,8 @@ async function runDispatcher({
     });
     assert.deepEqual(numbers(held), [],
       "legacy failure/PLAY and unknown dispositions keep the existing typed refresh hold");
-    if (conclusion !== "failure") assert.deepEqual(held.runtimeRunReads, [], "unrelated conclusions need no native classification");
+    if (conclusion !== "failure") assert.deepEqual(held.runtimeRunReads, [terminalTyped(conclusion).id],
+      "unrelated conclusions still need exact base-ref custody");
     assert.deepEqual(held.errors, []);
   }
   const failedTyped = {...terminalTyped("failure"), run_started_at: "2026-01-03T00:01:00Z", updated_at: "2026-01-03T00:04:00Z"};
@@ -2091,8 +1990,23 @@ async function runDispatcher({
   const failedJob = {id: 72, name: "PR Full-Stack Smoke (runtime-required=true)", workflow_name: failedTyped.display_title,
     run_id: failedTyped.id, run_attempt: failedTyped.run_attempt, head_sha: failedTyped.head_sha, status: "completed", conclusion: "failure",
     started_at: "2026-01-03T00:01:01Z", completed_at: "2026-01-03T00:03:00Z", steps: [diagnosticMarker]};
+  const attemptScopedJob = {...failedJob};
+  delete attemptScopedJob.run_attempt;
+  const producerCompletedDuringInventory = await runDispatcher({
+    tuples: [tuple],
+    callback: {updated_at: "2026-01-02T00:00:00Z"},
+    inventories: {repository_dispatch: [{...failedTyped, status: "in_progress", conclusion: null}]},
+    runtimeRunOverrides: {[failedTyped.id]: failedTyped},
+    runtimeNativeAttempts: {[failedTyped.id]: failedTyped},
+    runtimeAttemptJobs: {[failedTyped.id]: {total_count: 1, jobs: [attemptScopedJob]}},
+  });
+  assert.deepEqual(numbers(producerCompletedDuringInventory), ["101"],
+    "a fresh native terminal result releases a stale inventory hold after exact attempt proof");
+  assert.deepEqual(producerCompletedDuringInventory.errors, []);
   for (const [jobs, total, expected] of [
     [[failedJob], 1, ["101"]],
+    [[attemptScopedJob], 1, ["101"]],
+    [[{...failedJob, run_attempt: null}], 1, []],
     [[{...failedJob, steps: [{...diagnosticMarker, started_at: null, completed_at: null}]}], 1, ["101"]],
     [[{...failedJob, steps: [{name: diagnosticMarker.name, status: "completed", conclusion: "skipped"}]}], 1, ["101"]],
     [[{...failedJob, steps: [{...diagnosticMarker, conclusion: "success"}]}], 1, []],
@@ -2109,7 +2023,11 @@ async function runDispatcher({
     const result = await runDispatcher({tuples:[tuple], callback:{updated_at: "2026-01-02T00:00:00Z"},
       inventories: {repository_dispatch:[failedTyped]}, runtimeAttemptJobs: {[failedTyped.id]: {total_count: total, jobs}}});
     assert.deepEqual(numbers(result), expected);
-    assert.deepEqual(result.errors, []);
+    if (total !== jobs.length) {
+      assert(result.errors.some(message => message.includes("incomplete claim job evidence")));
+    } else {
+      assert.deepEqual(result.errors, []);
+    }
   }
   for (const attempt of [{...failedTyped, run_started_at: "2026-01-03T01:00:00Z", updated_at: "2026-01-03T01:04:00Z"},
     {...failedTyped, run_attempt: 2}, {...failedTyped, repository: {full_name: "other/repo"}},
@@ -2125,7 +2043,7 @@ async function runDispatcher({
     runtimeAttemptJobs: {[failedTyped.id]: {total_count: 1, jobs: [failedJob]}}});
   assert.deepEqual(numbers(supersededFailure), [], "a rerun beginning during native attempt/job proof must retain the failed refresh hold");
   assert.deepEqual(supersededFailure.runtimeRunReads, [failedTyped.id, failedTyped.id]);
-  assert.deepEqual(supersededFailure.errors, []);
+  assert(supersededFailure.errors.some(message => message.includes("changed during exact attempt proof")));
   const validRerun = {...failedTyped, run_attempt: 2};
   const validRerunJob = {...failedJob, run_attempt: 2, started_at: "2026-01-03T01:00:01Z", completed_at: "2026-01-03T01:03:00Z",
     steps: [{name: diagnosticMarker.name, status: "completed", conclusion: "skipped", started_at: null, completed_at: null}]};
@@ -2134,13 +2052,13 @@ async function runDispatcher({
     runtimeAttemptJobs: {[validRerun.id]: {total_count: 1, jobs: [validRerunJob]}}});
   assert.deepEqual(numbers(rerunRecovery), ["101"], "a genuinely executed exact rerun is not constrained by stale run-wide timestamps");
   assert.deepEqual(rerunRecovery.errors, []);
-  const earlierRunning = producer(tuple, "pull_request", "in_progress", null, {
+  const earlierRunning = producer(tuple, "repository_dispatch", "in_progress", null, {
     id: 10101, created_at: "2026-01-02T00:00:00Z",
   });
   for (const conclusion of ["cancelled", "timed_out", "failure"]) {
     const unusable = conclusion === "failure" ? failedTyped : terminalTyped(conclusion);
     const retained = await runDispatcher({tuples: [tuple],
-      inventories: {pull_request: [earlierRunning], repository_dispatch: [unusable]},
+      inventories: {repository_dispatch: [earlierRunning, unusable]},
       runtimeAttemptJobs: {[unusable.id]: {total_count: 1, jobs: [failedJob]}}});
     assert.deepEqual(numbers(retained), [], "discarding a terminal typed replacement must reveal an earlier viable exact producer, not dispatch again");
     assert(retained.infos.some(message => message.includes(`exact tuple producer ${earlierRunning.id} remains in_progress`)));
@@ -2215,34 +2133,55 @@ async function runDispatcher({
   assert.equal(manyInvisible.timerPostCounts[0], 12, "all runtime POSTs precede the first visibility wait");
   assert.equal(manyInvisible.waitedMillis, 120000, "fan-out shares exactly one visibility window");
   const visibilityFloor = "2026-01-08T00:00:00.000Z..*";
-  const observations = manyInvisible.inventoryCalls.filter(request => request.created === visibilityFloor);
-  assert.equal(observations.length, 48, "each interval checks typed and native visibility within the same window");
-  for (const event of ["repository_dispatch", "pull_request"]) {
-    assert.equal(observations.filter(request => request.event === event).length, 24);
+  const nativeFloor = "2026-01-01T00:00:00.000Z..*";
+  for (const [event, floor] of [["repository_dispatch", visibilityFloor], ["pull_request", nativeFloor]]) {
+    const perEvent = manyInvisible.inventoryCalls.filter(request => request.event === event && request.created === floor);
+    assert.equal(perEvent.length, 24, "each interval checks both progress paths within the shared window");
+    assert(perEvent.every(request => request.page === 1 && request.per_page === 100));
   }
-  assert(observations.every(request => request.page === 1 && request.per_page === 100));
   const nativeProducer = producer(tuple, "pull_request", "in_progress", null, {
-    created_at: "2026-01-08T00:00:00Z",
+    created_at: "2026-01-07T23:59:59Z",
     pull_requests: [{number: Number(tuple.prNumber), head: {sha: tuple.headSha}, base: {sha: tuple.baseSha, ref: "develop"}}],
   });
-  const reused = await runDispatcher({tuples: [tuple], hideDispatchVisibility: true, observedNativeProducer: nativeProducer});
-  assert.deepEqual(numbers(reused), ["101"]);
-  assert.deepEqual(reused.errors, []);
-  assert.deepEqual(reused.runtimeRunReads, [nativeProducer.id]);
-  assert.equal(reused.waitedMillis, 0);
-  assert(reused.infos.some(message => message.includes("Exact native runtime producer") &&
-    message.includes("separate from admission")));
-  const movedNative = await runDispatcher({tuples: [tuple], hideDispatchVisibility: true, observedNativeProducer: nativeProducer,
-    runtimeRunOverrides: {[nativeProducer.id]: {run_attempt: nativeProducer.run_attempt + 1}}});
-  assert.deepEqual(numbers(movedNative), ["101"]);
-  assert(movedNative.errors.some(message => message.includes("visibility is unknown")));
-  assert(manyInvisible.inventoryCalls.some(request => request.event === "pull_request" && request.created !== visibilityFloor),
-    "broad preflight still checks native producers");
-  assert(manyInvisible.inventoryCalls.some(request => request.event === "repository_dispatch" && request.created !== visibilityFloor),
-    "broad preflight still checks existing dispatch producers");
+  const nativeProgress = await runDispatcher({tuples: [tuple], hideDispatchVisibility: true, observedNativeProducer: nativeProducer,
+    inventories: {pull_request: [nativeProducer]}});
+  assert.deepEqual(numbers(nativeProgress), ["101"], "native progress cannot suppress the typed admission request");
+  assert.deepEqual(nativeProgress.errors, []);
+  assert.deepEqual(nativeProgress.runtimeRunReads, [nativeProducer.id]);
+  assert.equal(nativeProgress.waitedMillis, 0);
+  assert(nativeProgress.infos.some(message => message.includes("typed admission remains separate and unconfirmed")));
+  assert(!nativeProgress.infos.some(message => message.includes("became visible after")),
+    "native activity is neither typed visibility nor attribution to the POST");
+  for (const override of [
+    {run_attempt: 2}, {status: "completed", conclusion: "failure"},
+    {pull_requests: [{number: Number(tuple.prNumber), head: {sha: tuple.headSha},
+      base: {sha: tuple.baseSha, ref: "same-tip-other-ref"}}]},
+  ]) {
+    const heldNative = await runDispatcher({tuples: [tuple], hideDispatchVisibility: true, observedNativeProducer: nativeProducer,
+      runtimeRunOverrides: {[nativeProducer.id]: override}});
+    assert.deepEqual(numbers(heldNative), ["101"]);
+    assert(heldNative.errors.some(message => message.includes("visibility is unknown")));
+  }
+  assert(manyInvisible.inventoryCalls.every((request, index) => request.event === "repository_dispatch" ||
+    manyInvisible.observationPostCounts[index] === 12), "native progress queries never replace typed-only admission proof");
+  let earlierProofAvailable = false;
+  const earlierBound = await runDispatcher({tuples: [tuple], hideDispatchVisibility: true,
+    inventories: {repository_dispatch: [earlierRunning]},
+    runtimeClaimJobs: {get [earlierRunning.id]() {
+      return earlierProofAvailable ? undefined : [];
+    }},
+    afterPreviewDispatch: () => { earlierProofAvailable = true; },
+  });
+  assert.deepEqual(numbers(earlierBound), ["101"], "the unbound pre-POST producer cannot suppress admission");
+  assert.deepEqual(earlierBound.errors, []);
+  assert(earlierBound.infos.some(message => message.includes(`Existing exact typed runtime producer ${earlierRunning.id}/1 is active`)));
+  assert(!earlierBound.infos.some(message => message.includes("became visible after")),
+    "existing work must not be credited as new post-POST visibility");
   const sameSecond = await runDispatcher({tuples: [tuple], initialTime: "2026-01-08T00:00:00.200Z",
-    visibilityResponse: (_request, [posted]) => ({total_count: 1,
-      workflow_runs: [{...posted, created_at: "2026-01-08T00:00:00Z"}]}),
+    visibilityResponse: (_request, [posted]) => {
+      posted.created_at = "2026-01-08T00:00:00Z";
+      return {total_count: 1, workflow_runs: [posted]};
+    },
   });
   assert.deepEqual(numbers(sameSecond), ["101"]);
   assert.deepEqual(sameSecond.errors, [], "a unique new exact run in the POST's timestamp second is visible");
@@ -2421,7 +2360,7 @@ async function runDispatcher({
     "accepted handoffs before and after the failed target are still observed");
   assert(changedFilesFailure.errors.some(error => error.includes("Cannot verify runtime changed files for PR #102")));
   assert(!changedFilesFailure.errors.some(error => error.includes("visibility is unknown")));
-  const previewUnknown = await runDispatcher({tuples: [previewTuple], apiFailure: "pull_request"});
+  const previewUnknown = await runDispatcher({tuples: [previewTuple], apiFailure: "repository_dispatch"});
   assert.equal(runtimeDispatches(previewUnknown).length, 0);
   assert.equal(previewDispatches(previewUnknown).length, 1, "uncertain runtime inventory must not suppress independent preview reconciliation");
   const previewFailed = await runDispatcher({tuples: [previewTuple, sibling], previewFailurePr: "101"});
@@ -2931,7 +2870,10 @@ if "<script>" in summary:
     raise SystemExit("trusted PR image publisher emitted unescaped HTML")
 PY
 
-require_contains "$image_wait_path" 'publish-pr-runtime-images.yml/runs?event={event}&created={lower_text}..{upper_text}&per_page=100'
+# shellcheck disable=SC2016 # This assertion intentionally matches the unevaluated workflow default.
+require_contains "$image_wait_path" '"${5:-publish-pr-runtime-images.yml}"'
+require_contains "$image_wait_path" '{workflow}/runs?event={event}&created={lower_text}..{upper_text}&per_page=100'
+require_contains "$image_wait_path" 'for publisher_event in workflow_run repository_dispatch; do'
 require_contains "$image_wait_path" '"Publish", "PR", "Runtime", "Images", "Build", "Runtime", "Images"'
 require_contains "$image_wait_path" 're.fullmatch(r"pr-[1-9][0-9]{0,50}", tokens[8])'
 require_contains "$image_wait_path" 'tokens[9] == f"base-{base_sha}"'
@@ -3034,37 +2976,6 @@ EOF
   require_contains "$contract_fixture_dir/publisher-checkout-$unexpected_key.error" \
     'publish checkout must define exactly ref and persist-credentials'
 done
-cat >"$contract_fixture_dir/ordered-sequence.txt" <<'EOF'
-prefix first second suffix
-third
-EOF
-require_ordered_sequence "$contract_fixture_dir/ordered-sequence.txt" first second third
-if (require_ordered_sequence "$contract_fixture_dir/ordered-sequence.txt" second first) 2>/dev/null; then
-  echo "require_ordered_sequence must preserve within-line ordering" >&2
-  exit 1
-fi
-cat >"$contract_fixture_dir/branch-return.js" <<'EOF'
-if (
-  examplePredicate ||
-  otherPredicate
-) {
-  const quoted = "{";
-  const message = `template text } {
-    ${JSON.stringify({ nested: "}" })}
-  `;
-  return;
-}
-EOF
-require_branch_return "$contract_fixture_dir/branch-return.js" 'examplePredicate ||'
-cat >"$contract_fixture_dir/branch-non-return.js" <<'EOF'
-if (examplePredicate) {
-  notreturn;
-}
-EOF
-if (require_branch_return "$contract_fixture_dir/branch-non-return.js" examplePredicate) 2>/dev/null; then
-  echo "require_branch_return must match return as a complete token" >&2
-  exit 1
-fi
 cat >"$contract_fixture_dir/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -3080,6 +2991,9 @@ if [[ -n "${CONTRACT_GH_STATE_FILE:-}" ]]; then
 fi
 
 if [[ "$*" == *'/actions/runs/101' ]]; then
+  if [[ -n "${CONTRACT_CURRENT_SOURCE_READ:-}" ]]; then
+    printf '%s\n' "${CONTRACT_CURRENT_SOURCE_ATTEMPT:-2}" >>"$CONTRACT_CURRENT_SOURCE_READ"
+  fi
   printf '{"id":101,"workflow_id":501,"repository":{"full_name":"example/FireMUD"},"head_repository":{"full_name":"example/FireMUD"},"run_attempt":%s,"status":"completed","conclusion":"success","html_url":"https://example.test/runtime/101","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","display_title":"Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","created_at":"2026-07-24T00:01:00Z"}' "${CONTRACT_CURRENT_SOURCE_ATTEMPT:-2}"
   exit 0
 fi
@@ -3107,7 +3021,7 @@ if [[ "$*" == *'/actions/runs/201/attempts/1' || "$*" == *'/actions/runs/202/att
   else
     run=202
     event=repository_dispatch
-    title='Publish PR Runtime Images source-run-101 attempt-2'
+    title='Publish PR Runtime Images requalification source-run-101 attempt-2'
   fi
   printf '{"id":%s,"workflow_id":502,"path":".github/workflows/publish-pr-runtime-images.yml","head_branch":"main","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","run_attempt":1,"name":"Publish PR Runtime Images","event":"%s","status":"completed","conclusion":"success","display_title":"%s","repository":{"full_name":"example/FireMUD"},"head_repository":{"full_name":"example/FireMUD"}}' \
     "$run" "$event" "$title"
@@ -3169,9 +3083,16 @@ bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
 require_contains "$contract_fixture_dir/output" 'Matching runtime-images workflow 101 succeeded'
 require_contains "$contract_fixture_dir/output" 'Trusted PR image publisher 201 succeeded'
 
+cat >"$contract_fixture_dir/proof-clock.sh" <<'EOF'
+# Keep the clock fixed through the proof reads. Stop on the first poll sleep.
+unset SECONDS
+SECONDS=0
+sleep() { SECONDS=$((SECONDS + $1)); }
+EOF
 if CONTRACT_PUBLISHER_MOVE_FILE="$contract_fixture_dir/publisher-moved" \
+  BASH_ENV="$contract_fixture_dir/proof-clock.sh" \
   PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=60 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=60 \
   bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
     >"$contract_fixture_dir/publisher-moved.output" 2>"$contract_fixture_dir/publisher-moved.error"; then
@@ -3231,14 +3152,14 @@ for conclusion in [None, ""]:
     split = subprocess.run(["bash", "-c", "IFS=$'\\t' read -r state id status conclusion url event created attempt workflow; printf '%s\\n' \"$state\" \"$id\" \"$status\" \"$conclusion\" \"$url\" \"$event\" \"$created\" \"$attempt\" \"$workflow\""], input=result.stdout, capture_output=True, text=True)
     assert split.stdout.splitlines() == ["found", "101", "in_progress", "pending", source["html_url"], source["event"], source["created_at"], "2", "501"], "optional conclusion must preserve Bash field positions"
 
-base = {"id": 202, "workflow_id": 502, "run_attempt": 1, "event": "repository_dispatch", "status": "completed", "conclusion": "success", "html_url": "https://example.test/publisher/202", "display_title": "Publish PR Runtime Images source-run-101 attempt-2", "created_at": "2026-07-24T00:04:00Z"}
+base = {"id": 202, "workflow_id": 502, "run_attempt": 1, "event": "repository_dispatch", "status": "completed", "conclusion": "success", "html_url": "https://example.test/publisher/202", "display_title": "Publish PR Runtime Images requalification source-run-101 attempt-2", "created_at": "2026-07-24T00:04:00Z"}
 fixtures = {
     "dispatch-success": base,
-    "dispatch-earlier-attempt": {**base, "display_title": "Publish PR Runtime Images source-run-101 attempt-1"},
+    "dispatch-earlier-attempt": {**base, "display_title": "Publish PR Runtime Images requalification source-run-101 attempt-1"},
     "dispatch-legacy": {**base, "display_title": "Publish PR Runtime Images source-run-101"},
     "callback-earlier-attempt": {**base, "event": "workflow_run",
         "display_title": "Publish PR Runtime Images " + source["display_title"] + " source-run-101 attempt-1"},
-    "dispatch-wrong-source": {**base, "display_title": "Publish PR Runtime Images source-run-999 attempt-2"},
+    "dispatch-wrong-source": {**base, "display_title": "Publish PR Runtime Images requalification source-run-999 attempt-2"},
     "dispatch-wrong-event": {**base, "event": "push"},
     "dispatch-malformed-title": {**base, "display_title": "Publish PR Runtime Images source-run-101 extra"},
     "dispatch-failure": {**base, "conclusion": "failure"},
@@ -3247,7 +3168,7 @@ fixtures = {
 for name, run in fixtures.items():
     (root / (name + ".json")).write_text(json.dumps({"total_count": 1, "fixture_event": "workflow_run" if name.startswith("callback-") else "repository_dispatch", "workflow_runs": [run]}))
 # Matching publication remains discoverable beyond the first page.
-many = [{**base, "id": 300 + index, "display_title": f"Publish PR Runtime Images source-run-{500 + index} attempt-2"} for index in range(100)] + [base]
+many = [{**base, "id": 300 + index, "display_title": f"Publish PR Runtime Images requalification source-run-{500 + index} attempt-2"} for index in range(100)] + [base]
 (root / "dispatch-second-page.json").write_text(json.dumps([{"total_count": 101, "workflow_runs": many[:100]}, {"total_count": 101, "workflow_runs": many[100:]}]))
 (root / "dispatch-overflow.json").write_text(json.dumps({"total_count": 1001, "workflow_runs": many[:100]}))
 (root / "dispatch-incomplete.json").write_text(json.dumps([{"total_count": 101, "workflow_runs": many[:100]}, {"total_count": 101, "workflow_runs": []}]))
@@ -3298,14 +3219,17 @@ for fixture in dispatch-success dispatch-earlier-attempt dispatch-legacy callbac
 done
 if CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
   CONTRACT_CURRENT_SOURCE_ATTEMPT=3 \
+  CONTRACT_CURRENT_SOURCE_READ="$contract_fixture_dir/stale-current-attempt.reads" \
+  BASH_ENV="$contract_fixture_dir/proof-clock.sh" \
   PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=60 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=60 \
   bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
     >"$contract_fixture_dir/stale-current-attempt.output" 2>"$contract_fixture_dir/stale-current-attempt.error"; then
   echo "A superseded producer must not pass even after exact publisher job success" >&2
   exit 1
 fi
+[[ "$(<"$contract_fixture_dir/stale-current-attempt.reads")" == 3 ]]
 require_contains "$contract_fixture_dir/stale-current-attempt.error" 'Runtime-image producer 101 advanced from attempt 2 to 3; selecting fresh proof.'
 
 for job_proof in skipped missing-step wrong-attempt incomplete; do
@@ -3336,72 +3260,6 @@ if (assert_job_excludes runtime-images.yml missing-job 'pull-requests: write') 2
   exit 1
 fi
 
-require_contains "$smoke_path" 'const eventBaseSha = context.payload.pull_request.base.sha;'
-require_contains "$smoke_path" 'const baseRef = context.payload.pull_request.base.ref;'
-require_contains "$smoke_path" 'const eventMergeSha = context.sha;'
-require_contains "$smoke_path" 'github.rest.pulls.get({'
-require_contains "$smoke_path" 'pullRequest.state !== "open" ||'
-require_contains "$smoke_path" 'pullRequest.head.sha !== headSha ||'
-require_contains "$smoke_path" 'pullRequest.base.ref !== baseRef'
-require_contains "$smoke_path" 'const matchingRuns = [];'
-require_contains "$smoke_path" 'let fullSmokeJob = null;'
-require_contains "$smoke_path" 'async function failNonTerminalSnapshot(reason) {'
-# shellcheck disable=SC2016 # Assert literal JavaScript template syntax.
-require_contains "$smoke_path" '`${reason}: ` +'
-require_contains "$smoke_path" 'const maxCompletedJobSnapshotRetries = 8;'
-require_contains "$smoke_path" 'const remainingBeforeJobLookupMs = timeoutMs - (Date.now() - started);'
-require_contains "$smoke_path" 'if (remainingBeforeJobLookupMs <= 0) {'
-require_contains "$smoke_path" 'completedJobSnapshotAttempt <= maxCompletedJobSnapshotRetries'
-require_contains "$smoke_path" 'run_id: matching.id'
-require_contains "$smoke_path" 'completedJobSnapshotAttempt < maxCompletedJobSnapshotRetries'
-require_contains "$smoke_path" 'const remainingBeforeSnapshotSleepMs = timeoutMs - (Date.now() - started);'
-require_contains "$smoke_path" 'if (remainingBeforeSnapshotSleepMs <= 0) {'
-require_contains "$smoke_path" 'Math.min(snapshotSleepMs, remainingBeforeSnapshotSleepMs)'
-require_contains "$smoke_path" 'did not expose a terminal PR Full-Stack Smoke job and smoke step '
-require_contains "$smoke_path" "Runtime images run \${matching.id} succeeded, but PR Full-Stack Smoke job did not complete successfully:"
-require_contains "$smoke_path" 'Stopping obsolete failed full-smoke gate for'
-require_contains "$smoke_path" 'pollIteration % pullRequestCheckInterval === 0'
-require_contains "$smoke_path" 'Stopping obsolete smoke gate for'
-require_ordered_sequence \
-  "$smoke_path" \
-  'if (resolvedIdentity?.obsolete) {' \
-  'return;' \
-  'let matching = await findMatchingRuntimeImagesRun('
-require_branch_return \
-  "$smoke_path" \
-  'if (resolvedIdentity?.obsolete) {'
-require_contains "$smoke_path" 'mode-required'
-require_contains "$smoke_path" 'Build Runtime Images secure-pr-artifact pr-'
-require_contains "$smoke_path" 'sourceEvent: "pull_request",'
-require_contains "$smoke_path" 'sourceEvent: "repository_dispatch",'
-require_contains "$smoke_path" 'event: sourceEvent,'
-require_contains "$smoke_path" 'workflowRunQuery.created = `${pullRequestCreatedAt}..*`;'
-require_contains "$smoke_path" 'github.paginate.iterator('
-require_contains "$smoke_path" 'for await (const response of github.paginate.iterator('
-require_contains "$smoke_path" 'run.display_title !== expectedDisplayTitle'
-require_contains "$smoke_path" 'const pullRequests = run.pull_requests ?? [];'
-require_contains "$smoke_path" 'pullRequests.length > 0 &&'
-require_contains "$smoke_path" '!pullRequests.some'
-require_contains "$smoke_path" 'pullRequest.head?.sha === identity.headSha'
-require_contains "$smoke_path" 'matchingRuns.push({ run, createdAt });'
-require_contains "$smoke_path" 'workflowRunQuery.head_sha = identity.headSha;'
-require_contains "$smoke_path" 'matching.conclusion === "cancelled"'
-require_contains "$smoke_path" 'waiting for an exact repository_dispatch replacement'
-require_contains "$smoke_path" 'const cancelledReplacementTimeoutMs = 5 * 60 * 1000;'
-require_contains "$smoke_path" 'Cancelled runtime-images run ${cancelledRunId} has no exact repository_dispatch replacement '
-require_contains "$smoke_path" 'github.rest.actions.listJobsForWorkflowRun'
-require_contains "$smoke_path" 'job.name === "PR Full-Stack Smoke"'
-require_contains "$smoke_path" 'step.name === "Run credential-free full-stack smoke"'
-require_contains "$smoke_path" 'fullSmokeJob?.status === "completed"'
-require_contains "$smoke_path" 'fullSmokeJob?.conclusion !== "success"'
-require_contains "$smoke_path" 'fullSmokeStep?.status === "completed"'
-require_contains "$smoke_path" 'fullSmokeStep?.conclusion !== "success"'
-require_contains "$smoke_path" 'credential-free full-stack smoke step did not pass'
-require_ordered_sequence \
-  "$smoke_path" \
-  'if (fullSmokeJob?.status === "completed" && !attemptIdentityPending) {' \
-  'if (fullSmokeJob?.conclusion !== "success") {' \
-  'PR Full-Stack Smoke job did not complete successfully:'
 # shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
 require_contains "$smoke_path" 'SMOKE_GATE_REQUIRED: ${{ github.event.action != '\''edited'\'' || github.event.changes.base.ref != null }}'
 # shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
@@ -3421,47 +3279,18 @@ if grep -Fq 'echo "required=${{' "$smoke_path" || grep -Fq 'echo "execute=${{' "
   echo "smoke_gate_context must pass expressions through step env" >&2
   exit 1
 fi
-require_contains "$smoke_path" 'Stopping obsolete completed smoke gate for'
-require_contains "$smoke_path" 'Stopping obsolete stale-snapshot smoke gate for'
-require_ordered_sequence \
-  "$smoke_path" \
-  'github.rest.actions.listJobsForWorkflowRun,' \
-  'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
-require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
-require_ordered_sequence \
-  "$smoke_path" \
-  'async function failNonTerminalSnapshot(reason) {' \
-  'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {' \
-  'core.setFailed('
-require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {'
-require_ordered_sequence \
-  "$smoke_path" \
-  'if (remainingBeforeJobLookupMs <= 0) {' \
-  'await failNonTerminalSnapshot("before the workflow deadline");'
-require_ordered_sequence \
-  "$smoke_path" \
-  'if (remainingBeforeSnapshotSleepMs <= 0) {' \
-  'await failNonTerminalSnapshot("before the workflow deadline");'
-require_ordered_sequence \
-  "$smoke_path" \
-  'const snapshotRetrySummary = maxCompletedJobSnapshotRetries === 0' \
-  'await failNonTerminalSnapshot(snapshotRetrySummary);'
-if grep -Fq 'const matching = runs.find((run) => run.head_sha === headSha);' "$smoke_path"; then
-  echo "Smoke Gate must not accept a runtime-images run by head SHA alone" >&2
-  exit 1
-fi
-
-python3 - "$smoke_path" "$runtime_images_path" <<'PY'
+python3 - "$smoke_path" "$runtime_images_path" "$smoke_tracker_path" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 import yaml
 
-if len(sys.argv) != 3:
-    raise SystemExit("smoke/runtime-images parity contract requires two workflow paths")
-smoke_path, runtime_images_path = map(Path, sys.argv[1:])
+if len(sys.argv) != 4:
+    raise SystemExit("smoke/runtime-images parity contract requires two workflow paths and the tracker path")
+smoke_path, runtime_images_path, smoke_tracker_path = map(Path, sys.argv[1:])
 smoke = smoke_path.read_text(encoding="utf-8")
+tracker = smoke_tracker_path.read_text(encoding="utf-8")
 runtime_images = runtime_images_path.read_text(encoding="utf-8")
 
 
@@ -3504,30 +3333,30 @@ full_files = quoted_entries(
 lookup_start_marker = "const producerJobs = jobs.filter("
 lookup_end_marker = "fullSmokeJob = producerJobs[0] ?? null;"
 try:
-    lookup_start = smoke.index(lookup_start_marker)
-    lookup_end = smoke.index(lookup_end_marker, lookup_start) + len(lookup_end_marker)
+    lookup_start = tracker.index(lookup_start_marker)
+    lookup_end = tracker.index(lookup_end_marker, lookup_start) + len(lookup_end_marker)
 except ValueError as exc:
-    raise SystemExit("smoke.yml must define the fullSmokeJob lookup block") from exc
+    raise SystemExit("Smoke tracker must define the fullSmokeJob lookup block") from exc
 
-lookup = smoke[lookup_start:lookup_end]
+lookup = tracker[lookup_start:lookup_end]
 job_name_literals = re.findall(
     r'job[.]name\s*===\s*["\']([^"\']+)["\']',
     lookup,
 )
 if job_name_literals != ["PR Full-Stack Smoke"]:
     raise SystemExit(
-        "smoke.yml fullSmokeJob lookup must use exactly one PR Full-Stack Smoke literal: "
+        "Smoke tracker fullSmokeJob lookup must use exactly one PR Full-Stack Smoke literal: "
         + repr(job_name_literals)
     )
 
 if "job.name === canonicalSmokeJobName" not in lookup:
-    raise SystemExit("smoke.yml producer filter must include the affirmative canonical name")
+    raise SystemExit("Smoke tracker producer filter must include the affirmative canonical name")
 if not re.search(
     r'if \(producerJobs[.]length > 1\)\s*\{\s*'
     r'await failNonTerminalSnapshot\("with ambiguous producer jobs"\);\s*return;\s*\}',
     lookup,
 ):
-    raise SystemExit("smoke.yml must reject duplicate producers before selecting the sole match")
+    raise SystemExit("Smoke tracker must reject duplicate producers before selecting the sole match")
 
 try:
     runtime_workflow = yaml.load(runtime_images, Loader=yaml.BaseLoader)
@@ -3537,12 +3366,12 @@ except (KeyError, TypeError, yaml.YAMLError) as exc:
         "runtime-images.yml must define the pr-local-smoke job name used by Smoke Gate"
     ) from exc
 runtime_name_template = "PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }})"
-canonical_name = re.search(r'const canonicalSmokeJobName = "([^"\n]+)";', smoke)
+canonical_name = re.search(r'const canonicalSmokeJobName = "([^"\n]+)";', tracker)
 if runtime_job_name != runtime_name_template or canonical_name is None or canonical_name[1] != runtime_name_template.replace(
     "${{ needs.image-meta.outputs.runtime_smoke_required }}", "true"
 ):
     raise SystemExit(
-        "smoke.yml full-stack PR job lookup does not match runtime-images.yml: "
+        "Smoke tracker full-stack PR job lookup does not match runtime-images.yml: "
         f"canonical={canonical_name[1] if canonical_name else None!r}, runtime={runtime_job_name!r}"
     )
 
@@ -3708,11 +3537,12 @@ runtime_service = "services/account-service/src/Main.java"
 
 assert run_scope([controller_service]) == {"run_smoke_full": "false"}
 assert run_scope([controller_smoke_script]) == {"run_smoke_full": "false"}
-# Source-built MinIO helpers must require runtime proof even when no Dockerfile changes.
+# Source-built MinIO helpers and tracker-only changes require runtime proof.
 root = Path(sys.argv[1]).resolve().parents[2]
 preview_resolver = (root / "dev-tools/hosted/preview/resolve-preview-image-tag.sh").read_text()
 preview_predicate = preview_resolver[preview_resolver.index("runtime_relevant() {"):preview_resolver.index('\nif [[ -n "${pr_number}"')]
-for helper in ("dev-tools/minio/base_image_refs.py", "dev-tools/minio/build-and-smoke-images.sh"):
+for helper in ("dev-tools/minio/base_image_refs.py", "dev-tools/minio/build-and-smoke-images.sh",
+               ".github/scripts/track-runtime-smoke.cjs"):
     assert run_scope([helper]) == {"run_smoke_full": "true"}, helper
     preview = subprocess.run(["bash", "-c", preview_predicate + '\nruntime_relevant "$1"', "preview-scope", helper], check=False)
     assert preview.returncode == 0, helper
@@ -3722,25 +3552,17 @@ assert run_scope([controller_service, runtime_service]) == {"run_smoke_full": "t
 PY
 
 smoke_gate_script="$contract_fixture_dir/smoke-gate.js"
-python3 - "$smoke_path" "$smoke_gate_script" <<'PY'
+python3 - "$smoke_tracker_path" "$smoke_gate_script" <<'PY'
 import sys
 import textwrap
 from pathlib import Path
 
-workflow_path, script_path = map(Path, sys.argv[1:])
-lines = workflow_path.read_text(encoding="utf-8").splitlines()
-anchor = next(
-    index for index, line in enumerate(lines)
-    if line.strip() == "- name: Track full-stack smoke result from Build Runtime Images"
-)
-start = next(index for index in range(anchor, len(lines)) if lines[index].strip() == "script: |")
-base_indent = len(lines[start]) - len(lines[start].lstrip())
-body = []
-for line in lines[start + 1 :]:
-    if line.strip() and len(line) - len(line.lstrip()) <= base_indent:
-        break
-    body.append(line)
-script_path.write_text(textwrap.dedent("\n".join(body)) + "\n", encoding="utf-8")
+module_path, script_path = map(Path, sys.argv[1:])
+module = module_path.read_text(encoding="utf-8")
+entry = "module.exports = async function trackRuntimeSmoke({github, context, core}) {\n"
+assert module.startswith(entry) and module.endswith("};\n"), "Smoke tracker export must match its workflow wrapper"
+script_path.write_text(textwrap.dedent(module.removeprefix(entry).removesuffix("};\n")), encoding="utf-8")
+
 PY
 
 # Exercise the checked-in retry/cache functions without live GitHub requests.
@@ -3877,6 +3699,7 @@ const quota = (reset, remaining = "0") => ({ status: 403, response: { headers: {
 NODE
 
 node - "$smoke_gate_script" "$runtime_images_path" <<'NODE'
+const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const script = fs.readFileSync(process.argv[2], "utf8");
 const runtimeImagesPath = process.argv[3];
@@ -3985,9 +3808,16 @@ const github = {
       }),
     },
     git: {
-      getRef: async () => {
+      getRef: async ({ref}) => {
+        if (ref.startsWith("tags/")) {
+          const baseRefHash = require("node:crypto").createHash("sha256").update(currentBaseRef).digest("hex");
+          if (ref !== `tags/firemud-runtime-refresh-intent/v1/pr-42/${currentMergeSha}/${baseRefHash}/g1`) {
+            throw Object.assign(new Error("unexpected fixture claim ref"), {status: 404});
+          }
+          return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: "f".repeat(40)}}};
+        }
         currentBaseLookups += 1;
-        return { data: { object: { sha: liveBaseSha } } };
+        return { data: { ref: `refs/${ref}`, object: { sha: liveBaseSha } } };
       },
     },
     repos: {
@@ -4037,7 +3867,12 @@ const github = {
           {name: "Stop smoke stack", status: "completed", conclusion: "success"},
           {name: "Require successful runtime smoke and authenticated cleanup", status: "completed", conclusion: "success"},
         ] : [])],
-      }];
+      }, ...(typed ? [{
+        id: 882, name: "Derive Runtime Image Metadata", run_id: run.id, run_attempt: run.run_attempt,
+        head_sha: run.head_sha, status: "completed", conclusion: "success",
+        steps: [{name: `Runtime refresh claim generation 1 attempt ${run.run_attempt} tag ${"f".repeat(40)}`,
+          status: "completed", conclusion: "success"}],
+      }] : [])];
     }
     throw new Error("unexpected paginated method");
   },
@@ -4059,8 +3894,9 @@ const run = new Function("github", "context", "core", `return (async () => {\n${
 async function check(conclusion, expectedFailure, expectedFailureText) {
   smokeStepConclusion = conclusion;
   const failures = [];
+  const infos = [];
   const core = {
-    info: () => {},
+    info: (message) => infos.push(message),
     warning: () => {},
     setFailed: (message) => failures.push(message),
   };
@@ -4071,6 +3907,93 @@ async function check(conclusion, expectedFailure, expectedFailureText) {
     }
   } else if (failures.length !== 0) {
     throw new Error(`successful smoke step was rejected: ${JSON.stringify(failures)}`);
+  }
+  return infos;
+}
+
+async function checkNativeSmokeEvidence() {
+  setExactEventRun();
+  const [exact] = availableRuns;
+  availableRuns.push(
+    {...exact, id: 203, pull_requests: [{number: 43, head: {sha: headSha}}]},
+    {...exact, id: 204, pull_requests: [{number: 42, head: {sha: baseSha}}]},
+    {...exact, id: 205, display_title: exact.display_title.replace("mode-required", "mode-metadata")},
+    {...exact, id: 206, event: "repository_dispatch"},
+  );
+  let jobStart = jobQueries.length;
+  await check("success", false);
+  assert.deepEqual(jobQueries.slice(jobStart).map(({run_id}) => run_id), [exact.id],
+    "another association, event, or metadata mode cannot displace the exact native producer");
+
+  const getPull = github.rest.pulls.get;
+  const paginate = github.paginate;
+  const listRuns = paginate.iterator;
+  const deadline = 90 * 60 * 1000;
+  const sparseJob = {status: "in_progress", conclusion: null};
+  const sparseStep = {steps: [{name: "Run credential-free full-stack smoke", status: "in_progress", conclusion: null}]};
+  const cases = [
+    {job: {conclusion: "failure"}, snapshots: 1, failure: "PR Full-Stack Smoke job did not complete successfully"},
+    {duplicate: true, snapshots: 1, failure: "with ambiguous producer jobs"},
+    {job: sparseJob, convergeAfter: 1, snapshots: 2, sleeps: [15000]},
+    {job: sparseStep, snapshots: 9, failure: "after 8 retries", sleeps: Array(8).fill(15000)},
+    {beforeJobs: deadline, snapshots: 0, failure: "before the workflow deadline", sleeps: []},
+    {job: sparseJob, afterFirstJob: deadline, snapshots: 1, failure: "before the workflow deadline", sleeps: []},
+    {job: sparseJob, afterFirstJob: deadline - 20, snapshots: 1, failure: "before the workflow deadline", sleeps: [20]},
+    {job: {conclusion: "failure"}, snapshots: 1, obsoleteRead: 1, notice: "Stopping obsolete completed smoke gate"},
+    {job: {conclusion: "failure"}, snapshots: 1, obsoleteRead: 2, notice: "Stopping obsolete failed full-smoke gate"},
+    {job: sparseJob, snapshots: 1, obsoleteRead: 2, afterFirstJob: deadline, notice: "Stopping obsolete stale-snapshot smoke gate"},
+  ];
+  for (const fixture of cases) {
+    setExactEventRun();
+    jobStart = jobQueries.length;
+    const startedAt = fakeNow;
+    const sleeps = [];
+    let pullsAfterJobs = 0;
+    onSmokeSleep = (milliseconds) => sleeps.push(milliseconds);
+    github.rest.pulls.get = async (...args) => {
+      const pull = await getPull(...args);
+      if (jobQueries.length > jobStart && ++pullsAfterJobs === fixture.obsoleteRead) {
+        return {data: {...pull.data, state: "closed"}};
+      }
+      return pull;
+    };
+    github.paginate = async (method, input) => {
+      const [job, ...otherJobs] = await paginate(method, input);
+      const snapshot = jobQueries.length - jobStart;
+      if (snapshot === 1 && fixture.afterFirstJob !== undefined) fakeNow = startedAt + fixture.afterFirstJob;
+      if (fixture.duplicate) return [job, {...job, id: job.id + 1}];
+      const change = snapshot <= (fixture.convergeAfter ?? Infinity) ? fixture.job : undefined;
+      return [{...job, ...change}, ...otherJobs];
+    };
+    github.paginate.iterator = async function* (...args) {
+      yield* listRuns(...args);
+      if (fixture.beforeJobs !== undefined) fakeNow = startedAt + fixture.beforeJobs;
+    };
+    try {
+      const infos = await check("success", Boolean(fixture.failure), fixture.failure);
+      assert.equal(jobQueries.length - jobStart, fixture.snapshots, fixture.failure ?? fixture.notice);
+      if (fixture.sleeps) assert.deepEqual(sleeps, fixture.sleeps, fixture.failure);
+      if (fixture.notice) assert(infos.some(message => message.startsWith(fixture.notice)), fixture.notice);
+    } finally {
+      github.rest.pulls.get = getPull;
+      github.paginate = paginate;
+      onSmokeSleep = null;
+    }
+  }
+
+  setExactEventRun();
+  Object.assign(availableRuns[0], {status: "in_progress", conclusion: null});
+  const queryStart = workflowRunQueries.length;
+  jobStart = jobQueries.length;
+  onSmokeSleep = () => { currentPullRequestState = "closed"; };
+  try {
+    const infos = await check("success", false);
+    assert(infos.some(message => message.startsWith("Stopping obsolete smoke gate")));
+    assert(workflowRunQueries.length - queryStart <= 2, "an active run cannot delay the next PR identity check");
+    assert.equal(jobQueries.length, jobStart);
+  } finally {
+    currentPullRequestState = "open";
+    onSmokeSleep = null;
   }
 }
 async function checkPartialPaginationRetry() {
@@ -4281,7 +4204,7 @@ async function checkSparseSuccessfulAttemptSupersession() {
   }
 }
 
-checkPartialPaginationRetry().then(checkIdentityQuotaFailures)
+checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQuotaFailures)
   .then(checkSparseReplacementUsesOverallBudget).then(checkTypedFailureProofTemporaryRefusal)
   .then(checkSparseSuccessfulAttemptSupersession).then(() => {
   setExactEventRun(101);

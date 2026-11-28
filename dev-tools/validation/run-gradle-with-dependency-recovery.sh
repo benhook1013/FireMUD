@@ -190,7 +190,7 @@ classify_failure_body() {
       }
       if (((buildsrc_configuration == 1 && buildsrc_classpath == 1 && resolved_configuration == "classpath") ||
            fixtures_resolver || (wrapped_cache_cause && resolved_configuration == expected_wrapped_configuration) ||
-           (compile_classpath_wrapper && resolved_configuration == expected_compile_configuration) ||
+           (compile_classpath_wrapper && resolved_configuration == expected_compile_configuration) || jooq_execution_resolver ||
            (jooq_throttled && jooq_wrapper_causes == 1 && jooq_module != "" && jooq_root_module == jooq_module)) &&
           line ~ /^> Could not download [[:alnum:]_.-]+\.jar \([[:alnum:]_-]+(\.[[:alnum:]_-]+)*:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*\)$/) {
         artifact_coordinate = line
@@ -271,7 +271,8 @@ classify_failure_body() {
         next
       }
       if (line == "> Received status code 429 from server: Too Many Requests") {
-        buildsrc_http_429++
+        if (buildsrc_configuration) buildsrc_http_429++
+        else if (resolved_configuration ~ /^:[[:alnum:]-]+:compileClasspath$/) cached_compile_http_429++
         transient++
         next
       }
@@ -413,6 +414,8 @@ classify_failure_body() {
         resolved_configuration = configuration_name
         if (compile_classpath_wrapper && configuration_name != expected_compile_configuration) invalid++
         if (configuration_name == "classpath") buildsrc_classpath++
+        jooq_execution_resolver = jooq_execution_causes == 1 &&
+          configuration_name == (jooq_execution_module ":jooqCodegen")
         if (configuration_name ~ /^:[[:alnum:]-]+:jooqCodegen$/) {
           jooq_codegen_roots++
           root_module = configuration_name
@@ -487,7 +490,7 @@ classify_failure_body() {
           (jar_downloads &&
             (coordinates != jar_downloads || transient != jar_downloads ||
              repository_requests != 2 * jar_downloads || searched || repository_urls ||
-             (fixtures_resolver && other_cause_lines != 2))) ||
+             ((fixtures_resolver || jooq_execution_resolver) && other_cause_lines != 2))) ||
           ((mavenrepo_disabled || protoc_connect_timeout) &&
             (mavenrepo_disabled != 1 || protoc_connect_timeout != 1 ||
              protoc_coordinates != 1 || protoc_pom_resource != 1 || protoc_pom_get != 1 ||
@@ -540,7 +543,9 @@ classify_failure_body() {
           !((transient && repository_requests) || (searched && repository_urls))) {
         exit 1
       }
-      if (wrapped_resolution_causes || buildsrc_jar_downloads ||
+      if (jooq_execution_resolver && jar_downloads) print "before-compile-rate-limit"
+      else if (wrapped_resolution_causes || buildsrc_jar_downloads || buildsrc_http_429 ||
+          (compile_classpath_wrapper && cached_compile_http_429) ||
           ((compile_classpath_wrapper || fixtures_resolver || (jooq_throttled && jooq_wrapper_causes)) && jar_downloads)) {
         print "before-compile"
       }
@@ -591,15 +596,21 @@ is_dependency_resolution_failure() {
     }
   ' "$body_path")" || jooq_execution_module=""
 
-  if [[ -n "$jooq_execution_module" ]] && ! awk -v expected_module="$jooq_execution_module" '
+  if [[ -n "$jooq_execution_module" ]] && ! awk -v expected_module="$jooq_execution_module" \
+    -v boundary="$resolution_boundary" '
+    /^Starting process .*org[.]jooq[.]codegen[.]GenerationTool([[:space:]]|$)/ { invalid++ }
     /^> Task / {
       task = $3
       outcome = $4
       name = task
       sub(/^.*:/, "", name)
       if (name == "generateJooq") {
-        jooq_tasks++
-        if (task != expected_module ":generateJooq" || outcome != "FAILED") invalid++
+        if (task != expected_module ":generateJooq") invalid++
+        else if (outcome == "FAILED") jooq_failures++
+        # Gradle --info emits a leading task banner when its classpath
+        # starts resolving, before it prints the terminal FAILED outcome.
+        else if (boundary == "before-compile-rate-limit" && NF == 3 && !jooq_failures) jooq_banners++
+        else invalid++
       }
       is_compile = name ~ /^compile[A-Z][A-Za-z0-9]*$/
       is_test = !is_compile && name ~ /(^|[A-Za-z0-9])(test|Test)[A-Za-z0-9]*$/
@@ -608,7 +619,7 @@ is_dependency_resolution_failure() {
       if ((is_compile || is_test) && !cached_or_skipped) invalid++
     }
     END {
-      if (jooq_tasks != 1 || invalid) exit 1
+      if (jooq_failures != 1 || jooq_banners > 1 || invalid) exit 1
     }
   ' "$log_path"; then
     rm -f -- "$body_path"

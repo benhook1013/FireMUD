@@ -500,13 +500,32 @@ import hashlib
 import json
 import re
 import sys
+import textwrap
 import yaml
 
 root = Path(sys.argv[1])
 smoke = yaml.load((root / ".github/workflows/smoke.yml").read_text(), Loader=yaml.BaseLoader)
 producer = yaml.load((root / ".github/workflows/runtime-images.yml").read_text(), Loader=yaml.BaseLoader)
 job = smoke["jobs"]["smoke-gate"]
-script = next(step["with"]["script"] for step in job["steps"] if step.get("name") == "Track full-stack smoke result from Build Runtime Images")
+steps = {step.get("name"): step for step in job["steps"]}
+track = steps["Track full-stack smoke result from Build Runtime Images"]
+checkout = steps["Check out exact Smoke workflow revision"]
+verify_revision = steps["Verify exact Smoke workflow revision"]
+assert checkout["if"] == verify_revision["if"] == track["if"]
+assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
+assert checkout["with"] == {"ref": "${{ github.workflow_sha }}", "persist-credentials": "false"}
+assert verify_revision["run"] == 'test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"'
+assert job["steps"].index(checkout) < job["steps"].index(verify_revision) < job["steps"].index(track)
+wrapper = track["with"]["script"]
+assert len(wrapper.encode("utf-8")) <= 512
+assert wrapper.splitlines() == [
+    "const trackRuntimeSmoke = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/track-runtime-smoke.cjs`);",
+    "return trackRuntimeSmoke({github, context, core});",
+]
+module = (root / ".github/scripts/track-runtime-smoke.cjs").read_text()
+entry = "module.exports = async function trackRuntimeSmoke({github, context, core}) {\n"
+assert module.startswith(entry) and module.endswith("};\n")
+script = textwrap.dedent(module.removeprefix(entry).removesuffix("};\n"))
 producer_minutes = int(re.search(r"const producerTimeoutMinutes = ([0-9]+);", script)[1])
 overhead_minutes = int(re.search(r"const prerequisiteAndQueueAllowanceMinutes = ([0-9]+);", script)[1])
 if producer_minutes != int(producer["jobs"]["pr-local-smoke"]["timeout-minutes"]):
@@ -520,7 +539,7 @@ expected = hashlib.sha256((root / ".github/workflows/runtime-images.yml").read_b
 if fingerprint is None or fingerprint[1] != expected:
     raise SystemExit(
         "Smoke Gate producer fingerprint is stale: after reviewing runtime-images.yml, update "
-        f"canonicalRuntimeWorkflowSha256 in smoke.yml to {expected} and rerun this contract."
+        f"canonicalRuntimeWorkflowSha256 in track-runtime-smoke.cjs to {expected} and rerun this contract."
     )
 classifier_paths = (
     "dev-tools/verify-smoke-images.sh",
@@ -607,26 +626,26 @@ for clause in (
         raise SystemExit(f"Temporary PLAY marker lacks fail-closed clause: {clause}")
 Path(sys.argv[2] + ".marker").write_text(marker["if"])
 Path(sys.argv[2] + ".producer").write_bytes((root / ".github/workflows/runtime-images.yml").read_bytes())
-# These are verbatim runtime-images.yml blobs at the named Git commits. Bundle
-# the bytes so the contract is deterministic even in a shallow CI checkout.
-retained_refs = (
-    "1eca914a699e08c7c47791b80b89ceba2a5104f5",
-    "3b81c438ddf473c94ad0424ad9a979d7070091e4",
-    "6b4c33d57a6c44c44258bdbfdae6aa3f59b31ecf",
-    "3f19ad85ad2fa867b978ec009b078eb950ae1b97",
-    "2c5bfc6129723cff130081a66a25986cf18555bc",
-)
-fixture = root / "dev-tools/tests/fixtures/trusted-runtime-workflow-definitions"
-retained_definitions = [
-    base64.b64encode((fixture / f"{ref}.yml").read_bytes()).decode("ascii")
-    for ref in retained_refs
-]
-Path(sys.argv[2] + ".retained-producers.json").write_text(json.dumps(retained_definitions))
+# Exact bytes are required for the positive native historical digest test.
+fixture_directory = root / "dev-tools/tests/fixtures/trusted-runtime-workflow-definitions"
+legacy_fixture = fixture_directory / "2c5bfc6129723cff130081a66a25986cf18555bc.yml"
+Path(sys.argv[2] + ".legacy-producer").write_bytes(legacy_fixture.read_bytes())
 Path(sys.argv[2]).write_text(script)
 PY
 
 node - "$smoke_clock_fixture" <<'NODE'
 const assert = require("node:assert/strict");
+function claimJobFor(source) {
+  return {id: source.id + 1000000, run_id: source.id, run_attempt: source.run_attempt,
+    name: "Derive Runtime Image Metadata", head_sha: source.head_sha, status: "completed", conclusion: "success",
+    steps: [{name: `Runtime refresh claim generation 1 attempt ${source.run_attempt} tag ${"f".repeat(40)}`,
+      status: "completed", conclusion: "success"}]};
+}
+function currentClaim(ref, merge) {
+  const hash = require("node:crypto").createHash("sha256").update("develop").digest("hex");
+  assert.match(ref, new RegExp(`^tags/firemud-runtime-refresh-intent/v1/pr-[1-9][0-9]*/${merge}/${hash}/g1$`));
+  return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: "f".repeat(40)}}};
+}
 const script = require("node:fs").readFileSync(process.argv[2], "utf8");
 const head = "a".repeat(40), base = "b".repeat(40), merge = "c".repeat(40);
 const title = `Build Runtime Images secure-pr-artifact pr-42 base-${base} head-${head} merge-${merge} mode-required`;
@@ -668,7 +687,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
     updated_at: status === "completed" ? "2026-09-01T00:30:02Z" : "2026-09-01T00:05:00Z",
     pull_requests: [],
   });
-  const failedTyped = {...refreshSource(1, "completed", "failure"), id: 43, created_at: "2026-09-01T00:00:00Z"};
+  const rerunFailure = ["recoverable-failed-typed-rerun", "recoverable-mixed-marker-time"].includes(selectionCase);
+  const failedTyped = {...refreshSource(rerunFailure ? 2 : 1, "completed", "failure"),
+    id: 43, created_at: "2026-09-01T00:00:00Z"};
   const smokeJob = (runId, runAttempt, smokeConclusion, typed = runId === 44) => {
     const jobConclusion = runId === 44 ? "success" : smokeConclusion;
     const jobId = runId === 44 ? 144 : runId * 100 + 1;
@@ -743,17 +764,18 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
         return {data: {type: "file", path, encoding: "base64", content: bytes.toString("base64"), size: bytes.length}};
       },
     },
-    git: {getRef: async () => ({data: {ref: "refs/heads/develop", object: {sha: base}}})},
+    git: {getRef: async ({ref}) => ref.startsWith("tags/") ? currentClaim(ref, merge) :
+      {data: {ref: "refs/heads/develop", object: {sha: base}}}},
     actions: { listWorkflowRuns: listRuns, listJobsForWorkflowRun: listJobs,
       getWorkflow: async () => ({data: {id: 7, path: ".github/workflows/runtime-images.yml", name: "Build Runtime Images"}}),
       listJobsForWorkflowRunAttempt: async input => {
         assert.equal(input.run_id, failedTyped.id);
         assert.equal(input.attempt_number, failedTyped.run_attempt);
         const job = smokeJob(failedTyped.id, failedTyped.run_attempt, failedTyped.conclusion, true);
-        if (selectionCase === "recoverable-ambiguous-failure") {
-          job.steps.find(step => step.name.startsWith("Known canonical transition")).conclusion = null;
-        }
-        return {data: {total_count: 1, jobs: [job]}};
+        const marker = job.steps.find(step => step.name.startsWith("Known canonical transition"));
+        if (selectionCase === "recoverable-ambiguous-failure") marker.conclusion = null;
+        if (selectionCase === "recoverable-mixed-marker-time") delete marker.completed_at;
+        return {data: {total_count: 2, jobs: [job, claimJobFor(failedTyped)]}};
       },
       getWorkflowRun: async ({run_id}) => {
         if (run_id === failedTyped.id && selectionCase.startsWith("recoverable-")) return {data: failedTyped};
@@ -772,7 +794,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
       } },
   }, request: async (route, input) => {
     assert.equal(route, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}");
-      if (input.run_id === failedTyped.id && selectionCase.startsWith("recoverable-")) return {data: failedTyped};
+      if (input.run_id === failedTyped.id && selectionCase.startsWith("recoverable-")) {
+        assert.equal(input.attempt_number, failedTyped.run_attempt);
+        return {data: rerunFailure ? {...failedTyped, created_at: "2026-09-01T00:00:02Z"} : failedTyped};
+      }
       if (input.run_id === 44) {
         assert.ok([1, ...(selectionCase === "recoverable-replacement-rerun" ? [2] : [])].includes(input.attempt_number));
         return {data: refreshSource(input.attempt_number)};
@@ -795,7 +820,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
     if (input.run_id === 44) {
       assert.ok([1, ...(selectionCase === "recoverable-replacement-rerun" ? [2] : [])].includes(input.attempt_number));
       typedJobAttempts.push(input.attempt_number);
-      return [smokeJob(44, input.attempt_number, input.attempt_number === 1 ? "success" : typedSmokeConclusion)];
+      const claimJob = claimJobFor(refreshSource(input.attempt_number));
+      if (selectionCase === "recoverable-delayed-claim" && typedJobAttempts.length <= 2) {
+        if (typedJobAttempts.length === 1) claimJob.steps = [];
+        else delete claimJob.steps[0].conclusion;
+      }
+      return [smokeJob(44, input.attempt_number, input.attempt_number === 1 ? "success" : typedSmokeConclusion), claimJob];
     }
     return cancellationJobs(input.run_id);
   } };
@@ -803,13 +833,14 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
     assert.equal(method, listRuns);
     assert.equal(input.workflow_id, "runtime-images.yml");
     if (input.event === "repository_dispatch") {
-      if (["recoverable-failed-typed", "recoverable-ambiguous-failure"].includes(selectionCase)) {
+      if (["recoverable-failed-typed", "recoverable-ambiguous-failure"].includes(selectionCase) || rerunFailure) {
         yield {data: now - start >= 6 * 60 * 1000 ? [refreshSource(1), failedTyped] : [failedTyped]};
         return;
       }
       const originalRerun = selectionCase === "recoverable-original-rerun";
       const replacementRerun = selectionCase === "recoverable-replacement-rerun";
-      const ready = originalRerun || replacementRerun || selectionCase === "recoverable-delayed" && now - start >= 6 * 60 * 1000;
+      const ready = originalRerun || replacementRerun ||
+        ["recoverable-delayed", "recoverable-delayed-claim"].includes(selectionCase) && now - start >= 6 * 60 * 1000;
       const waiting = originalRerun && now === start;
       yield {data: ready ? [refreshSource(replacementRerun && typedCurrentChecks > 0 ? 2 : 1,
         waiting ? "queued" : "completed", waiting ? null : originalRerun ? "failure" : "success")] : []};
@@ -924,10 +955,19 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
   const delayedRecovery = await scenario("cancelled", 0, "recoverable-delayed");
   assert.deepEqual(delayedRecovery.failures, []);
   assert.equal(delayedRecovery.minutes, 6, "Validation may dispatch an exact replacement after five minutes");
+  const delayedClaim = await scenario("cancelled", 0, "recoverable-delayed-claim");
+  assert.deepEqual(delayedClaim.failures, []);
+  assert(delayedClaim.typedJobAttempts.length > 2, "the first sparse exact marker snapshots must be reread");
   const delayedAfterTypedFailure = await scenario("cancelled", 0, "recoverable-failed-typed");
   assert.deepEqual(delayedAfterTypedFailure.failures, []);
   assert.equal(delayedAfterTypedFailure.minutes, 6, "an authenticated ordinary typed failure waits beyond snapshot convergence for its replacement");
   assert.deepEqual(delayedAfterTypedFailure.typedJobAttempts, [1, 1], "the newer run still needs exact terminal smoke proof");
+  const failedTypedRerun = await scenario("cancelled", 0, "recoverable-failed-typed-rerun");
+  assert.deepEqual(failedTypedRerun.failures, []);
+  assert.equal(failedTypedRerun.minutes, 6, "a failed exact rerun may report a distinct creation time");
+  const mixedMarkerTime = await scenario("cancelled", 0, "recoverable-mixed-marker-time");
+  assert.equal(mixedMarkerTime.failures.length, 1);
+  assert.ok(mixedMarkerTime.minutes < 6, "a skipped marker with mixed timestamp presence cannot authorize waiting for a replacement");
   const ambiguousTypedFailure = await scenario("cancelled", 0, "recoverable-ambiguous-failure");
   assert.equal(ambiguousTypedFailure.failures.length, 1);
   assert.ok(ambiguousTypedFailure.minutes < 6, "an ambiguous failure does not get the replacement allowance");
@@ -957,6 +997,17 @@ NODE
 
 node - "$smoke_clock_fixture" "$ROOT_DIR/.github/workflows/runtime-images.yml" <<'NODE'
 const assert = require("node:assert/strict");
+function claimJobFor(source) {
+  return {id: source.id + 1000000, run_id: source.id, run_attempt: source.run_attempt,
+    name: "Derive Runtime Image Metadata", head_sha: source.head_sha, status: "completed", conclusion: "success",
+    steps: [{name: `Runtime refresh claim generation 1 attempt ${source.run_attempt} tag ${"f".repeat(40)}`,
+      status: "completed", conclusion: "success"}]};
+}
+function currentClaim(ref, merge) {
+  const hash = require("node:crypto").createHash("sha256").update("develop").digest("hex");
+  assert.match(ref, new RegExp(`^tags/firemud-runtime-refresh-intent/v1/pr-[1-9][0-9]*/${merge}/${hash}/g1$`));
+  return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: "f".repeat(40)}}};
+}
 const fs = require("node:fs");
 const script = fs.readFileSync(process.argv[2], "utf8");
 const definition = fs.readFileSync(process.argv[3]);
@@ -1043,6 +1094,11 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
       {name: "Require successful runtime smoke and authenticated cleanup", number: 7, status: "completed",
         conclusion: "success", started_at: "2026-09-01T00:30:00Z", completed_at: "2026-09-01T00:30:01Z"},
     ]};
+  if (kind.startsWith("replacement-omitted-job-attempt")) {
+    delete job.run_attempt;
+    if (kind.endsWith("-rounded-start")) source.run_started_at = "2026-09-01T00:00:01.329Z";
+    if (kind.endsWith("-outside-interval")) job.started_at = source.created_at;
+  }
   if (kind === "marker-missing") job.steps = [];
   if (kind === "marker-success") job.steps[0].conclusion = "success";
   if (kind.startsWith("legacy")) job.name = "PR Full-Stack Smoke";
@@ -1073,17 +1129,22 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
       reads += 1;
       const afterFinalGet = finalGetDrift && qualifiedAttemptReads >= 2;
       if (afterFinalGet) postAttemptIdentityReads++;
+      if (kind === "ordinary-final-comparison-deadline" && qualifiedAttemptReads === 3) {
+        now += 90 * 60 * 1000;
+      }
       const moved = kind === "ordinary-final-base-drift" && qualifiedAttemptReads > 0 ||
         kind === "ordinary-final-get-base-drift" && afterFinalGet;
       observedBaseMove ||= moved;
-      observedAttemptMove ||= kind === "ordinary-final-attempt-drift" && qualifiedAttemptReads > 0;
+      observedAttemptMove ||= kind === "ordinary-final-attempt-drift" && qualifiedAttemptReads >= 2 ||
+        kind === "ordinary-final-attempt-after-last-comparison" && qualifiedAttemptReads >= 3;
       return {data: {state: afterFinalGet && kind === "ordinary-final-get-closed" ? "closed" : "open",
         head: {sha: afterFinalGet && kind === "ordinary-final-get-head" ? "e".repeat(40) : head},
         base: {ref: kind === "stale-final" && reads > 3 ||
           afterFinalGet && kind === "ordinary-final-get-retarget" ? "other" : "develop", sha: moved ? movedBase : base},
         merge_commit_sha: moved ? movedMerge : merge}};
     }},
-    git: {getRef: async () => {
+    git: {getRef: async ({ref}) => {
+      if (ref.startsWith("tags/")) return currentClaim(ref, observedBaseMove ? movedMerge : merge);
       observedBaseMove ||= kind === "ordinary-final-get-ref-drift" && qualifiedAttemptReads >= 2;
       return {data: {ref: "refs/heads/develop", object: {sha: observedBaseMove ? movedBase : base}}};
     }},
@@ -1110,6 +1171,10 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
       getWorkflow: async () => ({data: {id: 7, path: source.path, name: "Build Runtime Images"}}),
       getWorkflowRun: async () => {
         if (refs.length) qualifiedAttemptReads++;
+        observedAttemptMove ||= kind === "ordinary-final-attempt-after-comparison-drift" && qualifiedAttemptReads >= 3;
+        if (kind === "ordinary-final-attempt-deadline" && qualifiedAttemptReads === 3) {
+          now += 90 * 60 * 1000;
+        }
         return {data: {...source, run_attempt: kind === "newer-attempt" || observedAttemptMove ? 2 : 1}};
       },
     },
@@ -1140,8 +1205,9 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
     assert.equal(input.run_id, 42); assert.equal(input.attempt_number, 1);
     if (ordinary) assert.equal(listedAttempt, 1, "attempt jobs cannot precede complete typed list identity");
     snapshots++;
+    const claimJobs = source.event === "repository_dispatch" ? [claimJobFor(source)] : [];
     if (kind === "ordinary-missing-smoke-step" || kind === "ordinary-delayed-smoke-step" && snapshots <= 2) {
-      return [{...job, steps: job.steps.filter(step => step.name !== "Run credential-free full-stack smoke")}];
+      return [{...job, steps: job.steps.filter(step => step.name !== "Run credential-free full-stack smoke")}, ...claimJobs];
     }
     if (kind === "lagging-cleanup" && snapshots <= 2) {
       return [{...job, steps: job.steps.filter(step => step.name !== "Stop smoke stack")}];
@@ -1169,15 +1235,17 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
     if (kind === "cross-snapshot-changed-job-id" && snapshots === 2) {
       const changed = {...job, id: job.id + 1};
       changed.check_run_url = `https://api.github.com/repos/${repository}/check-runs/${changed.id}`;
+      changed.url = `https://api.github.com/repos/${repository}/actions/jobs/${changed.id}`;
+      changed.html_url = `https://github.com/${repository}/actions/runs/${changed.run_id}/job/${changed.id}`;
       return [changed];
     }
     const mutations = {
-      "wrong-job": {id: 101}, "wrong-job-run": {run_id: 43}, "wrong-job-attempt": {run_attempt: 2},
+      "wrong-job-run": {run_id: 43}, "wrong-job-attempt": {run_attempt: 2},
       "wrong-job-head": {head_sha: "e".repeat(40)}, "wrong-check-url": {check_run_url: "https://example.com/check"},
       "failed-job": {conclusion: "failure"}, "pending-job": {status: "in_progress", conclusion: null},
     };
     return ["duplicate-jobs", "duplicate-attempt-jobs"].includes(kind)
-      ? [job, {...job, id: 101}] : [{...job, ...(mutations[kind] || {})}];
+      ? [job, {...job, id: 101}, ...claimJobs] : [{...job, ...(mutations[kind] || {})}, ...claimJobs];
   }};
   github.paginate.iterator = async function* (method, input) {
     assert.equal(method, listRuns);
@@ -1230,7 +1298,7 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
   assert.deepEqual((await scenario("legacy-positive")).failures, []);
   for (const kind of ["marker-missing", "marker-success", "legacy-missing", "not-required", "step-skipped", "wrong-repository", "wrong-workflow",
      "wrong-path", "wrong-event", "wrong-head", "wrong-head-repository", "wrong-title", "wrong-source-attempt", "failed-smoke-step", "failed-run",
-     "changed-definition", "unavailable-definition", "wrong-job", "wrong-job-run", "wrong-job-attempt", "wrong-job-head",
+     "changed-definition", "unavailable-definition", "wrong-job-run", "wrong-job-head",
      "wrong-check-url", "failed-job", "pending-job", "duplicate-jobs", "duplicate-attempt-jobs", "newer-attempt", "bad-parents"]) {
     assert.equal((await scenario(kind, "repository_dispatch")).failures.length, 1,
       `${kind} must not supply successful current typed refresh proof`);
@@ -1252,6 +1320,18 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
     if (kind === "transient-exact-attempt") assert(result.exactAttemptReads >= 5);
     if (kind.startsWith("sparse-exact-attempt-")) assert(result.exactAttemptReads >= 3);
   }
+  for (const kind of ["replacement-omitted-job-attempt", "replacement-omitted-job-attempt-rounded-start"]) {
+    const omittedAttempt = await scenario(kind, "repository_dispatch");
+    assert.deepEqual(omittedAttempt.failures, [], kind);
+    assert.equal(omittedAttempt.waitedMillis, 0, "exact attempt timestamps qualify an ordinary replacement");
+    assert(omittedAttempt.snapshots >= 2, "the omitted attempt must reach the ordinary exact-attempt verifier");
+  }
+  for (const kind of ["replacement-omitted-job-attempt-outside-interval", "wrong-job-attempt"]) {
+    const result = await scenario(kind, "repository_dispatch");
+    assert.equal(result.waitedMillis, 0);
+    assert.equal(result.failures.length, 1);
+    assert.match(result.failures[0], /Cancelled runtime replacement has contradictory identity/, kind);
+  }
   const changedJobId = await scenario("cross-snapshot-changed-job-id", "repository_dispatch");
   assert.equal(changedJobId.failures.length, 1,
     "a job ID that changes between exact-attempt snapshots is contradictory, not a successful proof");
@@ -1259,6 +1339,16 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
   const ordinary = await scenario("ordinary-stable", "repository_dispatch");
   assert.deepEqual(ordinary.failures, [], "unchanged ordinary typed proof passes");
   assert.equal(ordinary.waitedMillis, 0);
+  const lateOrdinary = await scenario("ordinary-final-attempt-deadline", "repository_dispatch");
+  assert.equal(lateOrdinary.waitedMillis, 0);
+  assert.equal(lateOrdinary.failures.length, 1);
+  assert.match(lateOrdinary.failures[0], /^Timed out waiting for the exact runtime-images/,
+    "an exact final attempt result after the overall deadline cannot pass the gate");
+  const lateComparison = await scenario("ordinary-final-comparison-deadline", "repository_dispatch");
+  assert.equal(lateComparison.waitedMillis, 0);
+  assert.equal(lateComparison.failures.length, 1);
+  assert.match(lateComparison.failures[0], /^Timed out waiting for the exact runtime-images/,
+    "an exact final comparison after the overall deadline cannot pass the gate");
   assert.equal(ordinary.infos.some(message => message.startsWith("Stopping stale smoke gate before accepting full-stack proof ")), false,
     "unchanged proof clears without the obsolete identity message");
   const delayedSmoke = await scenario("ordinary-delayed-smoke-step", "repository_dispatch");
@@ -1336,7 +1426,8 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
     assert.equal(invalid.snapshots, 0);
     assert.equal(invalid.exactAttemptReads, 0);
   }
-  for (const kind of ["ordinary-final-base-drift", "ordinary-final-attempt-drift"]) {
+  for (const kind of ["ordinary-final-base-drift", "ordinary-final-attempt-drift", "ordinary-final-attempt-after-comparison-drift",
+    "ordinary-final-attempt-after-last-comparison"]) {
     const moved = await scenario(kind, "repository_dispatch");
     assert(kind.endsWith("base-drift") ? moved.observedBaseMove : moved.observedAttemptMove);
     assert.equal(moved.failures.length, 1);
@@ -1346,7 +1437,7 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
   assert(finalGetBase.observedBaseMove && finalGetBase.postAttemptIdentityReads > 0);
   assert.equal(finalGetBase.failures.length, 1);
   assert.match(finalGetBase.failures[0], /^Timed out waiting for the exact runtime-images/,
-    "base movement during the final GET cannot accept the old typed proof");
+    "base movement between source observations cannot accept the old typed proof");
   const finalGetRef = await scenario("ordinary-final-get-ref-drift", "repository_dispatch");
   assert(finalGetRef.observedBaseMove && finalGetRef.postAttemptIdentityReads > 0);
   assert.equal(finalGetRef.failures.length, 1);
@@ -4079,16 +4170,9 @@ const hasPendingCanonicalSmokeTerminalEvidence = new Function(
 const repositoryName = "benhook1013/FireMUD";
 const canonicalSmokeJobName = "PR Full-Stack Smoke (runtime-required=true)";
 const canonicalRuntimeWorkflowSha256 = require("node:crypto").createHash("sha256").update(bytes).digest("hex");
-const retainedRefreshDefinitions = JSON.parse(fs.readFileSync(process.argv[2] + ".retained-producers.json", "utf8"));
-const [legacyDefinition] = retainedRefreshDefinitions.splice(-1);
-const compatibleRefreshBytes = retainedRefreshDefinitions.map(value => Buffer.from(value, "base64"));
-const legacyRefreshBytes = Buffer.from(legacyDefinition, "base64");
-const checkedInCompatibility = script.match(/const canonicalCompatibleTrustedRefreshRuntimeWorkflowSha256 = new Set\(\[([\s\S]*?)\]\);/)[1];
-const checkedInCompatibilityDigests = [...checkedInCompatibility.matchAll(/"([0-9a-f]{64})"/g)].map(match => match[1]);
+const legacyRefreshBytes = fs.readFileSync(process.argv[2] + ".legacy-producer");
 const digest = source => require("node:crypto").createHash("sha256").update(source).digest("hex");
-assert.deepEqual(checkedInCompatibilityDigests, compatibleRefreshBytes.map(digest),
-  "only byte-exact historical trusted refresh definitions remain eligible");
-const canonicalCompatibleTrustedRefreshRuntimeWorkflowSha256 = new Set(checkedInCompatibilityDigests);
+assert(bytes.includes("Runtime refresh claim generation"), "the canonical typed producer must supply its base-ref claim marker");
 const legacyDigest = script.match(/const canonicalLegacyRuntimeWorkflowSha256 = "([0-9a-f]{64})";/)[1];
 assert.equal(legacyDigest, digest(legacyRefreshBytes), "the fail-red digest must match the executed historical workflow");
 const canonicalLegacyRuntimeWorkflowSha256 = legacyDigest;
@@ -4118,10 +4202,15 @@ async function verify(mutate = () => {}, event = "pull_request", knownPlay = tru
     definitions: {...classifierDefinitions,
       [workflowPath]: {type: "file", path: workflowPath, encoding: "base64", content: bytes.toString("base64"), size: bytes.length}}});
   if (event === "repository_dispatch") {
+    data.claimTag = "f".repeat(40);
+    data.claimBaseRef = "develop";
     data.run.event = data.source.event = data.latest.event = event;
     data.source.head_branch = data.latest.head_branch = "develop";
     data.source.head_sha = data.latest.head_sha = workflowSha;
     data.candidate.head_sha = data.jobs[0].head_sha = workflowSha;
+    data.jobs.push({id: 124, name: "Derive Runtime Image Metadata", run_id: data.source.id,
+      run_attempt: data.source.run_attempt, head_sha: workflowSha, status: "completed", conclusion: "success",
+      steps: [step(`Runtime refresh claim generation 1 attempt ${data.source.run_attempt} tag ${data.claimTag}`, "success")]});
   }
   if (!knownPlay) {
     data.candidate.steps.find(step => step.name ===
@@ -4136,7 +4225,16 @@ async function verify(mutate = () => {}, event = "pull_request", knownPlay = tru
   const github = {request: async () => ({data: data.source}), paginate: async () => data.jobs,
     rest: {actions: {getWorkflow: async () => ({data: {id: 7, path: workflowPath, name: "Build Runtime Images"}}),
       getWorkflowRun: async () => ({data: data.latest})}, pulls: {get: async () => ({data: data.currentPullRequest})},
-      git: {getRef: async ({ref}) => {assert.equal(ref, `heads/${data.identity.baseRef}`); return {data: data.currentBase};}},
+      git: {getRef: async ({ref}) => {
+        if (ref.startsWith("tags/")) {
+          const hash = require("node:crypto").createHash("sha256").update(data.claimBaseRef).digest("hex");
+          const expected = `tags/firemud-runtime-refresh-intent/v1/pr-${data.pr}/${data.identity.mergeSha}/${hash}/g1`;
+          if (ref !== expected) throw Object.assign(new Error("claim ref not found"), {status: 404});
+          return {data: {ref: `refs/${expected}`, object: {type: "tag", sha: data.claimTag}}};
+        }
+        assert.equal(ref, `heads/${data.identity.baseRef}`);
+        return {data: data.currentBase};
+      }},
       repos: {getContent: async ({owner, repo, path, ref}) => {
         assert.equal(`${owner}/${repo}`, repositoryName);
         assert.equal(ref, path === workflowPath && event === "repository_dispatch" ? workflowSha : data.identity.mergeSha,
@@ -4147,10 +4245,9 @@ async function verify(mutate = () => {}, event = "pull_request", knownPlay = tru
       }}}};
   const verifier = knownPlay ? "verifyKnownPlayFailure" : "verifyCanonicalSmokeProducer";
   const accepted = await new Function("github", "prNumber", "repositoryName", "canonicalSmokeJobName", "workflowPath",
-    "canonicalRuntimeWorkflowSha256", "canonicalCompatibleTrustedRefreshRuntimeWorkflowSha256", "canonicalLegacyRuntimeWorkflowSha256", "canonicalPlayClassifierSha256", "positiveInteger", "withTransientGitHubRetry", "context", "owner", "repo", "require", "data",
+    "canonicalRuntimeWorkflowSha256", "canonicalLegacyRuntimeWorkflowSha256", "canonicalPlayClassifierSha256", "positiveInteger", "withTransientGitHubRetry", "context", "owner", "repo", "require", "data",
     `${fn}; return ${verifier}(data.run, data.candidate, data.identity, ${allowIncompleteSteps}, ${allowOrdinary});`)(
       github, data.pr, data.consumerRepository, canonicalSmokeJobName, workflowPath, canonicalRuntimeWorkflowSha256,
-      canonicalCompatibleTrustedRefreshRuntimeWorkflowSha256,
       canonicalLegacyRuntimeWorkflowSha256, canonicalPlayClassifierSha256,
       value => Number.isSafeInteger(value) && value > 0, (_label, call) => call(),
       {payload: {repository: {default_branch: "develop"}, pull_request: {head: {repo: {full_name: data.eventHeadRepository}}}}},
@@ -4224,6 +4321,12 @@ async function recoveredFailure(options = {}, selectedRun = null, selectedIdenti
       });
       Object.assign(data.candidate, structuredClone(selectedCandidate));
       Object.assign(data.jobs[0], structuredClone(selectedCandidate));
+      const metadata = data.jobs[1];
+      metadata.run_id = data.source.id;
+      metadata.run_attempt = data.source.run_attempt;
+      metadata.steps[0].name =
+        `Runtime refresh claim generation 1 attempt ${data.source.run_attempt} tag ${data.claimTag}`;
+      data.claimBaseRef = selectedIdentity.baseRef;
       if (options.noProducer) data.jobs = [];
       data.currentPullRequest.head.sha = selectedIdentity.headSha;
       data.currentPullRequest.base.ref = selectedIdentity.baseRef;
@@ -4304,7 +4407,8 @@ async function pendingMarkerSnapshot(conclusions, duplicate = false) {
     "resolveCurrentIdentity", "identityKey", "isCurrentCanonicalAttempt", "Date", "setTimeout", "sleepMs",
     "completedSnapshotTimeoutMs", "readJob",
     `return (async () => { let requireCurrentIdentity = false, incompleteRefreshKey = null, incompleteRefreshObservedAt = null;
-      smokeGatePolling: while (Date.now() < 100) {
+      const started = 0, timeoutMs = 100;
+      smokeGatePolling: while (Date.now() - started < timeoutMs) {
         const fullSmokeJob = readJob(); const typedRuntimeProof = true;
         let canonicalProducerVerified = (await verifyCanonicalSmokeProducer(matching, fullSmokeJob, currentIdentity, true)) === true;
         ${failedBranch} break;
@@ -4336,50 +4440,61 @@ async function pendingMarkerSnapshot(conclusions, duplicate = false) {
 }
 async function selectedProducerFinalFence(event, moved = false, superseded = false, rerunDuringIdentity = false, duringFinal = null) {
   const outputs = [], failures = [], required = [];
-  let proofs = 0, sleeps = 0, attemptChanged = false, attemptReads = 0, labelRemoved = false;
+  let proofs = 0, sleeps = 0, attemptChanged = false, attemptReads = 0, labelRemoved = false, now = 0;
+  const typed = event === "repository_dispatch";
+  const priorAttemptReads = typed ? 1 : 2;
   const core = {warning: () => {}, setFailed: x => failures.push(x), setOutput: (...x) => outputs.push(x)};
   core.summary = {addHeading() {return this;}, addRaw() {return this;}, async write() {}};
   const execute = new Function("fullSmokeJob", "matching", "canonicalSmokeJobName", "currentIdentity",
     "verifyKnownPlayFailure", "TerminalGitHubRequestError", "core", "resolveCurrentIdentity",
-    "identityKey", "isCurrentCanonicalAttempt", "setTimeout", "sleepMs",
+    "identityKey", "isCurrentCanonicalAttempt", "setTimeout", "sleepMs", "Date",
     `return (async () => { let requireCurrentIdentity = false, iterations = 0;
+      const started = 0, timeoutMs = 100;
       smokeGatePolling: while (iterations++ < ${superseded ? 2 : 1}) { ${failedBranch} break; } })();`);
   await execute(candidate, {...source, event}, canonicalSmokeJobName, identity, async () =>
     ++proofs === 1 && superseded ? "attempt-superseded" : true,
     TerminalGitHubRequestError, core, async (_label, current) => {
       required.push(current);
       attemptChanged = rerunDuringIdentity;
-      if (attemptReads === 2 && ["closed", "head", "retarget"].includes(duringFinal)) return {obsolete: true};
+      if (attemptReads === priorAttemptReads) {
+        if (["closed", "head", "retarget"].includes(duringFinal)) return {obsolete: true};
+        if (duringFinal === "deadline") now = 100;
+        if (typed && duringFinal === "rerun") attemptChanged = true;
+      }
       return {...identity, canonicalPlayEligible: !labelRemoved,
         ...(current ? {sourceEvent: "repository_dispatch"} : {}),
-        ...(current && (moved || attemptReads === 2 && duringFinal === "base")
+        ...(current && (moved || attemptReads === priorAttemptReads && duringFinal === "base")
           ? {baseSha: "e".repeat(40), mergeSha: "f".repeat(40)} : {})};
     }, selected => { const {canonicalPlayEligible, ...tuple} = selected; return JSON.stringify(tuple); },
     async selected => {
       attemptReads++;
-      if (attemptReads === 2 && duringFinal === "rerun") return false;
+      if (typed && attemptReads === 2) {
+        assert.equal(required.length, 2, "typed PLAY rechecks the comparison before the final attempt");
+        if (duringFinal === "attempt-deadline") now = 100;
+      }
       if (attemptReads === 2 && duringFinal === "label") return finalAttemptCheck({...selected, status: "completed"}, null, () => {
         labelRemoved = true;
       }, selected);
       return !attemptChanged;
-    }, resolve => {sleeps++; resolve();}, 0);
+    }, resolve => {sleeps++; resolve();}, 0, {now: () => now});
   assert.equal(proofs, superseded ? 2 : 1);
   assert.equal(sleeps, superseded || rerunDuringIdentity || duringFinal === "rerun" ? 1 : 0);
-  const fenceCount = !(event === "repository_dispatch" && moved) && !rerunDuringIdentity && duringFinal !== "rerun" ? 2 : 1;
+  const fenceCount = typed && (duringFinal === null || duringFinal === "label") && !moved && !rerunDuringIdentity
+    ? 3 : !(typed && moved) && !rerunDuringIdentity ? 2 : 1;
   assert.deepEqual(required, Array((proofs - (superseded ? 1 : 0)) * fenceCount).fill(event === "repository_dispatch"));
   assert.deepEqual(failures, duringFinal === "label"
     ? ["Canonical PLAY transition exception label is absent or no longer eligible."] : []);
-  assert.equal(outputs.length, ["label", "rerun"].includes(duringFinal) || (event === "repository_dispatch" && (moved || duringFinal)) || rerunDuringIdentity ? 0 : 1,
+  assert.equal(outputs.length, ["label", "deadline"].includes(duringFinal) || (typed && (moved || duringFinal)) || rerunDuringIdentity ? 0 : 1,
     "an exception must retain its exact attempt through the final live identity read");
 }
 // Execute the failed-run branch so proof errors retain the deterministic failure diagnostic.
 const legacyFailedStart = script.indexOf('if (matching.conclusion !== "success")');
 const legacyFailedEnd = script.indexOf("async function fenceCompletedRuntimeIdentity", legacyFailedStart);
 const legacyFailedBranch = script.slice(legacyFailedStart, legacyFailedEnd);
-// Both ordinary recovery and the unchanged exception must fence the PR again
-// after the final attempt GET, not merely before that awaited request.
+// Ordinary recovery brackets the final comparison with source reads.
+// The diagnostic exception keeps its separate final live label check.
 async function recoveredFinalFence(disposition, change = null) {
-  let finalAttempts = 0, postAttemptFences = 0, resumedPolling = false;
+  let finalAttempts = 0, postAttemptFences = 0, resumedPolling = false, now = 0;
   const outputs = [], failures = [];
   const selected = {...source, id: 98, event: "pull_request", conclusion: "failure"};
   const selectedIdentity = {...identity, sourceEvent: "pull_request", canonicalPlayEligible: true};
@@ -4389,7 +4504,7 @@ async function recoveredFinalFence(disposition, change = null) {
   const execute = new Function("matching", "repositoryName", "github", "owner", "repo", "canonicalSmokeJobName",
     "currentIdentity", "withTransientGitHubRetry", "verifyKnownPlayFailure", "isCurrentPullRequestObsolete",
     "TerminalGitHubRequestError", "core", "verifyFailedPullCanonicalRefresh", "context", "resolveCurrentIdentity",
-    "identityKey", "positiveInteger", "isCurrentCanonicalAttempt", "setTimeout", "sleepMs", "onResume",
+    "identityKey", "positiveInteger", "isCurrentCanonicalAttempt", "setTimeout", "sleepMs", "onResume", "Date", "started", "timeoutMs",
     `return (async () => { let requireCurrentIdentity = false, iterations = 0;
       let absentRefreshKey = null, discoveredRefreshKey = null, absentRefreshObservedAt = null;
       let incompleteRefreshKey = null, incompleteRefreshObservedAt = null, sameTupleCancellationDeadline = null;
@@ -4404,21 +4519,25 @@ async function recoveredFinalFence(disposition, change = null) {
         postAttemptFences++;
         if (["closed", "head", "retarget"].includes(change)) return {obsolete: true};
         if (change === "unavailable") return null;
+        if (change === "deadline") now = 1000;
       }
       return {...selectedIdentity, sourceEvent: "repository_dispatch",
+        canonicalPlayEligible: change !== "label" || finalAttempts === 0,
         ...(finalAttempts > 0 && change === "base" ? {baseSha: "e".repeat(40), mergeSha: "f".repeat(40)} : {})};
     }, selected => JSON.stringify([selected.baseRef, selected.baseSha, selected.headSha, selected.mergeSha, selected.sourceEvent]),
     value => Number.isSafeInteger(value) && value > 0, async selected => {
       assert.deepEqual(selected, proofRun);
       finalAttempts++;
-      return change !== "rerun-after-identity" || postAttemptFences === 0;
-    }, resolve => resolve(), 0, () => {resumedPolling = true;});
-  const rejectedIdentity = change !== null && change !== "rerun-after-identity";
-  assert.equal(finalAttempts, (disposition === "verified" ? 2 : 1) + (rejectedIdentity ? 0 : 1));
-  assert.equal(postAttemptFences, 1);
-  assert.deepEqual(failures, []);
+      if (finalAttempts === 2) assert.equal(postAttemptFences, 1);
+      return change !== "rerun-at-final-attempt" || finalAttempts < 2;
+    }, resolve => resolve(), 0, () => {resumedPolling = true;}, {now: () => now}, 0, 1000);
+  const reachedSecondAttempt = [null, "rerun-at-final-attempt"].includes(change);
+  assert.equal(finalAttempts, 1 + Number(reachedSecondAttempt) + Number(change === null));
+  assert.equal(postAttemptFences, change === null ? 2 : 1);
+  assert.deepEqual(failures, disposition === "verified" && change === "label"
+    ? ["Canonical PLAY transition exception label is absent or no longer eligible."] : []);
   assert.deepEqual(outputs, disposition === "verified" && change === null ? [["known_play_exception", "true"]] : []);
-  assert.equal(resumedPolling, ["base", "unavailable", "rerun-after-identity"].includes(change),
+  assert.equal(resumedPolling, ["base", "unavailable", "rerun-at-final-attempt", "deadline"].includes(change),
     "changed or unavailable final identity resumes polling; obsolete identity exits");
 }
 async function failedLegacyProof(stage, error, event = "pull_request") {
@@ -4451,10 +4570,11 @@ const replacementVerifier = script.indexOf("async function verifySameTupleReplac
 const pollStart = script.indexOf("smokeGatePolling: while", replacementVerifier);
 assert.ok(loopStart >= 0 && replacementVerifier > loopStart && pollStart > replacementVerifier);
 const actualPollingLoop = cancelledTypedFunction + script.slice(loopStart, replacementVerifier) + script.slice(pollStart);
-async function sameTupleProof(marker, ordinaryProof, exceptionProof) {
+async function sameTupleProof(marker, ordinaryProof, exceptionProof, omitJobAttempt = false) {
   const replacement = {...source, event: "repository_dispatch", head_sha: workflowSha};
   const job = {...candidate, head_sha: workflowSha, steps: candidate.steps.map(value =>
     value.name.startsWith("Known canonical transition") ? {...value, conclusion: marker} : value)};
+  if (omitJobAttempt) delete job.run_attempt;
   const verifiers = [];
   const proof = new Function("positiveInteger", "withTransientGitHubRetry", "github", "owner", "repo",
     "repositoryName", "canonicalSmokeJobName", "verifyCanonicalSmokeProducer", "verifyKnownPlayFailure",
@@ -4647,7 +4767,7 @@ async function pendingRefreshCaller(statuses, expires = false, options = {}) {
 // proof is accepted; a title match and green job are insufficient.
 async function movedCancellation(ordinaryProof, listedOldReplacement = false, options = {}) {
   let now = 0, typedReads = 0, proofReads = 0, finalReads = 0;
-  let movedLists = 0, exceptionReads = 0;
+  let movedLists = 0, exceptionReads = 0, playLabelReads = 0;
   const proofAttempts = [];
   const eventIdentity = {...identity, sourceEvent: "pull_request"};
   const moved = {...identity, baseSha: "d".repeat(40), mergeSha: "e".repeat(40), sourceEvent: "repository_dispatch"};
@@ -4694,7 +4814,7 @@ async function movedCancellation(ordinaryProof, listedOldReplacement = false, op
         "sparse moved inventory cannot enter the exact exception verifier");
       assert.deepEqual(selected, moved); assert.equal(incomplete, true); assert.equal(ordinary, true);
       if (options.incompleteOrdinary) return verifyMovedOrdinary(true);
-      return false;
+      return Boolean(options.play);
     }, async (run, candidate, selected, required) => {
       proofReads++; assert.equal(run, refresh); assert.equal(candidate, null);
       assert.deepEqual(selected, moved); assert.equal(required, true);
@@ -4712,8 +4832,19 @@ async function movedCancellation(ordinaryProof, listedOldReplacement = false, op
         data.currentPullRequest.merge_commit_sha = moved.mergeSha;
       }, "repository_dispatch", false, true);
       return ordinaryProof;
-    }, isTransientGitHubFailure, async () => false, core, async (_label, live) => live ? moved : eventIdentity,
-    selected => JSON.stringify(selected), resolve => {now += 10; resolve();}, 10,
+    }, isTransientGitHubFailure, async () => false, core, async (label, live) => {
+      if (label === "Fencing moved cancelled-run PLAY exception") {
+        playLabelReads++;
+        if (options.latePlayLabel) now = 100;
+        return {...moved, canonicalPlayEligible: true};
+      }
+      if (label === "Fencing moved cancelled-run recovery acceptance" && options.play) {
+        return {...moved, canonicalPlayEligible: true};
+      }
+      return live ? moved : eventIdentity;
+    },
+    selected => JSON.stringify([selected.baseSha, selected.headSha, selected.mergeSha, selected.sourceEvent]),
+    resolve => {now += 10; resolve();}, 10,
     {now: () => now}, 0, 100, 1, async (event, _title, selected) => {
       if (event === "pull_request") return old;
       typedReads++;
@@ -4728,18 +4859,37 @@ async function movedCancellation(ordinaryProof, listedOldReplacement = false, op
     {payload: {pull_request: {head: {ref: "feature", repo: {full_name: repositoryName}}}}},
     60, 30, 10, value => Number.isSafeInteger(value) && value > 0, async run => {
       finalReads++; assert.equal(run, refresh);
+      if (finalReads === 2 && options.play) {
+        assert.equal(playLabelReads, 1, "the moved PLAY attempt is revalidated after the final label read");
+        if (options.rerunDuringPlayLabel) {
+          now = 100;
+          return false;
+        }
+      }
       return options.listAttempts ? finalAttemptCheck(refresh, null, () => {}, run) : true;
     }, async () => "ordinary");
-  if (!options.listAttempts && !options.incompleteOrdinary) {
-    assert.equal(typedReads, 2); assert.equal(proofReads, 1); assert.equal(finalReads, ordinaryProof ? 2 : 0);
-    assert.deepEqual(failures, ordinaryProof ? [] : ["Moved cancelled-run recovery did not supply authenticated smoke proof."]);
+  if (options.play) {
+    assert.equal(playLabelReads, 1);
+    if (options.latePlayLabel || options.rerunDuringPlayLabel) {
+      assert.deepEqual(outputs, []);
+      assert.match(failures[0], /^Timed out waiting for the exact runtime-images/);
+    } else {
+      assert.deepEqual(outputs, [["known_play_exception", "true"]]);
+      assert.deepEqual(failures, []);
+      assert.equal(finalReads, 3);
+    }
+  } else {
+    if (!options.listAttempts && !options.incompleteOrdinary) {
+      assert.equal(typedReads, 2); assert.equal(proofReads, 1); assert.equal(finalReads, ordinaryProof ? 3 : 0);
+      assert.deepEqual(failures, ordinaryProof ? [] : ["Moved cancelled-run recovery did not supply authenticated smoke proof."]);
+    }
+    assert.deepEqual(outputs, [], "ordinary proof never publishes an exception output");
   }
-  assert.deepEqual(outputs, [], "ordinary proof never publishes an exception output");
   return {failures, outputs, now, typedReads, movedLists, proofReads, exceptionReads, finalReads, proofAttempts};
 }
 async function sameTupleCancellation(replacementStatus, proofSequence = [], sparseAttempt = false, options = {}) {
   let now = 0, proofReads = 0, runtimeJobReads = 0, sleeps = 0, listedReplacements = 0;
-  let finalIdentityReads = 0, finalAttemptReads = 0;
+  let finalIdentityReads = 0, finalAttemptReads = 0, finalPlayLabelReads = 0;
   const sameIdentity = {...identity, sourceEvent: "pull_request",
     ...(options.siblingConclusions ? {canonicalPlayEligible: true} : {})};
   const old = {...source, id: 98, event: "pull_request", status: "completed", conclusion: "cancelled",
@@ -4781,6 +4931,9 @@ async function sameTupleCancellation(replacementStatus, proofSequence = [], spar
       if (label === "Fencing proven cancelled-run replacement") {
         finalIdentityReads++;
         now += options.finalIdentityReadMs ?? 0;
+      } else if (label === "Fencing cancelled-run PLAY exception") {
+        finalPlayLabelReads++;
+        now += options.finalPlayLabelMs ?? 0;
       }
       return sameIdentity;
     },
@@ -4820,7 +4973,7 @@ async function sameTupleCancellation(replacementStatus, proofSequence = [], spar
     200, 100, 10, value => Number.isSafeInteger(value) && value > 0, async () => {
       finalAttemptReads++;
       now += options.finalAttemptReadMs ?? 0;
-      return true;
+      return !(options.rerunDuringPlayLabel && finalPlayLabelReads > 0);
     },
     async (run, selected) => {
       proofReads++;
@@ -4840,7 +4993,7 @@ async function sameTupleCancellation(replacementStatus, proofSequence = [], spar
       }
       return proofSequence[Math.min(proofReads - 1, proofSequence.length - 1)] ?? false;
     });
-  return {failures, outputs, now, proofReads, runtimeJobReads, sleeps, finalIdentityReads, finalAttemptReads};
+  return {failures, outputs, now, proofReads, runtimeJobReads, sleeps, finalIdentityReads, finalAttemptReads, finalPlayLabelReads};
 }
 // Exercise the real resolver, not merely a stub that honors requireCurrent.
 async function refreshFinalIdentity(eventUnavailable = false) {
@@ -4856,7 +5009,7 @@ async function refreshFinalIdentity(eventUnavailable = false) {
     base: {repo: {full_name: repositoryName}}, labels: [{name: "canonical-play-transition"}]};
   const resolve = execute((_label, call) => call(), {rest: {
     pulls: {get: async () => ({data: livePull})},
-    git: {getRef: async () => ({data: {object: {sha: movedBase}}})},
+    git: {getRef: async ({ref}) => ({data: {ref: `refs/${ref}`, object: {sha: movedBase}}})},
   }}, "benhook1013", "FireMUD", "3390", () => false, () => {}, TerminalGitHubRequestError,
     {info: () => {}, warning: () => {}}, identity.baseSha, identity.mergeSha, identity.headSha,
     identity.baseRef, async sha => {
@@ -4972,8 +5125,11 @@ function markerAccepted(overrides = {}) {
     assert.equal(converged.movedLists, 2);
     assert.deepEqual(converged.proofAttempts, [2], "only the newly complete exact native attempt is verified");
     assert.equal(converged.exceptionReads, 0);
-    assert.equal(converged.finalReads, 2);
+    assert.equal(converged.finalReads, 3);
   }
+  await movedCancellation(false, false, {play: true});
+  await movedCancellation(false, false, {play: true, latePlayLabel: true});
+  await movedCancellation(false, false, {play: true, rerunDuringPlayLabel: true});
   const sparseMoved = await movedCancellation(true, false, {listAttempts: [null, undefined, null, undefined, 2]});
   assert.deepEqual(sparseMoved.failures,
     ["Moved cancelled-run recovery lacks an exact attempt within the snapshot convergence allowance."]);
@@ -4991,6 +5147,8 @@ function markerAccepted(overrides = {}) {
     assert.equal(invalidMoved.finalReads, 0);
   }
   assert.deepEqual(await sameTupleProof("success", false, true), {result: true, verifiers: ["exception"]});
+  assert.deepEqual(await sameTupleProof("success", false, true, true), {result: true, verifiers: ["exception"]},
+    "the attempt-scoped PLAY verifier receives the job even when its redundant attempt field is absent");
   assert.deepEqual(await sameTupleProof("success", true, false), {result: false, verifiers: ["exception"]});
   assert.deepEqual(await sameTupleProof("skipped", true, false), {result: "ordinary", verifiers: ["ordinary"]});
   assert.deepEqual(await sameTupleProof("skipped", false, true), {result: false, verifiers: ["ordinary"]});
@@ -5044,10 +5202,27 @@ function markerAccepted(overrides = {}) {
     assert.equal(finalReadOverrun.finalIdentityReads, 2);
     assert.equal(finalReadOverrun.finalAttemptReads, 1);
   }
-  const finalReadsWithinBudget = await sameTupleCancellation("completed", ["ordinary"], false,
+  const finalComparisonOverrun = await sameTupleCancellation("completed", ["ordinary"], false,
     {overallMs: 41, finalIdentityReadMs: 10, finalAttemptReadMs: 10});
+  assert.equal(finalComparisonOverrun.finalAttemptReads, 2);
+  assert.equal(finalComparisonOverrun.finalIdentityReads, 3);
+  assert.equal(finalComparisonOverrun.now, 50);
+  assert.match(finalComparisonOverrun.failures[0], /has no freshly proven exact replacement/,
+    "the final comparison also counts against the existing cancellation allowance");
+  const finalReadsWithinBudget = await sameTupleCancellation("completed", ["ordinary"], false,
+    {overallMs: 61, finalIdentityReadMs: 10, finalAttemptReadMs: 10});
   assert.deepEqual(finalReadsWithinBudget.failures, [], "the final deadline fence still accepts within the same allowance");
-  assert.equal(finalReadsWithinBudget.now, 40);
+  assert.equal(finalReadsWithinBudget.finalAttemptReads, 3);
+  assert.equal(finalReadsWithinBudget.now, 60);
+  const playAfterLabel = await sameTupleCancellation("completed", [true], false,
+    {overallMs: 10, siblingConclusions: ["skipped"], rerunDuringPlayLabel: true});
+  assert.equal(playAfterLabel.finalPlayLabelReads, 1);
+  assert.deepEqual(playAfterLabel.outputs, [], "a rerun during PLAY label qualification blocks the selected replacement");
+  assert.equal(playAfterLabel.sleeps, 1);
+  const latePlayLabel = await sameTupleCancellation("completed", [true], false,
+    {overallMs: 10, siblingConclusions: ["skipped"], finalPlayLabelMs: 10});
+  assert.deepEqual(latePlayLabel.outputs, []);
+  assert.match(latePlayLabel.failures[0], /has no freshly proven exact replacement/);
   const delayedSibling = await sameTupleCancellation("completed", [], false, {siblingConclusions: [null, "skipped"]});
   assert.deepEqual(delayedSibling.failures, []);
   assert.deepEqual(delayedSibling.outputs, [["known_play_exception", "true"]]);
@@ -5247,7 +5422,7 @@ function markerAccepted(overrides = {}) {
   assert.deepEqual(await recoveredFailure(), {accepted: true, verified: 1, queries: 1});
   const alternateIdentity = {...identity, baseSha: "e".repeat(40), mergeSha: "f".repeat(40)};
   assert.equal((await recoveredFailure({}, {...source, id: 199, conclusion: "failure"}, alternateIdentity)).accepted, true);
-  assert.equal((await recoveredFailure({replacement: {conclusion: "failure"}, legacyProof: true})).accepted, true);
+  assert.equal((await recoveredFailure({replacement: {conclusion: "failure"}, legacyProof: true})).accepted, false);
   assert.equal((await recoveredFailure({replacement: {conclusion: "failure"}})).accepted, false);
   assert.equal((await recoveredFailure({mutateProof: data => {
     data.jobs[0].steps.push(step("Start database", "failure"));
@@ -5392,7 +5567,7 @@ function markerAccepted(overrides = {}) {
     Object.assign(data.run, data.source);
     data.legacyDefinition = true;
     data.candidate.steps = structuredClone(ordinaryWithoutSmoke);
-  }, "repository_dispatch", false, true), "snapshot-pending", "an older producer still needs affirmative smoke-step evidence");
+  }, "repository_dispatch", false, true), false, "a preclaim typed producer cannot attest ordinary proof");
   const ordinaryMissingCleanup = ordinary.map(step => step.name === "Stop smoke stack"
     ? {...step, conclusion: "failure"} : step);
   assert.equal((await recoveredFailure({...ordinaryOptions, candidate: {steps: ordinaryMissingCleanup}})).accepted, false,
@@ -5453,11 +5628,12 @@ function markerAccepted(overrides = {}) {
   }
   await selectedProducerFinalFence("repository_dispatch", false, true);
   await selectedProducerFinalFence("repository_dispatch", false, false, true);
-  for (const change of ["base", "closed", "head", "retarget", "rerun"]) {
+  for (const change of ["base", "closed", "head", "retarget", "rerun", "deadline", "attempt-deadline"]) {
     await selectedProducerFinalFence("repository_dispatch", false, false, false, change);
   }
   for (const disposition of ["ordinary", "verified"]) {
-    for (const change of [null, "base", "closed", "head", "retarget", "unavailable", "rerun-after-identity"]) {
+    for (const change of [null, "base", "closed", "head", "retarget", "unavailable", "rerun-at-final-attempt",
+      ...(disposition === "verified" ? ["label", "deadline"] : [])]) {
       await recoveredFinalFence(disposition, change);
     }
   }
@@ -5523,25 +5699,62 @@ function markerAccepted(overrides = {}) {
       d.legacyDefinition = true;
       d.run.conclusion = d.source.conclusion = d.latest.conclusion = d.candidate.conclusion = "failure";
       for (const step of d.candidate.steps) if (failures.includes(step.name)) step.conclusion = "failure";
-    }, event), true, "exact old fail-red default-branch producer remains a diagnostic exception only");
+    }, event), event === "pull_request", "the exact historical fail-red definition remains eligible for native PR proof");
   }
   assert.equal(await verify(() => {}, "repository_dispatch"), true);
-  for (const definition of compatibleRefreshBytes) {
-    const usePriorRefresh = data => Object.assign(data.definitions[workflowPath], {
-      content: definition.toString("base64"), size: definition.length,
-    });
-    for (const knownPlay of [true, false]) {
-      assert.equal(await verify(usePriorRefresh, "repository_dispatch", knownPlay), true,
-        "authenticated default-branch refresh may use a retained successful definition");
-      assert.equal(await verify(usePriorRefresh, "pull_request", knownPlay), false,
-        "a retained success digest cannot attest a native PR producer");
-      assert.equal(await verify(data => {
-        usePriorRefresh(data);
-        data.source.head_branch = "untrusted-feature";
-      }, "repository_dispatch", knownPlay), false,
-        "a retained success digest does not grant feature branches authority");
-    }
+  const omitTypedPlayJobAttempt = data => {
+    delete data.candidate.run_attempt;
+    delete data.jobs[0].run_attempt;
+    data.source.run_started_at = "2026-09-01T00:00:01Z";
+    data.source.updated_at = "2026-09-01T00:30:01Z";
+    data.jobs[0].started_at = data.source.run_started_at;
+    data.jobs[0].completed_at = data.source.updated_at;
+  };
+  assert.equal(await verify(omitTypedPlayJobAttempt, "repository_dispatch", true, true), true);
+  assert.equal(await verify(data => {
+    omitTypedPlayJobAttempt(data);
+    data.jobs[0].started_at = "2026-09-01T00:00:00Z";
+  }, "repository_dispatch", true, true), false, "PLAY cannot use an omitted-field job from outside the attempt window");
+  assert.equal(await verify(data => {
+    omitTypedPlayJobAttempt(data);
+    delete data.jobs[0].completed_at;
+  }, "repository_dispatch", true, true), "snapshot-pending", "an incomplete job window grants no PLAY proof");
+  assert.equal(await verify(data => {
+    omitTypedPlayJobAttempt(data);
+    data.jobs[0].run_attempt = 1;
+  }, "repository_dispatch", true, true), false, "an explicit different attempt cannot use the time fallback");
+  assert.equal(await verify(data => {
+    omitTypedPlayJobAttempt(data);
+    data.jobs[0].steps = data.jobs[0].steps.filter(step => step.name !== "Stop smoke stack");
+  }, "repository_dispatch", true, true), "snapshot-pending", "an exact job window cannot substitute for cleanup");
+  const preclaimWorkflow = Buffer.from(`
+name: Build Runtime Images
+on:
+  repository_dispatch:
+    types: [pr-runtime-base-refresh]
+jobs:
+  image-meta:
+    name: Derive Runtime Image Metadata
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Prepare runtime image metadata'
+`);
+  for (const knownPlay of [true, false]) {
+    const accepted = await verify(data => Object.assign(data.definitions[workflowPath], {
+      content: preclaimWorkflow.toString("base64"), size: preclaimWorkflow.length,
+    }), "repository_dispatch", knownPlay);
+    assert.equal(accepted, false,
+      `a preclaim typed definition cannot prove its base ref for ${knownPlay ? "the PLAY exception" : "ordinary smoke"}`);
   }
+  const acceptsWorkflowHash = new Function("canonicalRuntimeWorkflowSha256",
+    `${fn}; return isSuccessfulRuntimeWorkflowDefinition;`)(canonicalRuntimeWorkflowSha256);
+  assert.equal(acceptsWorkflowHash(canonicalRuntimeWorkflowSha256), true);
+  for (const preclaimDigest of [
+    "2a769961890119fc91a83b2987537122704f6624035d1572b446569d5f9d11a1",
+    "877a1a1656f6b625c9c2cbece0cf55d8657de320ceae45f3e6c50301a850b30b",
+    "ea6ade0f69718573aeac4e4b5a1e9050e53e1e3cef3426b8791f182d8d49e112",
+    "107a7bc895f890173161ea09f707ce93d8e170093aa8c8c528fc5f98430e1bac",
+  ]) assert.equal(acceptsWorkflowHash(preclaimDigest), false, "a retired preclaim digest must not regain authority");
   const arbitraryBytes = Buffer.concat([bytes, Buffer.from("\n# Independently rehashed, not allowlisted\n")]);
   for (const event of ["pull_request", "repository_dispatch"]) {
     assert.equal(await verify(data => Object.assign(data.definitions[workflowPath], {
@@ -5624,6 +5837,17 @@ function markerAccepted(overrides = {}) {
     d => {d.currentBase.ref = "refs/heads/main";},
     d => {delete d.currentBase.object;},
   ]) assert.equal(await verify(mutate, "repository_dispatch"), false, mutate.toString());
+  for (const knownPlay of [false, true]) {
+    assert.equal(await verify(data => {
+      data.identity.baseRef = data.currentPullRequest.base.ref = "main";
+      data.currentBase.ref = "refs/heads/main"; // All three object IDs remain unchanged.
+    }, "repository_dispatch", knownPlay), false,
+      "an otherwise exact typed attempt is not proof for another base ref at the same commit");
+    assert.equal(await verify(data => {
+      data.jobs.find(job => job.name === "Derive Runtime Image Metadata").steps[0].name =
+        "Runtime refresh claim generation 1 attempt 1 tag " + data.claimTag;
+    }, "repository_dispatch", knownPlay), false, "retained marker must bind the current native attempt");
+  }
   console.log("Canonical PLAY transition exception positive and negative contracts passed.");
 })().catch(error => {console.error(error); process.exitCode = 1;});
 NODE
@@ -5707,8 +5931,62 @@ assert.equal(admits("source", {event: "repository_dispatch"}), true);
 assert.equal(admits("source", {eventName: "repository_dispatch", action: "pr-runtime-image-publication"}), true);
 assert.equal(admits("source", {eventName: "repository_dispatch", action: "pr-runtime-image-publication", branch: "other"}), false);
 assert.equal(admits("source", {eventName: "REPOSITORY_DISPATCH", action: "PR-RUNTIME-IMAGE-PUBLICATION", branch: "Main"}), true);
-const execute = new Function("github", "context", "core", "Date", "setTimeout",
+const execute = new Function("github", "context", "core", "Date", "setTimeout", "require",
   `return (async () => {${fs.readFileSync(process.argv[2], "utf8")}\n})()`);
+async function exactRerunChronology() {
+  const source = fs.readFileSync(process.argv[2] + ".dispatcher", "utf8");
+  const classifierStart = source.indexOf("const classifyTypedOutcome =");
+  const classifierEnd = source.indexOf("const exactRuntimeProducerTitle =", classifierStart);
+  assert.ok(classifierStart >= 0 && classifierEnd > classifierStart, "Runtime Images must define its typed outcome classifier");
+  const declaration = source.slice(classifierStart, classifierEnd);
+  const buildClassifier = new Function("github", "context", "fanoutOptions",
+    "expiredPublicationCanBeRebuilt", `${declaration}\nreturn classifyTypedOutcome;`);
+  const repository = {full_name: "example/firemud"};
+  const run = {
+    id: 100, workflow_id: 7, run_attempt: 2, path: runtimePath, display_title: "typed refresh",
+    event: "repository_dispatch", head_branch: "develop", head_sha: "d".repeat(40),
+    status: "completed", conclusion: "success", name: "Build Runtime Images",
+    repository, head_repository: repository, created_at: "2026-11-23T01:58:34Z",
+  };
+  const attempt = {
+    ...run, created_at: "2026-11-23T03:36:17Z", run_started_at: "2026-11-23T03:36:16Z",
+    updated_at: "2026-11-23T03:38:00Z",
+  };
+  const job = {
+    id: 101, name: "PR Full-Stack Smoke (runtime-required=false)", run_id: run.id,
+    run_attempt: run.run_attempt, head_sha: run.head_sha, workflow_name: run.name,
+    status: "completed", conclusion: "success",
+    started_at: "2026-11-23T03:36:18Z", completed_at: "2026-11-23T03:37:59Z",
+    steps: [
+      {name: "Known canonical transition PLAY failure with successful authenticated cleanup",
+        status: "completed", conclusion: "skipped"},
+      {name: "Upload preview image artifact", status: "completed", conclusion: "success",
+        started_at: "2026-11-23T03:37:53Z", completed_at: "2026-11-23T03:37:58Z"},
+    ],
+  };
+  let observed = attempt;
+  let latest = run;
+  let artifactChecks = 0;
+  const github = {rest: {actions: {
+    getWorkflowRunAttempt: async ({run_id, attempt_number}) => {
+      assert.equal(run_id, run.id);
+      assert.equal(attempt_number, run.run_attempt);
+      return {data: observed};
+    },
+    listJobsForWorkflowRunAttempt: async () => ({data: {jobs: [job], total_count: 1}}),
+    getWorkflowRun: async () => ({data: latest}),
+  }}};
+  const classify = buildClassifier(github, {repo: {owner: "example", repo: "firemud"}},
+    value => value, async () => {artifactChecks++; return true;});
+  assert.equal(await classify(run, run.name, {}), "expired-unpublished");
+  assert.equal(artifactChecks, 1);
+  observed = {...attempt, created_at: "2026-11-23T03:39:00Z"};
+  assert.equal(await classify(run, run.name, {}), false);
+  assert.equal(artifactChecks, 1);
+  observed = attempt;
+  latest = {...run, run_attempt: 3};
+  await assert.rejects(classify(run, run.name, {}), /changed during exact attempt proof/);
+}
 async function run(kind, shared = {visible: false, posts: 0}) {
   const base = "b".repeat(40), head = "a".repeat(40), merge = "c".repeat(40), repository = "example/firemud";
   const title = `Build Runtime Images secure-pr-artifact pr-42 base-${base} head-${head} merge-${merge} mode-required`;
@@ -5729,6 +6007,10 @@ async function run(kind, shared = {visible: false, posts: 0}) {
     path: kind === "metadata-wake-qualified" ? qualified(validationPath) : validationPath};
   const refresh = {...source, id: 110, event: "repository_dispatch", head_branch: "develop", head_sha: "d".repeat(40),
     created_at: shared.refreshCreatedAt ?? source.created_at};
+  const claimTag = "f".repeat(40);
+  const claimRef = `tags/firemud-runtime-refresh-intent/v1/pr-42/${merge}/${require("node:crypto")
+    .createHash("sha256").update("develop", "utf8").digest("hex")}/g1`;
+  const replacementRefresh = () => ({...refresh, id: refresh.id + 1, status: "queued", conclusion: null});
   if (kind === "visible-pending-refresh") Object.assign(refresh, {status: "in_progress", conclusion: null});
   const event = structuredClone(wake ? metadataWake ? newerMetadata : newerCancelled : source);
   if (kind === "malformed-callback-path") event.path += "@refs/heads/a..b";
@@ -5774,6 +6056,7 @@ async function run(kind, shared = {visible: false, posts: 0}) {
       getWorkflowRun: async ({run_id}) => {
         (shared.nativeRunReads ??= []).push(run_id);
         if (run_id === refresh.id) return {data: kind === "visible-mismatched-refresh" ? source : refresh};
+        if (run_id === refresh.id + 1 && kind === "visible-typed-failure") return {data: replacementRefresh()};
         if (cancelledCase && kind === "cancel-wake-newer-ci" && run_id === 92)
           return {data: {...ci, id: 92, status: "in_progress", conclusion: null}};
         if (metadataWake && run_id === 92) {
@@ -5832,7 +6115,7 @@ async function run(kind, shared = {visible: false, posts: 0}) {
         }
         if (workflow_id === "runtime-images.yml" && runEvent === "repository_dispatch" && shared.posts) {
           if (kind === "visible-typed-failure") {
-            runs = [{...refresh, id: refresh.id + 1, status: "queued", conclusion: null}];
+            runs = [replacementRefresh()];
           }
           shared.observations = (shared.observations || 0) + 1;
           if ((kind === "post-read-transient" && shared.observations === 1) || kind === "post-read-timeout") {
@@ -5881,7 +6164,15 @@ async function run(kind, shared = {visible: false, posts: 0}) {
       merge_commit_sha: kind === "merge-moved" ? head : merge,
       head: {sha: kind === "head-moved" ? base : head, ref: "feature", repo: {full_name: repository}},
       base: {ref: kind === "base-ref-moved" && tupleReads > 1 ? "main" : "develop", sha: kind === "cached-base-stale" || kind === "merge-drift" && tupleReads > 1 ? head : base, repo: {full_name: repository}}}};}},
-    git: {getRef: async ({ref}) => ({data: {ref: `refs/${kind === "wrong-ref" ? "heads/main" : ref}`, object: {sha: kind === "ref-moved" || kind === "late-drift" && tupleReads > 1 ? head : base}}})},
+    git: {getRef: async ({ref}) => {
+      if (ref.startsWith("tags/")) {
+        assert.equal(ref, claimRef);
+        (shared.claimReads ??= []).push(ref);
+        return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: kind === "visible-wrong-claim" ? head : claimTag}}};
+      }
+      return {data: {ref: `refs/${kind === "wrong-ref" ? "heads/main" : ref}`,
+        object: {sha: kind === "ref-moved" || kind === "late-drift" && tupleReads > 1 ? head : base}}};
+    }},
     repos: {
       getCommit: async () => ({data: {sha: merge, parents: kind === "parents-reversed" ? [{sha: head}, {sha: base}] : [{sha: base}, {sha: head}]}}),
       createDispatchEvent: async ({request, ...payload}) => {
@@ -5900,6 +6191,13 @@ async function run(kind, shared = {visible: false, posts: 0}) {
   }};
   async function fixtureCIJobs(request) {
     assert.equal(request.attempt_number, 1);
+    if ((shared.posts || kind === "visible-pending-refresh") &&
+        request.run_id === (kind === "visible-typed-failure" ? refresh.id + 1 : refresh.id)) {
+      return [{id: 40, run_id: request.run_id, run_attempt: 1, head_sha: refresh.head_sha,
+        name: "Derive Runtime Image Metadata", status: "completed", conclusion: "success", steps: [
+          {name: `Runtime refresh claim generation 1 attempt 1 tag ${claimTag}`, status: "completed", conclusion: "success"},
+        ]}];
+    }
     if (request.run_id === refresh.id) {
       const marker = "Known canonical transition PLAY failure with successful authenticated cleanup";
       return [{id: 41, run_id: refresh.id, run_attempt: refresh.run_attempt, head_sha: refresh.head_sha,
@@ -5999,15 +6297,21 @@ async function run(kind, shared = {visible: false, posts: 0}) {
     class extends Date {
       constructor(...args) { super(...(args.length ? args : [clock])); }
       static now() { return clock; }
-    }, (callback, delay) => {clock += delay; callback();});
+    }, (callback, delay) => {clock += delay; callback();}, require);
   if (kind === "merge-unknown") assert.equal(tupleReads, 6, "unresolved mergeability retries are bounded");
   if (kind === "merge-pending") assert.equal(tupleReads, 3, "one convergence retry plus final current tuple fence");
   return shared.posts;
 }
 (async () => {
+  await exactRerunChronology();
   const valid = {visible: false, posts: 0};
   assert.equal(await run("valid", valid), 1);
   assert.equal(valid.failure, undefined, "a completed exact handoff must not report workflow failure");
+  assert.equal(valid.claimReads.length, 1, "a visible receiver must prove the same-base claim");
+  const wrongClaim = {visible: false, posts: 0};
+  await assert.rejects(run("visible-wrong-claim", wrongClaim), /accepted but visibility is unknown/);
+  assert.equal(wrongClaim.posts, 1);
+  assert.equal(wrongClaim.claimReads.length, 24);
   const sameSecondHandoff = {visible: false, posts: 0};
   assert.equal(await run("same-second", sameSecondHandoff), 1);
   assert.equal(sameSecondHandoff.observations, 1, "a unique new exact run is visible in the POST's own timestamp second");
@@ -6086,10 +6390,10 @@ async function run(kind, shared = {visible: false, posts: 0}) {
   for (const scenario of ["typed-callback", "nested-callback", "fork", "success", "stale-attempt", "late-rerun", "ci-rerun", "ci-pending", "metadata", "late-drift", "second-page", "newer-original", "unclassified-newer", "pending-newer", "merge-unknown", "merge-conflict", "merge-drift"]) {
     assert.equal(await run(scenario), 0, scenario);
   }
-  for (const scenario of ["incomplete", "at-cap", "ambiguous-post", "invisible"]) {
+  for (const scenario of ["incomplete", "at-cap"]) {
     const state = {visible: false, posts: 0};
     await assert.rejects(run(scenario, state));
-    assert.equal(state.posts, ["incomplete", "at-cap"].includes(scenario) ? 0 : 1, "never retry unknown POST");
+    assert.equal(state.posts, 0, "incomplete inventory cannot authorize a POST");
     if (scenario === "at-cap") assert.deepEqual(state.inventoryPages.filter(call => call.workflow_id === "ci.yml").map(call => call.page), [1],
       "a coherent 1,000-row inventory is refused on page one, not because its page is short");
   }
@@ -6137,6 +6441,10 @@ async function run(kind, shared = {visible: false, posts: 0}) {
   await assert.rejects(run("rejected-post", rejectedPost), /validation rejected/);
   assert.equal(rejectedPost.posts, 1);
   assert.equal(rejectedPost.observations, undefined, "a documented rejection must not hold the mutex for observation");
+  const acceptedInvisible = {visible: false, posts: 0};
+  await assert.rejects(run("invisible", acceptedInvisible), /accepted but visibility is unknown/);
+  assert.equal(acceptedInvisible.posts, 1);
+  assert.equal(acceptedInvisible.observations, 24, "accepted invisible POST holds the lock for the existing bounded observation");
   const ambiguousInvisible = {visible: false, posts: 0};
   await assert.rejects(run("ambiguous-post", ambiguousInvisible), /attempted but visibility is unknown/);
   assert.equal(ambiguousInvisible.posts, 1);
@@ -6152,7 +6460,7 @@ async function run(kind, shared = {visible: false, posts: 0}) {
   assert.equal(await run("valid", {visible: true, posts: 0}), 0);
   // The dispatch here requests trusted admission. The claim remains the actual send authority.
   for (const [scenario, posts, nativeReads, exactReads] of [
-    ["visible-pending-refresh", 0, false, false],
+    ["visible-pending-refresh", 0, true, false],
     ["visible-mismatched-refresh", 0, true, false],
     ["valid", 0, true, true],
     ["visible-typed-failure", 1, true, true],
@@ -6169,7 +6477,7 @@ NODE
 # The dispatcher must use the same whole-inventory visibility restart, never a POST retry.
 node - "$smoke_clock_fixture.reconcile.dispatcher" <<'NODE'
 const assert = require("node:assert/strict"), fs = require("node:fs");
-const execute = new Function("github", "context", "core", "Date", "setTimeout",
+const execute = new Function("github", "context", "core", "Date", "setTimeout", "require",
   `return (async () => {${fs.readFileSync(process.argv[2], "utf8")}\n})()`);
 async function dispatch(kind) {
   const repository = "example/firemud", base = "b".repeat(40), head = "a".repeat(40), merge = "c".repeat(40);
@@ -6179,21 +6487,53 @@ async function dispatch(kind) {
     head: {ref: "feature", sha: head, repo: {full_name: repository}},
     user: {login: "renovate[bot]"}, labels: [], changed_files: 1}; // No independent preview POST in this model.
   const start = Date.parse("2026-11-18T00:00:00Z");
-  let now = start, posts = 0, observations = 0;
-  const pages = [], failures = [], warnings = [];
+  let now = start, posts = 0, observations = 0, preflightJobReads = 0;
+  const pages = [], events = [], claimReads = [], failures = [], warnings = [], infos = [], dispatchRequests = [];
+  const claimTag = "f".repeat(40);
+  const claimRef = `tags/firemud-runtime-refresh-intent/v1/pr-42/${merge}/${require("node:crypto")
+    .createHash("sha256").update("develop", "utf8").digest("hex")}/g1`;
   const refresh = {id: 110, workflow_id: 7, run_attempt: 1, event: "repository_dispatch",
     display_title: title, name: "Build Runtime Images", path: ".github/workflows/runtime-images.yml",
     repository: {full_name: repository}, head_repository: {full_name: repository}, head_branch: "develop",
     head_sha: "d".repeat(40), created_at: new Date(start).toISOString(), status: "queued", conclusion: null};
+  const native = {...refresh, id: 109, event: "pull_request", head_branch: "feature", head_sha: head};
   const noise = Array.from({length: 101}, (_, i) => ({...refresh, id: 1000 + i, display_title: "unrelated"}));
   const github = {rest: {
     actions: {
       getWorkflow: async () => ({data: {id: 7, path: ".github/workflows/runtime-images.yml", name: "Build Runtime Images"}}),
+      getWorkflowRun: async ({run_id}) => {
+        assert.equal(run_id, refresh.id);
+        return {data: refresh};
+      },
+      listJobsForWorkflowRunAttempt: async ({run_id, attempt_number, per_page, page}) => {
+        assert.deepEqual([run_id, attempt_number, per_page, page], [refresh.id, 1, 100, 1]);
+        const claimAttempt = kind === "wrong-claim-attempt" ? 2 : 1;
+        const marker = {name: `Runtime refresh claim generation 1 attempt ${claimAttempt} tag ${claimTag}`,
+          status: "completed", conclusion: "success"};
+        if (!posts) preflightJobReads++;
+        const steps = !posts && kind === "earlier-gains-claim" ? [] : [marker];
+        return {data: {total_count: 1, jobs: [{
+          id: 301, name: "Derive Runtime Image Metadata", run_id, run_attempt: attempt_number,
+          head_sha: refresh.head_sha, status: "completed", conclusion: "success",
+          steps,
+        }]}};
+      },
       listWorkflowRuns: async ({page, event}) => {
-        if (!posts && kind !== "preflight-drift") return {data: {total_count: 0, workflow_runs: []}};
-        if (!posts && event !== "pull_request") return {data: {total_count: 0, workflow_runs: []}};
+        events.push(event);
+        if (event === "pull_request") {
+          return {data: kind === "native-only" ? {total_count: 1, workflow_runs: [native]}
+            : {total_count: 0, workflow_runs: []}};
+        }
+        if (!posts && kind !== "preflight-drift") {
+          return {data: ["existing-typed", "earlier-gains-claim"].includes(kind) ? {total_count: 1, workflow_runs: [refresh]}
+            : {total_count: 0, workflow_runs: []}};
+        }
         if (posts) observations++;
         pages.push(page);
+        if (kind === "native-only") return {data: {total_count: 0, workflow_runs: []}};
+        if (["wrong-claim-attempt", "wrong-claim-ref", "earlier-gains-claim"].includes(kind)) {
+          return {data: {total_count: 1, workflow_runs: [refresh]}};
+        }
         const drift = kind === "preflight-drift" || kind === "persistent-drift" || observations <= 2;
         if (!drift) return {data: {total_count: 1, workflow_runs: [refresh]}};
         const duplicate = kind.includes("duplicate");
@@ -6218,12 +6558,17 @@ async function dispatch(kind) {
       },
       get: async () => ({data: pr}),
     },
-    git: {getRef: async () => ({data: {ref: "refs/heads/develop", object: {sha: base}}})},
+    git: {getRef: async ({ref}) => {
+      if (ref === "heads/develop") return {data: {ref: "refs/heads/develop", object: {sha: base}}};
+      assert.equal(ref, claimRef, "runtime visibility qualifies a claim for the selected base ref");
+      claimReads.push(ref);
+      if (kind === "wrong-claim-ref") throw Object.assign(new Error("claim ref absent for develop"), {status: 404});
+      return {data: {ref: `refs/${claimRef}`, object: {type: "tag", sha: claimTag}}};
+    }},
     repos: {
       getCommit: async () => ({data: {sha: merge, parents: [{sha: base}, {sha: head}]}}),
-      createDispatchEvent: async ({event_type, request}) => {
-        assert.equal(event_type, "pr-runtime-base-refresh-request");
-        assert.equal(request.retries, 0);
+      createDispatchEvent: async ({event_type, client_payload, request}) => {
+        dispatchRequests.push({event_type, client_payload, retries: request.retries});
         posts++;
       },
     },
@@ -6231,12 +6576,17 @@ async function dispatch(kind) {
   await execute(github, {repo: {owner: "example", repo: "firemud"}, payload: {
     repository: {full_name: repository, default_branch: "develop"},
     workflow_run: {event: "push", head_branch: "develop", head_sha: base, updated_at: new Date(start).toISOString()},
-  }}, {info: () => {}, warning: text => warnings.push(text), setFailed: text => failures.push(text)},
+  }}, {info: text => infos.push(text), warning: text => warnings.push(text), setFailed: text => failures.push(text)},
   class extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
-  }, (callback, delay) => { now += delay; callback(); });
-  return {posts, pages, failures, warnings, elapsed: now - start};
+  }, (callback, delay) => { now += delay; callback(); }, require);
+  for (const request of dispatchRequests) {
+    assert.deepEqual(request, {event_type: "pr-runtime-base-refresh-request", retries: 0,
+      client_payload: {pr_number: "42", base_ref: "develop", base_sha: base,
+        head_sha: head, merge_sha: merge, require_typed_proof: true}}, kind);
+  }
+  return {posts, pages, events, claimReads, preflightJobReads, failures, warnings, infos, elapsed: now - start};
 }
 (async () => {
   for (const kind of ["total-drift", "duplicate-drift"]) {
@@ -6245,6 +6595,27 @@ async function dispatch(kind) {
     assert.deepEqual(result.pages, [1, 2, 1], "restart the actual dispatcher inventory from page one");
     assert.deepEqual(result.failures, []);
     assert.equal(result.elapsed, 5000);
+    assert.equal(result.claimReads.length, 1);
+  }
+  const existingTyped = await dispatch("existing-typed");
+  assert.equal(existingTyped.posts, 0, "an active exact typed producer with the same-base-ref claim suppresses duplicate fan-out");
+  assert.equal(existingTyped.claimReads.length, 1);
+  assert.deepEqual(existingTyped.failures, []);
+  const boundEarlier = await dispatch("earlier-gains-claim");
+  assert.equal(boundEarlier.posts, 1);
+  assert.equal(boundEarlier.preflightJobReads, 2, "the same typed attempt had no bound claim in either preflight");
+  assert.equal(boundEarlier.claimReads.length, 1);
+  assert.deepEqual(boundEarlier.failures, []);
+  assert(boundEarlier.infos.some(message => /^Existing exact typed runtime producer 110\/1 is active/.test(message)),
+    "same-base claim readback recognizes existing active work without attributing it to this POST");
+  for (const kind of ["native-only", "wrong-claim-attempt", "wrong-claim-ref"]) {
+    const result = await dispatch(kind);
+    assert.equal(result.posts, 1, "unqualified producers cannot suppress or cause a repeat POST");
+    assert.deepEqual([...new Set(result.events)], ["repository_dispatch", "pull_request"]);
+    assert.equal(result.elapsed, 120000);
+    assert.equal(result.failures.length, 1);
+    assert.match(result.failures[0], /visibility is unknown/);
+    assert.equal(result.claimReads.length, kind === "wrong-claim-ref" ? 24 : 0);
   }
   for (const [kind, reason, pages] of [
     ["contradictory-duplicate", /contradictory duplicate/, [1, 2]],

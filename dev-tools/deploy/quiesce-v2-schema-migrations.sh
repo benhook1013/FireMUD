@@ -88,7 +88,8 @@ read_endpoint_slices() {
 
 verify_writer_quiescence() {
   local writer_deadline="$1"
-  local service deployment_json replicas deployment_observed replicasets_json active_replicasets pods_json pod_count
+  local service deployment_json replicas deployment_observed replicasets_json active_replicasets
+  local unobserved_replicasets replicaset_status writer_replicasets pods_json pod_count
   for service in "${services[@]}"; do
     while :; do
       if ! deployment_json="$(kubectl --request-timeout=10s -n "$namespace" get deployment "$service" --ignore-not-found -o json)"; then
@@ -111,7 +112,7 @@ verify_writer_quiescence() {
       if ! replicasets_json="$(kubectl --request-timeout=10s -n "$namespace" get replicasets -o json)"; then
         fail "cannot verify ReplicaSets for Deployment/$service"
       fi
-      if ! active_replicasets="$(jq -er --arg service "$service" '
+      if ! replicaset_status="$(jq -er --arg service "$service" '
         if (.kind != "ReplicaSetList" and .kind != "List")
           or (.items | type != "array")
           or any(.items[]; .kind != "ReplicaSet")
@@ -124,18 +125,32 @@ verify_writer_quiescence() {
                 or .spec.template.metadata.labels.app == $service
                 or any(.spec.template.spec.containers[]?;
                   .name == $service
-                  or ((.image // "") | split("@")[0] | split("/")[-1] | split(":")[0]) == $service))
-            | select(.spec.replicas != 0)]
-          | length
+                  or ((.image // "") | split("@")[0] | split("/")[-1] | split(":")[0]) == $service))]
+          | {
+              active: [.[] | select(.spec.replicas != 0)] | length,
+              unobserved: [.[]
+                | select(.spec.replicas == 0)
+                | select((.metadata.generation | type) != "number"
+                    or .status.observedGeneration != .metadata.generation)]
+                | length,
+              owners: [.[].metadata
+                | if (.name | type == "string" and length > 0)
+                    and (.uid | type == "string" and length > 0)
+                  then {name, uid}
+                  else error("writer ReplicaSet identity is missing")
+                  end]
+            }
+          | "\(.active)\t\(.unobserved)\t\(.owners | tojson)"
         end
       ' <<<"$replicasets_json")"; then
         fail "cannot parse ReplicaSets for Deployment/$service"
       fi
+      IFS=$'\t' read -r active_replicasets unobserved_replicasets writer_replicasets <<<"$replicaset_status"
 
       if ! pods_json="$(kubectl --request-timeout=10s -n "$namespace" get pods -o json)"; then
         fail "cannot verify pods for Deployment/$service"
       fi
-      if ! pod_count="$(jq -er --arg service "$service" '
+      if ! pod_count="$(jq -er --arg service "$service" --argjson writer_replicasets "$writer_replicasets" '
         def valid_pod_list:
           (.kind == "PodList" or .kind == "List")
           and ((.items | type) == "array")
@@ -146,7 +161,10 @@ verify_writer_quiescence() {
           [
             .items[]?
             | select(
-                (.metadata.labels.app == $service)
+                any(.metadata.ownerReferences[]?;
+                  .apiVersion == "apps/v1" and .kind == "ReplicaSet" and .controller == true
+                  and ({name, uid} as $owner | any($writer_replicasets[]; . == $owner)))
+                or (.metadata.labels.app == $service)
                 or any(.spec.containers[]?;
                   .name == $service
                   or ((.image // "") | split("@")[0] | split("/")[-1] | split(":")[0]) == $service
@@ -157,11 +175,12 @@ verify_writer_quiescence() {
       ' <<<"$pods_json")"; then
         fail "cannot parse pods for Deployment/$service"
       fi
-      if [[ "$deployment_observed" == true && "$active_replicasets" == 0 && "$pod_count" == 0 ]]; then
+      if [[ "$deployment_observed" == true && "$active_replicasets" == 0 &&
+        "$unobserved_replicasets" == 0 && "$pod_count" == 0 ]]; then
         break
       fi
       (( SECONDS < writer_deadline )) ||
-        fail "writer $service is not quiescent (Deployment observed: $deployment_observed, active ReplicaSets: $active_replicasets, old writer pods: $pod_count)"
+        fail "writer $service is not quiescent (Deployment observed: $deployment_observed, active ReplicaSets: $active_replicasets, unobserved zero ReplicaSets: $unobserved_replicasets, old writer pods: $pod_count)"
       sleep 2
     done
   done
@@ -268,8 +287,7 @@ for service in "${services[@]}"; do
   done
 done
 
-# An HPA or a concurrent controller can race the first observation. Scale all
-# owners before checking any Deployment or Pod so no writer can overlap apply.
+# Scale every writer before checking the first Deployment or Pod.
 deadline=$((SECONDS + 300))
 for service in "${services[@]}"; do
   if ! deployment_name="$(kubectl --request-timeout=10s -n "$namespace" get deployment "$service" --ignore-not-found -o name)"; then
@@ -282,6 +300,11 @@ for service in "${services[@]}"; do
 done
 
 verify_writer_quiescence "$deadline"
+
+# A writer may have changed while a later service was draining. Refuse to
+# reopen admission if the last readback cannot reestablish quiescence.
+verify_writer_autoscaling_absent
+verify_writer_quiescence "$SECONDS"
 
 # Restore only after every writer Deployment and Pod has been proven quiescent.
 # If any write/readback fails, the EXIT trap closes all three selectors again.

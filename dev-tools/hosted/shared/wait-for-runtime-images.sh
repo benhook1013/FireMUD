@@ -67,7 +67,8 @@ try:
     payload = json.load(sys.stdin)
 except json.JSONDecodeError:
     raise SystemExit(1)
-if native:
+replacement = bool(native and native[0] == "replacement")
+if native and not replacement:
     payload = {"workflow_runs": [payload]}
 pages = payload if isinstance(payload, list) else [payload]
 if not pages or any(
@@ -106,11 +107,20 @@ def is_matching_run(run):
     )
 
 matching_runs = [run for run in workflow_runs if is_matching_run(run)]
+if replacement:
+    original_id, original_created, original_workflow, budget = native[2:]
+    matching_runs = [run for run in matching_runs if run.get("event") == "repository_dispatch"
+                     and run.get("id") != int(original_id) and run.get("created_at", "") > original_created]
 if not matching_runs:
     print("missing")
     raise SystemExit(0)
 
 run = sorted(matching_runs, key=lambda item: item.get("created_at", ""), reverse=True)[0]
+if replacement and (sum(candidate.get("created_at") == run.get("created_at") for candidate in matching_runs) != 1
+        or run.get("status") != "completed" or run.get("conclusion") != "success"
+        or run.get("workflow_id") != int(original_workflow)):
+    print("missing")
+    raise SystemExit(0)
 # Every tab-delimited field must be nonempty so Bash IFS cannot shift positions.
 def clean_field(value):
     return isinstance(value, str) and bool(value) and not any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value)
@@ -154,6 +164,38 @@ except ValueError:
     raise SystemExit(1)
 if created > datetime.now(timezone.utc):
     raise SystemExit(1)
+if replacement:
+    import subprocess
+    import time
+
+    deadline = time.monotonic() + int(budget)
+    path = ".github/workflows/runtime-images.yml"
+    branch = run.get("head_branch")
+    if (not clean_field(branch) or not re.fullmatch(r"[0-9a-f]{40}", run.get("head_sha", ""))
+            or run.get("path") not in {path, f"{path}@{branch}", f"{path}@refs/heads/{branch}"}
+            or run.get("name") not in {"Build Runtime Images", run["display_title"]}):
+        raise SystemExit(1)
+    fields = ("id", "workflow_id", "run_attempt", "path", "head_branch", "head_sha",
+              "event", "status", "conclusion", "display_title")
+    # Both the selected historical attempt and the current run must agree.
+    # Attempt creation time can differ from original run creation time.
+    for suffix in (f"/attempts/{run_attempt}", ""):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SystemExit(1)
+        try:
+            observed = json.loads(subprocess.check_output(
+                ["gh", "api", f"repos/{native[1]}/actions/runs/{run_id}{suffix}"],
+                timeout=remaining, text=True))
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            raise SystemExit(1)
+        if (not isinstance(observed, dict) or any(observed.get(field) != run[field] for field in fields)
+                or observed.get("name") not in {"Build Runtime Images", run["display_title"]}
+                or any(not isinstance(observed.get(field), dict) or
+                       observed[field].get("full_name") != native[1]
+                       for field in ("repository", "head_repository"))
+                or (not suffix and observed.get("created_at") != run["created_at"])):
+            raise SystemExit(1)
 print(
     "found\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}".format(
         run_id,
@@ -170,7 +212,7 @@ print(
 }
 
 fetch_publisher_runs() {
-  python3 - "${GITHUB_REPOSITORY}" "$1" "$2" "$3" "$4" <<'PY_PUBLISHERS'
+  python3 - "${GITHUB_REPOSITORY}" "$1" "$2" "$3" "$4" "${5:-publish-pr-runtime-images.yml}" <<'PY_PUBLISHERS'
 import json
 import re
 import subprocess
@@ -178,11 +220,12 @@ import sys
 import time
 from datetime import datetime, timezone
 
-repository, event, lower_text, upper_text, remaining = sys.argv[1:]
+repository, event, lower_text, upper_text, remaining, workflow = sys.argv[1:]
 deadline = time.monotonic() + int(remaining)
 
 def unavailable(reason):
-    print(f"Publisher coverage unavailable: {reason}.", file=sys.stderr)
+    role = "Publisher" if workflow == "publish-pr-runtime-images.yml" else "Runtime producer"
+    print(f"{role} coverage unavailable: {reason}.", file=sys.stderr)
     raise SystemExit(1)
 
 def timestamp(value):
@@ -196,7 +239,7 @@ def timestamp(value):
 lower, upper = timestamp(lower_text), timestamp(upper_text)
 if lower > upper or event not in {"workflow_run", "repository_dispatch"}:
     unavailable("creation window or event is invalid")
-endpoint = f"repos/{repository}/actions/workflows/publish-pr-runtime-images.yml/runs?event={event}&created={lower_text}..{upper_text}&per_page=100"
+endpoint = f"repos/{repository}/actions/workflows/{workflow}/runs?event={event}&created={lower_text}..{upper_text}&per_page=100"
 records, seen, total = [], set(), None
 page_number = 1
 while True:
@@ -275,18 +318,18 @@ if wait_mode == "pull-request":
               run.get("display_title") == f"Publish PR Runtime Images {source_suffix}")
              or (source_event == "pull_request" and
                  run.get("display_title") == f"Publish PR Runtime Images requalification {source_suffix}")))
-        or (source_event == "pull_request" and run.get("event") == "workflow_run" and
+        or (source_event in ("pull_request", "repository_dispatch") and run.get("event") == "workflow_run" and
         (tokens := run.get("display_title", "").split())[:8] == [
             "Publish", "PR", "Runtime", "Images", "Build", "Runtime", "Images",
             "secure-pr-artifact",
         ]
-        and len(tokens) == 15
+        and len(tokens) in (13, 15)
         and re.fullmatch(r"pr-[1-9][0-9]{0,50}", tokens[8])
         and tokens[9] == f"base-{base_sha}"
         and tokens[10] == f"head-{head_sha}"
         and tokens[11] == f"merge-{merge_sha}"
         and tokens[12] == "mode-required"
-        and " ".join(tokens[13:]) == source_suffix)
+        and ((len(tokens) == 13 and source_event == "pull_request") or " ".join(tokens[13:]) == source_suffix))
     ]
 else:
     matching_runs = []
@@ -296,9 +339,9 @@ if not matching_runs:
 
 # A failed explicit requalification can follow an already completed original
 # publication for this exact source attempt. Keep that retained success usable
-# only when the complete exact-tuple inventory has one unambiguous latest
-# failed requalification and one earlier successful original publisher.
-# The exact failed attempt must subsequently prove it skipped tag access.
+# only when the latest successful original is uniquely ordered and every
+# later candidate in the complete exact-tuple inventory is an unambiguous failure.
+# Each exact failed attempt must subsequently prove it skipped tag access.
 # Other terminal failures, active candidates, and ambiguous histories retain
 # their existing fail-closed behavior.
 run_ids = [run.get("id") for run in matching_runs]
@@ -315,17 +358,29 @@ requalification_title = f"Publish PR Runtime Images requalification source-run-{
 if (len(ordered) > 1 and run.get("event") == "repository_dispatch"
         and run.get("display_title") == requalification_title
         and run.get("status") == "completed" and run.get("conclusion") == "failure"):
-    earlier = ordered[1:]
-    if (len(ordered) != 2 or len(earlier) != 1
-            or earlier[0].get("event") != "workflow_run"
-            or earlier[0].get("status") != "completed"
-            or earlier[0].get("conclusion") != "success"):
+    original_index = next((index for index, candidate in enumerate(ordered)
+        if candidate.get("event") == "workflow_run"
+        and candidate.get("status") == "completed"
+        and candidate.get("conclusion") == "success"), None)
+    if original_index is None:
         raise SystemExit(1)
-    failed_id, failed_attempt, failed_workflow = run.get("id"), run.get("run_attempt"), run.get("workflow_id")
-    if any(type(value) is not int or value <= 0 for value in (failed_attempt, failed_workflow)):
+    original = ordered[original_index]
+    failures = ordered[:original_index]
+    relevant_times = [candidate["created_at"] for candidate in ordered
+        if candidate["created_at"] >= original["created_at"]]
+    if len(set(relevant_times)) != len(relevant_times):
         raise SystemExit(1)
-    selection_reason = f"retained-after-failed-requalification:{failed_id}:{failed_attempt}:{failed_workflow}"
-    run = earlier[0]
+    descriptors = []
+    for failed in failures:
+        failed_id = failed.get("id")
+        failed_attempt, failed_workflow = failed.get("run_attempt"), failed.get("workflow_id")
+        if (failed.get("event") != "repository_dispatch" or failed.get("display_title") != requalification_title
+                or failed.get("status") != "completed" or failed.get("conclusion") != "failure"
+                or any(type(value) is not int or value <= 0 for value in (failed_attempt, failed_workflow))):
+            raise SystemExit(1)
+        descriptors.append(f"{failed_id}:{failed_attempt}:{failed_workflow}")
+    selection_reason = "retained-after-failed-requalification:" + ",".join(descriptors)
+    run = original
 attempt, workflow_id = run.get("run_attempt"), run.get("workflow_id")
 if any(type(value) is not int or value <= 0 for value in (attempt, workflow_id)):
     raise SystemExit(1)
@@ -355,9 +410,9 @@ from datetime import datetime, timedelta
  source_id, source_attempt, source_workflow_id, source_event, selection_reason, remaining) = sys.argv[1:]
 deadline = time.monotonic() + int(remaining)
 
-def unavailable(reason):
+def unavailable(reason, status=1):
     print(f"PR runtime publication proof unavailable: {reason}.", file=sys.stderr)
-    raise SystemExit(1)
+    raise SystemExit(status)
 
 def read_object(path):
     remaining = deadline - time.monotonic()
@@ -407,8 +462,9 @@ def read_jobs(record, run_path):
     seen = set()
     for job in jobs:
         if (not isinstance(job, dict) or not positive_int(job.get("id")) or job["id"] in seen
-                or any(not positive_int(job.get(field)) or job[field] != expected
-                       for field, expected in (("run_id", record["id"]), ("run_attempt", record["run_attempt"])))):
+                or not positive_int(job.get("run_id")) or job["run_id"] != record["id"]
+                or ("run_attempt" in job and (not positive_int(job["run_attempt"])
+                    or job["run_attempt"] != record["run_attempt"]))):
             unavailable("native job identity is inconsistent")
         seen.add(job["id"])
     return jobs
@@ -437,20 +493,54 @@ if publisher.get("display_title") != title or publisher.get("name") not in ("Pub
 requalification = title == f"Publish PR Runtime Images requalification source-run-{source_id} attempt-{source_attempt}"
 if requalification and (event != "repository_dispatch" or source_event != "pull_request"):
     unavailable("publication requalification requires an original pull_request source run")
-if selection_reason != "latest":
-    failed = re.fullmatch(r"retained-after-failed-requalification:([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*)",
-                          selection_reason)
-    if not failed or failed[3] != workflow_id or event != "workflow_run" or source_event != "pull_request":
-        unavailable("failed requalification selection is not bound to the publisher workflow")
-    failed_id, failed_attempt, failed_workflow = failed.groups()
-    failed_path = f"runs/{failed_id}/attempts/{failed_attempt}"
-    requalification_run = read_object(failed_path)
-    verify_run(requalification_run, failed_id, failed_attempt, failed_workflow, "repository_dispatch",
-               ".github/workflows/publish-pr-runtime-images.yml", "failure")
-    expected_title = f"Publish PR Runtime Images requalification source-run-{source_id} attempt-{source_attempt}"
-    if (requalification_run.get("display_title") != expected_title
-            or requalification_run.get("name") not in ("Publish PR Runtime Images", expected_title)):
-        unavailable("failed requalification does not bind the selected source")
+
+def parse_timestamp(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+def timestamp(record, field):
+    result = parse_timestamp(record.get(field))
+    if result is None:
+        unavailable("legacy upload timestamp is missing or invalid")
+    return result
+
+def failed_before_registry_access(job):
+    steps = job["steps"]
+    if job.get("conclusion") != "failure":
+        return False
+    expected = (
+        ("Validate exact PR source and artifact before registry login", "failure"),
+        ("Login to GHCR", "skipped"),
+        ("Publish fixed PR image tags", "skipped"),
+    )
+    selected = []
+    for name, conclusion in expected:
+        matching = [step for step in steps if step.get("name") == name]
+        if len(matching) != 1:
+            return False
+        step = matching[0]
+        number = step.get("number")
+        if (step.get("status") != "completed" or step.get("conclusion") != conclusion
+                or not positive_int(number) or sum(candidate.get("number") == number for candidate in steps) != 1):
+            return False
+        times = [parse_timestamp(step.get(field)) for field in ("started_at", "completed_at")]
+        if None in times or (conclusion == "skipped" and times[0] != times[1]):
+            return False
+        selected.append((number, *times))
+    if any(str(step.get("name", "")).startswith("PR runtime publication receipt") and successful(step) for step in steps):
+        return False
+    (validation_number, validation_start, validation_end), (login_number, login_time, _), (tag_number, tag_time, _) = selected
+    job_start, job_end = (parse_timestamp(job.get(field)) for field in ("started_at", "completed_at"))
+    return (job_start is not None and job_end is not None
+            and validation_number < login_number < tag_number
+            and job_start <= validation_start <= validation_end <= login_time <= tag_time <= job_end)
+
+def prove_failed_requalification(requalification_run, failed_path):
     failed_jobs = read_jobs(requalification_run, failed_path)
     failed_publish_jobs = [job for job in failed_jobs if job.get("name") == "Publish Fixed PR Merge Image Tags"]
     if (len(failed_publish_jobs) != 1
@@ -460,10 +550,62 @@ if selection_reason != "latest":
     failed_steps = failed_publish_jobs[0].get("steps")
     if not isinstance(failed_steps, list) or any(not isinstance(step, dict) for step in failed_steps):
         unavailable("failed requalification step inventory is unproven")
-    tag_steps = [step for step in failed_steps if step.get("name") == "Publish fixed PR image tags"]
-    if (len(tag_steps) != 1 or tag_steps[0].get("status") != "completed"
-            or tag_steps[0].get("conclusion") != "skipped" or tag_steps[0].get("started_at") is not None):
+    if failed_publish_jobs[0].get("conclusion") == "skipped" and not failed_steps:
+        resolvers = [job for job in failed_jobs if job.get("name") == "Resolve Exact Runtime Publication Source"]
+        if (len(resolvers) != 1 or resolvers[0].get("head_sha") != requalification_run["head_sha"]
+                or resolvers[0].get("status") != "completed" or resolvers[0].get("conclusion") != "failure"):
+            unavailable("failed requalification did not prove its pre-publication expiry")
+        resolver_steps = resolvers[0].get("steps")
+        if not isinstance(resolver_steps, list) or any(not isinstance(step, dict) for step in resolver_steps):
+            unavailable("failed requalification resolver steps are unproven")
+        resolved = [step for step in resolver_steps if step.get("name") == "Resolve successful exact source run"]
+        expired = [step for step in resolver_steps if str(step.get("name", "")).startswith("Exact runtime artifact expired")]
+        if (len(resolved) != 1 or not successful(resolved[0]) or len(expired) != 1
+                or expired[0].get("status") != "completed" or expired[0].get("conclusion") != "failure"):
+            unavailable("failed requalification does not have a unique expired-artifact receipt")
+        retained_expiry = re.fullmatch(
+            rf"Exact runtime artifact expired source-{source_id}-{source_attempt}"
+            r" artifact-([1-9][0-9]*) (sha256:[0-9a-f]{64})", expired[0]["name"],
+        )
+        if not retained_expiry:
+            unavailable("failed requalification expiry differs from the selected source attempt")
+        return retained_expiry.groups()
+    elif not failed_before_registry_access(failed_publish_jobs[0]):
         unavailable("failed requalification has no proof it skipped fixed-tag checks")
+    return None
+
+retained_expiries = []
+if selection_reason != "latest":
+    prefix = "retained-after-failed-requalification:"
+    failures = selection_reason.removeprefix(prefix).split(",")
+    if not selection_reason.startswith(prefix) or event != "workflow_run" or source_event != "pull_request":
+        unavailable("failed requalification selection is not bound to the publisher workflow")
+    seen_failures = {run_id}
+    requalification_title = f"Publish PR Runtime Images requalification source-run-{source_id} attempt-{source_attempt}"
+    for descriptor in failures:
+        failed = re.fullmatch(r"([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*)", descriptor)
+        if not failed or failed[1] in seen_failures or failed[3] != workflow_id:
+            unavailable("failed requalification selection is not bound to the publisher workflow")
+        failed_id, failed_attempt, failed_workflow = failed.groups()
+        seen_failures.add(failed_id)
+        requalification_identity = None
+        # The inventory exposes only the latest attempt for each run ID.
+        # Every native attempt must prove that it never reached the fixed tags.
+        for attempt_number in range(int(failed_attempt), 0, -1):
+            failed_path = f"runs/{failed_id}/attempts/{attempt_number}"
+            requalification_run = read_object(failed_path)
+            verify_run(requalification_run, failed_id, attempt_number, failed_workflow, "repository_dispatch",
+                       ".github/workflows/publish-pr-runtime-images.yml", "failure")
+            if (requalification_run.get("display_title") != requalification_title
+                    or requalification_run.get("name") not in ("Publish PR Runtime Images", requalification_title)):
+                unavailable("failed requalification does not bind the selected source")
+            workflow_revision = (requalification_run["head_branch"], requalification_run["head_sha"])
+            if requalification_identity is not None and workflow_revision != requalification_identity:
+                unavailable("failed requalification attempt history changed workflow revision")
+            requalification_identity = workflow_revision
+            expiry = prove_failed_requalification(requalification_run, failed_path)
+            if expiry:
+                retained_expiries.append(expiry)
 job = successful_job(publisher, publisher_path, ("Publish Fixed PR Merge Image Tags",))
 download = successful_step(job, "Download successful PR image artifacts")
 validate = successful_step(job, "Validate exact PR source and artifact before registry login")
@@ -472,9 +614,12 @@ if not download["number"] < validate["number"] < publish["number"]:
     unavailable("publisher steps are out of order")
 
 receipt_prefix = "PR runtime publication receipt"
+historical = event == "workflow_run" and title.endswith(" mode-required")
 receipts = [step for step in job["steps"] if isinstance(step.get("name"), str)
             and step["name"].startswith(receipt_prefix)]
 if receipts:
+    if historical:
+        unavailable("historical publisher unexpectedly carries a publication receipt")
     if len(receipts) != 1:
         unavailable("publication receipt is ambiguous")
     receipt = successful_step(job, receipts[0]["name"])
@@ -484,10 +629,12 @@ if receipts:
     )
     if not match or receipt["number"] <= publish["number"]:
         unavailable("publication receipt does not bind the successful producer and publisher attempts")
+    if any(expiry != match.groups() for expiry in retained_expiries):
+        unavailable("failed requalification expired a different artifact than the retained publication")
     print(f"{match[1]}\t{match[2]}")
     raise SystemExit(0)
 
-if requalification:
+if requalification or retained_expiries:
     unavailable("publication requalification requires a native receipt")
 
 # Earlier publishers can still use the native artifact inventory while it
@@ -508,25 +655,30 @@ producer = successful_job(source, source_path, ("PR Full-Stack Smoke (runtime-re
                                                "PR Full-Stack Smoke (runtime-required=false)"))
 upload = successful_step(producer, "Upload preview image artifact")
 
-def timestamp(record, field):
-    value = record.get(field)
-    if not isinstance(value, str) or not re.fullmatch(
-            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value):
-        unavailable("legacy upload timestamp is missing or malformed")
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        unavailable("legacy upload timestamp is invalid")
-
 attempt_start = timestamp(source, "run_started_at").replace(microsecond=0)
 attempt_end = timestamp(source, "updated_at").replace(microsecond=0) + timedelta(seconds=1)
 job_start, job_end = timestamp(producer, "started_at"), timestamp(producer, "completed_at")
 upload_start, upload_end = timestamp(upload, "started_at"), timestamp(upload, "completed_at")
 if not attempt_start <= job_start <= upload_start <= upload_end <= job_end < attempt_end:
     unavailable("legacy upload did not execute within the selected native source attempt")
+if historical and (source_event != "pull_request" or title != f"Publish PR Runtime Images {source_title}"
+        or timestamp(download, "started_at") < upload_end):
+    unavailable("historical publisher download does not follow the selected source upload")
 
-artifact_name = f"pr-runtime-images-pr-merge-{merge_sha}"
-inventory = read_object(f"runs/{source_id}/artifacts?name={artifact_name}&per_page=100&page=1")
+legacy_artifact_name = f"pr-runtime-images-pr-merge-{merge_sha}"
+artifact_name = f"{legacy_artifact_name}-attempt-{source_attempt}"
+def artifact_inventory(name):
+    return read_object(f"runs/{source_id}/artifacts?name={name}&per_page=100&page=1")
+
+def verified_empty(inventory):
+    return type(inventory.get("total_count")) is int and inventory["total_count"] == 0 and inventory.get("artifacts") == []
+
+inventory = artifact_inventory(artifact_name)
+if verified_empty(inventory):
+    artifact_name = legacy_artifact_name
+    inventory = artifact_inventory(artifact_name)
+    if verified_empty(inventory):
+        unavailable("legacy publication artifact is absent from the complete inventory", 4)
 artifacts = inventory.get("artifacts")
 if (not positive_int(inventory.get("total_count")) or inventory["total_count"] != 1
         or not isinstance(artifacts, list) or len(artifacts) != 1 or not isinstance(artifacts[0], dict)):
@@ -534,13 +686,15 @@ if (not positive_int(inventory.get("total_count")) or inventory["total_count"] !
 artifact = artifacts[0]
 origin, digest = artifact.get("workflow_run"), artifact.get("digest")
 if (not positive_int(artifact.get("id")) or artifact.get("name") != artifact_name
-        or artifact.get("expired") is not False or not isinstance(origin, dict)
+        or type(artifact.get("expired")) is not bool or not isinstance(origin, dict)
         or not positive_int(origin.get("id")) or origin["id"] != source["id"] or origin.get("head_sha") != source["head_sha"]
         or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
     unavailable("legacy artifact identity, digest, or retention is inconsistent")
 created = timestamp(artifact, "created_at")
 if not upload_start.replace(microsecond=0) <= created < upload_end.replace(microsecond=0) + timedelta(seconds=1):
     unavailable("legacy artifact did not originate in the selected upload step")
+if artifact["expired"]:
+    unavailable("legacy publication artifact has expired", 4)
 print(f"{artifact['id']}\t{digest}")
 PY_PUBLICATION
 }
@@ -599,6 +753,28 @@ select_pr_publisher() {
   fi
 }
 
+select_later_typed_source() {
+  local original_id="$1" original_created="$2" original_workflow="$3" publisher_deadline="$4"
+  local remaining payload upper_bound
+  remaining=$((publisher_deadline - SECONDS))
+  (( remaining > 0 )) || return 1
+  upper_bound="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  payload="$(fetch_publisher_runs repository_dispatch "${original_created}" "${upper_bound}" "${remaining}" runtime-images.yml)" ||
+    return 1
+  remaining=$((publisher_deadline - SECONDS))
+  (( remaining > 0 )) || return 1
+  read_run_state replacement "${GITHUB_REPOSITORY}" "${original_id}" "${original_created}" \
+    "${original_workflow}" "${remaining}" <<<"${payload}"
+}
+
+queue_later_typed_source() {
+  local publisher_deadline="$4" candidate
+  candidate="$(select_later_typed_source "$@")" && [[ "${candidate}" == found$'\t'* ]] || return 1
+  replacement_source="${candidate}"
+  replacement_deadline="${publisher_deadline}"
+  printf 'A distinct later exact typed runtime producer succeeded; checking its own publication.\n' >&2
+}
+
 wait_for_pr_publisher() {
   local source_run_id="$1"
   local source_run_attempt="$2"
@@ -606,14 +782,21 @@ wait_for_pr_publisher() {
   local source_event="$4"
   local source_workflow_id="$5"
   local coverage_unavailable=false
+  local failed_publisher=''
   local publisher_start_epoch="${SECONDS}"
   local publisher_deadline=$((SECONDS + publisher_timeout_seconds))
   if (( publisher_deadline > deadline )); then publisher_deadline="$deadline"; fi
+  if (( replacement_deadline > 0 && publisher_deadline > replacement_deadline )); then
+    publisher_deadline="$replacement_deadline"
+  fi
   while (( SECONDS < publisher_deadline )); do
-    local publisher_state
+    local publisher_state source_status=0
     if ! publisher_state="$(select_pr_publisher "${source_run_id}" "${source_run_attempt}" \
       "${source_created_at}" "${source_event}" "${publisher_deadline}")"; then
       coverage_unavailable=true
+      check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
+        "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
+      if (( source_status > 1 )); then return "${source_status}"; fi
       sleep "${sleep_seconds}"
       continue
     fi
@@ -624,7 +807,6 @@ wait_for_pr_publisher() {
       publisher_workflow_id publisher_event publisher_title selection_reason <<<"${publisher_state}"
 
     if [[ "${state}" == "missing" || "${run_status}" != "completed" || "${run_conclusion}" != "success" ]]; then
-      local source_status=0
       check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
         "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
       if (( source_status > 1 )); then return "${source_status}"; fi
@@ -655,16 +837,23 @@ wait_for_pr_publisher() {
           *) return "${source_status}" ;;
         esac
       fi
-      local artifact_evidence
-      if ! artifact_evidence="$(verify_publisher_attempt "${run_id}" "${publisher_attempt}" \
+      local artifact_evidence proof_status=0
+      artifact_evidence="$(verify_publisher_attempt "${run_id}" "${publisher_attempt}" \
         "${publisher_workflow_id}" "${publisher_event}" "${publisher_title}" \
-        "${source_run_id}" "${source_run_attempt}" "${source_workflow_id}" "${source_event}" "${selection_reason}" "$((publisher_deadline - SECONDS))")"; then
+        "${source_run_id}" "${source_run_attempt}" "${source_workflow_id}" "${source_event}" "${selection_reason}" "$((publisher_deadline - SECONDS))")" || proof_status=$?
+      if (( proof_status != 0 )); then
         printf 'Exact PR image publication and artifact proof is unavailable for run %s attempt %s.\n' \
           "${run_id}" "${publisher_attempt}" >&2
         local source_status=0
         check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
           "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
         if (( source_status > 1 )); then return "${source_status}"; fi
+        # An affirmatively expired or absent legacy artifact can be replaced
+        # after proving the failed attempts never reached the fixed tags.
+        if (( source_status == 0 && proof_status == 4 )) && [[ "${selection_reason}" == retained-after-failed-requalification:* ]] &&
+          queue_later_typed_source "${source_run_id}" "${source_created_at}" "${source_workflow_id}" "${publisher_deadline}"; then
+          return 75
+        fi
         sleep "${sleep_seconds}"
         continue
       fi
@@ -694,10 +883,17 @@ wait_for_pr_publisher() {
       return 0
     fi
     if [[ "${run_status}" == "completed" ]]; then
-      printf 'Trusted PR image publisher %s completed with %s for %s.\n' \
-        "${run_id}" "${run_conclusion}" "${image_tag}" >&2
-      [[ -z "${run_url}" || "${run_url}" == "-" ]] || printf 'Workflow URL: %s\n' "${run_url}" >&2
-      exit 1
+      if [[ "${failed_publisher}" != "${run_id}/${publisher_attempt}" ]]; then
+        failed_publisher="${run_id}/${publisher_attempt}"
+        printf 'Trusted PR image publisher %s completed with %s for %s.\n' \
+          "${run_id}" "${run_conclusion}" "${image_tag}" >&2
+        [[ -z "${run_url}" || "${run_url}" == "-" ]] || printf 'Workflow URL: %s\n' "${run_url}" >&2
+      fi
+      if queue_later_typed_source "${source_run_id}" "${source_created_at}" "${source_workflow_id}" "${publisher_deadline}"; then
+        return 75
+      fi
+      sleep "${sleep_seconds}"
+      continue
     fi
 
     printf 'Waiting for trusted PR image publisher %s for %s. status=%s conclusion=%s\n' \
@@ -713,16 +909,20 @@ wait_for_pr_publisher() {
   exit 1
 }
 
+replacement_source=''
+replacement_deadline=0
 while (( SECONDS < deadline )); do
-  if ! workflow_payload="$(
+  if [[ -n "${replacement_source}" ]]; then
+    run_state="${replacement_source}"
+    replacement_source=''
+  elif ! workflow_payload="$(
     fetch_workflow_runs \
       "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
       "waiting for the runtime-images workflow"
   )"; then
     sleep "${sleep_seconds}"
     continue
-  fi
-  if ! run_state="$(read_run_state <<<"${workflow_payload}")"; then
+  elif ! run_state="$(read_run_state <<<"${workflow_payload}")"; then
     printf 'GitHub API response was empty or invalid while waiting for the runtime-images workflow; retrying.\n' >&2
     sleep "${sleep_seconds}"
     continue
@@ -758,7 +958,7 @@ while (( SECONDS < deadline )); do
       wait_for_pr_publisher "${run_id}" "${run_attempt}" "${run_created_at}" "${run_event}" "${run_workflow_id}" ||
         publisher_status=$?
       if (( publisher_status == 75 )); then
-        sleep "${sleep_seconds}"
+        if [[ -z "${replacement_source}" ]]; then sleep "${sleep_seconds}"; fi
         continue
       fi
       if (( publisher_status != 0 )); then exit 1; fi

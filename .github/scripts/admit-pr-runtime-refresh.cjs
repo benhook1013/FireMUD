@@ -9,13 +9,15 @@ module.exports = async function admitPrRuntimeRefresh({
   input,
   admissionAttempt = process.env.GITHUB_RUN_ATTEMPT,
   sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
+  elapsed = () => performance.now(),
 }) {
+  const finalIdentityCutoff = elapsed() + 120_000;
   const runtimePath = '.github/workflows/runtime-images.yml';
   const admissionPath = '.github/workflows/admit-pr-runtime-refresh.yml';
   const requiredFields = ['pr_number', 'base_ref', 'base_sha', 'head_sha', 'merge_sha'];
+  const optionalFields = ['preview_only', 'require_typed_proof'];
   const shaPattern = /^[0-9a-f]{40}$/;
   const activeStatuses = new Set(['queued', 'waiting', 'requested', 'pending', 'in_progress']);
-  const inventoryEvents = ['pull_request', 'repository_dispatch'];
   const inventoryPages = 3;
   const pageSize = 100;
   const inventoryLimit = inventoryPages * pageSize;
@@ -39,9 +41,9 @@ module.exports = async function admitPrRuntimeRefresh({
   const dataOf = response => response && isRecord(response.data) ? response.data : null;
 
   if (!isRecord(input) ||
-      Reflect.ownKeys(input).some(field => !requiredFields.includes(field) && field !== 'preview_only') ||
+      Reflect.ownKeys(input).some(field => !requiredFields.includes(field) && !optionalFields.includes(field)) ||
       requiredFields.some(field => !Object.hasOwn(input, field)) ||
-      (Object.hasOwn(input, 'preview_only') && input.preview_only !== true)) {
+      optionalFields.some(field => Object.hasOwn(input, field) && input[field] !== true)) {
     fail('Invalid runtime refresh input.');
   }
   if (requiredFields.some(field => typeof input[field] !== 'string')) fail('Invalid runtime refresh input.');
@@ -50,6 +52,8 @@ module.exports = async function admitPrRuntimeRefresh({
       !shaPattern.test(input.base_sha) || !shaPattern.test(input.head_sha) || !shaPattern.test(input.merge_sha)) {
     fail('Invalid runtime refresh input.');
   }
+  const inventoryEvents = input.require_typed_proof === true
+    ? ['repository_dispatch'] : ['pull_request', 'repository_dispatch'];
 
   const repository = context?.payload?.repository;
   const contextRepo = context?.repo;
@@ -64,10 +68,19 @@ module.exports = async function admitPrRuntimeRefresh({
   const defaultBranch = repository.default_branch;
   const pullNumber = Number(input.pr_number);
 
-  const observeIdentity = async () => {
+  const remainingIdentityMs = deadline => {
+    const remaining = Math.ceil(deadline - elapsed());
+    if (remaining <= 0) fail('Final runtime refresh identity read exceeded its time budget.');
+    return remaining;
+  };
+  const identityOptions = deadline => Number.isFinite(deadline)
+    ? {request: {signal: AbortSignal.timeout(remainingIdentityMs(deadline)), retries: 0}}
+    : {};
+
+  const observeIdentity = async deadline => {
     let pullResponse;
     try {
-      pullResponse = await github.rest.pulls.get({...contextRepo, pull_number: pullNumber});
+      pullResponse = await github.rest.pulls.get({...contextRepo, pull_number: pullNumber, ...identityOptions(deadline)});
     } catch (error) {
       if (isNotFound(error)) return false;
       return transientIdentityRead(error);
@@ -77,12 +90,12 @@ module.exports = async function admitPrRuntimeRefresh({
         pull.head?.repo?.full_name !== fullName || pull.base?.repo?.full_name !== fullName ||
         pull.head?.sha !== input.head_sha || pull.base?.ref !== input.base_ref ||
         (pull.mergeable !== true && pull.mergeable !== null) ||
-        typeof pull.mergeable_state !== 'string' ||
+        (typeof pull.mergeable_state !== 'string' && !(pull.mergeable === null && pull.mergeable_state === null)) ||
         ['dirty', 'conflicting'].includes(pull.mergeable_state)) return false;
 
     let refResponse;
     try {
-      refResponse = await github.rest.git.getRef({...contextRepo, ref: `heads/${input.base_ref}`});
+      refResponse = await github.rest.git.getRef({...contextRepo, ref: `heads/${input.base_ref}`, ...identityOptions(deadline)});
     } catch (error) {
       if (isNotFound(error)) return false;
       return transientIdentityRead(error);
@@ -96,7 +109,7 @@ module.exports = async function admitPrRuntimeRefresh({
 
     let commitResponse;
     try {
-      commitResponse = await github.rest.repos.getCommit({...contextRepo, ref: reportedMerge});
+      commitResponse = await github.rest.repos.getCommit({...contextRepo, ref: reportedMerge, ...identityOptions(deadline)});
     } catch (error) {
       if (isNotFound(error)) return null;
       return transientIdentityRead(error);
@@ -116,7 +129,8 @@ module.exports = async function admitPrRuntimeRefresh({
         execFileSync('python3', [
           resolve(__dirname, '../../dev-tools/hosted/preview/preview-eligibility.py'), '--revalidate-deploy',
           '--expected-repository', fullName, '--expected-head-sha', input.head_sha,
-        ], {input: JSON.stringify(pull), encoding: 'utf8'});
+        ], {input: JSON.stringify(pull), encoding: 'utf8',
+          ...(Number.isFinite(deadline) ? {timeout: remainingIdentityMs(deadline)} : {})});
       } catch (error) {
         if (error.status !== 1) throw error;
         core.info('Canonical preview eligibility refused the current PR; no dispatch.');
@@ -126,12 +140,13 @@ module.exports = async function admitPrRuntimeRefresh({
     return true;
   };
 
-  const currentIdentity = async () => {
+  const currentIdentity = async (deadline = Infinity) => {
     for (let observation = 0; observation < 6; observation++) {
-      const result = await observeIdentity();
+      const result = await observeIdentity(deadline);
+      const remaining = remainingIdentityMs(deadline);
       if (typeof result === 'boolean') return result;
       if (result !== null && observation === 5) throw result.error;
-      if (observation < 5) await sleep(2000);
+      if (observation < 5) await sleep(Math.min(2000, remaining));
     }
     return false;
   };
@@ -167,7 +182,7 @@ module.exports = async function admitPrRuntimeRefresh({
       return (barePath || run.path === `${runtimePath}@refs/pull/${pullNumber}/merge`) &&
         run.head_sha === input.head_sha && Array.isArray(associations) && associations.length === 1 &&
         associations[0]?.number === pullNumber && associations[0]?.head?.sha === input.head_sha &&
-        associations[0]?.base?.sha === input.base_sha;
+        associations[0]?.base?.sha === input.base_sha && associations[0]?.base?.ref === input.base_ref;
     }
     return false;
   };
@@ -183,6 +198,7 @@ module.exports = async function admitPrRuntimeRefresh({
   const collectInventory = async (event, status, createdSince, runs, ids) => {
     let total;
     let seen = 0;
+    const pageRunIds = new Set();
     for (let page = 1; page <= inventoryPages; page++) {
       const {data: inventory} = await github.rest.actions.listWorkflowRuns({
         ...contextRepo, workflow_id: runtimeWorkflow.id, event, status, per_page: pageSize, page,
@@ -199,8 +215,12 @@ module.exports = async function admitPrRuntimeRefresh({
         if (run?.event !== event || run.status !== status) {
           throw new Error('Runtime inventory contains an unexpected event or status.');
         }
+        if (!isPositiveInteger(run.id) || pageRunIds.has(run.id)) {
+          throw new Error('Runtime inventory contains an invalid or repeated run ID.');
+        }
+        pageRunIds.add(run.id);
         if (!exactNativeTuple(run)) continue;
-        if (!isPositiveInteger(run.id) || !isPositiveInteger(run.run_attempt) ||
+        if (!isPositiveInteger(run.run_attempt) ||
             !validChronology(run.created_at) ||
             (createdSince && Date.parse(run.created_at) < Date.parse(createdSince))) {
           throw new Error('Exact runtime run has invalid native chronology.');
@@ -394,8 +414,8 @@ module.exports = async function admitPrRuntimeRefresh({
       const historical = !rejection && latestAttempt > attempt;
       let run = latestBefore;
       if (historical) {
-        // Only this typed failure proves the owner stopped before invoking dispatch.
-        if (kind !== preSendUnavailable.kind || claim.ownerRevision === undefined) return false;
+        // Only typed pre-send outcomes prove the exact owner stopped before invoking dispatch.
+        if (![unsent.kind, preSendUnavailable.kind].includes(kind) || claim.ownerRevision === undefined) return false;
         const terminalConclusions = ['success', 'failure', 'neutral', 'cancelled', 'skipped',
           'timed_out', 'action_required', 'stale', 'startup_failure'];
         if (latestStatus === 'completed' ? !terminalConclusions.includes(latestConclusion) :
@@ -420,7 +440,8 @@ module.exports = async function admitPrRuntimeRefresh({
       if (markers.length !== 1 || markers[0].status !== 'completed' || markers[0].conclusion !== 'success' ||
           markers[0].name !== `${markerPrefix} ${ownerReceiptIdentity(claim, runId, attempt)}`) return false;
       if (historical && job.steps.some(step =>
-        [unsent, dispatchRejection].some(outcome => step.name.startsWith(`Runtime refresh ${outcome.kind} claim`)) &&
+        [unsent, dispatchRejection, preSendUnavailable].some(outcome => outcome.kind !== kind &&
+          step.name.startsWith(`Runtime refresh ${outcome.kind} claim`)) &&
         (step.status !== 'completed' || step.conclusion !== 'skipped'))) return false;
 
       const latest = rejection ? dataOf(await getAttempt()) : await getRun();
@@ -562,7 +583,7 @@ module.exports = async function admitPrRuntimeRefresh({
     return false;
   };
 
-  const terminalReceiverProven = async claim => {
+  const provenTerminalReceiver = async claim => {
     const runs = [];
     await collectInventory('repository_dispatch', 'completed', claim.date, runs, new Set());
     if (new Set(runs.map(run => run.id)).size !== runs.length) fail('Duplicate terminal runtime receiver run.');
@@ -572,13 +593,13 @@ module.exports = async function admitPrRuntimeRefresh({
       if (receiver) fail('Multiple terminal runtime receivers for the same claim.');
       receiver = run;
     }
-    if (!receiver) return false;
+    if (!receiver) return null;
 
     const latest = dataOf(await github.rest.actions.getWorkflowRun({...contextRepo, run_id: receiver.id}));
     return exactNativeTuple(latest) && latest.event === 'repository_dispatch' && latest.id === receiver.id &&
       latest.run_attempt === receiver.run_attempt && latest.head_sha === receiver.head_sha &&
       latest.created_at === receiver.created_at && latest.status === 'completed' &&
-      latest.conclusion === receiver.conclusion;
+      latest.conclusion === receiver.conclusion ? latest : null;
   };
 
   const newestExact = await readNewestExact();
@@ -612,9 +633,17 @@ module.exports = async function admitPrRuntimeRefresh({
       const provenPreSendOutcome = await ownerReceiptProven(prior, unsent) ||
         await ownerReceiptProven(prior, dispatchRejection) ||
         await ownerReceiptProven(prior, preSendUnavailable);
-      if (!provenPreSendOutcome && !await terminalReceiverProven(prior)) {
+      const receiver = provenPreSendOutcome ? null : await provenTerminalReceiver(prior);
+      if (!provenPreSendOutcome && !receiver) {
         core.info('Runtime refresh claim has no proven terminal receiver or trusted owner outcome; no dispatch.');
         return 'claim-held';
+      }
+      if (input.preview_only === true && receiver?.conclusion === 'success') {
+        // The trusted publisher owns recovery from a missing or expired upload.
+        // A preview wake can overlap a successful producer's publication.
+        if (!await currentIdentity()) return 'obsolete';
+        core.info('The exact claimed producer succeeded; leave publication to its trusted publisher.');
+        return 'publication-pending';
       }
       if (provenPreSendOutcome && !await currentIdentity()) {
         core.info('Runtime refresh tuple changed during owner outcome verification; no dispatch.');
@@ -623,8 +652,14 @@ module.exports = async function admitPrRuntimeRefresh({
     }
     const generation = (prior?.generation ?? 0) + 1;
     const date = secondsUtc(Date.now());
-    if (!isPositiveInteger(generation) || (prior && date < prior.date)) fail('Invalid successor runtime claim.');
+    if (!isPositiveInteger(generation) || generation > inventoryLimit || (prior && date < prior.date)) {
+      fail('Invalid successor runtime claim.');
+    }
     if (!isTrustedAdmission()) fail('Runtime claim owner revision is unproven.');
+    if (finalIdentityCutoff - elapsed() < 15_000) {
+      core.info('Runtime admission has insufficient time to verify the claim and record its outcome.');
+      return 'deferred';
+    }
     // GitHub binds the native repository_dispatch SHA to its default branch.
     // The PR merge stays in the annotation and never becomes newly referenced.
     const ownerRevision = context.sha;
@@ -655,7 +690,8 @@ module.exports = async function admitPrRuntimeRefresh({
 
   let identityIsCurrent;
   try {
-    identityIsCurrent = await currentIdentity();
+    // Leave the remaining job window for the durable no-send receipt and its marker.
+    identityIsCurrent = await currentIdentity(Math.min(finalIdentityCutoff, elapsed() + 20_000));
   } catch {
     core.warning('Runtime refresh tuple could not be rechecked after claiming; no dispatch.');
     if (isTrustedReceiptOwner() && await recordOwnerReceipt(claim, preSendUnavailable)) {
