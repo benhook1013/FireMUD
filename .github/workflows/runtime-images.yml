@@ -17,6 +17,7 @@ on:
       - '.github/workflows/runtime-images.yml'
       - '.github/workflows/publish-pr-runtime-images.yml'
       - '.github/workflows/smoke.yml'
+      - '.github/scripts/track-runtime-smoke.cjs'
       - '.github/workflows/smoke-full.yml'
       - 'services/**'
       - '.github/actions/load-workflow-tool-versions/**'
@@ -403,6 +404,7 @@ jobs:
                     ".github/workflows/runtime-images.yml",
                     ".github/workflows/smoke-full.yml",
                     ".github/workflows/smoke.yml",
+                    ".github/scripts/track-runtime-smoke.cjs",
                     ".github/actions/load-workflow-tool-versions/action.yml",
                     ".python-version",
                     "build.gradle.kts",
@@ -533,6 +535,7 @@ jobs:
               ".github/workflows/runtime-images.yml",
               ".github/workflows/smoke-full.yml",
               ".github/workflows/smoke.yml",
+              ".github/scripts/track-runtime-smoke.cjs",
               ".github/actions/load-workflow-tool-versions/action.yml",
               ".python-version",
               "build.gradle.kts",

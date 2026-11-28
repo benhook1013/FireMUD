@@ -500,13 +500,32 @@ import hashlib
 import json
 import re
 import sys
+import textwrap
 import yaml
 
 root = Path(sys.argv[1])
 smoke = yaml.load((root / ".github/workflows/smoke.yml").read_text(), Loader=yaml.BaseLoader)
 producer = yaml.load((root / ".github/workflows/runtime-images.yml").read_text(), Loader=yaml.BaseLoader)
 job = smoke["jobs"]["smoke-gate"]
-script = next(step["with"]["script"] for step in job["steps"] if step.get("name") == "Track full-stack smoke result from Build Runtime Images")
+steps = {step.get("name"): step for step in job["steps"]}
+track = steps["Track full-stack smoke result from Build Runtime Images"]
+checkout = steps["Check out exact Smoke workflow revision"]
+verify_revision = steps["Verify exact Smoke workflow revision"]
+assert checkout["if"] == verify_revision["if"] == track["if"]
+assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
+assert checkout["with"] == {"ref": "${{ github.workflow_sha }}", "persist-credentials": "false"}
+assert verify_revision["run"] == 'test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"'
+assert job["steps"].index(checkout) < job["steps"].index(verify_revision) < job["steps"].index(track)
+wrapper = track["with"]["script"]
+assert len(wrapper.encode("utf-8")) <= 512
+assert wrapper.splitlines() == [
+    "const trackRuntimeSmoke = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/track-runtime-smoke.cjs`);",
+    "return trackRuntimeSmoke({github, context, core});",
+]
+module = (root / ".github/scripts/track-runtime-smoke.cjs").read_text()
+entry = "module.exports = async function trackRuntimeSmoke({github, context, core}) {\n"
+assert module.startswith(entry) and module.endswith("};\n")
+script = textwrap.dedent(module.removeprefix(entry).removesuffix("};\n"))
 producer_minutes = int(re.search(r"const producerTimeoutMinutes = ([0-9]+);", script)[1])
 overhead_minutes = int(re.search(r"const prerequisiteAndQueueAllowanceMinutes = ([0-9]+);", script)[1])
 if producer_minutes != int(producer["jobs"]["pr-local-smoke"]["timeout-minutes"]):
@@ -520,7 +539,7 @@ expected = hashlib.sha256((root / ".github/workflows/runtime-images.yml").read_b
 if fingerprint is None or fingerprint[1] != expected:
     raise SystemExit(
         "Smoke Gate producer fingerprint is stale: after reviewing runtime-images.yml, update "
-        f"canonicalRuntimeWorkflowSha256 in smoke.yml to {expected} and rerun this contract."
+        f"canonicalRuntimeWorkflowSha256 in track-runtime-smoke.cjs to {expected} and rerun this contract."
     )
 classifier_paths = (
     "dev-tools/verify-smoke-images.sh",

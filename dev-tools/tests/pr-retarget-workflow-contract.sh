@@ -319,6 +319,7 @@ ci_path="$ROOT_DIR/.github/workflows/ci.yml"
 runtime_images_path="$ROOT_DIR/.github/workflows/runtime-images.yml"
 pr_image_publisher_path="$ROOT_DIR/.github/workflows/publish-pr-runtime-images.yml"
 smoke_path="$ROOT_DIR/.github/workflows/smoke.yml"
+smoke_tracker_path="$ROOT_DIR/.github/scripts/track-runtime-smoke.cjs"
 image_wait_path="$ROOT_DIR/dev-tools/hosted/shared/wait-for-runtime-images.sh"
 preview_path="$ROOT_DIR/.github/workflows/preview.yml"
 trusted_preview_path="$ROOT_DIR/.github/workflows/hosted-identity-request.yml"
@@ -611,28 +612,31 @@ assert_job_contains smoke.yml smoke-summary 'const seenCommentIds = new Set();'
 assert_job_contains smoke.yml smoke-summary 'String(comment.id) === String(existing?.id)'
 assert_job_excludes smoke.yml smoke-summary 'comment.updated_at'
 assert_job_contains smoke.yml smoke-gate 'pull-requests: read'
-assert_job_contains smoke.yml smoke-gate 'github.rest.pulls.get'
-assert_job_contains smoke.yml smoke-gate 'pullRequest.state !== "open"'
-assert_job_contains smoke.yml smoke-gate 'pullRequest.head.sha !== headSha'
-assert_job_contains smoke.yml smoke-gate 'pullRequest.base.ref !== baseRef'
-assert_job_contains smoke.yml smoke-gate 'github.rest.repos.getCommit'
-assert_job_contains smoke.yml smoke-gate 'ref: `heads/${baseRef}`'
-assert_job_contains smoke.yml smoke-gate 'const currentMergeSha = currentPullRequest.merge_commit_sha;'
-assert_job_contains smoke.yml smoke-gate 'parents.length === 2'
-assert_job_contains smoke.yml smoke-gate 'parents[0]?.sha === eventBaseSha'
-assert_job_contains smoke.yml smoke-gate 'parents[1]?.sha === headSha'
-assert_job_contains smoke.yml smoke-gate 'currentParents.length !== 2'
-assert_job_contains smoke.yml smoke-gate 'currentParents[0]?.sha !== currentBaseSha'
-assert_job_contains smoke.yml smoke-gate 'currentParents[1]?.sha !== headSha'
-assert_job_contains smoke.yml smoke-gate 'sourceEvent: "pull_request"'
-assert_job_contains smoke.yml smoke-gate 'run.event !== sourceEvent'
-assert_job_contains smoke.yml smoke-gate 'github.rest.git.getRef'
-assert_job_contains smoke.yml smoke-gate 'currentIdentity.sourceEvent === "pull_request"'
-assert_job_contains smoke.yml smoke-gate 'job.name === "PR Full-Stack Smoke"'
-assert_job_contains smoke.yml smoke-gate 'step.name === "Run credential-free full-stack smoke"'
-assert_job_contains smoke.yml smoke-gate 'Stopping stale smoke gate before accepting full-stack proof'
-assert_job_contains smoke.yml smoke-gate 'continue smokeGatePolling'
-assert_job_excludes smoke.yml smoke-gate 'github.rest.repos.createDispatchEvent'
+require_contains "$smoke_tracker_path" 'github.rest.pulls.get'
+require_contains "$smoke_tracker_path" 'pullRequest.state !== "open"'
+require_contains "$smoke_tracker_path" 'pullRequest.head.sha !== headSha'
+require_contains "$smoke_tracker_path" 'pullRequest.base.ref !== baseRef'
+require_contains "$smoke_tracker_path" 'github.rest.repos.getCommit'
+require_contains "$smoke_tracker_path" 'ref: `heads/${baseRef}`'
+require_contains "$smoke_tracker_path" 'const currentMergeSha = currentPullRequest.merge_commit_sha;'
+require_contains "$smoke_tracker_path" 'parents.length === 2'
+require_contains "$smoke_tracker_path" 'parents[0]?.sha === eventBaseSha'
+require_contains "$smoke_tracker_path" 'parents[1]?.sha === headSha'
+require_contains "$smoke_tracker_path" 'currentParents.length !== 2'
+require_contains "$smoke_tracker_path" 'currentParents[0]?.sha !== currentBaseSha'
+require_contains "$smoke_tracker_path" 'currentParents[1]?.sha !== headSha'
+require_contains "$smoke_tracker_path" 'sourceEvent: "pull_request"'
+require_contains "$smoke_tracker_path" 'run.event !== sourceEvent'
+require_contains "$smoke_tracker_path" 'github.rest.git.getRef'
+require_contains "$smoke_tracker_path" 'currentIdentity.sourceEvent === "pull_request"'
+require_contains "$smoke_tracker_path" 'job.name === "PR Full-Stack Smoke"'
+require_contains "$smoke_tracker_path" 'step.name === "Run credential-free full-stack smoke"'
+require_contains "$smoke_tracker_path" 'Stopping stale smoke gate before accepting full-stack proof'
+require_contains "$smoke_tracker_path" 'continue smokeGatePolling'
+if grep -Fq 'github.rest.repos.createDispatchEvent' "$smoke_tracker_path"; then
+  echo "Smoke tracker must leave typed refresh dispatch to the runtime owner" >&2
+  exit 1
+fi
 
 # Every PR base receives the stable Smoke Gate; runtime path filtering is
 # retained by the producer rather than filtering the required gate itself.
@@ -3460,69 +3464,69 @@ if (assert_job_excludes runtime-images.yml missing-job 'pull-requests: write') 2
   exit 1
 fi
 
-require_contains "$smoke_path" 'const eventBaseSha = context.payload.pull_request.base.sha;'
-require_contains "$smoke_path" 'const baseRef = context.payload.pull_request.base.ref;'
-require_contains "$smoke_path" 'const eventMergeSha = context.sha;'
-require_contains "$smoke_path" 'github.rest.pulls.get({'
-require_contains "$smoke_path" 'pullRequest.state !== "open" ||'
-require_contains "$smoke_path" 'pullRequest.head.sha !== headSha ||'
-require_contains "$smoke_path" 'pullRequest.base.ref !== baseRef'
-require_contains "$smoke_path" 'const matchingRuns = [];'
-require_contains "$smoke_path" 'let fullSmokeJob = null;'
-require_contains "$smoke_path" 'async function failNonTerminalSnapshot(reason) {'
+require_contains "$smoke_tracker_path" 'const eventBaseSha = context.payload.pull_request.base.sha;'
+require_contains "$smoke_tracker_path" 'const baseRef = context.payload.pull_request.base.ref;'
+require_contains "$smoke_tracker_path" 'const eventMergeSha = context.sha;'
+require_contains "$smoke_tracker_path" 'github.rest.pulls.get({'
+require_contains "$smoke_tracker_path" 'pullRequest.state !== "open" ||'
+require_contains "$smoke_tracker_path" 'pullRequest.head.sha !== headSha ||'
+require_contains "$smoke_tracker_path" 'pullRequest.base.ref !== baseRef'
+require_contains "$smoke_tracker_path" 'const matchingRuns = [];'
+require_contains "$smoke_tracker_path" 'let fullSmokeJob = null;'
+require_contains "$smoke_tracker_path" 'async function failNonTerminalSnapshot(reason) {'
 # shellcheck disable=SC2016 # Assert literal JavaScript template syntax.
-require_contains "$smoke_path" '`${reason}: ` +'
-require_contains "$smoke_path" 'const maxCompletedJobSnapshotRetries = 8;'
-require_contains "$smoke_path" 'const remainingBeforeJobLookupMs = timeoutMs - (Date.now() - started);'
-require_contains "$smoke_path" 'if (remainingBeforeJobLookupMs <= 0) {'
-require_contains "$smoke_path" 'completedJobSnapshotAttempt <= maxCompletedJobSnapshotRetries'
-require_contains "$smoke_path" 'run_id: matching.id'
-require_contains "$smoke_path" 'completedJobSnapshotAttempt < maxCompletedJobSnapshotRetries'
-require_contains "$smoke_path" 'const remainingBeforeSnapshotSleepMs = timeoutMs - (Date.now() - started);'
-require_contains "$smoke_path" 'if (remainingBeforeSnapshotSleepMs <= 0) {'
-require_contains "$smoke_path" 'Math.min(snapshotSleepMs, remainingBeforeSnapshotSleepMs)'
-require_contains "$smoke_path" 'did not expose a terminal PR Full-Stack Smoke job and smoke step '
-require_contains "$smoke_path" "Runtime images run \${matching.id} succeeded, but PR Full-Stack Smoke job did not complete successfully:"
-require_contains "$smoke_path" 'Stopping obsolete failed full-smoke gate for'
-require_contains "$smoke_path" 'pollIteration % pullRequestCheckInterval === 0'
-require_contains "$smoke_path" 'Stopping obsolete smoke gate for'
+require_contains "$smoke_tracker_path" '`${reason}: ` +'
+require_contains "$smoke_tracker_path" 'const maxCompletedJobSnapshotRetries = 8;'
+require_contains "$smoke_tracker_path" 'const remainingBeforeJobLookupMs = timeoutMs - (Date.now() - started);'
+require_contains "$smoke_tracker_path" 'if (remainingBeforeJobLookupMs <= 0) {'
+require_contains "$smoke_tracker_path" 'completedJobSnapshotAttempt <= maxCompletedJobSnapshotRetries'
+require_contains "$smoke_tracker_path" 'run_id: matching.id'
+require_contains "$smoke_tracker_path" 'completedJobSnapshotAttempt < maxCompletedJobSnapshotRetries'
+require_contains "$smoke_tracker_path" 'const remainingBeforeSnapshotSleepMs = timeoutMs - (Date.now() - started);'
+require_contains "$smoke_tracker_path" 'if (remainingBeforeSnapshotSleepMs <= 0) {'
+require_contains "$smoke_tracker_path" 'Math.min(snapshotSleepMs, remainingBeforeSnapshotSleepMs)'
+require_contains "$smoke_tracker_path" 'did not expose a terminal PR Full-Stack Smoke job and smoke step '
+require_contains "$smoke_tracker_path" "Runtime images run \${matching.id} succeeded, but PR Full-Stack Smoke job did not complete successfully:"
+require_contains "$smoke_tracker_path" 'Stopping obsolete failed full-smoke gate for'
+require_contains "$smoke_tracker_path" 'pollIteration % pullRequestCheckInterval === 0'
+require_contains "$smoke_tracker_path" 'Stopping obsolete smoke gate for'
 require_ordered_sequence \
-  "$smoke_path" \
+  "$smoke_tracker_path" \
   'if (resolvedIdentity?.obsolete) {' \
   'return;' \
   'let matching = await findMatchingRuntimeImagesRun('
 require_branch_return \
-  "$smoke_path" \
+  "$smoke_tracker_path" \
   'if (resolvedIdentity?.obsolete) {'
-require_contains "$smoke_path" 'mode-required'
-require_contains "$smoke_path" 'Build Runtime Images secure-pr-artifact pr-'
-require_contains "$smoke_path" 'sourceEvent: "pull_request",'
-require_contains "$smoke_path" 'sourceEvent: "repository_dispatch",'
-require_contains "$smoke_path" 'event: sourceEvent,'
-require_contains "$smoke_path" 'workflowRunQuery.created = `${pullRequestCreatedAt}..*`;'
-require_contains "$smoke_path" 'github.paginate.iterator('
-require_contains "$smoke_path" 'for await (const response of github.paginate.iterator('
-require_contains "$smoke_path" 'run.display_title !== expectedDisplayTitle'
-require_contains "$smoke_path" 'const pullRequests = run.pull_requests ?? [];'
-require_contains "$smoke_path" 'pullRequests.length > 0 &&'
-require_contains "$smoke_path" '!pullRequests.some'
-require_contains "$smoke_path" 'pullRequest.head?.sha === identity.headSha'
-require_contains "$smoke_path" 'matchingRuns.push({ run, createdAt });'
-require_contains "$smoke_path" 'workflowRunQuery.head_sha = identity.headSha;'
-require_contains "$smoke_path" 'matching.conclusion === "cancelled"'
-require_contains "$smoke_path" 'waiting for an exact repository_dispatch replacement'
-require_contains "$smoke_path" 'const cancelledReplacementTimeoutMs = 5 * 60 * 1000;'
-require_contains "$smoke_path" 'Cancelled runtime-images run ${cancelledRunId} has no exact repository_dispatch replacement '
-require_contains "$smoke_path" 'github.rest.actions.listJobsForWorkflowRun'
-require_contains "$smoke_path" 'job.name === "PR Full-Stack Smoke"'
-require_contains "$smoke_path" 'step.name === "Run credential-free full-stack smoke"'
-require_contains "$smoke_path" 'fullSmokeJob?.status === "completed"'
-require_contains "$smoke_path" 'fullSmokeJob?.conclusion !== "success"'
-require_contains "$smoke_path" 'fullSmokeStep?.status === "completed"'
-require_contains "$smoke_path" 'fullSmokeStep?.conclusion !== "success"'
-require_contains "$smoke_path" 'credential-free full-stack smoke step did not pass'
+require_contains "$smoke_tracker_path" 'mode-required'
+require_contains "$smoke_tracker_path" 'Build Runtime Images secure-pr-artifact pr-'
+require_contains "$smoke_tracker_path" 'sourceEvent: "pull_request",'
+require_contains "$smoke_tracker_path" 'sourceEvent: "repository_dispatch",'
+require_contains "$smoke_tracker_path" 'event: sourceEvent,'
+require_contains "$smoke_tracker_path" 'workflowRunQuery.created = `${pullRequestCreatedAt}..*`;'
+require_contains "$smoke_tracker_path" 'github.paginate.iterator('
+require_contains "$smoke_tracker_path" 'for await (const response of github.paginate.iterator('
+require_contains "$smoke_tracker_path" 'run.display_title !== expectedDisplayTitle'
+require_contains "$smoke_tracker_path" 'const pullRequests = run.pull_requests ?? [];'
+require_contains "$smoke_tracker_path" 'pullRequests.length > 0 &&'
+require_contains "$smoke_tracker_path" '!pullRequests.some'
+require_contains "$smoke_tracker_path" 'pullRequest.head?.sha === identity.headSha'
+require_contains "$smoke_tracker_path" 'matchingRuns.push({ run, createdAt });'
+require_contains "$smoke_tracker_path" 'workflowRunQuery.head_sha = identity.headSha;'
+require_contains "$smoke_tracker_path" 'matching.conclusion === "cancelled"'
+require_contains "$smoke_tracker_path" 'waiting for an exact repository_dispatch replacement'
+require_contains "$smoke_tracker_path" 'const cancelledReplacementTimeoutMs = 5 * 60 * 1000;'
+require_contains "$smoke_tracker_path" 'Cancelled runtime-images run ${cancelledRunId} has no exact repository_dispatch replacement '
+require_contains "$smoke_tracker_path" 'github.rest.actions.listJobsForWorkflowRun'
+require_contains "$smoke_tracker_path" 'job.name === "PR Full-Stack Smoke"'
+require_contains "$smoke_tracker_path" 'step.name === "Run credential-free full-stack smoke"'
+require_contains "$smoke_tracker_path" 'fullSmokeJob?.status === "completed"'
+require_contains "$smoke_tracker_path" 'fullSmokeJob?.conclusion !== "success"'
+require_contains "$smoke_tracker_path" 'fullSmokeStep?.status === "completed"'
+require_contains "$smoke_tracker_path" 'fullSmokeStep?.conclusion !== "success"'
+require_contains "$smoke_tracker_path" 'credential-free full-stack smoke step did not pass'
 require_ordered_sequence \
-  "$smoke_path" \
+  "$smoke_tracker_path" \
   'if (fullSmokeJob?.status === "completed" && !attemptIdentityPending) {' \
   'if (fullSmokeJob?.conclusion !== "success") {' \
   'PR Full-Stack Smoke job did not complete successfully:'
@@ -3545,47 +3549,48 @@ if grep -Fq 'echo "required=${{' "$smoke_path" || grep -Fq 'echo "execute=${{' "
   echo "smoke_gate_context must pass expressions through step env" >&2
   exit 1
 fi
-require_contains "$smoke_path" 'Stopping obsolete completed smoke gate for'
-require_contains "$smoke_path" 'Stopping obsolete stale-snapshot smoke gate for'
+require_contains "$smoke_tracker_path" 'Stopping obsolete completed smoke gate for'
+require_contains "$smoke_tracker_path" 'Stopping obsolete stale-snapshot smoke gate for'
 require_ordered_sequence \
-  "$smoke_path" \
+  "$smoke_tracker_path" \
   'github.rest.actions.listJobsForWorkflowRun,' \
   'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
-require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
+require_branch_return "$smoke_tracker_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
 require_ordered_sequence \
-  "$smoke_path" \
+  "$smoke_tracker_path" \
   'async function failNonTerminalSnapshot(reason) {' \
   'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {' \
   'core.setFailed('
-require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {'
+require_branch_return "$smoke_tracker_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {'
 require_ordered_sequence \
-  "$smoke_path" \
+  "$smoke_tracker_path" \
   'if (remainingBeforeJobLookupMs <= 0) {' \
   'await failNonTerminalSnapshot("before the workflow deadline");'
 require_ordered_sequence \
-  "$smoke_path" \
+  "$smoke_tracker_path" \
   'if (remainingBeforeSnapshotSleepMs <= 0) {' \
   'await failNonTerminalSnapshot("before the workflow deadline");'
 require_ordered_sequence \
-  "$smoke_path" \
+  "$smoke_tracker_path" \
   'const snapshotRetrySummary = maxCompletedJobSnapshotRetries === 0' \
   'await failNonTerminalSnapshot(snapshotRetrySummary);'
-if grep -Fq 'const matching = runs.find((run) => run.head_sha === headSha);' "$smoke_path"; then
+if grep -Fq 'const matching = runs.find((run) => run.head_sha === headSha);' "$smoke_tracker_path"; then
   echo "Smoke Gate must not accept a runtime-images run by head SHA alone" >&2
   exit 1
 fi
 
-python3 - "$smoke_path" "$runtime_images_path" <<'PY'
+python3 - "$smoke_path" "$runtime_images_path" "$smoke_tracker_path" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 import yaml
 
-if len(sys.argv) != 3:
-    raise SystemExit("smoke/runtime-images parity contract requires two workflow paths")
-smoke_path, runtime_images_path = map(Path, sys.argv[1:])
+if len(sys.argv) != 4:
+    raise SystemExit("smoke/runtime-images parity contract requires two workflow paths and the tracker path")
+smoke_path, runtime_images_path, smoke_tracker_path = map(Path, sys.argv[1:])
 smoke = smoke_path.read_text(encoding="utf-8")
+tracker = smoke_tracker_path.read_text(encoding="utf-8")
 runtime_images = runtime_images_path.read_text(encoding="utf-8")
 
 
@@ -3628,30 +3633,30 @@ full_files = quoted_entries(
 lookup_start_marker = "const producerJobs = jobs.filter("
 lookup_end_marker = "fullSmokeJob = producerJobs[0] ?? null;"
 try:
-    lookup_start = smoke.index(lookup_start_marker)
-    lookup_end = smoke.index(lookup_end_marker, lookup_start) + len(lookup_end_marker)
+    lookup_start = tracker.index(lookup_start_marker)
+    lookup_end = tracker.index(lookup_end_marker, lookup_start) + len(lookup_end_marker)
 except ValueError as exc:
-    raise SystemExit("smoke.yml must define the fullSmokeJob lookup block") from exc
+    raise SystemExit("Smoke tracker must define the fullSmokeJob lookup block") from exc
 
-lookup = smoke[lookup_start:lookup_end]
+lookup = tracker[lookup_start:lookup_end]
 job_name_literals = re.findall(
     r'job[.]name\s*===\s*["\']([^"\']+)["\']',
     lookup,
 )
 if job_name_literals != ["PR Full-Stack Smoke"]:
     raise SystemExit(
-        "smoke.yml fullSmokeJob lookup must use exactly one PR Full-Stack Smoke literal: "
+        "Smoke tracker fullSmokeJob lookup must use exactly one PR Full-Stack Smoke literal: "
         + repr(job_name_literals)
     )
 
 if "job.name === canonicalSmokeJobName" not in lookup:
-    raise SystemExit("smoke.yml producer filter must include the affirmative canonical name")
+    raise SystemExit("Smoke tracker producer filter must include the affirmative canonical name")
 if not re.search(
     r'if \(producerJobs[.]length > 1\)\s*\{\s*'
     r'await failNonTerminalSnapshot\("with ambiguous producer jobs"\);\s*return;\s*\}',
     lookup,
 ):
-    raise SystemExit("smoke.yml must reject duplicate producers before selecting the sole match")
+    raise SystemExit("Smoke tracker must reject duplicate producers before selecting the sole match")
 
 try:
     runtime_workflow = yaml.load(runtime_images, Loader=yaml.BaseLoader)
@@ -3661,12 +3666,12 @@ except (KeyError, TypeError, yaml.YAMLError) as exc:
         "runtime-images.yml must define the pr-local-smoke job name used by Smoke Gate"
     ) from exc
 runtime_name_template = "PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }})"
-canonical_name = re.search(r'const canonicalSmokeJobName = "([^"\n]+)";', smoke)
+canonical_name = re.search(r'const canonicalSmokeJobName = "([^"\n]+)";', tracker)
 if runtime_job_name != runtime_name_template or canonical_name is None or canonical_name[1] != runtime_name_template.replace(
     "${{ needs.image-meta.outputs.runtime_smoke_required }}", "true"
 ):
     raise SystemExit(
-        "smoke.yml full-stack PR job lookup does not match runtime-images.yml: "
+        "Smoke tracker full-stack PR job lookup does not match runtime-images.yml: "
         f"canonical={canonical_name[1] if canonical_name else None!r}, runtime={runtime_job_name!r}"
     )
 
@@ -3832,11 +3837,12 @@ runtime_service = "services/account-service/src/Main.java"
 
 assert run_scope([controller_service]) == {"run_smoke_full": "false"}
 assert run_scope([controller_smoke_script]) == {"run_smoke_full": "false"}
-# Source-built MinIO helpers must require runtime proof even when no Dockerfile changes.
+# Source-built MinIO helpers and tracker-only changes require runtime proof.
 root = Path(sys.argv[1]).resolve().parents[2]
 preview_resolver = (root / "dev-tools/hosted/preview/resolve-preview-image-tag.sh").read_text()
 preview_predicate = preview_resolver[preview_resolver.index("runtime_relevant() {"):preview_resolver.index('\nif [[ -n "${pr_number}"')]
-for helper in ("dev-tools/minio/base_image_refs.py", "dev-tools/minio/build-and-smoke-images.sh"):
+for helper in ("dev-tools/minio/base_image_refs.py", "dev-tools/minio/build-and-smoke-images.sh",
+               ".github/scripts/track-runtime-smoke.cjs"):
     assert run_scope([helper]) == {"run_smoke_full": "true"}, helper
     preview = subprocess.run(["bash", "-c", preview_predicate + '\nruntime_relevant "$1"', "preview-scope", helper], check=False)
     assert preview.returncode == 0, helper
@@ -3846,25 +3852,17 @@ assert run_scope([controller_service, runtime_service]) == {"run_smoke_full": "t
 PY
 
 smoke_gate_script="$contract_fixture_dir/smoke-gate.js"
-python3 - "$smoke_path" "$smoke_gate_script" <<'PY'
+python3 - "$smoke_tracker_path" "$smoke_gate_script" <<'PY'
 import sys
 import textwrap
 from pathlib import Path
 
-workflow_path, script_path = map(Path, sys.argv[1:])
-lines = workflow_path.read_text(encoding="utf-8").splitlines()
-anchor = next(
-    index for index, line in enumerate(lines)
-    if line.strip() == "- name: Track full-stack smoke result from Build Runtime Images"
-)
-start = next(index for index in range(anchor, len(lines)) if lines[index].strip() == "script: |")
-base_indent = len(lines[start]) - len(lines[start].lstrip())
-body = []
-for line in lines[start + 1 :]:
-    if line.strip() and len(line) - len(line.lstrip()) <= base_indent:
-        break
-    body.append(line)
-script_path.write_text(textwrap.dedent("\n".join(body)) + "\n", encoding="utf-8")
+module_path, script_path = map(Path, sys.argv[1:])
+module = module_path.read_text(encoding="utf-8")
+entry = "module.exports = async function trackRuntimeSmoke({github, context, core}) {\n"
+assert module.startswith(entry) and module.endswith("};\n"), "Smoke tracker export must match its workflow wrapper"
+script_path.write_text(textwrap.dedent(module.removeprefix(entry).removesuffix("};\n")), encoding="utf-8")
+
 PY
 
 # Exercise the checked-in retry/cache functions without live GitHub requests.

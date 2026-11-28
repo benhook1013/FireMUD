@@ -785,6 +785,75 @@ assert_call_in_log locked-calls 2 --refresh-dependencies "${compose_expected[@]}
 assert_output_contains "Could not resolve all files for configuration ':account-service:jooqCodegen'."
 assert_output_contains "refreshed-runtime-jooq-resolution"
 
+# The runtime --info log emits a resolver banner and one terminal FAILED
+# banner before any JavaExec process. Each unavailable JAR must have a complete
+# official Maven Central 429 cause for the exact coordinate.
+write_runtime_jooq_429_cause() {
+  local coordinate group artifact version jar url
+  cat <<'LOG'
+> Task :buildSrc:compileJava NO-SOURCE
+> Task :account-service:writeJooqConfig
+> Task :account-service:generateJooq
+> Task :account-service:generateJooq FAILED
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':account-service:generateJooq' (registered by plugin 'net.firedevops.firemud.jooq-conventions').
+> Could not resolve all files for configuration ':account-service:jooqCodegen'.
+LOG
+  for coordinate in org.jooq:jooq-codegen:3.21.10 org.jooq:jooq-meta-extensions:3.21.10 com.h2database:h2:2.4.240; do
+    IFS=: read -r group artifact version <<<"$coordinate"
+    jar="$artifact-$version.jar"
+    url="https://repo.maven.apache.org/maven2/${group//./\/}/$artifact/$version/$jar"
+    printf "   > Could not download %s (%s)\n" "$jar" "$coordinate"
+    printf "      > Could not get resource '%s'.\n" "$url"
+    printf "         > Could not GET '%s'.\n" "$url"
+    printf '%s\n' '            > Received status code 429 from server: Too Many Requests'
+  done
+  printf '\n%s\n' '* Try:' '> Run with --stacktrace option to get the stack trace.' 'BUILD FAILED in 42s'
+}
+
+new_case runtime-jooq-maven-429
+write_runtime_jooq_429_cause > "$CASE_DIR/cause.log"
+# shellcheck disable=SC2016
+write_wrapper 'if [[ "$call_count" -eq 1 ]]; then
+  cat "$CASE_DIR/cause.log"
+  exit 1
+fi
+echo recovered-runtime-jooq-rate-limit
+exit 0'
+run_compose_case 0
+assert_call_count 2
+assert_call 1 "${compose_expected[@]}"
+assert_call 2 "${compose_expected[@]}"
+assert_rate_limit_delay
+assert_output_contains "recovered-runtime-jooq-rate-limit"
+
+for mutation in mixed-status foreign-host wrong-coordinate wrong-module incomplete duplicate-banner executed-generator semantic-error; do
+  new_case "runtime-jooq-maven-429-$mutation"
+  write_runtime_jooq_429_cause > "$CASE_DIR/cause.log"
+  case "$mutation" in
+    mixed-status) sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
+    foreign-host) sed -i '0,/repo[.]maven[.]apache[.]org/s//mirror.example.test/' "$CASE_DIR/cause.log" ;;
+    wrong-coordinate) sed -i '0,/org[.]jooq:jooq-codegen:3[.]21[.]10/s//org.jooq:jooq-codegen:3.21.9/' "$CASE_DIR/cause.log" ;;
+    wrong-module) sed -i 's/:account-service:jooqCodegen/:game-session-service:jooqCodegen/' "$CASE_DIR/cause.log" ;;
+    incomplete) sed -i '/Could not GET .*jooq-meta-extensions/d' "$CASE_DIR/cause.log" ;;
+    duplicate-banner) printf '> Task :account-service:generateJooq\n' >> "$CASE_DIR/cause.log" ;;
+    executed-generator)
+      sed -i "/^> Task :account-service:generateJooq FAILED/i Starting process 'command java'. Command: java org.jooq.codegen.GenerationTool config.xml" "$CASE_DIR/cause.log"
+      ;;
+    semantic-error)
+      sed -i '/^\* Try:/i org.jooq.exception.DataAccessException: invalid SQL migration' "$CASE_DIR/cause.log"
+      ;;
+  esac
+  # shellcheck disable=SC2016
+  write_wrapper 'cat "$CASE_DIR/cause.log"
+exit 1'
+  run_compose_case 1
+  assert_no_retry
+done
+
 # The exact resolution root is not enough when other generator, compile/test,
 # or unknown failure work is present in the same complete command output.
 new_case runtime-jooq-other-generator-progress
