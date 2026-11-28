@@ -60,6 +60,7 @@ assert_rejected() {
 # The automatic reset must authorize deletion from the fresh owned snapshot.
 (
   unset PREVIEW_EXPECTED_NAMESPACE_UID
+  export PREVIEW_NAMESPACE_DELETE_TIMEOUT_SECONDS=180
   delete_helper="$ROOT_DIR/dev-tools/hosted/shared/delete-hosted-namespace.sh"
   delete_request="$fixture_dir/delete-request.json"
   delete_attempt="$fixture_dir/delete-attempt"

@@ -438,7 +438,7 @@ test('admission refuses the exact merge SHA when its ordered parents disagree', 
 test('admission rereads PR and base through pending mergeability, a stale base parent and missing test merge', async () => {
   const f = admissionFixture();
   f.state.pullObservations = [
-    {mergeable: null, merge_commit_sha: null},
+    {mergeable: null, mergeable_state: null, merge_commit_sha: null},
     {mergeable_state: 'unknown'},
     {merge_commit_sha: E},
   ];
@@ -998,33 +998,43 @@ test('advancing a generation requires one exact terminal receiver with a success
   assert.equal(f.sent.length, 2);
 });
 
-test('a terminal predecessor cannot advance beyond the complete claim inventory limit', async () => {
-  const f = admissionFixture();
-  f.state.keepHidden = true;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
-  const [first] = f.claimTags.values();
-  let latest = first;
-  for (let generation = 2; generation <= 300; generation++) {
-    const tag = first.tag.replace(/g1$/, `g${generation}`);
-    const sha = String(generation).padStart(40, '0');
-    const message = JSON.stringify({...JSON.parse(first.message), generation: String(generation)}) + '\n';
-    latest = {...first, sha, tag, message};
-    f.claimTags.set(sha, latest);
-    const ref = `refs/tags/${tag}`;
-    f.claimRefs.set(ref, {ref, object: {type: 'tag', sha}});
-  }
-  const run = {...f.state.newRun, status: 'completed', conclusion: 'failure'};
-  f.runs.push(run);
-  f.receiverJobs.set(`${run.id}:${run.run_attempt}`, [{
-    id: 1, run_id: run.id, run_attempt: run.run_attempt, head_sha: run.head_sha,
-    name: 'Derive Runtime Image Metadata', status: 'completed', conclusion: 'success',
-    steps: [{name: `Runtime refresh claim generation 300 attempt 1 tag ${latest.sha}`,
-      status: 'completed', conclusion: 'success'}],
-  }]);
-  assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
-  assert.equal(f.claimRefs.size, 300);
-  assert.equal(f.claimTags.size, 300);
-  assert.equal(f.sent.length, 1);
+test('a terminal predecessor cannot advance beyond the complete claim inventory limit', async t => {
+  for (const limit of [299, 300]) await t.test(String(limit), async () => {
+    const f = admissionFixture();
+    f.state.keepHidden = true;
+    assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+    const [first] = f.claimTags.values();
+    let latest = first;
+    for (let generation = 2; generation <= limit; generation++) {
+      const tag = first.tag.replace(/g1$/, `g${generation}`);
+      const sha = String(generation).padStart(40, '0');
+      const message = JSON.stringify({...JSON.parse(first.message), generation: String(generation)}) + '\n';
+      latest = {...first, sha, tag, message};
+      f.claimTags.set(sha, latest);
+      const ref = `refs/tags/${tag}`;
+      f.claimRefs.set(ref, {ref, object: {type: 'tag', sha}});
+    }
+    const run = {...f.state.newRun, created_at: latest.tagger.date, status: 'completed', conclusion: 'failure'};
+    const attemptReads = [];
+    const read = f.admission.github.rest.actions.listJobsForWorkflowRunAttempt;
+    f.admission.github.rest.actions.listJobsForWorkflowRunAttempt = async request => {
+      if (request.run_id === run.id) attemptReads.push(request.attempt_number);
+      return read(request);
+    };
+    f.runs.push(run);
+    f.receiverJobs.set(`${run.id}:${run.run_attempt}`, [{
+      id: 1, run_id: run.id, run_attempt: run.run_attempt, head_sha: run.head_sha,
+      name: 'Derive Runtime Image Metadata', status: 'completed', conclusion: 'success',
+      steps: [{name: `Runtime refresh claim generation ${limit} attempt 1 tag ${latest.sha}`,
+        status: 'completed', conclusion: 'success'}],
+    }]);
+    assert.equal(await admitRuntimeRefresh(f.admission), limit === 299 ? 'dispatched-unconfirmed' : 'claim-held');
+    assert.ok(attemptReads.includes(run.run_attempt), 'the exact terminal receiver must be read at either boundary');
+    assert.equal(f.claimRefs.size, 300);
+    assert.equal(f.claimTags.size, 300);
+    assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim),
+      limit === 299 ? ['1', '300'] : ['1']);
+  });
 });
 
 test('a preview wake leaves successful exact claimed publication to the publisher', async () => {

@@ -44,6 +44,49 @@ if [[ "$*" == *"/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"* ]]; then
   fi
   exit 0
 fi
+source_title="Build Runtime Images secure-pr-artifact pr-7 base-$base_sha head-$head_sha merge-$merge_sha mode-required"
+source_record() {
+  local run_id="$1" attempt="$2" event="$3" sha="$4" branch="$5" minute="$6"
+  printf '{"id":%s,"workflow_id":501,"run_attempt":%s,"path":".github/workflows/runtime-images.yml","name":"Build Runtime Images","head_branch":"%s","status":"completed","conclusion":"success","event":"%s","head_sha":"%s","html_url":"https://example.test/runtime/%s","display_title":"%s","created_at":"2026-09-21T00:%s:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' \
+    "$run_id" "$attempt" "$branch" "$event" "$sha" "$run_id" "$source_title" "$minute"
+}
+case "${GH_FIXTURE:-}" in
+  distinct_replacement|replacement_wrong_attempt|retained_proof_replacement*)
+    later_source="$(source_record 105 2 repository_dispatch "$base_sha" main 04)"
+    case "$*" in
+      *'/actions/runs/105/attempts/2')
+        if [[ "$GH_FIXTURE" == replacement_wrong_attempt ]]; then
+          source_record 105 1 repository_dispatch "$base_sha" main 04
+        else
+          printf '%s' "$later_source"
+        fi
+        ;;
+      *'/actions/runs/105') printf '%s' "$later_source" ;;
+      *'/actions/workflows/publish-pr-runtime-images.yml/runs?event=workflow_run&created=2026-09-21T00:04:00Z'*)
+        printf '%s' '{"total_count":0,"workflow_runs":[]}'
+        ;;
+      *'/actions/workflows/publish-pr-runtime-images.yml/runs?event=repository_dispatch&created=2026-09-21T00:04:00Z'*)
+        printf '%s' '{"total_count":1,"workflow_runs":[{"id":106,"workflow_id":502,"run_attempt":1,"event":"repository_dispatch","status":"completed","conclusion":"success","display_title":"Publish PR Runtime Images source-run-105 attempt-2","created_at":"2026-09-21T00:05:00Z"}]}'
+        ;;
+      *'/actions/runs/106/attempts/1')
+        printf '{"id":106,"workflow_id":502,"path":".github/workflows/publish-pr-runtime-images.yml","head_branch":"main","head_sha":"%s","run_attempt":1,"name":"Publish PR Runtime Images","event":"repository_dispatch","status":"completed","conclusion":"success","display_title":"Publish PR Runtime Images source-run-105 attempt-2","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$base_sha"
+        ;;
+      *'/actions/runs/106/attempts/1/jobs?'*)
+        printf '{"total_count":1,"jobs":[{"id":1006,"run_id":106,"run_attempt":1,"head_sha":"%s","name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"success","steps":[{"name":"Download successful PR image artifacts","number":5,"status":"completed","conclusion":"success"},{"name":"Validate exact PR source and artifact before registry login","number":6,"status":"completed","conclusion":"success"},{"name":"Publish fixed PR image tags","number":8,"status":"completed","conclusion":"success"},{"name":"PR runtime publication receipt v1 source-105-2 publisher-106-1 artifact-9003 sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","number":9,"status":"completed","conclusion":"success"}]}]}' "$base_sha"
+        ;;
+      *'/actions/workflows/runtime-images.yml/runs?event=repository_dispatch'*)
+        if [[ -e "$WAITER_STATE" || "$GH_FIXTURE" == retained_proof_replacement* ]]; then
+          printf '{"total_count":1,"workflow_runs":[%s]}' "$later_source"
+        else
+          : >"$WAITER_STATE"
+          printf '%s' '{"total_count":0,"workflow_runs":[]}'
+        fi
+        ;;
+      *) later_source='' ;;
+    esac
+    [[ -z "$later_source" ]] || exit 0
+    ;;
+esac
 case "${GH_FIXTURE:-}" in
   runtime)
     printf '%s' '[[{"filename":"services/example/src/Main.java","previous_filename":null}]]'
@@ -73,55 +116,22 @@ case "${GH_FIXTURE:-}" in
     printf '[{"workflow_runs":[{"id":104,"status":"completed","conclusion":"success","event":"workflow_run","head_sha":"dddddddddddddddddddddddddddddddddddddd","html_url":"https://example.test/runtime/104","display_title":"Build Runtime Images trusted-branch branch-main sha-%s","created_at":"2026-09-21T00:02:00Z"}]}]' "$head_sha"
     ;;
   distinct_replacement|replacement_wrong_attempt)
-    source_title="Build Runtime Images secure-pr-artifact pr-7 base-$base_sha head-$head_sha merge-$merge_sha mode-required"
-    source_record() {
-      local run_id="$1" attempt="$2" event="$3" sha="$4" branch="$5" minute="$6"
-      printf '{"id":%s,"workflow_id":501,"run_attempt":%s,"path":".github/workflows/runtime-images.yml","name":"Build Runtime Images","head_branch":"%s","status":"completed","conclusion":"success","event":"%s","head_sha":"%s","html_url":"https://example.test/runtime/%s","display_title":"%s","created_at":"2026-09-21T00:%s:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' \
-        "$run_id" "$attempt" "$branch" "$event" "$sha" "$run_id" "$source_title" "$minute"
-    }
     original_source="$(source_record 101 2 pull_request "$head_sha" feature/example 00)"
-    later_source="$(source_record 105 2 repository_dispatch "$base_sha" main 04)"
     case "$*" in
-      *'/actions/workflows/runtime-images.yml/runs?event=repository_dispatch'*)
-        if [[ -e "$WAITER_STATE" ]]; then
-          printf '{"total_count":1,"workflow_runs":[%s]}' "$later_source"
-        else
-          : >"$WAITER_STATE"
-          printf '%s' '{"total_count":0,"workflow_runs":[]}'
-        fi
-        ;;
       *'/actions/workflows/runtime-images.yml/runs?'*)
         printf '[{"workflow_runs":[%s]}]' "$original_source"
         ;;
       *'/actions/runs/101') printf '%s' "$original_source" ;;
-      *'/actions/runs/105/attempts/2')
-        if [[ "$GH_FIXTURE" == replacement_wrong_attempt ]]; then
-          source_record 105 1 repository_dispatch "$base_sha" main 04
-        else
-          printf '%s' "$later_source"
-        fi
-        ;;
-      *'/actions/runs/105') printf '%s' "$later_source" ;;
-      *'/actions/workflows/publish-pr-runtime-images.yml/runs?event=repository_dispatch&created=2026-09-21T00:04:00Z'*)
-        printf '%s' '{"total_count":1,"workflow_runs":[{"id":106,"workflow_id":502,"run_attempt":1,"event":"repository_dispatch","status":"completed","conclusion":"success","display_title":"Publish PR Runtime Images source-run-105 attempt-2","created_at":"2026-09-21T00:05:00Z"}]}'
-        ;;
       *'/actions/workflows/publish-pr-runtime-images.yml/runs?event=workflow_run&created=2026-09-21T00:00:00Z'*)
         printf '{"total_count":1,"workflow_runs":[{"id":102,"workflow_id":502,"run_attempt":1,"event":"workflow_run","status":"completed","conclusion":"failure","display_title":"Publish PR Runtime Images %s source-run-101 attempt-2","created_at":"2026-09-21T00:01:00Z"}]}' "$source_title"
         ;;
       *'/actions/workflows/publish-pr-runtime-images.yml/runs?'*)
         printf '%s' '{"total_count":0,"workflow_runs":[]}'
         ;;
-      *'/actions/runs/106/attempts/1')
-        printf '{"id":106,"workflow_id":502,"path":".github/workflows/publish-pr-runtime-images.yml","head_branch":"main","head_sha":"%s","run_attempt":1,"name":"Publish PR Runtime Images","event":"repository_dispatch","status":"completed","conclusion":"success","display_title":"Publish PR Runtime Images source-run-105 attempt-2","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$base_sha"
-        ;;
-      *'/actions/runs/106/attempts/1/jobs?'*)
-        printf '{"total_count":1,"jobs":[{"id":1006,"run_id":106,"run_attempt":1,"head_sha":"%s","name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"success","steps":[{"name":"Download successful PR image artifacts","number":5,"status":"completed","conclusion":"success"},{"name":"Validate exact PR source and artifact before registry login","number":6,"status":"completed","conclusion":"success"},{"name":"Publish fixed PR image tags","number":8,"status":"completed","conclusion":"success"},{"name":"PR runtime publication receipt v1 source-105-2 publisher-106-1 artifact-9003 sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","number":9,"status":"completed","conclusion":"success"}]}]}' "$base_sha"
-        ;;
       *) exit 2 ;;
     esac
     ;;
-  receipt_requalification|requalification_missing_receipt|receipt_after_failed_requalification|receipt_expired_*|receipt_wrong_expired_requalification|receipt_no_job_attempt|receipt_typed_callback|receipt_after_tag_conflict|receipt_ignore_ineligible_dispatch|failed_requalification_without_receipt|receipt|receipt_wrong_source|receipt_wrong_publisher|receipt_foreign|receipt_failed|receipt_duplicate|legacy|legacy_expired|legacy_missing|legacy_unsuffixed|legacy_unsuffixed_expired|legacy_unsuffixed_wrong_time|wrong_runs|receipt_transient|receipt_rerun)
-    source_title="Build Runtime Images secure-pr-artifact pr-7 base-$base_sha head-$head_sha merge-$merge_sha mode-required"
+  receipt_requalification|requalification_missing_receipt|receipt_after_failed_requalification*|retained_proof_replacement*|receipt_expired_*|receipt_wrong_expired_requalification|receipt_no_job_attempt|receipt_typed_callback|receipt_after_tag_conflict|receipt_ignore_ineligible_dispatch|failed_requalification_without_receipt|receipt|receipt_wrong_source|receipt_wrong_publisher|receipt_foreign|receipt_failed|receipt_duplicate|legacy|legacy_attempt_suffix|legacy_wrong_attempt_suffix|legacy_old_attempt_upload|legacy_expired|legacy_missing|legacy_unsuffixed|legacy_unsuffixed_expired|legacy_unsuffixed_wrong_time|wrong_runs|receipt_transient|receipt_rerun)
     fixture_attempt=2
     failed_attempt=1
     if [[ "$GH_FIXTURE" == receipt_expired_after_* || "$GH_FIXTURE" == receipt_expired_missing_attempt ]]; then
@@ -168,9 +178,17 @@ case "${GH_FIXTURE:-}" in
           "$((998 + requested_attempt))" "$requested_attempt" "$source_head" "$minute" "$minute" "$minute" "$minute"
         ;;
       *'/actions/runs/101/artifacts?'*)
+        artifact_name="pr-runtime-images-pr-merge-$merge_sha"
+        if [[ "$2" == *"name=$artifact_name-attempt-$fixture_attempt&"* ]]; then
+          case "$GH_FIXTURE" in
+            legacy_attempt_suffix) artifact_name+="-attempt-$fixture_attempt" ;;
+            legacy_wrong_attempt_suffix) artifact_name+="-attempt-1" ;;
+            *) printf '%s' '{"total_count":0,"artifacts":[]}'; exit 0 ;;
+          esac
+        fi
         case "$GH_FIXTURE" in
-          requalification_missing_receipt|legacy|legacy_unsuffixed|legacy_unsuffixed_wrong_time|receipt_wrong_source|receipt_wrong_publisher|receipt_failed|receipt_duplicate) expired=false ;;
-          legacy_expired|legacy_unsuffixed_expired) expired=true ;;
+          requalification_missing_receipt|legacy|legacy_attempt_suffix|legacy_wrong_attempt_suffix|legacy_old_attempt_upload|legacy_unsuffixed|legacy_unsuffixed_wrong_time|receipt_wrong_source|receipt_wrong_publisher|receipt_failed|receipt_duplicate) expired=false ;;
+          legacy_expired|legacy_unsuffixed_expired|retained_proof_replacement) expired=true ;;
           legacy_missing) printf '%s' '{"total_count":0,"artifacts":[]}'; exit 0 ;;
           *) exit 2 ;;
         esac
@@ -180,8 +198,10 @@ case "${GH_FIXTURE:-}" in
           artifact_id=9002
           artifact_digest=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
         fi
-        printf '{"total_count":1,"artifacts":[{"id":%s,"name":"pr-runtime-images-pr-merge-%s","digest":"%s","expired":%s,"workflow_run":{"id":101,"head_sha":"%s"},"created_at":"2026-09-21T00:00:32Z"}]}' \
-          "$artifact_id" "$merge_sha" "$artifact_digest" "$expired" "$head_sha"
+        created_at=2026-09-21T00:00:32Z
+        [[ "$GH_FIXTURE" != legacy_old_attempt_upload ]] || created_at=2026-09-20T23:59:32Z
+        printf '{"total_count":1,"artifacts":[{"id":%s,"name":"%s","digest":"%s","expired":%s,"workflow_run":{"id":101,"head_sha":"%s"},"created_at":"%s"}]}' \
+          "$artifact_id" "$artifact_name" "$artifact_digest" "$expired" "$head_sha" "$created_at"
         ;;
       *'/actions/runs/101/attempts/2'|*'/actions/runs/101/attempts/3'|*'/actions/runs/101')
         if [[ "$GH_FIXTURE" == receipt_transient && ! -e "$WAITER_STATE" ]]; then
@@ -237,11 +257,21 @@ case "${GH_FIXTURE:-}" in
           exit 0
         fi
         tag_result=skipped
-        if [[ "$GH_FIXTURE" == receipt_after_tag_conflict || "$GH_FIXTURE" == receipt_expired_after_conflict ]]; then
-          tag_result=failure
-        fi
-        printf '{"total_count":1,"jobs":[{"id":1003,"run_id":103,"run_attempt":%s,"head_sha":"%s","name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"failure","steps":[{"name":"Publish fixed PR image tags","number":8,"status":"completed","conclusion":"%s"}]}]}' \
-          "$requested_attempt" "$base_sha" "$tag_result"
+        login_result=skipped
+        tag_times=',"started_at":"2026-09-21T00:02:40Z","completed_at":"2026-09-21T00:02:40Z"'
+        case "$GH_FIXTURE" in
+          receipt_after_tag_conflict|receipt_expired_after_conflict) tag_result=failure ;;
+          retained_proof_replacement_missing_skip_times) tag_times='' ;;
+          retained_proof_replacement_mixed_skip_times)
+            tag_times=',"started_at":"2026-09-21T00:02:40Z","completed_at":null'
+            ;;
+          retained_proof_replacement_unequal_skip_times)
+            tag_times=',"started_at":"2026-09-21T00:02:40Z","completed_at":"2026-09-21T00:02:41Z"'
+            ;;
+          retained_proof_replacement_login_attempted) login_result=success ;;
+        esac
+        printf '{"total_count":1,"jobs":[{"id":1003,"run_id":103,"run_attempt":%s,"head_sha":"%s","name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"failure","started_at":"2026-09-21T00:02:05Z","completed_at":"2026-09-21T00:02:44Z","steps":[{"name":"Validate exact PR source and artifact before registry login","number":8,"status":"completed","conclusion":"failure","started_at":"2026-09-21T00:02:37Z","completed_at":"2026-09-21T00:02:40Z"},{"name":"Login to GHCR","number":11,"status":"completed","conclusion":"%s","started_at":"2026-09-21T00:02:40Z","completed_at":"2026-09-21T00:02:40Z"},{"name":"Publish fixed PR image tags","number":12,"status":"completed","conclusion":"%s"%s}]}]}' \
+          "$requested_attempt" "$base_sha" "$login_result" "$tag_result" "$tag_times"
         ;;
       *'/actions/runs/103/attempts/'*)
         requested_attempt="${2##*/}"
@@ -270,11 +300,19 @@ case "${GH_FIXTURE:-}" in
           esac
           exit 0
         fi
-        if [[ "$GH_FIXTURE" == receipt_after_failed_requalification || "$GH_FIXTURE" == receipt_expired_* || "$GH_FIXTURE" == receipt_wrong_expired_requalification || "$GH_FIXTURE" == receipt_after_tag_conflict || "$GH_FIXTURE" == receipt_ignore_ineligible_dispatch ]]; then
+        if [[ "$GH_FIXTURE" == receipt_after_failed_requalification* || "$GH_FIXTURE" == retained_proof_replacement* || "$GH_FIXTURE" == receipt_expired_* || "$GH_FIXTURE" == receipt_wrong_expired_requalification || "$GH_FIXTURE" == receipt_after_tag_conflict || "$GH_FIXTURE" == receipt_ignore_ineligible_dispatch ]]; then
           case "$*" in
             *event=workflow_run*)
-              printf '{"total_count":1,"workflow_runs":[{"id":102,"workflow_id":502,"run_attempt":1,"event":"workflow_run","status":"completed","conclusion":"success","display_title":"%s","created_at":"2026-09-21T00:01:00Z"}]}' \
-                "Publish PR Runtime Images $source_title source-run-101 attempt-$fixture_attempt"
+              original='{"id":102,"workflow_id":502,"run_attempt":1,"event":"workflow_run","status":"completed","conclusion":"success","created_at":"2026-09-21T00:01:00Z"}'
+              jq --arg title "$publisher_title"                 --arg stale_title "Publish PR Runtime Images $source_title"                 --arg fixture "$GH_FIXTURE" '
+                  {workflow_runs: [. + {display_title: $title}]}
+                  | if $fixture == "receipt_after_failed_requalification_older_failure" then
+                      .workflow_runs += [{id: 100, workflow_id: 502, run_attempt: 1, event: "workflow_run",
+                        status: "completed", conclusion: "failure", display_title: $stale_title,
+                        created_at: "2026-09-21T00:00:30Z"}]
+                    else . end
+                  | .total_count = (.workflow_runs | length)
+                ' <<<"$original"
               ;;
             *event=repository_dispatch*)
               dispatch_title="Publish PR Runtime Images requalification source-run-101 attempt-$fixture_attempt"
@@ -343,7 +381,7 @@ if GH_FIXTURE=stale_head bash "$RESOLVER" "$merge_sha" 7 "$base_sha" >/dev/null 
   exit 1
 fi
 
-for fixture in receipt_requalification receipt_no_job_attempt receipt_typed_callback receipt_expired_requalification receipt_expired_after_skip receipt_after_failed_requalification receipt_ignore_ineligible_dispatch receipt legacy legacy_unsuffixed receipt_transient receipt_rerun; do
+for fixture in receipt_requalification receipt_no_job_attempt receipt_typed_callback receipt_expired_requalification receipt_expired_after_skip receipt_after_failed_requalification receipt_after_failed_requalification_older_failure receipt_ignore_ineligible_dispatch receipt legacy legacy_attempt_suffix legacy_unsuffixed receipt_transient receipt_rerun; do
   if ! GH_FIXTURE="$fixture" WAITER_STATE="$TEMP_DIR/waiter-$fixture.state" \
     WAITER_CALLS="$TEMP_DIR/waiter-$fixture.calls" \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 \
@@ -359,7 +397,7 @@ for fixture in receipt_requalification receipt_no_job_attempt receipt_typed_call
   if [[ "$fixture" != receipt_rerun ]]; then
     grep -Fq 'using source artifact 9001 (sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd)' \
       "$TEMP_DIR/publication-$fixture.out"
-    if [[ "$fixture" == receipt_after_failed_requalification ]]; then
+    if [[ "$fixture" == receipt_after_failed_requalification* ]]; then
       python3 - "$TEMP_DIR/waiter-$fixture.calls" <<'PY_RETAINED_RECEIPT_ORDER'
 import sys
 calls = open(sys.argv[1], encoding="utf-8").read().splitlines()
@@ -371,6 +409,10 @@ assert len(current_reads) >= 2, "retained receipt requires exact source checks b
 assert current_reads[0] < publisher_jobs < current_reads[-1], \
     "exact current-source rechecks must bracket retained publisher receipt proof"
 PY_RETAINED_RECEIPT_ORDER
+      if grep -Fq '/actions/runs/100/attempts/' "$TEMP_DIR/waiter-$fixture.calls"; then
+        echo 'an older failed publisher took part in retained current proof' >&2
+        exit 1
+      fi
     fi
     if [[ "$fixture" == receipt_expired_after_skip ]]; then
       test -f "$TEMP_DIR/waiter-$fixture.calls"
@@ -425,7 +467,7 @@ unset SECONDS
 SECONDS=0
 sleep() { SECONDS=$((SECONDS + $1)); }
 EOF
-for fixture in distinct_replacement replacement_wrong_attempt; do
+for fixture in distinct_replacement replacement_wrong_attempt retained_proof_replacement; do
   result=0
   GH_FIXTURE="$fixture" WAITER_STATE="$TEMP_DIR/waiter-$fixture.state" \
     WAITER_CALLS="$TEMP_DIR/waiter-$fixture.calls" BASH_ENV="$TEMP_DIR/proof-rejection-clock.sh" \
@@ -435,9 +477,14 @@ for fixture in distinct_replacement replacement_wrong_attempt; do
   test -f "$TEMP_DIR/publication-$fixture.out"
   test -f "$TEMP_DIR/publication-$fixture.err"
   test -f "$TEMP_DIR/waiter-$fixture.calls"
-  grep -Fq 'Trusted PR image publisher 102 completed with failure' "$TEMP_DIR/publication-$fixture.err"
+  if [[ "$fixture" == retained_proof_replacement ]]; then
+    grep -Fq 'legacy publication artifact has expired' "$TEMP_DIR/publication-$fixture.err"
+    grep -Fq '/actions/runs/103/attempts/1/jobs?' "$TEMP_DIR/waiter-$fixture.calls"
+  else
+    grep -Fq 'Trusted PR image publisher 102 completed with failure' "$TEMP_DIR/publication-$fixture.err"
+  fi
   grep -Fq '/actions/runs/105/attempts/2' "$TEMP_DIR/waiter-$fixture.calls"
-  if [[ "$fixture" == distinct_replacement ]]; then
+  if [[ "$fixture" != replacement_wrong_attempt ]]; then
     if [[ "$result" != 0 ]]; then
       cat "$TEMP_DIR/publication-$fixture.err" >&2
       exit 1
@@ -456,7 +503,9 @@ for fixture in distinct_replacement replacement_wrong_attempt; do
     fi
   fi
 done
-for fixture in requalification_missing_receipt receipt_wrong_expired_requalification receipt_after_tag_conflict receipt_expired_after_conflict receipt_expired_missing_attempt receipt_wrong_source receipt_wrong_publisher receipt_foreign receipt_failed receipt_duplicate legacy_expired legacy_missing legacy_unsuffixed_expired legacy_unsuffixed_wrong_time; do
+for fixture in requalification_missing_receipt receipt_wrong_expired_requalification receipt_after_tag_conflict receipt_expired_after_conflict receipt_expired_missing_attempt retained_proof_replacement_missing_skip_times \
+  retained_proof_replacement_mixed_skip_times retained_proof_replacement_unequal_skip_times \
+  retained_proof_replacement_login_attempted receipt_wrong_source receipt_wrong_publisher receipt_foreign receipt_failed receipt_duplicate legacy_expired legacy_missing legacy_wrong_attempt_suffix legacy_old_attempt_upload legacy_unsuffixed_expired legacy_unsuffixed_wrong_time; do
   if GH_FIXTURE="$fixture" \
     WAITER_CALLS="$TEMP_DIR/waiter-$fixture.calls" \
     BASH_ENV="$TEMP_DIR/proof-rejection-clock.sh" \
@@ -468,16 +517,28 @@ for fixture in requalification_missing_receipt receipt_wrong_expired_requalifica
     exit 1
   fi
   case "$fixture" in
-    legacy_expired|legacy_missing|legacy_unsuffixed_expired) proof_read='/actions/runs/101/artifacts\?' ;;
+    legacy_expired|legacy_missing|legacy_wrong_attempt_suffix|legacy_old_attempt_upload|legacy_unsuffixed_expired) proof_read='/actions/runs/101/artifacts\?' ;;
     legacy_unsuffixed_wrong_time) proof_read='/actions/runs/101/attempts/2/jobs\?' ;;
     receipt_wrong_expired_requalification|receipt_after_tag_conflict) proof_read='/actions/runs/103/attempts/1/jobs\?' ;;
-    receipt_expired_after_conflict) proof_read='/actions/runs/103/attempts/1/jobs\?' ;;
+    receipt_expired_after_conflict|retained_proof_replacement_*) proof_read='/actions/runs/103/attempts/1/jobs\?' ;;
     receipt_expired_missing_attempt) proof_read='/actions/runs/103/attempts/1$' ;;
     receipt_foreign) proof_read='/actions/runs/102/attempts/1$' ;;
     *) proof_read='/actions/runs/102/attempts/1/jobs\?' ;;
   esac
   grep -Eq "$proof_read" "$TEMP_DIR/waiter-$fixture.calls"
   grep -Fq 'Exact PR image publication and artifact proof is unavailable' "$TEMP_DIR/publication-$fixture.err"
+  if [[ "$fixture" == retained_proof_replacement_* ]]; then
+    grep -Fq 'failed requalification has no proof it skipped fixed-tag checks' "$TEMP_DIR/publication-$fixture.err"
+    if grep -Fq '/actions/workflows/runtime-images.yml/runs?event=repository_dispatch' "$TEMP_DIR/waiter-$fixture.calls"; then
+      echo 'unproven tag custody allowed a lookup for an alternative publication' >&2
+      exit 1
+    fi
+  fi
+  if [[ "$fixture" == legacy_wrong_attempt_suffix ]] &&
+    grep -Fq "name=pr-runtime-images-pr-merge-$merge_sha&" "$TEMP_DIR/waiter-$fixture.calls"; then
+    echo 'an inconsistent attempt-suffixed artifact allowed legacy fallback' >&2
+    exit 1
+  fi
   if [[ "$fixture" == receipt_expired_after_conflict || "$fixture" == receipt_expired_missing_attempt ]]; then
     grep -Fq '/actions/runs/103/attempts/2/jobs?' "$TEMP_DIR/waiter-$fixture.calls"
     if grep -Fq '/actions/runs/102/attempts/1/jobs?' "$TEMP_DIR/waiter-$fixture.calls" ||

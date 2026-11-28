@@ -491,8 +491,9 @@ jobs:
             };
             ci = await selectCi();
             if (!ci) return;
-            const provesVisibleTypedReceiver = async (run, deadline) => {
-              const options = request => withRequestDeadline(request, deadline, "Refresh visibility");
+            const provesCurrentTypedReceiver = async (run, deadline, phase) => {
+              if (!positive(run.run_attempt)) return false;
+              const options = request => withRequestDeadline(request, deadline, phase);
               const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt(options({
                 ...context.repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100, page: 1,
               }));
@@ -559,7 +560,9 @@ jobs:
               if (strictlyAfter === null) {
                 for (const run of exact) {
                   if (run.status !== "completed" || !["cancelled", "timed_out", "failure"].includes(run.conclusion)) {
-                    return {found: true, ids};
+                    if (await provesCurrentTypedReceiver(run, deadline, phase)) return {found: true, ids};
+                    // The title alone carries no base ref. Let serialized admission arbitrate.
+                    continue;
                   }
                   let current;
                   try {
@@ -603,7 +606,7 @@ jobs:
               const unseen = exact.filter(run => !previousIds.has(run.id));
               const visible = unseen.filter(run => Date.parse(run.created_at) >= secondFloor);
               if (visible.length > 1) throw new Error("Multiple new exact typed producers are visible");
-              return {found: visible.length === 1 && await provesVisibleTypedReceiver(visible[0], deadline), ids};
+              return {found: visible.length === 1 && await provesCurrentTypedReceiver(visible[0], deadline, phase), ids};
             };
             const newerNativeProducer = async (createdSince, deadline) => {
               const phase = "Native runtime producer visibility";
@@ -942,10 +945,16 @@ jobs:
                 if (uploadStart < jobStart || uploadEnd < uploadStart || uploadEnd > jobEnd) {
                   throw new Error("publication artifact upload did not execute within the selected producer job");
                 }
-                const artifactName = `pr-runtime-images-pr-merge-${title[4]}`;
-                const {data: inventory} = await github.rest.actions.listWorkflowRunArtifacts(proofOptions({
-                  ...context.repo, run_id: sourceId, name: artifactName, per_page: 100, page: 1,
-                }));
+                const legacyArtifactName = `pr-runtime-images-pr-merge-${title[4]}`;
+                const readArtifacts = async name => (await github.rest.actions.listWorkflowRunArtifacts(proofOptions({
+                  ...context.repo, run_id: sourceId, name, per_page: 100, page: 1,
+                }))).data;
+                let artifactName = `${legacyArtifactName}-attempt-${run.run_attempt}`;
+                let inventory = await readArtifacts(artifactName);
+                if (inventory?.total_count === 0 && Array.isArray(inventory.artifacts) && inventory.artifacts.length === 0) {
+                  artifactName = legacyArtifactName;
+                  inventory = await readArtifacts(artifactName);
+                }
                 if (!Array.isArray(inventory?.artifacts) || inventory.artifacts.length > 100 ||
                     inventory.total_count !== inventory.artifacts.length ||
                     new Set(inventory.artifacts.map(artifact => artifact?.id)).size !== inventory.artifacts.length) {
@@ -1292,8 +1301,9 @@ jobs:
               if path.is_dir() and path.name.startswith("pr-runtime-images-")
           )
           image_tag = f"pr-merge-{merge_sha}"
-          expected_artifact_name = f"pr-runtime-images-{image_tag}"
-          if artifact_dirs != [artifact_root / expected_artifact_name]:
+          legacy_artifact_name = f"pr-runtime-images-{image_tag}"
+          expected_artifact_names = {legacy_artifact_name, f"{legacy_artifact_name}-attempt-{source_run_attempt}"}
+          if len(artifact_dirs) != 1 or artifact_dirs[0].name not in expected_artifact_names:
               fail("downloaded artifacts do not contain exactly the expected runtime image artifact")
           artifact_dir = artifact_dirs[0]
           if artifact_dir.is_symlink():
@@ -1342,7 +1352,7 @@ jobs:
               env_file.write(f"MERGE_SHA={merge_sha}\n")
           print(
               f"Validated source run {source_run_id}, PR #{pr_number}, "
-              f"merge {merge_sha}, artifact {expected_artifact_name}; registry remains untouched."
+              f"merge {merge_sha}, artifact {artifact_dir.name}; registry remains untouched."
           )
           PY
 

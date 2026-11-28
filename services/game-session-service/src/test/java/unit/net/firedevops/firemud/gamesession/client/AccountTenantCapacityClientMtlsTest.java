@@ -92,7 +92,14 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @NullAndEmptySource
-  @ValueSource(strings = {" \t "})
+  @ValueSource(
+      strings = {
+        " \t ",
+        "account.internal",
+        "dns:///account.internal",
+        "account.internal:0",
+        "account.internal:65536"
+      })
   void initializationRequiresAnExplicitPrivateTarget(String target) throws Exception {
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setAccountService(target);
@@ -330,41 +337,48 @@ class AccountTenantCapacityClientMtlsTest {
 
   @Test
   void restartedClientRecoversTheOriginalQuotaDenialWithoutAnotherCommit() throws Exception {
-    assertOriginalDenialRecovery(Failure.CAPACITY_QUOTA_EXCEEDED, true);
+    assertOriginalDenialRecovery(Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.RECOVERED, false);
   }
 
   @Test
   void restartedClientRefusesQuotaDenialWithoutAReceiptAndDoesNotCommitAgain() throws Exception {
-    assertOriginalDenialRecovery(Failure.CAPACITY_QUOTA_EXCEEDED, false);
+    assertOriginalDenialRecovery(
+        Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.MISSING_RECEIPT, false);
   }
 
   @Test
   void restartedClientRecoversTheOriginalExpiredEvaluationDenialWithoutAnotherCommit()
       throws Exception {
-    assertOriginalDenialRecovery(Failure.CAPACITY_EVALUATION_EXPIRED, true);
+    assertOriginalDenialRecovery(
+        Failure.CAPACITY_EVALUATION_EXPIRED, DenialReadback.RECOVERED, false);
   }
 
   @Test
   void restartedClientRecoversOriginalDenialWithFreshBudgetAfterCommitTimesOut() throws Exception {
-    assertOriginalDenialRecovery(Failure.CAPACITY_QUOTA_EXCEEDED, true, true);
+    assertOriginalDenialRecovery(Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.RECOVERED, true);
   }
 
   @Test
   void restartedClientRejectsRetainedDenialFromADifferentAttempt() throws Exception {
-    assertOriginalDenialRecovery(Failure.CAPACITY_QUOTA_EXCEEDED, true, false, true);
+    assertOriginalDenialRecovery(
+        Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.DIFFERENT_ATTEMPT, false);
   }
 
-  private void assertOriginalDenialRecovery(Failure code, boolean receiptPresent) throws Exception {
-    assertOriginalDenialRecovery(code, receiptPresent, false);
-  }
-
-  private void assertOriginalDenialRecovery(Failure code, boolean receiptPresent, boolean timeOut)
+  @Test
+  void restartedClientPreservesUnavailableWhenAccountHasNoDenialAndDoesNotCommitAgain()
       throws Exception {
-    assertOriginalDenialRecovery(code, receiptPresent, timeOut, false);
+    assertOriginalDenialRecovery(
+        Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.UNAVAILABLE, false);
   }
 
-  private void assertOriginalDenialRecovery(
-      Failure code, boolean receiptPresent, boolean timeOut, boolean differentAttempt)
+  private enum DenialReadback {
+    RECOVERED,
+    MISSING_RECEIPT,
+    DIFFERENT_ATTEMPT,
+    UNAVAILABLE
+  }
+
+  private void assertOriginalDenialRecovery(Failure code, DenialReadback readback, boolean timeOut)
       throws Exception {
     var clock = mock(Clock.class);
     var now = new AtomicReference<>(CapacityAdmissionTestFixture.NOW);
@@ -373,7 +387,7 @@ class AccountTenantCapacityClientMtlsTest {
     var tls = pki.clientProperties(directory, pki.identity("client"));
     var request = CapacityAdmissionTestFixture.playerRequest();
     var denialRequest =
-        differentAttempt
+        readback == DenialReadback.DIFFERENT_ATTEMPT
             ? new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request(
                     request.identity(),
                     UUID.randomUUID(),
@@ -388,7 +402,10 @@ class AccountTenantCapacityClientMtlsTest {
                     null)
                 .withDigest()
             : request;
-    UUID denialId = receiptPresent ? UUID.randomUUID() : null;
+    UUID denialId =
+        (readback == DenialReadback.RECOVERED || readback == DenialReadback.DIFFERENT_ATTEMPT)
+            ? UUID.randomUUID()
+            : null;
     var commits = new AtomicInteger();
     var reads = new AtomicInteger();
     var failedCommit = new AtomicReference<CommitTenantCapacityAdmissionRequest>();
@@ -412,6 +429,10 @@ class AccountTenantCapacityClientMtlsTest {
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
                 reads.incrementAndGet();
                 retainedRead.set(wire);
+                if (readback == DenialReadback.UNAVAILABLE) {
+                  observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+                  return;
+                }
                 observer.onNext(
                     TenantCapacityAdmissionGrpcCodec.toRefusal(denialRequest, code, denialId));
                 observer.onCompleted();
@@ -433,9 +454,20 @@ class AccountTenantCapacityClientMtlsTest {
       long readDeadline = now.get().plusSeconds(5).toEpochMilli();
       try (var restarted = client(server, tls, new GrpcChannelFactory(), clock)) {
         restarted.init();
-        if (receiptPresent && !differentAttempt) {
+        if (readback == DenialReadback.RECOVERED) {
           assertThat(restarted.readRetainedAdmissionDenial(request, readDeadline))
               .isEqualTo(new Refusal(code, denialId));
+        } else if (readback == DenialReadback.UNAVAILABLE) {
+          assertThatThrownBy(() -> restarted.readRetainedAdmissionDenial(request, readDeadline))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure -> {
+                    var expected =
+                        Status.fromThrowable(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+                    assertThat(failure.getStatus().getCode()).isEqualTo(expected.getCode());
+                    assertThat(failure.getStatus().getDescription())
+                        .isEqualTo(expected.getDescription());
+                  });
         } else {
           assertThatThrownBy(() -> restarted.readRetainedAdmissionDenial(request, readDeadline))
               .isInstanceOfSatisfying(

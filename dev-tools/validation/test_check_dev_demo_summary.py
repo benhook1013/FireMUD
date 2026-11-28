@@ -354,6 +354,20 @@ class DevDemoSummaryValidatorTest(unittest.TestCase):
             ):
                 self.validator.validate_workflow(root)
 
+    def test_validate_workflow_rejects_bootstrap_pod_cleanup_before_retention(self):
+        bootstrap_manifest = self._bootstrap_manifest_fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_workflow_fixture(
+                root,
+                bootstrap_manifest + "\nkubectl -n dev delete pod/dev-demo-bootstrap",
+            )
+            with self.assertRaisesRegex(
+                AssertionError,
+                "dev-demo bootstrap must keep the original Pod until result retention",
+            ):
+                self.validator.validate_workflow(root)
+
     def test_validate_workflow_rejects_optional_smoke_success_or_guard(self):
         for smoke_condition in (
             "${{ success() || steps.cluster-access.outputs.available == 'true' }}",

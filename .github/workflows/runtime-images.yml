@@ -860,10 +860,16 @@ jobs:
               const started = timestamp(entry[0].started_at), completed = timestamp(entry[0].completed_at);
               if (!Number.isFinite(started) || !Number.isFinite(completed) ||
                   started < timestamp(job.started_at) || completed < started || completed > timestamp(job.completed_at)) return false;
-              const artifactName = `pr-runtime-images-pr-merge-${tuple.mergeSha}`;
-              const {data: inventory} = await github.rest.actions.listWorkflowRunArtifacts(fanoutOptions({
-                ...context.repo, run_id: run.id, name: artifactName, per_page: 100, page: 1,
-              }));
+              const legacyArtifactName = `pr-runtime-images-pr-merge-${tuple.mergeSha}`;
+              const readArtifacts = async name => (await github.rest.actions.listWorkflowRunArtifacts(fanoutOptions({
+                ...context.repo, run_id: run.id, name, per_page: 100, page: 1,
+              }))).data;
+              let artifactName = `${legacyArtifactName}-attempt-${run.run_attempt}`;
+              let inventory = await readArtifacts(artifactName);
+              if (inventory?.total_count === 0 && Array.isArray(inventory.artifacts) && inventory.artifacts.length === 0) {
+                artifactName = legacyArtifactName;
+                inventory = await readArtifacts(artifactName);
+              }
               if (!Array.isArray(inventory?.artifacts) || inventory.artifacts.length > 100 ||
                   inventory.total_count !== inventory.artifacts.length ||
                   new Set(inventory.artifacts.map(artifact => artifact?.id)).size !== inventory.artifacts.length) return false;
@@ -1276,7 +1282,8 @@ jobs:
               const enforcement = gate?.steps?.filter((step) => step.name === "Enforce validation success") || [];
               const checkPrefix = `https://api.github.com/repos/${context.payload.repository.full_name}/check-runs/`;
               if (!gate || !positiveInteger(gate.id) || gate.run_id !== source.id ||
-                gate.run_attempt !== source.run_attempt || gate.head_sha !== source.head_sha ||
+                (Object.hasOwn(gate, "run_attempt") && gate.run_attempt !== source.run_attempt) ||
+                gate.head_sha !== source.head_sha ||
                 ![ciName, source.display_title].includes(gate.workflow_name) || gate.status !== "completed" ||
                 typeof gate.check_run_url !== "string" || !gate.check_run_url.startsWith(checkPrefix) ||
                 !/^[1-9][0-9]*$/.test(gate.check_run_url.slice(checkPrefix.length)) ||
@@ -2530,7 +2537,7 @@ jobs:
         if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}
+          name: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}-attempt-${{ github.run_attempt }}
           path: |
             /tmp/pr-runtime-images.tar.gz
             /tmp/pr-runtime-services.txt
@@ -2545,7 +2552,7 @@ jobs:
           BASE_SHA: ${{ needs.image-meta.outputs.base_sha }}
           HEAD_SHA: ${{ needs.image-meta.outputs.head_sha }}
           MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
-          ARTIFACT_NAME: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}
+          ARTIFACT_NAME: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}-attempt-${{ github.run_attempt }}
         run: |
           {
             echo "### PR runtime images and applicable full-stack smoke"

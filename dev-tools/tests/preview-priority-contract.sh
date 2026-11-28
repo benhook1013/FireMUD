@@ -220,7 +220,7 @@ if [[ "$1" == get && "$2" == namespace &&
       --arg uid "$runtime_uid" \
       --arg dev_demo "${FAKE_RUNTIME_DEV_DEMO_LABEL:-true}" \
       --arg environment_class "${FAKE_RUNTIME_ENVIRONMENT_CLASS:-dev-demo-cluster}" \
-      '{metadata:{name:$name,uid:$uid,labels:{"firemud.dev/dev-demo":$dev_demo,"firemud.dev/environment-class":$environment_class}}}'
+      '{metadata:{name:$name,uid:$uid,resourceVersion:"rv-dev",labels:{"firemud.dev/dev-demo":$dev_demo,"firemud.dev/environment-class":$environment_class}}}'
   else
     jq -cn \
       --arg name "$runtime_name" \
@@ -258,6 +258,11 @@ if [[ "$1" == delete && "$2" == --raw && "$4" == -f && "$5" == - ]]; then
   printf '%s\n' "$*" >> "$FAKE_RUNTIME_KUBECTL_LOG"
   delete_options="$(cat)"
   if ! delete_uid="$(jq -e -r '.preconditions.uid | select(type == "string" and length > 0)' <<<"$delete_options")"; then
+    exit 1
+  fi
+  if [[ "$3" == /api/v1/namespaces/dev ]] &&
+    ! jq -e '.preconditions.resourceVersion == "rv-dev"' <<<"$delete_options" >/dev/null; then
+    echo "dev-demo deletion did not use the observed Namespace resourceVersion" >&2
     exit 1
   fi
   printf '%s\n' "$delete_uid" >> "$FAKE_RUNTIME_DELETE_UID_LOG"

@@ -656,9 +656,15 @@ class AccountTenantCapacityOwnerTest {
             "rearm", Request.class, Request.class, UUID.class, long.class);
     rearm.setAccessible(true);
     assertThatThrownBy(() -> rearm.invoke(f.owner, f.request, next, claimOwner, 7L))
-        .hasCauseInstanceOf(AccountTenantCapacityRepository.CapacityException.class)
-        .hasRootCauseMessage(
-            evaluationExpires ? "CAPACITY_ADMISSION_STALE" : "IDEMPOTENCY_CONFLICT");
+        .cause()
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure ->
+                assertThat(failure.code())
+                    .isEqualTo(
+                        evaluationExpires
+                            ? Failure.CAPACITY_ADMISSION_STALE
+                            : Failure.IDEMPOTENCY_CONFLICT));
     var lockOrder = org.mockito.Mockito.inOrder(f.dsl);
     lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
     lockOrder
@@ -727,7 +733,10 @@ class AccountTenantCapacityOwnerTest {
             "rearm", Request.class, Request.class, UUID.class, long.class);
     rearm.setAccessible(true);
     assertThatThrownBy(() -> rearm.invoke(f.owner, f.request, next, UUID.randomUUID(), 7L))
-        .hasCauseInstanceOf(AccountTenantCapacityRepository.CapacityException.class);
+        .cause()
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
     assertThat(f.transactionEvents)
         .containsExactly("begin", "lookup", "rollback", "begin", "lookup", "rollback");
     verify(f.accounts, times(2)).findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT);

@@ -368,6 +368,15 @@ class AccountTenantCapacityGrpcServiceTest {
             })
         .when(observer)
         .onCompleted();
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly())
+                  .isFalse();
+              return null;
+            })
+        .when(observer)
+        .onError(any());
     try (var guards = quotaDenialReader(CapacityAdmissionTestFixture.PEER)) {
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionDenial(

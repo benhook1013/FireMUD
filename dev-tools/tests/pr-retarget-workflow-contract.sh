@@ -1347,6 +1347,17 @@ async function runDispatcher({
   assert.deepEqual(Object.keys(ciJobRequestOptions).sort(), ["signal"], "CI job listing carries only its AbortSignal request option");
   assert.equal(reconcile.deadlineSignals[0].timeoutMs, 12 * 60 * 1000, "the first fan-out API call receives the full wall-clock budget");
   assertRequestContracts(reconcile);
+  for (const {attemptField, accept} of [
+    {attemptField: {}, accept: true},
+    {attemptField: {run_attempt: null}, accept: false},
+    {attemptField: {run_attempt: 2}, accept: false},
+  ]) {
+    const projected = await runDispatcher({tuples: [child], sourceTuples: [source], callback: prCallback,
+      ciEvidence: {jobPage: (_request, [{run_attempt: _attempt, ...gate}]) =>
+        ({total_count: 1, jobs: [{...gate, ...attemptField}]})}});
+    assert.deepEqual(runtimeDispatches(projected).map(item => item.client_payload.pr_number).sort(),
+      accept ? [source.prNumber, child.prNumber].sort() : []);
+  }
   const ciPath = ".github/workflows/ci.yml";
   for (const [callbackPath, apiPath] of [[ciPath, `${ciPath}@refs/pull/101/merge`],
     [`${ciPath}@refs/pull/101/merge`, ciPath]]) {
@@ -2012,7 +2023,7 @@ async function runDispatcher({
   }
   const upload = {name: "Upload preview image artifact", status: "completed", conclusion: "success",
     started_at: "2026-01-01T12:02:30Z", completed_at: "2026-01-01T12:02:40Z"};
-  const artifact = {id: 404, name: `pr-runtime-images-pr-merge-${tuple.mergeSha}`, expired: true,
+  const artifact = {id: 404, name: `pr-runtime-images-pr-merge-${tuple.mergeSha}-attempt-${completedRefresh.run_attempt}`, expired: true,
     workflow_run: {id: completedRefresh.id, head_sha: completedRefresh.head_sha},
     digest: `sha256:${"b".repeat(64)}`, created_at: "2026-01-01T12:02:35Z"};
   const publisher = {id: 991, workflow_id: 702, run_attempt: 1, name: "Publish PR Runtime Images",

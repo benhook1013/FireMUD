@@ -596,7 +596,7 @@ jobs:
               return false;
             }
 
-            async function withTransientGitHubRetry(label, operation) {
+            async function withTransientGitHubRetry(label, operation, deadline = Infinity) {
               const maxAttempts = 4;
               let retryDelayMs = 1000;
               for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -613,7 +613,7 @@ jobs:
                   const delayMs = quotaExhausted
                     ? Math.max(1000, resetSeconds * 1000 - Date.now() + 1000)
                     : retryDelayMs;
-                  const remainingMs = timeoutMs - (Date.now() - started);
+                  const remainingMs = Math.min(started + timeoutMs, deadline) - Date.now();
                   const retryable = quotaExhausted || status == null || isRetryableGitHubStatus(status);
                   if (!retryable || attempt === maxAttempts || delayMs >= remainingMs) {
                     if (status === 403) {
@@ -632,16 +632,8 @@ jobs:
             }
 
             // Current producer definition; the contract test reports fingerprint upkeep.
-            const canonicalRuntimeWorkflowSha256 = "bf6b01170a54fbd31a3c90f12fc8761adbec87d2aaa1f26ffd3eccff38b85a27";
-            // Only authenticated default-branch refreshes may use retained successful definitions.
-            // Keep the pre-rollout default and predecessor definitions for mixed-version runs.
-            const canonicalCompatibleTrustedRefreshRuntimeWorkflowSha256 = new Set([
-              "2a769961890119fc91a83b2987537122704f6624035d1572b446569d5f9d11a1", // default at 1eca914a
-              "877a1a1656f6b625c9c2cbece0cf55d8657de320ceae45f3e6c50301a850b30b", // default at 3b81c438
-              "107a7bc895f890173161ea09f707ce93d8e170093aa8c8c528fc5f98430e1bac", // immediate pre-retry definition
-              "ea6ade0f69718573aeac4e4b5a1e9050e53e1e3cef3426b8791f182d8d49e112", // existing trusted refresh
-            ]);
-            // Retain the exact fail-red producer still executed by trusted base refreshes.
+            const canonicalRuntimeWorkflowSha256 = "1185d6ff0d5d2e60283e30ba4d587f38958119ccf5d2b67efe033beecdb6cea6";
+            // The fail-red definition remains eligible only for native PR-event proof.
             const canonicalLegacyRuntimeWorkflowSha256 = "db0acb4e51630b729eb92362ea3e748f3f96b06d8ef5ca466a718ded67725804";
             // Include held-admission proof, authenticated cleanup, and their executed inputs.
             const canonicalPlayClassifierSha256 = {
@@ -793,10 +785,8 @@ jobs:
               return hash;
             }
 
-            function isSuccessfulRuntimeWorkflowDefinition(definitionHash, sourceEvent) {
-              return definitionHash === canonicalRuntimeWorkflowSha256 ||
-                (sourceEvent === "repository_dispatch" &&
-                  canonicalCompatibleTrustedRefreshRuntimeWorkflowSha256.has(definitionHash));
+            function isSuccessfulRuntimeWorkflowDefinition(definitionHash) {
+              return definitionHash === canonicalRuntimeWorkflowSha256;
             }
 
             // An attempt-scoped job can omit its redundant attempt number.
@@ -818,13 +808,19 @@ jobs:
               if (metadata.length !== 1 || !positiveInteger(job.id) || job.run_id !== source.id ||
                   job.head_sha !== source.head_sha ||
                   (Object.hasOwn(job, "run_attempt") && job.run_attempt !== source.run_attempt) ||
-                  job.status !== "completed" || job.conclusion !== "success" || !Array.isArray(job.steps)) return false;
-              const markers = job.steps.filter(step => step?.name?.startsWith("Runtime refresh claim generation"));
+                  job.status !== "completed" || job.conclusion !== "success") return false;
+              if (job.steps == null) return null;
+              if (!Array.isArray(job.steps)) return false;
+              const markers = job.steps.filter(step => typeof step?.name === "string" &&
+                step.name.startsWith("Runtime refresh claim generation"));
+              if (markers.length === 0) return null;
               const marker = markers[0];
-              const claim = /^Runtime refresh claim generation ([1-9][0-9]*) attempt ([1-9][0-9]*) tag ([0-9a-f]{40})$/.exec(marker?.name);
+              const claim = /^Runtime refresh claim generation ([1-9][0-9]*) attempt ([1-9][0-9]*) tag ([0-9a-f]{40})$/.exec(marker.name);
               if (markers.length !== 1 || !claim || !positiveInteger(Number(claim[1])) ||
                   Number(claim[2]) !== source.run_attempt ||
-                  marker.status !== "completed" || marker.conclusion !== "success") return false;
+                  (marker.conclusion != null && marker.conclusion !== "success")) return false;
+              if (marker.status == null || marker.conclusion == null) return null;
+              if (marker.status !== "completed") return false;
               const baseRefHash = require("node:crypto").createHash("sha256").update(identity.baseRef, "utf8").digest("hex");
               const ref = `tags/firemud-runtime-refresh-intent/v1/pr-${prNumber}/${identity.mergeSha}/${baseRefHash}/g${claim[1]}`;
               try {
@@ -907,8 +903,9 @@ jobs:
               const definitionHash = await immutableDefinitionHash(
                 workflowPath, workflowSha, "immutable runtime workflow definition lookup");
               const currentDefinition = definitionHash === canonicalRuntimeWorkflowSha256;
-              const acceptedSuccessfulDefinition = isSuccessfulRuntimeWorkflowDefinition(definitionHash, source.event);
-              if (!acceptedSuccessfulDefinition && definitionHash !== canonicalLegacyRuntimeWorkflowSha256) return false;
+              const acceptedSuccessfulDefinition = isSuccessfulRuntimeWorkflowDefinition(definitionHash);
+              if (!acceptedSuccessfulDefinition &&
+                  (source.event !== "pull_request" || definitionHash !== canonicalLegacyRuntimeWorkflowSha256)) return false;
               if (exactSnapshotPending && candidate && !Object.hasOwn(candidate, "run_attempt")) {
                 // A sparse listing can also reflect an attempt being superseded.
                 const latest = await readLatestCanonicalAttempt(run);
@@ -1134,8 +1131,8 @@ jobs:
               const workflowHash = await immutableDefinitionHash(
                 workflowPath, workflowSha, "immutable PLAY runtime workflow lookup");
               if (source.conclusion === "success"
-                  ? !isSuccessfulRuntimeWorkflowDefinition(workflowHash, source.event)
-                  : workflowHash !== canonicalLegacyRuntimeWorkflowSha256) return false;
+                  ? !isSuccessfulRuntimeWorkflowDefinition(workflowHash)
+                  : source.event !== "pull_request" || workflowHash !== canonicalLegacyRuntimeWorkflowSha256) return false;
               const jobs = await withTransientGitHubRetry(
                 "exact runtime attempt jobs lookup",
                 () => github.paginate(
@@ -1298,14 +1295,20 @@ jobs:
             // A failed original event is not replaced by arbitrary green history. Only
             // a newer exact typed refresh with independently proven canonical exception
             // evidence can recover this diagnostic gate; it never proves PLAY succeeded.
-            async function readLatestCanonicalAttempt(run) {
+            async function readLatestCanonicalAttempt(run, deadline = Infinity) {
               try {
                 const { data: latest } = await withTransientGitHubRetry(
                   "final canonical exception attempt lookup",
-                  () => github.rest.actions.getWorkflowRun({owner, repo, run_id: run.id})
+                  () => {
+                    const remaining = deadline - Date.now();
+                    if (remaining <= 0) return {data: null};
+                    return github.rest.actions.getWorkflowRun({owner, repo, run_id: run.id,
+                      ...(Number.isFinite(remaining) ? {request: {signal: AbortSignal.timeout(remaining)}} : {})});
+                  }, deadline
                 );
                 return latest?.id === run.id && positiveInteger(latest.run_attempt) ? latest : null;
               } catch (error) {
+                if (Date.now() >= deadline) return null;
                 if (error instanceof TerminalGitHubRequestError) throw error;
                 if (!isTransientGitHubFailure(error)) throw error;
                 core.warning("Final canonical attempt is temporarily unavailable; retaining bounded polling without accepting proof.");
@@ -1313,9 +1316,10 @@ jobs:
               }
             }
 
-            async function isCurrentCanonicalAttempt(run) {
-              const latest = await readLatestCanonicalAttempt(run);
-              return latest?.run_attempt === run.run_attempt &&
+            async function isCurrentCanonicalAttempt(run, deadline = Infinity) {
+              if (Date.now() >= deadline) return false;
+              const latest = await readLatestCanonicalAttempt(run, deadline);
+              return Date.now() < deadline && latest?.run_attempt === run.run_attempt &&
                 latest.status === "completed" && latest.conclusion === run.conclusion;
             }
 
@@ -1342,7 +1346,7 @@ jobs:
                   !["Build Runtime Images", run.display_title].includes(run.name)) return false;
               const matchesSelected = candidate => candidate &&
                 ["id", "workflow_id", "run_attempt", "path", "display_title", "event", "head_branch", "head_sha",
-                  "created_at", "status", "conclusion"].every(field => candidate[field] === run[field]) &&
+                  "status", "conclusion"].every(field => candidate[field] === run[field]) &&
                 ["Build Runtime Images", run.display_title].includes(candidate.name) &&
                 candidate.repository?.full_name === repositoryName && candidate.head_repository?.full_name === repositoryName;
               const {data: workflow} = await withTransientGitHubRetry("failed typed runtime workflow identity lookup",
@@ -1376,11 +1380,15 @@ jobs:
                 const wallMillis = Date.parse(wall);
                 return Number.isFinite(time) && Number.isFinite(wallMillis) && new Date(wallMillis).toISOString() === wall ? time : NaN;
               };
-              const [start, jobStart, jobEnd, end] = [attempt.run_started_at, job.started_at, job.completed_at, attempt.updated_at].map(timestamp);
-              if (![start, jobStart, jobEnd, end].every(Number.isFinite) || end < start ||
+              const [created, attemptCreated, start, jobStart, jobEnd, end] =
+                [run.created_at, attempt.created_at, attempt.run_started_at, job.started_at, job.completed_at, attempt.updated_at].map(timestamp);
+              if (![created, attemptCreated, start, jobStart, jobEnd, end].every(Number.isFinite) ||
+                  attemptCreated < created || attemptCreated > start + 1000 || attemptCreated > end || start < created || end < start ||
                   jobStart < Math.floor(start / 1000) * 1000 || jobEnd < jobStart || jobEnd > Math.floor(end / 1000) * 1000 + 999) return false;
               const marker = markers[0];
-              if (marker.started_at != null || marker.completed_at != null) {
+              const hasMarkerStart = Object.hasOwn(marker, "started_at");
+              if (hasMarkerStart !== Object.hasOwn(marker, "completed_at")) return false;
+              if (hasMarkerStart && (marker.started_at !== null || marker.completed_at !== null)) {
                 const markerStart = timestamp(marker.started_at), markerEnd = timestamp(marker.completed_at);
                 if (!Number.isFinite(markerStart) || !Number.isFinite(markerEnd) ||
                     markerStart < jobStart || markerEnd < markerStart || markerEnd > jobEnd) return false;
@@ -1388,7 +1396,7 @@ jobs:
               if (!await verifyTypedBaseClaim(attempt, identity, data.jobs)) return false;
               const {data: latest} = await withTransientGitHubRetry("current failed typed attempt lookup",
                 () => github.rest.actions.getWorkflowRun({owner, repo, run_id: run.id}));
-              return matchesSelected(latest);
+              return matchesSelected(latest) && latest.created_at === run.created_at;
             }
 
             async function verifyFailedPullCanonicalRefresh(run, identity) {
@@ -2099,7 +2107,9 @@ jobs:
                   }
                 }
                 if (Date.now() < sameTupleCancellationDeadline && !await isCurrentCanonicalAttempt(replacement)) {
-                  await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                  if (Date.now() < sameTupleCancellationDeadline) {
+                    await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                  }
                   continue smokeGatePolling;
                 }
                 // Final identity/attempt reads consume the same absolute allowance.
@@ -2127,6 +2137,12 @@ jobs:
                     `after ${cancellationDiscoveryMs / 60000} minutes`
                   );
                   return;
+                }
+                if (!await isCurrentCanonicalAttempt(replacement, sameTupleCancellationDeadline)) {
+                  if (Date.now() < sameTupleCancellationDeadline) {
+                    await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                  }
+                  continue smokeGatePolling;
                 }
                 if (replacementProof === "ordinary") {
                   core.info(`Exact repository_dispatch replacement ${replacement.id}/${replacement.run_attempt} passed full-stack smoke and authenticated cleanup.`);
@@ -2371,6 +2387,11 @@ jobs:
                             }
                             continue smokeGatePolling;
                           }
+                          if (!await isCurrentCanonicalAttempt(refreshProof.run, started + timeoutMs)) {
+                            if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+                            await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                            continue smokeGatePolling;
+                          }
                           if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                           return;
                         }
@@ -2444,6 +2465,11 @@ jobs:
                           core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
                           return;
                         }
+                      }
+                      if (needsLiveTuple && !await isCurrentCanonicalAttempt(selectedProofRun, started + timeoutMs)) {
+                        if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+                        await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                        continue smokeGatePolling;
                       }
                       if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                       core.setOutput("known_play_exception", "true");
@@ -2589,6 +2615,11 @@ jobs:
                     continue smokeGatePolling;
                   }
                   if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+                  if (!await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
+                    if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+                    await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                    continue smokeGatePolling;
+                  }
                   if (proof === "ordinary") return;
                   if (!freshIdentity.canonicalPlayEligible) {
                     core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
@@ -2917,6 +2948,11 @@ jobs:
                         return;
                       }
                     }
+                    if (needsLiveTuple && !await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
+                      if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+                      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                      continue smokeGatePolling;
+                    }
                     if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                     core.setOutput("known_play_exception", "true");
                     core.warning("Canonical PLAY transition exception accepted: LOGIN succeeded, direct backend PLAY failed ERROR ENTITLEMENT_UNAVAILABLE. No runtime qualification or image publication.");
@@ -2997,6 +3033,11 @@ jobs:
                   if (acceptedIdentity?.obsolete) return;
                   if (!acceptedIdentity || identityKey(acceptedIdentity) !== identityKey(currentIdentity)) {
                     currentIdentity = acceptedIdentity;
+                    continue smokeGatePolling;
+                  }
+                  if (!await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
+                    if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+                    await new Promise((resolve) => setTimeout(resolve, sleepMs));
                     continue smokeGatePolling;
                   }
                   if (Date.now() - started >= timeoutMs) break smokeGatePolling;

@@ -733,7 +733,16 @@ jobs:
           BOOTSTRAP_REQUEST_ID: ${{ steps.bootstrap-intent.outputs.request_id }}
           BOOTSTRAP_EVIDENCE_DIR: ${{ steps.bootstrap-intent.outputs.evidence_dir }}
         run: |
+          set -euo pipefail
           echo "DEV_DEMO_STAGE=bootstrap" >> "$GITHUB_ENV"
+          [[ "$BOOTSTRAP_REQUEST_ID" == "dev-demo-smoke-bootstrap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]]
+          # No new bootstrap may replace a retained or unverified original Pod.
+          existing_pod="$(kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=10s get pod dev-demo-bootstrap \
+            --ignore-not-found -o name)"
+          if [[ -n "$existing_pod" ]]; then
+            echo "::error::Dev-demo bootstrap Pod already exists; verify the original result before continuing" >&2
+            exit 1
+          fi
           BOOTSTRAP_SCRIPT=/tmp/dev-demo-bootstrap.py
           cat >"${BOOTSTRAP_SCRIPT}" <<'PY'
           import json
@@ -789,7 +798,9 @@ jobs:
           def public_account_url(path):
             return f"{gateway_base_url}/api/account{path}"
 
-          def bootstrap_session(account_id):
+          def bootstrap_session(owner_account_id):
+            if type(owner_account_id) is not int or not 0 < owner_account_id <= (1 << 63) - 1:
+              raise SystemExit("Dev-demo bootstrap requires an Account-owned numeric Game Session owner ID")
             # A failed response may follow a committed launch. Send only once.
             status, session_body = post_json(
               "http://game-session-service:8080/sessions",
@@ -797,7 +808,7 @@ jobs:
                 "tenantId": tenant_id,
                 "gameTemplateId": game_template_id,
                 "controlPlaneRequestId": control_plane_request_id,
-                "ownerAccountId": account_id,
+                "ownerAccountId": owner_account_id,
               },
             )
             if status != 200:
@@ -962,10 +973,12 @@ jobs:
             return 1
           }
           cleanup_bootstrap_secret() {
-            local attempt
+            local attempt remaining
             for attempt in 1 2 3; do
-              if kubectl -n "${PREVIEW_NAMESPACE}" delete secret dev-demo-bootstrap-env --ignore-not-found >/dev/null \
-                && ! kubectl -n "${PREVIEW_NAMESPACE}" get secret dev-demo-bootstrap-env >/dev/null 2>&1; then
+              if kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=10s delete secret \
+                dev-demo-bootstrap-env --ignore-not-found >/dev/null && remaining="$(kubectl -n "${PREVIEW_NAMESPACE}" \
+                  --request-timeout=10s get secret dev-demo-bootstrap-env --ignore-not-found -o name)" \
+                && [[ -z "$remaining" ]]; then
                 return 0
               fi
               sleep "${attempt}"
@@ -973,16 +986,15 @@ jobs:
             echo "::error::Failed to remove dev-demo bootstrap credentials" >&2
             return 1
           }
-          cleanup_bootstrap_pod_and_script() {
-            kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=20s delete \
-              pod/dev-demo-bootstrap configmap/dev-demo-bootstrap-script \
+          cleanup_bootstrap_script() {
+            kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=20s delete configmap/dev-demo-bootstrap-script \
               --ignore-not-found --wait=true --timeout=15s >/dev/null
           }
           cleanup_bootstrap_resources() {
             local status=$?
             set +e
             cleanup_bootstrap_port_forward
-            if ! cleanup_bootstrap_pod_and_script; then
+            if ! cleanup_bootstrap_script; then
               status=1
             fi
             rm -f -- "$BOOTSTRAP_POD_LOG" "$BOOTSTRAP_SCRIPT"
@@ -1085,12 +1097,13 @@ jobs:
           if ! cleanup_bootstrap_temp_dir; then
             exit 1
           fi
-          kubectl -n "${PREVIEW_NAMESPACE}" delete pod dev-demo-bootstrap --ignore-not-found >/dev/null 2>&1 || true
-          cat <<'EOF' | kubectl -n "${PREVIEW_NAMESPACE}" apply -f -
+          pod_json="$(cat <<EOF | kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=20s create -f - -o json
           apiVersion: v1
           kind: Pod
           metadata:
             name: dev-demo-bootstrap
+            annotations:
+              firemud.dev/bootstrap-request-id: "${BOOTSTRAP_REQUEST_ID}"
           spec:
             restartPolicy: Never
             terminationGracePeriodSeconds: 0
@@ -1112,19 +1125,46 @@ jobs:
                 configMap:
                   name: dev-demo-bootstrap-script
           EOF
-          if ! kubectl -n "${PREVIEW_NAMESPACE}" wait --for=condition=Ready pod/dev-demo-bootstrap --timeout=90s >/dev/null 2>&1; then
-            :
-          fi
+          )"
+          pod_uid="$(jq -er --arg namespace "$PREVIEW_NAMESPACE" --arg request "$BOOTSTRAP_REQUEST_ID" '
+            select(.kind == "Pod" and .metadata.name == "dev-demo-bootstrap"
+              and .metadata.namespace == $namespace
+              and .metadata.annotations["firemud.dev/bootstrap-request-id"] == $request)
+            | .metadata.uid | select(type == "string" and length > 0)' <<<"$pod_json")"
           if ! kubectl -n "${PREVIEW_NAMESPACE}" wait --for=jsonpath='{.status.phase}'=Succeeded pod/dev-demo-bootstrap --timeout=120s >/dev/null 2>&1; then
             echo "Dev-demo bootstrap pod did not succeed."
-            kubectl -n "${PREVIEW_NAMESPACE}" logs dev-demo-bootstrap || true
-            kubectl -n "${PREVIEW_NAMESPACE}" describe pod dev-demo-bootstrap || true
+            kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=10s describe pod dev-demo-bootstrap || true
             exit 1
           fi
-          kubectl -n "${PREVIEW_NAMESPACE}" logs dev-demo-bootstrap >"${BOOTSTRAP_POD_LOG}"
+          verify_completed_bootstrap_pod() {
+            kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=10s get pod dev-demo-bootstrap -o json |
+              jq -e --arg namespace "$PREVIEW_NAMESPACE" --arg uid "$pod_uid" --arg request "$BOOTSTRAP_REQUEST_ID" '
+                .kind == "Pod" and .metadata.name == "dev-demo-bootstrap" and .metadata.namespace == $namespace
+                and .metadata.uid == $uid and .metadata.deletionTimestamp == null
+                and .metadata.annotations["firemud.dev/bootstrap-request-id"] == $request
+                and .status.phase == "Succeeded"' >/dev/null
+          }
+          log_read=false
+          for attempt in 1 2 3; do
+            if ! verify_completed_bootstrap_pod; then
+              break
+            fi
+            if kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=10s logs dev-demo-bootstrap >"$BOOTSTRAP_POD_LOG"; then
+              log_read=true
+              break
+            fi
+            if (( attempt < 3 )); then sleep "$attempt"; fi
+          done
+          if [[ "$log_read" != true ]] || ! verify_completed_bootstrap_pod; then
+            echo "::error::Unable to read the exact completed dev-demo bootstrap Pod logs; retaining the Pod for owner readback" >&2
+            exit 1
+          fi
           python3 ./dev-tools/hosted/dev-demo/write-bootstrap-result.py \
             "$BOOTSTRAP_EVIDENCE_DIR" "$BOOTSTRAP_ACCOUNT_ID_FILE" "$BOOTSTRAP_POD_LOG"
-          echo "result_ready=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "bootstrap_pod_uid=$pod_uid"
+            echo "result_ready=true"
+          } >> "$GITHUB_OUTPUT"
           # The EXIT trap verifies temporary resource cleanup before step success.
 
       - name: Retain successful dev-demo bootstrap result
@@ -1181,6 +1221,7 @@ jobs:
               jq -er --arg uid "$BOOTSTRAP_NAMESPACE_UID" --arg head "$HEAD_SHA" \
                 --arg hold "$BOOTSTRAP_HOLD" --arg receipt "$receipt" '
                 select(.kind == "Namespace" and .metadata.name == "dev" and .metadata.uid == $uid
+                  and .metadata.deletionTimestamp == null
                   and .metadata.annotations["firemud.dev/last-dev-demo-head-sha"] == $head
                   and .metadata.annotations["firemud.dev/pending-dev-demo-bootstrap"] == $hold
                   and ((.metadata.annotations["firemud.dev/pending-dev-demo-bootstrap-result"] // $receipt) == $receipt))
@@ -1188,6 +1229,35 @@ jobs:
           )"
           kubectl --request-timeout=10s annotate namespace dev --resource-version="$resource_version" \
             "firemud.dev/pending-dev-demo-bootstrap-result=$receipt" --overwrite >/dev/null
+
+      - name: Clean completed dev-demo bootstrap Pod after retained result
+        id: cleanup-bootstrap-pod
+        if: ${{ always() && steps.bootstrap-smoke.outputs.result_ready == 'true' && (steps.retain-bootstrap-result.outcome == 'success' || steps.preserve-bootstrap-result.outcome == 'success') }}
+        env:
+          KUBECONFIG: ${{ runner.temp }}/dev-demo-runtime.kubeconfig
+          NAMESPACE_KUBECONFIG: ${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig
+          BOOTSTRAP_NAMESPACE_UID: ${{ steps.bootstrap-intent.outputs.namespace_uid }}
+          BOOTSTRAP_REQUEST_ID: ${{ steps.bootstrap-intent.outputs.request_id }}
+          BOOTSTRAP_POD_UID: ${{ steps.bootstrap-smoke.outputs.bootstrap_pod_uid }}
+        run: |
+          set -euo pipefail
+          [[ -n "$BOOTSTRAP_NAMESPACE_UID" && -n "$BOOTSTRAP_POD_UID" && -n "$BOOTSTRAP_REQUEST_ID" ]]
+          KUBECONFIG="$NAMESPACE_KUBECONFIG" kubectl --request-timeout=10s get namespace dev -o json |
+            jq -e --arg uid "$BOOTSTRAP_NAMESPACE_UID" '
+              .kind == "Namespace" and .metadata.name == "dev" and .metadata.uid == $uid
+              and .metadata.deletionTimestamp == null' >/dev/null
+          pod_json="$(kubectl -n dev --request-timeout=10s get pod dev-demo-bootstrap --ignore-not-found -o json)"
+          if [[ -z "$pod_json" ]]; then exit 0; fi
+          delete_options="$(jq -cer --arg uid "$BOOTSTRAP_POD_UID" --arg request "$BOOTSTRAP_REQUEST_ID" '
+            select(.kind == "Pod" and .metadata.name == "dev-demo-bootstrap" and .metadata.namespace == "dev"
+              and .metadata.uid == $uid and .metadata.deletionTimestamp == null
+              and .metadata.annotations["firemud.dev/bootstrap-request-id"] == $request
+              and .status.phase == "Succeeded")
+            | .metadata.resourceVersion | select(type == "string" and length > 0)
+            | {apiVersion:"v1", kind:"DeleteOptions", preconditions:{uid:$uid, resourceVersion:.}}
+          ' <<<"$pod_json")"
+          printf '%s\n' "$delete_options" |
+            kubectl --request-timeout=10s delete --raw /api/v1/namespaces/dev/pods/dev-demo-bootstrap -f - >/dev/null
 
       - name: Clear dev-demo bootstrap hold after retained result
         id: clear-bootstrap-hold
@@ -1214,7 +1284,7 @@ jobs:
             "firemud.dev/pending-dev-demo-bootstrap-" --overwrite >/dev/null
 
       - name: Clean local dev-demo bootstrap evidence
-        if: ${{ always() && steps.bootstrap-intent.outcome == 'success' && (steps.bootstrap-smoke.outputs.result_ready != 'true' || steps.retain-bootstrap-result.outcome == 'success' || steps.preserve-bootstrap-result.outcome == 'success') }}
+        if: ${{ always() && steps.bootstrap-intent.outcome == 'success' && (steps.retain-bootstrap-result.outcome == 'success' || steps.preserve-bootstrap-result.outcome == 'success') }}
         env:
           BOOTSTRAP_EVIDENCE_DIR: ${{ steps.bootstrap-intent.outputs.evidence_dir }}
         run: |

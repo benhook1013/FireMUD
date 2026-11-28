@@ -6,6 +6,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
+import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -203,7 +204,31 @@ public final class AccountTenantCapacityClient
   @Override
   protected String configuredTarget(ServiceEndpointsProperties endpoints) {
     String target = endpoints.getAccountService();
-    return target == null || target.isBlank() ? null : target;
+    if (target == null || target.isBlank()) {
+      return null;
+    }
+    boolean resolverTarget = target.contains("://");
+    // Non-DNS resolvers own their socket addresses, including the port.
+    if (resolverTarget && !target.regionMatches(true, 0, "dns://", 0, 6)) {
+      return target;
+    }
+    String endpoint = resolverTarget ? target.substring(target.lastIndexOf('/') + 1) : target;
+    try {
+      URI address = URI.create("grpc://" + endpoint);
+      int port = address.getPort();
+      if (address.getHost() != null
+          && address.getRawUserInfo() == null
+          && address.getRawPath().isEmpty()
+          && address.getRawQuery() == null
+          && address.getRawFragment() == null
+          && port > 0
+          && port <= 65535) {
+        return target;
+      }
+    } catch (IllegalArgumentException ignored) {
+      // Treat a malformed address as an absent explicit target.
+    }
+    return null;
   }
 
   @Override

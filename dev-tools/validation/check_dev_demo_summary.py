@@ -130,15 +130,22 @@ BOOTSTRAP_TEMP_DIRECTORY_CLEANUP_SUCCESS = """if rm -rf "${BOOTSTRAP_SECRET_DIR}
     return 0"""
 BOOTSTRAP_TEMP_DIRECTORY_CLEANUP_FAILURE = """echo "::error::Failed to remove dev-demo bootstrap credential files" >&2
   return 1"""
-BOOTSTRAP_RESULT_CAPTURE = """kubectl -n "${PREVIEW_NAMESPACE}" logs dev-demo-bootstrap >"${BOOTSTRAP_POD_LOG}"
-  python3 ./dev-tools/hosted/dev-demo/write-bootstrap-result.py \\
-    "$BOOTSTRAP_EVIDENCE_DIR" "$BOOTSTRAP_ACCOUNT_ID_FILE" "$BOOTSTRAP_POD_LOG"
-  echo "result_ready=true" >> "$GITHUB_OUTPUT" """
-BOOTSTRAP_REQUIRED_RESOURCE_CLEANUP = """if ! cleanup_bootstrap_pod_and_script; then
+BOOTSTRAP_RESULT_CAPTURE = r"""if [[ "$log_read" != true ]] || ! verify_completed_bootstrap_pod; then
+  echo "::error::Unable to read the exact completed dev-demo bootstrap Pod logs; retaining the Pod for owner readback" >&2
+  exit 1
+fi
+python3 ./dev-tools/hosted/dev-demo/write-bootstrap-result.py \
+  "$BOOTSTRAP_EVIDENCE_DIR" "$BOOTSTRAP_ACCOUNT_ID_FILE" "$BOOTSTRAP_POD_LOG"
+{
+  echo "bootstrap_pod_uid=$pod_uid"
+  echo "result_ready=true"
+} >> "$GITHUB_OUTPUT" """
+BOOTSTRAP_REQUIRED_RESOURCE_CLEANUP = """if ! cleanup_bootstrap_script; then
   status=1
 fi"""
 BOOTSTRAP_MANIFEST_HEREDOC_OPENER = (
-    "cat <<'EOF' | kubectl -n \"${PREVIEW_NAMESPACE}\" apply -f -\n"
+    'pod_json="$(cat <<EOF | kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=20s '
+    "create -f - -o json\n"
 )
 
 
@@ -665,6 +672,15 @@ def _validate_bootstrap_temp_directory_cleanup(bootstrap_lines: list[str]) -> No
 
 def _validate_bootstrap_pod_spec(bootstrap_manifest: str) -> None:
     bootstrap_pod = _extract_bootstrap_pod(bootstrap_manifest)
+    metadata = bootstrap_pod.get("metadata")
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("name") != "dev-demo-bootstrap"
+        or metadata.get("annotations") != {
+            "firemud.dev/bootstrap-request-id": "${BOOTSTRAP_REQUEST_ID}",
+        }
+    ):
+        raise AssertionError("dev-demo bootstrap Pod must bind the original attempt identity")
     pod_spec = bootstrap_pod.get("spec")
     if not isinstance(pod_spec, dict):
         raise AssertionError("dev-demo bootstrap pod must define spec as a mapping")
@@ -882,12 +898,22 @@ def _validate_bootstrap_manifest(bootstrap_manifest: str) -> None:
             "dev-demo bootstrap temp directory removal failure must return failure"
         )
     result_capture = normalize_nonempty_lines(BOOTSTRAP_RESULT_CAPTURE)
-    if result_capture not in normalized_lines:
+    log_read = (
+        'kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=10s logs '
+        'dev-demo-bootstrap >"$BOOTSTRAP_POD_LOG"'
+    )
+    if (
+        result_capture not in normalized_lines
+        or log_read not in normalized
+        or "for attempt in 1 2 3; do if ! verify_completed_bootstrap_pod; then" not in normalized
+    ):
         raise AssertionError(
             "dev-demo bootstrap must capture the exact result for retention"
         )
     if normalize_nonempty_lines(BOOTSTRAP_REQUIRED_RESOURCE_CLEANUP) not in normalized_lines:
         raise AssertionError("dev-demo bootstrap must report unconfirmed resource cleanup")
+    if re.search(r"\bdelete\s+(?:--[^\s]+\s+)*(?:pod(?:/|\s)|pods(?:/|\s))", normalized):
+        raise AssertionError("dev-demo bootstrap must keep the original Pod until result retention")
 
     player_bootstrap_requests = list(
         PLAYER_BOOTSTRAP_REQUEST_CALL.finditer(bootstrap_manifest)

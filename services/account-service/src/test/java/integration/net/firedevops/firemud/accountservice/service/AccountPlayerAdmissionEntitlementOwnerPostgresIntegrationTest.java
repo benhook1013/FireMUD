@@ -411,7 +411,9 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             })
         .when(f.capacityAccounts)
         .findByAccountUuidForUpdate(f.account.getAccountUuid());
-    f.dataSource.getConnectionProperties().setProperty("socketTimeout", "8");
+    java.util.Objects.requireNonNull(
+            f.dataSource.getConnectionProperties(), "fixture connection properties")
+        .setProperty("socketTimeout", "8");
     var executor = Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon().factory());
     var first = executor.submit(() -> requireQuotaDenial(f, request));
     var second = executor.submit(() -> requireQuotaDenial(f, request));
@@ -626,6 +628,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     UUID reservationId = null;
     UUID claimOwner = null;
     long claimFence = 0;
+    Instant claimExpiry = null;
     var recovery =
         new AccountTenantCapacityRecoveryWorker(
             f.capacityOwner,
@@ -656,15 +659,23 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
       next = freshRearmRequest(f, entitlementRequest, prior);
       assertThat(next.evidence().evaluationIdentity())
           .isNotEqualTo(prior.evidence().evaluationIdentity());
+      // Advance the same recovery worker's claim after evaluation capture.
+      awaitDatabaseExpiry(f.dsl, f.clock.instant().plusSeconds(3));
+      recovery.reconcile(
+          prior, AccountTenantCapacityRecoveryWorker.NoCommitAction.RETAIN_FOR_REARM);
       var claim =
           f.dsl.fetchSingle(
-              "SELECT recovery_owner, recovery_claim_fence FROM account_tenant_capacity_reservations");
+              "SELECT recovery_owner, recovery_claim_fence, recovery_claim_expires_at FROM account_tenant_capacity_reservations");
       claimOwner = claim.get("recovery_owner", UUID.class);
       claimFence = claim.get("recovery_claim_fence", Long.class);
+      claimExpiry =
+          claim.get("recovery_claim_expires_at", java.time.OffsetDateTime.class).toInstant();
+      assertThat(claimExpiry).isAfter(next.evidence().expiresAt());
     }
     var attempt = next;
     var recoveryOwner = claimOwner;
     var recoveryFence = claimFence;
+    var recoveryExpiry = claimExpiry;
     var original = capacityRows(f.dsl);
     var beforeCommitReached = new AtomicBoolean();
     f.onCapacitySourceRead.set(() ->
@@ -684,9 +695,12 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                 assertThat(f.dsl.fetchCount(DSL.table("account_tenant_capacity_attempt_history")))
                     .isEqualTo(rearm ? 1 : 0);
                 assertThat(databaseNow(f.dsl)).isBefore(attempt.evidence().expiresAt());
-                // Poll independently of the transaction-bound connection's JDBC statement budget.
-                awaitDatabaseExpiry(
-                    DSL.using(f.dataSource, SQLDialect.POSTGRES), attempt.evidence().expiresAt());
+                // Use a separate connection past the transaction's JDBC statement budget.
+                var outsideTransaction = DSL.using(f.dataSource, SQLDialect.POSTGRES);
+                awaitDatabaseExpiry(outsideTransaction, attempt.evidence().expiresAt());
+                if (rearm) {
+                  assertThat(databaseNow(outsideTransaction)).isBefore(recoveryExpiry);
+                }
                 beforeCommitReached.set(true);
               }
             }));

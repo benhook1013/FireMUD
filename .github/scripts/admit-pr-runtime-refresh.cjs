@@ -90,7 +90,7 @@ module.exports = async function admitPrRuntimeRefresh({
         pull.head?.repo?.full_name !== fullName || pull.base?.repo?.full_name !== fullName ||
         pull.head?.sha !== input.head_sha || pull.base?.ref !== input.base_ref ||
         (pull.mergeable !== true && pull.mergeable !== null) ||
-        typeof pull.mergeable_state !== 'string' ||
+        (typeof pull.mergeable_state !== 'string' && !(pull.mergeable === null && pull.mergeable_state === null)) ||
         ['dirty', 'conflicting'].includes(pull.mergeable_state)) return false;
 
     let refResponse;

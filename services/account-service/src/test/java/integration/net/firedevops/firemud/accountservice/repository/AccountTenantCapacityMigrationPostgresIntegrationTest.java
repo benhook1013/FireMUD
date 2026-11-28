@@ -1268,7 +1268,14 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
             current.requestId(),
             AccountTenantCreatorBootstrapIntegrationFixture.completion(current));
       });
-      var retained = freshAcceptedAttempt();
+      Instant retainedExpiry =
+          dsl.fetchSingle("SELECT clock_timestamp() AS observed")
+              .get("observed", java.time.OffsetDateTime.class)
+              .toInstant()
+              .minusSeconds(5);
+      var retained =
+          acceptedAttempt(
+              retainedExpiry.minusSeconds(60), retainedExpiry, retainedExpiry.minusSeconds(1));
       transaction.executeWithoutResult(
           status -> insertAcceptedCapacityAttempt(dsl, tenantId, retained, 0, 1));
       var oldReservations = reservationRows(dsl, tenantId);
@@ -1321,6 +1328,12 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(originRows(dsl, tenantId)).hasSize(2);
       assertTenantCapacityInventoryMatches(dsl, tenantId);
 
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT clock_timestamp() > ?::timestamptz AS expired",
+                      AccountTenantCapacityRepository.at(retainedExpiry))
+                  .get("expired", Boolean.class))
+          .isTrue();
       String recoverEvaluation =
           "UPDATE account_tenant_capacity_reservations SET evaluation_identity = ? "
               + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?";
