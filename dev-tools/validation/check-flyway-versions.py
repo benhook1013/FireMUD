@@ -69,6 +69,11 @@ RUNTIME_DEPENDENCY_CALL_RE = re.compile(
     rf'(?<![\w$])(?:{RUNTIME_CONFIGURATIONS}|"{RUNTIME_CONFIGURATIONS}")\s*\(\s*'
     rf'|\b(?:dependencies\.)?add\s*\(\s*"{RUNTIME_CONFIGURATIONS}"\s*,\s*'
 )
+GRADLE_DEPENDENCY_TOKENS_RE = re.compile(
+    r"(?P<block>\bdependencies\s*\{)|(?P<qualified_add>\bdependencies\s*\.\s*add\s*\()"
+    r"|(?P<bare_add>(?<![\w$.])add\s*\()|[{}]"
+)
+GRADLE_ADD_LITERAL_CONFIGURATION_RE = re.compile(r'\s*"[\w.-]+"\s*,')
 RUNTIME_PROJECT_ARGUMENT_RE = re.compile(
     r'(?:project\.)?project\s*\(\s*":([\w-]+)"\s*\)\s*\)'
 )
@@ -552,6 +557,24 @@ def kotlin_source(source: str, path: str) -> tuple[str, str, set[int]]:
     return "".join(arguments), "".join(code), literal_starts
 
 
+def unresolved_gradle_add_positions(source: str, code: str) -> Iterator[int]:
+    # Braces and call names in comments and strings have already been masked.
+    depth = 0
+    dependency_blocks = set()
+    for token in GRADLE_DEPENDENCY_TOKENS_RE.finditer(code):
+        if token.lastgroup == "block":
+            depth += 1
+            dependency_blocks.add(depth)
+        elif token.group() == "{":
+            depth += 1
+        elif token.group() == "}":
+            dependency_blocks.discard(depth)
+            depth -= 1
+        elif token.lastgroup == "qualified_add" or dependency_blocks:
+            if not GRADLE_ADD_LITERAL_CONFIGURATION_RE.match(source, token.end()):
+                yield token.start()
+
+
 def runtime_project_dependencies(
     snapshot: Snapshot, recovery_issues: list[str] | None = None,
 ) -> dict[str, set[str]]:
@@ -581,6 +604,11 @@ def runtime_project_dependencies(
 
     def collect(path: str, visited: set[str], dependencies: set[str], qualifying_recovery: bool) -> None:
         source, code, literal_starts = kotlin_source(snapshot[path].decode(), path)
+        if qualifying_recovery and recovery_issues is not None:
+            for position in unresolved_gradle_add_positions(source, code):
+                line = source.count("\n", 0, position) + 1
+                recovery_issues.append(f"{path}:{line}: cannot resolve Recovery production runtime dependency "
+                                       "configuration in Gradle add; use a literal configuration name")
         for call in RUNTIME_DEPENDENCY_CALL_RE.finditer(source):
             if code[call.start()].isspace() and call.start() not in literal_starts:
                 continue
@@ -625,11 +653,15 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
             continue
         resource_root = f"services/{project}/src/main/resources"
         base_paths = packaged_base_yaml_paths(resource_root)
-        profiles = re.compile(rf"{re.escape(resource_root)}/(?:config/)?application-(?P<profile>[^/]+)\.ya?ml")
+        profiles = packaged_profile_yaml_pattern(resource_root)
         profile_paths = sorted(
             (path for path in snapshot if profiles.fullmatch(path)),
-            key=lambda path: ("/config/" in path, path.endswith(".yml"), path),
+            key=lambda path: (path.startswith(resource_root + "/config/"), path.endswith(".yml"), path),
         )
+        non_yaml = packaged_non_yaml_pattern(resource_root)
+        for path in snapshot:
+            if non_yaml.fullmatch(path):
+                raise ValueError(f"{path}: cannot resolve packaged Saga Flyway settings outside YAML")
         saga_by_profile: dict[str, bool] = {}
         enabled_by_profile: dict[str, bool] = {}
         for path in [*base_paths, *profile_paths]:
@@ -639,6 +671,9 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                 if configuration is None:
                     raise ValueError(f"{path}: packaged Spring configuration must be a mapping")
                 properties, ambiguous = configuration
+                if any(name == "spring.config.import" or name.startswith(("spring.config.import.", "spring.config.import["))
+                       for name in properties):
+                    raise ValueError(f"{path}: cannot resolve imported packaged Saga Flyway settings")
                 conditional = any(property_name.startswith("spring.config.activate.")
                                   for property_name in properties)
                 if enable_property in properties:
@@ -658,7 +693,9 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                     locations = []
                 if isinstance(locations, str):
                     locations = [location.strip(JAVA_TRIM_CHARACTERS) for location in locations.split(",")]
-                if not isinstance(locations, list) or not all(isinstance(location, str) for location in locations):
+                if not isinstance(locations, list) or not all(
+                    isinstance(location, str) and "${" not in location for location in locations
+                ):
                     raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
                 # The default migration root also exposes its nested Saga resources.
                 loads_saga = any(location.startswith("classpath:") and
@@ -668,9 +705,26 @@ def saga_adopters(snapshot: Snapshot, runtime_dependencies: dict[str, set[str]])
                     # Without runtime profile selection, retain possible Saga history
                     # from conditional documents, and fold unconditional overrides in order.
                     saga_by_profile[profile] = loads_saga
-        if any(enabled_by_profile.get(profile, enabled_by_profile.get("", True))
-               and saga_by_profile.get(profile, saga_by_profile.get("", True))
-               for profile in {""} | saga_by_profile.keys() | enabled_by_profile.keys()):
+        base_enabled = enabled_by_profile.pop("", True)
+        base_saga = saga_by_profile.pop("", True)
+        overrides = {
+            (enabled_by_profile.get(profile), saga_by_profile.get(profile))
+            for profile in enabled_by_profile.keys() | saga_by_profile.keys()
+        }
+        # Each setting inherits independently. For any ordered active profile
+        # list, at most its last contributor to each setting affects the result.
+        # Check zero, one and two contributing profiles without enumerating lists.
+        overrides.add((None, None))
+        earlier_settings = {
+            (base_enabled if enabled is None else enabled, base_saga if saga is None else saga)
+            for enabled, saga in overrides
+        }
+        if any(
+            (enabled if later_enabled is None else later_enabled)
+            and (saga if later_saga is None else later_saga)
+            for enabled, saga in earlier_settings
+            for later_enabled, later_saga in overrides
+        ):
             adopters.add(project)
     return adopters
 
@@ -782,6 +836,14 @@ def packaged_base_yaml_paths(resource_root: str) -> list[str]:
             for extension in ("yaml", "yml")]
 
 
+def packaged_profile_yaml_pattern(resource_root: str) -> re.Pattern[str]:
+    return re.compile(rf"{re.escape(resource_root)}/(?:config/)?application-(?P<profile>[^/]+)\.ya?ml")
+
+
+def packaged_non_yaml_pattern(resource_root: str) -> re.Pattern[str]:
+    return re.compile(rf"{re.escape(resource_root)}/(?:config/)?application(?:-[^/]+)?\.(?:properties|xml)")
+
+
 def packaged_yaml_documents(
     snapshot: Snapshot, path: str,
 ) -> Iterator[tuple[dict[str, object], set[str]] | None]:
@@ -814,14 +876,11 @@ def recovery_flyway_config(
     resource_root = f"services/{project}/src/main/resources"
     # Properties and imported files can override the packaged YAML. This static
     # check qualifies only the configuration sources it can evaluate completely.
-    properties_pattern = re.compile(rf"{re.escape(resource_root)}/(?:config/)?application(?:-[^/]+)?\.properties")
-    if any(properties_pattern.fullmatch(path) for path in snapshot):
-        return None
-    xml_pattern = re.compile(rf"{re.escape(resource_root)}/(?:config/)?application(?:-[^/]+)?\.xml")
-    if any(xml_pattern.fullmatch(path) for path in snapshot):
+    non_yaml = packaged_non_yaml_pattern(resource_root)
+    if any(non_yaml.fullmatch(path) for path in snapshot):
         return None
     base_paths = packaged_base_yaml_paths(resource_root)
-    profile_pattern = re.compile(rf"{re.escape(resource_root)}/(?:config/)?application-[^/]+\.ya?ml")
+    profile_pattern = packaged_profile_yaml_pattern(resource_root)
     profile_paths = sorted(path for path in snapshot if profile_pattern.fullmatch(path))
     profile_selection = re.compile(r"^spring\.profiles\.(?:active|default|include)(?:\[0\])?$")
     effective_settings = {}
@@ -1293,6 +1352,57 @@ def run_self_test() -> None:
         isolated_history = {**history, root_saga_config: config}
         check("Disabled or explicitly separate Flyway does not adopt Saga history",
               {**isolated_history, local + "V2__new.sql": b"-- new"}, isolated_history, None)
+    split_local = local + "local/"
+    disabled_local_history = {
+        **history,
+        root_saga_config: b"spring.flyway.enabled: false\nspring.flyway.locations: classpath:db/migration/local\n",
+    }
+    disabled_local_history[split_local + "V1__init.sql"] = disabled_local_history.pop(local + "V1__init.sql")
+    enable_profile = root_saga_config.replace("application.yml", "application-enable.yml")
+    saga_profile = nested_saga_config.replace("application.yml", "application-shared.yaml")
+    enabled = b"spring.flyway.enabled: true\n"
+    saga_locations = b"spring.flyway.locations: classpath:db/migration/local,classpath:db/migration/saga\n"
+    split_profiles = {**disabled_local_history, enable_profile: enabled, saga_profile: saga_locations}
+    low_migration = {split_local + "V2__new.sql": b"-- new"}
+    for single_profile in (enable_profile, saga_profile):
+        single = {**disabled_local_history, single_profile: split_profiles[single_profile]}
+        check("either profile alone cannot enable Saga", {**single, **low_migration}, single, None)
+    check("both active profiles can enable Saga", {**split_profiles, **low_migration},
+          split_profiles, "frontier V1002")
+    check("combined-profile Saga still permits a forward migration",
+          {**split_profiles, split_local + "V1003__forward.sql": b"-- new"}, split_profiles, None)
+    conflicting_profiles = {
+        **split_profiles,
+        enable_profile: enabled + b"spring.flyway.locations: classpath:db/migration/local\n",
+        saga_profile: saga_locations + b"spring.flyway.enabled: false\n",
+    }
+    check("each profile replaces both settings in either order",
+          {**conflicting_profiles, **low_migration}, conflicting_profiles, None)
+    shadowed_enable = nested_saga_config.replace("application.yml", "application-enable.yaml")
+    shadowed = {**split_profiles, shadowed_enable: b"spring.flyway.enabled: false\n"}
+    check("config/ wins over a root file for the same active profile",
+          {**shadowed, **low_migration}, shadowed, None)
+    for path, config, error_text in (
+        (saga_profile, b"spring.flyway.locations: ${custom.locations}\n", "cannot resolve packaged Saga Flyway locations"),
+        (saga_profile, b"spring.config.import: optional:file:./overrides.yaml\n", "cannot resolve imported packaged Saga"),
+        (saga_profile.replace(".yaml", ".properties"), b"spring.flyway.enabled=true\n", "outside YAML"),
+    ):
+        try:
+            collect_issues({**split_profiles, path: config}, split_profiles)
+        except ValueError as error:
+            if path not in str(error) or error_text not in str(error):
+                raise
+        else:
+            raise AssertionError(f"{path}: opaque Saga settings must fail closed")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for relative_path, data in {**split_profiles, **low_migration}.items():
+            path = root / relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        check("filesystem snapshot combines root and config/ Saga profiles",
+              current_snapshot(root), split_profiles, "frontier V1002")
+
     check("duplicate-only without a base", history, None, None)
     check("new low local", {**history, local + "V2__new.sql": b"-- new"}, history, "frontier V1002")
     check("forward local", {**history, local + "V1003__new.sql": b"-- new"}, history, None)
@@ -1387,6 +1497,33 @@ def run_self_test() -> None:
         f"services/{RECOVERY_PROJECT}/build.gradle.kts":
             b'dependencies { implementation(project(":common-platform-core")) }',
     }, recovery_history, "Recovery runtime dependency contributes to its reserved migration location")
+    recovery_build_path = f"services/{RECOVERY_PROJECT}/build.gradle.kts"
+    dependency = b'project(":common-platform-core")'
+    for dynamic_add in (
+        b'val production = "runtimeOnly"\ndependencies { add(production, ' + dependency + b') }',
+        b'project.dependencies . add("runtime" + "Only", ' + dependency + b')',
+    ):
+        dynamic_wiring = {**foreign_resource, recovery_build_path: dynamic_add}
+        check("dynamic Gradle add in the working tree cannot qualify Recovery history",
+              dynamic_wiring, recovery_history, "configuration in Gradle add")
+        check("dynamic Gradle add in the receiving parent cannot qualify Recovery history",
+              recovery_history, dynamic_wiring, "configuration in Gradle add")
+    check("literal runtime Gradle add includes the reserved dependency location", {
+        **foreign_resource,
+        recovery_build_path: b'dependencies { add("runtimeOnly", ' + dependency + b') }',
+    }, recovery_history, "Recovery runtime dependency contributes to its reserved migration location")
+    check("literal test-only Gradle add stays outside the production dependency graph", {
+        **foreign_resource,
+        recovery_build_path: b'project.dependencies.add("testRuntimeOnly", ' + dependency + b')',
+    }, recovery_history, None)
+    check("unrelated or inactive add calls do not affect Recovery qualification", {
+        **foreign_resource,
+        recovery_build_path: (
+            b'val sample = """dependencies { add(runtime, project(":common-platform-core")) }"""\n'
+            b'val descriptions = buildList { add("description") }\n'
+            b'dependencies { /* add(runtime, project(":common-platform-core")) */ }\n'
+        ),
+    }, recovery_history, None)
     check("Recovery customizers cannot change the qualifying migration selection", {
         **recovery_history,
         f"{RECOVERY_MAIN_JAVA_ROOT}Override.java":
@@ -2816,6 +2953,9 @@ def run_self_test() -> None:
         (root / profile_path).write_bytes(profile_fixture[profile_path])
         if current_snapshot(root) != profile_fixture or not all(map(relevant_path, profile_fixture)):
             raise AssertionError("isolated recovery history is not selected for both snapshots")
+        (root / profile_path).write_bytes(b"spring.flyway.enabled: false\n")
+        check("filesystem config/ Recovery profile disables qualification",
+              current_snapshot(root), recovery_history, "historical effective migration no longer applied")
 
     # Exercise the actual composed convention wiring and exclude test-only dependencies.
     conventions = {

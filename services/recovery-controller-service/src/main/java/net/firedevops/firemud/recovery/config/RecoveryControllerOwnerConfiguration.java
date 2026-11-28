@@ -53,6 +53,12 @@ public class RecoveryControllerOwnerConfiguration {
     if (!configuration.isValidateOnMigrate()) {
       throw new FlywayException("Recovery Flyway must validate migrations before applying them");
     }
+    if (configuration.isMixed()) {
+      throw new FlywayException("Recovery Flyway must not use mixed migration mode");
+    }
+    if (!configuration.isExecuteInTransaction()) {
+      throw new FlywayException("Recovery Flyway must execute each migration in a transaction");
+    }
     if (configuration.isSkipExecutingMigrations()) {
       throw new FlywayException("Recovery Flyway must execute migrations before recording them");
     }

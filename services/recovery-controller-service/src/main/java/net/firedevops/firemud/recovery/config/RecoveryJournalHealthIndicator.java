@@ -410,7 +410,9 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                 AND ((c.conname = 'ck_release_outbox_pending_outcome'
                       AND pg_catalog.pg_get_expr(c.conbin, c.conrelid) =
                         '(((state)::text <> ''pending''::text) OR ((last_outcome_code IS NULL)'
-                        || ' AND (send_outcome_uncertain IS NOT TRUE)))')
+                        || ' AND (send_outcome_uncertain IS NOT TRUE)'
+                        || ' AND (readback_identity IS NULL) AND (readback_payload IS NULL)'
+                        || ' AND (readback_digest IS NULL)))')
                   OR (c.conname = 'ck_release_outbox_preparation_observation'
                       AND pg_catalog.pg_get_expr(c.conbin, c.conrelid) =
                         '(((preparation_observation_payload IS NULL)'
@@ -465,6 +467,13 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
               WHERE attrelid = 'recovery_control.initial_gameplay_release_attempt_rejection'::regclass
                 AND attname = 'preparation_refresh_after' AND NOT attisdropped AND attnotnull
                 AND NOT atthasdef AND atttypid = 'pg_catalog.timestamptz'::regtype AND atttypmod = -1)
+            AND (SELECT count(*) = 2
+              FROM pg_catalog.pg_attribute
+              WHERE attrelid IN (
+                'recovery_control.initial_gameplay_release_attempt_rejection'::regclass,
+                'recovery_control.initial_gameplay_release_attempt_closure'::regclass)
+                AND attname = 'attempt_ordinal' AND NOT attisdropped AND attnotnull
+                AND atttypid = 'pg_catalog.int4'::regtype AND atttypmod = -1)
             AND NOT EXISTS (
               SELECT outbox_id, attempt_id, attempt_ordinal, preparation_refresh_after
               FROM recovery_control.initial_gameplay_release_attempt_rejection WHERE FALSE)

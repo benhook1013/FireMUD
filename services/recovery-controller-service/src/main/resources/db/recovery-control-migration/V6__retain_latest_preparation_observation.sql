@@ -4,7 +4,9 @@ ALTER TABLE recovery_control.initial_gameplay_release_outbox
     ADD COLUMN preparation_observation_payload jsonb,
     ADD COLUMN preparation_observation_digest character(64),
     ADD CONSTRAINT ck_release_outbox_pending_outcome
-        CHECK (state <> 'pending' OR (last_outcome_code IS NULL AND send_outcome_uncertain IS NOT TRUE)),
+        CHECK (state <> 'pending' OR
+            (last_outcome_code IS NULL AND send_outcome_uncertain IS NOT TRUE
+                AND readback_identity IS NULL AND readback_payload IS NULL AND readback_digest IS NULL)),
     ADD CONSTRAINT ck_release_outbox_preparation_observation
         CHECK (
             (preparation_observation_payload IS NULL AND preparation_observation_digest IS NULL)

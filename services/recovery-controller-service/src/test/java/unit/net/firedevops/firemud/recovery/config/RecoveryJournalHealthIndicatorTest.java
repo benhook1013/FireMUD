@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -42,6 +44,29 @@ class RecoveryJournalHealthIndicatorTest {
   private static final long PROBE_WATCHDOG_SECONDS = 5;
   private static final Logger DRIVER_PROTOCOL_LOGGER =
       Logger.getLogger("org.postgresql.core.v3.QueryExecutorImpl");
+  private Level previousDriverProtocolLoggerLevel;
+
+  @BeforeEach
+  void setDriverProtocolLoggerBaseline() {
+    previousDriverProtocolLoggerLevel = DRIVER_PROTOCOL_LOGGER.getLevel();
+    DRIVER_PROTOCOL_LOGGER.setLevel(Level.INFO);
+  }
+
+  @AfterEach
+  void restoreDriverProtocolLoggerLevel() {
+    DRIVER_PROTOCOL_LOGGER.setLevel(previousDriverProtocolLoggerLevel);
+  }
+
+  @Test
+  void readinessSchemaGuardRequiresNonNullIntegerRejectionOrdinals() {
+    String check =
+        (String) ReflectionTestUtils.getField(RecoveryJournalHealthIndicator.class, "CHECK");
+
+    assertThat(check)
+        .contains("attname = 'attempt_ordinal'")
+        .contains("attnotnull")
+        .contains("atttypid = 'pg_catalog.int4'::regtype");
+  }
 
   @ParameterizedTest
   @CsvSource({"0,2000,false", "5000,2000,true", "750,750,false"})

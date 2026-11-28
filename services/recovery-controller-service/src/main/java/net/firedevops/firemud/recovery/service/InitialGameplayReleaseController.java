@@ -225,11 +225,8 @@ public final class InitialGameplayReleaseController {
     }
     EffectReadback readback = resolution.readback();
     Instant now = clock.instant();
-    if (resolution.observedAt().isBefore(readback.observedAt())
-        || resolution.observedAt().isAfter(now)
-        || readback.observedAt().isAfter(now)) {
-      throw new InitialGameplayReleaseConflictException(
-          "IDEMPOTENCY_CONFLICT: effect readback observation time changed");
+    if (readback.observedAt().isAfter(now)) {
+      throw new InitialGameplayReleaseConflictException("EFFECT_READBACK_OBSERVED_IN_FUTURE");
     }
     // The journal alone correlates the exact attempt and any retained finalization proof.
     return journal.recordEffectReadback(outbox, readback, now);

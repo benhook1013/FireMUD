@@ -12,14 +12,36 @@ import net.firedevops.firemud.recovery.service.DeniedInitialGameplayReleaseEvide
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseController;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEffectPort;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEvidenceProvider;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.springframework.beans.BeanWrapperImpl;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.util.ClassUtils;
 
+@Isolated("Tests packaged startup while isolating the native Hikari configuration JVM property")
 class RecoveryControllerPackagedWiringTest {
+  private static final String HIKARICP_CONFIGURATION_FILE = "hikaricp.configurationFile";
+  private String priorHikariConfigurationFile;
+
+  @BeforeEach
+  void clearAmbientHikariConfigurationFile() {
+    priorHikariConfigurationFile = System.getProperty(HIKARICP_CONFIGURATION_FILE);
+    System.clearProperty(HIKARICP_CONFIGURATION_FILE);
+  }
+
+  @AfterEach
+  void restoreAmbientHikariConfigurationFile() {
+    if (priorHikariConfigurationFile == null) {
+      System.clearProperty(HIKARICP_CONFIGURATION_FILE);
+    } else {
+      System.setProperty(HIKARICP_CONFIGURATION_FILE, priorHikariConfigurationFile);
+    }
+  }
+
   @Test
   void packagedApplicationDiscoversDeniedOwnerAndIsolatedJournalWithoutRedis() {
     var environment = new StandardEnvironment();

@@ -497,7 +497,7 @@ class InitialGameplayReleaseControllerTest {
       assertThat(controller.reconcileNextEffect(operationId)).isSameAs(refreshed);
     }
 
-    var order = inOrder(journal, port);
+    var order = inOrder(journal, codec, port);
     order
         .verify(journal)
         .claimEffect(
@@ -508,6 +508,7 @@ class InitialGameplayReleaseControllerTest {
     order.verify(port).apply(handoffEffect, handoffAttempt.get(), 1);
     order.verify(port).readback(handoffEffect, handoffAttempt.get(), 1);
     order.verify(journal).findHeldPreparationForRefresh(operationId);
+    order.verify(codec).requireEffectMatchesOperation(preparationEffect, operation);
     order.verify(port).readback(preparationEffect, preparationAttempt, 1);
     order.verify(journal).recordEffectReadback(preparation, readback, now);
     verifyNoMoreInteractions(port);
@@ -1251,7 +1252,7 @@ class InitialGameplayReleaseControllerTest {
     if (future) {
       assertThatThrownBy(() -> controller.reconcileNextEffect(scope.operationId()))
           .isInstanceOf(InitialGameplayReleaseConflictException.class)
-          .hasMessageContaining("observation time changed");
+          .hasMessage("EFFECT_READBACK_OBSERVED_IN_FUTURE");
       verify(journal, never()).recordEffectReadback(any(), any(), any());
     } else {
       when(journal.recordEffectReadback(outbox, readback, t2)).thenReturn(operation);

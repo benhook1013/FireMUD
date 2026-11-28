@@ -1003,6 +1003,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   @CsvSource({
     "locations, Recovery Flyway locations must contain only classpath:db/recovery-control-migration",
     "group, Recovery Flyway must commit each migration separately",
+    "mixed, Recovery Flyway must not use mixed migration mode",
+    "no-transaction, Recovery Flyway must execute each migration in a transaction",
     "datasource, Recovery Flyway must use the journal datasource",
     "validate, Recovery Flyway must validate migrations before applying them",
     "skip, Recovery Flyway must execute migrations before recording them",
@@ -1018,6 +1020,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
     dsl.execute("CREATE DATABASE " + database);
     try {
+      boolean alreadyMigrated = "mixed".equals(option) || "no-transaction".equals(option);
+      if (alreadyMigrated) {
+        journalFlyway(packagedUrl, null).migrate();
+      }
       assertThatThrownBy(
               () -> {
                 try (var ignored =
@@ -1036,7 +1042,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                 DSL.using(connection, SQLDialect.POSTGRES)
                     .fetchSingle("SELECT to_regnamespace('recovery_control') IS NULL")
                     .get(0, Boolean.class))
-            .isTrue();
+            .isEqualTo(!alreadyMigrated);
       }
     } finally {
       dsl.execute("DROP DATABASE " + database);
@@ -1051,6 +1057,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         switch (environment.getRequiredProperty("fixture.flyway.drift")) {
           case "locations" -> configuration.locations("classpath:unqualified-recovery-migrations");
           case "group" -> configuration.group(true);
+          case "mixed" -> configuration.mixed(true);
+          case "no-transaction" -> configuration.executeInTransaction(false);
           case "datasource" ->
               configuration.dataSource(
                   POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
@@ -1420,7 +1428,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   @ValueSource(
       strings = {
         "rejection_key",
+        "rejection_ordinal_type",
+        "closure_ordinal_type",
         "rejection_outbox_unique",
+        "pending_readback_shape",
         "local_no_send_key",
         "maintenance_lock",
         "finalized_at_default",
@@ -1453,6 +1464,29 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         packaged.execute(
             "ALTER TABLE recovery_control.initial_gameplay_release_attempt_rejection"
                 + " DROP CONSTRAINT initial_gameplay_release_attempt_rejection_pkey");
+      } else if ("rejection_ordinal_type".equals(drift)) {
+        packaged.execute(
+            """
+            ALTER TABLE recovery_control.initial_gameplay_release_attempt_rejection
+              DROP COLUMN attempt_ordinal,
+              ADD COLUMN attempt_ordinal text NOT NULL
+            """);
+      } else if ("closure_ordinal_type".equals(drift)) {
+        packaged.execute(
+            """
+            ALTER TABLE recovery_control.initial_gameplay_release_attempt_closure
+              DROP COLUMN attempt_ordinal,
+              ADD COLUMN attempt_ordinal text NOT NULL
+            """);
+      } else if ("pending_readback_shape".equals(drift)) {
+        packaged.execute(
+            """
+            ALTER TABLE recovery_control.initial_gameplay_release_outbox
+              DROP CONSTRAINT ck_release_outbox_pending_outcome,
+              ADD CONSTRAINT ck_release_outbox_pending_outcome
+                CHECK (state <> 'pending' OR
+                  (last_outcome_code IS NULL AND send_outcome_uncertain IS NOT TRUE))
+            """);
       } else if ("rejection_outbox_unique".equals(drift)) {
         packaged.execute(
             "ALTER TABLE recovery_control.initial_gameplay_release_attempt_rejection"
@@ -4252,28 +4286,54 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     UUID operationId = pending.effect().operationId();
     UUID effectId = pending.effect().effectId();
     UUID attemptId = UUID.randomUUID();
-    assertThat(
-            dsl.execute(
+    String table = "ALTER TABLE recovery_control.initial_gameplay_release_outbox";
+    String constraint = "ck_release_outbox_pending_outcome";
+    String definition =
+        dsl.fetchSingle(
                 """
-                UPDATE recovery_control.initial_gameplay_release_outbox
-                SET readback_identity = 'retained-pending-readback',
-                    readback_payload = '{}'::jsonb, readback_digest = ?
-                WHERE outbox_id = ?
+                SELECT pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE conrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
+                  AND conname = ?
                 """,
-                tupleCodec.digest(pending.effect()),
-                pending.outboxId()))
-        .isEqualTo(1);
-    String retained = storedOutbox(operationId, effectId);
-    assertThatThrownBy(
-            () -> journal.claimEffect(operationId, effectId, attemptId, () -> base.plusSeconds(4)))
-        .isInstanceOf(InitialGameplayReleaseConflictException.class)
-        .hasMessageContaining("retained pending effect has readback evidence");
-    assertThat(storedOutbox(operationId, effectId)).isEqualTo(retained);
+                constraint)
+            .get(0, String.class);
+    dsl.execute(table + " DROP CONSTRAINT " + constraint);
+    try {
+      assertThat(
+              dsl.execute(
+                  """
+                  UPDATE recovery_control.initial_gameplay_release_outbox
+                  SET readback_identity = 'retained-pending-readback',
+                      readback_payload = '{}'::jsonb, readback_digest = ?
+                  WHERE outbox_id = ?
+                  """,
+                  tupleCodec.digest(pending.effect()),
+                  pending.outboxId()))
+          .isEqualTo(1);
+      String retained = storedOutbox(operationId, effectId);
+      assertThatThrownBy(() ->
+              journal.claimEffect(operationId, effectId, attemptId, () -> base.plusSeconds(4)))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining("retained pending effect has readback evidence");
+      assertThat(storedOutbox(operationId, effectId)).isEqualTo(retained);
+    } finally {
+      dsl.execute(
+          """
+          UPDATE recovery_control.initial_gameplay_release_outbox
+          SET readback_identity = NULL, readback_payload = NULL, readback_digest = NULL
+          WHERE outbox_id = ?
+          """,
+          pending.outboxId());
+      dsl.execute(table + " ADD CONSTRAINT " + constraint + " " + definition);
+    }
   }
 
   @Test
   void acknowledgedReadbackReplayRequiresTheEffectKindsSuccessfulStateInBothReplayBranches() {
-    for (EffectKind effectKind : List.of(EffectKind.PREPARE_PLAYABLE_STATE_FENCED)) {
+    for (EffectKind effectKind :
+        List.of(
+            EffectKind.PREPARE_PLAYABLE_STATE_FENCED, EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF)) {
       for (boolean exactReplay : List.of(true, false)) {
         clearJournal();
         Instant base = Instant.parse("2026-09-01T00:00:00Z");
@@ -4332,7 +4392,13 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             .isInstanceOf(InitialGameplayReleaseConflictException.class)
             .hasMessageContaining("did not prove its exact durable outcome");
         assertThat(storedOutbox(operationId, effectId)).isEqualTo(corrupted);
-        assertThat(journal.find(operationId)).contains(acknowledged);
+        if (effectKind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED) {
+          assertThat(journal.find(operationId)).contains(acknowledged);
+        } else {
+          assertThatThrownBy(() -> journal.find(operationId))
+              .isInstanceOf(InitialGameplayReleaseConflictException.class)
+              .hasMessageContaining("did not prove its exact durable outcome");
+        }
       }
     }
   }
@@ -4611,6 +4677,67 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             scope.operationId(),
             tuple.verb().wireValue());
       }
+    }
+  }
+
+  @Test
+  void transitionReplayRequiresCurrentPhaseAtOrAfterItsRetainedResult() {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    for (TransitionVerb verb : List.of(TransitionVerb.CONTINUE_RECOVERY, TransitionVerb.RESUME)) {
+      clearJournal();
+      Scope scope = scope();
+      journal.create(scope, UUID.randomUUID());
+      InitialGameplayReleaseEvidence proof = evidence(scope);
+      Operation ready =
+          journal.bindVerifiedEvidence(
+              scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base);
+      if (verb == TransitionVerb.RESUME) {
+        journal.transition(
+            transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY), base.plusSeconds(1));
+      }
+      PublicTransitionTuple tuple = transitionTuple(ready, verb);
+      PublicTransitionResult result = journal.transition(tuple, base.plusSeconds(2));
+      Phase allowedPhase = verb.resultPhase();
+      Phase stalePhase = verb.expectedPhase();
+      assertThat(journal.findTransition(tuple)).contains(result);
+      assertThat(journal.transition(tuple, base.plusSeconds(3))).isEqualTo(result);
+
+      dsl.execute(
+          "UPDATE recovery_control.initial_gameplay_release_operation SET phase=? WHERE operation_id=?",
+          stalePhase.databaseValue(),
+          scope.operationId());
+      Operation stale = journal.find(scope.operationId()).orElseThrow();
+      Object retainedTransition =
+          dsl.fetchValue(
+              "SELECT tuple_digest || ':' || tuple_payload::text || ':' || expected_phase || ':' || result_phase "
+                  + "FROM recovery_control.initial_gameplay_release_transition WHERE operation_id=? AND verb=?",
+              scope.operationId(),
+              verb.wireValue());
+      assertThat(retainedTransition).isNotNull();
+
+      assertThatThrownBy(() -> journal.findTransition(tuple))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining(
+              "current operation phase predates retained public transition receipt");
+      assertThatThrownBy(() -> journal.transition(tuple, base.plusSeconds(4)))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining(
+              "current operation phase predates retained public transition receipt");
+      assertThat(journal.find(scope.operationId())).contains(stale);
+      assertThat(
+              dsl.fetchValue(
+                  "SELECT tuple_digest || ':' || tuple_payload::text || ':' || expected_phase || ':' || result_phase "
+                      + "FROM recovery_control.initial_gameplay_release_transition WHERE operation_id=? AND verb=?",
+                  scope.operationId(),
+                  verb.wireValue()))
+          .isEqualTo(retainedTransition);
+
+      dsl.execute(
+          "UPDATE recovery_control.initial_gameplay_release_operation SET phase=? WHERE operation_id=?",
+          allowedPhase.databaseValue(),
+          scope.operationId());
+      assertThat(journal.findTransition(tuple)).contains(result);
+      assertThat(journal.transition(tuple, base.plusSeconds(5))).isEqualTo(result);
     }
   }
 
@@ -5456,6 +5583,45 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @Test
+  void reconciliationRejectsAcknowledgedPreparationBeforeReleaseInSameSnapshot() {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    OutboxEntry preparation = authorizedPending(journal, base);
+    UUID operationId = preparation.effect().operationId();
+    OutboxEntry dispatched =
+        journal.claimEffect(
+            operationId,
+            preparation.effect().effectId(),
+            UUID.randomUUID(),
+            () -> base.plusSeconds(1));
+    EffectReadback prepared =
+        readbackFor(
+            dispatched,
+            dispatched.lastAttemptId(),
+            EffectReadbackState.PREPARED_FENCED,
+            "prepared-before-release",
+            base.plusSeconds(2));
+    assertThat(journal.recordEffectReadback(dispatched, prepared, prepared.observedAt()).phase())
+        .isEqualTo(Phase.RELEASING);
+    String acknowledgedPreparation = storedOutbox(operationId, preparation.effect().effectId());
+    OutboxEntry pendingHandoff = journal.findNextEffect(operationId).orElseThrow();
+    String handoff = storedOutbox(operationId, pendingHandoff.effect().effectId());
+
+    dsl.execute(
+        "UPDATE recovery_control.initial_gameplay_release_operation SET phase=? WHERE operation_id=?",
+        Phase.RESUME_AUTHORIZED.databaseValue(),
+        operationId);
+    Operation retained = journal.find(operationId).orElseThrow();
+
+    assertThatThrownBy(() -> journal.findNextEffect(operationId))
+        .isInstanceOf(InitialGameplayReleaseConflictException.class)
+        .hasMessageContaining("authorized resume has an acknowledged preparation before release");
+    assertThat(journal.find(operationId)).contains(retained);
+    assertThat(storedOutbox(operationId, preparation.effect().effectId()))
+        .isEqualTo(acknowledgedPreparation);
+    assertThat(storedOutbox(operationId, pendingHandoff.effect().effectId())).isEqualTo(handoff);
+  }
+
+  @Test
   void reconciliationRefusesMissingHandoffAfterPreparationReceipt() {
     Instant base = Instant.parse("2026-09-01T00:00:00Z");
     var dispatch = authorizedDispatch(base);
@@ -6148,9 +6314,27 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(
-      strings = {"backward-clock", "legacy-floor", "closure-only", "rejection-after-closure"})
-  void handoffRetryRefreshesPreparationAcrossDefinitiveOutcomes(String scenario) {
+  @CsvSource({
+    "backward-clock,on",
+    "backward-clock,off",
+    "legacy-floor,on",
+    "closure-only,on",
+    "rejection-after-closure,on"
+  })
+  void handoffRetryRefreshesPreparationAcrossDefinitiveOutcomes(
+      String scenario, String standardStrings) {
+    dsl.execute(
+        "off".equals(standardStrings)
+            ? "SET standard_conforming_strings = off"
+            : "SET standard_conforming_strings = on");
+    try {
+      assertHandoffRetryRefreshesPreparation(scenario);
+    } finally {
+      dsl.execute("RESET standard_conforming_strings");
+    }
+  }
+
+  private void assertHandoffRetryRefreshesPreparation(String scenario) {
     Instant base = Instant.parse("2026-09-01T00:00:00Z");
     OutboxEntry preparation = authorizedDispatch(base);
     UUID operationId = preparation.effect().operationId();
@@ -6160,7 +6344,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             preparation.lastAttemptId(),
             EffectReadbackState.PREPARED_FENCED,
             "preparation-before-handoff",
-            base.plusSeconds(5));
+            base.plusSeconds(5).plusNanos(123_456_789));
     journal.recordEffectReadback(preparation, originalPreparation, base.plusSeconds(6));
     var pending = journal.findNextEffect(operationId).orElseThrow();
     UUID handoffId = pending.effect().effectId();
@@ -6225,20 +6409,41 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     assertThat(held.outboxId()).isEqualTo(preparation.outboxId());
     assertThat(held.state()).isEqualTo(EffectOutboxState.AMBIGUOUS);
 
+    boolean invalidRetainedFloor = "legacy-floor".equals(scenario);
+    String retainedHandoff = storedOutbox(operationId, handoffId);
     var stale =
         readbackFor(
             preparation,
             preparation.lastAttemptId(),
             EffectReadbackState.PREPARED_FENCED,
-            "same-floor-preparation",
-            floor);
+            "stale-preparation",
+            invalidRetainedFloor ? base.plusSeconds(6) : floor);
     journal.recordEffectReadback(preparation, stale, base.plusSeconds(11));
     assertThat(journal.findNextEffect(operationId)).contains(held);
     assertThatThrownBy(() ->
             journal.claimEffect(
                 operationId, handoffId, UUID.randomUUID(), () -> base.plusSeconds(12)))
         .isInstanceOf(InitialGameplayReleaseConflictException.class)
-        .hasMessageContaining("preparation acknowledgement is unavailable");
+        .hasMessageContaining(
+            invalidRetainedFloor
+                ? "refresh floor predates its dispatch"
+                : "preparation acknowledgement is unavailable");
+    if (invalidRetainedFloor) {
+      assertThat(storedOutbox(operationId, handoffId)).isEqualTo(retainedHandoff);
+      assertThat(
+              dsl.fetchSingle(
+                      """
+                      SELECT preparation_refresh_after
+                      FROM recovery_control.initial_gameplay_release_attempt_rejection
+                      WHERE outbox_id = ? AND attempt_id = ?
+                      """,
+                      original.outboxId(),
+                      original.lastAttemptId())
+                  .get(0, OffsetDateTime.class)
+                  .toInstant())
+          .isEqualTo(floor);
+      return;
+    }
 
     var fresh =
         readbackFor(
@@ -6918,7 +7123,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"pristine pending", "V1 outcome code", "V5 uncertain send"})
+  @ValueSource(
+      strings = {"pristine pending", "V1 outcome code", "V5 uncertain send", "V5 pending readback"})
   void v6PreservesPristinePendingAndRefusesContradictoryDispatchOutcome(String variant)
       throws Exception {
     String database = "legacy_pending_" + UUID.randomUUID().toString().replace("-", "");
@@ -6949,6 +7155,19 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                       V1_OUTBOX_ID))
               .isEqualTo(1);
         }
+        if ("V5 pending readback".equals(variant)) {
+          assertThat(
+                  legacyDsl.execute(
+                      """
+                      UPDATE recovery_control.initial_gameplay_release_outbox
+                      SET readback_identity = 'retained-pending-readback',
+                          readback_payload = '{}'::jsonb, readback_digest = ?
+                      WHERE outbox_id = ?
+                      """,
+                      DIGEST,
+                      V1_OUTBOX_ID))
+              .isEqualTo(1);
+        }
         String before = retainedOutboxRow(legacyDsl);
         Flyway upgrade = journalFlyway(legacyUrl, "6");
         if ("pristine pending".equals(variant)) {
@@ -6976,7 +7195,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                 legacyJournal.claimEffect(
                     V1_OPERATION_ID, V1_EFFECT_ID, UUID.randomUUID(), () -> base.plusSeconds(1)))
             .isInstanceOf(InitialGameplayReleaseConflictException.class)
-            .hasMessageContaining("retained pending effect has a dispatch outcome");
+            .hasMessageContaining(
+                "V5 pending readback".equals(variant)
+                    ? "retained pending effect has readback evidence"
+                    : "retained pending effect has a dispatch outcome");
         assertThat(retainedOutboxRow(legacyDsl)).isEqualTo(before);
       }
     } finally {
