@@ -27,7 +27,8 @@ Rules for triage:
 - Judge suggestions by real benefit against cost and risk. A finding being correct does not by itself make it Fix now.
 - Do not resolve a thread to hide unresolved work. Keep the original finding and decision when correcting a disposition.
 - Routed findings do not block this PR. The receiving owner decides on them independently, and routes arriving at this PR are dispositioned before it is ready. The Overseer, or the human, reviews the routed backlog at milestones so routes do not pile up unowned.
-- Track whether each round's findings are new or repeats of earlier ones. Repeated serious findings call for investigating their shared cause, not another round.
+- Track whether each round's findings are new or repeats of earlier ones.
+- Default to the smallest correct fix. When a finding lands in code an earlier review fix added, or in an area that drew findings in earlier rounds, fix the cause instead of adding another special case: simplify or delete within that area, and use the real tool rather than imitating it. A fix should not grow the code without a stated reason. Replacing a component or a cross-module change is a decision for the Overseer or the human, not part of a fix round.
 - Bot findings do not need routine public replies beyond the route or reject note above.
 
 ## Review Orchestration
