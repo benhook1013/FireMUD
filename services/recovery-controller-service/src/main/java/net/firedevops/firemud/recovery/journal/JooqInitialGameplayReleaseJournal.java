@@ -1334,10 +1334,6 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     }
     InitialGameplayReleaseEvidence evidence =
         evidenceJson == null ? null : tupleCodec.readEvidence(evidenceJson.data());
-    if (evidenceJson != null && evidence == null) {
-      throw new IllegalStateException(
-          "Persisted initial gameplay release evidence is inconsistent");
-    }
     if (evidence != null
         && (!evidence.evidenceIdentity().equals(record.get("evidence_identity", String.class))
             || !tupleCodec.digest(evidence).equals(record.get("evidence_digest", String.class)))) {

@@ -2804,7 +2804,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
 
     assertThatThrownBy(() -> journal.find(scope.operationId()))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("Persisted initial gameplay release evidence is inconsistent");
+        .hasMessageContaining(
+            "Persisted initial gameplay release evidence has a noncanonical shape");
   }
 
   @Test
@@ -3374,77 +3375,56 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @Test
-  void acknowledgedReadbackReplayRequiresTheEffectKindsSuccessfulStateInBothReplayBranches() {
-    for (EffectKind effectKind :
-        List.of(
-            EffectKind.PREPARE_PLAYABLE_STATE_FENCED, EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF)) {
-      for (boolean exactReplay : List.of(true, false)) {
-        clearJournal();
-        Instant base = Instant.parse("2026-09-01T00:00:00Z");
-        OutboxEntry dispatched = authorizedDispatch(effectKind, base);
-        UUID operationId = dispatched.effect().operationId();
-        UUID effectId = dispatched.effect().effectId();
-        Instant observedAt =
-            base.plusSeconds(effectKind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED ? 5 : 7);
-        EffectReadbackState wrongState =
-            effectKind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED
-                ? EffectReadbackState.OWNER_HANDOFF_APPLIED
-                : EffectReadbackState.PREPARED_FENCED;
-        EffectReadback wrongStateReadback =
+  void corruptedPreparationAcknowledgementRejectsExactReplayAndRefresh() {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    OutboxEntry dispatched = authorizedDispatch(base);
+    UUID operationId = dispatched.effect().operationId();
+    UUID effectId = dispatched.effect().effectId();
+    Instant observedAt = base.plusSeconds(5);
+    Operation acknowledged =
+        journal.recordEffectReadback(
+            dispatched,
             readbackFor(
                 dispatched,
                 dispatched.lastAttemptId(),
-                wrongState,
-                "wrong-effect-kind-state",
-                observedAt);
-        Operation acknowledged =
-            journal.recordEffectReadback(
-                dispatched,
-                readbackFor(
-                    dispatched,
-                    dispatched.lastAttemptId(),
-                    effectKind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED
-                        ? EffectReadbackState.PREPARED_FENCED
-                        : EffectReadbackState.OWNER_HANDOFF_APPLIED,
-                    "successful-readback",
-                    observedAt),
-                observedAt.plusSeconds(1));
-        assertThat(
-                dsl.execute(
-                    "UPDATE recovery_control.initial_gameplay_release_outbox "
-                        + "SET readback_identity=?, readback_payload=CAST(? AS jsonb), "
-                        + "readback_digest=? WHERE operation_id=? AND effect_id=?",
-                    wrongStateReadback.readbackIdentity(),
-                    tupleCodec.toJson(wrongStateReadback),
-                    tupleCodec.digest(wrongStateReadback),
-                    operationId,
-                    effectId))
-            .isEqualTo(1);
-        String corrupted = storedOutbox(operationId, effectId);
-        EffectReadback replay =
-            exactReplay
-                ? wrongStateReadback
-                : readbackFor(
-                    dispatched,
-                    dispatched.lastAttemptId(),
-                    wrongState,
-                    "wrong-effect-kind-state",
-                    observedAt.plusSeconds(2));
-
-        assertThatThrownBy(
-                () -> journal.recordEffectReadback(dispatched, replay, observedAt.plusSeconds(3)))
-            .isInstanceOf(InitialGameplayReleaseConflictException.class)
-            .hasMessageContaining("did not prove its exact durable outcome");
-        assertThat(storedOutbox(operationId, effectId)).isEqualTo(corrupted);
-        if (effectKind == EffectKind.PREPARE_PLAYABLE_STATE_FENCED) {
-          assertThat(journal.find(operationId)).contains(acknowledged);
-        } else {
-          assertThatThrownBy(() -> journal.find(operationId))
-              .isInstanceOf(InitialGameplayReleaseConflictException.class)
-              .hasMessageContaining("did not prove its exact durable outcome");
-        }
-      }
+                EffectReadbackState.PREPARED_FENCED,
+                "successful-readback",
+                observedAt),
+            observedAt.plusSeconds(1));
+    EffectReadback corruptedReceipt =
+        readbackFor(
+            dispatched,
+            dispatched.lastAttemptId(),
+            EffectReadbackState.OWNER_HANDOFF_APPLIED,
+            "wrong-effect-kind-state",
+            observedAt);
+    assertThat(
+            dsl.execute(
+                "UPDATE recovery_control.initial_gameplay_release_outbox "
+                    + "SET readback_identity=?, readback_payload=CAST(? AS jsonb), "
+                    + "readback_digest=? WHERE operation_id=? AND effect_id=?",
+                corruptedReceipt.readbackIdentity(),
+                tupleCodec.toJson(corruptedReceipt),
+                tupleCodec.digest(corruptedReceipt),
+                operationId,
+                effectId))
+        .isEqualTo(1);
+    String corrupted = storedOutbox(operationId, effectId);
+    EffectReadback freshPreparation =
+        readbackFor(
+            dispatched,
+            dispatched.lastAttemptId(),
+            EffectReadbackState.PREPARED_FENCED,
+            "fresh-preparation",
+            observedAt.plusSeconds(2));
+    for (EffectReadback replay : List.of(corruptedReceipt, freshPreparation)) {
+      assertThatThrownBy(
+              () -> journal.recordEffectReadback(dispatched, replay, observedAt.plusSeconds(3)))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining("did not prove its exact durable outcome");
+      assertThat(storedOutbox(operationId, effectId)).isEqualTo(corrupted);
     }
+    assertThat(journal.find(operationId)).contains(acknowledged);
   }
 
   @Test
@@ -3541,37 +3521,47 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @Test
-  void finalizedHandoffAcknowledgementSupportsExactAndLaterSameOutcomeReplay() {
-    for (boolean exactReplay : List.of(true, false)) {
-      clearJournal();
-      Instant base = Instant.parse("2026-09-01T00:00:00Z");
-      OutboxEntry dispatched = authorizedDispatch(EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF, base);
-      Instant observedAt = base.plusSeconds(7);
-      EffectReadback acknowledged =
+  void intactFinalizedHandoffRequiresSameOutcomeForExactAndLaterReplay() {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    OutboxEntry dispatched = authorizedDispatch(EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF, base);
+    UUID operationId = dispatched.effect().operationId();
+    UUID effectId = dispatched.effect().effectId();
+    Instant observedAt = base.plusSeconds(7);
+    EffectReadback receipt =
+        readbackFor(
+            dispatched,
+            dispatched.lastAttemptId(),
+            EffectReadbackState.OWNER_HANDOFF_APPLIED,
+            "successful-handoff-readback",
+            observedAt);
+    Operation finalized = journal.recordEffectReadback(dispatched, receipt, observedAt);
+    assertThat(finalized.phase()).isEqualTo(Phase.FINALIZED);
+    String retained = storedOutbox(operationId, effectId);
+    for (Instant replayAt : List.of(observedAt, observedAt.plusSeconds(2))) {
+      EffectReadback wrong =
           readbackFor(
               dispatched,
               dispatched.lastAttemptId(),
-              EffectReadbackState.OWNER_HANDOFF_APPLIED,
-              "successful-handoff-readback",
-              observedAt);
-      Operation finalized = journal.recordEffectReadback(dispatched, acknowledged, observedAt);
-      assertThat(finalized.phase()).isEqualTo(Phase.FINALIZED);
-      String retained =
-          storedOutbox(dispatched.effect().operationId(), dispatched.effect().effectId());
+              EffectReadbackState.PREPARED_FENCED,
+              receipt.readbackIdentity(),
+              replayAt);
+      assertThatThrownBy(
+              () -> journal.recordEffectReadback(dispatched, wrong, base.plusSeconds(10)))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining("effect readback changed after acknowledgement");
+      assertThat(storedOutbox(operationId, effectId)).isEqualTo(retained);
+
       EffectReadback replay =
-          exactReplay
-              ? acknowledged
-              : readbackFor(
-                  dispatched,
-                  dispatched.lastAttemptId(),
-                  EffectReadbackState.OWNER_HANDOFF_APPLIED,
-                  "successful-handoff-readback",
-                  observedAt.plusSeconds(2));
+          readbackFor(
+              dispatched,
+              dispatched.lastAttemptId(),
+              receipt.state(),
+              receipt.readbackIdentity(),
+              replayAt);
 
       assertThat(journal.recordEffectReadback(dispatched, replay, base.plusSeconds(10)))
           .isEqualTo(finalized);
-      assertThat(storedOutbox(dispatched.effect().operationId(), dispatched.effect().effectId()))
-          .isEqualTo(retained);
+      assertThat(storedOutbox(operationId, effectId)).isEqualTo(retained);
     }
   }
 
@@ -5501,9 +5491,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               EffectReadbackState.PROVEN_NO_EFFECT,
               "durable-handoff-closure",
               base.plusSeconds(9).plusNanos(900));
-      journal.recordEffectReadback(original, closure, closure.observedAt());
+      Instant closureRecordedAt = base.plusSeconds(9).plusMillis(500).plusNanos(900);
+      journal.recordEffectReadback(original, closure, closureRecordedAt);
       assertThat(storedClosure(original)).contains(tupleCodec.digest(closure));
-      floor = closure.observedAt().truncatedTo(ChronoUnit.MICROS);
+      floor = closureRecordedAt.truncatedTo(ChronoUnit.MICROS);
       if ("rejection-after-closure".equals(scenario)) {
         assertThat(
                 journal.recordRetryableEffectForDispatch(

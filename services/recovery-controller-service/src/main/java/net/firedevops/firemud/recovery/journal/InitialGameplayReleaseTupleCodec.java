@@ -156,82 +156,43 @@ public final class InitialGameplayReleaseTupleCodec {
     }
   }
 
-  public InitialGameplayReleaseModel.Scope readScope(String json) {
-    try {
-      return objectMapper.readValue(json, InitialGameplayReleaseModel.Scope.class);
-    } catch (JacksonException exception) {
-      throw new IllegalStateException(
-          "Unable to read persisted initial gameplay release scope", exception);
-    }
+  public Scope readScope(String json) {
+    return readCanonical(json, Scope.class, "initial gameplay release scope");
   }
 
   public InitialGameplayReleaseModel.PeerStorageBinding readPeerStorageBinding(String json) {
-    try {
-      return objectMapper.readValue(json, InitialGameplayReleaseModel.PeerStorageBinding.class);
-    } catch (JacksonException exception) {
-      throw new IllegalStateException("Unable to read persisted peer/storage binding", exception);
-    }
+    return readCanonical(
+        json, InitialGameplayReleaseModel.PeerStorageBinding.class, "peer/storage binding");
   }
 
   public InitialGameplayReleaseModel.InitialGameplayReleaseEvidence readEvidence(String json) {
-    try {
-      JsonNode persisted = objectMapper.readTree(json);
-      JsonNode persistedCapacity = persisted.path("issuerLayout").path("capacityVector");
-      requireCanonicalCapacityVectorKeys(persistedCapacity);
-      var evidence =
-          objectMapper.treeToValue(
-              persisted, InitialGameplayReleaseModel.InitialGameplayReleaseEvidence.class);
-      if (evidence != null
-          && !hasCanonicalJsonShape(persistedCapacity, evidence.issuerLayout().capacityVector())) {
-        throw new IllegalStateException(
-            "Persisted initial gameplay release evidence has a noncanonical shape");
-      }
-      return evidence;
-    } catch (JacksonException exception) {
-      throw new IllegalStateException(
-          "Unable to read persisted initial gameplay release evidence", exception);
-    }
-  }
-
-  private static void requireCanonicalCapacityVectorKeys(JsonNode capacityVector) {
-    if (!capacityVector.isObject()) return;
-    for (String key : capacityVector.propertyNames()) {
-      if (!(key.equals("0") || key.matches("[1-9][0-9]*"))) {
-        throw new IllegalStateException(
-            "Persisted initial gameplay release evidence has a noncanonical shape: "
-                + "capacity vector key is not a canonical decimal integer");
-      }
-      try {
-        Integer.parseInt(key);
-      } catch (NumberFormatException exception) {
-        throw new IllegalStateException(
-            "Persisted initial gameplay release evidence has a noncanonical shape: "
-                + "capacity vector key is outside the integer range",
-            exception);
-      }
-    }
+    return readCanonical(
+        json,
+        InitialGameplayReleaseModel.InitialGameplayReleaseEvidence.class,
+        "initial gameplay release evidence");
   }
 
   InitialGameplayReleaseModel.PublicTransitionTuple readPublicTransition(String json) {
+    return readCanonical(
+        json, InitialGameplayReleaseModel.PublicTransitionTuple.class, "public transition");
+  }
+
+  private <T> T readCanonical(String json, Class<T> type, String label) {
     try {
-      var tuple =
-          objectMapper.readValue(json, InitialGameplayReleaseModel.PublicTransitionTuple.class);
-      // JSONB may reorder object properties, but stored fields and JSON value types must be exact.
-      if (tuple == null || !hasCanonicalJsonShape(json, tuple)) {
-        throw new IllegalStateException("Persisted public transition has a noncanonical shape");
+      JsonNode persisted = objectMapper.readTree(json);
+      T value = objectMapper.treeToValue(persisted, type);
+      if (value == null || !hasCanonicalJsonShape(persisted, value)) {
+        throw new IllegalStateException("Persisted " + label + " has a noncanonical shape");
       }
-      return tuple;
+      return value;
     } catch (JacksonException exception) {
-      throw new IllegalStateException("Unable to read persisted public transition", exception);
+      throw new IllegalStateException("Unable to read persisted " + label, exception);
     }
   }
 
-  private boolean hasCanonicalJsonShape(String json, Object value) throws JacksonException {
-    return hasCanonicalJsonShape(objectMapper.readTree(json), value);
-  }
-
   private boolean hasCanonicalJsonShape(JsonNode persisted, Object value) {
-    return persisted.equals(objectMapper.valueToTree(value));
+    // JSONB does not preserve property order. Compare the writer's JSON value types and contents.
+    return persisted.equals(objectMapper.readTree(toJson(value)));
   }
 
   InitialGameplayReleaseModel.EffectReadback readEffectReadback(String json) {
@@ -257,18 +218,17 @@ public final class InitialGameplayReleaseTupleCodec {
     }
   }
 
-  public InitialGameplayReleaseModel.TypedEffect readEffect(String kind, String json) {
-    try {
-      if (InitialGameplayReleaseModel.EffectKind.PREPARE_PLAYABLE_STATE_FENCED
-          == InitialGameplayReleaseModel.EffectKind.fromDatabaseValue(kind)) {
-        return objectMapper.readValue(
-            json, InitialGameplayReleaseModel.PreparePlayableStateFencedEffect.class);
-      }
-      return objectMapper.readValue(
-          json, InitialGameplayReleaseModel.CommitOwnerAuthorizedHandoffEffect.class);
-    } catch (JacksonException exception) {
-      throw new IllegalStateException(
-          "Unable to read persisted initial gameplay release effect", exception);
+  public TypedEffect readEffect(String kind, String json) {
+    if (InitialGameplayReleaseModel.EffectKind.PREPARE_PLAYABLE_STATE_FENCED
+        == InitialGameplayReleaseModel.EffectKind.fromDatabaseValue(kind)) {
+      return readCanonical(
+          json,
+          InitialGameplayReleaseModel.PreparePlayableStateFencedEffect.class,
+          "initial gameplay release effect");
     }
+    return readCanonical(
+        json,
+        InitialGameplayReleaseModel.CommitOwnerAuthorizedHandoffEffect.class,
+        "initial gameplay release effect");
   }
 }

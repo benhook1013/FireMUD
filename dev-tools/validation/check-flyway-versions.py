@@ -63,7 +63,14 @@ def current_snapshot(repo_root: Path) -> Snapshot:
              *repo_root.glob("services/*/src/main/java/db/migration/**/*"),
              *repo_root.glob(RECOVERY_MIGRATION_ROOT + "**/*.sql"),
              *repo_root.glob("buildSrc/**/*.kt"), *repo_root.glob("buildSrc/**/*.kts")]
-    return {path.relative_to(repo_root).as_posix(): path.read_bytes() for path in paths if path.is_file()}
+    snapshot = {}
+    for path in paths:
+        name = path.relative_to(repo_root).as_posix()
+        if migration_project(name) == RECOVERY_PROJECT and path.is_symlink():
+            raise ValueError(f"Recovery migration must be a regular file: {name}")
+        if path.is_file():
+            snapshot[name] = path.read_bytes()
+    return snapshot
 
 
 def git(repo_root: Path, *args: str) -> bytes:
@@ -83,9 +90,18 @@ def parent_snapshot(repo_root: Path, base_ref: str) -> Snapshot:
         raise ValueError(f"immutable receiving parent commit is unavailable: {base_ref}; fetch that exact SHA") from error
     if commit.lower() != base_ref.lower():
         raise ValueError("--base-ref must identify a commit directly")
-    paths = git(repo_root, "ls-tree", "-r", "-z", "--name-only", commit, "services", "buildSrc")
-    names = paths.decode("utf-8", errors="surrogateescape").split("\0")
-    return {path: git(repo_root, "show", f"{commit}:{path}") for path in names if relevant_path(path)}
+    tree = git(repo_root, "ls-tree", "-r", "-z", commit, "services", "buildSrc")
+    snapshot = {}
+    for entry in tree.decode("utf-8", errors="surrogateescape").split("\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split("\t", 1)
+        if not relevant_path(path):
+            continue
+        if migration_project(path) == RECOVERY_PROJECT and metadata.split(" ", 1)[0] == "120000":
+            raise ValueError(f"Recovery migration must be a regular file: {path}")
+        snapshot[path] = git(repo_root, "show", f"{commit}:{path}")
+    return snapshot
 
 
 def discover_migration_files(snapshot: Snapshot) -> list[MigrationFile]:
@@ -352,6 +368,19 @@ def run_self_test() -> None:
             pass
         else:
             raise AssertionError("mutable base ref was accepted")
+        alias = root / (RECOVERY_MIGRATION_ROOT + "V4__alias.sql")
+        alias.symlink_to(Path(journal).name)
+        git(root, "add", "--", str(alias))
+        git(root, "-c", "user.name=Flyway fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "linked migration")
+        linked_base = git(root, "rev-parse", "HEAD").decode().strip()
+        for snapshot in (lambda: current_snapshot(root), lambda: parent_snapshot(root, linked_base)):
+            try:
+                snapshot()
+            except ValueError as error:
+                if "Recovery migration must be a regular file" not in str(error):
+                    raise
+            else:
+                raise AssertionError("Recovery migration symlink was accepted")
 
     with tempfile.TemporaryDirectory() as tmp:
         git(Path(tmp), "init", "-q")
