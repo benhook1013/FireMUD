@@ -66,6 +66,9 @@ public class RecoveryControllerOwnerConfiguration {
     if (configuration.isBaselineOnMigrate()) {
       throw new FlywayException("Recovery Flyway must not baseline on migrate");
     }
+    if (configuration.isSkipDefaultResolvers()) {
+      throw new FlywayException("Recovery Flyway requires the default migration resolvers");
+    }
     var javaMigrations = configuration.getJavaMigrations();
     if (javaMigrations != null && javaMigrations.length != 0) {
       throw new FlywayException("Recovery Flyway must not use Java migrations");

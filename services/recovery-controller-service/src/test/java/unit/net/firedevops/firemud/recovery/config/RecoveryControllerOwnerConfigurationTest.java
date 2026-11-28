@@ -166,6 +166,13 @@ class RecoveryControllerOwnerConfigurationTest {
   }
 
   @Test
+  void effectiveDisabledDefaultResolversCustomizerIsRejectedBeforeMigration() {
+    assertEffectiveFlywayOverrideRejected(
+        configuration -> configuration.skipDefaultResolvers(true),
+        "Recovery Flyway requires the default migration resolvers");
+  }
+
+  @Test
   void effectiveJavaMigrationCustomizerIsRejectedBeforeMigration() {
     assertEffectiveFlywayOverrideRejected(
         configuration -> configuration.javaMigrations(mock(JavaMigration.class)),

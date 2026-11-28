@@ -163,8 +163,9 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
     const docs = [{filename: "design/README.md"}];
     const diverged = await runPullRequest({entries: docs, scopeClassifier,
       response: {status: "diverged", merge_base_commit: {sha: otherCommit}}});
-    assertModuleScope(diverged, false, true, [], []);
-    assert.equal(diverged.postgres_runtime_proof_changed, "false");
+    assertModuleScope(diverged, true, false, ALL_MODULES, [...BOOTABLE_MODULES]);
+    assert.equal(diverged.postgres_runtime_proof_changed, "true",
+      "a diverged PR's old source path does not establish the merge checkout's scope");
     for (const changes of [
       {compareError: true},
       {eventHead: null, eventBase: base, expectCompare: false},

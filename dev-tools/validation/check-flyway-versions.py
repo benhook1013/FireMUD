@@ -162,7 +162,9 @@ SYMLINK_SNAPSHOT = b"\0recovery-migration-symlink\0"
 
 
 class RuntimeLiteralLoader(yaml.SafeLoader):
-    """Bound merge expansion and reject repeated keys authored in Recovery YAML."""
+    """Bound merge expansion and reject repeated authored keys."""
+
+    allow_multi_source_merges = False
 
     def __init__(self, stream: object) -> None:
         super().__init__(stream)
@@ -178,7 +180,7 @@ class RuntimeLiteralLoader(yaml.SafeLoader):
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
         if node in self._flattening_mappings:
             raise yaml.constructor.ConstructorError(
-                "while constructing a Recovery mapping", node.start_mark,
+                "while constructing a packaged Spring mapping", node.start_mark,
                 "recursive YAML merge aliases are unsupported", node.start_mark,
             )
         self._flattening_mappings.add(node)
@@ -213,27 +215,30 @@ class RuntimeLiteralLoader(yaml.SafeLoader):
         for key_node, source in node.value:
             if key_node.tag != "tag:yaml.org,2002:merge":
                 continue
-            if isinstance(source, yaml.SequenceNode):
-                if len(source.value) > 1:
-                    raise yaml.constructor.ConstructorError(
-                        "while constructing a Recovery mapping", node.start_mark,
-                        "multi-source YAML merges are unsupported in packaged Recovery YAML",
-                        key_node.start_mark,
-                    )
-                if not source.value:
-                    continue
-                source = source.value[0]
-            if isinstance(source, yaml.MappingNode):
-                self.flatten_mapping(source)
-                # Charge every copied entry, including defaults shadowed by a local key.
-                self._merge_entries += len(source.value)
+            sources = source.value if isinstance(source, yaml.SequenceNode) else (source,)
+            if len(sources) > 1 and not self.allow_multi_source_merges:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a packaged Spring mapping", node.start_mark,
+                    "multi-source YAML merges are unsupported in packaged Recovery YAML",
+                    key_node.start_mark,
+                )
+            for mapping in sources:
+                if not isinstance(mapping, yaml.MappingNode):
+                    continue  # SafeLoader reports invalid merge sources.
+                self.flatten_mapping(mapping)
+                # Charge every copy, even if another source or a local key shadows it.
+                self._merge_entries += len(mapping.value)
                 if self._merge_entries > RECOVERY_YAML_ENTRY_LIMIT:
                     raise yaml.constructor.ConstructorError(
-                        "while constructing a Recovery mapping", node.start_mark,
+                        "while constructing a packaged Spring mapping", node.start_mark,
                         f"packaged Spring YAML exceeds {RECOVERY_YAML_ENTRY_LIMIT} expanded entries per document",
                         key_node.start_mark,
                     )
         super().flatten_mapping(node)
+
+
+class SagaRuntimeLiteralLoader(RuntimeLiteralLoader):
+    allow_multi_source_merges = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -763,13 +768,17 @@ def saga_migrations_with_profiles(
     return selected
 
 
-def saga_classpath_prefix(location: str) -> str | None:
+def saga_classpath_prefix(location: str, config_path: str) -> str | None:
     # Flyway defaults to classpath and scans each selected directory recursively.
     # Only the prefix ignores case, and a nonempty ancestor must end at a slash.
     location = location.strip(JAVA_TRIM_CHARACTERS)
-    if not location:
+    explicit_classpath = CLASSPATH_PREFIX_RE.match(location)
+    if not location or (":" in location and explicit_classpath is None):
         return None
-    path = CLASSPATH_PREFIX_RE.sub("", location).removeprefix("/").removesuffix("/")
+    if any(marker in location for marker in ("{vendor}", "*", "?")):
+        raise ValueError(f"{config_path}: cannot resolve packaged Saga Flyway classpath location {location!r}")
+    path = location[explicit_classpath.end():] if explicit_classpath else location
+    path = path.removeprefix("/").removesuffix("/")
     return path + "/" if path else ""
 
 
@@ -800,7 +809,7 @@ def saga_migrations_by_adopter(
         for path in [*base_paths, *profile_paths]:
             profile_match = profiles.fullmatch(path)
             profile = profile_match.group("profile") if profile_match else ""
-            for configuration in packaged_yaml_documents(snapshot, path):
+            for configuration in packaged_yaml_documents(snapshot, path, loader=SagaRuntimeLiteralLoader):
                 if configuration is None:
                     raise ValueError(f"{path}: packaged Spring configuration must be a mapping")
                 properties, ambiguous = configuration
@@ -830,7 +839,7 @@ def saga_migrations_by_adopter(
                     )):
                         raise ValueError(f"{path}: cannot resolve packaged Saga Flyway locations")
                     prefixes = tuple(
-                        prefix for location in locations if (prefix := saga_classpath_prefix(location)) is not None
+                        prefix for location in locations if (prefix := saga_classpath_prefix(location, path)) is not None
                     )
                     selected_migrations = frozenset(
                         item for item, resource in shared_resources if resource.startswith(prefixes)
@@ -984,10 +993,10 @@ def packaged_non_yaml_pattern(resource_root: str) -> re.Pattern[str]:
 
 
 def packaged_yaml_documents(
-    snapshot: Snapshot, path: str,
+    snapshot: Snapshot, path: str, *, loader: type[RuntimeLiteralLoader] = RuntimeLiteralLoader,
 ) -> Iterator[tuple[dict[str, object], set[str]] | None]:
     try:
-        documents = list(yaml.load_all(snapshot.get(path, b""), Loader=RuntimeLiteralLoader))
+        documents = list(yaml.load_all(snapshot.get(path, b""), Loader=loader))
     except (yaml.YAMLError, RecursionError) as error:
         raise ValueError(f"{path}: invalid packaged Spring configuration: {error}") from error
     for document in documents:
@@ -1474,6 +1483,72 @@ def run_self_test() -> None:
 
     check("unchanged legacy history", history, history, None)
     root_saga_config = "services/example-service/src/main/resources/application.yml"
+    merged_metadata = (
+        b"first: &first {domain: example}\n"
+        b"second: &second {team: owners}\n"
+        b"metadata: {<<: [*first, *second]}\n"
+    )
+    merged_saga = {
+        **history,
+        root_saga_config: merged_metadata + history[root_saga_config],
+    }
+    check("ordinary Saga adopter metadata may merge several sources", merged_saga, history, None)
+    check("merged metadata does not lose the inherited Saga frontier",
+          {**merged_saga, local + "V2__new.sql": b"-- new"}, merged_saga, "frontier V1002")
+    merge_sources = (
+        b"first: &first {enabled: true}\n"
+        b"second: &second {enabled: false, locations: classpath:db/migration}\n"
+    )
+    configured_merge = merge_sources + b"spring: {flyway: {<<: [*first, *second]}}\n"
+    merged_locations = {**history, root_saga_config: configured_merge}
+    check("Saga merge sequence inherits the location and earlier source precedence",
+          {**merged_locations, local + "V2__new.sql": b"-- new"}, merged_locations, "frontier V1002")
+    explicit_disable = merge_sources + b"spring: {flyway: {<<: [*first, *second], enabled: false}}\n"
+    disabled_merge = {**history, root_saga_config: explicit_disable}
+    check("an explicit Saga setting overrides every merged source",
+          {**disabled_merge, local + "V2__new.sql": b"-- new"}, disabled_merge, None)
+    ambiguous_saga_merge = (
+        b"first: &first {locations: classpath:db/migration}\n"
+        b"second: &second {Locations: classpath:db/migration/local}\n"
+        b"spring: {flyway: {<<: [*first, *second]}}\n"
+    )
+    merge_defaults = ", ".join(f"field{index}: value" for index in range(64))
+    merge_sequence = ", ".join("*defaults" for _ in range(RECOVERY_YAML_ENTRY_LIMIT // 64 + 1))
+    excessive_saga_merge = (
+        f"defaults: &defaults {{{merge_defaults}}}\nmetadata: {{<<: [{merge_sequence}]}}\n".encode()
+        + history[root_saga_config]
+    )
+    for setup, expected in (
+        (ambiguous_saga_merge, "cannot resolve packaged Saga Flyway locations"),
+        (excessive_saga_merge, f"exceeds {RECOVERY_YAML_ENTRY_LIMIT} expanded entries per document"),
+    ):
+        try:
+            collect_issues({**history, root_saga_config: setup}, history)
+        except ValueError as error:
+            if root_saga_config not in str(error) or expected not in str(error):
+                raise
+        else:
+            raise AssertionError("an unresolved or excessive Saga merge was accepted")
+    for location in (
+        "classpath:db/migration/saga/{vendor}",
+        "ClAsSpAtH:/db/migration/{vendor}/",
+        "db/migration/saga/{vendor}",
+        "classpath:db/migration/*",
+        "CLASSPATH:db/**/saga",
+        "db/migration/sag?",
+    ):
+        dynamic_locations = {
+            **history, root_saga_config: f"spring.flyway.locations: '{location}'\n".encode(),
+        }
+        for candidate, parent in ((dynamic_locations, history), (history, dynamic_locations)):
+            try:
+                collect_issues(candidate, parent)
+            except ValueError as error:
+                expected = f"{root_saga_config}: cannot resolve packaged Saga Flyway classpath location {location!r}"
+                if str(error) != expected:
+                    raise
+            else:
+                raise AssertionError(f"unresolved Saga classpath location {location!r} was accepted")
     nested_saga_config = root_saga_config.replace("/application.yml", "/config/application.yml")
     nested_saga_history = {path: data for path, data in history.items() if path != root_saga_config}
     nested_saga_history[nested_saga_config] = history[root_saga_config]
@@ -1531,6 +1606,8 @@ def run_self_test() -> None:
         b"spring.flyway.locations: classpath:db/migration/sag\n",
         b"spring.flyway.locations: filesystem:db\n",
         b"spring.flyway.locations: filesystem:db/migration\n",
+        b"spring.flyway.locations: 'filesystem:db/migration/{vendor}'\n",
+        b"spring.flyway.locations: 'filesystem:db/migration/*'\n",
         b"spring.flyway.locations: CLASSPATH:DB/MIGRATION\n",
     ):
         isolated_history = {**history, root_saga_config: config}

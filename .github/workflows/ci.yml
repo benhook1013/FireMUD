@@ -126,9 +126,9 @@ jobs:
                 const mergeBase = comparison?.merge_base_commit?.sha;
                 const entries = comparison?.files;
                 const validPath = path => typeof path === "string" && path.length > 0;
-                if (comparison?.base_commit?.sha !== base || !validSha(mergeBase) || mergeBase === head ||
-                    !((comparison.status === "ahead" && mergeBase === base) ||
-                      (comparison.status === "diverged" && mergeBase !== base)) ||
+                // The head's paths can differ from the merge checkout when the base diverges.
+                if (comparison?.base_commit?.sha !== base || comparison.status !== "ahead" ||
+                    mergeBase !== base ||
                     !Array.isArray(entries) || entries.length !== eventPr.changed_files ||
                     !entries.every(entry => entry && validPath(entry.filename) &&
                       ["added", "removed", "modified", "renamed"].includes(entry.status) &&

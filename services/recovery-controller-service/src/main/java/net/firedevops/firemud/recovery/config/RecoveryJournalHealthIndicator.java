@@ -101,6 +101,21 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                       OR (a.attname = 'identity_digest'
                         AND a.atttypid = 'pg_catalog.bpchar'::regtype AND a.atttypmod = 68))
                   ORDER BY CASE a.attname WHEN 'outbox_id' THEN 0 ELSE 1 END))
+            AND EXISTS (
+              SELECT 1
+              FROM pg_catalog.pg_constraint c
+              JOIN pg_catalog.pg_attribute child ON child.attrelid = c.conrelid
+                AND child.attname = 'outbox_id' AND NOT child.attisdropped
+              JOIN pg_catalog.pg_attribute parent ON parent.attrelid = c.confrelid
+                AND parent.attname = 'outbox_id' AND NOT parent.attisdropped
+              WHERE c.conrelid = 'recovery_control.initial_gameplay_release_preparation_receipt'::regclass
+                AND c.confrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
+                AND c.conname = 'initial_gameplay_release_preparation_receipt_outbox_id_fkey'
+                AND c.contype = 'f' AND c.convalidated AND c.conenforced
+                AND NOT c.condeferrable AND NOT c.condeferred
+                -- V7 uses MATCH SIMPLE with NO ACTION for both parent changes.
+                AND c.confmatchtype = 's' AND c.confupdtype = 'a' AND c.confdeltype = 'a'
+                AND c.conkey = ARRAY[child.attnum] AND c.confkey = ARRAY[parent.attnum])
             AND NOT EXISTS (
               SELECT 1
               FROM pg_catalog.pg_index i
@@ -267,6 +282,15 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
               WHERE attrelid = 'recovery_control.initial_gameplay_release_transition'::regclass
                 AND attname = 'tuple_digest' AND NOT attisdropped AND attnotnull
                 AND atttypid = 'pg_catalog.bpchar'::regtype AND atttypmod = 68)
+            AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
+                AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull
+                AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = ''
+                -- These are the columns supplied explicitly by enqueueEffect.
+                AND a.attname NOT IN ('outbox_id', 'operation_id', 'effect_id', 'effect_kind',
+                  'operation_tuple_digest', 'payload_digest', 'payload', 'state', 'attempt_count',
+                  'created_at', 'updated_at'))
             AND EXISTS (
               SELECT 1 FROM pg_catalog.pg_attribute
               WHERE attrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
@@ -348,28 +372,6 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
               WHERE attrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
                 AND attname = 'send_outcome_uncertain' AND NOT attisdropped AND NOT attnotnull
                 AND NOT atthasdef AND atttypid = 'pg_catalog.bool'::regtype)
-            AND EXISTS (
-              SELECT 1
-              FROM pg_catalog.pg_constraint c
-              WHERE c.conrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
-                AND c.conname = 'ck_release_outbox_retry_provenance_shape'
-                AND c.contype = 'c' AND c.convalidated AND c.conenforced
-                AND pg_catalog.pg_get_expr(c.conbin, c.conrelid) =
-                  '((retry_provenance IS NULL) OR (((state)::text = ''retryable''::text)'
-                  || ' AND (retry_provenance = ANY (ARRAY[''local_no_send''::text,'
-                  || ' ''owner_rejected''::text, ''owner_closure''::text]))))'
-                )
-            AND EXISTS (
-              SELECT 1
-              FROM pg_catalog.pg_constraint c
-              WHERE c.conrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
-                AND c.conname = 'ck_release_outbox_non_pending_attempt'
-                AND c.contype = 'c' AND c.convalidated AND c.conenforced
-                AND pg_catalog.pg_get_expr(c.conbin, c.conrelid) =
-                  '(((state)::text = ''pending''::text) OR ((attempt_count > 0)'
-                  || ' AND (last_attempt_id IS NOT NULL)'
-                  || ' AND (last_attempt_id <> ''00000000-0000-0000-0000-000000000000''::uuid)'
-                  || ' AND (last_dispatched_at IS NOT NULL)))')
             AND (SELECT count(*) = 2
               FROM pg_catalog.pg_attribute
               WHERE attrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
@@ -378,15 +380,6 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                       AND attnotnull AND atttypid = 'pg_catalog.int4'::regtype)
                   OR (attname = 'last_attempt_id'
                       AND NOT attnotnull AND NOT atthasdef AND atttypid = 'pg_catalog.uuid'::regtype)))
-            AND EXISTS (
-              SELECT 1
-              FROM pg_catalog.pg_constraint c
-              WHERE c.conrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
-                AND c.conname = 'ck_release_outbox_pending_dispatch_timestamp'
-                AND c.contype = 'c' AND c.convalidated AND c.conenforced
-                AND pg_catalog.pg_get_expr(c.conbin, c.conrelid) =
-                  '(((state)::text <> ''pending''::text) OR ((attempt_count = 0)'
-                  || ' AND (last_attempt_id IS NULL) AND (last_dispatched_at IS NULL)))')
             AND (SELECT count(*) = 2
               FROM pg_catalog.pg_attribute
               WHERE attrelid = 'recovery_control.initial_gameplay_release_attempt_closure'::regclass
@@ -421,24 +414,58 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
                       AND atttypid = 'pg_catalog.jsonb'::regtype)
                   OR (attname = 'preparation_observation_digest'
                       AND atttypid = 'pg_catalog.bpchar'::regtype AND atttypmod = 68)))
-            AND (SELECT count(*) = 2
-              FROM pg_catalog.pg_constraint c
-              WHERE c.conrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
-                AND c.contype = 'c' AND c.convalidated AND c.conenforced
-                AND ((c.conname = 'ck_release_outbox_pending_outcome'
-                      AND pg_catalog.pg_get_expr(c.conbin, c.conrelid) =
-                        '(((state)::text <> ''pending''::text) OR ((last_outcome_code IS NULL)'
-                        || ' AND (send_outcome_uncertain IS NOT TRUE)'
-                        || ' AND (readback_identity IS NULL) AND (readback_payload IS NULL)'
-                        || ' AND (readback_digest IS NULL)))')
-                  OR (c.conname = 'ck_release_outbox_preparation_observation'
-                      AND pg_catalog.pg_get_expr(c.conbin, c.conrelid) =
-                        '(((preparation_observation_payload IS NULL)'
-                        || ' AND (preparation_observation_digest IS NULL))'
-                        || ' OR ((preparation_observation_payload IS NOT NULL)'
-                        || ' AND (preparation_observation_digest IS NOT NULL)'
-                        || ' AND ((effect_kind)::text = ''prepare_playable_state_fenced''::text)'
-                        || ' AND ((state)::text = ''acknowledged''::text)))')))
+            AND NOT EXISTS (
+              -- Enforced NOT VALID checks still constrain future inserts and updates.
+              SELECT 1
+              FROM (VALUES
+                ('initial_gameplay_release_outbox_attempt_count_check', '(attempt_count >= 0)'),
+                ('initial_gameplay_release_outbox_check',
+                  '(((readback_identity IS NULL) AND (readback_payload IS NULL)'
+                  || ' AND (readback_digest IS NULL)) OR ((readback_identity IS NOT NULL)'
+                  || ' AND (readback_payload IS NOT NULL) AND (readback_digest IS NOT NULL)))'),
+                ('initial_gameplay_release_outbox_check1',
+                  '(((state)::text = ''acknowledged''::text) = (acknowledged_at IS NOT NULL))'),
+                ('initial_gameplay_release_outbox_effect_kind_check',
+                  '((effect_kind)::text = ANY ((ARRAY[''prepare_playable_state_fenced''::character varying,'
+                  || ' ''commit_owner_authorized_handoff''::character varying])::text[]))'),
+                ('initial_gameplay_release_outbox_state_check',
+                  '((state)::text = ANY ((ARRAY[''pending''::character varying, ''dispatched''::character varying,'
+                  || ' ''retryable''::character varying, ''ambiguous''::character varying,'
+                  || ' ''acknowledged''::character varying])::text[]))'),
+                ('ck_release_outbox_non_pending_attempt',
+                  '(((state)::text = ''pending''::text) OR ((attempt_count > 0)'
+                  || ' AND (last_attempt_id IS NOT NULL)'
+                  || ' AND (last_attempt_id <> ''00000000-0000-0000-0000-000000000000''::uuid)'
+                  || ' AND (last_dispatched_at IS NOT NULL)))'),
+                ('ck_release_outbox_pending_dispatch_timestamp',
+                  '(((state)::text <> ''pending''::text) OR ((attempt_count = 0)'
+                  || ' AND (last_attempt_id IS NULL) AND (last_dispatched_at IS NULL)))'),
+                ('ck_release_outbox_pending_outcome',
+                  '(((state)::text <> ''pending''::text) OR ((last_outcome_code IS NULL)'
+                  || ' AND (send_outcome_uncertain IS NOT TRUE)'
+                  || ' AND (readback_identity IS NULL) AND (readback_payload IS NULL)'
+                  || ' AND (readback_digest IS NULL)))'),
+                ('ck_release_outbox_preparation_observation',
+                  '(((preparation_observation_payload IS NULL)'
+                  || ' AND (preparation_observation_digest IS NULL))'
+                  || ' OR ((preparation_observation_payload IS NOT NULL)'
+                  || ' AND (preparation_observation_digest IS NOT NULL)'
+                  || ' AND ((effect_kind)::text = ''prepare_playable_state_fenced''::text)'
+                  || ' AND ((state)::text = ''acknowledged''::text)))'),
+                ('ck_release_outbox_retry_provenance_shape',
+                  '((retry_provenance IS NULL) OR (((state)::text = ''retryable''::text)'
+                  || ' AND (retry_provenance = ANY (ARRAY[''local_no_send''::text,'
+                  || ' ''owner_rejected''::text, ''owner_closure''::text]))))')
+              ) AS expected(check_name, check_expression)
+              FULL OUTER JOIN (
+                SELECT c.conname::text AS check_name, c.convalidated, c.connoinherit,
+                  pg_catalog.pg_get_expr(c.conbin, c.conrelid) AS check_expression
+                FROM pg_catalog.pg_constraint c
+                WHERE c.conrelid = 'recovery_control.initial_gameplay_release_outbox'::regclass
+                  AND c.contype = 'c' AND c.conenforced
+              ) actual USING (check_name, check_expression)
+              WHERE expected.check_name IS NULL OR actual.check_name IS NULL
+                OR NOT actual.convalidated OR actual.connoinherit)
             AND EXISTS (
               SELECT 1
               FROM pg_catalog.pg_attribute a
@@ -507,6 +534,7 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
   private final boolean startupMigrationEnabled;
   private final long probeTimeoutNanos;
   private final LongSupplier monotonicNanos;
+  private final ProbeWait probeWait;
   private final AtomicReference<CompletableFuture<Boolean>> inFlightProbe = new AtomicReference<>();
   private final ThreadPoolExecutor probes =
       new ThreadPoolExecutor(
@@ -541,11 +569,33 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
     this(dataSource, probeTimeoutNanos, true, monotonicNanos);
   }
 
+  RecoveryJournalHealthIndicator(
+      DataSource dataSource,
+      long probeTimeoutNanos,
+      LongSupplier monotonicNanos,
+      ProbeWait probeWait) {
+    this(dataSource, probeTimeoutNanos, true, monotonicNanos, probeWait);
+  }
+
   private RecoveryJournalHealthIndicator(
       DataSource dataSource,
       long probeTimeoutNanos,
       boolean startupMigrationEnabled,
       LongSupplier monotonicNanos) {
+    this(
+        dataSource,
+        probeTimeoutNanos,
+        startupMigrationEnabled,
+        monotonicNanos,
+        (probe, remainingNanos) -> probe.get(remainingNanos, TimeUnit.NANOSECONDS));
+  }
+
+  private RecoveryJournalHealthIndicator(
+      DataSource dataSource,
+      long probeTimeoutNanos,
+      boolean startupMigrationEnabled,
+      LongSupplier monotonicNanos,
+      ProbeWait probeWait) {
     this.dataSource = dataSource;
     this.startupMigrationEnabled = startupMigrationEnabled;
     if (probeTimeoutNanos <= 0) {
@@ -553,6 +603,13 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
     }
     this.probeTimeoutNanos = probeTimeoutNanos;
     this.monotonicNanos = monotonicNanos;
+    this.probeWait = probeWait;
+  }
+
+  @FunctionalInterface
+  interface ProbeWait {
+    boolean await(CompletableFuture<Boolean> probe, long remainingNanos)
+        throws InterruptedException, ExecutionException, TimeoutException;
   }
 
   @Override
@@ -565,7 +622,7 @@ final class RecoveryJournalHealthIndicator implements HealthIndicator {
     try {
       long remaining = requestDeadline - monotonicNanos.getAsLong();
       return remaining > 0
-              && probe.get(remaining, TimeUnit.NANOSECONDS)
+              && probeWait.await(probe, remaining)
               && JooqInitialGameplayReleaseJournal.driverLoggingIsRedacted()
               && requestDeadline - monotonicNanos.getAsLong() > 0
           ? Health.up().build()

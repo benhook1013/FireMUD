@@ -3,6 +3,7 @@ package net.firedevops.firemud.recovery.model;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.recovery.model.InitialGameplayReleaseModel.Phase;
+import net.firedevops.firemud.recovery.model.InitialGameplayReleaseModel.TransitionVerb;
 
 /** Typed inputs for the narrow initial gameplay release owner. */
 public final class InitialGameplayReleaseCommands {
@@ -18,9 +19,7 @@ public final class InitialGameplayReleaseCommands {
       Objects.requireNonNull(expectedPhase, "expectedPhase must not be null");
       Objects.requireNonNull(maintenanceLock, "maintenanceLock must not be null");
       evidenceRef = InitialGameplayReleaseModel.requiredText(evidenceRef, "evidenceRef");
-      if (expectedPhase != Phase.READY_TO_REOPEN) {
-        throw new IllegalArgumentException("continueRecovery requires ready_to_reopen");
-      }
+      requireExpectedPhase(TransitionVerb.CONTINUE_RECOVERY, expectedPhase);
     }
   }
 
@@ -34,9 +33,14 @@ public final class InitialGameplayReleaseCommands {
       Objects.requireNonNull(expectedPhase, "expectedPhase must not be null");
       Objects.requireNonNull(maintenanceLock, "maintenanceLock must not be null");
       evidenceRef = InitialGameplayReleaseModel.requiredText(evidenceRef, "evidenceRef");
-      if (expectedPhase != Phase.AWAITING_RESUME) {
-        throw new IllegalArgumentException("resume requires awaiting_resume");
-      }
+      requireExpectedPhase(TransitionVerb.RESUME, expectedPhase);
+    }
+  }
+
+  private static void requireExpectedPhase(TransitionVerb verb, Phase expectedPhase) {
+    if (expectedPhase != verb.expectedPhase()) {
+      throw new IllegalArgumentException(
+          verb.wireValue() + " requires " + verb.expectedPhase().databaseValue());
     }
   }
 }

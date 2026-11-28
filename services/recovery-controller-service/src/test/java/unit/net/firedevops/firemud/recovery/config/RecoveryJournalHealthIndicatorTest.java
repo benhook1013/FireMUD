@@ -16,10 +16,14 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -39,8 +43,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 @ResourceLock("postgresql-driver-protocol-logger")
 class RecoveryJournalHealthIndicatorTest {
   private static final long CALLER_DEADLINE_NANOS = TimeUnit.SECONDS.toNanos(2);
-  private static final long CALLER_DEADLINE_SCHEDULING_ALLOWANCE_NANOS =
-      TimeUnit.MILLISECONDS.toNanos(750);
   private static final long PROBE_WATCHDOG_SECONDS = 5;
   private static final Logger DRIVER_PROTOCOL_LOGGER =
       Logger.getLogger("org.postgresql.core.v3.QueryExecutorImpl");
@@ -152,12 +154,12 @@ class RecoveryJournalHealthIndicatorTest {
             return connection;
           });
 
-      var indicator = new RecoveryJournalHealthIndicator(source);
+      var deadlines = new ControlledProbeDeadline();
+      var indicator = deadlines.indicator(source);
       try {
-        var first = startProbeThatMustReach(indicator, acquiring);
-        assertHealthDownWithinCallerDeadline(first);
+        deadlines.assertTimesOutWhileBlocked(indicator, acquiring);
         assertThat(borrowFinished.getCount()).isEqualTo(1);
-        assertThat(boundedHealth(indicator).getStatus()).isEqualTo(Status.DOWN);
+        deadlines.assertTimesOutWhileBlocked(indicator, acquiring);
         var probes = (ThreadPoolExecutor) ReflectionTestUtils.getField(indicator, "probes");
         assertThat(probes).isNotNull();
         assertThat(probes.getTaskCount()).isEqualTo(1);
@@ -292,14 +294,14 @@ class RecoveryJournalHealthIndicatorTest {
           .when(connection)
           .close();
 
-      var indicator = new RecoveryJournalHealthIndicator(source);
+      var deadlines = new ControlledProbeDeadline();
+      var indicator = deadlines.indicator(source);
       try {
-        var first = startProbeThatMustReach(indicator, closing);
-        assertHealthDownWithinCallerDeadline(first);
+        deadlines.assertTimesOutWhileBlocked(indicator, closing);
         assertThat(closeFinished.getCount()).isEqualTo(1);
         // close() is still blocked. The successful readiness row must have been read first.
         verify(rows).getBoolean(1);
-        assertThat(boundedHealth(indicator).getStatus()).isEqualTo(Status.DOWN);
+        deadlines.assertTimesOutWhileBlocked(indicator, closing);
         var probes = (ThreadPoolExecutor) ReflectionTestUtils.getField(indicator, "probes");
         assertThat(probes).isNotNull();
         assertThat(probes.getTaskCount()).isEqualTo(1);
@@ -324,31 +326,46 @@ class RecoveryJournalHealthIndicatorTest {
     }
   }
 
-  private record ProbeCompletion(Health health, long elapsedNanos) {}
+  private static final class ControlledProbeDeadline {
+    private record Wait(long budgetNanos, CompletableFuture<Boolean> expiry) {}
 
-  private static FutureTask<ProbeCompletion> startProbeThatMustReach(
-      RecoveryJournalHealthIndicator indicator, CountDownLatch blocked) {
-    var result =
-        new FutureTask<>(() -> {
-          long started = System.nanoTime();
-          Health health = indicator.health();
-          long elapsed = System.nanoTime() - started;
-          assertThat(blocked.getCount())
-              .as("probe reached the blocked phase before return")
-              .isZero();
-          return new ProbeCompletion(health, elapsed);
-        });
-    Thread.ofVirtual().start(result);
-    return result;
-  }
+    private final AtomicLong clock = new AtomicLong();
+    private final LinkedBlockingQueue<Wait> waits = new LinkedBlockingQueue<>();
 
-  private static void assertHealthDownWithinCallerDeadline(FutureTask<ProbeCompletion> result)
-      throws Exception {
-    var completion = result.get(PROBE_WATCHDOG_SECONDS, TimeUnit.SECONDS);
-    assertThat(completion.health().getStatus()).isEqualTo(Status.DOWN);
-    assertThat(completion.elapsedNanos())
-        .as("health() caller deadline elapsed nanos")
-        .isLessThanOrEqualTo(CALLER_DEADLINE_NANOS + CALLER_DEADLINE_SCHEDULING_ALLOWANCE_NANOS);
+    private RecoveryJournalHealthIndicator indicator(DataSource source) {
+      return new RecoveryJournalHealthIndicator(
+          source, CALLER_DEADLINE_NANOS, clock::get, this::await);
+    }
+
+    private boolean await(CompletableFuture<Boolean> probe, long budgetNanos)
+        throws InterruptedException, ExecutionException, TimeoutException {
+      var expiry = new CompletableFuture<Boolean>();
+      waits.add(new Wait(budgetNanos, expiry));
+      try {
+        return Boolean.TRUE.equals(
+            CompletableFuture.anyOf(probe, expiry).get(PROBE_WATCHDOG_SECONDS, TimeUnit.SECONDS));
+      } catch (ExecutionException failed) {
+        if (failed.getCause() instanceof TimeoutException timeout) {
+          throw timeout;
+        }
+        throw failed;
+      }
+    }
+
+    private void assertTimesOutWhileBlocked(
+        RecoveryJournalHealthIndicator indicator, CountDownLatch blocked) throws Exception {
+      var result = new FutureTask<>(indicator::health);
+      Thread.ofVirtual().start(result);
+      assertThat(blocked.await(PROBE_WATCHDOG_SECONDS, TimeUnit.SECONDS)).isTrue();
+      Wait wait = waits.poll(PROBE_WATCHDOG_SECONDS, TimeUnit.SECONDS);
+      assertThat(wait).isNotNull();
+      assertThat(wait.budgetNanos()).isEqualTo(CALLER_DEADLINE_NANOS);
+      assertThat(result.isDone()).isFalse();
+      clock.addAndGet(wait.budgetNanos());
+      wait.expiry().completeExceptionally(new TimeoutException("controlled caller deadline"));
+      assertThat(result.get(PROBE_WATCHDOG_SECONDS, TimeUnit.SECONDS).getStatus())
+          .isEqualTo(Status.DOWN);
+    }
   }
 
   private static Health boundedHealth(RecoveryJournalHealthIndicator indicator) throws Exception {

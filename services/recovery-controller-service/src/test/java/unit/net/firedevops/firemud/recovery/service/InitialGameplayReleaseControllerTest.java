@@ -511,6 +511,7 @@ class InitialGameplayReleaseControllerTest {
     order.verify(codec).requireEffectMatchesOperation(preparationEffect, operation);
     order.verify(port).readback(preparationEffect, preparationAttempt, 1);
     order.verify(journal).recordEffectReadback(preparation, readback, now);
+    verify(journal, never()).recordRetryableEffectForDispatch(any(), any(), any(), any());
     verifyNoMoreInteractions(port);
   }
 

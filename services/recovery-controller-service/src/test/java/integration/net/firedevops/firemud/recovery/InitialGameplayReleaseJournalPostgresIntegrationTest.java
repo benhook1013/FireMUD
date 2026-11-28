@@ -1021,11 +1021,15 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     String alternateDatabase = "firemud_recovery_control_alternate";
     String alternateUrl =
         fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + alternateDatabase;
-    dsl.execute("CREATE DATABASE " + database);
-    if ("datasource".equals(option)) {
-      dsl.execute("CREATE DATABASE " + alternateDatabase);
-    }
+    boolean targetCreated = false;
+    boolean alternateCreated = false;
     try {
+      dsl.execute("CREATE DATABASE " + database);
+      targetCreated = true;
+      if ("datasource".equals(option)) {
+        dsl.execute("CREATE DATABASE " + alternateDatabase);
+        alternateCreated = true;
+      }
       boolean alreadyMigrated = "mixed".equals(option) || "no-transaction".equals(option);
       if (alreadyMigrated) {
         journalFlyway(packagedUrl, null).migrate();
@@ -1067,10 +1071,15 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         }
       }
     } finally {
-      if ("datasource".equals(option)) {
-        dsl.execute("DROP DATABASE " + alternateDatabase);
+      try {
+        if (alternateCreated) {
+          dsl.execute("DROP DATABASE " + alternateDatabase);
+        }
+      } finally {
+        if (targetCreated) {
+          dsl.execute("DROP DATABASE " + database);
+        }
       }
-      dsl.execute("DROP DATABASE " + database);
     }
   }
 
@@ -1156,7 +1165,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
       Files.writeString(
           migrations.resolve("V1__transactional_fixture.sql"),
           """
-          CREATE TABLE sample (id integer);
+          CREATE TABLE sample (id integer, callback_lock_timeout text);
+          INSERT INTO sample VALUES (1, current_setting('lock_timeout'));
           LOCK TABLE sample IN ACCESS EXCLUSIVE MODE;
           CREATE INDEX sample_ordinary_idx ON sample (id);
           """);
@@ -1169,6 +1179,14 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               .executeInTransaction(true)
               .mixed(false);
       assertThat(configuration.load().migrate().migrationsExecuted).isEqualTo(1);
+      try (var connection = configuration.getDataSource().getConnection()) {
+        assertThat(
+                DSL.using(connection, SQLDialect.POSTGRES)
+                    .fetchSingle(
+                        "SELECT callback_lock_timeout FROM transactional_fixture.sample WHERE id=1")
+                    .get(0, String.class))
+            .isEqualTo("5s");
+      }
       Files.writeString(
           migrations.resolve("V2__requires_nontransactional_mode.sql"),
           "CREATE INDEX CONCURRENTLY sample_concurrent_idx ON sample (id);");
@@ -1473,6 +1491,10 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         "evidence_digest_default",
         "outbox_effect_identity",
         "outbox_created_at_type",
+        "outbox_extra_required",
+        "outbox_extra_check",
+        "outbox_extra_check_not_valid",
+        "preparation_receipt_outbox_fk",
         "outbox_dispatch",
         "weakened_outbox_dispatch",
         "weakened_retry_provenance",
@@ -1569,6 +1591,20 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
               ALTER COLUMN created_at TYPE integer USING 0,
               ALTER COLUMN created_at SET DEFAULT 0
             """);
+      } else if ("outbox_extra_required".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_outbox"
+                + " ADD COLUMN fixture_required text NOT NULL");
+      } else if (drift.startsWith("outbox_extra_check")) {
+        String notValid = drift.endsWith("not_valid") ? " NOT VALID" : "";
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_outbox"
+                + " ADD CONSTRAINT fixture_restrict_outbox_state CHECK (state <> 'pending')"
+                + notValid);
+      } else if ("preparation_receipt_outbox_fk".equals(drift)) {
+        packaged.execute(
+            "ALTER TABLE recovery_control.initial_gameplay_release_preparation_receipt"
+                + " DROP CONSTRAINT initial_gameplay_release_preparation_receipt_outbox_id_fkey");
       } else if ("outbox_effect_identity".equals(drift)) {
         String effectIdentityKey =
             packaged
@@ -1662,6 +1698,13 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             .execute();
       }
       assertCompletePackagedMigrationReceipts(packagedUrl);
+      assertThat(
+              packaged
+                  .fetchSingle(
+                      "SELECT (SELECT count(*) FROM recovery_control.initial_gameplay_release_operation) = 0"
+                          + " AND (SELECT count(*) FROM recovery_control.initial_gameplay_release_outbox) = 0")
+                  .get(0, Boolean.class))
+          .isTrue();
       assertThat(journalHealth(application).health().getStatus()).isEqualTo(Status.DOWN);
       assertThat(application.getBean(HealthEndpoint.class).healthForPath("readiness"))
           .isNotNull()
