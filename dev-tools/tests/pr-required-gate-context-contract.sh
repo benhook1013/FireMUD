@@ -626,21 +626,10 @@ for clause in (
         raise SystemExit(f"Temporary PLAY marker lacks fail-closed clause: {clause}")
 Path(sys.argv[2] + ".marker").write_text(marker["if"])
 Path(sys.argv[2] + ".producer").write_bytes((root / ".github/workflows/runtime-images.yml").read_bytes())
-# These are verbatim runtime-images.yml blobs at the named Git commits. Bundle
-# the bytes so the contract is deterministic even in a shallow CI checkout.
-retained_refs = (
-    "1eca914a699e08c7c47791b80b89ceba2a5104f5",
-    "3b81c438ddf473c94ad0424ad9a979d7070091e4",
-    "6b4c33d57a6c44c44258bdbfdae6aa3f59b31ecf",
-    "3f19ad85ad2fa867b978ec009b078eb950ae1b97",
-    "2c5bfc6129723cff130081a66a25986cf18555bc",
-)
-fixture = root / "dev-tools/tests/fixtures/trusted-runtime-workflow-definitions"
-retained_definitions = [
-    base64.b64encode((fixture / f"{ref}.yml").read_bytes()).decode("ascii")
-    for ref in retained_refs
-]
-Path(sys.argv[2] + ".retained-producers.json").write_text(json.dumps(retained_definitions))
+# Exact bytes are required for the positive native historical digest test.
+fixture_directory = root / "dev-tools/tests/fixtures/trusted-runtime-workflow-definitions"
+legacy_fixture = fixture_directory / "2c5bfc6129723cff130081a66a25986cf18555bc.yml"
+Path(sys.argv[2] + ".legacy-producer").write_bytes(legacy_fixture.read_bytes())
 Path(sys.argv[2]).write_text(script)
 PY
 
@@ -4181,10 +4170,7 @@ const hasPendingCanonicalSmokeTerminalEvidence = new Function(
 const repositoryName = "benhook1013/FireMUD";
 const canonicalSmokeJobName = "PR Full-Stack Smoke (runtime-required=true)";
 const canonicalRuntimeWorkflowSha256 = require("node:crypto").createHash("sha256").update(bytes).digest("hex");
-const retainedRefreshDefinitions = JSON.parse(fs.readFileSync(process.argv[2] + ".retained-producers.json", "utf8"));
-const [legacyDefinition] = retainedRefreshDefinitions.splice(-1);
-const compatibleRefreshBytes = retainedRefreshDefinitions.map(value => Buffer.from(value, "base64"));
-const legacyRefreshBytes = Buffer.from(legacyDefinition, "base64");
+const legacyRefreshBytes = fs.readFileSync(process.argv[2] + ".legacy-producer");
 const digest = source => require("node:crypto").createHash("sha256").update(source).digest("hex");
 assert(bytes.includes("Runtime refresh claim generation"), "the canonical typed producer must supply its base-ref claim marker");
 const legacyDigest = script.match(/const canonicalLegacyRuntimeWorkflowSha256 = "([0-9a-f]{64})";/)[1];
@@ -5741,14 +5727,34 @@ function markerAccepted(overrides = {}) {
     omitTypedPlayJobAttempt(data);
     data.jobs[0].steps = data.jobs[0].steps.filter(step => step.name !== "Stop smoke stack");
   }, "repository_dispatch", true, true), "snapshot-pending", "an exact job window cannot substitute for cleanup");
-  for (const definition of compatibleRefreshBytes) {
-    assert(!definition.includes("Runtime refresh claim generation"), "these retained definitions predate native claim proof");
-    for (const knownPlay of [true, false]) {
-      assert.equal(await verify(data => Object.assign(data.definitions[workflowPath], {
-        content: definition.toString("base64"), size: definition.length,
-      }), "repository_dispatch", knownPlay), false, "a preclaim typed definition cannot prove its base ref");
-    }
+  const preclaimWorkflow = Buffer.from(`
+name: Build Runtime Images
+on:
+  repository_dispatch:
+    types: [pr-runtime-base-refresh]
+jobs:
+  image-meta:
+    name: Derive Runtime Image Metadata
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Prepare runtime image metadata'
+`);
+  for (const knownPlay of [true, false]) {
+    const accepted = await verify(data => Object.assign(data.definitions[workflowPath], {
+      content: preclaimWorkflow.toString("base64"), size: preclaimWorkflow.length,
+    }), "repository_dispatch", knownPlay);
+    assert.equal(accepted, false,
+      `a preclaim typed definition cannot prove its base ref for ${knownPlay ? "the PLAY exception" : "ordinary smoke"}`);
   }
+  const acceptsWorkflowHash = new Function("canonicalRuntimeWorkflowSha256",
+    `${fn}; return isSuccessfulRuntimeWorkflowDefinition;`)(canonicalRuntimeWorkflowSha256);
+  assert.equal(acceptsWorkflowHash(canonicalRuntimeWorkflowSha256), true);
+  for (const preclaimDigest of [
+    "2a769961890119fc91a83b2987537122704f6624035d1572b446569d5f9d11a1",
+    "877a1a1656f6b625c9c2cbece0cf55d8657de320ceae45f3e6c50301a850b30b",
+    "ea6ade0f69718573aeac4e4b5a1e9050e53e1e3cef3426b8791f182d8d49e112",
+    "107a7bc895f890173161ea09f707ce93d8e170093aa8c8c528fc5f98430e1bac",
+  ]) assert.equal(acceptsWorkflowHash(preclaimDigest), false, "a retired preclaim digest must not regain authority");
   const arbitraryBytes = Buffer.concat([bytes, Buffer.from("\n# Independently rehashed, not allowlisted\n")]);
   for (const event of ["pull_request", "repository_dispatch"]) {
     assert.equal(await verify(data => Object.assign(data.definitions[workflowPath], {
