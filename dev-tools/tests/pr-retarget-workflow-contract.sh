@@ -142,179 +142,6 @@ PY
   fi
 }
 
-require_ordered_sequence() {
-  local path="$1"
-  shift
-
-  if ! awk -v sequence="$(printf '%s\034' "$@")" '
-    BEGIN {
-      count = split(sequence, expected, "\034") - 1
-      current = 1
-    }
-    {
-      remainder = $0
-      while (current <= count) {
-        matched_at = index(remainder, expected[current])
-        if (!matched_at) {
-          break
-        }
-        remainder = substr(remainder, matched_at + length(expected[current]))
-        current++
-      }
-    }
-    END { exit !(current > count) }
-  ' "$path"; then
-    echo "$path must contain the required sequence in order: $*" >&2
-    exit 1
-  fi
-}
-
-require_branch_return() {
-  local path="$1"
-  local predicate="$2"
-
-  if ! python3 - "$path" "$predicate" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-
-RETURN_STATEMENT_RE = re.compile(
-    r"(?<![A-Za-z0-9_$])return(?![A-Za-z0-9_$])\s*;"
-)
-
-
-def mask_non_code(source: str) -> str:
-    # This lightweight scanner does not parse JavaScript regex literals. Braces
-    # inside regex literals can therefore affect branch-depth tracking.
-    masked = list(source)
-    state = "code"
-    escaped = False
-    block_comment = False
-    syntax_depth = 0
-    template_resume_depths: list[int] = []
-    index = 0
-
-    while index < len(source):
-        char = source[index]
-        next_char = source[index + 1] if index + 1 < len(source) else ""
-
-        if block_comment:
-            if char == "*" and next_char == "/":
-                masked[index] = masked[index + 1] = " "
-                block_comment = False
-                index += 2
-                continue
-            if char != "\n":
-                masked[index] = " "
-            index += 1
-            continue
-
-        if state in {"single", "double"}:
-            if char != "\n":
-                masked[index] = " "
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif (state == "single" and char == "'") or (
-                state == "double" and char == '"'
-            ):
-                state = "code"
-            index += 1
-            continue
-
-        if state == "template":
-            if char == "\\":
-                masked[index] = " "
-                if index + 1 < len(source):
-                    if source[index + 1] != "\n":
-                        masked[index + 1] = " "
-                    index += 2
-                    continue
-            if char == "`":
-                masked[index] = " "
-                state = "code"
-                index += 1
-                continue
-            if char == "$" and next_char == "{":
-                masked[index] = " "
-                template_resume_depths.append(syntax_depth)
-                syntax_depth += 1
-                index += 2
-                state = "code"
-                continue
-            if char != "\n":
-                masked[index] = " "
-            index += 1
-            continue
-
-        if char == "/" and next_char == "/":
-            while index < len(source) and source[index] != "\n":
-                masked[index] = " "
-                index += 1
-            continue
-        if char == "/" and next_char == "*":
-            masked[index] = masked[index + 1] = " "
-            block_comment = True
-            index += 2
-            continue
-        if char == "'":
-            masked[index] = " "
-            state = "single"
-        elif char == '"':
-            masked[index] = " "
-            state = "double"
-        elif char == "`":
-            masked[index] = " "
-            state = "template"
-        elif char == "{":
-            syntax_depth += 1
-        elif char == "}":
-            syntax_depth -= 1
-            if template_resume_depths and syntax_depth == template_resume_depths[-1]:
-                template_resume_depths.pop()
-                state = "template"
-        index += 1
-
-    return "".join(masked)
-
-
-path = Path(sys.argv[1])
-predicate = sys.argv[2]
-# This helper intentionally anchors to the first predicate occurrence and accepts only a return
-# directly inside that branch, not one nested in a child block.
-source = path.read_text(encoding="utf-8")
-predicate_index = source.find(predicate)
-if predicate_index < 0:
-    raise SystemExit(1)
-
-masked = mask_non_code(source[predicate_index:])
-branch_open = masked.find("{")
-if branch_open < 0:
-    raise SystemExit(1)
-
-depth = 0
-found_return = False
-for index in range(branch_open, len(masked)):
-    char = masked[index]
-    if char == "{":
-        depth += 1
-    elif char == "}":
-        depth -= 1
-        if depth == 0:
-            raise SystemExit(0 if found_return else 1)
-    elif depth == 1 and RETURN_STATEMENT_RE.match(masked, index):
-        found_return = True
-
-raise SystemExit(1)
-PY
-  then
-    echo "$path must return within the branch containing: $predicate" >&2
-    exit 1
-  fi
-}
-
 required_condition="github.event.action != 'edited' || github.event.changes.base.ref != null"
 ci_path="$ROOT_DIR/.github/workflows/ci.yml"
 runtime_images_path="$ROOT_DIR/.github/workflows/runtime-images.yml"
@@ -1673,7 +1500,6 @@ if "<script>" in summary:
     raise SystemExit("trusted PR image publisher emitted unescaped HTML")
 PY
 
-require_contains "$image_wait_path" 'publish-pr-runtime-images.yml/runs?event={event}&created={lower_text}..{upper_text}&per_page=100'
 require_contains "$image_wait_path" '"Publish", "PR", "Runtime", "Images", "Build", "Runtime", "Images"'
 require_contains "$image_wait_path" 're.fullmatch(r"pr-[1-9][0-9]{0,50}", tokens[8] if len(tokens) > 8 else "")'
 require_contains "$image_wait_path" 'tokens[9] == f"base-{base_sha}"'
@@ -1778,37 +1604,6 @@ EOF
   require_contains "$contract_fixture_dir/publisher-checkout-$unexpected_key.error" \
     'publish checkout must define exactly ref and persist-credentials'
 done
-cat >"$contract_fixture_dir/ordered-sequence.txt" <<'EOF'
-prefix first second suffix
-third
-EOF
-require_ordered_sequence "$contract_fixture_dir/ordered-sequence.txt" first second third
-if (require_ordered_sequence "$contract_fixture_dir/ordered-sequence.txt" second first) 2>/dev/null; then
-  echo "require_ordered_sequence must preserve within-line ordering" >&2
-  exit 1
-fi
-cat >"$contract_fixture_dir/branch-return.js" <<'EOF'
-if (
-  examplePredicate ||
-  otherPredicate
-) {
-  const quoted = "{";
-  const message = `template text } {
-    ${JSON.stringify({ nested: "}" })}
-  `;
-  return;
-}
-EOF
-require_branch_return "$contract_fixture_dir/branch-return.js" 'examplePredicate ||'
-cat >"$contract_fixture_dir/branch-non-return.js" <<'EOF'
-if (examplePredicate) {
-  notreturn;
-}
-EOF
-if (require_branch_return "$contract_fixture_dir/branch-non-return.js" examplePredicate) 2>/dev/null; then
-  echo "require_branch_return must match return as a complete token" >&2
-  exit 1
-fi
 # Give the positive waiter fixtures historic server-authored receipts. A
 # receipt belongs to the fixture's original producing run, not whichever run
 # the waiter happens to ask about.
@@ -2060,21 +1855,24 @@ if [[ -n "${CONTRACT_REFRESH_SOURCE_PAYLOAD:-}" && "$*" == *"actions/workflows/r
 fi
 
 if [[ "$*" == *"publish-pr-runtime-images.yml"* ]]; then
-  [[ "$*" != *"--paginate"* ]] || { echo 'publisher inventory must be bounded' >&2; exit 1; }
+  [[ "$*" == *"--paginate --slurp"* && "$*" == *'&created='* && "$*" == *'&per_page=100' ]] || {
+    echo 'publisher inventory must use a complete filtered creation window' >&2
+    exit 1
+  }
   if [[ -n "${CONTRACT_PUBLISHER_PAYLOAD:-}" ]]; then
     if [[ -n "${CONTRACT_LATE_PUBLISHER_MARKER:-}" ]]; then
       if [[ "$*" == *created=2026-07-24T00:05:00Z..* ]]; then
         : >"$CONTRACT_LATE_PUBLISHER_MARKER"
-        printf '%s\n' '{"total_count":0,"workflow_runs":[]}'
+        printf '%s\n' '[{"total_count":0,"workflow_runs":[]}]'
         exit 0
       elif [[ ! -f "$CONTRACT_LATE_PUBLISHER_MARKER" ]]; then
         python3 - "$CONTRACT_PUBLISHER_PAYLOAD" <<'PY_QUEUED'
 import json
 import sys
 payload = json.load(open(sys.argv[1]))
-print(json.dumps({"total_count": 1, "workflow_runs": [
+print(json.dumps([{"total_count": 1, "workflow_runs": [
     {**payload["workflow_runs"][0], "status": "queued", "conclusion": None}
-]}))
+]}]))
 PY_QUEUED
         exit 0
       fi
@@ -2086,7 +1884,6 @@ import re
 import sys
 payload = json.load(open(sys.argv[1]))
 event = re.search(r"event=([^&]+)", sys.argv[2]).group(1)
-page_number = int(re.search(r"&page=([0-9]+)", sys.argv[2]).group(1))
 if isinstance(payload, dict) and "fixture_events" in payload:
     payload = payload["fixture_events"].get(event, {"total_count": 0, "workflow_runs": []})
     if payload is None:
@@ -2094,21 +1891,18 @@ if isinstance(payload, dict) and "fixture_events" in payload:
         sys.exit(1)
     payload["fixture_event"] = event
 pages = payload if isinstance(payload, list) else [payload]
-page = pages[min(page_number - 1, len(pages) - 1)]
-if page.get("fixture_event", "repository_dispatch") != event:
-    page = {"total_count": 0, "workflow_runs": []}
-else:
-    page = {key: value for key, value in page.items() if key != "fixture_event"}
-print(json.dumps(page))
+matching = [{key: value for key, value in page.items() if key != "fixture_event"}
+            for page in pages if page.get("fixture_event", "repository_dispatch") == event]
+print(json.dumps(matching or [{"total_count": 0, "workflow_runs": []}]))
 PY_PAGE
     exit "$local_rc"
   fi
   if [[ "$*" == *event=repository_dispatch* ]]; then
-    printf '%s' '{"total_count":0,"workflow_runs":[]}'
+    printf '%s' '[{"total_count":0,"workflow_runs":[]}]'
     exit 0
   fi
   cat <<'JSON'
-{"total_count":1,"workflow_runs":[{"id":201,"event":"workflow_run","status":"completed","conclusion":"success","html_url":"https://example.test/publisher/201","display_title":"Publish PR Runtime Images Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","created_at":"2026-07-24T00:03:00Z"}]}
+[{"total_count":1,"workflow_runs":[{"id":201,"event":"workflow_run","status":"completed","conclusion":"success","html_url":"https://example.test/publisher/201","display_title":"Publish PR Runtime Images Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","created_at":"2026-07-24T00:03:00Z"}]}]
 JSON
 else
   if [[ -n "${CONTRACT_SOURCE_PAYLOAD:-}" ]]; then
@@ -2133,7 +1927,7 @@ if [[ "${0##*/}" == "wait-for-runtime-images.sh" ]]; then
     if [[ -n "${CONTRACT_STALLED_LOOKUP_MARKER:-}" && -f "$CONTRACT_STALLED_LOOKUP_MARKER" ]]; then
       SECONDS=$((SECONDS + HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS))
     else
-      SECONDS=$((SECONDS + 1))
+      SECONDS=$((SECONDS + ${CONTRACT_PUBLISHER_CLOCK_STEP:-1}))
     fi
   }
 fi
@@ -2812,12 +2606,13 @@ for variant in qualified wrong-ref wrong-head full-ref wrong-workflow fork; do
   lookup_marker="$contract_fixture_dir/publisher-$variant.lookup"
   if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
     CONTRACT_PUBLISHER_LOOKUP_MARKER="$lookup_marker" \
+    CONTRACT_PUBLISHER_CLOCK_STEP=15 \
     CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success CONTRACT_DUPLICATE_PATH="$variant" \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
     PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=2 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    timeout 45s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
       "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
       >"$contract_fixture_dir/publisher-$variant.output" 2>"$contract_fixture_dir/publisher-$variant.error"; then
     [[ "$variant" == "qualified" || "$variant" == "full-ref" ]] || { echo "Untrusted publisher path bypassed: $variant" >&2; exit 1; }
@@ -2826,7 +2621,11 @@ for variant in qualified wrong-ref wrong-head full-ref wrong-workflow fork; do
     [[ "$variant" != "qualified" && "$variant" != "full-ref" ]] || { cat "$contract_fixture_dir/publisher-$variant.error" >&2; exit 1; }
     require_contains "$contract_fixture_dir/publisher-$variant.error" 'Timed out waiting for runtime-images workflow'
   fi
-  [[ -f "$lookup_marker" ]] || { echo "Publisher lookup was not reached: $variant" >&2; exit 1; }
+  if [[ ! -f "$lookup_marker" ]]; then
+    echo "Publisher lookup was not reached: $variant" >&2
+    cat "$contract_fixture_dir/publisher-$variant.output" "$contract_fixture_dir/publisher-$variant.error" >&2
+    exit 1
+  fi
 done
 for fixture in missing-url empty-url; do
   missing_status=0
@@ -2897,72 +2696,6 @@ if (assert_job_excludes runtime-images.yml missing-job 'pull-requests: write') 2
   exit 1
 fi
 
-require_contains "$smoke_path" 'const eventBaseSha = context.payload.pull_request.base.sha;'
-require_contains "$smoke_path" 'const baseRef = context.payload.pull_request.base.ref;'
-require_contains "$smoke_path" 'const eventMergeSha = context.sha;'
-require_contains "$smoke_path" 'github.rest.pulls.get({'
-require_contains "$smoke_path" 'pullRequest.state !== "open" ||'
-require_contains "$smoke_path" 'pullRequest.head.sha !== headSha ||'
-require_contains "$smoke_path" 'pullRequest.base.ref !== baseRef'
-require_contains "$smoke_path" 'const matchingRuns = [];'
-require_contains "$smoke_path" 'let fullSmokeJob = null;'
-require_contains "$smoke_path" 'async function failNonTerminalSnapshot(reason) {'
-# shellcheck disable=SC2016 # Assert literal JavaScript template syntax.
-require_contains "$smoke_path" '`${reason}: ` +'
-require_contains "$smoke_path" 'const maxCompletedJobSnapshotRetries = 8;'
-require_contains "$smoke_path" 'const remainingBeforeJobLookupMs = timeoutMs - (Date.now() - started);'
-require_contains "$smoke_path" 'if (remainingBeforeJobLookupMs <= 0) {'
-require_contains "$smoke_path" 'completedJobSnapshotAttempt <= maxCompletedJobSnapshotRetries'
-require_contains "$smoke_path" 'run_id: matching.id'
-require_contains "$smoke_path" 'completedJobSnapshotAttempt < maxCompletedJobSnapshotRetries'
-require_contains "$smoke_path" 'const remainingBeforeSnapshotSleepMs = timeoutMs - (Date.now() - started);'
-require_contains "$smoke_path" 'if (remainingBeforeSnapshotSleepMs <= 0) {'
-require_contains "$smoke_path" 'Math.min(snapshotSleepMs, remainingBeforeSnapshotSleepMs)'
-require_contains "$smoke_path" 'did not expose a terminal PR Full-Stack Smoke job and smoke step '
-require_contains "$smoke_path" "Runtime images run \${matching.id} succeeded, but PR Full-Stack Smoke job did not complete successfully:"
-require_contains "$smoke_path" 'Stopping obsolete failed full-smoke gate for'
-require_contains "$smoke_path" 'pollIteration % pullRequestCheckInterval === 0'
-require_contains "$smoke_path" 'Stopping obsolete smoke gate for'
-require_ordered_sequence \
-  "$smoke_path" \
-  'if (resolvedIdentity?.obsolete) {' \
-  'return;' \
-  'let matching = await findMatchingRuntimeImagesRun('
-require_branch_return \
-  "$smoke_path" \
-  'if (resolvedIdentity?.obsolete) {'
-require_contains "$smoke_path" 'mode-required'
-require_contains "$smoke_path" 'Build Runtime Images secure-pr-artifact pr-'
-require_contains "$smoke_path" 'sourceEvent: "pull_request",'
-require_contains "$smoke_path" 'sourceEvent: "repository_dispatch",'
-require_contains "$smoke_path" 'event: sourceEvent,'
-require_contains "$smoke_path" 'workflowRunQuery.created = `${pullRequestCreatedAt}..*`;'
-require_contains "$smoke_path" 'github.paginate.iterator('
-require_contains "$smoke_path" 'for await (const response of github.paginate.iterator('
-require_contains "$smoke_path" 'run.display_title !== expectedDisplayTitle'
-require_contains "$smoke_path" 'const pullRequests = run.pull_requests ?? [];'
-require_contains "$smoke_path" 'pullRequests.length > 0 &&'
-require_contains "$smoke_path" '!pullRequests.some'
-require_contains "$smoke_path" 'pullRequest.head?.sha === identity.headSha'
-require_contains "$smoke_path" 'matchingRuns.push({ run, createdAt });'
-require_contains "$smoke_path" 'workflowRunQuery.head_sha = identity.headSha;'
-require_contains "$smoke_path" 'matching.conclusion === "cancelled"'
-require_contains "$smoke_path" 'waiting for an exact repository_dispatch replacement'
-require_contains "$smoke_path" 'const cancelledReplacementTimeoutMs = 5 * 60 * 1000;'
-require_contains "$smoke_path" 'Cancelled runtime-images run ${matching.id} has no exact repository_dispatch replacement '
-require_contains "$smoke_path" 'attempt_number: matching.run_attempt,'
-require_contains "$smoke_path" 'job.name === "PR Full-Stack Smoke"'
-require_contains "$smoke_path" 'step.name === "Run credential-free full-stack smoke"'
-require_contains "$smoke_path" 'fullSmokeJob?.status === "completed"'
-require_contains "$smoke_path" 'fullSmokeJob?.conclusion !== "success"'
-require_contains "$smoke_path" 'fullSmokeStep?.status === "completed"'
-require_contains "$smoke_path" 'fullSmokeStep?.conclusion !== "success"'
-require_contains "$smoke_path" 'credential-free full-stack smoke step did not pass'
-require_ordered_sequence \
-  "$smoke_path" \
-  'if (fullSmokeJob?.status === "completed") {' \
-  'if (fullSmokeJob?.conclusion !== "success") {' \
-  'PR Full-Stack Smoke job did not complete successfully:'
 # shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
 require_contains "$smoke_path" 'SMOKE_GATE_REQUIRED: ${{ github.event.action != '\''edited'\'' || github.event.changes.base.ref != null }}'
 # shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
@@ -2982,38 +2715,6 @@ if grep -Fq 'echo "required=${{' "$smoke_path" || grep -Fq 'echo "execute=${{' "
   echo "smoke_gate_context must pass expressions through step env" >&2
   exit 1
 fi
-require_contains "$smoke_path" 'Stopping obsolete completed smoke gate for'
-require_contains "$smoke_path" 'Stopping obsolete stale-snapshot smoke gate for'
-require_ordered_sequence \
-  "$smoke_path" \
-  '"runtime-images job lookup",' \
-  '"GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",' \
-  'attempt_number: matching.run_attempt,' \
-  'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
-require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
-require_ordered_sequence \
-  "$smoke_path" \
-  'async function failNonTerminalSnapshot(reason) {' \
-  'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {' \
-  'core.setFailed('
-require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {'
-require_ordered_sequence \
-  "$smoke_path" \
-  'if (remainingBeforeJobLookupMs <= 0) {' \
-  'await failNonTerminalSnapshot("before the workflow deadline");'
-require_ordered_sequence \
-  "$smoke_path" \
-  'if (remainingBeforeSnapshotSleepMs <= 0) {' \
-  'await failNonTerminalSnapshot("before the workflow deadline");'
-require_ordered_sequence \
-  "$smoke_path" \
-  'const snapshotRetrySummary = maxCompletedJobSnapshotRetries === 0' \
-  'await failNonTerminalSnapshot(snapshotRetrySummary);'
-if grep -Fq 'const matching = runs.find((run) => run.head_sha === headSha);' "$smoke_path"; then
-  echo "Smoke Gate must not accept a runtime-images run by head SHA alone" >&2
-  exit 1
-fi
-
 python3 - "$smoke_path" "$runtime_images_path" <<'PY'
 import re
 import sys
@@ -3627,6 +3328,7 @@ const github = {
       if (source.conclusion === "cancelled") return []; // No complete cancellation inventory is supplied by this fixture.
       jobQueries.push(input);
       return [{
+        id: 1000,
         name: "PR Full-Stack Smoke",
         status: "completed",
         conclusion: "success",
@@ -3658,8 +3360,9 @@ const run = new Function("github", "context", "core", `return (async () => {\n${
 async function check(conclusion, expectedFailure, expectedFailureText) {
   smokeStepConclusion = conclusion;
   const failures = [];
+  const infos = [];
   const core = {
-    info: () => {},
+    info: (message) => infos.push(message),
     warning: () => {},
     setFailed: (message) => failures.push(message),
   };
@@ -3670,6 +3373,99 @@ async function check(conclusion, expectedFailure, expectedFailureText) {
     }
   } else if (failures.length !== 0) {
     throw new Error(`successful smoke step was rejected: ${JSON.stringify(failures)}`);
+  }
+  return infos;
+}
+async function checkNativeSmokeEvidence() {
+  setExactEventRun();
+  const [exact] = availableRuns;
+  availableRuns.push(
+    {...exact, id: 203, pull_requests: [{number: 43, head: {sha: headSha}}]},
+    {...exact, id: 204, pull_requests: [{number: 42, head: {sha: baseSha}}]},
+    {...exact, id: 205, display_title: exact.display_title.replace("mode-required", "mode-metadata")},
+    {...exact, id: 206, event: "repository_dispatch"},
+  );
+  let jobStart = jobQueries.length;
+  await check("success", false);
+  assert.deepEqual(jobQueries.slice(jobStart).map(({run_id}) => run_id), [exact.id],
+    "another association, event, or metadata mode cannot displace the exact native producer");
+
+  const getPull = github.rest.pulls.get;
+  const paginate = github.paginate;
+  const listRuns = paginate.iterator;
+  const deadline = 90 * 60 * 1000;
+  const sparseJob = {status: "in_progress", conclusion: null};
+  const sparseStep = {steps: [{name: "Run credential-free full-stack smoke", status: "in_progress", conclusion: null}]};
+  const cases = [
+    {job: {conclusion: "failure"}, snapshots: 1, failure: "PR Full-Stack Smoke job did not complete successfully"},
+    {duplicate: true, snapshots: 1, failure: "with ambiguous producer jobs"},
+    {job: sparseJob, convergeAfter: 1, snapshots: 2, sleeps: [15000]},
+    {job: sparseStep, snapshots: 9, failure: "after 8 retries", sleeps: Array(8).fill(15000)},
+    {beforeJobs: deadline, snapshots: 0, failure: "before the workflow deadline", sleeps: []},
+    {job: sparseJob, afterFirstJob: deadline, snapshots: 1, failure: "before the workflow deadline", sleeps: []},
+    {job: sparseJob, afterFirstJob: deadline - 20, snapshots: 1, failure: "before the workflow deadline", sleeps: [20]},
+    {job: {conclusion: "failure"}, snapshots: 1, obsoleteRead: 1, notice: "Stopping obsolete completed smoke gate"},
+    {job: {conclusion: "failure"}, snapshots: 1, obsoleteRead: 2, notice: "Stopping obsolete failed full-smoke gate"},
+    {job: sparseJob, snapshots: 1, obsoleteRead: 2, afterFirstJob: deadline, notice: "Stopping obsolete stale-snapshot smoke gate"},
+  ];
+  for (const fixture of cases) {
+    setExactEventRun();
+    jobStart = jobQueries.length;
+    const startedAt = fakeNow;
+    const sleeps = [];
+    let pullsAfterJobs = 0;
+    onSmokeSleep = (milliseconds) => sleeps.push(milliseconds);
+    github.rest.pulls.get = async (...args) => {
+      const pull = await getPull(...args);
+      if (jobQueries.length > jobStart && ++pullsAfterJobs === fixture.obsoleteRead) {
+        return {data: {...pull.data, state: "closed"}};
+      }
+      return pull;
+    };
+    github.paginate = async (method, input) => {
+      const [job, ...otherJobs] = await paginate(method, input);
+      const snapshot = jobQueries.length - jobStart;
+      if (snapshot === 1 && fixture.afterFirstJob !== undefined) fakeNow = startedAt + fixture.afterFirstJob;
+      if (fixture.duplicate) return [job, {...job, id: job.id + 1}];
+      const change = snapshot <= (fixture.convergeAfter ?? Infinity) ? fixture.job : undefined;
+      return [{...job, ...change}, ...otherJobs];
+    };
+    github.paginate.iterator = async function* (...args) {
+      yield* listRuns(...args);
+      if (fixture.beforeJobs !== undefined) fakeNow = startedAt + fixture.beforeJobs;
+    };
+    try {
+      const infos = await check("success", Boolean(fixture.failure), fixture.failure);
+      assert.equal(jobQueries.length - jobStart, fixture.snapshots, fixture.failure ?? fixture.notice);
+      if (fixture.sleeps) assert.deepEqual(sleeps, fixture.sleeps, fixture.failure);
+      if (fixture.notice) assert(infos.some(message => message.startsWith(fixture.notice)), fixture.notice);
+    } finally {
+      github.rest.pulls.get = getPull;
+      github.paginate = paginate;
+      onSmokeSleep = null;
+    }
+  }
+
+  for (const hasPendingRun of [false, true]) {
+    setExactEventRun();
+    if (hasPendingRun) Object.assign(availableRuns[0], {status: "in_progress", conclusion: null});
+    else availableRuns = [];
+    jobStart = jobQueries.length;
+    let queriesAtClose;
+    onSmokeSleep = () => {
+      queriesAtClose ??= workflowRunQueries.length;
+      currentPullRequestState = "closed";
+    };
+    try {
+      const infos = await check("success", false);
+      assert(infos.some(message => message.includes("current PR state/base/head is closed/")));
+      assert(Number.isInteger(queriesAtClose) && workflowRunQueries.length - queriesAtClose <= 1,
+        "the wait must detect closure during the next poll");
+      assert.equal(jobQueries.length, jobStart);
+    } finally {
+      currentPullRequestState = "open";
+      onSmokeSleep = null;
+    }
   }
 }
 async function checkPartialPaginationRetry() {
@@ -3751,7 +3547,7 @@ async function checkIdentityQuotaFailures() {
     onSmokeSleep = originalSleep;
   }
 }
-checkPartialPaginationRetry().then(checkIdentityQuotaFailures).then(() => {
+checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQuotaFailures).then(() => {
   setExactEventRun(101);
   return check("skipped", true, "credential-free full-stack smoke step did not pass");
 })
