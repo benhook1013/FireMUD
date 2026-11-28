@@ -142,7 +142,11 @@ jq -e \
 }
 
 if [[ $# -eq 7 ]]; then
-  # The exact PR and merge-parent reads above are followed by the source
-  # attempt fence, making this helper the final evidence cutoff.
+  # A comparison read before the attempt lookup cannot detect a base advance
+  # during that lookup. Re-read the exact comparison after confirming the
+  # pinned attempt, before the caller's final eligibility/apply fence.
   require_current_run_attempt "$6" "$7" "$STAGE after the final PR comparison"
+  bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh \
+    "$PR_NUMBER" "$EXPECTED_HEAD_SHA" "$EXPECTED_BASE_SHA" "$EXPECTED_MERGE_SHA" \
+    "$STAGE after the final source attempt"
 fi

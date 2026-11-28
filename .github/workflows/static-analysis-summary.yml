@@ -181,6 +181,7 @@ jobs:
             };
 
             let remainingJobInventories = 24;
+            let jobInventoryExhausted = false;
             const workflowRunFor = async (workflowId, gateName) => {
               const workflowName = workflowId === "codeql.yml" ? "CodeQL Analysis" : "License Gate";
               const expectedTitle = `${workflowName} pr-${issueNumber} base-${baseSha} head-${headSha}`;
@@ -205,6 +206,7 @@ jobs:
                   throw new Error("Static summary candidate identity is unavailable.");
                 }
                 if (remainingJobInventories === 0) {
+                  jobInventoryExhausted = true;
                   core.info("Static analysis job inventory budget exhausted. Current evidence is unavailable.");
                   return {status: "unavailable", jobs: []};
                 }
@@ -229,6 +231,9 @@ jobs:
                 ] : [licenseChangeJob])];
                 const duplicate = !mismatched &&
                   evidenceNames.some(name => data.jobs.filter(job => job.name === name).length > 1);
+                // Keep the native outcome separate from the displayed job evidence.
+                // The final read fences both terminal and pending snapshots.
+                const attempt = {...candidate, nativeStatus: candidate.status, nativeConclusion: candidate.conclusion};
                 if (mismatched || duplicate) {
                   // Do not replace a summary from a newer attempt with an older ambiguous snapshot.
                   const {data: currentRun} = await github.rest.actions.getWorkflowRun({
@@ -239,7 +244,7 @@ jobs:
                       currentRun.display_title !== expectedTitle || associatedBaseRef(currentRun) !== baseRef) {
                     throw new Error("Static summary cannot confirm the current workflow attempt.");
                   }
-                  return { ...candidate, status: "unavailable", conclusion: null, jobs: [] };
+                  return { ...attempt, status: "unavailable", conclusion: null, jobs: [] };
                 }
                 // Use native job and step evidence to exclude metadata-only
                 // edits, including successful same-name preservation jobs.
@@ -280,19 +285,19 @@ jobs:
                     (!enforcementCompleted || enforcement[0].conclusion !== "success" ||
                      (preservation.length > 0 && (preservation.length !== 1 ||
                       preservation[0].status !== "completed" || preservation[0].conclusion !== "skipped")))) {
-                  return { ...candidate, jobs: data.jobs.map(job => job === gate
+                  return { ...attempt, jobs: data.jobs.map(job => job === gate
                     ? { ...job, status: "unavailable", conclusion: null } : job) };
                 }
                 if (!gate) {
                   if (candidate.status === "completed" && terminalFailure.has(candidate.conclusion)) {
-                    return { ...candidate, jobs: data.jobs };
+                    return { ...attempt, jobs: data.jobs };
                   }
                   const status = ["queued", "in_progress", "pending", "requested", "waiting"].includes(candidate.status)
                     ? "in_progress"
                     : "unavailable";
-                  return { ...candidate, status, conclusion: null, jobs: data.jobs };
+                  return { ...attempt, status, conclusion: null, jobs: data.jobs };
                 }
-                return { ...candidate, jobs: data.jobs };
+                return { ...attempt, jobs: data.jobs };
               }
               return null;
             };
@@ -345,42 +350,8 @@ jobs:
             const workflowRuns = await selectWorkflowRuns();
             // Each serialized producer completion publishes one bounded snapshot.
             // A running counterpart stays pending until its completion callback refreshes this comment.
-            const checks = resolveStatuses(workflowRuns);
-
-            const gateResults = checks.slice(0, gateChecks.length);
-            const detailResults = checks.slice(gateChecks.length);
-
-            const failedChecks = gateResults.filter(([, result]) =>
-              terminalFailure.has(result)
-            );
-            const pendingChecks = gateResults.filter(([, result]) =>
-              pendingStatuses.has(result)
-            );
-
-            const unavailableChecks = gateResults.filter(([, result]) => result === "unavailable");
-
-            let headline = "⏳ Static analysis evidence is unavailable";
-            const passing = gateResults.every(([, result]) => result === "success");
-            if (passing) {
-              headline = "✅ Static analysis checks passed";
-            } else if (failedChecks.length > 0) {
-              headline = "❌ Static analysis checks failed";
-            } else if (unavailableChecks.length === 0 && pendingChecks.length > 0) {
-              headline = "⏳ Static analysis checks are still running";
-            }
-
-            const body = [
-              "### Static Analysis Summary",
-              headline,
-              "",
-              ...gateResults.map(([name, result]) => `- ${statusIcon(result)} ${name}: \`${result}\``),
-              "",
-              "CodeQL breakdown",
-              "",
-              `Source: base ${baseRef}@${baseSha}, head ${headSha}`,
-              "",
-              ...detailResults.map(([name, result]) => `- ${statusIcon(result)} ${name}: \`${result}\``),
-            ].join("\n");
+            let checks = resolveStatuses(workflowRuns);
+            const passing = checks.slice(0, gateChecks.length).every(([, result]) => result === "success");
 
             const comments = await github.paginate(github.rest.issues.listComments, {
               ...context.repo,
@@ -416,7 +387,7 @@ jobs:
               if (current?.id !== run.id || current.run_attempt !== run.run_attempt ||
                   current.event !== "pull_request" || current.head_sha !== headSha ||
                   current.display_title !== run.display_title || associatedBaseRef(current) !== baseRef ||
-                  (passing && (current.status !== run.status || current.conclusion !== run.conclusion))) {
+                  current.status !== run.nativeStatus || current.conclusion !== run.nativeConclusion) {
                 core.info("A selected producer attempt changed while static analysis was being summarized.");
                 return;
               }
@@ -424,7 +395,9 @@ jobs:
             if (passing) {
               const latest = await selectWorkflowRuns();
               const latestChecks = resolveStatuses(latest);
-              if (Object.entries(workflowRuns).some(([name, selected]) =>
+              if (jobInventoryExhausted) {
+                checks = latestChecks;
+              } else if (Object.entries(workflowRuns).some(([name, selected]) =>
                 ["id", "run_attempt", "status", "conclusion"].some(field =>
                   selected?.[field] !== latest[name]?.[field])) ||
                   checks.some(([, result], index) => result !== latestChecks[index][1])) {
@@ -446,6 +419,40 @@ jobs:
               return matches;
             };
             if (!(await comparisonIsCurrent())) return;
+
+            const gateResults = checks.slice(0, gateChecks.length);
+            const detailResults = checks.slice(gateChecks.length);
+
+            const failedChecks = gateResults.filter(([, result]) =>
+              terminalFailure.has(result)
+            );
+            const pendingChecks = gateResults.filter(([, result]) =>
+              pendingStatuses.has(result)
+            );
+
+            const unavailableChecks = gateResults.filter(([, result]) => result === "unavailable");
+
+            let headline = "⏳ Static analysis evidence is unavailable";
+            if (gateResults.every(([, result]) => result === "success")) {
+              headline = "✅ Static analysis checks passed";
+            } else if (failedChecks.length > 0) {
+              headline = "❌ Static analysis checks failed";
+            } else if (unavailableChecks.length === 0 && pendingChecks.length > 0) {
+              headline = "⏳ Static analysis checks are still running";
+            }
+
+            const body = [
+              "### Static Analysis Summary",
+              headline,
+              "",
+              ...gateResults.map(([name, result]) => `- ${statusIcon(result)} ${name}: \`${result}\``),
+              "",
+              "CodeQL breakdown",
+              "",
+              `Source: base ${baseRef}@${baseSha}, head ${headSha}`,
+              "",
+              ...detailResults.map(([name, result]) => `- ${statusIcon(result)} ${name}: \`${result}\``),
+            ].join("\n");
 
             if (existing && existing.body !== body) {
               await github.rest.issues.updateComment({

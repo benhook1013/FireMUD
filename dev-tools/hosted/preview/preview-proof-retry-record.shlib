@@ -242,6 +242,7 @@ write_preview_retry_retirement_cursor() {
 
 retire_merged_preview_retry_entries() {
   local verify_terminal="${1:-}" holder initial holder_uid entries cursor after last namespace pr_number pr runtime row old_row phase
+  local retirement_failed=false
   [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
   holder="$(read_preview_retry_holder)" || return 1
   holder_uid="$(jq -er '.metadata.uid' <<<"$holder")" || return 1
@@ -252,7 +253,7 @@ retire_merged_preview_retry_entries() {
       elif ($annotations | has($k) | not) then null
       else $annotations[$k]
         | if type == "string" and startswith($repo) and
-            (ltrimstr($repo) | test("^pr-[1-9][0-9]{0,50}$"))
+            (ltrimstr($repo) | test("\\Apr-[1-9][0-9]{0,50}\\z"))
           then . else error("invalid preview retry retirement cursor") end
       end
   ' <<<"$initial")" || return 1
@@ -294,12 +295,17 @@ retire_merged_preview_retry_entries() {
     # only while this exact canonical row remains unchanged under the holder CAS.
     runtime="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)" || continue
     [[ -z "$runtime" ]] || continue
-    write_preview_retry_entry "$holder" "$namespace" null >/dev/null || return 1
+    if ! holder="$(write_preview_retry_entry "$holder" "$namespace" null)"; then
+      echo "Unable to retire preview proof-retry row for merged PR #${pr_number}; retaining it and continuing the bounded sweep." >&2
+      retirement_failed=true
+      continue
+    fi
     echo "Retired the proof-retry record for merged PR #$pr_number."
   done < <(jq -r '.keys[]' <<<"$entries")
   if [[ -n "$last" ]] && jq -e '.partial' <<<"$entries" >/dev/null; then
     holder="$(read_preview_retry_holder)" || return 1
     write_preview_retry_retirement_cursor "$holder" "$holder_uid" "$cursor" "$GITHUB_REPOSITORY:$last" || return 1
   fi
-  report_preview_retry_holder_headroom "$holder_uid"
+  report_preview_retry_holder_headroom "$holder_uid" || return 1
+  [[ "$retirement_failed" == false ]]
 }

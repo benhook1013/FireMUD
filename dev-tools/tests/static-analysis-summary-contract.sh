@@ -736,7 +736,7 @@ async function assertProducerSelectionRace() {
     jobRequests.length = 0;
   }
 }
-async function assertSharedJobInventoryBudget() {
+async function assertSharedJobInventoryBudget(exhaustDuringRecheck = false) {
   const assert = require("node:assert/strict");
   const savedPaginate = github.paginate;
   const savedRequest = github.request;
@@ -754,11 +754,12 @@ async function assertSharedJobInventoryBudget() {
   github.paginate = async (method, input) => {
     const rows = await savedPaginate(method, input);
     if (method !== codeqlListWorkflowRuns) return rows;
-    if (input.workflow_id === "codeql.yml") return rows.filter(row => row.id === 200);
-    const substantive = rows.find(row => row.id === 300);
+    const codeql = input.workflow_id === "codeql.yml";
+    if (codeql && !exhaustDuringRecheck) return rows.filter(row => row.id === 200);
+    const substantive = rows.find(row => row.id === (codeql ? 100 : 300));
     assert(substantive);
-    const laterMetadata = Array.from({length: 30}, (_, offset) => ({
-      ...substantive, id: 8000 + offset, created_at: "2026-09-25T00:00:00Z",
+    const laterMetadata = Array.from({length: exhaustDuringRecheck ? 6 : 30}, (_, offset) => ({
+      ...substantive, id: (codeql ? 9000 : 8000) + offset, created_at: "2026-09-25T00:00:00Z",
       status: "completed", conclusion: "skipped",
     }));
     return rememberWorkflowRuns([substantive, ...laterMetadata]);
@@ -768,14 +769,21 @@ async function assertSharedJobInventoryBudget() {
     syntheticInventories += 1;
     return {data: {total_count: 1, jobs: [{
       id: input.run_id * 10, run_id: input.run_id, run_attempt: input.attempt_number,
-      head_sha: headSha, name: "PR Metadata Edit (License Gate)", status: "completed", conclusion: "skipped",
+      head_sha: headSha, name: `PR Metadata Edit (${input.run_id >= 9000 ? "CodeQL" : "License"} Gate)`,
+      status: "completed", conclusion: "skipped",
     }]}};
   };
   try {
     await run(github, context, core);
-    assert.equal(jobRequests.length - initialRealInventories, 1);
-    assert.equal(syntheticInventories, 23, "both selections share the callback budget");
-    assert(calls.updated.slice(start).some(row => row.body.includes("License gate: \`unavailable\`")));
+    assert.equal(jobRequests.length - initialRealInventories, exhaustDuringRecheck ? 3 : 1);
+    assert.equal(syntheticInventories, exhaustDuringRecheck ? 21 : 23, "both selections share the callback budget");
+    const published = calls.updated.slice(start);
+    assert.equal(published.length, 1);
+    assert(published[0].body.includes("License gate: \`unavailable\`"));
+    if (exhaustDuringRecheck) {
+      assert(published[0].body.includes("Static analysis evidence is unavailable"));
+      assert(!published[0].body.includes("Static analysis checks passed"));
+    }
   } finally {
     github.paginate = savedPaginate;
     github.request = savedRequest;
@@ -786,7 +794,9 @@ async function assertFinalProducerRead() {
   const originalPaginate = github.paginate;
   const originalRequest = github.request;
   const originalGetRun = github.rest.actions.getWorkflowRun;
-  for (const change of ["codeql-attempt", "license-outcome", "superseding-codeql", "stable"]) {
+  for (const change of ["codeql-attempt", "license-outcome", "superseding-codeql", "stable",
+    "pending-to-failure", "stable-pending"]) {
+    const licensePending = ["pending-to-failure", "stable-pending"].includes(change);
     currentHeadSha = headSha; currentBaseSha = baseSha;
     currentBaseRef = "develop"; pullRequestReads = 0;
     let licenseJobReads = 0;
@@ -794,10 +804,15 @@ async function assertFinalProducerRead() {
     github.paginate = async (method, input) => {
       const rows = await originalPaginate(method, input);
       if (method === checksListForRef) {
-        return rows.map(row => ({...row, status: "completed", conclusion: "success"}));
+        return rows.map(row => licensePending && row.details_url.includes("/runs/300/")
+          ? {...row, status: "in_progress", conclusion: null}
+          : {...row, status: "completed", conclusion: "success"});
       }
       if (method !== codeqlListWorkflowRuns) return rows;
       const selected = rows.filter(row => row.id === (input.workflow_id === "codeql.yml" ? 200 : 300));
+      if (licensePending && input.workflow_id === "license-scan.yml") {
+        return rememberWorkflowRuns(selected.map(row => ({...row, status: "in_progress", conclusion: null})));
+      }
       if (change !== "superseding-codeql" || input.workflow_id !== "codeql.yml" || !directReads.includes(300)) {
         return selected;
       }
@@ -818,6 +833,9 @@ async function assertFinalProducerRead() {
       if (change === "license-outcome" && id === 300) {
         return {data: {...result.data, status: "in_progress", conclusion: null}};
       }
+      if (change === "pending-to-failure" && id === 300) {
+        return {data: {...result.data, status: "completed", conclusion: "failure"}};
+      }
       return result;
     };
     const before = mutationCounts();
@@ -828,11 +846,12 @@ async function assertFinalProducerRead() {
       github.request = originalRequest;
       github.rest.actions.getWorkflowRun = originalGetRun;
     }
-    if (change === "stable") {
+    if (change === "stable" || change === "stable-pending") {
       const published = [...calls.updated.slice(before[0]), ...calls.created.slice(before[1])];
+      const headline = licensePending ? "Static analysis checks are still running" : "Static analysis checks passed";
       if (directReads.join(",") !== "200,300" || published.length !== 1 ||
-          !published[0].body.includes("Static analysis checks passed")) {
-        throw new Error("a stable passing selection must recheck both attempts and publish");
+          !published[0].body.includes(headline)) {
+        throw new Error("a stable selection must recheck both attempts and publish its current headline");
       }
     } else {
       const changedId = change === "codeql-attempt" ? 200 : 300;
@@ -1183,7 +1202,11 @@ async function assertInterruptedRecovery() {
     throw new Error("later callback must recover after interrupted reconciliation");
   }
 }
+const initialCallbackStart = jobRequests.length;
 run(github, context, core).then(async () => {
+  if (!jobRequests.slice(initialCallbackStart).some(input => input.run_id === 270 && input.attempt_number === 1)) {
+    throw new Error("initial metadata race was not classified from its exact candidate attempt");
+  }
   if (calls.paginate.length !== 3) throw new Error(`expected three paginated calls, got ${calls.paginate.length}`);
   if (!calls.paginate.every(({ input }) => input.per_page === 100)) throw new Error("all API listings must request page size 100");
   if (calls.updated.length !== 1 || calls.updated[0].comment_id !== 2) throw new Error("oldest bot summary was not updated");
@@ -1263,6 +1286,7 @@ run(github, context, core).then(async () => {
                 await assertAttemptEvidencePinnedWhenLiveHeadAdvances();
                 await assertProducerSelectionRace();
                 await assertSharedJobInventoryBudget();
+                await assertSharedJobInventoryBudget(true);
                 await assertFinalProducerRead();
                 await assertLicenseSetupFailureClassification();
                 await assertCodeqlSetupFailureClassification();
@@ -1271,7 +1295,6 @@ run(github, context, core).then(async () => {
                 await assertSkippedRequiredGates();
                 await assertInterruptedRecovery();
                 await assertAssociationSelection();
-                if (!jobRequests.some(input => input.run_id === 270)) throw new Error("metadata race was not classified from candidate jobs");
                 const savedRequest = github.request;
                 const savedPaginate = github.paginate;
                 github.paginate = async (method, input) => {

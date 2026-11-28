@@ -42,7 +42,11 @@ if write_preview_retry_entry "$snapshot" "$ns" "$record" > blocked 2>diagnostic;
 test "$(wc -l <calls)" = 1
 test "$(wc -l <kubectl-invocations)" = "$before_overflow_invocations"
 grep -F 'would exceed the Kubernetes 1 MiB data limit' diagnostic >/dev/null
-snapshot=$(holder 524287 | jq -c --arg rec "$record" '.data["pr-123"]=$rec')
+record_bytes=$(jq -nr --argjson record "$record" '$record | tojson | utf8bytelength')
+filler_bytes=$((1048576 - record_bytes - 1))
+snapshot=$(holder 0 | jq -c --argjson bytes "$filler_bytes" --arg rec "$record" \
+  '.data["pr-789"]=("a"*$bytes) | .data["pr-123"]=$rec')
+test "$(jq -r '[.data[] | utf8bytelength] | add' <<<"$snapshot")" = 1048576
 write_preview_retry_entry "$snapshot" "$ns" null > retired
 printf '%s\n' "$snapshot" > before-retirement
 jq -e --slurpfile before before-retirement '
@@ -85,14 +89,24 @@ grep -F 'headroom: unknown' <<<"$unknown_report" >/dev/null
 test "$(wc -l <calls)" = "$before_report_calls"
 test "$(wc -l <kubectl-invocations)" = "$before_report_invocations"
 
-# Leave exactly enough room for the replacement, then add a single binary byte.
-record_bytes=$(jq -nr --argjson record "$record" '$record | tojson | utf8bytelength')
-snapshot=$(holder 0 | jq -c --argjson bytes "$((1048576 - 1 - record_bytes))" --arg rec "$(jq -c '.count=2' <<<"$record")" '.data["pr-789"]=("a"*$bytes) | .data["pr-123"]=$rec')
-write_preview_retry_entry "$snapshot" "$ns" "$record" > boundary
+# The old row is one byte shorter than the replacement. Include one decoded
+# binary byte so the starting ConfigMap is exactly at the API limit.
+old_record="$(jq -c '.count=1' <<<"$record")"
+larger_record="$(jq -c '.image += "x"' <<<"$old_record")"
+old_record_bytes="$(jq -nr --argjson record "$old_record" '$record | tojson | utf8bytelength')"
+larger_record_bytes="$(jq -nr --argjson record "$larger_record" '$record | tojson | utf8bytelength')"
+test "$larger_record_bytes" -eq "$((old_record_bytes + 1))"
+filler_bytes=$((1048576 - 1 - 1 - old_record_bytes))
+snapshot=$(holder 0 | jq -c --argjson bytes "$filler_bytes" --arg rec "$old_record" \
+  '.data["pr-789"]=("a"*$bytes) | .data["pr-123"]=$rec')
+test "$(jq -r '[.data[] | utf8bytelength] | add' <<<"$snapshot")" = 1048575
+write_preview_retry_entry "$snapshot" "$ns" "$larger_record" > boundary
 test "$(wc -l <calls)" = 3
-snapshot=$(jq -c '.binaryData={one:"YQ=="}' <<<"$snapshot")
+snapshot=$(holder 0 | jq -c --argjson bytes "$filler_bytes" --arg rec "$old_record" \
+  '.data["pr-789"]=("a"*$bytes) | .data["pr-123"]=$rec | .binaryData={one:"YQ=="}')
+test "$(jq -r '([.data[] | utf8bytelength] | add) + 1' <<<"$snapshot")" = 1048576
 before_overflow_invocations="$(wc -l <kubectl-invocations)"
-if write_preview_retry_entry "$snapshot" "$ns" "$record" > blocked_binary 2>diagnostic_binary; then exit 1; fi
+if write_preview_retry_entry "$snapshot" "$ns" "$larger_record" > blocked_binary 2>diagnostic_binary; then exit 1; fi
 test ! -s blocked_binary
 test "$(wc -l <calls)" = 3
 test "$(wc -l <kubectl-invocations)" = "$before_overflow_invocations"

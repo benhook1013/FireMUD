@@ -153,7 +153,7 @@ function admissionFixture() {
         if (state.dispatchError) throw state.dispatchError;
         // Registration becomes visible after the fixture's first two-second wait.
         state.newRun = makeRun({id: state.nextId++, created_at: state.dispatchCreatedAt ??
-          new Date(Date.now() + 2000).toISOString()});
+          new Date(state.now + 2000).toISOString()});
         if (state.loseDispatchResponse) throw new Error('response lost after dispatch acceptance');
         return {status: state.dispatchStatus ?? 204};
       },
@@ -594,19 +594,19 @@ test('admission rereads PR and base through pending mergeability, a stale base p
   f.state.missingExactCommitReads = 1;
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
   assert.deepEqual(f.state.commitRefs, [E, A, A, A, A, A]);
-  assert.equal(f.state.baseReads, 8);
+  assert.equal(f.state.baseReads, 12);
   assert.deepEqual(f.state.waits, [2000, 2000, 2000, 2000, 2000]);
   assert.equal(f.sent[0].client_payload.merge_sha, A);
 });
 
-test('admission identity reads honor a supported provider Retry-After', async () => {
+test('admission honors a short GitHub throttle during the final identity check', async () => {
   const f = admissionFixture();
   const read = f.admission.github.rest.pulls.get;
   const wait = f.admission.sleep;
   let observedRetries = 0;
   f.admission.github.rest.pulls.get = async request => {
-    if (observedRetries++ === 0) throw Object.assign(new Error('rate limited'), {
-      status: 429, response: {headers: {'retry-after': '7'}},
+    if (f.claimRefs.size > 0 && observedRetries++ === 0) throw Object.assign(new Error('rate limited'), {
+      status: 403, response: {headers: {'retry-after': '7'}},
     });
     return read(request);
   };
@@ -617,9 +617,37 @@ test('admission identity reads honor a supported provider Retry-After', async ()
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
   assert.equal(f.state.waits[0], 7000);
   assert.equal(f.sent.length, 1);
+  const [claim] = f.claimTags.values();
+  assert.ok(Date.parse(f.state.newRun.created_at) > Date.parse(claim.tagger.date));
 });
 
-test('a final rate-limited recheck with insufficient retry time records no send', async () => {
+test('an ordinary admission permission refusal does not retry or send', async () => {
+  const f = admissionFixture();
+  const read = f.admission.github.rest.pulls.get;
+  f.admission.github.rest.pulls.get = async request => {
+    if (f.claimRefs.size > 0) throw Object.assign(new Error('forbidden'), {status: 403});
+    return read(request);
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'pre-send-unavailable');
+  assert.deepEqual(f.state.waits, []);
+  assert.deepEqual(f.sent, []);
+});
+
+test('an unchanged final PR response cannot mask a base advance before send', async () => {
+  const f = admissionFixture();
+  const read = f.admission.github.rest.pulls.get;
+  let readsAfterClaim = 0;
+  f.admission.github.rest.pulls.get = async request => {
+    const result = await read(request);
+    if (f.claimRefs.size > 0 && ++readsAfterClaim === 2) f.state.base = D;
+    return result;
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
+  assert.equal(readsAfterClaim, 2);
+  assert.deepEqual(f.sent, []);
+});
+
+test('a final throttle that outlasts the receipt window keeps the exact claim held', async () => {
   const f = admissionFixture();
   const read = f.admission.github.rest.pulls.get;
   let claimed = false;
@@ -635,9 +663,38 @@ test('a final rate-limited recheck with insufficient retry time records no send'
     }
     return read(request);
   };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'pre-send-unavailable');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
   assert.equal(limitedReads, 1);
   assert.deepEqual(f.state.waits, []);
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.claimRefs.size, 1);
+  assert.equal(f.outputs.has('pre-send-unavailable_claim'), false);
+});
+
+test('a final throttle can leave time for a no-send receipt after the send cutoff', async () => {
+  const f = admissionFixture();
+  const read = f.admission.github.rest.pulls.get;
+  const wait = f.admission.sleep;
+  const write = f.admission.github.rest.git.createRef;
+  let retryAt;
+  f.state.afterClaim = () => { f.state.now += 205_000; };
+  f.admission.github.rest.pulls.get = async request => {
+    if (f.claimRefs.size > 0) {
+      retryAt = f.state.now + 22_000;
+      throw Object.assign(new Error('rate limited'), {status: 403, response: {headers: {'retry-after': '22'}}});
+    }
+    return read(request);
+  };
+  f.admission.sleep = async delay => {
+    f.state.now += delay;
+    await wait(delay);
+  };
+  f.admission.github.rest.git.createRef = async request => {
+    if (retryAt !== undefined) assert.ok(f.state.now >= retryAt, 'receipt write must honor Retry-After');
+    return write(request);
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'pre-send-unavailable');
+  assert.deepEqual(f.state.waits, [22_000]);
   assert.deepEqual(f.sent, []);
   assert.ok(f.outputs.get('pre-send-unavailable_claim'));
 });
@@ -736,7 +793,7 @@ test('admission rereads the pinned comparison after the producer lookup before f
   assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
   assert.deepEqual(f.state.producerReads, [300]);
   assert.deepEqual(f.state.commitRefs, [A, A]);
-  assert.equal(f.state.baseReads, 3);
+  assert.equal(f.state.baseReads, 5);
   assert.deepEqual(f.sent, []);
   assert.equal(f.claimTags.size, 0);
 });
@@ -1372,6 +1429,84 @@ test('native skipped tag step with equal timestamps proves no write after prefli
   assert.equal(f.sent.length, 1);
 });
 
+test('exact expiry recorded after a failed download permits one replacement before any registry work', async t => {
+  for (const proof of ['exact', 'missing marker', 'wrong attempt', 'login started']) {
+    await t.test(proof, async () => {
+      const f = expiredPublicationFixture();
+      const [validation, login, write] = failedPublisherSteps(f);
+      validation.conclusion = 'skipped';
+      const download = {name: 'Download successful PR image artifacts', status: 'completed', conclusion: 'failure'};
+      const attempt = proof === 'wrong attempt' ? 1 : 2;
+      const marker = {name: `Exact runtime artifact expired after download failure source-300-${attempt} artifact-9001 ${f.artifact.digest}`,
+        status: 'completed', conclusion: 'failure'};
+      if (proof === 'login started') login.conclusion = 'success';
+      const steps = [download, ...(proof === 'missing marker' ? [] : [marker]), validation, login, write];
+      Object.assign(f.fixed, {conclusion: 'failure', steps});
+      assert.equal(await admitRuntimeRefresh(f.admission), proof === 'exact' ? 'dispatched-observed' : 'already-complete');
+      assert.equal(f.sent.length, proof === 'exact' ? 1 : 0);
+    });
+  }
+});
+
+function diagnosticPublicationFixture(attempt = 1) {
+  const f = expiredPublicationFixture();
+  const jobs = f.receiverJobs.get('300:2');
+  if (attempt === 1) {
+    const previous = jobs[0].steps.find(step => step.name.startsWith('Runtime refresh claim generation'));
+    previous.name = previous.name.replace(' attempt 2 ', ' attempt 1 ');
+    f.receiver.run_attempt = 1;
+    f.receiverJobs.set('300:1', jobs.map(job => Object.assign(job, {run_attempt: 1})));
+    f.receiverJobs.delete('300:2');
+  }
+  const producer = jobs.find(job => job.name.startsWith('PR Full-Stack Smoke'));
+  producer.name = 'PR Full-Stack Smoke (runtime-required=true)';
+  producer.steps = [
+    ...['Known canonical transition PLAY failure with successful authenticated cleanup',
+      'Stop smoke stack', 'Require successful runtime smoke and authenticated cleanup'].map(name => ({
+      name, status: 'completed', conclusion: 'success',
+    })),
+    ...['Export fixed-tag preview image artifact', 'Upload preview image artifact'].map(name => ({
+      name, status: 'completed', conclusion: 'skipped',
+    })),
+  ];
+  f.admission.github.rest.actions.listWorkflowRunArtifacts = async () => assert.fail('diagnostic has no upload');
+  return {...f, producer};
+}
+
+test('a proven diagnostic without an upload requalifies only after the exact PR loses its waiver label', async () => {
+  const f = diagnosticPublicationFixture();
+  f.state.labels = [{name: 'canonical-play-transition'}];
+  assert.equal(await admitRuntimeRefresh(f.admission), 'diagnostic-no-publication');
+  assert.deepEqual(f.sent, []);
+  f.state.labels = [];
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['2']);
+});
+
+test('the diagnostic replacement leaves a no-send receipt if the label is restored before dispatch', async () => {
+  const f = diagnosticPublicationFixture();
+  f.state.labels = [];
+  f.state.afterClaim = () => { f.state.labels = [{name: 'canonical-play-transition'}]; };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
+  assert.deepEqual(f.sent, []);
+  assert.ok(f.outputs.get('unsent_claim'));
+});
+
+test('a later diagnostic cannot settle an earlier attempt that may have uploaded images', async () => {
+  const f = diagnosticPublicationFixture(2);
+  f.state.labels = [];
+  assert.equal(await admitRuntimeRefresh(f.admission), 'diagnostic-no-publication');
+  assert.deepEqual(f.sent, []);
+});
+
+test('a diagnostic without affirmative skipped-upload evidence cannot be replaced', async () => {
+  const f = diagnosticPublicationFixture();
+  f.state.labels = [];
+  f.producer.steps.pop();
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-complete');
+  assert.deepEqual(f.sent, []);
+});
+
 test('a successful producer stays held when expiry or the pre-write publisher outcome is uncertain', async t => {
   for (const [name, change] of Object.entries({
     'available archive': f => {f.artifact.expired = false;},
@@ -1633,6 +1768,9 @@ async function execute(f, sent = []) {
     repos: {
       getCommit: async ({ref}) => {
         (f.mergeReads ??= []).push(ref);
+        if (ref === f.recordedMerge.sha && f.recordedMergeStatus) {
+          throw Object.assign(new Error('Recorded merge lookup failed'), {status: f.recordedMergeStatus});
+        }
         return {data: ref === f.recordedMerge.sha ? f.recordedMerge :
           f.pendingMerges?.[ref] ?? (ref === f.resolvedMerge?.sha ? f.resolvedMerge : f.merge)};
       },
@@ -1684,6 +1822,33 @@ test('a merge-reported source can request exact images for an eligible stacked P
     assert.equal((await execute(f)).length, bound ? 1 : 0, nativeBinding);
     assert.deepEqual(f.mergeReads, bound ? [A] : undefined, nativeBinding);
   }
+});
+
+test('a head-reported plan can refresh the exact live merge after its old event merge disappears', async () => {
+  const f = fixture();
+  f.recordedMergeStatus = 404;
+  f.jobs[0].steps[1] = tupleStep('resolved', B, A);
+  const [dispatch] = await execute(f);
+  assert.deepEqual(dispatch.client_payload, {pr_number: '7', base_ref: 'develop',
+    base_sha: B, head_sha: C, merge_sha: A, preview_only: true});
+  assert.deepEqual(f.mergeReads, [E, A]);
+});
+
+test('missing event merge still holds a merge-reported source or a stale resolved plan', async () => {
+  const mergeReported = fixture();
+  mergeReported.run.head_sha = E;
+  mergeReported.jobs[0].head_sha = E;
+  mergeReported.recordedMergeStatus = 404;
+  mergeReported.jobs[0].steps[1] = tupleStep('resolved', B, A);
+  assert.deepEqual(await execute(mergeReported), []);
+  assert.deepEqual(mergeReported.mergeReads, [E]);
+
+  const stale = fixture();
+  stale.recordedMergeStatus = 404;
+  const oldPlan = 'd'.repeat(40);
+  stale.jobs[0].steps[1] = tupleStep('resolved', D, oldPlan);
+  assert.deepEqual(await execute(stale), []);
+  assert.deepEqual(stale.mergeReads, [E, A]);
 });
 
 test('a merge-reported source must prove the recorded merge parent order', async () => {

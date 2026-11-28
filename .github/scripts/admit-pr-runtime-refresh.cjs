@@ -27,6 +27,13 @@ module.exports = async function admitPrRuntimeRefresh({
   const claimWriteTimeoutMs = 10_000;
   const dispatchTimeoutMs = 15_000;
 
+  class IdentityThrottle extends Error {
+    constructor(cause, retryAt) {
+      super('Exact runtime comparison read is rate limited.', {cause});
+      this.retryAt = retryAt;
+    }
+  }
+
   const fail = message => { throw new Error(message); };
   const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const isPositiveInteger = value => Number.isSafeInteger(value) && value > 0;
@@ -42,7 +49,7 @@ module.exports = async function admitPrRuntimeRefresh({
   const isNotFound = error => error?.status === 404 || error?.response?.status === 404;
   const transientIdentityRead = error => {
     const status = error?.status ?? error?.response?.status;
-    if (status === 429) {
+    if (status === 403 || status === 429) {
       const headers = error?.response?.headers;
       const retryAfter = isRecord(headers)
         ? Object.entries(headers).filter(([name]) => name.toLowerCase() === 'retry-after') : [];
@@ -51,7 +58,7 @@ module.exports = async function admitPrRuntimeRefresh({
       const delayMs = seconds * 1000;
       if (retryAfter.length !== 1 || typeof value !== 'string' || String(seconds) !== value ||
           seconds < 0 || !Number.isSafeInteger(delayMs)) throw error;
-      return {error, delayMs};
+      return {error: new IdentityThrottle(error, now() + delayMs)};
     }
     if ([408, 500, 502, 503, 504].includes(status)) return {error};
     throw error;
@@ -99,7 +106,20 @@ module.exports = async function admitPrRuntimeRefresh({
     pull.head?.sha === input.head_sha && pull.base?.ref === input.base_ref &&
     (pull.mergeable === true || pull.mergeable === null) &&
     typeof pull.mergeable_state === 'string' && !['dirty', 'conflicting'].includes(pull.mergeable_state);
-  const observeIdentity = async deadline => {
+  const baseMatches = async deadline => {
+    try {
+      const ref = dataOf(await github.rest.git.getRef({...contextRepo, ref: `heads/${input.base_ref}`,
+        ...identityRequest(deadline)}));
+      return ref?.ref === `refs/heads/${input.base_ref}` && ref.object?.sha === input.base_sha;
+    } catch (error) {
+      if (isNotFound(error)) return false;
+      return transientIdentityRead(error);
+    }
+  };
+  const transitionLabelAbsent = pull => Array.isArray(pull.labels) &&
+    pull.labels.every(label => typeof label?.name === 'string') &&
+    !pull.labels.some(label => label.name === 'canonical-play-transition');
+  const observeIdentity = async (deadline, requireNoTransitionLabel) => {
     let pullResponse;
     try {
       pullResponse = await github.rest.pulls.get({...contextRepo, pull_number: pullNumber,
@@ -111,16 +131,8 @@ module.exports = async function admitPrRuntimeRefresh({
     const pull = dataOf(pullResponse);
     if (!pullMatches(pull)) return false;
 
-    let refResponse;
-    try {
-      refResponse = await github.rest.git.getRef({...contextRepo, ref: `heads/${input.base_ref}`,
-        ...identityRequest(deadline)});
-    } catch (error) {
-      if (isNotFound(error)) return false;
-      return transientIdentityRead(error);
-    }
-    const ref = dataOf(refResponse);
-    if (ref?.ref !== `refs/heads/${input.base_ref}` || ref.object?.sha !== input.base_sha) return false;
+    const initialBaseMatches = await baseMatches(deadline);
+    if (initialBaseMatches !== true) return initialBaseMatches;
 
     const reportedMerge = pull.merge_commit_sha;
     if (pull.mergeable === null || pull.mergeable_state === 'unknown' || reportedMerge === null) return null;
@@ -154,7 +166,8 @@ module.exports = async function admitPrRuntimeRefresh({
     }
     if (!pullMatches(fresh)) return false;
     if (fresh.mergeable === null || fresh.mergeable_state === 'unknown' || fresh.merge_commit_sha === null) return null;
-    if (fresh.merge_commit_sha !== reportedMerge) return false;
+    if (fresh.merge_commit_sha !== reportedMerge ||
+        (requireNoTransitionLabel && !transitionLabelAbsent(fresh))) return false;
     if (Object.hasOwn(input, 'preview_only')) {
       try {
         execFileSync('python3', [
@@ -167,25 +180,36 @@ module.exports = async function admitPrRuntimeRefresh({
         return false;
       }
     }
-    return true;
+    return baseMatches(deadline);
   };
 
-  const currentIdentity = async deadline => {
+  const currentIdentity = async (deadline, requireNoTransitionLabel = false) => {
     for (let observation = 0; observation < 6; observation++) {
       if (deadline !== undefined && now() >= deadline) {
         throw new Error('Exact runtime comparison read deadline expired.');
       }
-      const result = await observeIdentity(deadline);
+      const result = await observeIdentity(deadline, requireNoTransitionLabel);
       if (deadline !== undefined && now() >= deadline) {
-        throw new Error('Exact runtime comparison read deadline expired.');
+        throw result?.error instanceof IdentityThrottle ? result.error
+          : new Error('Exact runtime comparison read deadline expired.');
       }
       if (typeof result === 'boolean') return result;
       if (result !== null && observation === 5) throw result.error;
       if (observation < 5) {
-        const delayMs = result?.delayMs ?? 2000;
-        if (result?.delayMs !== undefined) deadline ??= await admissionJobDeadline();
+        if (result?.error instanceof IdentityThrottle && deadline === undefined) {
+          // The first read can throttle before we know the native deadline.
+          // Wait locally within the initial read budget before using the same token again.
+          const delayMs = Math.max(0, result.error.retryAt - now());
+          if (delayMs >= admissionJobTimeoutMs - minimumClaimBudgetMs) throw result.error;
+          await sleep(delayMs);
+          deadline = await admissionJobDeadline();
+          continue;
+        }
+        const delayMs = result?.error instanceof IdentityThrottle
+          ? Math.max(0, result.error.retryAt - now()) : 2000;
         if (deadline !== undefined && delayMs >= deadline - now()) {
-          throw new Error('Exact runtime comparison read deadline expired.');
+          throw result?.error instanceof IdentityThrottle ? result.error
+            : new Error('Exact runtime comparison read deadline expired.');
         }
         await sleep(delayMs);
       }
@@ -711,19 +735,40 @@ module.exports = async function admitPrRuntimeRefresh({
       (deadline === undefined || sameRunAttemptIdentity(receiver, latest));
   };
 
-  const expiredUploadCanBeRebuilt = async ({run, jobs}, deadline) => {
+  const successfulProducerOf = ({jobs}) => {
     const producerName = /^PR Full-Stack Smoke \(runtime-required=(?:true|false)\)$/;
     const producers = jobs.filter(job => producerName.test(job.name));
     const [producer] = producers;
     if (producers.length !== 1 || producer.status !== 'completed' || producer.conclusion !== 'success' ||
-        !['Build Runtime Images', expectedTitle].includes(producer.workflow_name) || !Array.isArray(producer.steps)) return false;
-    const successfulStep = (job, name) => {
-      const steps = job.steps.filter(step => step?.name === name);
-      return steps.length === 1 && steps[0].status === 'completed' && steps[0].conclusion === 'success' ? steps[0] : null;
-    };
-    const diagnostic = producer.steps.filter(step =>
-      step?.name === 'Known canonical transition PLAY failure with successful authenticated cleanup');
-    const upload = successfulStep(producer, 'Upload preview image artifact');
+        !['Build Runtime Images', expectedTitle].includes(producer.workflow_name) || !Array.isArray(producer.steps)) return null;
+    return producer;
+  };
+  const exactStep = (job, name) => {
+    const steps = job.steps.filter(step => step?.name === name);
+    return steps.length === 1 ? steps[0] : null;
+  };
+  const stepCompletedWith = (step, conclusion) => step?.status === 'completed' && step.conclusion === conclusion;
+  const successfulStep = (job, name) => {
+    const step = exactStep(job, name);
+    return stepCompletedWith(step, 'success') ? step : null;
+  };
+  const diagnosticStepName = 'Known canonical transition PLAY failure with successful authenticated cleanup';
+  const uploadStepName = 'Upload preview image artifact';
+  const diagnosticWithoutUpload = receiver => {
+    const producer = successfulProducerOf(receiver);
+    return producer?.name.endsWith('=true)') &&
+      successfulStep(producer, diagnosticStepName) &&
+      successfulStep(producer, 'Stop smoke stack') &&
+      successfulStep(producer, 'Require successful runtime smoke and authenticated cleanup') &&
+      stepCompletedWith(exactStep(producer, 'Export fixed-tag preview image artifact'), 'skipped') &&
+      stepCompletedWith(exactStep(producer, uploadStepName), 'skipped');
+  };
+  const expiredUploadCanBeRebuilt = async (receiver, deadline) => {
+    const {run} = receiver;
+    const producer = successfulProducerOf(receiver);
+    if (!producer) return false;
+    const diagnostic = producer.steps.filter(step => step?.name === diagnosticStepName);
+    const upload = successfulStep(producer, uploadStepName);
     if (diagnostic.length !== 1 || diagnostic[0].status !== 'completed' || diagnostic[0].conclusion !== 'skipped' || !upload ||
         producer.steps.some(step => step?.status !== 'completed' || !['success', 'skipped'].includes(step.conclusion)) ||
         producer.name.endsWith('=true)') && !['Run credential-free full-stack smoke', 'Stop smoke stack',
@@ -830,14 +875,19 @@ module.exports = async function admitPrRuntimeRefresh({
           markers[0].name !== `Exact runtime artifact expired source-${run.id}-${run.run_attempt} artifact-${artifact.id} ${artifact.digest}`) return false;
     } else {
       if (fixed.conclusion !== 'failure') return false;
-      const exactStep = name => {
-        const matching = fixed.steps.filter(step => step?.name === name);
-        return matching.length === 1 ? matching[0] : null;
-      };
-      const validation = exactStep('Validate exact PR source and artifact before registry login');
-      const login = exactStep('Login to GHCR');
-      const write = exactStep('Publish fixed PR image tags');
-      if (validation?.status !== 'completed' || validation.conclusion !== 'failure' ||
+      const validation = exactStep(fixed, 'Validate exact PR source and artifact before registry login');
+      const download = exactStep(fixed, 'Download successful PR image artifacts');
+      const login = exactStep(fixed, 'Login to GHCR');
+      const write = exactStep(fixed, 'Publish fixed PR image tags');
+      const expiryPrefix = 'Exact runtime artifact expired after download failure';
+      const expiryMarks = fixed.steps.filter(step => step?.name?.startsWith(expiryPrefix));
+      const [expiryMark] = expiryMarks;
+      const expiredDuringDownload = stepCompletedWith(download, 'failure') && expiryMarks.length === 1 &&
+        stepCompletedWith(expiryMark, 'failure') &&
+        expiryMark.name === `${expiryPrefix} source-${run.id}-${run.run_attempt} artifact-${artifact.id} ${artifact.digest}` &&
+        neverStarted(validation) && fixed.steps.indexOf(download) < fixed.steps.indexOf(expiryMark) &&
+        fixed.steps.indexOf(expiryMark) < fixed.steps.indexOf(validation);
+      if ((!stepCompletedWith(validation, 'failure') && !expiredDuringDownload) ||
           !neverStarted(login) || !neverStarted(write) ||
           fixed.steps.indexOf(validation) >= fixed.steps.indexOf(login) ||
           fixed.steps.indexOf(login) >= fixed.steps.indexOf(write) || fixed.steps.some(step =>
@@ -867,6 +917,7 @@ module.exports = async function admitPrRuntimeRefresh({
 
   let claim;
   let witness;
+  let replacingDiagnostic = false;
   try {
     const prior = await latestClaim();
     let jobDeadline;
@@ -882,14 +933,24 @@ module.exports = async function admitPrRuntimeRefresh({
       if (receiver?.run.conclusion === 'success') {
         jobDeadline = await admissionJobDeadline();
         const proofDeadline = jobDeadline - minimumClaimBudgetMs;
-        if (now() >= proofDeadline || !await expiredUploadCanBeRebuilt(receiver, proofDeadline)) {
+        const diagnostic = diagnosticWithoutUpload(receiver);
+        if (diagnostic) {
+          // A later diagnostic attempt does not settle any earlier upload or publication.
+          if (receiver.run.run_attempt !== 1 || now() >= proofDeadline ||
+              !await currentIdentity(proofDeadline, true)) {
+            core.info('The exact receiver produced only a PLAY transition diagnostic. No runtime archive was published.');
+            return 'diagnostic-no-publication';
+          }
+        } else if (now() >= proofDeadline || !await expiredUploadCanBeRebuilt(receiver, proofDeadline)) {
           core.info('The exact runtime producer already succeeded. Retaining its claim without proven pre-write expiry.');
           return 'already-complete';
         }
-        if (!await currentIdentity(proofDeadline) || !await completedReceiverStillCurrent(receiver.run, proofDeadline)) {
-          core.info('Runtime refresh tuple or producer changed during expiry verification; no dispatch.');
+        if ((!diagnostic && !await currentIdentity(proofDeadline)) ||
+            !await completedReceiverStillCurrent(receiver.run, proofDeadline)) {
+          core.info('Runtime refresh tuple or producer changed during replacement verification; no dispatch.');
           return 'obsolete';
         }
+        replacingDiagnostic = Boolean(diagnostic);
       }
       if (provenPreSendOutcome && !await currentIdentity()) {
         core.info('Runtime refresh tuple changed during owner outcome verification; no dispatch.');
@@ -938,16 +999,22 @@ module.exports = async function admitPrRuntimeRefresh({
   let identityIsCurrent;
   let dispatchRequest;
   try {
-    identityIsCurrent = await currentIdentity(claim.jobDeadline - ownerReceiptReserveMs);
+    identityIsCurrent = await currentIdentity(claim.jobDeadline - ownerReceiptReserveMs, replacingDiagnostic);
     if (identityIsCurrent) {
       dispatchRequest = boundedRequest(claim.jobDeadline - ownerReceiptReserveMs, dispatchTimeoutMs).request;
     }
-  } catch {
+  } catch (error) {
     core.warning('Runtime refresh tuple could not be rechecked after claiming; no dispatch.');
-    if (isTrustedReceiptOwner() && await recordOwnerReceipt(claim, preSendUnavailable)) {
-      return 'pre-send-unavailable';
+    if (!isTrustedReceiptOwner()) return 'claim-held';
+    if (error instanceof IdentityThrottle) {
+      if (Math.max(now(), error.retryAt) + claimWriteTimeoutMs >= claim.jobDeadline) {
+        core.warning('Provider throttle outlasts the bounded receipt window; keeping the claim held.');
+        return 'claim-held';
+      }
+      if (error.retryAt > now()) await sleep(error.retryAt - now());
+      if (now() < error.retryAt || now() + claimWriteTimeoutMs >= claim.jobDeadline) return 'claim-held';
     }
-    return 'claim-held';
+    return await recordOwnerReceipt(claim, preSendUnavailable) ? 'pre-send-unavailable' : 'claim-held';
   }
 
   if (!identityIsCurrent) {
@@ -956,7 +1023,7 @@ module.exports = async function admitPrRuntimeRefresh({
     return 'obsolete';
   }
 
-  const dispatchCreatedSince = secondsUtc(Date.now());
+  const dispatchCreatedSince = secondsUtc(now());
   const nextDispatchSecond = Date.parse(dispatchCreatedSince) + 1000;
   try {
     const dispatched = await github.rest.repos.createDispatchEvent({

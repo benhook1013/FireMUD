@@ -9,6 +9,15 @@ preview_handoff_window_seconds=600
 # shellcheck source=dev-tools/hosted/preview/preview-proof-retry-record.shlib disable=SC1091
 source ./dev-tools/hosted/preview/preview-proof-retry-record.shlib
 
+preview_retry_gh_api() {
+  local remaining=10
+  if [[ "${PREVIEW_RETRY_LOOKUP_DEADLINE:-}" =~ ^[0-9]+$ ]]; then
+    remaining=$((PREVIEW_RETRY_LOOKUP_DEADLINE - SECONDS))
+    (( remaining > 0 )) || return 124
+  fi
+  timeout "${remaining}s" gh api "$@"
+}
+
 parse_namespace_tuple() {
   jq -er '
     def annotation($annotations; $name):
@@ -223,6 +232,14 @@ prepare_preview_dispatch() {
       return 1
     fi
     # An absent namespace requires a fresh capacity check before dispatch.
+    local current_priority
+    if ! current_priority="$(current_preview_dispatch_priority \
+      "$pr_number" "$base_sha" "$head_sha" "$merge_sha" "$image_tag" "$pr_base_ref")"; then
+      echo "Skipping PR #${pr_number}: preview priority could not be reconfirmed before capacity exemption." >&2
+      dispatch_outcome_failed=true
+      return 1
+    fi
+    priority="$current_priority"
     if [[ "$priority" != true ]]; then
       if ! refresh_available_slots; then
         echo "Unable to refresh preview capacity for ordinary PR #${pr_number}; refusing dispatch." >&2
@@ -278,11 +295,35 @@ prepare_preview_dispatch() {
     # A superseded reservation or a confirmed missing Namespace can restore the predecessor.
     local predecessor
     predecessor="$(jq -c '.predecessor' <<<"$prior")" || return 1
+    local current_namespace current_uid snapshot_uid snapshot_rv
+    if ! current_namespace="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)"; then
+      echo "Unable to reconfirm Namespace identity before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
+      return 1
+    fi
     if [[ -z "$snapshot" ]]; then
-      local current_namespace
-      if ! current_namespace="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)" ||
-        [[ -n "$current_namespace" ]]; then
-        echo "Unable to reconfirm Namespace absence before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
+      [[ -z "$current_namespace" ]] || {
+        echo "Namespace appeared before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
+        return 1
+      }
+    else
+      snapshot_uid="$(jq -er '.metadata.uid' <<<"$snapshot")" || return 1
+      snapshot_rv="$(jq -er '.metadata.resourceVersion' <<<"$snapshot")" || return 1
+      current_uid="$(jq -er --arg uid "$snapshot_uid" --arg rv "$snapshot_rv" '
+        select(.metadata.uid == $uid and .metadata.resourceVersion == $rv) | .metadata.uid
+      ' <<<"$current_namespace")" || {
+        echo "Namespace identity changed before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
+        return 1
+      }
+      if jq -e --arg uid "$current_uid" --argjson current "$current_namespace" --argjson row "$prior" '
+        ($current.metadata.annotations // {}) as $a
+        | $row.namespaceUid == $uid
+          and [$row.base,$row.head,$row.merge,$row.image] == [
+            $a["firemud.dev/last-preview-base-sha"],
+            $a["firemud.dev/last-preview-head-sha"],
+            $a["firemud.dev/last-preview-merge-sha"],
+            $a["firemud.dev/last-preview-image-tag"]]
+      ' <<<"null" >/dev/null 2>&1; then
+        echo "Proof-retry reservation for PR #${pr_number} still matches the live Namespace tuple; leaving it charged." >&2
         return 1
       fi
     fi
@@ -622,8 +663,8 @@ automatic_preview_has_tuple() {
     dispatch_title="$manual_title"
   fi
   # 0: exact active tuple, 1: proven nonmatch, 2: unavailable proof, 3: completed upload, 5: exact stale-retry no-handoff.
-  jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100")" || jobs_available=false
-  latest="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
+  jobs="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100")" || jobs_available=false
+  latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 6
   jq -e '
     type == "object"
     and (.id | type == "number" and . > 0 and . == floor)
@@ -663,7 +704,7 @@ automatic_preview_has_tuple() {
     ' <<<"$latest" >/dev/null || return 1
   fi
   if jq -e '.status == "completed" and .conclusion != "success"' <<<"$latest" >/dev/null; then return 1; fi
-  [[ "$jobs_available" == true ]] || return 2
+  [[ "$jobs_available" == true ]] || return 6
   jq -e --argjson attempt "$attempt" '.run_attempt == $attempt' <<<"$latest" >/dev/null || return 2
   if [[ "$event" == repository_dispatch ]]; then
     jq -e --argjson id "$run_id" --argjson attempt "$attempt" --arg head "$head" '
@@ -815,7 +856,7 @@ automatic_preview_has_tuple() {
 resolve_preview_retry_receipt_artifact() {
   local run_id="$1" attempt="$2" pr_number="$3" head="$4" artifacts
   local legacy_name="preview-render-pr-${pr_number}-${head}"
-  artifacts="$(timeout 30s gh api --paginate --slurp \
+  artifacts="$(preview_retry_gh_api --paginate --slurp \
     "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?per_page=100")" || return 1
   jq -er --arg exact "${legacy_name}-attempt-${attempt}" --arg legacy "$legacy_name" '
     select(type == "array" and length > 0 and all(.[]; (.artifacts | type) == "array"))
@@ -833,7 +874,7 @@ validate_preview_retry_receipt_artifact() (
   shift
   receipt_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/preview-retry-receipt.XXXXXX")" || return 1
   trap 'rm -rf -- "$receipt_dir"' EXIT
-  timeout 30s gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
+  preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
     >"$receipt_dir/artifact.zip" || return 1
   python3 - "$receipt_dir" <<'PYCODE' || return 1
 import shutil
@@ -855,6 +896,7 @@ PYCODE
 
 verify_terminal_preview_retry() {
   local pr_number="$1" row="$2"
+  local PREVIEW_RETRY_LOOKUP_DEADLINE=$((SECONDS + 30))
   local nonce base head merge image uid inventory title matches run_id attempt run_head tuple_step
   local source_status=0 consumer_status=0
   local consumer_inventory consumer_title consumer_matches consumer_id consumer_attempt consumer_head
@@ -946,7 +988,7 @@ verify_terminal_preview_retry() {
   fi
 
   if [[ "$source_status" == 3 ]]; then
-    consumer_latest="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${consumer_id}")" || return 1
+    consumer_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${consumer_id}")" || return 1
     jq -e --argjson id "$consumer_id" --argjson attempt "$consumer_attempt" --arg title "$consumer_title" \
       --argjson status "$consumer_status" '
       .id == $id and .run_attempt == $attempt and .display_title == $title
@@ -954,7 +996,7 @@ verify_terminal_preview_retry() {
       ' <<<"$consumer_latest" >/dev/null || return 1
   fi
   # A new source attempt can start while the trusted consumer is being checked.
-  source_latest="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 1
+  source_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 1
   jq -e --argjson id "$run_id" --argjson attempt "$attempt" --arg title "$title" \
     --argjson workflow_id "$preview_workflow_id" --arg repo "$GITHUB_REPOSITORY" \
     --arg branch "$DEFAULT_BRANCH" --arg head "$run_head" '
@@ -1041,11 +1083,17 @@ completed_preview_inventory() {
   local event="$1" filter="$2" workflow_id="${3:-$preview_workflow_id}" earliest="${4:-}" pages count
   local workflow_runs_path="repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow_id}/runs"
   local deadline=$((SECONDS + 30))
+  if [[ "${PREVIEW_RETRY_LOOKUP_DEADLINE:-}" =~ ^[0-9]+$ ]] &&
+    (( PREVIEW_RETRY_LOOKUP_DEADLINE < deadline )); then
+    deadline="$PREVIEW_RETRY_LOOKUP_DEADLINE"
+  fi
   local -a filters=(-f "event=${event}" -f status=completed -f "$filter")
   local -a initial_range=()
   if [[ -n "$earliest" ]]; then initial_range=(-f "created=>=${earliest}"); fi
   local initial_page initial_remaining
-  initial_page="$(timeout 30s gh api --method GET \
+  initial_remaining=$((deadline - SECONDS))
+  (( initial_remaining > 0 )) || return 1
+  initial_page="$(timeout "${initial_remaining}s" gh api --method GET \
     "$workflow_runs_path" "${filters[@]}" "${initial_range[@]}" -f per_page=1)" || return 1
   count="$(jq -er '.total_count | select(type == "number" and . >= 0 and . <= 2147483647 and . == floor)' <<<"$initial_page")" || return 1
   if (( count < 1000 )); then
@@ -1227,6 +1275,11 @@ evaluate_recent_source_handoff() {
       manual_title="$manual_run_name"
     fi
     automatic_preview_has_tuple "$run_id" "$run_attempt" "$run_head" "$tuple_step" "$pr_number" "$run_event" "" "$manual_title" || lookup_status=$?
+    if [[ "$lookup_status" -eq 6 ]]; then
+      echo "Exact recent preview-source attempt ${run_id} could not be read; retry budget unchanged." >&2
+      dispatch_outcome_failed=true
+      return 2
+    fi
     if [[ "$lookup_status" -eq 2 ]]; then
       echo "Recent preview-source attempt ${run_id} could not be verified; retry budget unchanged." >&2
       return 2
@@ -1323,8 +1376,8 @@ evaluate_recent_source_handoff() {
 trusted_consumer_has_tuple() {
   local run_id="$1" attempt="$2" run_head="$3" tuple="$4" expected_title="${5:-}" retry_nonce="${6:-}"
   local jobs latest jobs_available=true current status evidence
-  jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100")" || jobs_available=false
-  latest="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
+  jobs="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100")" || jobs_available=false
+  latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
   jq -e --argjson id "$run_id" --argjson workflow_id "$consumer_workflow_id" \
     --arg repository "$GITHUB_REPOSITORY" --arg default_branch "$DEFAULT_BRANCH" --arg head "$run_head" \
     --arg expected_title "$expected_title" '
@@ -1368,7 +1421,7 @@ trusted_consumer_has_tuple() {
       else empty end
   ' <<<"$jobs")" || return 1
   [[ -n "$expected_title" ]] || return 0
-  current="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
+  current="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
   jq -e --argjson id "$run_id" --argjson attempt "$attempt" --arg head "$run_head" \
     --arg title "$expected_title" --arg evidence "$evidence" '
     .id == $id and .run_attempt == $attempt and .head_sha == $head
@@ -1696,6 +1749,9 @@ dispatch_candidates() {
         break
       elif [[ "$lookup_status" -eq 2 ]]; then
         active_preview_lookup_unknown=true
+      elif [[ "$lookup_status" -eq 6 ]]; then
+        active_preview_lookup_unknown=true
+        dispatch_outcome_failed=true
       fi
     done < <(jq -rs '[.[] | select(.exact | not)] | sort_by(.id) | reverse | .[] | [.id, .run_attempt, .event, .head_sha, .manual_title] | @tsv' <<<"$preview_candidates")
   fi
@@ -1843,14 +1899,14 @@ load_preview_workflow_identities() {
   if [[ -n "${preview_workflow_id:-}" && -n "${consumer_workflow_id:-}" ]]; then
     return 0
   fi
-  if ! preview_workflow_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/preview.yml" | jq -er --arg name "$preview_workflow_name" '
+  if ! preview_workflow_id="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/workflows/preview.yml" | jq -er --arg name "$preview_workflow_name" '
     select(.name == $name and .path == ".github/workflows/preview.yml")
     | .id | select(type == "number" and . > 0 and . == floor)
   ')"; then
     echo "Unable to establish canonical Preview workflow identity; refusing preview reconcile." >&2
     return 1
   fi
-  if ! consumer_workflow_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/hosted-identity-request.yml" | jq -er '
+  if ! consumer_workflow_id="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/workflows/hosted-identity-request.yml" | jq -er '
     select(.name == "Trusted Hosted Identity Request" and .path == ".github/workflows/hosted-identity-request.yml")
     | .id | select(type == "number" and . > 0 and . == floor)
   ')"; then

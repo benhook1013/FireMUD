@@ -64,15 +64,15 @@ fetch_workflow_runs() {
       length == 1 and (.[0] |
         type == "array" and length > 0 and
         all(.[]; type == "object" and (.workflow_runs | type == "array")) and
-        (.[0].total_count) as $total |
-        ($total | type == "number" and floor == . and . >= 0) and
-        length == ([1, (($total / 100) | ceil)] | max) and
-        all(to_entries[]; .key as $page | .value |
-          .total_count == $total and
-          (.workflow_runs | length) == ([100, $total - ($page * 100)] | min)) and
-        [.[].workflow_runs[] | .id] as $ids |
-        all($ids[]; type == "number" and floor == . and . > 0) and
-        ($ids | unique | length) == $total)
+        (.[0].total_count as $total |
+          ($total | type == "number" and floor == . and . >= 0) and
+          length == ([1, (($total / 100) | ceil)] | max) and
+          all(to_entries[]; .key as $page | .value |
+            .total_count == $total and
+            (.workflow_runs | length) == ([100, $total - ($page * 100)] | min)) and
+          ([.[].workflow_runs[] | .id] as $ids |
+            all($ids[]; type == "number" and floor == . and . > 0) and
+            ($ids | unique | length) == $total)))
     ' <<<"$payload" >/dev/null; then
     printf 'GitHub runtime-image producer inventory is incomplete or inconsistent while %s.\n' \
       "$wait_context" >&2
@@ -212,9 +212,9 @@ def format_run(run):
         line += f"\t{attempt}"
     return line
 
-# The branch fallback retains its one-page rule. PR receipt verification
-# walks the complete matching inventory within the overall time budget.
-limit = 100 if branch_alternates else len(ranked) if alternates else 1
+# Both fallback paths walk the complete matching inventory within the
+# existing wall deadline. A fresh inventory starts with a fresh ordering.
+limit = len(ranked) if alternates or branch_alternates else 1
 seen = set()
 for run in ranked[:limit]:
     line = format_run(run)
@@ -568,7 +568,10 @@ use_completed_duplicate_publication() {
     if [[ "$proof_origin" == "handoff" ]]; then return 2; fi
     return 1
   }
-  [[ "$(jq -c '{workflow_runs:[.]}' <<<"$source" | read_run_state)" == "$source_state" ]] || return 1
+  if [[ "$(jq -c '{workflow_runs:[.]}' <<<"$source" | read_run_state)" != "$source_state" ]]; then
+    if [[ "$proof_origin" == "handoff" ]]; then return 2; fi
+    return 1
+  fi
   source_title="$(jq -er '.display_title | select(type == "string")' <<<"$source")" || return 1
   source_branch="$(jq -er '(.head_branch // "") | select(type == "string")' <<<"$source")" || return 1
   source_attempt="$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg head "$head_sha" '

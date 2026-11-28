@@ -707,9 +707,13 @@ def isolates_metadata_group(group, run_scoped, workflow_name, *, pr_number=42):
         for run_id in ("123", "456")
     ]
     expected_suffixes = ("-metadata-123", "-metadata-456") if run_scoped else ("-metadata", "-metadata")
-    substantive = [effective_group(group, action, base_ref, workflow_name, pr_number=pr_number) for action, base_ref in (
-        ("edited", {"from": "main", "to": "develop"}), ("opened", None), ("synchronize", None), ("reopened", None),
-    )]
+    substantive = [
+        effective_group(group, action, base_ref, workflow_name, pr_number=pr_number, run_id=run_id)
+        for action, base_ref in (
+            ("edited", {"from": "main", "to": "develop"}), ("opened", None), ("synchronize", None), ("reopened", None),
+        )
+        for run_id in ("123", "456")
+    ]
     if len({name.casefold() for name in substantive}) != 1:
         return False
     distinct_metadata_groups = metadata_groups[0].casefold() != metadata_groups[1].casefold()
@@ -869,6 +873,8 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     assert not isolates_metadata_group(bypassed, run_scoped, workflow_name), workflow
     collided = group.replace(META, f"github.event.action == 'synchronize' || {META}", 1)
     assert collided != group and not isolates_metadata_group(collided, run_scoped, workflow_name), workflow
+    per_run = "${{ github.run_id }}-" + group
+    assert not isolates_metadata_group(per_run, run_scoped, workflow_name), workflow
     if workflow == "ci.yml":
         split_opened = (
             "${{ github.workflow == 'CI — Validation' && github.event.action == 'opened' && 'opened-' || '' }}"
@@ -1110,7 +1116,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const start = now;
   const movedBase = "f".repeat(40), movedMerge = "e".repeat(40);
   const baseMoved = () => selectionCase === "cancelled-live-tuple-moves" && now - start >= 4 * 60 * 1000;
-  const baseUnavailable = () => selectionCase === "cancelled-live-tuple-unavailable" && now - start < 7 * 60 * 1000;
+  const firstLiveComparisonMinute = {
+    "cancelled-live-tuple-unavailable": 7,
+    "cancelled-replacement-visible-on-first-comparison": 8,
+  }[selectionCase] ?? 0;
+  const baseUnavailable = () => now - start < firstLiveComparisonMinute * 60 * 1000;
+  const replacementSearchMinutes = [];
   const failures = [];
   const cancelledReads = new Set();
   const listRuns = async () => {}, listJobs = async () => {};
@@ -1165,7 +1176,14 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   github.paginate.iterator = async function* (method, input) {
     assert.equal(method, listRuns);
     assert.equal(input.workflow_id, "runtime-images.yml");
-    if (input.event === "repository_dispatch") { yield { data: [] }; return; }
+    if (input.event === "repository_dispatch") {
+      const elapsedMinutes = (now - start) / 60_000;
+      replacementSearchMinutes.push(elapsedMinutes);
+      const replacement = {...cancelledSource(44), event: "repository_dispatch",
+        status: "completed", conclusion: "success", created_at: "2026-09-01T00:08:00Z"};
+      yield {data: firstLiveComparisonMinute > 0 && elapsedMinutes >= 8 ? [replacement] : []};
+      return;
+    }
     assert.equal(input.head_sha, head);
     const complete = now - start >= completedAtMinutes * 60 * 1000;
     const makeRun = (id, createdAt, status, conclusion) => ({id, workflow_id: 7, run_attempt: 1,
@@ -1216,7 +1234,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const clock = { now: () => now, parse: Date.parse };
   const sleep = (callback, duration) => { now += duration; queueMicrotask(callback); };
   await execute(github, context, core, clock, sleep);
-  return { failures, minutes: (now - start) / 60000, runLookups };
+  return { failures, minutes: (now - start) / 60000, runLookups, replacementSearchMinutes };
 }
 (async () => {
   const success = await scenario("success", 30);
@@ -1265,6 +1283,13 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.match(unavailableComparison.failures[0], /has no exact repository_dispatch replacement/);
   assert.ok(unavailableComparison.minutes >= 7 && unavailableComparison.minutes <= 7.25,
     "the replacement absence cutoff requires a successfully resolved comparison");
+  assert.deepEqual(unavailableComparison.replacementSearchMinutes, [7],
+    "the five-minute budget elapsed from observing cancellation, before the replacement becomes visible at minute eight");
+  const visibleOnFirstComparison = await scenario("cancelled", 0, "cancelled-replacement-visible-on-first-comparison");
+  assert.equal(visibleOnFirstComparison.minutes, 8);
+  assert(visibleOnFirstComparison.replacementSearchMinutes.every(minute => minute === 8));
+  assert.deepEqual(visibleOnFirstComparison.failures, [],
+    "a replacement already visible when the first verified comparison is available still qualifies");
   const movedCancellation = await scenario("cancelled", 0, "cancelled-live-tuple-moves");
   assert.equal(movedCancellation.failures.length, 1);
   assert.match(movedCancellation.failures[0], /cancelled/i);
@@ -1326,7 +1351,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   const movedNativeCancellation = kind === "cancelled-native-attempt-moves";
   const cancelledWithPendingRefresh = kind === "cancelled-native-pending-refresh";
   const transientFinalPull = kind === "optional-final-read-pr-identity";
-  let nativeCancellationRead = false, failedFinalPullReads = 0, pendingReplacementRead = false;
+  let nativeCancellationRead = false, failedFinalPullReads = 0;
   let movedNativeFailureObserved = false;
   let nativeCancellationDisappeared = false;
   const finalAttemptError = kind.startsWith("optional-final-read-attempt-");
@@ -1340,14 +1365,14 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     [404, 503].includes(badStatus);
   const primaryReady = () => (primaryCanRecover || newerFailure) && primaryInventoryReads > 1;
   let alternativeJobsReads = 0, primaryInventoryReads = 0, completedPrimaryJobReads = 0, lookupFailure;
-  let acceptanceLookupArmed = false, acceptanceLookupAttempts = 0, acceptancePendingObserved = false;
+  let acceptanceLookupArmed = false, acceptanceLookupAttempts = 0;
   const nextBase = "e".repeat(40), nextMerge = "f".repeat(40);
   const baseAdvanceRead = {
     "trusted-current-base-advances": 1,
     "trusted-current-base-advances-during-acceptance-attempt": 2,
   }[kind] ?? Infinity;
   const tupleAdvanced = () => currentRunReads >= baseAdvanceRead ||
-    (baseMovesDuringOrdering && pendingRefreshObserved);
+    (baseMovesDuringOrdering && refreshInventoryReads >= 2);
   let rerunStartedDuringLatestIdentityRead = false, rerunStartedDuringFinalTupleRead = false;
   const failures = [], refs = [], info = [], warnings = [];
   const context = {repo: {owner: "example", repo: "firemud"}, sha: liveFallback ? null : merge, payload: {
@@ -1385,13 +1410,21 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   const sourceMutations = {
     "wrong-repository": {repository: {full_name: "other/repo"}},
     "wrong-workflow": {workflow_id: 8}, "wrong-path": {path: ".github/workflows/fake.yml"},
+    "qualified-default": {path: `${source.path}@develop`},
+    "qualified-default-ref": {path: `${source.path}@refs/heads/develop`},
+    "qualified-wrong-branch": {path: `${source.path}@refs/heads/main`},
+    "qualified-tag": {path: `${source.path}@refs/tags/develop`},
+    "qualified-wrong-path": {path: ".github/workflows/fake.yml@develop"},
+    "qualified-changed-definition": {path: `${source.path}@develop`},
     "wrong-event": {event: "push"}, "wrong-head": {head_sha: "e".repeat(40)},
     "wrong-head-repository": {head_repository: {full_name: "other/repo"}},
     "wrong-title": {display_title: title + " unrelated"}, "wrong-source-attempt": {run_attempt: 2},
     "wrong-dispatch-branch": {head_branch: "feature"},
   };
   const fallbackReadOrder = [];
+  const nativeCancellationRequests = [];
   let pendingRefreshObserved = false, selectedRerunObserved = false;
+  let finalFallbackComparisonObserved = false;
   const listRuns = async () => {}, listJobs = async () => {};
   const github = {rest: {
     pulls: {get: async () => {
@@ -1400,7 +1433,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
         failedFinalPullReads += 1;
         throw Object.assign(new Error("optional refresh PR identity temporarily unavailable"), {status: 503});
       }
-      if (kind === "optional-final-acceptance-transient" && acceptancePendingObserved && acceptanceLookupAttempts === 0) {
+      if (kind === "optional-final-acceptance-transient" && primaryInventoryReads >= 2 && acceptanceLookupAttempts === 0) {
         acceptanceLookupArmed = true;
       }
       if (kind === "trusted-current-base-attempt-advances" && currentRunReads === 1) {
@@ -1408,6 +1441,9 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
       }
       if (kind === "trusted-current-base-attempt-advances-during-final-tuple" && currentRunReads === 2) {
         rerunStartedDuringFinalTupleRead = true;
+      }
+      if (kind === "pending-native-fails-during-final-comparison" && refreshInventoryReads >= 2) {
+        finalFallbackComparisonObserved = true;
       }
       return {data: {state: "open", head: {sha: head}, base: {ref: kind === "stale-final" && reads > 3 ? "other" : "develop", sha: tupleAdvanced() ? nextBase : base}, merge_commit_sha: tupleAdvanced() ? nextMerge : merge}};
     }},
@@ -1418,7 +1454,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
         refs.push(ref);
         assert.equal(path, source.path);
         if (kind === "unavailable-definition") throw Object.assign(new Error("definition unavailable"), {status: 404});
-        const bytes = kind === "changed-definition" ? Buffer.concat([definition, Buffer.from("\n# altered")]) : definition;
+        const bytes = kind.endsWith("changed-definition") ? Buffer.concat([definition, Buffer.from("\n# altered")]) : definition;
         return {data: {type: "file", path, encoding: "base64", content: bytes.toString("base64"), size: bytes.length}};
       },
     },
@@ -1431,7 +1467,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
         if (runId === 43 && newerSuccessDuringAcceptance) return {data: exactPrimary};
         if (runId === 43 && (cancelledPrimary || cancelledWithReplacement ||
             (event === "repository_dispatch" && !h0 && !kind.startsWith("pending-native")))) {
-          if (missingCancellation && pendingReplacementRead) {
+          if (missingCancellation && refreshInventoryReads >= 1) {
             nativeCancellationDisappeared = true;
             throw Object.assign(new Error("native cancellation no longer available"), {status: 404});
           }
@@ -1443,13 +1479,11 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
         }
         if (runId === 44 && cancelledWithReplacement) {
           if (missingCancellation) {
-            pendingReplacementRead = true;
             return {data: {...dispatchPrimary, status: "queued", conclusion: null}};
           }
           return {data: dispatchPrimary};
         }
         if (kind === "optional-final-acceptance-transient" && runId === 44) {
-          acceptancePendingObserved = true;
           return {data: acceptanceLookupAttempts === 4
             ? dispatchPrimary : {...dispatchPrimary, status: "queued", conclusion: null}};
         }
@@ -1463,7 +1497,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
           return {data: {...dispatchPrimary, status: "queued", conclusion: null}};
         }
         if (runId === 43 && (kind.startsWith("pending-native") || kind.startsWith("duplicate-"))) {
-          const terminal = kind === "pending-native-fails-after-final-order" ||
+          const terminal = kind === "pending-native-fails-after-final-order" || finalFallbackComparisonObserved ||
             (kind === "pending-native-dual-native-fails-during-refresh" && pendingRefreshObserved);
           if (kind === "pending-native-dual-selected-reruns-during-native") selectedRerunObserved = true;
           return {data: {...exactPrimary, status: terminal ? "completed" : "queued", conclusion: terminal ? "failure" : null}};
@@ -1511,9 +1545,12 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     if ((cancelledPrimary || cancelledWithReplacement ||
         (event === "repository_dispatch" && !h0 && !kind.startsWith("pending-native"))) &&
         input.run_id === 43) {
-      return {data: input.attempt_number === 2 && movedNativeCancellation
+      const attempt = input.attempt_number === 2 && movedNativeCancellation
         ? {...exactPrimary, run_attempt: 2, status: "completed", conclusion: "failure"}
-        : cancelledOriginal};
+        : cancelledOriginal;
+      nativeCancellationRequests.push([input.attempt_number, attempt.run_attempt]);
+      assert.equal(input.attempt_number, attempt.run_attempt);
+      return {data: attempt};
     }
     assert.equal(input.run_id, 42); assert.equal(input.attempt_number, 1);
     return {data: {...source, ...(sourceMutations[kind] || {})}};
@@ -1621,6 +1658,11 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
         status: kind.startsWith("pending-native") && !nativeFailed ? "queued" : "completed",
         conclusion: nativeFailed || rerunFailed ? "failure" : kind.startsWith("pending-native") ? null : "cancelled"}]}; return;
     }
+    if (kind === "pending-native-fails-during-final-comparison" && input.event === "repository_dispatch") {
+      refreshInventoryReads += 1;
+      yield {data: [source]};
+      return;
+    }
     if (kind === "pending-native-refresh-newer-fails" && input.event === "repository_dispatch") {
       refreshInventoryReads += 1;
       yield {data: refreshInventoryReads === 1 ? [source] : [{...dispatchPrimary, conclusion: "failure"}, source]};
@@ -1674,6 +1716,9 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     if (!captureLookupFailure) throw error;
     lookupFailure = error;
   }
+  // The consumer can catch unavailable history; wrong fixture requests must
+  // still fail the test even if that exception is absorbed in a proof lookup.
+  for (const [requested, returned] of nativeCancellationRequests) assert.equal(requested, returned);
   return {failures, refs, snapshots, info, warnings, refreshInventoryReads, alternativeJobsReads, primaryInventoryReads,
     completedPrimaryJobReads, acceptanceLookupAttempts, failedFinalPullReads, rerunStartedDuringFinalTupleRead, lookupFailure,
     fallbackReadOrder, movedNativeFailureObserved};
@@ -1697,8 +1742,8 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     "a stable pending refresh must not hide older verified refresh proof after native cancellation");
   assert.equal(cancelledWithPendingRefresh.refreshInventoryReads, 2,
     "read refresh ordering once for selection and once for the pending fallback fence");
-  assert.deepEqual(cancelledWithPendingRefresh.fallbackReadOrder.slice(-4), [44, 43, 43, 42],
-    "observe the pending refresh and native cancellation before the selected attempt's final read");
+  assert.deepEqual(cancelledWithPendingRefresh.fallbackReadOrder.slice(-4), [43, 43, 44, 42],
+    "recheck the pending refresh after the native cancellation and before the selected attempt's final read");
   const transientRefreshPull = await scenario("optional-final-read-pr-identity", "repository_dispatch");
   assert.equal(transientRefreshPull.failedFinalPullReads, 4, "bounded PR validation retry must finish before returning to native selection");
   assert(transientRefreshPull.info.some(line => line.includes("Found runtime-images run 43 with status=completed")));
@@ -1708,6 +1753,10 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   const latePendingFailure = await scenario("pending-native-fails-after-final-order", "repository_dispatch");
   assert(latePendingFailure.warnings.some(line => line.includes("Pending runtime attempt changed before fallback proof")));
   assert.equal(latePendingFailure.failures.length, 1, "late native failure cannot inherit older refresh proof");
+  const failureDuringComparison = await scenario("pending-native-fails-during-final-comparison", "repository_dispatch");
+  assert(failureDuringComparison.warnings.some(line => line.includes("Pending runtime attempt changed before fallback proof")));
+  assert.equal(failureDuringComparison.failures.length, 1,
+    "the final native attempt read must observe a failure that started during the final comparison");
   const intermediateFailure = await scenario("duplicate-intermediate-fails-during-acceptance");
   assert(intermediateFailure.warnings.some(line => line.includes("candidate ordering changed before accepting older success")));
   assert.equal(intermediateFailure.failures.length, 1, "pending newest runtime cannot hide an intermediate terminal failure");
@@ -1722,7 +1771,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     "observe trusted refresh and native primary before making the selected attempt the last read");
   const advancedDuringOrdering = await scenario("pending-native-dual-base-moves-during-ordering", "repository_dispatch");
   assert(advancedDuringOrdering.info.some(line => line.includes("PR comparison changed after candidate ordering")),
-    "the live comparison read after the pending attempt detects the move");
+    "the live comparison read after candidate ordering detects the move");
   assert.match(advancedDuringOrdering.failures[0], /Timed out waiting for the exact runtime-images/,
     "pending ordering on an obsolete current-base comparison must not release the gate");
   const nativeDuringRefresh = await scenario("pending-native-dual-native-fails-during-refresh", "repository_dispatch");
@@ -1858,7 +1907,16 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     "wrong-check-url", "failed-job", "pending-job", "duplicate-jobs", "duplicate-attempt-jobs", "newer-attempt", "bad-parents"]) {
     assert.equal((await scenario(kind)).failures.length, 1, `${kind} must not supply successful proof`);
   }
-  assert.equal((await scenario("wrong-dispatch-branch", "repository_dispatch")).failures.length, 1);
+  for (const kind of ["qualified-default", "qualified-default-ref"]) {
+    const qualified = await scenario(kind, "repository_dispatch");
+    assert.deepEqual(qualified.failures, [], kind);
+    assert.deepEqual(qualified.refs, [defaultSha], "a qualified path still requires immutable default-branch bytes");
+    assert.equal((await scenario(kind, "pull_request")).failures.length, 1, kind);
+  }
+  for (const kind of ["wrong-dispatch-branch", "qualified-wrong-branch", "qualified-tag",
+    "qualified-wrong-path", "qualified-changed-definition"]) {
+    assert.equal((await scenario(kind, "repository_dispatch")).failures.length, 1, kind);
+  }
   const supersededSnapshot = await scenario("incomplete-snapshot-superseded");
   assert(supersededSnapshot.info.some(line => line.includes("superseded the incomplete smoke snapshot")));
   assert.deepEqual(supersededSnapshot.failures, [], "reselection must qualify the newer attempt's own exact smoke evidence");
@@ -4748,11 +4806,12 @@ assert.ok(playOrderingEnd > 0);
 const playOrderingFence = playOrderingSource.slice(0, playOrderingEnd);
 
 async function verifyFinalPlayFence(conclusion, event, change) {
-  const matching = {...source, event, conclusion};
+  const matching = {...source, event, conclusion, created_at: "2026-09-01T00:00:01Z"};
   const latest = {...matching};
   const order = [], outputs = [], failed = [];
   const fallback = change === "stable-fallback" || change.startsWith("ordering-");
-  const cancelledNative = fallback ? {...source, id: 98, event: "pull_request", conclusion: "cancelled"} : null;
+  const cancelledNative = fallback ? {...source, id: 98, event: "pull_request", conclusion: "cancelled",
+    created_at: "2026-09-01T00:00:02Z"} : null;
   let now = 0;
   const summary = {addHeading: () => summary, addRaw: () => summary, write: async () => {}};
   const core = {
@@ -4768,6 +4827,9 @@ async function verifyFinalPlayFence(conclusion, event, change) {
       }
       assert.equal(run_id, matching.id);
       order.push("attempt");
+      if (change === "final-attempt-transient" && order.filter(value => value === "attempt").length === 2) {
+        throw Object.assign(new Error("final attempt unavailable after bounded retries"), {status: 503});
+      }
       if (change === "deadline-during-attempt") {
         assert(now < 10_000);
         now = 10_000;
@@ -4783,7 +4845,7 @@ async function verifyFinalPlayFence(conclusion, event, change) {
         resolveCurrentIdentity, isCurrentPullRequestObsolete, identityKey, retryExactSelection,
         withTransientGitHubRetry, findMatchingRuntimeImagesRun, cancelledNative, selection} = options;
       const eventIdentity = selectedIdentity, expectedDisplayTitle = "native", selectedDisplayTitle = "selected";
-      const isTransientGitHubFailure = () => false;
+      const isTransientOptionalGitHubError = error => error?.status === 503;
       ${finalPlayFence}
       smokeGatePolling: for (let iteration = 0; iteration < 1; iteration++) {
         ${playOrderingFence}
@@ -4799,14 +4861,20 @@ async function verifyFinalPlayFence(conclusion, event, change) {
     verifyKnownPlayFailure: async () => {order.push("proof"); return true;},
     resolveCurrentIdentity: async () => {
       order.push("comparison");
-      if (change === "attempt") latest.run_attempt += 1;
+      if (change === "attempt" ||
+          (change === "attempt-during-final-comparison" && order.filter(value => value === "comparison").length === 2)) {
+        latest.run_attempt += 1;
+      }
       if (change === "nonterminal") Object.assign(latest, {status: "in_progress", conclusion: null});
       if (change === "conclusion") latest.conclusion = "cancelled";
       if (change === "deadline") now = 10_000;
       return {...identity, canonicalPlayEligible: change !== "withdrawn" &&
         !(change === "late-withdrawn" && order.filter(value => value === "comparison").length === 2)};
     },
-    findMatchingRuntimeImagesRun: async sourceEvent => {
+    findMatchingRuntimeImagesRun: async (sourceEvent, _title, _identity, options) => {
+      assert.equal(options.allowCompletedFallback, false);
+      if (sourceEvent === "pull_request") assert(!Object.hasOwn(options, "fallbackFence"));
+      else assert.equal(options.fallbackFence, matching);
       order.push(sourceEvent === "pull_request" ? "native-order" : "refresh-order");
       const selected = sourceEvent === "pull_request" ? cancelledNative : matching;
       return change === "ordering-new-refresh" && sourceEvent === "repository_dispatch"
@@ -4829,8 +4897,16 @@ async function verifyFinalPlayFence(conclusion, event, change) {
     if (change === "ordering-rerun") assert.deepEqual(order.slice(3), ["retry"]);
     if (change === "ordering-new-refresh") assert.deepEqual(order.slice(3), ["refresh-order", "retry"]);
   }
-  if (accepted || change === "late-withdrawn") {
-    assert.deepEqual(order.filter(item => ["comparison", "attempt"].includes(item)), ["comparison", "attempt", "comparison"]);
+  if (accepted || ["attempt-during-final-comparison", "final-attempt-transient"].includes(change)) {
+    assert.deepEqual(order.filter(item => ["comparison", "attempt"].includes(item)),
+      ["comparison", "attempt", "comparison", "attempt"]);
+  }
+  if (["attempt-during-final-comparison", "final-attempt-transient"].includes(change)) {
+    assert.equal(order.at(-1), "retry");
+  }
+  if (change === "late-withdrawn") {
+    assert.deepEqual(order.filter(item => ["comparison", "attempt"].includes(item)),
+      ["comparison", "attempt", "comparison"]);
   }
   if (change === "deadline") assert(!order.includes("attempt"));
   if (change === "deadline-during-attempt") {
@@ -4864,13 +4940,19 @@ function markerAccepted(overrides = {}) {
       });
     }, event, false), true, "the previous archive format must not invalidate independent Smoke Gate proof");
   }
+  for (const suffix of ["develop", "refs/heads/develop", "refs/heads/main", "refs/tags/develop"]) {
+    const qualified = data => { data.source.path = `${workflowPath}@${suffix}`; };
+    const expected = ["develop", "refs/heads/develop"].includes(suffix);
+    assert.equal(await verify(qualified, "repository_dispatch"), expected);
+    assert.equal(await verify(qualified, "pull_request"), false);
+  }
   for (const event of ["pull_request", "repository_dispatch"]) {
     for (const stage of ["jobs", "proof", "malformed-jobs"]) {
       await failedLegacyProof(stage, Object.assign(new Error("unavailable"), {status: 404}), event);
     }
     for (const conclusion of ["success", "failure"]) {
-      const changes = ["stable", "attempt", "nonterminal", "conclusion", "deadline", "deadline-during-attempt",
-        "withdrawn", "late-withdrawn"];
+      const changes = ["stable", "attempt", "attempt-during-final-comparison", "final-attempt-transient",
+        "nonterminal", "conclusion", "deadline", "deadline-during-attempt", "withdrawn", "late-withdrawn"];
       if (event === "repository_dispatch") changes.push("stable-fallback", "ordering-rerun", "ordering-new-refresh");
       for (const change of changes) {
         await verifyFinalPlayFence(conclusion, event, change);

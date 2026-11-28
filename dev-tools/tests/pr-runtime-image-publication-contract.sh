@@ -441,6 +441,22 @@ assert publisher_job["concurrency"] == {
 publisher_steps = publisher_job["steps"]
 step_names = [step["name"] for step in publisher_steps]
 download_step, = (step for step in publisher_steps if step["name"] == "Download successful PR image artifacts")
+assert download_step["id"] == "download-runtime-source" and "continue-on-error" not in download_step
+expiry_step, = (step for step in publisher_steps if step.get("id") == "recheck-download-expiry")
+expiry_marker, = (step for step in publisher_steps if step["name"].startswith("Exact runtime artifact expired after download failure "))
+assert expiry_step["if"] == "${{ failure() && steps.download-runtime-source.outcome == 'failure' }}"
+assert expiry_marker["if"] == (
+    "${{ failure() && steps.download-runtime-source.outcome == 'failure' && "
+    "steps.recheck-download-expiry.outputs.expired_artifact != '' }}"
+)
+assert expiry_marker["name"] == (
+    "Exact runtime artifact expired after download failure "
+    "${{ steps.recheck-download-expiry.outputs.expired_artifact }}"
+)
+assert expiry_marker["run"] == "exit 1"
+assert publisher_steps.index(download_step) < publisher_steps.index(expiry_step) < publisher_steps.index(expiry_marker)
+assert publisher_steps.index(expiry_marker) < step_names.index("Validate exact PR source and artifact before registry login")
+validation_path.with_name("download-expiry.js").write_text(expiry_step["with"]["script"], encoding="utf-8")
 inputs = download_step["with"]
 assert inputs == {
     "artifact-ids": "${{ needs.source.outputs.artifact_id }}",
@@ -735,6 +751,55 @@ for (const publishable of ["false", "", undefined]) {
     await resolve({context, runs: [run], artifactOverride: expired, expectExpiry: true});
   }
   await assert.rejects(resolve({context: legacyContext, artifactOverride: expired}), /legacy source-run handoff/);
+  const recheckExpiry = new AsyncFunction("github", "context", "core", "process",
+    fs.readFileSync(path.join(path.dirname(process.argv[6]), "download-expiry.js"), "utf8"));
+  const artifactName = `pr-runtime-images-pr-merge-${sha("c")}-attempt-2`;
+  const exactArtifact = {id: 71, name: artifactName, expired: true, digest,
+    workflow_run: {id: source.id, head_sha: source.head_sha}};
+  async function afterDownloadFailure(artifact, latest) {
+    const output = {};
+    const calls = [];
+    let signal;
+    const github = {rest: {actions: {
+      getArtifact: async ({artifact_id, request}) => {
+        assert.equal(artifact_id, 71);
+        assert.ok(request.signal instanceof AbortSignal);
+        signal = request.signal;
+        calls.push("exact artifact");
+        if (!artifact) throw Error("artifact inventory unavailable");
+        return {data: artifact};
+      },
+      getWorkflowRun: async ({run_id, request}) => {
+        assert.equal(run_id, source.id);
+        assert.equal(request.signal, signal, "both reads must share one proof deadline");
+        calls.push("current producer attempt");
+        return {data: latest};
+      },
+    }}};
+    const process = {env: {SOURCE_RUN: JSON.stringify(source), SOURCE_ARTIFACT_ID: "71",
+      SOURCE_ARTIFACT_NAME: artifactName, SOURCE_ARTIFACT_DIGEST: digest}};
+    try {
+      await recheckExpiry(github, baseContext, {setOutput: (key, value) => {output[key] = value;}}, process);
+    } catch (error) {
+      assert.deepEqual(output, {});
+      throw error;
+    }
+    return {output, calls};
+  }
+  assert.deepEqual(await afterDownloadFailure(exactArtifact, source), {
+    output: {expired_artifact: `source-4242-2 artifact-71 ${digest}`},
+    calls: ["exact artifact", "current producer attempt"],
+  });
+  for (const mismatch of [{expired:false}, {id:72}, {name:"different"}, {digest:"sha256:" + "b".repeat(64)},
+    {workflow_run:{id:4241, head_sha:source.head_sha}}, {workflow_run:{id:source.id, head_sha:sha("d")}}]) {
+    assert.deepEqual(await afterDownloadFailure({...exactArtifact, ...mismatch}, source),
+      {output:{}, calls:["exact artifact"]});
+  }
+  for (const mismatch of [{run_attempt:3}, {status:"in_progress"}, {workflow_id:778}, {path:".github/workflows/other.yml"}]) {
+    assert.deepEqual(await afterDownloadFailure(exactArtifact, {...source, ...mismatch}),
+      {output:{}, calls:["exact artifact", "current producer attempt"]});
+  }
+  await assert.rejects(afterDownloadFailure(undefined, source), /artifact inventory unavailable/);
   for (const source_run_attempt of [null, 2, ["2"], "0", "02", "bad", "9007199254740992"]) {
     await assert.rejects(resolve({context: {...baseContext,
       payload: {...baseContext.payload, client_payload: {source_run_id: "4242", source_run_attempt}}}}),
@@ -1087,6 +1152,8 @@ try:
         (503, True, 3, False, 0),
         (404, True, 1, False, 0),
         (429, False, 2, True, 1),
+        (429, False, 2, True, 0),
+        (429, True, 3, False, 0),
         (429, True, 1, False, 120),
     ]:
         claim_lookups.unlink(missing_ok=True)
@@ -2030,7 +2097,7 @@ done
 cat > "$fixture_dir/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == "api repos/benhook1013/FireMUD/git/ref/heads/develop --jq .object.sha" ]] || exit 2
+[[ "$*" == "api repos/benhook1013/FireMUD/git/ref/heads/$HEAD_BRANCH --jq .object.sha" ]] || exit 2
 current_sha="$HEAD_SHA"
 prior_reads="$(wc -l < "$RUNTIME_HEAD_READ_LOG")"
 if [[ "$RUNTIME_HEAD_MODE" == advance && "$prior_reads" -ge 1 ]] ||
@@ -2080,6 +2147,14 @@ case "${RUNTIME_TARGET_MODE:-}" in
   matching|different|fixed-reuse|inspect-failure) printf '200\n' ;;
   alias-different)
     if [[ "$image_url" == */manifests/develop ]]; then
+      printf '200\n'
+    else
+      printf '404\n'
+    fi
+    ;;
+  preflight-retained-lost)
+    target="benhook1013/account-service/manifests/$HEAD_SHA"
+    if [[ "$image_url" == */"$target" && "$(grep -Fxc -- "$target" "$RUNTIME_MANIFEST_LOG")" == 1 ]]; then
       printf '200\n'
     else
       printf '404\n'
@@ -2214,7 +2289,7 @@ run_runtime() {
   rm -f "$fixture_dir/runtime-head-moved"
   (cd "$ROOT_DIR" && env "${runtime_common_env[@]}" RUNTIME_TARGET_MODE="$1" \
     RUNTIME_HEAD_MODE="${2:-unchanged}" RUNTIME_DIGESTS="${3:-$candidate_map}" \
-    FIXED_RUNTIME_DIGESTS="${4-$empty_fixed_map}" bash "$runtime_script")
+    FIXED_RUNTIME_DIGESTS="${4-$empty_fixed_map}" HEAD_BRANCH="${5:-develop}" bash "$runtime_script")
 }
 pin_runtime() {
   : > "$fixture_dir/runtime-pin"
@@ -2228,18 +2303,21 @@ candidate_map=$(sed -n 's/^runtime_digests=//p' "$fixture_dir/runtime-pin")
 candidate_digest="$(jq -er '."account-service"' <<<"$candidate_map")"
 
 assert_runtime_aliases() {
-  local digest_map="$1" retained="$2"
-  python3 - "$fixture_dir/runtime-registry-marker" "$head_sha" "$digest_map" "$retained" <<'PY_ALIASES'
+  local digest_map="$1" retained="$2" branch="${3:-develop}"
+  python3 - "$fixture_dir/runtime-registry-marker" "$head_sha" "$digest_map" "$retained" "$branch" <<'PY_ALIASES'
 import json
 from pathlib import Path
 import sys
 
-writes, head, digests, retained = sys.argv[1:]
+writes, head, digests, retained, branch = sys.argv[1:]
 expected = []
 retained = json.loads(retained)
 for service, digest in json.loads(digests).items():
     repository = f"ghcr.io/benhook1013/{service}"
-    tags = ["develop", "latest"] if service in retained else [head, "develop", "latest"]
+    tags = [] if service in retained else [head]
+    tags.append(branch)
+    if branch == "develop":
+        tags.append("latest")
     expected += [f"buildx imagetools create --prefer-index=false --tag {repository}:{tag} {repository}@{digest}" for tag in tags]
 assert Path(writes).read_text().splitlines() == expected
 PY_ALIASES
@@ -2253,6 +2331,17 @@ if run_runtime denied-package; then
   echo "Protected publication treated unreadable package evidence as tag absence." >&2
   exit 1
 fi
+[[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+
+# A promotion-only retry can first discover a matching fixed tag during
+# preflight even though the previous selection did not retain that service.
+# A disappearance after that proof never authorizes reconstructing the tag.
+if run_runtime preflight-retained-lost >"$fixture_dir/preflight-retained-lost.log" 2>&1; then
+  echo "Protected promotion recreated a fixed tag first observed in preflight." >&2
+  exit 1
+fi
+grep -Fq 'disappeared after smoke qualification' "$fixture_dir/preflight-retained-lost.log"
+[[ "$(grep -Fxc -- "benhook1013/account-service/manifests/$head_sha" "$fixture_dir/runtime-manifest-log")" == 2 ]]
 [[ ! -e "$fixture_dir/runtime-registry-marker" ]]
 
 # Unchanged A remains eligible for immutable A, develop and latest publication.
@@ -2367,6 +2456,21 @@ select_runtime() {
 select_runtime late-fixed-conflict
 expected_late_fixed="$(jq -cS 'with_entries(select(.key == "world-management-service"))' "$fixture_dir/fixed-digests.json")"
 [[ "$(sed -n 's/^fixed_digests=//p' "$fixture_dir/runtime-selection")" == "$expected_late_fixed" ]]
+
+# A main failed-jobs rerun retains its original selection/pin outputs,
+# even if develop published the fixed SHA in the meantime.
+select_runtime missing
+[[ "$(sed -n 's/^fixed_digests=//p' "$fixture_dir/runtime-selection")" == "$empty_fixed_map" ]]
+rm -f "$fixture_dir/runtime-registry-marker"
+if run_runtime fixed-reuse unchanged "$candidate_map" "$empty_fixed_map" main 2>"$fixture_dir/stale-fixed.error"; then
+  echo "Protected main promotion accepted a fixed set different from the smoke-tested set." >&2
+  exit 1
+fi
+grep -Fq 'existing digest' "$fixture_dir/stale-fixed.error"
+grep -Fq 'use Re-run all jobs to reselect and smoke-test the entire set before promotion' "$fixture_dir/stale-fixed.error"
+[[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+
+# A fresh full rerun reselects and qualifies the retained digest set.
 select_runtime fixed-reuse
 fixed_map="$(sed -n 's/^fixed_digests=//p' "$fixture_dir/runtime-selection")"
 [[ "$fixed_map" == "$(<"$fixture_dir/fixed-digests.json")" ]]
@@ -2376,6 +2480,9 @@ pin_runtime fixed-reuse "$fixed_map"
 [[ ! -s "$fixture_dir/runtime-inspect-log" ]]
 run_runtime fixed-reuse unchanged "$fixed_map" "$fixed_map"
 assert_runtime_aliases "$fixed_map" "$fixed_map"
+rm -f "$fixture_dir/runtime-registry-marker"
+run_runtime fixed-reuse unchanged "$fixed_map" "$fixed_map" main
+assert_runtime_aliases "$fixed_map" "$fixed_map" main
 rm -f "$fixture_dir/runtime-registry-marker"
 if run_runtime fixed-reuse unchanged "$(jq -c --arg digest "$candidate_digest" '."account-service" = $digest' <<<"$fixed_map")" "$fixed_map"; then
   echo "runtime publisher accepted a smoke set differing from a retained fixed digest" >&2

@@ -268,7 +268,8 @@ if [[ "$1" == get && "$2" == namespace && "$3" == pr-901 &&
     snapshot_requested_image=""
   fi
   snapshot_uid="${FAKE_PR_901_NAMESPACE_UID:-uid-pr-901}"
-  if [[ "$count" -gt 1 && -v FAKE_PR_901_RECHECK_NAMESPACE_UID ]]; then
+  snapshot_uid_switch_after="${FAKE_PR_901_RECHECK_NAMESPACE_UID_AFTER:-1}"
+  if [[ "$count" -gt "$snapshot_uid_switch_after" && -v FAKE_PR_901_RECHECK_NAMESPACE_UID ]]; then
     snapshot_uid="$FAKE_PR_901_RECHECK_NAMESPACE_UID"
   fi
   snapshot_resource_version=rv-901
@@ -648,7 +649,10 @@ if [[ "$1" == api && "$resource" == 'repos/example/FireMUD/actions/workflows/173
     echo "recent source inventory must paginate without a creation-time cutoff: $*" >&2
     exit 1
   fi
-  if [[ "$*" == *"event=pull_request"* ]]; then
+  if [[ "$*" == *"event=pull_request_target"* ]]; then
+    echo "pull_request_target must not use the pull_request source fixture: $*" >&2
+    exit 1
+  elif [[ "$*" == *"event=pull_request"* && "$*" != *"event=pull_request_target"* ]]; then
     if [[ "$*" == *"head_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"* ]]; then
       payload="${FAKE_RECENT_PREVIEW_SOURCE_RUNS_JSON:-}"
     elif [[ "$*" == *"head_sha=cccccccccccccccccccccccccccccccccccccccc"* ]]; then
@@ -1761,11 +1765,39 @@ run_proof_retry_contract() (
 
   reset_case
   seed_reserved_holder_with_old_namespace_version
+  fixture_reconcile >"$case_output" 2>&1
+  test -s "$FAKE_RETRY_PATCH_LOG"
+  jq -se 'all(.[][]; .op != "remove")' "$FAKE_RETRY_PATCH_LOG" >/dev/null
+  jq -e '.data["pr-901"] | fromjson | .count >= 1
+    and .nonce == "01234567-0123-4123-8123-0123456789ab"' \
+    "$FAKE_RETRY_HOLDER" >/dev/null
+
+  reset_case
+  seed_reserved_holder_with_old_namespace_version
   FAKE_PR_901_NAMESPACE_UID=uid-replacement fixture_reconcile >"$case_output"
   test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
   jq -se 'length == 3 and .[0][2].op == "remove"
-    and (.[1][2].value | fromjson | .phase == "RESERVED" and .namespaceUid == "uid-replacement"
-      and .count == 1 and .predecessor == null)' "$FAKE_RETRY_PATCH_LOG" >/dev/null
+    and (.[1][2].value | fromjson | .phase == "RESERVED"
+      and .namespaceUid == "uid-replacement" and .count == 1 and .predecessor == null)' \
+    "$FAKE_RETRY_PATCH_LOG" >/dev/null
+
+  reset_case
+  seed_reserved_holder_with_old_namespace_version
+  jq -c '.data["pr-901"] |= (fromjson | .namespaceUid = "uid-replacement"
+    | .namespaceResourceVersion = "rv-901" | tojson)' \
+    "$FAKE_RETRY_HOLDER" > "$FAKE_RETRY_HOLDER.next"
+  mv "$FAKE_RETRY_HOLDER.next" "$FAKE_RETRY_HOLDER"
+  holder_before="$(<"$FAKE_RETRY_HOLDER")"
+  FAKE_PR_901_NAMESPACE_UID=uid-original FAKE_PR_901_RECHECK_NAMESPACE_UID=uid-replacement \
+    FAKE_PR_901_RECHECK_NAMESPACE_UID_AFTER=2 \
+    fixture_reconcile >"$case_output" 2>&1
+  grep -Fq 'Namespace identity changed before releasing the proof-retry reservation' "$case_output" || {
+    cat "$case_output" >&2
+    exit 1
+  }
+  test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
+  test ! -e "$FAKE_DISPATCH_LOG"
 
   reset_case
   seed_reserved_holder_with_old_namespace_version
@@ -1801,7 +1833,7 @@ run_proof_retry_contract() (
   holder_before="$(<"$FAKE_RETRY_HOLDER")"
   FAKE_PR_901_NAMESPACE_REAPPEARS_AFTER_HOLDER_READ=true FAKE_PR_901_NAMESPACE_UID=replacement-uid \
     fixture_reconcile >"$case_output" 2>&1
-  grep -Fq 'Unable to reconfirm Namespace absence before releasing the proof-retry reservation' "$case_output"
+  grep -Fq 'Namespace appeared before releasing the proof-retry reservation' "$case_output"
   test "$(<"$FAKE_NAMESPACE_SNAPSHOT_CALLS")" -eq 3
   test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
   test ! -e "$FAKE_RETRY_PATCH_LOG"
@@ -2532,6 +2564,14 @@ run_retry_retirement_cursor_contract() (
   mv "$holder_file.next" "$holder_file"
   if retire_merged_preview_retry_entries; then
     echo 'Malformed or wrong-repository cursor unexpectedly accepted' >&2
+    exit 1
+  fi
+  [[ "$(wc -l <"$audit")" == 36 && "$(wc -l <"$patches")" == 4 ]]
+  jq '.metadata.annotations["firemud.dev/proof-retry-retirement-cursor"]="owner/fixture:pr-19\n"' \
+    "$holder_file" >"$holder_file.next"
+  mv "$holder_file.next" "$holder_file"
+  if retire_merged_preview_retry_entries; then
+    echo 'Retirement cursor with trailing newline unexpectedly accepted' >&2
     exit 1
   fi
   [[ "$(wc -l <"$audit")" == 36 && "$(wc -l <"$patches")" == 4 ]]
@@ -4291,7 +4331,7 @@ for tuple_case in current qualified native_merge_associated native_merge_qualifi
        elif $variant == "completed_failed_plan" then .status = "completed" | .conclusion = "failure"
        elif $variant == "completed_success" or $variant == "completed_plan_only" or $variant == "completed_missing_upload" or $variant == "completed_success_old_tuple" or $variant == "completed_noop" or $variant == "completed_old_noop" then .status = "completed" | .conclusion = "success"
        else . end')"
-  (
+  if (
     cd "$ROOT_DIR"
     FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
       FAKE_PR_901_HEAD=head-901 \
@@ -4304,7 +4344,11 @@ for tuple_case in current qualified native_merge_associated native_merge_qualifi
       FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON="$(jq -cn --arg variant "$tuple_case" --arg head "$native_head" '[{workflow_runs:[{id:5254,run_attempt:2,event:(if $variant == "target" then "pull_request_target" else "pull_request" end),workflow_id:(if $variant == "wrong_list_id" then 1 else 173511323 end),repository:{full_name:"example/FireMUD"},head_repository:{full_name:"example/FireMUD"},path:(if ($variant | IN("qualified","native_merge_qualified")) then ".github/workflows/preview.yml@refs/pull/901/merge" elif $variant == "wrong_list_path" then ".github/workflows/preview.yml@refs/pull/902/merge" else ".github/workflows/preview.yml" end),head_sha:$head,pull_requests:(if $variant == "native_merge_qualified" then [] else [{number:901,head:{sha:("a"*40)}}] end),name:"PR Preview Environment",head_branch:"feature-preview",display_title:"PR preview 901",status:"in_progress"}]}]')" \
       PREVIEW_MAX_ACTIVE=2 \
       bash "$RECONCILER_RUN"
-  ) > "$reconciler_pull_request_output"
+  ) > "$reconciler_pull_request_output"; then
+    reconcile_status=0
+  else
+    reconcile_status=$?
+  fi
   if [[ "$tuple_case" == current || "$tuple_case" == qualified || "$tuple_case" == native_merge_* || "$tuple_case" == old_event_current_plan || "$tuple_case" == job_attempt_missing ]]; then
     grep -Fqx \
       "Skipping proof retry for PR #901: preview source or trusted consumer run 5254 for ${preview_base_sha}/${preview_head_sha}/${preview_merge_sha} is already queued or in progress." \
@@ -4312,9 +4356,14 @@ for tuple_case in current qualified native_merge_associated native_merge_qualifi
     test ! -e "$FAKE_ANNOTATE_LOG"
     test ! -e "$FAKE_DISPATCH_LOG"
   elif [[ "$tuple_case" == target || "$tuple_case" == missing || "$tuple_case" == ambiguous || "$tuple_case" == jobs_unavailable || "$tuple_case" == latest_unavailable || "$tuple_case" == event_only || "$tuple_case" == stale_attempt || "$tuple_case" == latest_missing_head || "$tuple_case" == latest_missing_path || "$tuple_case" == jobs_incomplete || "$tuple_case" == jobs_malformed || "$tuple_case" == stale_attempt_old_tuple || "$tuple_case" == job_attempt_mismatch || "$tuple_case" == job_attempt_null || "$tuple_case" == active_noop || "$tuple_case" == completed_plan_only || "$tuple_case" == completed_missing_upload ]]; then
-    grep -Fqx \
-      "Skipping proof retry for PR #901: active preview tuple lookup unavailable; retry budget unchanged." \
-      "$reconciler_pull_request_output"
+    if [[ "$tuple_case" == jobs_unavailable || "$tuple_case" == latest_unavailable ]]; then
+      test "$reconcile_status" -ne 0
+    else
+      test "$reconcile_status" -eq 0
+      grep -Fqx \
+        "Skipping proof retry for PR #901: active preview tuple lookup unavailable; retry budget unchanged." \
+        "$reconciler_pull_request_output"
+    fi
     test ! -e "$FAKE_ANNOTATE_LOG"
     test ! -e "$FAKE_RETRY_PATCH_LOG"
     test ! -e "$FAKE_DISPATCH_LOG"
@@ -4810,6 +4859,7 @@ elif [[ "$observation_case" == consumer-finished ]]; then
   test "$(<"$FAKE_NAMESPACE_SNAPSHOT_CALLS")" -eq 2
   test -e "$FAKE_TRUSTED_CONSUMER_COMPLETED_MARKER"
   test ! -e "$FAKE_ANNOTATE_LOG"
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
   test ! -e "$FAKE_DISPATCH_LOG"
 elif [[ "$observation_case" == consumer-finished-without-proof ]]; then
   grep -Fqx \

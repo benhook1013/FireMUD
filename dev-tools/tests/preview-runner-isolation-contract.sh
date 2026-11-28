@@ -173,6 +173,10 @@ recovery = load(recovery_path)
 preview_triggers = triggers(preview)
 trusted_triggers = triggers(trusted)
 recovery_triggers = triggers(recovery)
+if "pull_request_target" in preview_triggers:
+    raise AssertionError("pull_request_target must not produce deployable preview artifacts")
+if not {"pull_request", "repository_dispatch"}.issubset(preview_triggers):
+    raise AssertionError("preview artifact ingress lost a supported render event")
 preview_jobs = preview.get("jobs")
 trusted_jobs = trusted.get("jobs")
 if not isinstance(preview_jobs, dict) or not preview_jobs:
@@ -646,17 +650,20 @@ for candidate, parents, expected in (
     result = subprocess.run(
         ["bash", "-c", fixture_git + render_guard], capture_output=True, text=True,
         env={"CANDIDATE": candidate, "PARENTS": parents, "PLANNED_MERGE_SHA": merge_sha,
-             "BASE_SHA": base_sha, "HEAD_SHA": head_sha}, timeout=5,
+             "BASE_SHA": base_sha, "HEAD_SHA": head_sha, "PROOF_RETRY_NONCE": ""}, timeout=5,
     )
     assert result.returncode == expected, (candidate, parents, result.stderr)
     if expected:
-        assert "Stale preview merge ref" in result.stderr
+        assert "Stale preview merge ref" in result.stderr, result.stderr
 def check_candidate_execution(job):
     for step in job.get("steps", []):
         if re.match(r"(?:\./)?candidate/", step.get("uses", "")):
             raise AssertionError("preview render uses a candidate local action")
         script = step.get("run", "").replace("\\\n", "")
-        if re.search(r"""\b(?:bash|sh|python3)\s+['"]?(?:\./)?candidate/""", script) or re.search(
+        if re.search(
+            r"""\b(?:bash|sh|python3)(?:\s+(?:-[A-Za-z0-9]+|--[A-Za-z0-9_-]+))*\s+['"]?(?:\./)?candidate/""",
+            script,
+        ) or re.search(
             r"""(?:^|[;&|()]|\b(?:then|do|else)\s)\s*['"]?(?:\./)?candidate/""",
             script,
             flags=re.MULTILINE,
@@ -678,6 +685,13 @@ for interpreter in ("bash", "sh", "python3"):
         pass
     else:
         raise AssertionError(f"quoted candidate operand for {interpreter} escaped isolation checking")
+for command in ("bash -e", "sh -eu", "python3 -I"):
+    try:
+        check_candidate_execution({"steps": [{"run": f"{command} './candidate/inert-fixture.sh'"}]})
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(f"candidate operand after options for {command} escaped isolation checking")
 check_candidate_execution({"steps": [{"run": "if false; then ./chart-data/inert-fixture.sh; fi"}]})
 for job_name, job in preview_jobs.items():
     for checkout in checkouts(job):

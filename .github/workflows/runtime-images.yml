@@ -162,7 +162,7 @@ jobs:
           read_claim_object() {
             local endpoint="$1"
             local attempt response status remaining request_timeout normalized_response response_status
-            local response_headers response_body retry_after retry_wait retry_epoch retry_after_value
+            local response_headers response_body retry_after retry_wait retry_epoch retry_after_value has_retry_delay
             local primary_remaining primary_reset reset_wait now_epoch
             local -a retry_after_values=()
             local -a primary_remaining_values=() primary_reset_values=()
@@ -206,6 +206,7 @@ jobs:
                   awk 'tolower($1) == "x-ratelimit-reset:" {sub(/^[^:]*:[[:space:]]*/, ""); print}' <<<"$response_headers"
                 )
                 retry_wait=0
+                has_retry_delay=false
                 if (( ${#retry_after_values[@]} > 0 )); then
                   retry_after="${retry_after_values[0]}"
                   for retry_after_value in "${retry_after_values[@]}"; do
@@ -221,6 +222,7 @@ jobs:
                   else
                     break
                   fi
+                  has_retry_delay=true
                 fi
                 if (( ${#primary_remaining_values[@]} > 0 || ${#primary_reset_values[@]} > 0 )); then
                   (( ${#primary_remaining_values[@]} == 1 && ${#primary_reset_values[@]} == 1 )) || break
@@ -233,7 +235,7 @@ jobs:
                     (( reset_wait > retry_wait )) && retry_wait=$reset_wait
                   fi
                 fi
-                (( retry_wait > 0 )) || break
+                [[ "$has_retry_delay" == true ]] || (( retry_wait > 0 )) || break
                 remaining=$((claim_read_deadline - SECONDS))
                 if (( attempt == 3 || remaining <= 2 || retry_wait + 2 >= remaining )); then
                   break
@@ -2132,7 +2134,11 @@ jobs:
             }
           }
 
-          preflight_fixed_digest_set
+          preflight_fixed_digest_set || {
+            preflight_status=$?
+            echo 'If another run published a fixed SHA tag after selection, use Re-run all jobs to reselect and smoke-test the entire set before promotion.' >&2
+            exit "$preflight_status"
+          }
           for service in "${services[@]}"; do
             candidate="${smoke_sources[$service]}"
             sha_tag="ghcr.io/benhook1013/${service}:${HEAD_SHA}"

@@ -49,7 +49,10 @@ from pathlib import Path
 source = Path(sys.argv[1]).read_text(encoding="utf-8")
 comparison = source.index('merge_commit_json="$(gh api')
 attempt_fence = source.index('require_current_run_attempt "$6" "$7"')
-assert comparison < attempt_fence
+comparison_after_attempt = source.index(
+    'bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh', attempt_fence
+)
+assert comparison < attempt_fence < comparison_after_attempt
 assert 'timeout 15s bash "${BASH_SOURCE[0]}"' not in source
 PY_SOURCE_FENCE
 python3 - "$preview_reconciler" "$janitor" <<'PY'
@@ -853,7 +856,8 @@ for job_name in ("validate-target", "prepare-runtime", "deploy-runtime"):
         step for step in workflow["jobs"][job_name]["steps"]
         if step.get("uses") == "./.github/actions/setup-python"
     ]
-    expected_python_steps = [{"name": "Set up canonical Python", "uses": "./.github/actions/setup-python"}] if job_name == "validate-target" else []
+    expected_python_steps = [{"name": "Set up canonical Python", "uses": "./.github/actions/setup-python",
+                              "with": {"requirements": "yaml"}}] if job_name == "validate-target" else []
     assert caller_python_steps == expected_python_steps, (job_name, caller_python_steps)
 assert any(
     step.get("uses") == "./.github/actions/resolve-certificate-identity-mode"
@@ -1867,7 +1871,10 @@ for artifact_job_name in ("prepare-runtime", "deploy-runtime"):
         for step in artifact_job_steps
         if step.get("name") == "Download and validate source render artifact"
     )
-    assert artifact_call == expected_artifact_call, artifact_job_name
+    expected_call = dict(expected_artifact_call)
+    if artifact_job_name == "deploy-runtime":
+        expected_call["if"] = "${{ steps.recheck-proof-retry.outputs.proceed == 'true' }}"
+    assert artifact_call == expected_call, artifact_job_name
     trusted_checkout = next(
         step
         for step in artifact_job_steps
@@ -2303,7 +2310,7 @@ assert apply_step["env"]["EXPECTED_MERGE_SHA"] == "${{ needs.validate-target.out
 assert apply_run.count(target_validation) == 1
 assert '"${{ needs.validate-target.outputs.certificate_identity_mode }}"' in apply_run
 assert '"${{ needs.validate-target.outputs.exposure_mode }}"' in apply_run
-assert apply_run.count(revalidate_target) == 2
+assert apply_run.count(revalidate_target) == 2, apply_run.count(revalidate_target)
 source_binding_helper = (
     "bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh"
 )
@@ -2336,6 +2343,7 @@ assert (
     < first_source_binding
     < dry_run_position
     < second_source_binding
+    < second_revalidation
     < actual_apply_position
 )
 apply_lines = []
@@ -2394,11 +2402,11 @@ deploy_failure = next(
 )
 assert deploy_failure["if"] == (
     "${{ !cancelled() && failure() && "
-    "steps.recheck-proof-retry.outcome != 'failure' && "
-    "steps.recheck-proof-retry.outputs.proceed != 'false' && "
+    "steps.recheck-proof-retry.outcome == 'success' && "
+    "steps.recheck-proof-retry.outputs.proceed == 'true' && "
     "(steps.allocate-capacity.outputs.allocation_status != 'unavailable' || "
     "steps.publish-capacity-unavailable.outcome == 'failure') }}"
-)
+), deploy_failure["if"]
 assert_immutable_action_pin(deploy_failure, "actions/github-script")
 assert deploy_failure["env"] == {
     "PREVIEW_PR_NUMBER": "${{ needs.validate-target.outputs.pr_number }}",
@@ -5622,6 +5630,9 @@ if [[ "$1" == api && "$2" == repos/example/FireMUD/actions/runs/77 ]]; then
     attempt="$(<"$TEST_SOURCE_ATTEMPT_FILE")"
   fi
   printf 'source-attempt-%s\n' "$attempt" >>"${TEST_APPLY_LOG:?}"
+  if [[ "${TEST_APPLY_SCENARIO:?}" == base-advanced-during-final-attempt ]]; then
+    : >"${TEST_BASE_ADVANCED_MARKER:?}"
+  fi
   jq -nc --argjson attempt "$attempt" \
     '{id:77,run_attempt:$attempt,repository:{full_name:"example/FireMUD"},status:"completed",conclusion:"success"}'
   exit 0
@@ -5629,6 +5640,7 @@ fi
 if [[ "$1" == api && "$2" == repos/example/FireMUD/git/ref/heads/develop ]]; then
   branch_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
   if [[ "${TEST_APPLY_SCENARIO:?}" == wrong-base ]] ||
+    { [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-attempt && -f "${TEST_BASE_ADVANCED_MARKER:?}" ]]; } ||
     { [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-comparison && -f "${TEST_GH_COUNT:?}" ]] &&
       (( $(<"$TEST_GH_COUNT") >= 2 )); }; then
     branch_sha=dddddddddddddddddddddddddddddddddddddddd
@@ -5657,7 +5669,7 @@ fi
 count=$((count + 1))
 printf '%s\n' "$count" >"$TEST_GH_COUNT"
 printf 'gh-%s\n' "$count" >>"${TEST_APPLY_LOG:?}"
-if [[ "${TEST_APPLY_SCENARIO:?}" == source-reran-before-apply && $count -ge 4 ]]; then
+if [[ "${TEST_APPLY_SCENARIO:?}" == source-reran-before-apply && $count -ge 3 ]]; then
   printf '2\n' >"${TEST_SOURCE_ATTEMPT_FILE:?}"
 fi
 
@@ -5667,7 +5679,7 @@ repository_name=example/FireMUD
 base_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
 merge_sha="${TEST_EXPECTED_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}"
 case "${TEST_APPLY_SCENARIO:?}" in
-  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison)
+  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison|base-advanced-during-final-attempt)
     ;;
   closed-first)
     state=closed
@@ -5775,6 +5787,7 @@ run_apply_fixture() {
       TEST_GH_COUNT="$gh_count" \
       TEST_APPLY_LOG="$apply_log" \
       TEST_SOURCE_ATTEMPT_FILE="$source_attempt_file" \
+      TEST_BASE_ADVANCED_MARKER="$TEMP_DIR/apply-${scenario}.base-advanced" \
       bash "$apply_runtime_step"
   ) >"$TEMP_DIR/apply-${scenario}.output" 2>"$apply_error"
   status=$?
@@ -5823,16 +5836,19 @@ run_apply_fixture wrong-merge \
   "gh-1" \
   "Preview source binding changed"
 run_apply_fixture source-reran \
-  "gh-1 gh-2 dry-run gh-3 gh-4 source-attempt-2" \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-2" \
   "Preview source attempt changed"
 run_apply_fixture base-advanced-during-final-comparison \
-  "gh-1 gh-2 dry-run gh-3 gh-4" \
+  "gh-1 gh-2 dry-run gh-3" \
+  "Preview source binding changed"
+run_apply_fixture base-advanced-during-final-attempt \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4" \
   "Preview source binding changed"
 run_apply_fixture source-reran-before-apply \
-  "gh-1 gh-2 dry-run gh-3 gh-4 source-attempt-2" \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-2" \
   "Preview source attempt changed"
 run_apply_fixture success \
-  "gh-1 gh-2 dry-run gh-3 gh-4 source-attempt-1 apply deployed-tuple"
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 apply deployed-tuple"
 
 # The old source attempt was current before DELETE. The mocked wait completion
 # advances GitHub's native attempt while the PR tuple stays identical.

@@ -115,7 +115,7 @@ docker() {
             jq -cn --argjson digests "$FIREMUD_SMOKE_RUNTIME_DIGESTS" --arg drift "$drift" '
               {services: ($digests | to_entries | map({
                 key: (if .key == "spring-cloud-gateway" then "gateway" else .key end),
-                value: {image: ("ghcr.io/benhook1013/" + .key + "@" + .value)}
+                value: {image: env["SMOKE_IMAGE_REF_" + (.key | ascii_upcase | gsub("-"; "_"))]}
               }) | from_entries)}
               | if $drift == "image" then .services.gateway.image = "example.invalid/gateway:older"
                 elif $drift == "build" then .services.gateway.build = {context:"."}
@@ -128,6 +128,7 @@ docker() {
               -f "$config_marker" && "$(<"$config_marker")" == "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" ]] || return 94
             printf '%s\n' up >>"$startup_marker"
             if [[ "${SMOKE_TEST_PROTECTED_DRIFT:-}" == retry ]]; then
+              [[ -f "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT%.grpc-mtls}.marker" ]] || return 94
               touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
               return 95
             fi
@@ -448,7 +449,7 @@ run_failure_diagnostic_regressions() {
   done
 }
 
-run_protected_digest_regressions() {
+run_protected_digest_regressions() (
   local source_root="$TEST_OWNERSHIP_DIR/source-checkout"
   mkdir -p "$source_root/docker" "$source_root/dev-tools"
   ln -s "$ROOT_DIR/.env.sample" "$source_root/.env.sample"
@@ -469,14 +470,28 @@ run_protected_digest_regressions() {
     | to_entries | map({key: .value, value: ("sha256:" + ("a" * (63 - .key)) + ("b" * (1 + .key)))})
     | from_entries')"
 
-  # Exercise the real Compose renderer on the separate source layout, without
-  # starting containers or resolving any of the synthetic registry digests.
+  local export_references="$TEST_OWNERSHIP_DIR/export-runtime-refs.sh"
+  local exported_refs="$TEST_OWNERSHIP_DIR/runtime-refs.env"
+  python3 - "$ROOT_DIR/.github/workflows/smoke-full.yml" <<'PY_EXPORT' >"$export_references"
+import sys
+from pathlib import Path
+
+import yaml
+
+workflow = yaml.safe_load(Path(sys.argv[1]).read_text())
+steps = (step for job in workflow["jobs"].values() for step in job["steps"])
+print(next(step["run"] for step in steps if step.get("name") == "Export exact runtime image references"))
+PY_EXPORT
+  RUNTIME_DIGESTS="$digest_map" GITHUB_ENV="$exported_refs" bash -e "$export_references"
+  local image_ref
+  while IFS= read -r image_ref; do
+    export "${image_ref:?}"
+  done <"$exported_refs"
+
+  # The retained Account image and the staged gateway use distinct exact
+  # digests. Real Compose rendering and the verifier run without a local
+  # candidate tag, a registry resolver, or a container startup.
   if ! (
-    while IFS= read -r image_ref; do
-      export "${image_ref:?}"
-    done < <(jq -r 'to_entries[] |
-      "SMOKE_IMAGE_REF_" + (.key | ascii_upcase | gsub("-"; "_")) +
-      "=ghcr.io/benhook1013/" + .key + "@" + .value' <<<"$digest_map")
     GITHUB_ACTIONS=true GITHUB_RUN_ID="$TEST_RUN_ID-digest-config" GITHUB_RUN_ATTEMPT=1 \
       GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$TEST_RUN_ID-digest-config-1" \
       FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
@@ -503,11 +518,15 @@ run_protected_digest_regressions() {
     if [[ "$drift" == retry ]]; then
       [[ "$(<"$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.up")" == up ]]
       [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.resources" ]]
+      local project_key marker
+      project_key="$(printf '%s' "smoke-full-$TEST_RUN_ID-digest-$drift-1" | sha256sum)"
+      marker="$TEST_OWNERSHIP_DIR/${project_key%% *}.marker"
+      [[ ! -e "$marker" && ! -L "$marker" ]]
     else
       [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.up" ]]
     fi
   done
-}
+)
 
 cleanup() {
   rm -f "$ERR_FILE" "$OUT_FILE"

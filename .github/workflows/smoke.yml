@@ -628,7 +628,7 @@ jobs:
             }
 
             // Current producer definition; the contract test reports fingerprint upkeep.
-            const canonicalRuntimeWorkflowSha256 = "2fad09b59a4c081fb8531c3e9bed9d805ca95c0d82b8de78d8163f8ef7b4a277";
+            const canonicalRuntimeWorkflowSha256 = "689b4811e2d9830435ddd71cbcc247f8995beec23f8eddbd031b563cca3db1c6";
             // The previous archive format does not change this definition's independently valid smoke proof.
             const canonicalMergeOnlyArtifactRuntimeWorkflowSha256 = "004af984d2aa7ab023758cbc38c6c20f92976b8f07040c9a4965bda6616d5dd5";
             const outgoingTrustedRefreshRuntimeWorkflowSha256 = new Set([
@@ -780,6 +780,13 @@ jobs:
               return earliest <= jobStart && jobStart <= jobEnd && jobEnd <= end;
             }
 
+            function runtimeAttemptPathMatches(source) {
+              if (source.path === workflowPath) return true;
+              const defaultBranch = context.payload.repository?.default_branch;
+              return source.event === "repository_dispatch" && typeof defaultBranch === "string" && defaultBranch !== "" &&
+                [`${workflowPath}@${defaultBranch}`, `${workflowPath}@refs/heads/${defaultBranch}`].includes(source.path);
+            }
+
             async function verifyCanonicalSmokeProducer(run, candidate, identity) {
               if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt)) return false;
               const { data: source } = await withTransientGitHubRetry(
@@ -793,7 +800,7 @@ jobs:
               if (
                 source.id !== run.id || source.run_attempt !== run.run_attempt ||
                 source.status !== "completed" || source.conclusion !== "success" ||
-                source.path !== workflowPath || source.repository?.full_name !== repositoryName ||
+                !runtimeAttemptPathMatches(source) || source.repository?.full_name !== repositoryName ||
                 !positiveInteger(source.workflow_id) || source.display_title !== expectedTitle ||
                 source.event !== run.event || !["pull_request", "repository_dispatch"].includes(source.event)
               ) return false;
@@ -883,7 +890,7 @@ jobs:
               if (
                 source.id !== run.id || source.run_attempt !== run.run_attempt ||
                 source.status !== "completed" || !["success", "failure"].includes(source.conclusion) ||
-                source.path !== workflowPath || source.repository?.full_name !== repositoryName ||
+                !runtimeAttemptPathMatches(source) || source.repository?.full_name !== repositoryName ||
                 !positiveInteger(source.workflow_id) || source.display_title !== expectedTitle ||
                 source.event !== run.event
               ) return false;
@@ -1407,7 +1414,18 @@ jobs:
               async function confirmCanonicalPlayAcceptance() {
                 const pendingOrder = [selection.pendingPrimary, selection.pendingRefresh].filter(Boolean);
                 try {
-                  for (const original of [...pendingOrder, ...(cancelledNative ? [cancelledNative] : [])]) {
+                  if (cancelledNative) {
+                    const ordered = await findMatchingRuntimeImagesRun(
+                      "pull_request", expectedDisplayTitle, eventIdentity, {allowCompletedFallback: false}
+                    );
+                    if (ordered?.id !== cancelledNative.id || ordered.run_attempt !== cancelledNative.run_attempt ||
+                        ordered.status !== "completed" || ordered.conclusion !== "cancelled") return "retry";
+                    const {data: current} = await withTransientGitHubRetry("PLAY native cancellation attempt", () =>
+                      github.rest.actions.getWorkflowRun({owner, repo, run_id: cancelledNative.id}));
+                    if (current?.id !== cancelledNative.id || current.run_attempt !== cancelledNative.run_attempt ||
+                        current.status !== "completed" || current.conclusion !== "cancelled") return "retry";
+                  }
+                  for (const original of pendingOrder) {
                     const native = original.event === "pull_request";
                     const ordered = await findMatchingRuntimeImagesRun(
                       original.event, native ? expectedDisplayTitle : selectedDisplayTitle,
@@ -1418,9 +1436,7 @@ jobs:
                     const {data: current} = await withTransientGitHubRetry("PLAY fallback ordering attempt", () =>
                       github.rest.actions.getWorkflowRun({owner, repo, run_id: original.id}));
                     if (current?.id !== original.id || current.run_attempt !== original.run_attempt) return "retry";
-                    if (original === cancelledNative) {
-                      if (current.status !== "completed" || current.conclusion !== "cancelled") return "retry";
-                    } else if (!["requested", "queued", "waiting", "pending", "in_progress"].includes(current.status) ||
+                    if (!["requested", "queued", "waiting", "pending", "in_progress"].includes(current.status) ||
                         (current.conclusion != null && current.conclusion !== "")) {
                       return "retry";
                     }
@@ -1446,10 +1462,12 @@ jobs:
                   if (beforeAttempt !== "current") return beforeAttempt;
                   if (!await currentCanonicalPlayAttempt(matching)) return "retry";
                   const afterAttempt = await compare();
-                  return Date.now() - started < timeoutMs ? afterAttempt : "retry";
+                  if (Date.now() - started >= timeoutMs) return "retry";
+                  if (afterAttempt !== "current") return afterAttempt;
+                  return await currentCanonicalPlayAttempt(matching) ? "current" : "retry";
                 } catch (error) {
                   if (error instanceof TerminalGitHubRequestError) throw error;
-                  if (!isTransientGitHubFailure(error)) throw error;
+                  if (!isTransientOptionalGitHubError(error)) throw error;
                   return "retry";
                 }
               }
@@ -1779,33 +1797,6 @@ jobs:
                     break smokeGatePolling;
                   }
                 }
-                if (pendingOrderingFences.length > 0) {
-                  // Observe each pending attempt again, checking the native primary
-                  // after the optional trusted refresh. Changed or terminal runs
-                  // must be evaluated through exact selection, never older proof.
-                  for (const pending of [...pendingOrderingFences].reverse()) {
-                    let finalPending;
-                    try {
-                      ({ data: finalPending } = await withTransientGitHubRetry(
-                        "pending attempt before final fallback proof",
-                        () => github.rest.actions.getWorkflowRun({ owner, repo, run_id: pending.id })
-                      ));
-                    } catch (error) {
-                      if (canResumeAfterOptionalGitHubError(error, pending) && await retryExactSelection(
-                        "Pending runtime attempt is unavailable before fallback proof; retry exact selection."
-                      )) continue smokeGatePolling;
-                      throw error;
-                    }
-                    if (finalPending.id !== pending.id || finalPending.run_attempt !== pending.run_attempt ||
-                        !["requested", "queued", "waiting", "pending", "in_progress"].includes(finalPending.status) ||
-                        (finalPending.conclusion != null && finalPending.conclusion !== "")) {
-                      if (await retryExactSelection(
-                        "Pending runtime attempt changed before fallback proof; retry exact primary selection."
-                      )) continue smokeGatePolling;
-                      break smokeGatePolling;
-                    }
-                  }
-                }
                 if (cancelledNative) {
                   let freshNative;
                   let finalCancellation;
@@ -1869,9 +1860,8 @@ jobs:
                     break smokeGatePolling;
                   }
                 }
-                // Re-read the identity after all candidate ordering checks, then
-                // check the selected successful attempt last. Separate GitHub
-                // reads still do not form an atomic snapshot.
+                // Re-read the identity after all candidate ordering searches.
+                // Separate GitHub reads still do not form an atomic snapshot.
                 const finalComparison = await resolveCurrentIdentity(
                   "Stopping stale smoke gate after final candidate ordering", needsLiveComparison
                 );
@@ -1882,6 +1872,32 @@ jobs:
                   if (await retryExactSelection("Rechecking the selected smoke comparison.", { requirePendingPrimary: false })) continue smokeGatePolling;
                   break smokeGatePolling;
                 }
+                // Observe each pending attempt again, checking the native primary
+                // after the optional trusted refresh. Changed or terminal runs
+                // must be evaluated through exact selection, never older proof.
+                for (const pending of [...pendingOrderingFences].reverse()) {
+                  let finalPending;
+                  try {
+                    ({ data: finalPending } = await withTransientGitHubRetry(
+                      "pending attempt before final fallback proof",
+                      () => github.rest.actions.getWorkflowRun({ owner, repo, run_id: pending.id })
+                    ));
+                  } catch (error) {
+                    if (canResumeAfterOptionalGitHubError(error, pending) && await retryExactSelection(
+                      "Pending runtime attempt is unavailable before fallback proof; retry exact selection."
+                    )) continue smokeGatePolling;
+                    throw error;
+                  }
+                  if (finalPending.id !== pending.id || finalPending.run_attempt !== pending.run_attempt ||
+                      !["requested", "queued", "waiting", "pending", "in_progress"].includes(finalPending.status) ||
+                      (finalPending.conclusion != null && finalPending.conclusion !== "")) {
+                    if (await retryExactSelection(
+                      "Pending runtime attempt changed before fallback proof; retry exact primary selection."
+                    )) continue smokeGatePolling;
+                    break smokeGatePolling;
+                  }
+                }
+                // The selected completed-success attempt is the last awaited validation.
                 let finalSelected;
                 try {
                   ({ data: finalSelected } = await withTransientGitHubRetry(

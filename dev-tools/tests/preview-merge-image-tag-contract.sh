@@ -275,7 +275,7 @@ case "${GH_FIXTURE:-}" in
         ;;
     esac
     ;;
-  success_runs|wrong_runs|publisher_steps_absent|publisher_duplicate_steps|typed_publisher_success|typed_publisher_step_absent|publisher_failed_with_active_alternate|source_failure_with_alternate_rerun|source_inventory_*|source_alternate_inventory_*|publisher_callback_*|publisher_pr_merge_head|publisher_replacement_handoff*|publisher_producer_rerun_at_acceptance|publisher_stale_receipt*|publisher_exact_retry|publisher_expired_producer|publisher_missing_producer|publisher_explicit_*|publisher_native_before_other|publisher_bound_*|publisher_failure_same_tuple)
+  success_runs|wrong_runs|publisher_steps_absent|publisher_duplicate_steps|typed_publisher_success|typed_publisher_step_absent|publisher_failed_with_active_alternate|source_failure_with_alternate_rerun*|source_inventory_*|source_alternate_inventory_*|publisher_callback_*|publisher_pr_merge_head|publisher_replacement_handoff*|publisher_producer_rerun_at_acceptance|publisher_stale_receipt*|publisher_exact_retry|publisher_expired_producer|publisher_missing_producer|publisher_explicit_*|publisher_native_before_other|publisher_bound_*|publisher_failure_same_tuple)
     source_title="Build Runtime Images secure-pr-artifact pr-7 base-${base_sha} head-${head_sha} merge-${merge_sha} mode-required"
     source_event=pull_request
     publisher_merge="$merge_sha"
@@ -519,8 +519,8 @@ PY_RECEIPT
         receipt_zip
         ;;
       *actions/runs/101)
-        if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun ]]; then
-          : >"$GH_FIXTURE_STATE"
+        if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun* ]]; then
+          : >"$GH_FIXTURE_STATE.detail"
           jq -c '.run_attempt=2 | .status="in_progress" | .conclusion=null' <<<"$source"
         elif [[ "$GH_FIXTURE" == publisher_producer_rerun_at_acceptance && -e "$GH_FIXTURE_STATE" ]]; then
           printf '%s\n' 'mock observed producer attempt 2' >&2
@@ -611,9 +611,14 @@ PY_RECEIPT
               elif $fixture == "source_inventory_active_replacement"
                    then {total_count:101,workflow_runs:[$failed | .id=299 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:01:00Z"]}
               else {total_count:101,workflow_runs:[{id:299}]} end)]'
-        elif [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun ]]; then
+        elif [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun* ]]; then
           failed_source="$(jq -c '.id=105 | .created_at="2026-09-21T00:03:00Z" | .conclusion="failure"' <<<"$source")"
-          if [[ -e "$GH_FIXTURE_STATE" ]]; then
+          if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun_terminal && ! -e "$GH_FIXTURE_STATE" ]]; then
+            : >"$GH_FIXTURE_STATE"
+            printf '[{"total_count":1,"workflow_runs":[%s]}]' "$failed_source"
+            exit
+          fi
+          if [[ -e "$GH_FIXTURE_STATE.detail" ]]; then
             source="$(jq -c '.run_attempt=2 | .status="in_progress" | .conclusion=null' <<<"$source")"
           fi
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$failed_source" "$source"
@@ -785,16 +790,21 @@ grep -Fq 'Trusted PR image publisher 120 succeeded' "$TEMP_DIR/ninth-publisher.o
 
 # A stale success in the first list can turn into a rerun before its detail read.
 # That replacement is still active even while the newer exact producer stays red.
-alternate_rerun_status=0
-alternate_rerun_output="$(
-  GH_FIXTURE=source_failure_with_alternate_rerun GH_FIXTURE_STATE="$TEMP_DIR/source-alternate-rerun" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
-)" || alternate_rerun_status=$?
-test "$alternate_rerun_status" = 1
-test -e "$TEMP_DIR/source-alternate-rerun"
-grep -Fq 'replacement is active' <<<"$alternate_rerun_output"
-grep -Fq 'Timed out waiting for runtime-images workflow' <<<"$alternate_rerun_output"
+for rerun_fixture in source_failure_with_alternate_rerun source_failure_with_alternate_rerun_terminal; do
+  alternate_rerun_status=0
+  alternate_rerun_output="$(
+    GH_FIXTURE="$rerun_fixture" GH_FIXTURE_STATE="$TEMP_DIR/$rerun_fixture" \
+      HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=6 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+      timeout 20s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+  )" || alternate_rerun_status=$?
+  test "$alternate_rerun_status" = 1
+  test -e "$TEMP_DIR/$rerun_fixture.detail"
+  grep -Fq 'replacement is active' <<<"$alternate_rerun_output"
+  grep -Fq 'Timed out waiting for runtime-images workflow' <<<"$alternate_rerun_output"
+  if [[ "$rerun_fixture" == source_failure_with_alternate_rerun_terminal ]]; then
+    grep -Fq 'Waiting for publication of an exact replacement producer' <<<"$alternate_rerun_output"
+  fi
+done
 
 for handoff_fixture in publisher_replacement_handoff publisher_replacement_handoff_unobserved \
   publisher_replacement_handoff_transient publisher_replacement_handoff_artifact_transient \
@@ -990,6 +1000,58 @@ GH_FIXTURE=branch_ninth_promotion GH_FIXTURE_STATE="$branch_state" \
   timeout 15s bash "$WAITER" "$head_sha" >"$TEMP_DIR/branch-ninth.out"
 grep -Fq "Earlier trusted branch runtime-image run 201 has verified promotion for ${head_sha}" "$TEMP_DIR/branch-ninth.out"
 test "$(tail -n 2 "$branch_state")" = $'202\n201'
+
+# Exercise the same selector and scan with 101 skips and one older proof.
+# Mock only native proof reads to keep the fixture independent of process speed.
+python3 - "$WAITER" "$head_sha" <<'PY_BRANCH_PAGES'
+import json
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+waiter, head = sys.argv[1:]
+script = Path(waiter).read_text()
+def function(name, successor):
+    return script[script.index(name + "() {"):script.index(successor + "() {")]
+
+runs = [
+    {"id": number, "status": "completed", "conclusion": "success", "event": "workflow_run",
+     "display_title": f"Build Runtime Images trusted-branch branch-develop sha-{head}",
+     "html_url": f"https://example.test/runs/{number}",
+     "created_at": (datetime(2026, 7, 24, tzinfo=timezone.utc) + timedelta(seconds=number)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    for number in range(102, 0, -1)
+]
+inventory = json.dumps([
+    {"total_count": len(runs), "workflow_runs": runs[:100]},
+    {"total_count": len(runs), "workflow_runs": runs[100:]},
+])
+mock_reads = """
+verify_branch_publication() {
+  [[ "$3/$1" == success/1 || "$3/$1" == skipped/* && "$1" != 1 ]] || return 1
+  printf '%s\n' 1
+}
+confirm_branch_publication_attempt() {
+  [[ "$3" == 1 ]] || return 2
+  printf 'confirm %s\n' "$1"
+  [[ "$1" != "$stale_id" ]] || return 2
+}
+"""
+harness = (
+    'wait_mode=branch; head_sha="$1"; image_tag="$1"; base_sha=""; merge_sha=""; stale_id="$2"; deadline=$((SECONDS + 10))\n'
+    + function("read_run_state", "fetch_publisher_runs")
+    + function("find_earlier_branch_publication", "verify_branch_candidate")
+    + mock_reads
+    + 'inventory="$(cat)"; selected="$(read_run_state <<<"$inventory")"; find_earlier_branch_publication 102 "$selected" "$inventory"\n'
+)
+run = subprocess.run(["bash", "-euo", "pipefail", "-c", harness, "branch-pages", head, "0"],
+                     input=inventory, capture_output=True, text=True, check=True)
+assert run.stdout.splitlines()[:-1] == [f"confirm {number}" for number in range(102, 0, -1)]
+assert "Earlier trusted branch runtime-image run 1 has verified promotion" in run.stdout
+run = subprocess.run(["bash", "-euo", "pipefail", "-c", harness, "branch-pages", head, "2"],
+                     input=inventory, capture_output=True, text=True)
+assert run.returncode == 2 and "confirm 2\n" in run.stdout and "has verified promotion" not in run.stdout
+PY_BRANCH_PAGES
 
 # An intermediate skip can be bypassed only while its exact attempt remains
 # current, including after the older candidate's successful jobs were read.

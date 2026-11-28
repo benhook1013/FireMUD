@@ -206,5 +206,8 @@ preflight_fixed_digest_set() {
       echo "Refusing to overwrite fixed runtime tag $fixed: existing digest $actual differs from tested digest $expected." >&2
       return 1
     fi
+    # A fixed tag first witnessed here must not be recreated during promotion.
+    # shellcheck disable=SC2034
+    retained_fixed[$service]="$actual"
   done
 }

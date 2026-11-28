@@ -57,6 +57,8 @@ jobs:
 
       - name: Set up canonical Python
         uses: ./.github/actions/setup-python
+        with:
+          requirements: yaml
 
       - name: Resolve certificate identity mode
         id: certificate-identity
@@ -811,22 +813,6 @@ jobs:
       - name: Set up kubectl
         uses: ./.github/actions/setup-kubectl
 
-      - name: Download and validate source render artifact
-        uses: ./.github/actions/download-validated-preview-artifact
-        with:
-          artifact-directory: ${{ runner.temp }}/preview-artifact
-          artifact-id: ${{ needs.validate-target.outputs.artifact_id }}
-          source-run-id: ${{ needs.validate-target.outputs.render_run_id }}
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
-          pr-number: ${{ needs.validate-target.outputs.pr_number }}
-          base-sha: ${{ needs.validate-target.outputs.base_sha }}
-          head-sha: ${{ needs.validate-target.outputs.head_sha }}
-          merge-sha: ${{ needs.validate-target.outputs.merge_sha }}
-          image-tag: ${{ needs.validate-target.outputs.image_tag }}
-          preview-hostname: ${{ needs.validate-target.outputs.hostname }}
-          certificate-identity-mode: ${{ needs.validate-target.outputs.certificate_identity_mode }}
-
       - name: Write trusted namespace-manager kubeconfig
         uses: ./.github/actions/write-kubeconfig
         with:
@@ -874,6 +860,23 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
+
+      - name: Download and validate source render artifact
+        if: ${{ steps.recheck-proof-retry.outputs.proceed == 'true' }}
+        uses: ./.github/actions/download-validated-preview-artifact
+        with:
+          artifact-directory: ${{ runner.temp }}/preview-artifact
+          artifact-id: ${{ needs.validate-target.outputs.artifact_id }}
+          source-run-id: ${{ needs.validate-target.outputs.render_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          pr-number: ${{ needs.validate-target.outputs.pr_number }}
+          base-sha: ${{ needs.validate-target.outputs.base_sha }}
+          head-sha: ${{ needs.validate-target.outputs.head_sha }}
+          merge-sha: ${{ needs.validate-target.outputs.merge_sha }}
+          image-tag: ${{ needs.validate-target.outputs.image_tag }}
+          preview-hostname: ${{ needs.validate-target.outputs.hostname }}
+          certificate-identity-mode: ${{ needs.validate-target.outputs.certificate_identity_mode }}
 
       - name: Revalidate exact PR source binding before privileged mutations
         if: ${{ steps.recheck-proof-retry.outputs.proceed == 'true' }}
@@ -1236,11 +1239,13 @@ jobs:
           bash ./dev-tools/hosted/preview/revalidate-preview-deploy.sh \
             "$PR_NUMBER" "$EXPECTED_HEAD_SHA"
           kubectl apply --dry-run=server --server-side --field-manager=trusted-hosted-preview -n "$RUNTIME_NAMESPACE" -f "$ARTIFACT_PATH"
-          bash ./dev-tools/hosted/preview/revalidate-preview-deploy.sh \
-            "$PR_NUMBER" "$EXPECTED_HEAD_SHA"
           bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh \
             "$PR_NUMBER" "$EXPECTED_HEAD_SHA" "$EXPECTED_BASE_SHA" "$EXPECTED_MERGE_SHA" \
             "before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"
+          # Reconfirm stacked-PR eligibility after the final source comparison;
+          # a label change after this read can still race the apply.
+          bash ./dev-tools/hosted/preview/revalidate-preview-deploy.sh \
+            "$PR_NUMBER" "$EXPECTED_HEAD_SHA"
           kubectl apply --server-side --field-manager=trusted-hosted-preview -n "$RUNTIME_NAMESPACE" -f "$ARTIFACT_PATH"
 
       - name: Record exact deployed preview tuple
@@ -1347,7 +1352,7 @@ jobs:
           echo "uid=$runtime_uid" >> "$GITHUB_OUTPUT"
 
       - name: Publish trusted preview deployment failure
-        if: ${{ !cancelled() && failure() && steps.recheck-proof-retry.outcome != 'failure' && steps.recheck-proof-retry.outputs.proceed != 'false' && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
+        if: ${{ !cancelled() && failure() && steps.recheck-proof-retry.outcome == 'success' && steps.recheck-proof-retry.outputs.proceed == 'true' && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}

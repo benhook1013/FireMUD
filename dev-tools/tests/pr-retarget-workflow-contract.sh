@@ -1827,10 +1827,12 @@ image = "pr-merge-" + "c" * 40
 workflow_id = 50
 producer_digests = {run: "sha256:" + str(run)[-1] * 64 for run in (101, 104)}
 publisher_sources = {201: 104 if os.environ.get("CONTRACT_DUPLICATE_DIR") else 101, 202: 101}
+if os.environ.get("CONTRACT_SAME_SOURCE_PUBLISHERS") == "true":
+    publisher_sources[202] = 104
 
-def artifact(run, name, artifact_id, digest):
+def artifact(run, name, artifact_id, digest, expired=False):
     return {"total_count": 1, "artifacts": [{
-        "id": artifact_id, "name": name, "expired": False,
+        "id": artifact_id, "name": name, "expired": expired,
         "workflow_run": {"id": run}, "digest": digest,
     }]}
 
@@ -1857,7 +1859,8 @@ if match := re.fullmatch(r".*/runs/(\d+)/artifacts\?name=([^&]+)&per_page=100", 
         print(json.dumps(artifact(run, name, 300 + run, producer_digests[run])))
     elif run in publisher_sources and name == f"pr-runtime-publication-{run}-attempt-2":
         digest = "sha256:" + hashlib.sha256(receipt_zip(run)).hexdigest()
-        print(json.dumps(artifact(run, name, 400 + run, digest)))
+        expired = os.environ.get("CONTRACT_EXPIRED_PUBLISHER_RECEIPT") in (str(run), "all")
+        print(json.dumps(artifact(run, name, 400 + run, digest, expired=expired)))
     else:
         print('{"total_count":0,"artifacts":[]}')
 elif match := re.fullmatch(r".*/artifacts/(\d+)/zip", endpoint):
@@ -1924,6 +1927,11 @@ if [[ -n "${CONTRACT_DUPLICATE_DIR:-}" ]]; then
       cat "$CONTRACT_DUPLICATE_DIR/duplicate-jobs-203.json"; exit 0 ;;
     *actions/runs/203)
       cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-203.json"; exit 0 ;;
+    *actions/runs/103)
+      if [[ -n "${CONTRACT_UNREADABLE_ALTERNATE_MARKER:-}" ]]; then
+        : >"$CONTRACT_UNREADABLE_ALTERNATE_MARKER"
+      fi
+      exit 1 ;;
     *actions/runs/104) cat "$CONTRACT_DUPLICATE_DIR/duplicate-source-104-${CONTRACT_DUPLICATE_DIRECT_EVENT:-native}.json"; exit 0 ;;
     *actions/runs/101)
       if [[ -n "${CONTRACT_RERUN_PUBLISHER_ON_SOURCE_RECHECK:-}" ]]; then
@@ -1945,7 +1953,9 @@ if [[ -n "${CONTRACT_DUPLICATE_DIR:-}" ]]; then
         cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-rerun.json"
         exit 0
       fi
-      if [[ "${CONTRACT_DUPLICATE_EVENT:-typed}" == "native" ]]; then
+      if [[ "${CONTRACT_SAME_SOURCE_PUBLISHERS:-false}" == true ]]; then
+        cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-202-typed-direct.json"
+      elif [[ "${CONTRACT_DUPLICATE_EVENT:-typed}" == "native" ]]; then
         cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-native.json"
       elif [[ "${CONTRACT_DUPLICATE_TYPED_NATIVE:-false}" == "true" ]]; then
         cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-typed-native.json"
@@ -1958,6 +1968,7 @@ if [[ -n "${CONTRACT_DUPLICATE_DIR:-}" ]]; then
       case "${CONTRACT_DUPLICATE_DIRECT_PUBLISHER:-native}" in
         typed) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201-typed.json" ;;
         typed-native) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201-typed-native.json" ;;
+        typed-native-exact) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201-typed-native-exact.json" ;;
         typed-native-old) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201-typed-native-old.json" ;;
         *) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201.json" ;;
       esac
@@ -2271,7 +2282,17 @@ old_native_typed_publisher = {**native_typed_direct_publisher,
         {**direct_typed_publisher, "id": 205, "conclusion": "failure", "created_at": "2026-07-24T00:08:00Z"},
     ]},
 }}))
+same_source_publisher = {**direct_typed_publisher, "id": 202,
+    "display_title": "Publish PR Runtime Images source-run-104 attempt-1"}
+exact_callback_publisher = {**native_typed_direct_publisher,
+    "display_title": native_typed_direct_publisher["display_title"] + " attempt-1"}
+(root / "duplicate-publisher-202-typed-direct.json").write_text(json.dumps(same_source_publisher))
+(root / "duplicate-publisher-201-typed-native-exact.json").write_text(json.dumps(exact_callback_publisher))
 for name, events in {
+    "typed-native-and-explicit-success": {
+        "workflow_run": {"total_count": 1, "workflow_runs": [exact_callback_publisher]},
+        "repository_dispatch": {"total_count": 1, "workflow_runs": [same_source_publisher]},
+    },
     "typed-active-before-failed-callback": {
         "workflow_run": {"total_count": 1, "workflow_runs": [
             {**native_typed_direct_publisher, "id": 205, "conclusion": "failure",
@@ -2485,6 +2506,7 @@ fi
 for variant in terminal multi terminal-no-proof; do
   if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
     CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
+    CONTRACT_UNREADABLE_ALTERNATE_MARKER="$contract_fixture_dir/competing-$variant.alternate-read" \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-$variant.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
     PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
@@ -2501,7 +2523,13 @@ for variant in terminal multi terminal-no-proof; do
       cat "$contract_fixture_dir/competing-$variant.error" >&2
       exit 1
     fi
-    require_contains "$contract_fixture_dir/competing-$variant.error" 'completed with failure'
+    [[ -f "$contract_fixture_dir/competing-$variant.alternate-read" ]]
+    require_contains "$contract_fixture_dir/competing-$variant.output" 'Waiting for publication of an exact replacement producer'
+    require_contains "$contract_fixture_dir/competing-$variant.error" 'Timed out waiting for runtime-images workflow'
+    if grep -Fq 'completed with failure' "$contract_fixture_dir/competing-$variant.error"; then
+      echo 'An unreadable alternate cannot justify a terminal producer failure' >&2
+      exit 1
+    fi
   fi
 done
 BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
@@ -2597,6 +2625,43 @@ for publisher_fixture in direct-publisher-only-typed-native typed-failed-after-n
   require_contains "$contract_fixture_dir/typed-native-direct.output" 'as the direct source'
 done
 
+# Distinct callback and explicit publisher receipts can prove the same
+# producer tuple independently. When both expire, fixed tags alone do not qualify.
+for expired_receipts in none 201 all; do
+  wait_status=0
+  BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
+    CONTRACT_DUPLICATE_DIRECT_EVENT=typed CONTRACT_DUPLICATE_DIRECT_PUBLISHER=typed-native-exact \
+    CONTRACT_SAME_SOURCE_PUBLISHERS=true CONTRACT_EXPIRED_PUBLISHER_RECEIPT="$expired_receipts" \
+    CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_DIRECT_JOB=success \
+    CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
+    CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/typed-native-and-explicit-success.json" \
+    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    timeout 30s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+      >"$contract_fixture_dir/dual-publishers.output" 2>"$contract_fixture_dir/dual-publishers.error" || wait_status=$?
+  case "$expired_receipts" in
+    none) expected_publisher=201 ;;
+    201) expected_publisher=202 ;;
+    all)
+      [[ "$wait_status" == 1 ]]
+      require_contains "$contract_fixture_dir/dual-publishers.error" 'exact current-attempt fixed-tag publication proof is unavailable'
+      grep -Eq 'Timed out waiting for trusted PR image publisher|Publisher coverage unavailable at the wait deadline' \
+        "$contract_fixture_dir/dual-publishers.error"
+      if grep -Eq 'Trusted PR image publisher .* succeeded' "$contract_fixture_dir/dual-publishers.output"; then
+        echo 'Expired publisher receipts must withhold publication proof' >&2
+        exit 1
+      fi
+      continue
+      ;;
+  esac
+  if [[ "$wait_status" != 0 ]]; then
+    cat "$contract_fixture_dir/dual-publishers.output" "$contract_fixture_dir/dual-publishers.error" >&2
+    exit 1
+  fi
+  require_contains "$contract_fixture_dir/dual-publishers.output" "Trusted PR image publisher $expected_publisher succeeded"
+done
+
 for publisher_fixture in typed-active-before-failed-callback typed-failed-with-unavailable-dispatch; do
   wait_status=0
   BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
@@ -2627,20 +2692,23 @@ for publisher_fixture in typed-active-before-failed-callback typed-failed-with-u
   fi
 done
 
-if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
+wait_status=0
+BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
   CONTRACT_DUPLICATE_DIRECT_EVENT=typed CONTRACT_DUPLICATE_DIRECT_PUBLISHER=typed-native-old \
   CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
+  CONTRACT_DIRECT_JOB_MARKER="$contract_fixture_dir/typed-native-old.jobs" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/direct-publisher-only-typed-native-old.json" \
   PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=6 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  timeout 25s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
-    >"$contract_fixture_dir/typed-native-old.output" 2>"$contract_fixture_dir/typed-native-old.error"; then
+    >"$contract_fixture_dir/typed-native-old.output" 2>"$contract_fixture_dir/typed-native-old.error" || wait_status=$?
+if [[ "$wait_status" != 1 || -e "$contract_fixture_dir/typed-native-old.jobs" ]]; then
   echo "A typed native publisher title without its source run ID must not be accepted" >&2
   exit 1
 fi
-if ! grep -Eq '^(Timed out waiting for trusted PR image publisher|No trusted PR image publisher appeared)' \
+if ! grep -Eq '^(Timed out waiting for trusted PR image publisher|No trusted PR image publisher appeared|Publisher coverage unavailable at the wait deadline)' \
   "$contract_fixture_dir/typed-native-old.error"; then
   cat "$contract_fixture_dir/typed-native-old.output" >&2
   cat "$contract_fixture_dir/typed-native-old.error" >&2
@@ -2785,27 +2853,32 @@ for fixture in dispatch-success dispatch-wrong-source dispatch-wrong-event dispa
   else
     source_inventory=""
   fi
+  wait_status=0
   if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$fixture.json" \
     CONTRACT_SOURCE_PAYLOAD="$source_inventory" \
     PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
     HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-    timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
+    timeout 30s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
       "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
       >"$contract_fixture_dir/$fixture.output" 2>"$contract_fixture_dir/$fixture.error"; then
     [[ "$fixture" == "dispatch-success" || "$fixture" == "dispatch-second-page" ]] || { echo "$fixture unexpectedly admitted publisher" >&2; exit 1; }
     require_contains "$contract_fixture_dir/$fixture.output" 'Trusted PR image publisher 202 succeeded'
   else
+    wait_status=$?
     [[ "$fixture" != "dispatch-success" && "$fixture" != "dispatch-second-page" ]] || { cat "$contract_fixture_dir/$fixture.error" >&2; exit 1; }
     if [[ "$fixture" == "dispatch-failure" ]]; then
       require_contains "$contract_fixture_dir/$fixture.error" 'completed with failure'
-      if grep -Fq 'Waiting for exact current-attempt proof.' "$contract_fixture_dir/$fixture.error"; then
-        echo 'exact current publisher failure should be conclusive after revalidation' >&2
+      if [[ "$wait_status" != 1 ]] || grep -Eiq 'Waiting for exact current-attempt proof|timed out|at the wait deadline' \
+        "$contract_fixture_dir/$fixture.output" "$contract_fixture_dir/$fixture.error"; then
+        echo "exact current publisher failure should conclude immediately with exit 1, got $wait_status" >&2
         exit 1
       fi
     elif [[ "$fixture" == "dispatch-legacy-failure" ]]; then
+      [[ "$wait_status" == 1 ]]
       require_contains "$contract_fixture_dir/$fixture.error" 'Waiting for exact current-attempt proof.'
-      require_contains "$contract_fixture_dir/$fixture.error" 'Timed out waiting for trusted PR image publisher'
+      grep -Eq 'Timed out waiting for trusted PR image publisher|Publisher coverage unavailable at the wait deadline' \
+        "$contract_fixture_dir/$fixture.error"
     elif [[ "$fixture" == "dispatch-wrong-event" || "$fixture" == "dispatch-overflow" || "$fixture" == "dispatch-incomplete" || "$fixture" == "dispatch-unstable" || "$fixture" == "dispatch-outside-window" || "$fixture" == "dispatch-invalid-date" ]]; then
       require_contains "$contract_fixture_dir/$fixture.error" 'Publisher coverage unavailable'
       if grep -Fq 'No trusted PR image publisher appeared' "$contract_fixture_dir/$fixture.error"; then
