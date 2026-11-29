@@ -41,6 +41,7 @@ import org.jooq.conf.StatementType;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -652,14 +653,13 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
               String retainedSource =
                   origin == null ? null : origin.get("retry_provenance", String.class);
               if ("owner_closure".equals(retainedSource)) {
-                Instant refreshFloor = requireExactClosureBeforeRetry(tx, current);
+                requireExactClosureBeforeRetry(tx, current);
                 if (retrySource == RetrySource.NOT_DISPATCHED) {
                   return false;
                 }
                 if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
                   requireQualifiedWriteSession(tx);
-                  retainOwnerRejection(
-                      tx, operation, current, now.isAfter(refreshFloor) ? now : refreshFloor);
+                  retainOwnerRejection(tx, current, now);
                 }
                 return true;
               }
@@ -720,7 +720,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
             }
           }
           if (retrySource == RetrySource.OWNER_REJECTED) {
-            retainOwnerRejection(tx, operation, current, now);
+            retainOwnerRejection(tx, current, now);
           }
           int changed =
               tx.execute(
@@ -979,9 +979,10 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
               throw conflict("effect attempt closure already exists outside exact replay");
             }
             Instant refreshAfter = now;
-            if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF
-                && !hasRetainedOwnerRejection(
-                    tx, current, current.lastAttemptId(), current.attemptCount())) {
+            if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
+              // Check any existing rejection's exact custody without using it as the closure floor.
+              retainedRejectionRefreshFloor(
+                  tx, current, current.lastAttemptId(), current.attemptCount());
               refreshAfter = preparationRefreshFloor(tx, operation, now);
             }
             int inserted =
@@ -1185,8 +1186,10 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     try {
       requireIndependentTransaction(operation);
       return dsl.transactionResult(transaction);
-    } catch (DataAccessException | org.springframework.dao.DataAccessException failure) {
-      // Translate after rollback, without retaining row details from the database failure.
+    } catch (DataAccessException
+        | org.springframework.dao.DataAccessException
+        | CannotCreateTransactionException failure) {
+      // Redact storage failures raised before the transaction starts or after rollback.
       throw new IllegalStateException(failureMessage);
     }
   }
@@ -1670,15 +1673,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     return preparationAt.isAfter(outcomeAt) ? preparationAt : outcomeAt;
   }
 
-  private void retainOwnerRejection(
-      DSLContext tx, Operation operation, OutboxEntry current, Instant observedAt) {
-    Instant floor = observedAt;
-    if (current.effect().kind() == EffectKind.COMMIT_OWNER_AUTHORIZED_HANDOFF) {
-      if (hasRetainedOwnerRejection(tx, current, current.lastAttemptId(), current.attemptCount())) {
-        return;
-      }
-      floor = preparationRefreshFloor(tx, operation, observedAt);
-    }
+  private static void retainOwnerRejection(DSLContext tx, OutboxEntry current, Instant observedAt) {
     int retained =
         tx.execute(
             """
@@ -1691,7 +1686,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
               AND last_dispatched_at IS NOT NULL
             ON CONFLICT (outbox_id, attempt_id) DO NOTHING
             """,
-            toOffsetDateTime(floor.truncatedTo(ChronoUnit.MICROS)),
+            toOffsetDateTime(observedAt.truncatedTo(ChronoUnit.MICROS)),
             current.outboxId(),
             current.lastAttemptId(),
             current.attemptCount());

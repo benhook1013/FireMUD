@@ -12,7 +12,6 @@ import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseJournal;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseTupleCodec;
@@ -36,12 +35,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration;
 import org.springframework.boot.flyway.autoconfigure.FlywayConfigurationCustomizer;
-import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
+import org.springframework.boot.flyway.autoconfigure.FlywayMigrationInitializer;
 import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration;
@@ -120,8 +120,7 @@ class RecoveryControllerOwnerConfigurationTest {
 
   @Test
   void dedicatedDatasourceOwnsFlywayAndJooq() {
-    AtomicInteger migrationCalls = new AtomicInteger();
-    databaseWiringRunner(null, migrationCalls)
+    databaseWiringRunner(null)
         .run(context -> {
           assertThat(context).hasNotFailed();
           assertThat(context).hasSingleBean(DataSource.class);
@@ -147,6 +146,7 @@ class RecoveryControllerOwnerConfigurationTest {
           assertThat(migration.getTable()).isEqualTo("flyway_schema_history_recovery_control");
           assertThat(migration.getTarget()).isEqualTo(MigrationVersion.LATEST);
           assertThat(migration.isValidateOnMigrate()).isTrue();
+          assertThat(migration.isValidateMigrationNaming()).isTrue();
           assertThat(migration.getIgnoreMigrationPatterns()).isEmpty();
           assertThat(migration.isSkipExecutingMigrations()).isFalse();
           assertThat(migration.getDryRunOutput()).isNull();
@@ -179,7 +179,6 @@ class RecoveryControllerOwnerConfigurationTest {
           assertThat(context.getBean(RecoveryJournalHealthIndicator.class).health().getStatus())
               .isEqualTo(Status.DOWN);
         });
-    assertThat(migrationCalls).hasValue(1);
   }
 
   @ParameterizedTest
@@ -189,8 +188,7 @@ class RecoveryControllerOwnerConfigurationTest {
         "spring.datasource.hikari.auto-commit=false"
       })
   void jdbcPoolRequiresWritesAndAutocommitBeforeMigration(String property) {
-    AtomicInteger migrationCalls = new AtomicInteger();
-    databaseWiringRunner(null, migrationCalls)
+    databaseWiringRunner(null)
         .withPropertyValues(property)
         .run(context -> {
           assertThat(context).hasFailed();
@@ -198,7 +196,6 @@ class RecoveryControllerOwnerConfigurationTest {
               .hasStackTraceContaining(
                   "Recovery Flyway requires a writable journal datasource with autocommit enabled");
         });
-    assertThat(migrationCalls).hasValue(0);
   }
 
   @Test
@@ -207,8 +204,7 @@ class RecoveryControllerOwnerConfigurationTest {
     when(details.getJdbcUrl())
         .thenReturn("jdbc:postgresql://other-recovery.invalid:5544/firemud_recovery_control");
     when(details.getDriverClassName()).thenReturn("org.postgresql.Driver");
-    AtomicInteger migrationCalls = new AtomicInteger();
-    databaseWiringRunner(null, migrationCalls)
+    databaseWiringRunner(null)
         .withBean(JdbcConnectionDetails.class, () -> details)
         .run(context -> {
           assertThat(context).hasFailed();
@@ -216,14 +212,12 @@ class RecoveryControllerOwnerConfigurationTest {
               .hasStackTraceContaining(
                   "Recovery Flyway must use the configured dedicated JDBC endpoint");
         });
-    assertThat(migrationCalls).hasValue(0);
   }
 
   @Test
   void rejectsExternalFlywayCustomizerBeforeItCanRun() {
     var customizer = mock(FlywayConfigurationCustomizer.class);
-    AtomicInteger migrationCalls = new AtomicInteger();
-    databaseWiringRunner(customizer, migrationCalls)
+    databaseWiringRunner(customizer)
         .run(context -> {
           assertThat(context).hasFailed();
           assertThat(context.getStartupFailure())
@@ -231,14 +225,25 @@ class RecoveryControllerOwnerConfigurationTest {
                   "Recovery Flyway does not accept external configuration beans");
         });
     verifyNoInteractions(customizer);
-    assertThat(migrationCalls).hasValue(0);
   }
 
   private ApplicationContextRunner databaseWiringRunner(
-      FlywayConfigurationCustomizer flywayCustomizer, AtomicInteger migrationCalls) {
+      FlywayConfigurationCustomizer flywayCustomizer) {
     var runner =
         new ApplicationContextRunner()
             .withInitializer(context -> {
+              // This unit fixture inspects wiring. Packaged PostgreSQL tests run the initializer.
+              context
+                  .getBeanFactory()
+                  .addBeanPostProcessor(
+                      new BeanPostProcessor() {
+                        @Override
+                        public Object postProcessBeforeInitialization(Object bean, String name) {
+                          return bean instanceof FlywayMigrationInitializer
+                              ? mock(FlywayMigrationInitializer.class)
+                              : bean;
+                        }
+                      });
               var sources = context.getEnvironment().getPropertySources();
               sources.remove(
                   org.springframework.core.env.StandardEnvironment
@@ -268,10 +273,8 @@ class RecoveryControllerOwnerConfigurationTest {
                 "FIREMUD_RECOVERY_CONTROL_DB_USER=recovery",
                 "FIREMUD_RECOVERY_CONTROL_DB_PASSWORD=test-only",
                 "spring.jooq.sql-dialect=POSTGRES")
-            .withBean(InitialGameplayReleaseTupleCodec.class, InitialGameplayReleaseTupleCodec::new)
-            // Wiring proof must not depend on a running PostgreSQL or apply migrations.
             .withBean(
-                FlywayMigrationStrategy.class, () -> flyway -> migrationCalls.incrementAndGet());
+                InitialGameplayReleaseTupleCodec.class, InitialGameplayReleaseTupleCodec::new);
     if (flywayCustomizer != null) {
       runner = runner.withBean(FlywayConfigurationCustomizer.class, () -> flywayCustomizer);
     }

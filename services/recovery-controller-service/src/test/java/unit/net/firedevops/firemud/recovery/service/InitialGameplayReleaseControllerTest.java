@@ -70,6 +70,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 class InitialGameplayReleaseControllerTest {
+  private static final Instant CLAIMED_AT = Instant.parse("2026-09-01T00:00:00Z");
   private static final String DIGEST = "c".repeat(64);
 
   @Test
@@ -542,8 +543,7 @@ class InitialGameplayReleaseControllerTest {
   void pendingEffectDefinitiveOwnerRejectionRecordsOwnerRetryProvenance() {
     assertPendingClaimHandling(
         true,
-        EffectApplyResult.retryableNoEffect(
-            "OWNER_REJECTED", Instant.parse("2026-09-01T00:00:00Z")),
+        EffectApplyResult.retryableNoEffect("OWNER_REJECTED", CLAIMED_AT.plusSeconds(1)),
         RetrySource.OWNER_REJECTED);
   }
 
@@ -714,6 +714,7 @@ class InitialGameplayReleaseControllerTest {
       boolean outcomeRecorded) {
     var journal = mock(InitialGameplayReleaseJournal.class);
     var port = mock(InitialGameplayReleaseEffectPort.class);
+    var clock = new MutableClock(CLAIMED_AT);
     var operation = mock(Operation.class);
     var after = mock(Operation.class);
     var scope = mock(Scope.class);
@@ -744,6 +745,8 @@ class InitialGameplayReleaseControllerTest {
             org.mockito.ArgumentMatchers.<Supplier<Instant>>any()))
         .thenAnswer(invocation -> {
           UUID requested = invocation.getArgument(2);
+          Supplier<Instant> claimTime = invocation.getArgument(3);
+          assertThat(claimTime.get()).isEqualTo(CLAIMED_AT);
           claimedAttempt.set(requested);
           when(claimed.state())
               .thenReturn(
@@ -768,7 +771,10 @@ class InitialGameplayReleaseControllerTest {
           .thenThrow(new IllegalStateException("response lost after possible owner send"));
     } else if (ownsClaim) {
       when(port.apply(org.mockito.ArgumentMatchers.eq(effect), any(), anyInt()))
-          .thenReturn(applyResult);
+          .thenAnswer(invocation -> {
+            clock.setInstant(CLAIMED_AT.plusSeconds(2));
+            return applyResult;
+          });
     }
     if (ownsClaim && expectedRetrySource == null) {
       when(journal.recordAmbiguousEffectForDispatch(
@@ -796,7 +802,8 @@ class InitialGameplayReleaseControllerTest {
             journal,
             new InitialGameplayReleaseTupleCodec(),
             mock(InitialGameplayReleaseEvidenceProvider.class),
-            port);
+            port,
+            clock);
     assertThat(controller.reconcileNextEffect(operationId)).isSameAs(after);
     assertThat(claimedAttempt.get()).isNotNull();
     assertThat(claimedAttempt.get()).isNotEqualTo(previousAttempt);

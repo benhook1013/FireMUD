@@ -100,6 +100,7 @@ public class RecoveryControllerOwnerConfiguration {
             .schemas(JOURNAL_SCHEMA)
             .defaultSchema(JOURNAL_SCHEMA)
             .table(MIGRATION_HISTORY_TABLE)
+            .validateMigrationNaming(true)
             .placeholderReplacement(false)
             .ignoreMigrationPatterns(new String[0])
             .skipDefaultCallbacks(true)
@@ -123,8 +124,9 @@ public class RecoveryControllerOwnerConfiguration {
 
   @Bean
   @ConditionalOnBooleanProperty(name = "spring.flyway.enabled", matchIfMissing = true)
-  FlywayMigrationInitializer flywayInitializer(Flyway flyway, FlywayMigrationStrategy strategy) {
-    return new FlywayMigrationInitializer(flyway, strategy);
+  FlywayMigrationInitializer flywayInitializer(
+      Flyway flyway, RecoveryJournalHealthIndicator journalHealth) {
+    return new FlywayMigrationInitializer(flyway, recoveryFlywayMigrationStrategy(journalHealth));
   }
 
   @Bean
@@ -137,8 +139,6 @@ public class RecoveryControllerOwnerConfiguration {
     return new RecoveryJournalHealthIndicator();
   }
 
-  @Bean
-  @ConditionalOnMissingBean(FlywayMigrationStrategy.class)
   FlywayMigrationStrategy recoveryFlywayMigrationStrategy(
       RecoveryJournalHealthIndicator journalHealth) {
     return flyway -> {
