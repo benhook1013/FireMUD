@@ -1055,10 +1055,13 @@ wait_for_pr_publisher() {
     local events_left=${#direct_publisher_events[@]} event_share event_deadline
     local -A deferred_proofs=()
     local state run_id run_status run_conclusion run_url
+    local poll_remaining=$((publisher_deadline - SECONDS))
     local direct_deadline="$publisher_deadline"
     if [[ "$alternate_sources" == found$'\t'* ]]; then
-      # Preserve half the remaining wall time for known replacement proof.
-      direct_deadline=$((SECONDS + (publisher_deadline - SECONDS + 1) / 2))
+      direct_deadline=$((publisher_deadline - poll_remaining / 2))
+    elif (( poll_remaining > 1 )); then
+      # Leave time to discover a producer that appears during direct proof.
+      direct_deadline=$((publisher_deadline - (poll_remaining + 3) / 4))
     fi
     publisher_payload=""
     fetch_failed=false

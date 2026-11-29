@@ -442,17 +442,29 @@ if refresh_needs != "preview-plan" and refresh_needs != ["preview-plan"]:
     raise AssertionError("preview runtime base refresh must consume the trusted preview plan")
 if checkouts(refresh_job):
     raise AssertionError("preview runtime base refresh must not check out PR-controlled source")
-refresh_if = str(refresh_job.get("if", "")).strip()
-refresh_terms = {term.strip() for term in refresh_if.removeprefix("$" + "{{").removesuffix("}}").split("&&")}
-for required in (
-    "needs.preview-plan.outputs.eligible == 'true'",
-    "needs.preview-plan.outputs.base_refresh_required == 'true'",
-    "needs.preview-plan.outputs.action == 'deploy'",
-    "needs.preview-plan.outputs.proof_retry_namespace_uid == ''",
-    "needs.preview-plan.outputs.image_tag != needs.preview-plan.outputs.base_sha",
-):
-    if required not in refresh_terms:
-        raise AssertionError(f"preview runtime base refresh lost its {required} gate")
+def assert_refresh_gate(condition):
+    condition = str(condition).strip()
+    terms = sorted(term.strip() for term in condition.removeprefix("$" + "{{").removesuffix("}}").split("&&"))
+    expected = sorted((
+        "github.event_name == 'repository_dispatch'",
+        "needs.preview-plan.outputs.eligible == 'true'",
+        "needs.preview-plan.outputs.base_refresh_required == 'true'",
+        "needs.preview-plan.outputs.action == 'deploy'",
+        "needs.preview-plan.outputs.proof_retry_namespace_uid == ''",
+        "needs.preview-plan.outputs.image_tag != needs.preview-plan.outputs.base_sha",
+    ))
+    if terms != expected:
+        raise AssertionError(f"unexpected preview runtime refresh gate: {condition}")
+
+refresh_if = refresh_job.get("if", "")
+assert_refresh_gate(refresh_if)
+try:
+    assert_refresh_gate(refresh_if.replace("}}", "&& false }}"))
+except AssertionError:
+    pass
+else:
+    raise AssertionError("preview runtime refresh gate accepted a blocking condition")
+
 refresh_scripts = [
     step.get("with", {}).get("script", "")
     for step in refresh_job.get("steps", [])

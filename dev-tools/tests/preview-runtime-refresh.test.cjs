@@ -1516,13 +1516,19 @@ test('a successful marker carried from another attempt cannot advance the claim'
   f.state.now = Date.parse(f.state.newRun.created_at) + 1000;
   const run = {...f.state.newRun, status: 'completed', conclusion: 'failure', run_attempt: 2};
   f.runs.push(run);
+  f.admissionAttempts.set(`${run.id}:1`, {...run, run_attempt: 1});
+  const marker = {name: `Runtime refresh claim generation 1 attempt 1 tag ${tag.sha}`,
+    status: 'completed', conclusion: 'success'};
   f.receiverJobs.set(`${run.id}:2`, [{id: 1, run_id: run.id, run_attempt: 2, head_sha: run.head_sha,
     name: 'Derive Runtime Image Metadata', status: 'completed', conclusion: 'success',
-    steps: [{name: `Runtime refresh claim generation 1 attempt 1 tag ${tag.sha}`,
-      status: 'completed', conclusion: 'success'}]}]);
+    steps: [marker]}]);
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
   assert.ok(f.state.receiverJobReads.includes(`${run.id}:2`), 'attempt-2 receiver jobs must be read before the wrong marker holds the claim');
   assert.equal(f.sent.length, 1);
+
+  marker.name = `Runtime refresh claim generation 1 attempt 2 tag ${tag.sha}`;
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
+  assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['1', '2']);
 });
 
 test('an ordinary stale wake reuses the successful exact receiver while publication is pending', async () => {

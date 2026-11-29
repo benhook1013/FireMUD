@@ -479,7 +479,7 @@ def evaluate(expression, action, base_ref, event="pull_request"):
         "github.event_name": repr(event),
         "always()": "True",
     }
-    return bool(interpret_selector(ast.parse(translate_actions(body, values).strip(), mode="eval").body))
+    return bool(evaluate_selector(ast.parse(translate_actions(body, values).strip(), mode="eval").body))
 
 
 def push_branch_matches(push_config, branch):
@@ -602,6 +602,31 @@ else:
     raise AssertionError("non-ASCII Actions equality must not use Python folding")
 
 
+def validate_selector(node):
+    if isinstance(node, ast.Constant) and type(node.value) in (str, int, bool, type(None)):
+        return
+    if isinstance(node, ast.Dict):
+        children = [*node.keys, *node.values]
+    elif isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+        children = node.values
+    elif (isinstance(node, ast.Compare) and len(node.ops) == 1
+          and isinstance(node.ops[0], (ast.Eq, ast.NotEq))):
+        children = [node.left, *node.comparators]
+    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+          and node.func.id == "format" and not node.keywords and node.args
+          and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+        children = node.args
+    else:
+        raise ValueError("Unsupported concurrency selector")
+    for child in children:
+        validate_selector(child)
+
+
+def evaluate_selector(node):
+    validate_selector(node)
+    return interpret_selector(node)
+
+
 def interpret_selector(node):
     if isinstance(node, ast.Constant) and type(node.value) in (str, int, bool, type(None)):
         return node.value
@@ -663,6 +688,13 @@ for forbidden in ("{name}", "{0.attr}", "{0[0]}", "{0:04}", "{0!r}", "{{0}}", "{
         raise AssertionError(f"Accepted unsupported concurrency format: {forbidden}")
 
 
+for expression in ("true || unsupported()", "false && unsupported()"):
+    try:
+        evaluate(expression, "edited", None)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"Unsupported short-circuited branch was accepted: {expression}")
 assert evaluate("github.event.changes.base.ref == null", "edited", None)
 assert not evaluate("'null' == 'None'", "edited", None)
 assert evaluate("'it''s' == 'IT''S'", "edited", None)
@@ -690,7 +722,7 @@ def effective_group(group, action, base_ref, workflow_name="Required Gate", *, p
     def render(match):
         body = translate_actions(match[1].strip(), values)
         tree = ast.parse(body, mode="eval")
-        return actions_scalar_text(interpret_selector(tree.body))
+        return actions_scalar_text(evaluate_selector(tree.body))
     return re.sub(r"\$\{\{(.*?)\}\}", render, group)
 
 
@@ -1535,6 +1567,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   const tupleAdvanced = () => currentRunReads >= baseAdvanceRead ||
     (baseMovesDuringOrdering && refreshInventoryReads >= 2);
   let rerunStartedDuringLatestIdentityRead = false, rerunStartedDuringFinalTupleRead = false;
+  const evidenceOrder = [];
   const failures = [], refs = [], info = [], warnings = [];
   const context = {repo: {owner: "example", repo: "firemud"}, sha: liveFallback ? null : merge, payload: {
     repository: {default_branch: "develop"},
@@ -1594,6 +1627,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   const github = {rest: {
     pulls: {get: async () => {
       reads += 1;
+      evidenceOrder.push("comparison");
       if (transientFinalPull && alternativeJobsReads >= 3 && primaryInventoryReads === 1) {
         failedFinalPullReads += 1;
         throw Object.assign(new Error("optional refresh PR identity temporarily unavailable"), {status: 503});
@@ -1678,6 +1712,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
           return {data: {...dispatchPrimary, status: "queued", conclusion: null}};
         }
         currentRunReads += 1;
+        evidenceOrder.push("selected attempt");
         if (kind === "sole-final-attempt-missing") {
           throw Object.assign(new Error("sole final attempt missing"), {status: 404});
         }
@@ -1901,7 +1936,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   // The consumer can catch unavailable history; wrong fixture requests must
   // still fail the test even if that exception is absorbed in a proof lookup.
   for (const [, requested, returned] of nativeCancellationRequests) assert.equal(requested, returned);
-  return {failures, refs, snapshots, info, warnings, refreshInventoryReads, alternativeJobsReads, primaryInventoryReads,
+  return {failures, refs, snapshots, info, warnings, evidenceOrder, refreshInventoryReads, alternativeJobsReads, primaryInventoryReads,
     completedPrimaryJobReads, acceptanceLookupAttempts, failedFinalPullReads, rerunStartedDuringFinalTupleRead, lookupFailure,
     fallbackReadOrder, movedNativeFailureObserved, nativeCancellationRequests};
 }
@@ -2120,6 +2155,8 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   assert.match(unchangedSnapshot.failures[0], /did not expose a terminal PR Full-Stack Smoke job/);
   const stableFallback = await scenario("trusted-current-base-stable", "repository_dispatch");
   assert.deepEqual(stableFallback.failures, [], "unchanged current-base tuple still accepts exact refresh proof");
+  assert.equal(stableFallback.evidenceOrder.at(-1), "selected attempt",
+    "fallback acceptance must observe the selected attempt after the final live comparison");
   const rerunningFallback = await scenario("trusted-current-base-attempt-advances", "repository_dispatch");
   assert(rerunningFallback.info.some(line => line.includes("Runtime attempt changed before smoke proof acceptance")),
     "rerunning the producer during the live tuple lookup cannot accept the old attempt");
@@ -4894,9 +4931,11 @@ const run = {id: 99, run_attempt: 2, event: "pull_request"};
 const failures = ["Run credential-free full-stack smoke", "Require successful runtime smoke and authenticated cleanup"];
 const step = (name, conclusion) => ({name, conclusion, status: "completed"});
 const source = {...run, status: "completed", conclusion: "success", path: workflowPath,
+  run_started_at: "2026-09-01T00:00:01.245Z", updated_at: "2026-09-01T00:02:00Z",
   repository: {full_name: repositoryName}, workflow_id: 7, head_repository: {full_name: repositoryName}, head_sha: headSha,
   display_title: `Build Runtime Images secure-pr-artifact pr-3390 base-${baseSha} head-${headSha} merge-${mergeSha} mode-required`};
 const candidate = {id: 123, run_id: 99, run_attempt: 2, head_sha: headSha, name: canonicalSmokeJobName,
+  started_at: "2026-09-01T00:00:01Z", completed_at: "2026-09-01T00:01:00Z",
   status: "completed", conclusion: "success", check_run_url: `https://api.github.com/repos/${repositoryName}/check-runs/123`,
   steps: [...failures.map(name => step(name, "success")), step("Stop smoke stack", "success"),
     step("Known canonical transition PLAY failure with successful authenticated cleanup", "success"),
@@ -5180,6 +5219,11 @@ function markerAccepted(overrides = {}) {
   };
   assert.equal(await verify(retainedJobWindow, "repository_dispatch", false), true);
   assert.equal(await verify(retainedJobWindow, "repository_dispatch"), true);
+  for (const event of ["pull_request", "repository_dispatch"]) {
+    assert.equal(await verify(data => {
+      data.jobs[0].started_at = "2026-09-01T00:00:00Z";
+    }, event), false, "a matching attempt number cannot qualify a carried PLAY job");
+  }
   assert.equal(await verify(data => {
     retainedJobWindow(data);
     data.jobs[0].completed_at = "2026-09-01T00:03:00Z";

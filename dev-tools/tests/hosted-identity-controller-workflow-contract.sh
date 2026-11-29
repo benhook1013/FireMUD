@@ -853,7 +853,7 @@ staged_dev_demo_rollout = Path(sys.argv[14]).read_text(encoding="utf-8")
 
 canonical_python = {"name": "Set up canonical Python", "uses": "./.github/actions/setup-python"}
 expected_caller_python = {
-    "validate-target": [{**canonical_python, "with": {"requirements": "yaml"}}],
+    "validate-target": [],
     "prepare-runtime": [],
     "deploy-runtime": [canonical_python],
 }
@@ -920,6 +920,7 @@ expected_artifact_inputs = {
     "artifact-directory",
     "artifact-id",
     "source-run-id",
+    "source-run-attempt",
     "github-token",
     "repository",
     "pr-number",
@@ -962,6 +963,7 @@ assert artifact_validation["env"] == {
     "ARTIFACT_DIRECTORY": "${{ inputs['artifact-directory'] }}",
     "SOURCE_REPOSITORY": "${{ inputs.repository }}",
     "SOURCE_RUN_ID": "${{ inputs['source-run-id'] }}",
+    "SOURCE_RUN_ATTEMPT": "${{ inputs['source-run-attempt'] }}",
     "PR_NUMBER": "${{ inputs['pr-number'] }}",
     "BASE_SHA": "${{ inputs['base-sha'] }}",
     "HEAD_SHA": "${{ inputs['head-sha'] }}",
@@ -989,6 +991,7 @@ for validation_argument in (
     '"$IMAGE_TAG"',
     '"$PREVIEW_HOSTNAME"',
     '"$CERTIFICATE_IDENTITY_MODE"',
+    '"$SOURCE_RUN_ATTEMPT"',
 ):
     assert artifact_validation_run.count(validation_argument) == 1, validation_argument
 triggers = workflow.get("on", workflow.get(True))
@@ -1892,6 +1895,7 @@ expected_artifact_call = {
         "artifact-directory": "${{ runner.temp }}/preview-artifact",
         "artifact-id": "${{ needs.validate-target.outputs.artifact_id }}",
         "source-run-id": "${{ needs.validate-target.outputs.render_run_id }}",
+        "source-run-attempt": "${{ needs.validate-target.outputs.render_run_attempt }}",
         "github-token": "${{ github.token }}",
         "repository": "${{ github.repository }}",
         "pr-number": "${{ needs.validate-target.outputs.pr_number }}",
@@ -2132,7 +2136,6 @@ assert "check-preview-proof-retry.sh" in proof_retry_recheck["run"]
 for guarded_step in (
     "Revalidate exact PR source binding before privileged mutations",
     "Prune stale runtime namespaces",
-    "Revalidate exact PR source binding before capacity reclaim",
     "Enforce priority-aware preview capacity",
 ):
     assert list(deploy_by_name).index(proof_retry_recheck["name"]) < list(
@@ -2362,7 +2365,7 @@ assert apply_run.count(revalidate_target) == 1, apply_run.count(revalidate_targe
 source_binding_helper = (
     "bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh"
 )
-assert trusted_source.count(source_binding_helper) == 12
+assert trusted_source.count(source_binding_helper) == 11
 assert create_step["run"].index(source_binding_helper) < create_step["run"].index("kubectl create namespace")
 assert '"before recreating the preview namespace" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in create_step["run"]
 assert trusted_source.count('pull_request_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"') == 1
@@ -2370,7 +2373,6 @@ assert "current_pull_request_json" not in trusted_source
 assert "(.head.repo.full_name == $repository)" not in trusted_source
 for stage in (
     "before privileged runtime mutation",
-    "before capacity reclaim",
     "before clean runtime redeploy",
     "before the identity request",
 ):
@@ -2413,7 +2415,7 @@ assert apply_run.splitlines()[-2].strip() == (
 )
 for fence_name in (
     "Revalidate exact PR source binding before privileged mutations",
-    "Revalidate exact PR source binding before capacity reclaim",
+    "Enforce priority-aware preview capacity",
     "Revalidate exact PR target before clean runtime redeploy",
     "Create and annotate exact preview runtime namespace",
     "Apply validated PR runtime artifact",
@@ -2453,7 +2455,8 @@ assert_immutable_action_pin(deploy_failure, "actions/github-script")
 assert deploy_failure["env"] == {
     "PREVIEW_PROOF_UNKNOWN": (
         "${{ needs.validate-target.outputs.proof_retry_namespace_uid != '' && "
-        "(steps.setup-deployment-kubectl.outcome == 'failure' || "
+        "(steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || "
+        "steps.setup-deployment-kubectl.outcome == 'failure' || "
         "steps.write-deployment-kubeconfig.outcome == 'failure') }}"
     ),
     "SOURCE_RUN_ID": "${{ needs.validate-target.outputs.render_run_id }}",
@@ -7428,13 +7431,23 @@ for retry_eligibility_case in priority removed malformed superseded; do
   if [[ "$retry_eligibility_case" == superseded ]]; then
     refreshed_retry_source="$(jq -c '.run_attempt = 2' <<<"$retry_source_run_json")"
   fi
-  TEST_PR_BASE_REF=feature/stack FAKE_FIXTURE_PR_LABELS_JSON="$retry_labels" \
+  retry_base_ref=feature/stack
+  retry_base_unavailable=false
+  if [[ "$retry_eligibility_case" == removed || "$retry_eligibility_case" == superseded ]]; then
+    retry_base_ref=feature+parent
+    retry_base_unavailable=true
+  fi
+  TEST_PR_BASE_REF="$retry_base_ref" TEST_PR_BASE_REF_UNAVAILABLE="$retry_base_unavailable" \
+    FAKE_FIXTURE_PR_LABELS_JSON="$retry_labels" \
     FAKE_FIXTURE_WORKFLOW_RUN_JSON="$retry_source_run_json" \
     FAKE_FIXTURE_REFRESHED_WORKFLOW_RUN_JSON="$refreshed_retry_source" \
     FAKE_METADATA_EVENT=repository_dispatch FAKE_METADATA_ACTION=deploy FAKE_METADATA_RETRY_NONCE="$retry_nonce" \
     FAKE_METADATA_IMAGE_TAG="pr-merge-cccccccccccccccccccccccccccccccccccccccc" \
     run_deploy_target_fixture "retry-eligibility-$retry_eligibility_case" 0 "$expected_message"
   retry_eligibility_output="$TEMP_DIR/deploy-target-retry-eligibility-$retry_eligibility_case.output"
+  if [[ "$retry_base_unavailable" == true ]]; then
+    ! grep -Fq '/git/ref/heads/' "${retry_eligibility_output%.output}.gh.log"
+  fi
   if [[ "$retry_eligibility_case" == removed ]]; then
     grep -Fxq 'action=none' "$retry_eligibility_output"
     grep -Fxq "ineligible_retry_nonce=$retry_nonce" "$retry_eligibility_output"

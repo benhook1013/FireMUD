@@ -454,7 +454,7 @@ PY_RECEIPT
       if (( reads <= 3 )); then
         alt_publisher="$(jq -c '.status="queued" | .conclusion=null' <<<"$alt_publisher")"
       fi
-      if [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget ]]; then
+      if [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget* ]]; then
         source="$(jq -c '.created_at="2024-09-21T00:01:00Z"' <<<"$source")"
         alt_source="$(jq -c '.created_at="2024-09-21T00:00:00Z"' <<<"$alt_source")"
         alt_publisher="$(jq -c '.status="completed" | .conclusion="success"' <<<"$alt_publisher")"
@@ -743,7 +743,7 @@ PY_RECEIPT
           else
             jq -c '[{total_count:1,workflow_runs:[. | .id=102]}]' <<<"$publisher"
           fi
-        elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget && "$*" == *created=2024-09-21T00:00:00Z* ]]; then
+        elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget* && "$*" == *created=2024-09-21T00:00:00Z* ]]; then
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$publisher" "$alt_publisher"
         elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_final_publisher ]]; then
           if [[ "$*" == *created=2024-09-21T00:02:00Z* ]]; then
@@ -841,8 +841,12 @@ PY_RECEIPT
             echo 'gh: HTTP 503 Service Unavailable' >&2
             exit 1
           fi
-          if [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget ]]; then
-            printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alt_source"
+          if [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget* ]]; then
+            if [[ "$GH_FIXTURE" == *_discovered && ! -e "$GH_FIXTURE_STATE.direct-bounded" ]]; then
+              printf '[{"total_count":1,"workflow_runs":[%s]}]' "$source"
+            else
+              printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alt_source"
+            fi
           elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_cached_stall ]]; then
             if [[ -e "$GH_FIXTURE_STATE.cached-bounded" ]]; then
               printf '[{"total_count":3,"workflow_runs":[%s,%s,%s]}]' "$source" "$cached_source" "$alt_source"
@@ -1216,8 +1220,10 @@ if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_cached_stall && "$*" ==
   : >"$GH_FIXTURE_STATE.cached-bounded"
   exit 124
 fi
-if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_budget && "$*" == *'/actions/runs/102' ]]; then
-  if (( $2 > 36 )); then
+if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_budget* && "$*" == *'/actions/runs/102' ]]; then
+  cutoff=36
+  [[ "$GH_FIXTURE" != *_discovered ]] || cutoff=53
+  if (( $2 > cutoff )); then
     echo 'direct proof consumed the replacement budget' >&2
     exit 1
   fi
@@ -1274,13 +1280,15 @@ grep -Fq 'Waiting for publication of an exact replacement producer' <<<"$rerun_o
 grep -Fq 'Timed out waiting for runtime-images workflow' <<<"$rerun_output"
 if grep -Fq 'workflow 105 completed with failure' <<<"$rerun_output"; then exit 1; fi
 
-# Direct proof cannot spend the entire wall deadline when a replacement is known.
-GH_FIXTURE=publisher_replacement_handoff_budget GH_FIXTURE_STATE="$TEMP_DIR/replacement-budget" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=70 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-  timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/replacement-budget.out" 2>&1
-test -f "$TEMP_DIR/replacement-budget.direct-bounded"
-grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/replacement-budget.out"
+# Direct proof leaves time both for known replacements and for fresh discovery.
+for publisher_fixture in publisher_replacement_handoff_budget publisher_replacement_handoff_budget_discovered; do
+  GH_FIXTURE="$publisher_fixture" GH_FIXTURE_STATE="$TEMP_DIR/$publisher_fixture" \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=70 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+    timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/$publisher_fixture.out" 2>&1
+  test -f "$TEMP_DIR/$publisher_fixture.direct-bounded"
+  grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/$publisher_fixture.out"
+done
 
 # A verified skipped publication job is a terminal no-op, while an incomplete
 # job inventory cannot establish the same outcome.
@@ -1332,6 +1340,7 @@ for publisher_fixture in publisher_bound_late_source_failure publisher_bound_lat
   test "$publisher_status" -eq 1
   test -e "$TEMP_DIR/$publisher_fixture.after-publishers"
   grep -Fq 'Another exact runtime-images producer is still active' <<<"$publisher_output"
+  grep -Fq 'Timed out waiting for trusted PR image publisher' <<<"$publisher_output"
   if grep -Eq '^Trusted PR image publisher 102 completed with failure|^No trusted PR image publisher appeared' <<<"$publisher_output"; then exit 1; fi
 done
 

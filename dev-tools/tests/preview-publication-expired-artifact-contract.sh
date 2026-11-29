@@ -13,10 +13,10 @@ sed -n '/^read_exact_run_artifact() {/,/^}/p' "$source_file" >"$tmp/lookup"
 source "$tmp/lookup"
 export GITHUB_REPOSITORY=example/FireMUD
 run=10
-name="pr-runtime-images-pr-merge-$(printf '%040d' 0)-attempt-1"
+expected_artifact_name="pr-runtime-images-pr-merge-$(printf '%040d' 0)-attempt-1"
 
 fetch_alternate_run_metadata() {
-  [[ "$1" == 30 && "$2" == "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=$name&per_page=100" ]] || return 1
+  [[ "$1" == 30 && "$2" == "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=$expected_artifact_name&per_page=100" ]] || return 1
   case "$artifact_state" in
     missing) printf '%s' '{"total_count":0,"artifacts":[]}' ;;
     incomplete) printf '%s' '{"total_count":1,"artifacts":[]}' ;;
@@ -24,7 +24,7 @@ fetch_alternate_run_metadata() {
     present|expired)
       local expired=false
       [[ "$artifact_state" != expired ]] || expired=true
-      jq -cn --arg name "$name" --argjson run "$run" --argjson expired "$expired" '
+      jq -cn --arg name "$expected_artifact_name" --argjson run "$run" --argjson expired "$expired" '
         {total_count:1,artifacts:[{id:4,name:$name,expired:$expired,
           workflow_run:{id:$run},digest:("sha256:"+("a"*64))}]}'
       ;;
@@ -32,31 +32,31 @@ fetch_alternate_run_metadata() {
 }
 
 artifact_state=present
-read_exact_run_artifact 30 "$run" "$name" >"$tmp/active" 2>"$tmp/active.err"
+read_exact_run_artifact 30 "$run" "$expected_artifact_name" >"$tmp/active" 2>"$tmp/active.err"
 jq -e '.id == 4 and .digest == ("sha256:"+("a"*64))' "$tmp/active" >/dev/null
 [[ ! -s "$tmp/active.err" ]]
 
 artifact_state=expired
 expired_status=0
-read_exact_run_artifact 30 "$run" "$name" || expired_status=$?
+read_exact_run_artifact 30 "$run" "$expected_artifact_name" || expired_status=$?
 test "$expired_status" -eq 1
-read_exact_run_artifact 30 "$run" "$name" true |
+read_exact_run_artifact 30 "$run" "$expected_artifact_name" true |
   jq -e '.id == 4 and .digest == ("sha256:"+("a"*64))' >/dev/null
 
 artifact_state=missing
 missing_status=0
-read_exact_run_artifact 30 "$run" "$name" || missing_status=$?
+read_exact_run_artifact 30 "$run" "$expected_artifact_name" || missing_status=$?
 test "$missing_status" -eq 1
-read_exact_run_artifact 30 "$run" "$name" true |
+read_exact_run_artifact 30 "$run" "$expected_artifact_name" true |
   jq -e '. == {id:null,digest:null}' >/dev/null
 
 artifact_state=unreadable
 unreadable_status=0
-read_exact_run_artifact 30 "$run" "$name" true || unreadable_status=$?
+read_exact_run_artifact 30 "$run" "$expected_artifact_name" true || unreadable_status=$?
 test "$unreadable_status" -eq 2
 
 artifact_state=incomplete
 incomplete_status=0
-read_exact_run_artifact 30 "$run" "$name" true >"$tmp/incomplete" || incomplete_status=$?
+read_exact_run_artifact 30 "$run" "$expected_artifact_name" true >"$tmp/incomplete" || incomplete_status=$?
 test "$incomplete_status" -eq 2
 [[ ! -s "$tmp/incomplete" ]]

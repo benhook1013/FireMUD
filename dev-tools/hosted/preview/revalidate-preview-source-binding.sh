@@ -16,7 +16,14 @@ require_current_run_attempt() {
   fi
 }
 
-if [[ ${1:-} == --run-attempt && $# -ge 3 && $# -le 4 ]]; then
+usage() {
+  echo "usage: $0 [--deploy-eligibility] PR_NUMBER EXPECTED_HEAD_SHA EXPECTED_BASE_SHA EXPECTED_MERGE_SHA [stage [SOURCE_RUN_ID SOURCE_RUN_ATTEMPT]]" >&2
+  echo "       $0 --run-attempt SOURCE_RUN_ID SOURCE_RUN_ATTEMPT [stage]" >&2
+  exit 2
+}
+
+if [[ ${1:-} == --run-attempt ]]; then
+  (( $# == 3 || $# == 4 )) || usage
   require_current_run_attempt "$2" "$3" "${4:-}"
   exit
 fi
@@ -26,9 +33,7 @@ if [[ ${1:-} == --deploy-eligibility ]]; then
   shift
 fi
 if [[ $# -ne 4 && $# -ne 5 && $# -ne 7 ]]; then
-  echo "usage: $0 [--deploy-eligibility] PR_NUMBER EXPECTED_HEAD_SHA EXPECTED_BASE_SHA EXPECTED_MERGE_SHA [stage [SOURCE_RUN_ID SOURCE_RUN_ATTEMPT]]" >&2
-  echo "       $0 --run-attempt SOURCE_RUN_ID SOURCE_RUN_ATTEMPT [stage]" >&2
-  exit 2
+  usage
 fi
 
 PR_NUMBER="$1"

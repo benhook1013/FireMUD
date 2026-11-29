@@ -934,6 +934,25 @@ async function assertSkippedRequiredGates() {
         throw new Error("a skipped required gate must be unavailable while a skipped detail remains skipped");
       }
     }
+    github.paginate = async (method, input) => {
+      const rows = await originalPaginate(method, input);
+      return method === codeqlListWorkflowRuns
+        ? rememberWorkflowRuns(rows.map(row => row.id === 200 ? {...row, conclusion: "cancelled"} : row)) : rows;
+    };
+    for (const gateConclusion of ["skipped", "failure"]) {
+      github.request = async (route, input) => {
+        const {data} = await originalRequest(route, input);
+        if (input.run_id !== 200) return {data};
+        return {data: {...data, jobs: data.jobs.map(job => job.name === "CodeQL Gate"
+          ? {...job, conclusion: gateConclusion} : job)}};
+      };
+      const start = calls.updated.length;
+      await run(github, context, core);
+      const shown = gateConclusion === "skipped" ? "cancelled" : gateConclusion;
+      if (!calls.updated.slice(start).some(({body}) => body.includes("CodeQL gate: `" + shown + "`"))) {
+        throw new Error("a cancelled attempt must preserve the outcome of an executed gate or report run cancellation");
+      }
+    }
   } finally {
     github.request = originalRequest;
     github.paginate = originalPaginate;

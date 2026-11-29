@@ -277,6 +277,10 @@ jobs:
             };
 
             const checkStatus = (job, run, isGate) => {
+              if (isGate && completedWith(job, "skipped") &&
+                  run?.status === "completed" && terminalFailure.has(run.conclusion)) {
+                return run.conclusion;
+              }
               const evidence = job ?? run;
               if (!job && !isGate && run?.status === "completed") {
                 // Failed runs and partial reruns cannot prove a missing language was skipped.

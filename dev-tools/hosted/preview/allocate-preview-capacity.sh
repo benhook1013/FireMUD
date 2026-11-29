@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 6 ]]; then
-  echo "usage: $0 <target_namespace> <max_active> <target_pr_number> <target_head_sha> <target_base_sha> <target_merge_sha>" >&2
+if [[ $# -ne 6 && $# -ne 8 ]]; then
+  echo "usage: $0 <target_namespace> <max_active> <target_pr_number> <target_head_sha> <target_base_sha> <target_merge_sha> [<source_run_id> <source_run_attempt>]" >&2
   exit 1
 fi
 
@@ -12,6 +12,14 @@ target_pr_number="$3"
 target_head_sha="$4"
 target_base_sha="$5"
 target_merge_sha="$6"
+source_attempt=()
+if [[ $# -eq 8 ]]; then
+  if ! [[ "$7" =~ ^[1-9][0-9]*$ && "$8" =~ ^[1-9][0-9]*$ ]]; then
+    echo "source run ID and attempt must be positive integers" >&2
+    exit 1
+  fi
+  source_attempt=("$7" "$8")
+fi
 priority_label="preview:priority"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 eligibility_script="${PREVIEW_ELIGIBILITY_SCRIPT:-${script_dir}/preview-eligibility.py}"
@@ -70,7 +78,10 @@ revalidate_target() {
 
   bash "$revalidate_deploy_script" "$target_pr_number" "$target_head_sha" || return 1
   bash "$revalidate_source_binding_script" \
-    "$target_pr_number" "$target_head_sha" "$target_base_sha" "$target_merge_sha" "$stage"
+    "$target_pr_number" "$target_head_sha" "$target_base_sha" "$target_merge_sha" "$stage" || return 1
+  if (( ${#source_attempt[@]} )); then
+    bash "$revalidate_source_binding_script" --run-attempt "${source_attempt[@]}" "$stage"
+  fi
 }
 
 inspect_labels() {

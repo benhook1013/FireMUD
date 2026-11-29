@@ -1372,6 +1372,14 @@ EOF
 cat > "$TEMP_DIR/revalidate-source-parent-advance" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == --run-attempt ]]; then
+  [[ "$#" -eq 4 && "$2" == 42 && "$3" == 1 ]] || exit 1
+  if [[ "$4" == 'immediately before victim deletion' ]]; then
+    echo "preview render attempt changed while the reclaiming comment was published" >&2
+    exit 1
+  fi
+  exit 0
+fi
 [[ "$#" -eq 5 ]] || exit 1
 [[ "$1" == 900 && "$2" == "$FAKE_TARGET_HEAD" && "$3" == "$FAKE_TARGET_BASE_SHA" && "$4" == "$FAKE_TARGET_MERGE_SHA" ]] || exit 1
 count=0
@@ -1380,7 +1388,7 @@ if [[ -f "$FAKE_SOURCE_BINDING_CALLS" ]]; then
 fi
 count=$((count + 1))
 printf '%s' "$count" > "$FAKE_SOURCE_BINDING_CALLS"
-if (( count >= 3 )); then
+if (( count >= 3 )) && [[ "${FAKE_SOURCE_RERAN_ON_RECLAIM:-false}" == false ]]; then
   echo "parent base advanced while the child head remained unchanged" >&2
   exit 1
 fi
@@ -3106,6 +3114,43 @@ for preparation_case in ordinary-complete ordinary-missing ordinary-absent ordin
     *) grep -Fxq 'proceed=true' "$TEMP_DIR/preparation-proof.output" ;;
   esac
 done
+deployment_proof_step="$TEMP_DIR/deployment-proof-step.sh"
+extract_workflow_step_run "$ROOT_DIR/.github/workflows/hosted-identity-request.yml" \
+  "Recheck proof retry after deployment setup failure" "$deployment_proof_step"
+printf '%s\n' 'mock kubeconfig' >"$TEMP_DIR/deployment-proof.kubeconfig"
+for deployment_case in missing complete changed api-error; do
+  reset_case
+  retry_uid=uid-pr-901
+  proof_complete=false
+  snapshot_error=false
+  case "$deployment_case" in
+    complete) proof_complete=true ;;
+    changed) retry_uid=previous-uid ;;
+    api-error) snapshot_error=true ;;
+  esac
+  : >"$TEMP_DIR/deployment-proof.output"
+  (
+    cd "$ROOT_DIR"
+    KUBECONFIG="$TEMP_DIR/deployment-proof.kubeconfig" GITHUB_OUTPUT="$TEMP_DIR/deployment-proof.output" \
+      RUNTIME_NAMESPACE=pr-901 RETRY_NAMESPACE_UID="$retry_uid" \
+      BASE_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb HEAD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      MERGE_SHA=cccccccccccccccccccccccccccccccccccccccc IMAGE_TAG=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+      FAKE_PR_901_PROOF_COMPLETE="$proof_complete" FAKE_NAMESPACE_SNAPSHOT_ERROR="$snapshot_error" \
+      FAKE_PR_901_SNAPSHOT_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bash "$deployment_proof_step"
+  )
+  case "$deployment_case" in
+    missing) test "$(<"$TEMP_DIR/deployment-proof.output")" = 'proceed=true' ;;
+    complete|changed) test ! -s "$TEMP_DIR/deployment-proof.output" ;;
+    api-error) test "$(<"$TEMP_DIR/deployment-proof.output")" = $'proceed=true\nproof_unknown=true' ;;
+  esac
+done
+
+invalid_attempt_status=0
+bash "$ROOT_DIR/dev-tools/hosted/preview/revalidate-preview-source-binding.sh" \
+  --run-attempt 123 1 apply extra >"$TEMP_DIR/malformed-attempt.log" 2>&1 || invalid_attempt_status=$?
+test "$invalid_attempt_status" -eq 2
+grep -Fq -- '--run-attempt SOURCE_RUN_ID SOURCE_RUN_ATTEMPT [stage]' "$TEMP_DIR/malformed-attempt.log"
+
 run_retry_retirement_cursor_contract
 run_reserved_retry_retirement_contract
 if [[ "${PREVIEW_RETRY_CONTRACT_ONLY:-false}" == true ]]; then
@@ -3319,6 +3364,18 @@ grep -qx '101 900 reclaiming' "$FAKE_PUBLISH_LOG"
 grep -qx '101 900 retained' "$FAKE_PUBLISH_LOG"
 test "$(<"$FAKE_SOURCE_BINDING_CALLS")" -eq 3
 unset PREVIEW_REVALIDATE_SOURCE_BINDING_SCRIPT
+
+reset_case
+if PREVIEW_REVALIDATE_SOURCE_BINDING_SCRIPT="$TEMP_DIR/revalidate-source-parent-advance" \
+  FAKE_SOURCE_RERAN_ON_RECLAIM=true bash "$ALLOCATOR" pr-900 2 900 "$FAKE_TARGET_HEAD" \
+  "$FAKE_TARGET_BASE_SHA" "$FAKE_TARGET_MERGE_SHA" 42 1 >"$TEMP_DIR/reclaim-stale-attempt.log" 2>&1; then
+  echo "reclaim proceeded after the pinned render attempt changed" >&2
+  exit 1
+fi
+grep -Fq 'preview render attempt changed while the reclaiming comment was published' "$TEMP_DIR/reclaim-stale-attempt.log"
+test ! -e "$FAKE_DELETE_LOG"
+grep -qx '101 900 reclaiming' "$FAKE_PUBLISH_LOG"
+grep -qx '101 900 retained' "$FAKE_PUBLISH_LOG"
 
 reset_case
 export FAKE_TARGET_LOSES_PRIORITY=true

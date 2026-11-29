@@ -589,6 +589,7 @@ classify_failure_body() {
         print "before-compile-cached-configuration-only"
         exit 0
       }
+      if (pom_candidate_429) exit 1
       if (invalid || jar_download_step || resolver_roots == 0 || coordinates == 0 ||
           (jar_downloads &&
             (coordinates != jar_downloads || transient != jar_downloads ||

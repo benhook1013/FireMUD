@@ -200,23 +200,8 @@ for required in (
 ):
     if required not in publish_text:
         raise SystemExit(f"canonical promotion is missing: {required}")
-promotion_guard = str(publish.get("if", "")).strip()
-branch = "needs.image-meta.outputs.head_branch"
-for first, second in (("main", "develop"), ("develop", "main")):
-    promotion_guard = promotion_guard.replace(
-        f"({branch} == '{first}' || {branch} == '{second}')", "protected_branch"
-    )
-
-def without_grouping(term):
-    term = term.strip()
-    while term.startswith("(") and term.endswith(")"):
-        term = term[1:-1].strip()
-    return term
-
-
-promotion_terms = {without_grouping(term) for term in promotion_guard[3:-2].split("&&")}
-if "||" in promotion_guard or "needs.smoke-full.result == 'success'" not in promotion_terms:
-    raise SystemExit("canonical promotion must require successful full-stack smoke")
+# The runtime image publication contract checks the full promotion expression
+# against failed and skipped smoke results.
 
 docker_text = str(docker)
 if "docker/build-push-action@" in docker_text or "packages: write" in docker_text:
@@ -268,7 +253,7 @@ grep -Fq 'image-meta is missing exact CI/branch guard' "$fixture_dir/negative-ru
 }
 
 # Keep callback coverage wide while retaining the protected writer and proof guards.
-for mutation in parenthesized-success filtered-callback failed-callback unprotected-writer unqualified-promotion tag-only-smoke unrelated-promotion-digests; do
+for mutation in filtered-callback failed-callback unprotected-writer tag-only-smoke unrelated-promotion-digests; do
   negative_runtime_workflow="$fixture_dir/$mutation-runtime-images.yml"
   python3 - "$ROOT_DIR/.github/workflows/runtime-images.yml" "$negative_runtime_workflow" "$mutation" <<'PY'
 import sys
@@ -285,11 +270,6 @@ elif mutation == "failed-callback":
 elif mutation == "unprotected-writer":
     job = workflow["jobs"]["publish-runtime-images"]
     job["if"] = job["if"].replace("needs.image-meta.outputs.head_branch == 'main'", "true")
-elif mutation in {"parenthesized-success", "unqualified-promotion"}:
-    job = workflow["jobs"]["publish-runtime-images"]
-    clause = "needs.smoke-full.result == 'success'"
-    guard = clause if mutation == "parenthesized-success" else f"{clause} || needs.smoke-full.result == 'failure'"
-    job["if"] = job["if"].replace(clause, f"({guard})")
 elif mutation == "tag-only-smoke":
     del workflow["jobs"]["smoke-full"]["with"]["runtime_digests"]
 else:
@@ -298,10 +278,6 @@ else:
     )
 target.write_text(yaml.safe_dump(workflow, sort_keys=False))
 PY
-  if [[ "$mutation" == parenthesized-success ]]; then
-    assert_branch_publication_contract "$negative_runtime_workflow" "$ROOT_DIR/.github/workflows/docker-images.yml"
-    continue
-  fi
   if assert_branch_publication_contract \
     "$negative_runtime_workflow" "$ROOT_DIR/.github/workflows/docker-images.yml" \
     >"$fixture_dir/$mutation-output" 2>&1; then
@@ -313,8 +289,6 @@ PY
       expected='runtime workflow_run must accept completed-only callbacks from every feature base' ;;
     unprotected-writer)
       expected='registry writer publish-runtime-images is missing protected publication guard' ;;
-    unqualified-promotion)
-      expected='canonical promotion must require successful full-stack smoke' ;;
     tag-only-smoke)
       expected='full-stack smoke must consume the complete pinned runtime digest set' ;;
     unrelated-promotion-digests)

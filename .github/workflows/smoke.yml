@@ -793,8 +793,11 @@ jobs:
                    outgoingTrustedRefreshRuntimeWorkflowSha256.has(definitionHash)));
             }
 
-            function canonicalJobMatchesAttempt(source, job) {
-              if (Object.hasOwn(job, "run_attempt")) return job.run_attempt === source.run_attempt;
+            function canonicalJobMatchesAttempt(source, job, requireExecutionWindow = false) {
+              if (Object.hasOwn(job, "run_attempt")) {
+                if (job.run_attempt !== source.run_attempt) return false;
+                if (!requireExecutionWindow) return true;
+              }
               const [start, jobStart, jobEnd, end] =
                 [source.run_started_at, job.started_at, job.completed_at, source.updated_at].map(Date.parse);
               if (![start, jobStart, jobEnd, end].every(Number.isFinite)) return false;
@@ -947,7 +950,7 @@ jobs:
               const job = producers[0];
               if (
                 !positiveInteger(job.id) || job.id !== candidate.id ||
-                job.run_id !== source.id || !canonicalJobMatchesAttempt(source, job) ||
+                job.run_id !== source.id || !canonicalJobMatchesAttempt(source, job, true) ||
                 job.head_sha !== source.head_sha || job.status !== "completed" || job.conclusion !== source.conclusion ||
                 job.check_run_url !== `https://api.github.com/repos/${repositoryName}/check-runs/${job.id}`
               ) return false;
@@ -1973,7 +1976,7 @@ jobs:
                     break smokeGatePolling;
                   }
                 }
-                // Observe the exact selected attempt before the last live comparison check.
+                // The selected attempt is the final awaited observation after comparison and pending attempts.
                 let finalSelected;
                 try {
                   ({ data: finalSelected } = await withTransientGitHubRetry(
@@ -1996,19 +1999,6 @@ jobs:
                   )) continue smokeGatePolling;
                   break smokeGatePolling;
                 }
-                if (needsLiveComparison) {
-                  const afterProducer = await resolveCurrentIdentity("Checking comparison after final runtime attempt", true);
-                  if (afterProducer?.obsolete) return;
-                  if (!afterProducer || identityKey(afterProducer) !== identityKey(selectedIdentity)) {
-                    if (currentIdentity.sourceEvent === "repository_dispatch") currentIdentity = afterProducer;
-                    if (await retryExactSelection(
-                      "PR comparison changed after the final runtime attempt read; retry exact selection.",
-                      {requirePendingPrimary: false}
-                    )) continue smokeGatePolling;
-                    break smokeGatePolling;
-                  }
-                }
-                if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                 return;
               }
 

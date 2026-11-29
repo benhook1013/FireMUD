@@ -76,11 +76,15 @@ def admitted_branch_job(condition, event, branch, *, missing='["account-service"
     parts = re.split(r"('(?:''|[^'])*')", expression)
     has_status_check = any(re.search(r"\b(?:success|failure|cancelled|always)\(\)", part)
                            for part in parts[::2])
+    successful_dependencies = not cancelled and all(
+        Context((results or {}).get(dependency, "success")) == "success" for dependency in dependencies
+    )
     for index, part in enumerate(parts):
         if index % 2:
             parts[index] = repr(part[1:-1].replace("''", "'"))
             continue
         part = part.replace("&&", " and ").replace("||", " or ")
+        part = re.sub(r"\bsuccess\(\)", str(successful_dependencies), part)
         part = part.replace("always()", "True")
         part = part.replace("!cancelled()", "False" if cancelled else "True")
         part = part.replace("github.event_name", "event")
@@ -95,15 +99,22 @@ def admitted_branch_job(condition, event, branch, *, missing='["account-service"
         "results": {name: Context(value) for name, value in (results or {}).items()},
         "default_success": Context("success"),
     }
-    admitted = bool(eval("".join(parts), {"__builtins__": {}}, values))
-    if admitted and not has_status_check:
-        admitted = not cancelled and all(Context((results or {}).get(dependency, "success")) == "success"
-                                         for dependency in dependencies)
-    return admitted
+    return (has_status_check or successful_dependencies) and bool(eval("".join(parts), {"__builtins__": {}}, values))
 
 assert admitted_branch_job("${{ 'github.event_name' == 'github.event_name' }}", "push", "develop")
 assert not admitted_branch_job("${{ 'github.event_name' == 'event' }}", "push", "develop")
 assert not admitted_branch_job("${{ 'always()' == 'always()' }}", "push", "develop", cancelled=True)
+assert admitted_branch_job("${{ 'success()' == 'success()' }}", "push", "develop")
+assert not admitted_branch_job("${{ 'success()' == 'True' }}", "push", "develop")
+
+for result, cancelled, expected in [
+    ("success", False, True), ("failure", False, False), ("skipped", False, False), ("success", True, False),
+]:
+    context = {"dependencies": ["image-meta", "build-base-image"],
+               "results": {"build-base-image": result}, "cancelled": cancelled}
+    for prefix in ("", "success() && "):
+        condition = "${{ " + prefix + "needs.image-meta.result == 'success' }}"
+        assert admitted_branch_job(condition, "workflow_run", "develop", **context) == expected
 
 for job in ("build-base-image", "build-runtime-images", "build-backup-verifier", "publish-backup-verifier",
             "select-protected-runtime-digests",

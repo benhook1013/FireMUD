@@ -571,7 +571,7 @@ assert_call 2 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UT
 assert_rate_limit_delay
 assert_output_contains "with cached dependency metadata"
 
-for mutation in auth wrong-project wrong-coordinate wrong-origin wrong-pom missing-get mixed-cause compile-started task-started; do
+for mutation in auth wrong-project wrong-coordinate wrong-origin wrong-pom missing-get mixed-cause missing-coordinate compile-started task-started; do
   new_case "compile-classpath-pom-429-$mutation"
   write_compile_classpath_pom_429_cause
   case "$mutation" in
@@ -582,6 +582,7 @@ for mutation in auth wrong-project wrong-coordinate wrong-origin wrong-pom missi
     wrong-pom) sed -i '/Could not GET/s/client-7.9.0.pom/client-7.8.0.pom/' "$CASE_DIR/cause.log" ;;
     missing-get) sed -i '/Could not GET/d' "$CASE_DIR/cause.log" ;;
     mixed-cause) sed -i '/^[*] Try:/i > A second unrelated failure.' "$CASE_DIR/cause.log" ;;
+    missing-coordinate) sed -i '/^[*] Try:/i > Could not find org.example:missing-lib:1.2.3.' "$CASE_DIR/cause.log" ;;
     compile-started) sed -i '1i > Task :hosted-environment-identity-controller:compileJava FAILED' "$CASE_DIR/cause.log" ;;
     task-started) sed -i '1i > Task :hosted-environment-identity-controller:processResources' "$CASE_DIR/cause.log" ;;
   esac

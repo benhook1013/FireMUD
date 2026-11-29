@@ -479,7 +479,8 @@ PY_STOP
   done
 
   run_diagnostic_smoke_case config-only true 37 false 0
-  if grep -Fq 'MOCK_LOG service=' "$OUT_FILE" || grep -Fq 'MOCK_WEBSOCKET_PROBE' "$OUT_FILE"; then
+  if [[ -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-config-only.mounts" ]] ||
+    grep -Fq 'MOCK_LOG service=' "$OUT_FILE" || grep -Fq 'MOCK_WEBSOCKET_PROBE' "$OUT_FILE"; then
     echo "config-only smoke unexpectedly started the stack or printed failure diagnostics" >&2
     cat "$OUT_FILE" >&2
     cat "$ERR_FILE" >&2
