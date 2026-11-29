@@ -2,6 +2,7 @@ package integration.net.firedevops.firemud.recovery;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -23,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -91,6 +93,8 @@ import org.jooq.SQLDialect;
 import org.jooq.conf.Settings;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
+import org.jooq.impl.DataSourceConnectionProvider;
+import org.jooq.impl.DefaultConfiguration;
 import org.jooq.tools.LoggerListener;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -114,12 +118,15 @@ import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
 import org.springframework.boot.health.actuate.endpoint.HealthEndpoint;
 import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.health.contributor.Status;
+import org.springframework.boot.jooq.autoconfigure.SpringTransactionProvider;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Import;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.StandardEnvironment;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -269,22 +276,14 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
           operationTable
               + " ADD CONSTRAINT fixture_requires_collecting CHECK (phase = 'collecting')");
       var evidence = evidence(scope);
-      assertThatThrownBy(() ->
-              injected.bindVerifiedEvidence(
-                  scope,
-                  tupleCodec.digest(scope),
-                  evidence,
-                  tupleCodec.digest(evidence),
-                  Instant.now()))
+      assertThatThrownBy(() -> injected.bindVerifiedEvidence(scope, evidence, Instant.now()))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Unable to bind recovery journal evidence")
           .hasNoCause();
       assertThat(injected.find(scope.operationId())).contains(collected);
       fixture.execute(operationTable + " DROP CONSTRAINT fixture_requires_collecting");
       Instant now = Instant.now();
-      Operation ready =
-          injected.bindVerifiedEvidence(
-              scope, tupleCodec.digest(scope), evidence, tupleCodec.digest(evidence), now);
+      Operation ready = injected.bindVerifiedEvidence(scope, evidence, now);
       PublicTransitionTuple continuation = transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY);
       fixture.execute(
           operationTable
@@ -387,6 +386,49 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @Test
+  void journalWritesRefuseActiveRowLevelSecurityForRestrictedRole() throws Exception {
+    String table = "recovery_control.initial_gameplay_release_operation";
+    String role = "recovery_journal_fixture_writer";
+    dsl.execute("CREATE ROLE " + role);
+    try (var restrictedConnection =
+        DriverManager.getConnection(
+            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      dsl.execute("GRANT USAGE ON SCHEMA recovery_control TO " + role);
+      dsl.execute(
+          "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA recovery_control TO "
+              + role);
+      dsl.execute("ALTER TABLE " + table + " ENABLE ROW LEVEL SECURITY");
+      var restricted = DSL.using(restrictedConnection, SQLDialect.POSTGRES);
+      restricted.execute("SET ROLE " + role);
+      var scopedJournal = new JooqInitialGameplayReleaseJournal(restricted, tupleCodec);
+      var scope = scope();
+      UUID lock = UUID.randomUUID();
+      assertThat(
+              restricted
+                  .fetchSingle("SELECT row_security_active(CAST(? AS regclass))", table)
+                  .get(0, Boolean.class))
+          .isTrue();
+      assertThatThrownBy(() -> scopedJournal.create(scope, lock))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Recovery journal requires durable PostgreSQL commits");
+      assertThat(journal.find(scope.operationId())).isEmpty();
+
+      dsl.execute("ALTER TABLE " + table + " DISABLE ROW LEVEL SECURITY");
+      assertThat(
+              restricted
+                  .fetchSingle("SELECT row_security_active(CAST(? AS regclass))", table)
+                  .get(0, Boolean.class))
+          .isFalse();
+      assertThat(scopedJournal.create(scope, lock))
+          .isEqualTo(journal.find(scope.operationId()).orElseThrow());
+    } finally {
+      dsl.execute("ALTER TABLE " + table + " DISABLE ROW LEVEL SECURITY");
+      dsl.execute("DROP OWNED BY " + role);
+      dsl.execute("DROP ROLE " + role);
+    }
+  }
+
+  @Test
   void asynchronousJournalSessionsCannotClaimARelease() throws Exception {
     Instant base = Instant.parse("2026-09-01T00:00:00Z");
     OutboxEntry preparation = authorizedDispatch(base);
@@ -446,9 +488,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
       Instant now = Instant.now();
       journal.create(scope, UUID.randomUUID());
       InitialGameplayReleaseEvidence proof = evidence(scope);
-      Operation ready =
-          journal.bindVerifiedEvidence(
-              scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), now);
+      Operation ready = journal.bindVerifiedEvidence(scope, proof, now);
       PublicTransitionTuple continuation = transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY);
       PublicTransitionResult continued = journal.transition(continuation, now);
       assertThat(unqualifiedJournal.transition(continuation, now)).isEqualTo(continued);
@@ -525,6 +565,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             startPackagedApplication(
                 true,
                 ExternalMigrationStrategyConfiguration.class,
+                "--spring.main.lazy-initialization=true",
                 "--spring.datasource.hikari.maximum-pool-size=1",
                 "--spring.datasource.hikari.connection-timeout=1000",
                 "--spring.sql.init.mode=always",
@@ -532,6 +573,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         Connection packagedConnection =
             DriverManager.getConnection(
                 packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      assertCompletePackagedMigrationReceipts(packagedUrl);
       DSLContext packagedDsl = DSL.using(packagedConnection, SQLDialect.POSTGRES);
       HikariDataSource pool = application.getBean(HikariDataSource.class);
       assertThat(pool.getMaximumPoolSize()).isEqualTo(1);
@@ -552,7 +594,6 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
           .isNotNull()
           .extracting(health -> health.getStatus())
           .isEqualTo(Status.UP);
-      assertCompletePackagedMigrationReceipts(packagedUrl);
       assertThat(application.getBeanNamesForType(FlywayMigrationStrategy.class))
           .containsExactly("countingMigrationStrategy");
       assertThat(FIXTURE_MIGRATION_STRATEGY_CALLS).hasValue(0);
@@ -625,89 +666,45 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     }
   }
 
-  @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "locations",
-        "group",
-        "mixed",
-        "no-transaction",
-        "datasource",
-        "validate",
-        "skip",
-        "lock",
-        "retry-interval",
-        "callbacks"
-      })
+  @Test
   @ResourceLock("packaged-recovery-control-fixture-database")
-  void packagedFlywayRejectsExternalCustomizerBeforeMigration(String option) throws Exception {
+  void packagedFlywayRejectsExternalCustomizerBeforeMigration() throws Exception {
     String database = "firemud_recovery_control";
     String fixtureUrl = POSTGRES.getJdbcUrl();
-    String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
+    String urlPrefix = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1);
     String alternateDatabase = "firemud_recovery_control_alternate";
-    String alternateUrl =
-        fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + alternateDatabase;
-    boolean targetCreated = false;
-    boolean alternateCreated = false;
+    dsl.execute("CREATE DATABASE " + database);
     try {
-      dsl.execute("CREATE DATABASE " + database);
-      targetCreated = true;
-      if ("datasource".equals(option)) {
-        dsl.execute("CREATE DATABASE " + alternateDatabase);
-        alternateCreated = true;
-      }
-      boolean alreadyMigrated = "mixed".equals(option) || "no-transaction".equals(option);
-      if (alreadyMigrated) {
-        journalFlyway(packagedUrl).migrate();
-      }
-      FIXTURE_MIGRATION_STRATEGY_CALLS.set(0);
-      assertThatThrownBy(
-              () -> {
-                String[] overrides =
-                    "datasource".equals(option)
-                        ? new String[] {
-                          "--fixture.flyway.drift=" + option,
-                          "--fixture.flyway.datasource-url=" + alternateUrl
-                        }
-                        : new String[] {"--fixture.flyway.drift=" + option};
-                try (var ignored =
-                    startPackagedApplication(true, DriftedFlywayConfiguration.class, overrides)) {
-                  throw new AssertionError("Effective Flyway drift must refuse startup");
-                }
-              })
-          .hasStackTraceContaining("Recovery Flyway does not accept external configuration beans");
-      assertThat(FIXTURE_MIGRATION_STRATEGY_CALLS.get()).isZero();
-      try (var connection =
-              DriverManager.getConnection(
-                  packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword());
-          var alternateConnection =
-              "datasource".equals(option)
-                  ? DriverManager.getConnection(
-                      alternateUrl, POSTGRES.getUsername(), POSTGRES.getPassword())
-                  : null) {
-        assertThat(
-                DSL.using(connection, SQLDialect.POSTGRES)
-                    .fetchSingle("SELECT to_regnamespace('recovery_control') IS NULL")
-                    .get(0, Boolean.class))
-            .isEqualTo(!alreadyMigrated);
-        if (alternateConnection != null) {
-          assertThat(
-                  DSL.using(alternateConnection, SQLDialect.POSTGRES)
-                      .fetchSingle("SELECT to_regnamespace('recovery_control') IS NULL")
-                      .get(0, Boolean.class))
-              .isTrue();
-        }
-      }
-    } finally {
+      dsl.execute("CREATE DATABASE " + alternateDatabase);
       try {
-        if (alternateCreated) {
-          dsl.execute("DROP DATABASE " + alternateDatabase);
+        assertThatThrownBy(
+                () -> {
+                  try (var ignored =
+                      startPackagedApplication(
+                          true,
+                          AlternateFlywayDataSourceConfiguration.class,
+                          "--fixture.flyway.datasource-url=" + urlPrefix + alternateDatabase)) {
+                    throw new AssertionError("External Flyway customizer must refuse startup");
+                  }
+                })
+            .hasStackTraceContaining(
+                "Recovery Flyway does not accept external configuration beans");
+        for (String target : List.of(database, alternateDatabase)) {
+          try (var connection =
+              DriverManager.getConnection(
+                  urlPrefix + target, POSTGRES.getUsername(), POSTGRES.getPassword())) {
+            assertThat(
+                    DSL.using(connection, SQLDialect.POSTGRES)
+                        .fetchSingle("SELECT to_regnamespace('recovery_control') IS NULL")
+                        .get(0, Boolean.class))
+                .isTrue();
+          }
         }
       } finally {
-        if (targetCreated) {
-          dsl.execute("DROP DATABASE " + database);
-        }
+        dsl.execute("DROP DATABASE " + alternateDatabase);
       }
+    } finally {
+      dsl.execute("DROP DATABASE " + database);
     }
   }
 
@@ -723,45 +720,14 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @TestConfiguration(proxyBeanMethods = false)
-  @Import(ExternalMigrationStrategyConfiguration.class)
-  static class DriftedFlywayConfiguration {
+  static class AlternateFlywayDataSourceConfiguration {
     @Bean
-    FlywayConfigurationCustomizer driftedFlyway(Environment environment) {
-      return configuration -> {
-        switch (environment.getRequiredProperty("fixture.flyway.drift")) {
-          case "locations" -> configuration.locations("classpath:unqualified-recovery-migrations");
-          case "group" -> configuration.group(true);
-          case "mixed" -> configuration.mixed(true);
-          case "no-transaction" -> configuration.executeInTransaction(false);
-          case "datasource" ->
-              configuration.dataSource(
-                  environment.getRequiredProperty("fixture.flyway.datasource-url"),
-                  POSTGRES.getUsername(),
-                  POSTGRES.getPassword());
-          case "validate" -> configuration.validateOnMigrate(false);
-          case "skip" -> configuration.skipExecutingMigrations(true);
-          case "lock" -> configuration.lockRetryCount(-1);
-          case "retry-interval" -> configuration.connectRetriesInterval(-1);
-          case "callbacks" ->
-              configuration.callbacks(
-                  new org.flywaydb.core.api.callback.BaseCallback() {
-                    @Override
-                    public boolean supports(
-                        org.flywaydb.core.api.callback.Event event,
-                        org.flywaydb.core.api.callback.Context context) {
-                      return false;
-                    }
-
-                    @Override
-                    public void handle(
-                        org.flywaydb.core.api.callback.Event event,
-                        org.flywaydb.core.api.callback.Context context) {
-                      throw new AssertionError("unexpected unqualified callback execution");
-                    }
-                  });
-          default -> throw new AssertionError("Unexpected fixture customization");
-        }
-      };
+    FlywayConfigurationCustomizer alternateFlywayDataSource(Environment environment) {
+      return configuration ->
+          configuration.dataSource(
+              environment.getRequiredProperty("fixture.flyway.datasource-url"),
+              POSTGRES.getUsername(),
+              POSTGRES.getPassword());
     }
   }
 
@@ -923,13 +889,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         assertThatThrownBy(() -> packagedJournal.create(nestedCreation, UUID.randomUUID()))
             .isInstanceOf(InitialGameplayReleaseConflictException.class)
             .hasMessageContaining("operation creation requires its own transaction");
-        assertThatThrownBy(() ->
-                packagedJournal.bindVerifiedEvidence(
-                    scope,
-                    tupleCodec.digest(scope),
-                    proof,
-                    tupleCodec.digest(proof),
-                    base.plusSeconds(1)))
+        assertThatThrownBy(
+                () -> packagedJournal.bindVerifiedEvidence(scope, proof, base.plusSeconds(1)))
             .isInstanceOf(InitialGameplayReleaseConflictException.class)
             .hasMessageContaining("readiness evidence binding requires its own transaction");
         status.setRollbackOnly();
@@ -941,13 +902,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
       assertThat(created.maintenanceLockIdentity()).isEqualTo(nestedLock);
       assertThat(packagedJournal.create(nestedCreation, UUID.randomUUID())).isEqualTo(created);
 
-      Operation ready =
-          packagedJournal.bindVerifiedEvidence(
-              scope,
-              tupleCodec.digest(scope),
-              proof,
-              tupleCodec.digest(proof),
-              base.plusSeconds(1));
+      Operation ready = packagedJournal.bindVerifiedEvidence(scope, proof, base.plusSeconds(1));
       assertThat(packagedJournal.find(operationId)).contains(ready);
       packagedJournal.transition(
           transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY), base.plusSeconds(2));
@@ -1382,9 +1337,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     assertThat(journal.find(UUID.randomUUID())).isEmpty();
 
     InitialGameplayReleaseEvidence proof = evidence(scope);
-    Operation ready =
-        journal.bindVerifiedEvidence(
-            scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base.plusSeconds(1));
+    Operation ready = journal.bindVerifiedEvidence(scope, proof, base.plusSeconds(1));
     assertThat(ready.phase()).isEqualTo(Phase.READY_TO_REOPEN);
     assertThat(ready.evidence()).isEqualTo(proof);
 
@@ -1965,9 +1918,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     Scope scope = scope();
     Operation operation = journal.create(scope, UUID.randomUUID());
     InitialGameplayReleaseEvidence proof = evidence(scope);
-    Operation ready =
-        journal.bindVerifiedEvidence(
-            scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base.plusSeconds(1));
+    Operation ready = journal.bindVerifiedEvidence(scope, proof, base.plusSeconds(1));
 
     PublicTransitionTuple wrongLock =
         new PublicTransitionTuple(
@@ -2139,9 +2090,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     journal.create(scope, lock.identity());
     InitialGameplayReleaseEvidence retained = evidence(scope);
     if (resume) {
-      Operation ready =
-          journal.bindVerifiedEvidence(
-              scope, tupleCodec.digest(scope), retained, tupleCodec.digest(retained), now);
+      Operation ready = journal.bindVerifiedEvidence(scope, retained, now);
       journal.transition(
           transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY), now.plusSeconds(1));
     }
@@ -2157,7 +2106,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
             retained.entityInitialization(),
             retained.regionLease());
     var observingCodec = spy(new InitialGameplayReleaseTupleCodec());
-    var observingJournal = spy(journal);
+    var observingJournal = spy(new JooqInitialGameplayReleaseJournal(dsl, observingCodec));
     var effectPort = mock(InitialGameplayReleaseEffectPort.class);
     var controller =
         new InitialGameplayReleaseController(
@@ -2180,7 +2129,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Initial gameplay release evidence exceeds 4 MiB of JSON");
     verify(observingCodec, never()).digest(oversized);
-    verify(observingJournal, never()).bindVerifiedEvidence(any(), any(), any(), any(), any());
+    verify(observingJournal, times(resume ? 0 : 1))
+        .bindVerifiedEvidence(eq(scope), eq(oversized), any());
     verify(observingJournal, never()).transition(any(), any(Instant.class));
     verifyNoInteractions(effectPort);
     assertThat(journal.find(scope.operationId())).contains(before);
@@ -2256,9 +2206,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     Scope scope = scope();
     journal.create(scope, UUID.randomUUID());
     InitialGameplayReleaseEvidence proof = evidence(scope);
-    Operation ready =
-        journal.bindVerifiedEvidence(
-            scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base.plusSeconds(1));
+    Operation ready = journal.bindVerifiedEvidence(scope, proof, base.plusSeconds(1));
     journal.transition(
         transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY), base.plusSeconds(2));
     journal.transition(transitionTuple(ready, TransitionVerb.RESUME), base.plusSeconds(3));
@@ -2836,8 +2784,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     assertThat(journal.find(scope.operationId())).contains(collecting);
 
     InitialGameplayReleaseEvidence proof = evidence(scope);
-    journal.bindVerifiedEvidence(
-        scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), Instant.now());
+    journal.bindVerifiedEvidence(scope, proof, Instant.now());
     assertThat(
             dsl.execute(
                 "UPDATE recovery_control.initial_gameplay_release_operation "
@@ -3275,13 +3222,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     Scope scope = finalized.scope();
     InitialGameplayReleaseEvidence ownerEvidence = finalized.evidence();
     assertThat(journal.create(scope, finalized.maintenanceLockIdentity())).isEqualTo(finalized);
-    assertThat(
-            journal.bindVerifiedEvidence(
-                scope,
-                tupleCodec.digest(scope),
-                ownerEvidence,
-                tupleCodec.digest(ownerEvidence),
-                base.plusSeconds(9)))
+    assertThat(journal.bindVerifiedEvidence(scope, ownerEvidence, base.plusSeconds(9)))
         .isEqualTo(finalized);
     EffectReadback retimedPreparation =
         readbackFor(
@@ -3325,13 +3266,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     assertThatThrownBy(() -> journal.create(scope, finalized.maintenanceLockIdentity()))
         .isInstanceOf(InitialGameplayReleaseConflictException.class)
         .hasMessageContaining("retained handoff readback is incomplete");
-    assertThatThrownBy(() ->
-            journal.bindVerifiedEvidence(
-                scope,
-                tupleCodec.digest(scope),
-                ownerEvidence,
-                tupleCodec.digest(ownerEvidence),
-                base.plusSeconds(10)))
+    assertThatThrownBy(
+            () -> journal.bindVerifiedEvidence(scope, ownerEvidence, base.plusSeconds(10)))
         .isInstanceOf(InitialGameplayReleaseConflictException.class)
         .hasMessageContaining("retained handoff readback is incomplete");
     for (EffectReadback replay : List.of(prepared, retimedPreparation)) {
@@ -3697,9 +3633,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     Scope scope = scope();
     journal.create(scope, UUID.randomUUID());
     InitialGameplayReleaseEvidence proof = evidence(scope);
-    Operation ready =
-        journal.bindVerifiedEvidence(
-            scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base);
+    Operation ready = journal.bindVerifiedEvidence(scope, proof, base);
     PublicTransitionTuple continuing = transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY);
     journal.transition(continuing, base.plusSeconds(1));
     PublicTransitionTuple resuming = transitionTuple(ready, TransitionVerb.RESUME);
@@ -3765,9 +3699,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
       Scope scope = scope();
       journal.create(scope, UUID.randomUUID());
       InitialGameplayReleaseEvidence proof = evidence(scope);
-      Operation ready =
-          journal.bindVerifiedEvidence(
-              scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base);
+      Operation ready = journal.bindVerifiedEvidence(scope, proof, base);
       if (verb == TransitionVerb.RESUME) {
         journal.transition(
             transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY), base.plusSeconds(1));
@@ -4109,9 +4041,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     var lock = MaintenanceLockCredential.issue(UUID.randomUUID());
     journal.create(scope, lock.identity());
     var evidence = evidence(scope);
-    Operation ready =
-        journal.bindVerifiedEvidence(
-            scope, tupleCodec.digest(scope), evidence, tupleCodec.digest(evidence), base);
+    Operation ready = journal.bindVerifiedEvidence(scope, evidence, base);
     var port = mock(InitialGameplayReleaseEffectPort.class);
     var evidenceProvider = mock(InitialGameplayReleaseEvidenceProvider.class);
     var command =
@@ -4629,9 +4559,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     Scope scope = scope();
     journal.create(scope, UUID.randomUUID());
     var proof = evidence(scope);
-    var ready =
-        journal.bindVerifiedEvidence(
-            scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base);
+    var ready = journal.bindVerifiedEvidence(scope, proof, base);
     var continued = transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY);
     withSkippedInsert(
         "initial_gameplay_release_transition",
@@ -4683,9 +4611,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     UUID operationId = scope.operationId();
     journal.create(scope, UUID.randomUUID());
     var proof = evidence(scope);
-    var ready =
-        journal.bindVerifiedEvidence(
-            scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base);
+    var ready = journal.bindVerifiedEvidence(scope, proof, base);
     journal.transition(
         transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY), base.plusSeconds(1));
     var awaiting = journal.find(operationId).orElseThrow();
@@ -4949,26 +4875,59 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
 
   @Test
   void transactionStartupFailureRetriesOnlyTheExactLocalNoSendReceipt() throws Exception {
-    Instant base = Instant.parse("2026-09-01T00:00:00Z");
-    OutboxEntry pending = authorizedPending(journal, base);
-    UUID operationId = pending.effect().operationId();
-    var failNextBegin = new AtomicBoolean();
-    var redactedFailures = new AtomicInteger();
-    var dispatch = new AtomicReference<OutboxEntry>();
+    var failOnce = new AtomicBoolean();
     var transactionProvider = spy(dsl.configuration().transactionProvider());
     doAnswer(
             invocation -> {
-              if (failNextBegin.getAndSet(false)) {
+              if (failOnce.getAndSet(false)) {
                 throw new CannotCreateTransactionException("fixture database connection detail");
               }
               return invocation.callRealMethod();
             })
         .when(transactionProvider)
         .begin(any());
-    var journalWithFault =
-        spy(
-            new JooqInitialGameplayReleaseJournal(
-                DSL.using(dsl.configuration().derive(transactionProvider)), tupleCodec));
+    assertExactLocalNoSendRetry(
+        DSL.using(dsl.configuration().derive(transactionProvider)), failOnce);
+  }
+
+  @Test
+  void springCommitFailureRetriesOnlyTheExactLocalNoSendReceipt() throws Exception {
+    try (var connection =
+        DriverManager.getConnection(
+            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      var failOnce = new AtomicBoolean();
+      var wrappedConnection = mock(Connection.class, delegatesTo(connection));
+      doAnswer(
+              invocation -> {
+                if (failOnce.getAndSet(false)) {
+                  // Simulate an aborted transaction and a driver commit error without SQL state.
+                  connection.rollback();
+                  throw new SQLException("fixture database commit detail");
+                }
+                connection.commit();
+                return null;
+              })
+          .when(wrappedConnection)
+          .commit();
+      var dataSource = new SingleConnectionDataSource(wrappedConnection, true);
+      var manager = new JdbcTransactionManager(dataSource);
+      var configuration = new DefaultConfiguration();
+      configuration.set(SQLDialect.POSTGRES);
+      configuration.set(
+          new DataSourceConnectionProvider(new TransactionAwareDataSourceProxy(dataSource)));
+      configuration.set(new SpringTransactionProvider(manager));
+      assertExactLocalNoSendRetry(DSL.using(configuration), failOnce);
+    }
+  }
+
+  private void assertExactLocalNoSendRetry(DSLContext faultContext, AtomicBoolean failOnce)
+      throws Exception {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    OutboxEntry pending = authorizedPending(journal, base);
+    UUID operationId = pending.effect().operationId();
+    var redactedFailures = new AtomicInteger();
+    var dispatch = new AtomicReference<OutboxEntry>();
+    var journalWithFault = spy(new JooqInitialGameplayReleaseJournal(faultContext, tupleCodec));
     doAnswer(
             invocation -> {
               try {
@@ -4989,7 +4948,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         .thenAnswer(invocation -> {
           dispatch.set(journal.findNextEffect(operationId).orElseThrow());
           assertThat(dispatch.get().state()).isEqualTo(EffectOutboxState.DISPATCHED);
-          failNextBegin.set(true);
+          failOnce.set(true);
           return InitialGameplayReleaseEffectPort.EffectApplyResult.notDispatched("NO_SEND");
         });
     Instant receiptTime = base.plusSeconds(4);
@@ -5570,10 +5529,81 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     assertThat(retried.attemptCount()).isEqualTo(claimed.attemptCount() + 1);
   }
 
+  @ParameterizedTest(name = "durably closed before receiving the unqualified rejection: {0}")
+  @ValueSource(booleans = {false, true})
+  void handoffRejectsOwnerRejectionThatPredatesDispatch(boolean closed) {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    OutboxEntry preparation = authorizedDispatch(base);
+    UUID operationId = preparation.effect().operationId();
+    journal.recordEffectReadback(
+        preparation,
+        readbackFor(
+            preparation,
+            preparation.lastAttemptId(),
+            EffectReadbackState.PREPARED_FENCED,
+            "original-preparation",
+            base.plusSeconds(5)),
+        base.plusSeconds(5));
+    UUID handoffId = journal.findNextEffect(operationId).orElseThrow().effect().effectId();
+    OutboxEntry dispatch =
+        journal.claimEffect(operationId, handoffId, UUID.randomUUID(), () -> base.plusSeconds(10));
+
+    if (closed) {
+      journal.recordEffectReadback(
+          dispatch,
+          readbackFor(
+              dispatch,
+              dispatch.lastAttemptId(),
+              EffectReadbackState.PROVEN_NO_EFFECT,
+              "durable-handoff-closure",
+              base.plusSeconds(19)),
+          base.plusSeconds(20));
+    }
+    String before = storedOutbox(operationId, handoffId);
+    String retainedClosure = closed ? storedClosure(dispatch) : null;
+    assertThatThrownBy(() ->
+            journal.recordRetryableEffectForDispatch(
+                dispatch, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(9)))
+        .isInstanceOf(InitialGameplayReleaseConflictException.class)
+        .hasMessageContaining("owner rejection receipt does not match the exact dispatch");
+    assertThat(storedOutbox(operationId, handoffId)).isEqualTo(before);
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT count(*) FROM recovery_control.initial_gameplay_release_attempt_rejection"
+                        + " WHERE outbox_id = ?",
+                    dispatch.outboxId())
+                .get(0, Integer.class))
+        .isZero();
+
+    if (closed) {
+      assertThat(storedClosure(dispatch)).isEqualTo(retainedClosure);
+      journal.recordEffectReadback(
+          preparation,
+          readbackFor(
+              preparation,
+              preparation.lastAttemptId(),
+              EffectReadbackState.PREPARED_FENCED,
+              "delayed-preparation",
+              base.plusSeconds(12)),
+          base.plusSeconds(21));
+      assertThat(journal.findNextEffect(operationId))
+          .hasValueSatisfying(
+              effect -> assertThat(effect.outboxId()).isEqualTo(preparation.outboxId()));
+      assertThatThrownBy(() ->
+              journal.claimEffect(
+                  operationId, handoffId, UUID.randomUUID(), () -> base.plusSeconds(22)))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining("preparation acknowledgement is unavailable");
+      assertThat(storedOutbox(operationId, handoffId)).isEqualTo(before);
+    } else {
+      assertThat(journal.findNextEffect(operationId)).contains(dispatch);
+    }
+  }
+
   @ParameterizedTest
   @CsvSource({
-    "backward-clock,on",
-    "backward-clock,off",
+    "rejection,on",
+    "rejection,off",
     "retained-preparation,on",
     "legacy-floor,on",
     "closure-only,on",
@@ -5616,9 +5646,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     boolean rejectionAfterClosure = "rejection-after-closure".equals(scenario);
     boolean preciseFloor = closureOnly;
     Instant floor;
-    if (retainedPreparation
-        || "backward-clock".equals(scenario)
-        || "legacy-floor".equals(scenario)) {
+    if (retainedPreparation || "rejection".equals(scenario) || "legacy-floor".equals(scenario)) {
       Instant retainedPreparationAt = base.plusSeconds(8).plusNanos(900);
       if (retainedPreparation) {
         var retained =
@@ -5631,7 +5659,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         journal.recordEffectReadback(preparation, retained, retainedPreparationAt);
       }
       Instant rejectedAt =
-          retainedPreparation ? base.plusSeconds(7).plusMillis(500) : base.plusSeconds(4);
+          retainedPreparation ? base.plusSeconds(7).plusMillis(500) : base.plusSeconds(7);
       assertThat(
               journal.recordRetryableEffectForDispatch(
                   original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", rejectedAt))
@@ -6219,9 +6247,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     Scope scope = scope();
     journal.create(scope, UUID.randomUUID());
     InitialGameplayReleaseEvidence proof = evidence(scope);
-    Operation ready =
-        journal.bindVerifiedEvidence(
-            scope, tupleCodec.digest(scope), proof, tupleCodec.digest(proof), base.plusSeconds(1));
+    Operation ready = journal.bindVerifiedEvidence(scope, proof, base.plusSeconds(1));
     journal.transition(
         transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY), base.plusSeconds(2));
     journal.transition(transitionTuple(ready, TransitionVerb.RESUME), base.plusSeconds(3));

@@ -570,7 +570,6 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
     "spring.flyway.group, true",
     "spring.flyway.validate-on-migrate, false",
     "spring.flyway.validate-on-migrate, ''",
-    "spring.datasource.hikari.connection-test-query, SELECT 1",
     "spring.flyway.skip-default-resolvers, true",
     "spring.flyway.sql-migration-prefix, fixture",
     "spring.flyway.sql-migration-separator, fixture",
@@ -747,14 +746,21 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
         .hasMessageStartingWith("spring.flyway.schemas must contain only recovery_control");
   }
 
-  @Test
-  void acceptsHikariConnectionInitSqlForDisabledFlywayFixture() {
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "spring.datasource.hikari.connection-init-sql",
+        "spring.datasource.hikari.connection-test-query"
+      })
+  void rejectsPoolSqlForDisabledFlywayFixture(String property) {
     var environment =
         fixtureEnvironment()
             .withProperty("spring.flyway.enabled", "false")
-            .withProperty("spring.datasource.hikari.connection-init-sql", "SELECT 1");
-    assertThatCode(() -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
-        .doesNotThrowAnyException();
+            .withProperty(property, "SELECT 1");
+    assertThatThrownBy(
+            () -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
+        .hasMessage(property + " must be empty for the recovery datasource")
+        .hasNoCause();
   }
 
   @Test
@@ -812,9 +818,7 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
             .withProperty("spring.datasource.url", url)
             .withProperty("spring.datasource.hikari.jdbc-url", url)
             .withProperty("spring.datasource.username", "fixture-user")
-            .withProperty("spring.datasource.password", "fixture-password")
             .withProperty("spring.datasource.hikari.username", "fixture-user")
-            .withProperty("spring.datasource.hikari.password", "fixture-password")
             .withProperty("spring.datasource.type", "com.zaxxer.hikari.HikariDataSource")
             .withProperty("spring.flyway.locations", "classpath:db/recovery-control-migration");
     assertThatCode(() -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
@@ -823,15 +827,16 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"spring.datasource.password", "spring.datasource.hikari.password"})
-  void comparesPasswordOverridesWithoutExpandingTheDedicatedCredential(String property) {
+  void rejectsMatchingLiteralPasswordAliases(String property) {
+    String password = "fixture${" + property + "}tail";
     var environment =
         fixtureEnvironment()
-            .withProperty("FIREMUD_RECOVERY_CONTROL_DB_PASSWORD", "fixture${region}tail")
-            .withProperty("region", "west")
-            .withProperty(property, "fixturewesttail");
+            .withProperty("FIREMUD_RECOVERY_CONTROL_DB_PASSWORD", password)
+            .withProperty(property, password);
     assertThatThrownBy(
             () -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
-        .hasMessage(property + " must match the dedicated recovery datasource")
+        .hasMessage(property + " is unsupported for the recovery datasource")
+        .hasMessageNotContaining(password)
         .hasNoCause();
   }
 

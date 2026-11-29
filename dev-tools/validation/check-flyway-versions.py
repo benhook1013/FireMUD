@@ -57,6 +57,8 @@ def relevant_path(path: str) -> bool:
 
 
 def current_snapshot(repo_root: Path) -> Snapshot:
+    if (repo_root / RECOVERY_MIGRATION_ROOT).is_symlink():
+        raise ValueError(f"Recovery migration root must be a directory: {RECOVERY_MIGRATION_ROOT}")
     paths = [*repo_root.glob("services/*/build.gradle.kts"),
              *repo_root.glob("services/*/src/main/resources/application*.y*ml"),
              *repo_root.glob("services/*/src/main/resources/db/migration/**/*"),
@@ -96,9 +98,12 @@ def parent_snapshot(repo_root: Path, base_ref: str) -> Snapshot:
         if not entry:
             continue
         metadata, path = entry.split("\t", 1)
+        symlink = metadata.split(" ", 1)[0] == "120000"
+        if symlink and path == RECOVERY_MIGRATION_ROOT.rstrip("/"):
+            raise ValueError(f"Recovery migration root must be a directory: {path}")
         if not relevant_path(path):
             continue
-        if migration_project(path) == RECOVERY_PROJECT and metadata.split(" ", 1)[0] == "120000":
+        if symlink and migration_project(path) == RECOVERY_PROJECT:
             raise ValueError(f"Recovery migration must be a regular file: {path}")
         snapshot[path] = git(repo_root, "show", f"{commit}:{path}")
     return snapshot
@@ -381,6 +386,22 @@ def run_self_test() -> None:
                     raise
             else:
                 raise AssertionError("Recovery migration symlink was accepted")
+
+        directory = root / RECOVERY_MIGRATION_ROOT
+        redirected = directory.rename(root / "redirected-recovery-migrations")
+        directory.symlink_to(redirected, target_is_directory=True)
+        git(root, "add", "-A", "--", RECOVERY_MIGRATION_ROOT.rstrip("/"))
+        git(root, "-c", "user.name=Flyway fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "linked migration root")
+        linked_base = git(root, "rev-parse", "HEAD").decode().strip()
+        for snapshot in (lambda: current_snapshot(root), lambda: parent_snapshot(root, linked_base)):
+            try:
+                snapshot()
+            except ValueError as error:
+                if "Recovery migration root must be a directory" not in str(error):
+                    raise
+            else:
+                raise AssertionError("Recovery migration root symlink was accepted")
 
     with tempfile.TemporaryDirectory() as tmp:
         git(Path(tmp), "init", "-q")

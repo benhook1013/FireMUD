@@ -29,12 +29,7 @@ public interface InitialGameplayReleaseJournal {
    */
   void requireIndependentTransaction(String operation);
 
-  Operation bindVerifiedEvidence(
-      Scope scope,
-      String scopeDigest,
-      InitialGameplayReleaseEvidence evidence,
-      String evidenceDigest,
-      Instant now);
+  Operation bindVerifiedEvidence(Scope scope, InitialGameplayReleaseEvidence evidence, Instant now);
 
   Optional<PublicTransitionResult> findTransition(PublicTransitionTuple tuple);
 
@@ -61,7 +56,8 @@ public interface InitialGameplayReleaseJournal {
    * Returns false for an exact superseded dispatch with a retained owner rejection, owner closure,
    * or matching local no-send receipt. Replaying that receipt preserves the newer dispatch. Also
    * returns false when exact owner closure takes precedence over a local no-send report for the
-   * current dispatch.
+   * current dispatch. A new owner rejection whose timestamp predates its durable dispatch is
+   * refused without changing the dispatch or any retained closure.
    */
   boolean recordRetryableEffectForDispatch(
       OutboxEntry dispatch, RetrySource source, String outcomeCode, Instant now);

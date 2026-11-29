@@ -88,12 +88,7 @@ public final class InitialGameplayReleaseController {
     if (resolution.status() != ResolutionStatus.AVAILABLE) {
       throw unavailable("INITIAL_GAMEPLAY_RELEASE_EVIDENCE_" + resolution.status().name());
     }
-    InitialGameplayReleaseEvidence evidence = resolution.evidence();
-    evidence.validateFor(operation.scope());
-    tupleCodec.requireBoundedEvidence(evidence);
-    String digest = tupleCodec.digest(evidence);
-    return journal.bindVerifiedEvidence(
-        operation.scope(), tupleCodec.digest(operation.scope()), evidence, digest, clock.instant());
+    return journal.bindVerifiedEvidence(operation.scope(), resolution.evidence(), clock.instant());
   }
 
   /**
@@ -189,7 +184,8 @@ public final class InitialGameplayReleaseController {
         journal.recordAmbiguousEffectForDispatch(
             dispatched, "OWNER_REJECTION_TIME_UNVERIFIED", receivedAt);
       } else {
-        // A durably closed prior dispatch can be superseded while the apply call was pending.
+        // The journal checks the lower time bound against the exact durable dispatch and
+        // preserves a prior closure if this rejection cannot be qualified.
         journal.recordRetryableEffectForDispatch(
             dispatched,
             RetrySource.OWNER_REJECTED,
