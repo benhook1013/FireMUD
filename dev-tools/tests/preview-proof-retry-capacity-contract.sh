@@ -118,4 +118,45 @@ test "$(wc -l <calls)" = 3
 test "$(wc -l <kubectl-invocations)" = "$before_overflow_invocations"
 grep -F 'prospective stored values: 1048577 bytes' diagnostic_binary >/dev/null
 
+# A malformed retained row makes the sweep incomplete, while a valid
+# unmerged row stays eligible for future retirement without causing failure.
+(
+  merged_pr=124
+  snapshot=$(holder 0 | jq -c --argjson row "$record" '
+    .data = {schemaVersion:"1","pr-123":($row | tojson),
+      "pr-124":($row | .namespace = "pr-124" | tojson)}
+  ')
+  printf '%s\n' "$snapshot" > sweep-holder
+  read_preview_retry_holder() {
+    validate_preview_retry_holder "$(cat sweep-holder)"
+  }
+  timeout() {
+    [[ "$1" == 10s && "$2" == gh && "$3" == api ]] || return 1
+    local number="${4##*/}"
+    [[ "$number" == 123 || "$number" == "$merged_pr" ]] || return 1
+    jq -cn --argjson number "$number" --argjson merged "$merged_pr" '
+      {number:$number,state:"closed",merged:($number == $merged),
+        head:{repo:{full_name:env.GITHUB_REPOSITORY}},base:{repo:{full_name:env.GITHUB_REPOSITORY}}}
+    '
+  }
+  kubectl() {
+    [[ "$*" == "get namespace pr-$merged_pr --ignore-not-found -o json --request-timeout=10s" ]]
+  }
+  write_preview_retry_entry() {
+    [[ "$2" == "pr-$merged_pr" && "$3" == null ]] || return 1
+    jq -c --arg key "$2" 'del(.data[$key])' <<<"$1" > sweep-holder
+    cat sweep-holder
+  }
+  retire_merged_preview_retry_entries > clean-sweep 2>&1
+  grep -Fq "Retired the proof-retry record for merged PR #$merged_pr" clean-sweep
+  printf '%s\n' "$snapshot" | jq -c '.data["pr-100"]="malformed"' > sweep-holder
+  if retire_merged_preview_retry_entries > incomplete-sweep 2>&1; then
+    echo "Malformed retained retry row did not make the sweep incomplete" >&2
+    exit 1
+  fi
+  grep -Fq 'Unable to inspect preview proof-retry row pr-100' incomplete-sweep
+  grep -Fq "Retired the proof-retry record for merged PR #$merged_pr" incomplete-sweep
+  jq -e '.data["pr-100"] == "malformed" and .data["pr-123"] and (.data["pr-124"] | not)' sweep-holder >/dev/null
+)
+
 echo "Read-only preview proof retry capacity checks passed"

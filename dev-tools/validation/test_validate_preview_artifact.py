@@ -2673,6 +2673,13 @@ class PreviewArtifactGatewayContractTest(unittest.TestCase):
                 with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "unsafe container env"):
                     container["env"] = [entry for entry in expected if entry["name"] != missing]
                     self.validator.validate_service_consumers([document], "pr-42")
+            with self.subTest(missing="both JVM tuning variables and SPRING_FLYWAY_TABLE"), \
+                    self.assertRaisesRegex(ValueError, "unsafe container env"):
+                container["env"] = [
+                    entry for entry in expected
+                    if entry["name"] not in tuning | {"SPRING_FLYWAY_TABLE"}
+                ]
+                self.validator.validate_service_consumers([document], "pr-42")
 
     def test_gateway_rejects_unsafe_gameplay_mount(self):
         for option, value in (("readOnly", False), ("subPath", "tls.key")):

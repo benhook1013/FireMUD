@@ -218,7 +218,7 @@ jobs:
                     retry_epoch="$(date -u --date="$retry_after" +%s 2>/dev/null)" || break
                     now_epoch="$(date -u +%s)"
                     retry_wait=$((retry_epoch - now_epoch))
-                    (( retry_wait > 0 )) || break
+                    if (( retry_wait < 0 )); then retry_wait=0; fi
                   else
                     break
                   fi
@@ -469,30 +469,43 @@ jobs:
       - name: Detect PR smoke scopes
         id: smoke_scope
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          VERIFIED_BASE_SHA: ${{ steps.meta.outputs.base_sha }}
+          VERIFIED_MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
         with:
           script: |
             let runtimeSmokeRequired = true;
             let controllerSmokeRequired = true;
             if (context.eventName === "pull_request" || context.eventName === "repository_dispatch") {
               try {
-                const pullNumber = context.eventName === "pull_request"
-                  ? context.payload.pull_request.number
-                  : context.payload.client_payload.pr_number;
-                const changedFiles = await github.paginate(
-                  github.rest.pulls.listFiles,
-                  {
+                let changedFiles, expectedFileCount;
+                if (context.eventName === "repository_dispatch") {
+                  // A PR file-list read can observe a different head, even if
+                  // the PR returns to the verified head before the next check.
+                  const {VERIFIED_BASE_SHA: base, VERIFIED_MERGE_SHA: merge} = process.env;
+                  if (![base, merge].every(sha => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha))) {
+                    throw new Error("missing immutable refresh comparison");
+                  }
+                  const {data: comparison} = await github.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
                     ...context.repo,
-                    pull_number: pullNumber,
-                    per_page: 100,
-                  },
-                  (response) => response.data
-                );
-                const expectedFileCount = context.eventName === "pull_request"
-                  ? context.payload.pull_request.changed_files
-                  : (await github.rest.pulls.get({
-                    ...context.repo,
-                    pull_number: pullNumber,
-                  })).data.changed_files;
+                    basehead: `${base}...${merge}`,
+                    page: 1, per_page: 1,
+                    request: {signal: AbortSignal.timeout(10000)},
+                  });
+                  if (comparison?.base_commit?.sha !== base || comparison.merge_base_commit?.sha !== base ||
+                      comparison.status !== "ahead" || !Array.isArray(comparison.files) ||
+                      comparison.files.length >= 300) {
+                    throw new Error("incomplete immutable refresh file comparison");
+                  }
+                  changedFiles = comparison.files;
+                  expectedFileCount = changedFiles.length;
+                } else {
+                  const pull = context.payload.pull_request;
+                  changedFiles = await github.paginate(github.rest.pulls.listFiles, {
+                    ...context.repo, pull_number: pull.number, per_page: 100,
+                  }, response => response.data);
+                  expectedFileCount = pull.changed_files;
+                }
                 const validFileEntries = changedFiles.every((file) =>
                   file &&
                   typeof file.filename === "string" &&
@@ -1615,6 +1628,10 @@ jobs:
         uses: ./.github/actions/setup-python
         with:
           requirements: smoke
+
+      - name: Set up canonical GitHub CLI
+        if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        uses: ./.github/actions/setup-gh
 
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0

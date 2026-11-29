@@ -199,7 +199,11 @@ for required in (
     "let runtimeSmokeRequired = true;",
     "let controllerSmokeRequired = true;",
     "github.rest.pulls.listFiles",
-    "context.payload.pull_request.changed_files",
+    "const pull = context.payload.pull_request",
+    "expectedFileCount = pull.changed_files",
+    "VERIFIED_BASE_SHA",
+    "VERIFIED_MERGE_SHA",
+    "GET /repos/{owner}/{repo}/compare/{basehead}",
     "file.previous_filename",
     "services/hosted-environment-identity-controller/",
     "docker/base.Dockerfile",
@@ -249,22 +253,46 @@ controller_scope_script = smoke_scope_script[
 ]
 assert "services/hosted-environment-identity-controller/" in controller_scope_script
 
-def run_scope(changed_paths, *, changed_file_count=None):
+assert smoke_scope["env"] == {
+    "VERIFIED_BASE_SHA": "${{ steps.meta.outputs.base_sha }}",
+    "VERIFIED_MERGE_SHA": "${{ steps.meta.outputs.merge_sha }}",
+}
+
+def run_scope(changed_paths, *, changed_file_count=None,
+              event_name="pull_request", exact_comparison=True):
     node_source = """
 const scopeScript = %s;
 const changedFiles = %s;
 const apiCalls = [];
 const warnings = [];
 const outputs = {};
+const eventName = %s;
+const exactComparison = %s;
+const base = "a".repeat(40);
+const merge = "c".repeat(40);
+process.env.VERIFIED_BASE_SHA = base;
+process.env.VERIFIED_MERGE_SHA = merge;
 const github = {
-  paginate: async () => changedFiles,
+  paginate: async () => {
+    if (eventName !== "pull_request") throw new Error("dispatch read mutable PR files");
+    return changedFiles;
+  },
+  request: async (route, params) => {
+    apiCalls.push([route, params.basehead, params.page, params.per_page]);
+    return { data: {
+      base_commit: { sha: base },
+      merge_base_commit: { sha: exactComparison ? base : "d".repeat(40) },
+      status: "ahead",
+      files: changedFiles,
+    } };
+  },
   rest: {
     pulls: { listFiles: async () => undefined },
     repos: {},
   },
 };
 const context = {
-  eventName: "pull_request",
+  eventName,
   repo: { owner: "base-owner", repo: "base-repo" },
   payload: {
     repository: { full_name: "base-owner/base-repo" },
@@ -291,6 +319,8 @@ process.stdout.write(JSON.stringify({ outputs, warnings, apiCalls }));
 """ % (
         json.dumps(smoke_scope_script),
         json.dumps([{"filename": path} for path in changed_paths]),
+        json.dumps(event_name),
+        json.dumps(exact_comparison),
         json.dumps(
             len(changed_paths)
             if changed_file_count is None
@@ -321,6 +351,17 @@ assert incomplete_file_list["outputs"] == {
     "runtime_smoke_required": "true",
     "controller_smoke_required": "true",
 }
+
+dispatch_scope = run_scope([authority_path], changed_file_count=2,
+                           event_name="repository_dispatch")
+assert dispatch_scope["outputs"] == authority_change["outputs"]
+assert dispatch_scope["apiCalls"] == [
+    ["GET /repos/{owner}/{repo}/compare/{basehead}", f"{'a' * 40}...{'c' * 40}", 1, 1],
+]
+wrong_dispatch_scope = run_scope([authority_path], event_name="repository_dispatch",
+                                 exact_comparison=False)
+assert wrong_dispatch_scope["outputs"] == incomplete_file_list["outputs"]
+assert wrong_dispatch_scope["apiCalls"] == dispatch_scope["apiCalls"]
 
 assert run_scope(["services/account-service/src/Example.java"])["outputs"] == {
     "runtime_smoke_required": "true",
@@ -1730,10 +1771,13 @@ janitor_simple_prune_step = next(
 assert janitor_verify_step["id"] == "cluster-access"
 janitor_python_step = next(step for step in janitor_steps if step.get("id") == "canonical-python")
 assert janitor_python_step["uses"] == "./.github/actions/setup-python"
+assert janitor_python_step["with"] == {"requirements": "yaml"}
 assert janitor_steps.index(janitor_python_step) < janitor_steps.index(janitor_verify_step)
+assert janitor_requester_step["id"] == "requester-kubeconfig"
 assert janitor_simple_prune_step["if"] == (
     "${{ failure() && steps.cluster-access.outcome == 'success' "
-    "&& steps.canonical-python.outcome == 'success' && steps.certificate-identity.outcome == 'failure' }}"
+    "&& steps.canonical-python.outcome == 'success' && "
+    "(steps.certificate-identity.outcome == 'failure' || steps.requester-kubeconfig.outcome == 'failure') }}"
 )
 assert set(janitor_simple_prune_step["env"]) == {"KUBECONFIG", "GH_TOKEN", "DEFAULT_BRANCH"}
 assert janitor_simple_prune_step["env"]["KUBECONFIG"] == janitor_runtime_path_expression
@@ -2447,11 +2491,10 @@ assert deploy_failure["if"] == (
 assert_immutable_action_pin(deploy_failure, "actions/github-script")
 assert deploy_failure["env"] == {
     "PREVIEW_PROOF_UNKNOWN": (
-        "${{ needs.validate-target.outputs.proof_retry_namespace_uid != '' && "
-        "(steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || "
+        "${{ steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || "
         "steps.setup-deployment-gh.outcome == 'failure' || "
         "steps.setup-deployment-kubectl.outcome == 'failure' || "
-        "steps.write-deployment-kubeconfig.outcome == 'failure') }}"
+        "steps.write-deployment-kubeconfig.outcome == 'failure' }}"
     ),
     "SOURCE_RUN_ID": "${{ needs.validate-target.outputs.render_run_id }}",
     "SOURCE_RUN_ATTEMPT": "${{ needs.validate-target.outputs.render_run_attempt }}",
@@ -3072,7 +3115,12 @@ assert image_tag_validation in preview_derive_run
 assert "Invalid preview domain" in preview_derive_run
 assert preview_derive_run.count(
     'gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"'
-) == 1
+) == 2
+image_resolution = preview_derive_run.index('if ! IMAGE_TAG="$(bash ')
+retry_recheck = preview_derive_run.index('if [[ -n "$PROOF_RETRY_NONCE" ]]', image_resolution)
+retry_pr_read = preview_derive_run.index('gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"', retry_recheck)
+retry_obsolete = preview_derive_run.index("record_obsolete_retry open", retry_pr_read)
+assert image_resolution < retry_recheck < retry_pr_read < retry_obsolete
 assert "PULL_REQUEST_JSON=" in preview_derive_run
 assert ".head.sha" in preview_derive_run
 assert ".base.ref" in preview_derive_run
@@ -5717,7 +5765,8 @@ if [[ "$1" == api && "$2" == repos/example/FireMUD/actions/runs/77 ]]; then
     attempt="$(<"$TEST_SOURCE_ATTEMPT_FILE")"
   fi
   printf 'source-attempt-%s\n' "$attempt" >>"${TEST_APPLY_LOG:?}"
-  if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-first-attempt && $(<"${TEST_GH_COUNT:?}") == 3 ]]; then
+  if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-first-attempt && $(<"${TEST_GH_COUNT:?}") == 3 ]] ||
+    [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-trailing-attempt && $(<"${TEST_GH_COUNT:?}") == 4 ]]; then
     : >"${TEST_BASE_ADVANCED_MARKER:?}"
   fi
   jq -nc --argjson attempt "$attempt" \
@@ -5769,7 +5818,7 @@ repository_name=example/FireMUD
 base_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
 merge_sha="${TEST_EXPECTED_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}"
 case "${TEST_APPLY_SCENARIO:?}" in
-  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison|base-advanced-during-first-attempt)
+  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison|base-advanced-during-first-attempt|base-advanced-during-trailing-attempt)
     ;;
   stacked-eligible|stacked-label-removed|source-reran-during-final-eligibility)
     base_ref=feature/preview
@@ -5841,6 +5890,9 @@ if [[ "$1" == apply && "$2" == --server-side ]]; then
   [[ "$3" == --field-manager=trusted-hosted-preview ]]
   [[ "$4" == -n && "$5" == pr-42 && "$6" == -f ]]
   [[ "$7" == "${ARTIFACT_PATH:?}" ]]
+  if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-trailing-attempt ]]; then
+    [[ -f "${TEST_BASE_ADVANCED_MARKER:?}" ]]
+  fi
   printf 'apply\n' >>"${TEST_APPLY_LOG:?}"
   exit 0
 fi
@@ -5909,7 +5961,7 @@ run_apply_fixture() {
   status=$?
   set -e
 
-  if [[ "$scenario" == success || "$scenario" == stacked-eligible ]]; then
+  if [[ -z "$expected_error" ]]; then
     [[ "$status" -eq 0 ]]
     (
       cd "$ROOT_DIR"
@@ -5969,6 +6021,10 @@ run_apply_fixture source-reran-during-final-eligibility \
 run_apply_fixture base-advanced-during-first-attempt \
   "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4" \
   "Preview source binding changed"
+# The attempt check follows the final PR observation. A change during that
+# check lies after the accepted comparison cutoff even when the attempt holds.
+run_apply_fixture base-advanced-during-trailing-attempt \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 apply deployed-tuple"
 run_apply_fixture success \
   "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 apply deployed-tuple"
 run_apply_fixture stacked-eligible \
@@ -7056,17 +7112,19 @@ target_gh_log="$TEMP_DIR/target-gh.log"
     EVENT_NAME=workflow_run \
     EVENT_ACTION=completed \
     WORKFLOW_RUN_ID=42 \
+    WORKFLOW_RUN_ATTEMPT=1 \
     WORKFLOW_RUN_HEAD_SHA=cccccccccccccccccccccccccccccccccccccccc \
     EVENT_PR_NUMBER='' \
     EVENT_HEAD_SHA='' \
     INPUT_PR_NUMBER='' \
     INPUT_HEAD_SHA='' \
     INPUT_ACTION='' \
-    FAKE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+    FAKE_WORKFLOW_RUN_JSON='{"id":42,"status":"completed","run_attempt":1,"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
     SOURCE_GH_LOG="$target_gh_log" \
     GITHUB_OUTPUT="$TEMP_DIR/output" \
     bash "$TEMP_DIR/target.sh"
-)
+) >"$TEMP_DIR/target-no-association.log"
+grep -Fq 'Ignoring source run without a bound pull request association.' "$TEMP_DIR/target-no-association.log"
 test "$(cat "$TEMP_DIR/output")" = $'action=none\nretire_identity=false\ncleanup_state=none'
 test "$(cat "$target_gh_log")" = 'api repos/example/FireMUD/actions/runs/42'
 

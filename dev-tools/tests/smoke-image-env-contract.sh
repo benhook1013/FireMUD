@@ -203,8 +203,19 @@ docker() {
             return 96
           }
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.docker-config-json"
-          command docker compose "${compose_options[@]}" "$@"
-          return $?
+          local model_file="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.rendered.json"
+          local restarted_file="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.reloaded.json"
+          command docker compose "${compose_options[@]}" "$@" >"$model_file" || return $?
+          command docker compose --project-directory "$compose_root" -f "$model_file" \
+            config --format json >"$restarted_file" || return $?
+          jq -es --arg gateway "$SMOKE_IMAGE_REF_SPRING_CLOUD_GATEWAY" \
+            --arg root "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" '
+              .[0].services.gateway as $rendered | .[1].services.gateway as $reloaded |
+              $reloaded.image == $gateway and ($reloaded.volumes == $rendered.volumes) and
+              any($reloaded.volumes[]; .type == "bind" and (.source | startswith($root + "/")))
+            ' "$model_file" "$restarted_file" >/dev/null || return $?
+          cat "$model_file"
+          return 0
         fi
         if [[ "$operation" == config && ( $# -eq 1 || ( $# -eq 3 && "$2" == --format && "$3" == json ) ) ]]; then
           if [[ "${SMOKE_TEST_ASSERT_TAG_ONLY:-false}" == true ]]; then

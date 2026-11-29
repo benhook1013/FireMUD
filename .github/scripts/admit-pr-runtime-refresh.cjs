@@ -408,6 +408,13 @@ module.exports = async function admitPrRuntimeRefresh({
             for (const status of activeStatuses) {
               await collectInventory(event, status, undefined, eventRuns);
             }
+            // A producer can move across two status filters between their reads.
+            // Confirm an empty split scan once before falling back to refresh.
+            if (eventRuns.length === 0) {
+              for (const status of activeStatuses) {
+                await collectInventory(event, status, undefined, eventRuns);
+              }
+            }
           }
         } catch {
           core.warning('Runtime active-run inventory was incomplete or ambiguous; checking the independent producer route.');

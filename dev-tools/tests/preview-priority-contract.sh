@@ -271,7 +271,7 @@ if [[ "$1" == get && "$2" == namespace && "$3" == pr-901 &&
   if [[ "$count" -gt "$snapshot_uid_switch_after" && -v FAKE_PR_901_RECHECK_NAMESPACE_UID ]]; then
     snapshot_uid="$FAKE_PR_901_RECHECK_NAMESPACE_UID"
   fi
-  snapshot_resource_version=rv-901
+  snapshot_resource_version="${FAKE_PR_901_SNAPSHOT_RESOURCE_VERSION:-rv-901}"
   if [[ ( "${FAKE_RETRY_RUNTIME_CHANGE_BEFORE_SEND:-false}" == true && "$count" -gt 2 ) ||
     ( "${FAKE_RETRY_RUNTIME_CHANGE_AFTER_START:-false}" == true && "$count" -gt 3 ) ||
     ( "${FAKE_RETRY_RUNTIME_CHANGE_AFTER_POST:-false}" == true && -f "$FAKE_DISPATCH_LOG" ) ]]; then
@@ -435,7 +435,7 @@ if [[ "$1" == delete && "$2" == --raw && "$4" == -f && "$5" == - ]]; then
   delete_resource_version="$(jq -r '.preconditions.resourceVersion // ""' <<<"$delete_options")"
   if [[ "${3##*/}" == pr-* ]]; then
     snapshot_delete_version="${FAKE_RUNTIME_NAMESPACE_RESOURCE_VERSION-rv-initial}"
-    if [[ "${3##*/}" == pr-901 ]]; then snapshot_delete_version=rv-901; fi
+    if [[ "${3##*/}" == pr-901 ]]; then snapshot_delete_version="${FAKE_PR_901_SNAPSHOT_RESOURCE_VERSION:-rv-901}"; fi
     expected_delete_version="${FAKE_RUNTIME_DELETE_CURRENT_VERSION:-$snapshot_delete_version}"
     if [[ -z "$delete_resource_version" || "$delete_resource_version" != "$expected_delete_version" ]]; then
       exit 1
@@ -834,6 +834,9 @@ fi
 if [[ "$1" == api && "$resource" == 'repos/example/FireMUD/actions/runs/5255' ]]; then
   if [[ "${FAKE_CONSUMER_RERUN_DURING_FINAL_SOURCE_READ:-false}" == true && -e "$FAKE_FINAL_CONSUMER_READ_MARKER" ]]; then
     : >"$FAKE_CONSUMER_RERAN_MARKER"
+  fi
+  if [[ "${FAKE_SOURCE_READ_FAIL_ON_SOURCE_RECHECK:-false}" == true && -e "$FAKE_FINAL_CONSUMER_READ_MARKER" ]]; then
+    exit 1
   fi
   if [[ "${FAKE_SOURCE_RERUN_VISIBLE_ON_SOURCE_RECHECK:-false}" == true && -e "$FAKE_FINAL_CONSUMER_READ_MARKER" ]]; then
     : >"$FAKE_SOURCE_RERAN_MARKER"
@@ -1379,8 +1382,12 @@ cat > "$TEMP_DIR/revalidate-source-parent-advance" <<'EOF'
 set -euo pipefail
 if [[ "${1:-}" == --run-attempt ]]; then
   [[ "$#" -eq 4 && "$2" == 42 && "$3" == 1 ]] || exit 1
-  if [[ "$4" == 'immediately before victim deletion' ]]; then
+  if [[ "$4" == 'immediately before victim deletion' && "${FAKE_SOURCE_RERAN_ON_RECLAIM:-false}" == true ]]; then
     echo "preview render attempt changed while the reclaiming comment was published" >&2
+    exit 1
+  fi
+  if [[ "${FAKE_SOURCE_RERAN_AFTER_VICTIM_READ:-false}" == true && -s "$FAKE_NAMESPACE_JSON_CALLS" ]]; then
+    echo "preview render attempt changed after the victim Namespace read" >&2
     exit 1
   fi
   exit 0
@@ -1936,14 +1943,26 @@ run_proof_retry_contract() (
   test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
   if grep -Fq 'proof_retry_nonce' "$FAKE_DISPATCH_LOG"; then exit 1; fi
 
-  reset_case
-  seed_staged_holder RESERVED
-  predecessor="$(jq -c '.data["pr-901"] | fromjson | .predecessor' "$FAKE_RETRY_HOLDER")"
-  holder_before="$(<"$FAKE_RETRY_HOLDER")"
-  FAKE_PR_901_SNAPSHOT_HEAD="$other_base" fixture_reconcile >"$case_output" 2>&1
-  test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
-  test ! -e "$FAKE_RETRY_PATCH_LOG"
-  test ! -e "$FAKE_DISPATCH_LOG"
+  # A different deployed tuple on the same UID supersedes only an unsent
+  # reservation. An ordinary repair carries forward the original predecessor.
+  local deployed_drift_phase
+  for deployed_drift_phase in RESERVED SEND_STARTED; do
+    reset_case
+    seed_staged_holder "$deployed_drift_phase"
+    holder_before="$(<"$FAKE_RETRY_HOLDER")"
+    predecessor="$(jq -c '.data["pr-901"] | fromjson | .predecessor' <<<"$holder_before")"
+    FAKE_PR_901_SNAPSHOT_HEAD="$other_base" fixture_reconcile >"$case_output" 2>&1
+    if [[ "$deployed_drift_phase" == RESERVED ]]; then
+      jq -se --argjson prior "$predecessor" 'length == 1 and .[0][0].value == "uid-holder"
+        and .[0][1].value == "1" and (.[0][2].value | fromjson) == $prior' "$FAKE_RETRY_PATCH_LOG" >/dev/null
+      test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+      if grep -Eq 'proof_retry_(nonce|namespace_uid)' "$FAKE_DISPATCH_LOG"; then exit 1; fi
+    else
+      test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
+      test ! -e "$FAKE_RETRY_PATCH_LOG"
+      test ! -e "$FAKE_DISPATCH_LOG"
+    fi
+  done
 
   reset_case
   seed_staged_holder RESERVED
@@ -2314,6 +2333,27 @@ run_proof_retry_contract() (
   test ! -e "$FAKE_RETRY_PATCH_LOG"
   test ! -e "$FAKE_DISPATCH_LOG"
 
+  local proof_aligned
+  for proof_aligned in true false; do
+    reset_case
+    seed_staged_holder
+    holder_before="$(<"$FAKE_RETRY_HOLDER")"
+    if FAKE_PR_901_PROOF_COMPLETE="$proof_aligned" FAKE_PREVIEW_DISPATCH_JOBS_JSON="$rendered_jobs" \
+      FAKE_PREVIEW_DISPATCH_LATEST_JSON="$source_latest" FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$source_inventory" \
+      FAKE_TRUSTED_CONSUMER_LATEST_JSON="$consumer" FAKE_TRUSTED_CONSUMER_JOBS_JSON="$consumer_jobs" \
+      FAKE_RETRY_TERMINAL_CONSUMER="$(jq -c '[{total_count:1,workflow_runs:[.]}]' <<<"$consumer")" \
+      FAKE_RETRY_RENDER_RECEIPT="$receipt" FAKE_SOURCE_READ_FAIL_ON_SOURCE_RECHECK=true \
+      fixture_reconcile >"$case_output" 2>&1; then
+      echo "Failed terminal source lookup did not fail the reconcile" >&2
+      exit 1
+    fi
+    test -e "$FAKE_FINAL_CONSUMER_READ_MARKER"
+    grep -Fq 'did not complete' "$case_output"
+    test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
+    test ! -e "$FAKE_RETRY_PATCH_LOG"
+    test ! -e "$FAKE_DISPATCH_LOG"
+  done
+
   # A complete split inventory can identify one exact consumer even when
   # unrelated runs bring the unpartitioned creation window to GitHub's cap.
   reset_case
@@ -2479,7 +2519,8 @@ run_proof_retry_contract() (
   test ! -e "$FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER"
   # Only the second request can make the Namespace disappear in this fixture.
   rm -f "$FAKE_RUNTIME_DELETE_UID_LOG"
-  FAKE_LEGACY_RETRY_JSON="$legacy" FAKE_RETRY_RUNTIME_DELETED_AFTER_REQUEST=true \
+  FAKE_PR_901_SNAPSHOT_RESOURCE_VERSION=rv-higher-legacy FAKE_RUNTIME_DELETE_CURRENT_VERSION=rv-higher-legacy \
+    FAKE_LEGACY_RETRY_JSON="$legacy" FAKE_RETRY_RUNTIME_DELETED_AFTER_REQUEST=true \
     FAKE_RUNTIME_NAMESPACE_UID=uid-pr-901 bash "$DELETE_HOSTED_NAMESPACE" pr-901 pr-901 >"$case_output"
   assert_retry_count 3
   test -e "$FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER"
@@ -3393,6 +3434,19 @@ if PREVIEW_REVALIDATE_SOURCE_BINDING_SCRIPT="$TEMP_DIR/revalidate-source-parent-
   exit 1
 fi
 grep -Fq 'preview render attempt changed while the reclaiming comment was published' "$TEMP_DIR/reclaim-stale-attempt.log"
+test ! -e "$FAKE_DELETE_LOG"
+grep -qx '101 900 reclaiming' "$FAKE_PUBLISH_LOG"
+grep -qx '101 900 retained' "$FAKE_PUBLISH_LOG"
+
+reset_case
+if PREVIEW_REVALIDATE_SOURCE_BINDING_SCRIPT="$TEMP_DIR/revalidate-source-parent-advance" \
+  FAKE_SOURCE_RERAN_ON_RECLAIM=deferred FAKE_SOURCE_RERAN_AFTER_VICTIM_READ=true \
+  bash "$ALLOCATOR" pr-900 2 900 "$FAKE_TARGET_HEAD" \
+  "$FAKE_TARGET_BASE_SHA" "$FAKE_TARGET_MERGE_SHA" 42 1 >"$TEMP_DIR/reclaim-victim-read-attempt.log" 2>&1; then
+  echo "Reclaim proceeded after the source attempt changed during the victim checks" >&2
+  exit 1
+fi
+grep -Fq 'preview render attempt changed after the victim Namespace read' "$TEMP_DIR/reclaim-victim-read-attempt.log"
 test ! -e "$FAKE_DELETE_LOG"
 grep -qx '101 900 reclaiming' "$FAKE_PUBLISH_LOG"
 grep -qx '101 900 retained' "$FAKE_PUBLISH_LOG"
@@ -5968,6 +6022,9 @@ assert janitor_concurrency["cancel-in-progress"] is False
 assert janitor["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "read"}
 assert janitor_job["timeout-minutes"] == 60
 janitor_steps = janitor_job["steps"]
+canonical_python = next(step for step in janitor_steps if step.get("id") == "canonical-python")
+assert canonical_python["uses"] == "./.github/actions/setup-python"
+assert canonical_python["with"]["requirements"] == "yaml"
 requester_check = next(
     step for step in janitor_steps if step.get("id") == "requester-credentials"
 )
@@ -5979,6 +6036,7 @@ assert "available=true" in requester_check["run"]
 requester_write = next(
     step for step in janitor_steps if step.get("name") == "Write hosted identity requester kubeconfig"
 )
+assert requester_write["id"] == "requester-kubeconfig"
 assert requester_write["if"] == (
     "${{ steps.certificate-identity.outputs.mode == 'hosted-controller' && "
     "steps.requester-credentials.outputs.available == 'true' }}"
@@ -5992,6 +6050,13 @@ assert prune_step["env"]["DEFAULT_BRANCH"] == "${{ github.event.repository.defau
 assert "--retire-terminal-identities" in prune_run
 assert "prune-stale-preview-namespaces.sh --apply" in prune_run
 assert "HOSTED_IDENTITY_REQUESTER_CREDENTIALS_AVAILABLE\" == true" in prune_run
+fallback_prune = next(
+    step for step in janitor_steps if step.get("name") == "Prune stale preview namespaces without certificate tooling"
+)
+assert "steps.requester-kubeconfig.outcome == 'failure'" in fallback_prune["if"]
+assert "steps.cluster-access.outcome == 'success'" in fallback_prune["if"]
+assert "--retire-proof-retries" in fallback_prune["run"]
+assert "--retire-terminal-identities" not in fallback_prune["run"]
 
 
 def logical_commands(run):

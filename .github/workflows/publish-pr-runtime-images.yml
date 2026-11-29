@@ -71,9 +71,24 @@ jobs:
               }
             }
             const repository = `${context.repo.owner}/${context.repo.repo}`;
-            const { data: workflow } = await github.rest.actions.getWorkflow({
+            const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
+            const deadline = Date.now() + (expiryArtifactId ? 15000 : 120000);
+            const missingSourceSuccess = "publication source did not reach a real terminal success within the bounded wait";
+            const remainingTime = deadlineError => {
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) throw new Error(deadlineError);
+              return remaining;
+            };
+            const expiryReadOptions = (options, deadlineError = "publication expiry proof exceeded its bounded deadline") =>
+              ({...options, request: {signal: AbortSignal.timeout(remainingTime(deadlineError))}});
+            const missingPlayEvidence = "Exact runtime attempt PLAY exception step evidence is unavailable within the bounded wait.";
+            const missingArtifactEvidence = "Exact runtime attempt artifact is unavailable within the bounded publication wait.";
+            let waitError = missingSourceSuccess;
+            const sourceWaitError = () => waitError;
+            const sourceReadOptions = options => expiryReadOptions(options, sourceWaitError());
+            const { data: workflow } = await github.rest.actions.getWorkflow(sourceReadOptions({
               ...context.repo, workflow_id: "runtime-images.yml",
-            });
+            }));
             if (!Number.isSafeInteger(workflow.id) || workflow.id <= 0 ||
                 workflow.name !== "Build Runtime Images" || workflow.path !== ".github/workflows/runtime-images.yml") {
               throw new Error("runtime source workflow identity is not trusted");
@@ -90,21 +105,6 @@ jobs:
               return ref.split("/").every(part => part && part !== "." && part !== ".." &&
                 !part.startsWith(".") && !part.endsWith(".lock"));
             }
-            const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
-            const deadline = Date.now() + (expiryArtifactId ? 15000 : 120000);
-            const missingSourceSuccess = "publication source did not reach a real terminal success within the bounded wait";
-            const remainingTime = deadlineError => {
-              const remaining = deadline - Date.now();
-              if (remaining <= 0) throw new Error(deadlineError);
-              return remaining;
-            };
-            const expiryReadOptions = (options, deadlineError = "publication expiry proof exceeded its bounded deadline") =>
-              ({...options, request: {signal: AbortSignal.timeout(remainingTime(deadlineError))}});
-            const missingPlayEvidence = "Exact runtime attempt PLAY exception step evidence is unavailable within the bounded wait.";
-            const missingArtifactEvidence = "Exact runtime attempt artifact is unavailable within the bounded publication wait.";
-            let waitError = missingSourceSuccess;
-            const sourceWaitError = () => waitError;
-            const sourceReadOptions = options => expiryReadOptions(options, sourceWaitError());
             const timestamp = value => {
               const match = typeof value === "string" &&
                 /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
@@ -675,6 +675,7 @@ jobs:
           python3 "$RUNNER_TEMP/pr-runtime-validation.py"
 
       - name: Summarize trusted publication source
+        continue-on-error: true
         env:
           SOURCE_RUN_ID: ${{ fromJSON(needs.source.outputs.source).id }}
           SOURCE_RUN_ATTEMPT: ${{ fromJSON(needs.source.outputs.source).run_attempt }}

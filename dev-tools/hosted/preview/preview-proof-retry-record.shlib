@@ -267,7 +267,11 @@ retire_merged_preview_retry_entries() {
   while IFS= read -r namespace; do
     [[ -n "$namespace" ]] || continue
     last="$namespace"
-    old_row="$(preview_retry_entry "$initial" "$namespace")" || continue
+    if ! old_row="$(preview_retry_entry "$initial" "$namespace")"; then
+      echo "Unable to inspect preview proof-retry row ${namespace}; keeping its row." >&2
+      retirement_failed=true
+      continue
+    fi
     [[ "$old_row" != null ]] || continue
     phase="$(jq -r '.phase // empty' <<<"$old_row")" || continue
     [[ "$phase" != SEND_STARTED || -n "$verify_terminal" ]] || continue
@@ -304,7 +308,11 @@ retire_merged_preview_retry_entries() {
     fi
     holder="$(read_preview_retry_holder)" || return 1
     jq -e --arg uid "$holder_uid" '.metadata.uid == $uid' <<<"$holder" >/dev/null || return 1
-    row="$(preview_retry_entry "$holder" "$namespace")" || continue
+    if ! row="$(preview_retry_entry "$holder" "$namespace")"; then
+      echo "Unable to recheck preview proof-retry row ${namespace}; keeping its row." >&2
+      retirement_failed=true
+      continue
+    fi
     [[ "$row" == "$old_row" ]] || continue
     # Retirement needs an absence observation after the fresh holder and row
     # comparison for both reservation phases. A RESERVED row can be reclaimed

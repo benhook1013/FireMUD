@@ -732,7 +732,7 @@ def effective_group(group, action, base_ref, workflow_name="Required Gate", *, p
         body = translate_actions(match[1].strip(), values)
         tree = ast.parse(body, mode="eval")
         return actions_scalar_text(evaluate_selector(tree.body))
-    return re.sub(r"\$\{\{(.*?)\}\}", render, group)
+    return re.sub(r"\$\{\{(.*?)\}\}", render, group, flags=re.DOTALL)
 
 
 assert effective_group("${{ 'null' == 'None' && 'failed' || 'ok' }}", None, None) == "ok"
@@ -743,6 +743,7 @@ assert effective_group("${{ true && 'a||b' == 'a or b' }}", None, None) == "fals
 
 assert effective_group("${{ format('gate{0}{1}{2}', null, true, false) }}", None, None) == "gatetruefalse"
 assert effective_group("${{ null }}-${{ true }}-${{ false }}", None, None) == "-true-false"
+assert effective_group("${{\n  github.run_id }}-required", None, None, run_id="456") == "456-required"
 
 
 def concurrency_group_collisions(rendered_groups):
@@ -922,6 +923,8 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
             raise SystemExit(f"{workflow} {gate_name} must enforce failure on push")
     if workflow == "ci.yml":
         step = result_steps[0]
+        if step["env"].get("HELM_TRANSACTION_PROOF") != "${{ needs.helm-transaction-proof.result }}":
+            raise SystemExit("Validation enforcement must use the Helm transaction proof result")
         successful_results = {name: "success" for name, binding in step["env"].items()
                               if binding.endswith(".result }}")}
         validation_inputs = dict.fromkeys((
@@ -930,16 +933,20 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
             "ACCOUNT_MODULE_AFFECTED", "GAME_SESSION_MODULE_AFFECTED", "WORLD_MODULE_AFFECTED",
         ), "true")
         validation_inputs["LIGHTWEIGHT_ONLY"] = "false"
-        for changes in ("success", "failure"):
+        for changes, helm_proof, diagnostic in (
+            ("success", "success", None),
+            ("failure", "success", "Change detection did not succeed: failure"),
+            ("success", "failure", "Helm Transaction Proof => failure"),
+        ):
             outcome = subprocess.run(["bash", "-e", "-c", step["run"]], check=False, capture_output=True,
                                      env={**os.environ, **successful_results, **validation_inputs,
-                                          "CHANGES_RESULT": changes}, text=True)
-            if changes == "success" and outcome.returncode != 0:
+                                          "CHANGES_RESULT": changes, "HELM_TRANSACTION_PROOF": helm_proof}, text=True)
+            if diagnostic is None and outcome.returncode != 0:
                 raise SystemExit(f"Validation enforcement rejected successful dependencies: {outcome.stderr}")
-            if changes == "failure" and (
-                outcome.returncode != 1 or "Change detection did not succeed: failure" not in outcome.stderr
+            if diagnostic is not None and (
+                outcome.returncode != 1 or diagnostic not in outcome.stdout + outcome.stderr
             ):
-                raise SystemExit("Validation enforcement did not fail for failed change detection")
+                raise SystemExit(f"Validation enforcement did not fail for {diagnostic}")
     if workflow == "codeql.yml":
         detector_condition = data["jobs"]["changes"].get("if", "")
         for action, base_ref in (("edited", retarget_change), ("opened", None), ("synchronize", None), ("reopened", None)):
@@ -1228,16 +1235,21 @@ PY
 
 node - "$smoke_clock_fixture" <<'NODE'
 const assert = require("node:assert/strict");
-const script = require("node:fs").readFileSync(process.argv[2], "utf8");
-const head = "a".repeat(40), base = "b".repeat(40), merge = "c".repeat(40);
+const fs = require("node:fs");
+const script = fs.readFileSync(process.argv[2], "utf8");
+const definition = fs.readFileSync(process.argv[2] + ".producer");
+const head = "a".repeat(40), base = "b".repeat(40), merge = "c".repeat(40), defaultSha = "d".repeat(40);
 const title = `Build Runtime Images secure-pr-artifact pr-42 base-${base} head-${head} merge-${merge} mode-required`;
+const tagForBaseRef = ref => `firemud-runtime-refresh-intent/v1/pr-42/${merge}/` +
+  require("node:crypto").createHash("sha256").update(ref).digest("hex") + "/g1";
+const exactClaimSha = "8".repeat(40), otherClaimSha = "9".repeat(40);
 // The mock inventory comes from the real workflow's declared jobs, so the
 // executed tracker must accept the canonical inventory and refuse partial ones.
 const cancellationInventory = JSON.parse(require("node:fs").readFileSync(
   process.argv[2] + ".cancelled-job-names.json", "utf8"));
 assert.equal(new Set(cancellationInventory).size, cancellationInventory.length);
 const context = { repo: { owner: "example", repo: "firemud" }, sha: merge,
-  payload: { pull_request: { number: 42, head: { sha: head, repo: {full_name: "example/firemud"}},
+  payload: { repository: {default_branch: "develop"}, pull_request: { number: 42, head: { sha: head, repo: {full_name: "example/firemud"}},
     base: { ref: "develop", sha: base }, created_at: "2026-09-01T00:00:00Z" } } };
 const execute = new Function("github", "context", "core", "Date", "setTimeout", "require", `return (async () => {\n${script}\n})()`);
 async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
@@ -1252,6 +1264,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   let refreshAttempt = 1;
   let replacementMissingAtDeadline = false;
   let replacementVisibleAfterComparison = false;
+  const nativeFailureRerun = selectionCase === "native-failure-rerun";
+  let nativeAttempt = 1;
+  const failedCancellationReplacement = ["cancelled-replacement-stable-failure", "cancelled-replacement-native-rerun"]
+    .includes(selectionCase);
+  let failedReplacementListed = false;
+  let nativeRerunDuringComparison = false;
   const terminalRefresh = selectionCase.startsWith("retarget-refresh-failure-");
   const baseMoved = () => movedDuringLookup ||
     (["cancelled-live-tuple-moves", "cancelled-first-live-tuple-moved"].includes(selectionCase) && now - start >= 4 * 60 * 1000);
@@ -1269,6 +1287,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     status: "completed", conclusion: "cancelled", path: ".github/workflows/runtime-images.yml",
     repository: {full_name: "example/firemud"}, head_repository: {full_name: "example/firemud"},
     head_sha: head, display_title: title});
+  const refreshSource = (id, attempt = 1) => ({...cancelledSource(id),
+    event: "repository_dispatch", head_branch: "develop", head_sha: defaultSha,
+    run_attempt: attempt, conclusion: "success", created_at: `2026-09-01T00:0${id === 46 ? 9 : 8}:00Z`,
+  });
   const cancellationJobs = runId => {
     if (selectionCase === "cancelled-empty-inventory") return [];
     const outgoing = selectionCase.startsWith("cancelled-outgoing-");
@@ -1288,16 +1310,31 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       getCommit: async ({ref}) => ({ data: { sha: ref, parents: [{ sha: ref === movedMerge ? movedBase : base }, { sha: head }] } }),
       getContent: async ({path, ref}) => {
         assert.equal(path, ".github/workflows/runtime-images.yml");
+        if (ref === defaultSha) return {data: {type: "file", path, encoding: "base64",
+          size: definition.length, content: definition.toString("base64")}};
         assert.equal(ref, merge);
         return {data: {type: "file", path, encoding: "base64", size: 7, content: Buffer.from("fixture").toString("base64")}};
       },
     },
     git: { getRef: async ({ref}) => {
+      if (ref.startsWith("tags/")) {
+        assert.equal(ref, `tags/${tagForBaseRef("develop")}`);
+        return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: exactClaimSha}}};
+      }
       assert.equal(ref, "heads/develop");
       if (baseUnavailable()) return {data: {object: null}};
       if (replacementMissingAtDeadline) replacementVisibleAfterComparison = true;
       if (refreshFailureSelected && selectionCase === "retarget-refresh-failure-rerun") refreshAttempt = 2;
+      if (failedReplacementListed && selectionCase === "cancelled-replacement-native-rerun") {
+        nativeRerunDuringComparison = true;
+      }
       return {data: {object: {sha: baseMoved() ? movedBase : base}}};
+    }, getTag: async ({tag_sha}) => {
+      assert.equal(tag_sha, exactClaimSha);
+      return {data: {sha: tag_sha, tag: tagForBaseRef("develop"), object: {type: "commit", sha: defaultSha},
+        tagger: {name: "FireMUD Runtime Refresh", email: "runtime-refresh@firemud.dev", date: "2026-09-01T00:04:00Z"},
+        message: JSON.stringify({pr_number: "42", base_ref: "develop", base_sha: base, head_sha: head, merge_sha: merge,
+          generation: "1", witness_sha256: "7".repeat(64), owner_revision: defaultSha}) + "\n"}};
     } },
     actions: { listWorkflowRuns: listRuns, listJobsForWorkflowRun: listJobs,
       getWorkflow: async () => ({data: {id: 7, path: ".github/workflows/runtime-images.yml", name: "Build Runtime Images"}}),
@@ -1314,20 +1351,46 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
           return {data: {id: run_id, run_attempt: refreshAttempt, status: "completed",
             conclusion: refreshAttempt === 1 ? "failure" : "success"}};
         }
-        return {data: {id: run_id, run_attempt: selectionCase === "cancelled-changed-attempt" ? 2 : 1,
-          status: "completed", conclusion: cancelledReads.has(run_id) ? "cancelled" : "success"}};
+        if (failedCancellationReplacement) {
+          if (run_id === 44) return {data: {...refreshSource(44), conclusion: "failure"}};
+          if (nativeRerunDuringComparison) {
+            if (nativeAttempt === 1) {
+              nativeAttempt = 2;
+              return {data: {id: run_id, run_attempt: 2, status: "queued", conclusion: null}};
+            }
+            return {data: {id: run_id, run_attempt: 2, status: "completed", conclusion: "success"}};
+          }
+        }
+        if (nativeFailureRerun && nativeAttempt === 1) {
+          nativeAttempt = 2;
+          return {data: {id: run_id, run_attempt: nativeAttempt, status: "queued", conclusion: null}};
+        }
+        return {data: {id: run_id, run_attempt: selectionCase === "cancelled-changed-attempt" ? 2 : nativeAttempt,
+          status: "completed", conclusion: cancelledReads.has(run_id) ? "cancelled" :
+            !nativeFailureRerun && outcome === "failure" ? "failure" : "success"}};
       } },
   }, request: async (route, input) => {
     assert.equal(route, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}");
+    if (selectionCase.startsWith("retarget-") && [44, 46].includes(input.run_id)) {
+      return {data: refreshSource(input.run_id, input.attempt_number)};
+    }
     assert.equal(input.attempt_number, 1);
     cancelledReads.add(input.run_id);
     return {data: cancelledSource(input.run_id)};
   }, paginate: async (method, input) => {
-    assert.equal(input.attempt_number, terminalRefresh ? refreshAttempt : 1);
+    assert.equal(input.attempt_number, terminalRefresh ? refreshAttempt : nativeAttempt);
     exactJobInventoriesRead.push([input.run_id, input.attempt_number]);
-    if (!cancelledReads.has(input.run_id)) {
-      return [{ id: input.run_id + 100, run_id: input.run_id, name: "PR Full-Stack Smoke", status: "completed", conclusion: "success",
-        steps: [{ name: "Run credential-free full-stack smoke", status: "completed", conclusion: "success" }] }];
+    if (!cancelledReads.has(input.run_id) || (failedCancellationReplacement && input.attempt_number === 2)) {
+      const producer = { id: input.run_id + 100, run_id: input.run_id, name: "PR Full-Stack Smoke", status: "completed", conclusion: "success",
+        steps: [{ name: "Run credential-free full-stack smoke", status: "completed", conclusion: "success" }] };
+      if (!selectionCase.startsWith("retarget-") || ![44, 46].includes(input.run_id)) return [producer];
+      const tagSha = input.run_id === 44 ? exactClaimSha : otherClaimSha;
+      return [producer, {id: input.run_id + 200, name: "Derive Runtime Image Metadata",
+        run_id: input.run_id, run_attempt: input.attempt_number, head_sha: defaultSha,
+        status: "completed", conclusion: "success", steps: [{
+          name: `Runtime refresh claim generation 1 attempt ${input.attempt_number} tag ${tagSha}`,
+          status: "completed", conclusion: "success",
+        }]}];
     }
     assert.equal(method, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs");
     return cancellationJobs(input.run_id);
@@ -1338,11 +1401,15 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     if (input.event === "repository_dispatch") {
       const elapsedMinutes = (now - start) / 60_000;
       replacementSearchMinutes.push(elapsedMinutes);
-      const replacement = {...cancelledSource(44), event: "repository_dispatch",
-        status: "completed", conclusion: "success", created_at: "2026-09-01T00:08:00Z"};
+      const replacement = refreshSource(44);
       if (selectionCase === "cancelled-replacement-visible-during-final-comparison") {
         if (elapsedMinutes >= 5) replacementMissingAtDeadline = true;
         yield {data: replacementVisibleAfterComparison ? [replacement] : []};
+        return;
+      }
+      if (failedCancellationReplacement) {
+        failedReplacementListed = true;
+        yield {data: [{...replacement, conclusion: "failure"}]};
         return;
       }
       if (terminalRefresh) {
@@ -1356,7 +1423,13 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       }
       if (["retarget-no-native-ref", "retarget-no-event-merge"].includes(selectionCase)) {
         const previous = {...replacement, id: 49, created_at: "2026-09-01T00:01:00Z"};
-        yield {data: [previous, replacement]};
+        const sameSecond = selectionCase === "retarget-no-native-ref";
+        const createdAt = run => sameSecond ? {...run, created_at: "2026-09-01T00:03:00Z"} : run;
+        yield {data: [previous, createdAt(refreshSource(46)), createdAt(replacement)]};
+        return;
+      }
+      if (selectionCase === "retarget-unbound-refresh") {
+        yield {data: [{...refreshSource(46), created_at: "2026-09-01T00:03:00Z"}]};
         return;
       }
       if (selectionCase === "cancelled-failed-replacement-after-base-move") {
@@ -1384,6 +1457,15 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       event: "pull_request", head_sha: head, display_title: title, created_at: createdAt,
       pull_requests: [{number: 42, head: {sha: head}}], status, conclusion});
     const active = makeRun(42, "2026-09-01T00:00:00Z", complete ? "completed" : "in_progress", complete ? outcome : null);
+    if (failedCancellationReplacement && nativeAttempt === 2) {
+      yield {data: [{...active, run_attempt: 2, conclusion: "success"}]};
+      return;
+    }
+    if (nativeFailureRerun) {
+      yield {data: [{...active, run_attempt: nativeAttempt,
+        conclusion: nativeAttempt === 1 ? "failure" : "success"}]};
+      return;
+    }
     if (selectionCase === "retarget-same-sha") {
       active.pull_requests[0].base = {ref: "develop", sha: base};
       const oldRef = makeRun(43, "2026-09-01T00:00:01Z", "completed", "failure");
@@ -1433,7 +1515,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       complete ? "completed" : "in_progress", complete ? outcome : null)] };
   };
   const core = { info: () => {}, warning: () => {}, setFailed: message => failures.push(message) };
-  const clock = { now: () => now, parse: Date.parse };
+  const clock = class extends Date { static now() { return now; } };
   const sleep = (callback, duration) => { now += duration; queueMicrotask(callback); };
   const event = selectionCase.startsWith("retarget-")
     ? {...context, sha: selectionCase === "retarget-no-event-merge" ? null : context.sha,
@@ -1464,7 +1546,13 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     assert.deepEqual(refresh.failures, [], "exact trusted refresh may qualify after the retarget");
     assert(refresh.latestRunsRead.includes(44) && !refresh.latestRunsRead.includes(42) &&
       !refresh.latestRunsRead.includes(49), "do not use a missing-ref native attempt or a refresh from before the retarget");
+    assert(refresh.exactJobInventoriesRead.some(([run]) => run === 46) && !refresh.latestRunsRead.includes(46),
+      "a newer refresh claiming the other base ref must be checked and must not hide proved current-ref smoke");
   }
+  const unboundRefresh = await scenario("success", 0, "retarget-unbound-refresh");
+  assert.match(unboundRefresh.failures[0], /Timed out waiting for the exact/);
+  assert(unboundRefresh.exactJobInventoriesRead.some(([run]) => run === 46));
+  assert(!unboundRefresh.latestRunsRead.includes(46));
   for (const suffix of ["old-ref", "unattributed"]) {
     const result = await scenario("success", 0, `retarget-refresh-failure-${suffix}`);
     assert.match(result.failures[0], /Timed out waiting for the exact/);
@@ -1495,6 +1583,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.equal(failed.failures.length, 1);
   assert.match(failed.failures[0], /did not complete successfully/);
   assert.equal(failed.minutes, 30, "terminal failure must stop polling promptly");
+  assert.deepEqual(failed.latestRunsRead, [42], "terminal native failure must be rechecked");
+  const nativeRerun = await scenario("failure", 0, "native-failure-rerun");
+  assert.deepEqual(nativeRerun.failures, [], "a native rerun observed at the failure cutoff must reselect");
+  assert.deepEqual(nativeRerun.exactJobInventoriesRead, [[42, 2]]);
   const replacement = await scenario("success", 1, "duplicate");
   assert.deepEqual(replacement.failures, [], "newer same-time exact run must replace older cancelled run despite API order");
   assert.equal(replacement.minutes, 1, "newer in-progress run must be tracked until it succeeds");
@@ -1554,6 +1646,16 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.deepEqual(retiredFailure.failures, [],
     "a failed replacement from the previous base must not fail the refreshed comparison");
   assert(retiredFailure.latestRunsRead.includes(44));
+  const stableReplacementFailure = await scenario("cancelled", 0, "cancelled-replacement-stable-failure");
+  assert.match(stableReplacementFailure.failures[0], /Runtime images run 44 did not complete successfully: run=failure/);
+  assert.deepEqual(stableReplacementFailure.latestRunsRead.slice(-2), [42, 44],
+    "the unchanged native cancellation must be rechecked before the selected refresh failure");
+  const replacementFailureNativeRerun = await scenario("cancelled", 0, "cancelled-replacement-native-rerun");
+  assert.deepEqual(replacementFailureNativeRerun.failures, [],
+    "a native rerun appearing during the failed replacement's final comparison must reselect");
+  assert(replacementFailureNativeRerun.exactJobInventoriesRead.some(([id, attempt]) => id === 42 && attempt === 2));
+  assert(!replacementFailureNativeRerun.latestRunsRead.includes(44),
+    "a superseded native cancellation cannot authorize reporting the replacement failure");
   const movedCancellation = await scenario("cancelled", 0, "cancelled-live-tuple-moves");
   assert.equal(movedCancellation.failures.length, 1);
   assert.match(movedCancellation.failures[0], /cancelled/i);
@@ -1782,7 +1884,8 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
           nativeCancellationRead = true;
           if (cancelledWithPendingRefresh) fallbackReadOrder.push(runId);
           return {data: movedNativeCancellation
-            ? {...exactPrimary, run_attempt: 2, status: "queued", conclusion: null}
+            ? {...exactPrimary, run_attempt: 2, status: movedNativeFailureObserved ? "completed" : "queued",
+              conclusion: movedNativeFailureObserved ? "failure" : null}
             : cancelledOriginal};
         }
         if (runId === 44 && kind === "direct-refresh-newer-fails") {
@@ -1809,6 +1912,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
         }
         if (runId === 43 && (kind.startsWith("pending-native") || kind.startsWith("duplicate-"))) {
           const terminal = kind === "pending-native-fails-after-final-order" || finalFallbackComparisonObserved ||
+            (kind === "duplicate-fails-during-acceptance" && primaryInventoryReads > 1) ||
             (kind === "pending-native-dual-native-fails-during-refresh" && pendingRefreshObserved);
           if (kind === "pending-native-dual-selected-reruns-during-native") selectedRerunObserved = true;
           return {data: {...exactPrimary, status: terminal ? "completed" : "queued", conclusion: terminal ? "failure" : null}};
@@ -5163,11 +5267,11 @@ async function failedLegacyProof(stage, error, event = "pull_request") {
   const execute = new Function("matching", "repositoryName", "github", "owner", "repo",
     "canonicalSmokeJobName", "currentIdentity", "selectedIdentity", "withTransientGitHubRetry", "verifyKnownPlayFailure",
     "isCurrentPullRequestObsolete", "TerminalGitHubRequestError", "core", "resolveCurrentIdentity", "identityKey",
-    "currentTerminalRuntimeAttempt",
+    "currentTerminalRuntimeAttempt", "cancelledNative",
     `return (async () => { smokeGatePolling: while (true) { ${legacyFailedBranch} break; } })();`);
   await execute({...source, conclusion: "failure", event}, repositoryName, github, "benhook1013", "FireMUD", canonicalSmokeJobName,
     identity, identity, (_label, call) => call(), async () => {throw error;}, async () => false,
-    TerminalGitHubRequestError, core, async () => identity, value => JSON.stringify(value), async () => true);
+    TerminalGitHubRequestError, core, async () => identity, value => JSON.stringify(value), async () => true, null);
   assert.deepEqual(failures, ["Runtime images run 99 did not complete successfully: run=failure"]);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /^Canonical PLAY transition exception proof is unavailable:/);

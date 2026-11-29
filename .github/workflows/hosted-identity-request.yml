@@ -452,28 +452,36 @@ jobs:
               emit_no_action "Ignoring render artifact bound to a stale or different pull-request merge."
             fi
           fi
-          retry_base_advanced() {
-            local fresh_pr fresh_ref
+          reject_obsolete_retry_after_image_resolution() {
+            local fresh_pr fresh_head fresh_ref
             fresh_pr="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")" || return 1
             jq -es --arg pr "$PR_NUMBER" --arg repo "$GITHUB_REPOSITORY" \
-              --arg head "$EXPECTED_HEAD_SHA" --arg ref "$base_ref" '
+              --arg ref "$base_ref" '
                 length == 1 and (.[0] | (.number | type == "number" and tostring == $pr)
                   and .state == "open" and .head.repo.full_name == $repo and .base.repo.full_name == $repo
-                  and .head.sha == $head and .base.ref == $ref)
+                  and .base.ref == $ref)
               ' <<<"$fresh_pr" >/dev/null || return 1
+            fresh_head="$(normalize_sha "$(jq -r '.head.sha // empty' <<<"$fresh_pr")")" || return 1
+            if [[ "$fresh_head" != "$EXPECTED_HEAD_SHA" ]]; then
+              record_retry_rejection stale_head_retry_nonce
+              emit_no_action "Ignoring retry render whose head advanced during image resolution."
+            fi
             fresh_ref="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${base_ref}")" || return 1
-            jq -es --arg ref "refs/heads/$base_ref" --arg base "$ARTIFACT_BASE_SHA" '
+            if jq -es --arg ref "refs/heads/$base_ref" --arg base "$ARTIFACT_BASE_SHA" '
               length == 1 and (.[0] | .ref == $ref and
                 (.object.sha | type == "string" and test("^[0-9a-fA-F]{40}$") and ascii_downcase != $base))
-            ' <<<"$fresh_ref" >/dev/null
+            ' <<<"$fresh_ref" >/dev/null; then
+              record_retry_rejection stale_comparison_retry_nonce
+              emit_no_action "Ignoring retry render whose base advanced during image resolution."
+            fi
+            return 1
           }
           effective_image_tag="$current_head_sha"
           if [[ "$ACTION" == deploy ]]; then
             if ! effective_image_tag="$(bash ./dev-tools/hosted/preview/resolve-preview-image-tag.sh \
               "$merge_sha" "$PR_NUMBER" "$base_sha")"; then
-              if [[ -n "${SOURCE_RETRY_NONCE:-}" && "$ARTIFACT_KIND" == render ]] && retry_base_advanced; then
-                record_retry_rejection stale_comparison_retry_nonce
-                emit_no_action "Ignoring retry render whose base advanced during image resolution."
+              if [[ -n "${SOURCE_RETRY_NONCE:-}" && "$ARTIFACT_KIND" == render ]]; then
+                reject_obsolete_retry_after_image_resolution || exit 1
               fi
               exit 1
             fi
@@ -1424,7 +1432,7 @@ jobs:
         if: ${{ !cancelled() && failure() && steps.deploy-checkout.outcome == 'success' && (needs.validate-target.outputs.proof_retry_namespace_uid == '' || steps.recheck-proof-retry.outputs.proceed == 'true' || steps.recheck-deployment-failure.outputs.proceed == 'true' || (steps.setup-deployment-gh.outcome == 'failure' || steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure')) && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
-          PREVIEW_PROOF_UNKNOWN: ${{ needs.validate-target.outputs.proof_retry_namespace_uid != '' && (steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || steps.setup-deployment-gh.outcome == 'failure' || steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure') }}
+          PREVIEW_PROOF_UNKNOWN: ${{ steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || steps.setup-deployment-gh.outcome == 'failure' || steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure' }}
           SOURCE_RUN_ID: ${{ needs.validate-target.outputs.render_run_id }}
           SOURCE_RUN_ATTEMPT: ${{ needs.validate-target.outputs.render_run_attempt }}
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}

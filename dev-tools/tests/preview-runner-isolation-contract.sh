@@ -656,17 +656,33 @@ git() {
     esac
 }
 python3() {
-    [[ "$1" == ./dev-tools/hosted/preview/render-preview-values.py && "$2" == "$CANDIDATE_VALUES" ]] || return 2
-    printf '%s\n' "$2" >> "$CANDIDATE_READ_LOG"
-    exit 0
+    if [[ "$1" == ./dev-tools/hosted/preview/render-preview-values.py ]]; then
+        [[ "$2" == "$CANDIDATE_VALUES" ]] || return 2
+        printf '%s\n' "$2" >> "$CANDIDATE_READ_LOG"
+        : > "$3"
+        return 0
+    fi
+    if [[ "$1" == - ]]; then
+        : > "$3"
+        return 0
+    fi
+    if [[ "$1" == ./dev-tools/hosted/preview/validate-preview-artifact.py && "$2" == sanitize ]]; then
+        : > "$4"
+        return 0
+    fi
+    return 2
 }
 helm() {
-    printf 'Helm reached before the values reader: %s\n' "$*" >> "$CANDIDATE_READ_LOG"
-    exit 0
+    [[ "$1" == template && "$2" == "$RELEASE_NAME" &&
+       "$3" == candidate/k8s/helm/firemud && "$4" == -f &&
+       "$5" == "$RUNNER_TEMP/preview-values.yaml" &&
+       "$6" == --namespace && "$7" == "$NAMESPACE" ]] || return 2
+    printf 'helm %s\n' "$*" >> "$CANDIDATE_READ_LOG"
+    return 0
 }
 '''
-# Run the actual step with inert reader stubs. For an exact checkout, stop
-# at the first candidate-data read without opening or rendering chart inputs.
+# Run the actual step with inert readers and a recording Helm stub. Exact merge
+# parents reach both candidate values and Helm in order; stale refs reach neither.
 with tempfile.TemporaryDirectory() as temporary:
     read_log = Path(temporary) / "candidate-reads"
     for candidate, parents, expected in (
@@ -681,13 +697,22 @@ with tempfile.TemporaryDirectory() as temporary:
             env={"CANDIDATE": candidate, "PARENTS": parents, "PLANNED_MERGE_SHA": merge_sha,
                  "BASE_SHA": base_sha, "HEAD_SHA": head_sha, "PROOF_RETRY_NONCE": "",
                  "RUNNER_TEMP": temporary, "PR_NUMBER": "123", "NAMESPACE": "pr-123",
+                 "EVENT_NAME": "pull_request", "GITHUB_REPOSITORY": "owner/repo",
+                 "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+                 "GITHUB_STEP_SUMMARY": str(Path(temporary) / "summary"),
+                 "GITHUB_OUTPUT": str(Path(temporary) / "output"),
                  "RELEASE_NAME": "pr-123", "HOSTNAME": "pr-123.preview.example",
                  "IMAGE_TAG": base_sha, "CANDIDATE_READ_LOG": str(read_log),
                  "CANDIDATE_VALUES": candidate_values},
         )
         assert result.returncode == expected, (candidate, parents, result.stderr)
         reads = read_log.read_text(encoding="utf-8").splitlines()
-        assert reads == ([] if expected else [candidate_values]), (candidate, parents, reads)
+        if expected:
+            assert reads == [], (candidate, parents, reads)
+        else:
+            assert len(reads) == 2 and reads[0] == candidate_values and reads[1].startswith(
+                "helm template pr-123 candidate/k8s/helm/firemud -f "
+            ) and reads[1].endswith("/preview-values.yaml --namespace pr-123"), (candidate, parents, reads)
         if expected:
             assert "Stale preview merge ref" in result.stderr, result.stderr
 
@@ -707,6 +732,8 @@ def check_candidate_execution(job):
             raise AssertionError("preview render uses a candidate local action")
         script = re.sub(r"\\\n[ \t]*", " ", step.get("run", ""))
         for command in script.splitlines():
+            if command.lstrip().startswith("#"):
+                continue
             if re.search(r"(?<![\w-])candidate(?![\w-])", command) and " ".join(command.split()) not in allowed_readers:
                 raise AssertionError("preview render reads candidate data outside an approved entry point")
 
@@ -725,6 +752,7 @@ for command in (
     else:
         raise AssertionError(f"candidate command escaped isolation checking: {command}")
 check_candidate_execution({"steps": [{"run": "echo ./chart-data/inert-fixture.sh"}]})
+check_candidate_execution({"steps": [{"run": "  # Read candidate values after checking the merge parents\ntrue"}]})
 for job_name, job in preview_jobs.items():
     for checkout in checkouts(job):
         if checkout.get("with", {}).get("persist-credentials") is not False:

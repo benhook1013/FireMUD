@@ -282,7 +282,8 @@ prepare_preview_dispatch() {
       echo "Skipping PR #${pr_number}: deployed preview tuple changed before proof retry dispatch." >&2
       return 1
     fi
-    if [[ "$proof_base|$proof_head|$proof_merge|$proof_image" == "$base_sha|$head_sha|$merge_sha|$image_tag" &&
+    if [[ "$deployed_exact" == true &&
+      "$proof_base|$proof_head|$proof_merge|$proof_image" == "$base_sha|$head_sha|$merge_sha|$image_tag" &&
       -n "$namespace_uid" && "$proof_uid" == "$namespace_uid" ]]; then
       proof_completed=true
     fi
@@ -297,6 +298,13 @@ prepare_preview_dispatch() {
   phase="$(jq -r '.phase // empty' <<<"$prior")" || return 1
   if [[ "$phase" == RESERVED ]] && {
     [[ -z "$snapshot" ]] ||
+      # A complete different deployment supersedes an unsent reservation even
+      # when its UID and the current PR comparison still match the reservation.
+      [[ "$deployed_exact" != true &&
+        "$deployed_base" =~ ^[a-f0-9]{40}$ &&
+        "$deployed_head" =~ ^[a-f0-9]{40}$ &&
+        "$deployed_merge" =~ ^[a-f0-9]{40}$ &&
+        ( "$deployed_image" == "$deployed_base" || "$deployed_image" == "pr-merge-$deployed_merge" ) ]] ||
       jq -e --arg base "$base_sha" --arg head "$head_sha" --arg merge "$merge_sha" \
         --arg image "$image_tag" --arg uid "$namespace_uid" '
         [.base,.head,.merge,.image] != [$base,$head,$merge,$image]
@@ -322,7 +330,7 @@ prepare_preview_dispatch() {
       }
     elif ! jq -e --arg namespace "$namespace" --arg uid "$namespace_uid" --arg rv "$namespace_resource_version" '
       .metadata.name == $namespace and .metadata.uid == $uid and .metadata.resourceVersion == $rv
-        and $uid != "" and $rv != ""
+        and .metadata.deletionTimestamp == null and $uid != "" and $rv != ""
     ' <<<"$current_namespace" >/dev/null; then
       echo "Namespace identity changed before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
       return 1
@@ -424,8 +432,13 @@ prepare_preview_dispatch() {
   elif [[ "$phase" == SEND_STARTED ]]; then
     # Another actor may have started a distinct send after the first settlement.
     [[ "$settled_once" != true ]] || return 1
-    local settled current_priority
-    if ! settled="$(settle_terminal_preview_retry "$namespace" "$pr_number" "$prior")"; then
+    local settled current_priority settlement_status=0
+    settled="$(settle_terminal_preview_retry "$namespace" "$pr_number" "$prior")" || settlement_status=$?
+    if (( settlement_status != 0 )); then
+      if (( settlement_status == 2 )); then
+        echo "Terminal receiver lookup for PR #${pr_number} did not complete." >&2
+        dispatch_outcome_failed=true
+      fi
       echo "Retained proof-retry send-start for PR #${pr_number} has no guarded rejection; leaving it charged without positive terminal receiver evidence."
       return 1
     fi
@@ -1053,7 +1066,7 @@ verify_terminal_preview_retry() {
 
 settle_terminal_preview_retry() {
   local namespace="$1" pr_number="$2" row="$3" holder current replacement
-  verify_terminal_preview_retry "$pr_number" "$row" || return 1
+  verify_terminal_preview_retry "$pr_number" "$row" || return $?
   holder="$(read_preview_retry_holder)" || return 1
   current="$(preview_retry_entry "$holder" "$namespace")" || return 1
   jq -en --argjson current "$current" --argjson row "$row" '$current == $row' >/dev/null || return 1
@@ -1064,7 +1077,7 @@ settle_terminal_preview_retry() {
 
 settle_aligned_preview_retry() {
   local namespace="$1" pr_number="$2" base="$3" head="$4" merge="$5" image="$6" uid="$7"
-  local holder row phase proof_status predecessor
+  local holder row phase proof_status predecessor settlement_status=0
   if ! holder="$(read_preview_retry_holder)" ||
     ! row="$(preview_retry_entry "$holder" "$namespace")"; then
     echo "Unable to check retained proof-retry settlement for aligned PR #${pr_number}." >&2
@@ -1072,8 +1085,13 @@ settle_aligned_preview_retry() {
   fi
   phase="$(jq -r '.phase // empty' <<<"$row")" || return 1
   if [[ "$phase" == SEND_STARTED ]]; then
-    if ! settle_terminal_preview_retry "$namespace" "$pr_number" "$row" >/dev/null; then
+    settle_terminal_preview_retry "$namespace" "$pr_number" "$row" >/dev/null || settlement_status=$?
+    if (( settlement_status != 0 )); then
       echo "Retained proof-retry send-start for aligned PR #${pr_number} remains charged." >&2
+      if (( settlement_status == 2 )); then
+        echo "Terminal receiver lookup for aligned PR #${pr_number} did not complete." >&2
+        dispatch_outcome_failed=true
+      fi
     fi
   elif [[ "$phase" == RESERVED ]] &&
     jq -e --arg uid "$uid" --arg base "$base" --arg head "$head" --arg merge "$merge" --arg image "$image" '

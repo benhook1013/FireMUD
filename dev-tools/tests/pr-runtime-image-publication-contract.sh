@@ -56,8 +56,10 @@ class Context:
     def __eq__(self, other):
         other = other.value if isinstance(other, Context) else other
         left = self.value
+        if isinstance(left, str) and isinstance(other, str):
+            return left.casefold() == other.casefold()
         if type(left) is type(other):
-            return left.lower() == other.lower() if isinstance(left, str) else left == other
+            return left == other
         def number(value):
             if value is None or value == "": return 0
             if isinstance(value, bool): return int(value)
@@ -68,6 +70,15 @@ class Context:
         return "" if self.value is None else str(self.value).lower() if isinstance(self.value, bool) else str(self.value)
     def __format__(self, spec):
         return format(str(self), spec)
+
+class ActionsString(str):
+    def __eq__(self, other):
+        if isinstance(other, str):
+            return self.casefold() == other.casefold()
+        return NotImplemented
+    def __ne__(self, other):
+        equal = self.__eq__(other)
+        return NotImplemented if equal is NotImplemented else not equal
 
 def admitted_branch_job(condition, event, branch, *, missing='["account-service"]', pinned="complete",
                         results=None, dependencies=(), cancelled=False):
@@ -264,20 +275,26 @@ def evaluate(event, expression_source=group):
         parts = re.split(r"('(?:''|[^'])*')", match.group(1))
         for index, part in enumerate(parts):
             if index % 2:
-                parts[index] = repr(part[1:-1].replace("''", "'"))
+                literal = part[1:-1].replace("''", "'")
+                parts[index] = f"ActionsString({literal!r})"
                 continue
             part = part.replace("&&", " and ").replace("||", " or ")
             parts[index] = re.sub(r"\bnull\b", "None", part)
         code = "".join(parts)
         # Only the checked-in expression is code; event values remain data.
         return str(eval(code, {"__builtins__": {}}, {
-            "github": Context(event), "format": lambda template, *args: template.format(*args)}))
+            "github": Context(event), "format": lambda template, *args: template.format(*args),
+            "ActionsString": ActionsString}))
     return re.sub(r"\$\{\{(.*?)\}\}", expression, expression_source)
 
-quoted_null = "${{ 'null' == 'None' && 'wrong' || 'preserved' }}"
-assert evaluate({}, quoted_null) == "preserved", "quoted null text must not be rewritten as expression null"
-quoted_escape = "${{ 'left it''s right' == 'left it''s right' && 'preserved' || 'wrong' }}"
-assert evaluate({}, quoted_escape) == "preserved", (
+casefolded_comparison = "${{ github.event_name == 'WORKFLOW_RUN' && 'LEFT' == 'left' && format('Keep-CASE/{0}:null', github.event_name) || 'No' }}"
+assert evaluate({"event_name": "workflow_run"}, casefolded_comparison) == "Keep-CASE/workflow_run:null", (
+    "Actions string comparisons must ignore case while preserving formatted text"
+)
+quoted_null = "${{ format('null:{0}', 'null') }}"
+assert evaluate({}, quoted_null) == "null:null", "quoted null text must not be rewritten as expression null"
+quoted_escape = "${{ format('prefix-{0}', 'left it''s') }}"
+assert evaluate({}, quoted_escape) == "prefix-left it's", (
     "Actions doubled-quote escapes must remain inside their string literal"
 )
 
@@ -508,6 +525,23 @@ assert publisher_steps.index(download_step) < publisher_steps.index(expiry_step)
 assert publisher_steps.index(expiry_marker) < step_names.index("Validate exact PR source and artifact before registry login")
 source_job = publisher_jobs["source"]
 source_step, = (step for step in source_job["steps"] if step.get("id") == "resolve")
+source_resolver_script = source_step["with"]["script"]
+source_deadline = "const deadline = Date.now() + (expiryArtifactId ? 15000 : 120000);"
+assert source_deadline in source_resolver_script
+assert "const remaining = deadline - Date.now();" in source_resolver_script
+assert "const expiryReadOptions = (options, deadlineError =" in source_resolver_script
+assert "request: {signal: AbortSignal.timeout(remainingTime(deadlineError))}" in source_resolver_script, (
+    "source API request timeout must consume the remaining common source window"
+)
+assert "const sourceReadOptions = options => expiryReadOptions(options, sourceWaitError());" in source_resolver_script
+workflow_lookup = "await github.rest.actions.getWorkflow(sourceReadOptions({"
+run_lookup = "await github.rest.actions.getWorkflowRun(sourceReadOptions({"
+assert source_resolver_script.index(source_deadline) < source_resolver_script.index(workflow_lookup)
+assert source_resolver_script.index(workflow_lookup) < source_resolver_script.index(run_lookup)
+after_run_lookup = source_resolver_script[source_resolver_script.index(run_lookup):]
+assert "remainingTime(sourceWaitError());" in after_run_lookup.split("const title =", 1)[0], (
+    "canonical source reads must consume the same deadline after the bounded request"
+)
 assert expiry_step["with"]["script"] == source_step["with"]["script"]
 assert expiry_step["env"] == {
     "EXPIRY_ARTIFACT_ID": "${{ needs.source.outputs.artifact_id }}",
@@ -561,6 +595,10 @@ validation_path.with_name("producer-provenance.py").write_text(export_script.spl
 assert producer_steps["Summarize secure PR runtime artifact"]["env"]["ARTIFACT_NAME"] == producer_steps["Upload preview image artifact"]["with"]["name"]
 image_meta = runtime_definition["jobs"]["image-meta"]
 smoke_scope = next(step for step in image_meta["steps"] if step.get("name") == "Detect PR smoke scopes")
+assert smoke_scope["env"] == {
+    "VERIFIED_BASE_SHA": "${{ steps.meta.outputs.base_sha }}",
+    "VERIFIED_MERGE_SHA": "${{ steps.meta.outputs.merge_sha }}",
+}, "typed refresh smoke scope must use the immutable comparison checked out for this run"
 Path(sys.argv[8]).write_text(smoke_scope["with"]["script"], encoding="utf-8")
 refresh_job = runtime_definition["jobs"]["dispatch-pr-base-refreshes"]
 refresh_script = next(step["with"]["script"] for step in refresh_job["steps"] if "with" in step and "script" in step["with"])
@@ -596,7 +634,7 @@ const assert = require("assert/strict");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const resolver = new AsyncFunction("github", "context", "core", "Date", "setTimeout", "process", fs.readFileSync(process.argv[2], "utf8"));
 const dispatch = new AsyncFunction("github", "context", "process", fs.readFileSync(process.argv[3], "utf8"));
-const smokeScope = new AsyncFunction("github", "context", "core", fs.readFileSync(process.argv[7], "utf8"));
+const smokeScope = new AsyncFunction("github", "context", "core", "process", fs.readFileSync(process.argv[7], "utf8"));
 const refreshSelector = new AsyncFunction("github", "context", "core", `${fs.readFileSync(process.argv[8], "utf8")}\nreturn hasRuntimeChange;`);
 const sha = character => character.repeat(40);
 
@@ -728,6 +766,39 @@ async function smokeDecision(paths) {
   );
   return outputs.runtime_smoke_required;
 }
+async function dispatchSmokeDecision({files = [], base = sha("b"), merge = sha("c"),
+  comparison = {}, unavailable = false} = {}) {
+  let mutableFileListRequested = false;
+  const requests = [];
+  const output = {};
+  const github = {
+    rest: {pulls: {listFiles: async () => {
+      mutableFileListRequested = true;
+      throw new Error("typed refresh must not read mutable PR files");
+    }}},
+    request: async (route, params) => {
+      assert.equal(route, "GET /repos/{owner}/{repo}/compare/{basehead}");
+      assert.equal(params.basehead, `${base}...${merge}`);
+      assert.equal(params.page, 1);
+      assert.equal(params.per_page, 1);
+      assert.ok(params.request.signal instanceof AbortSignal, "immutable comparison request must be bounded");
+      requests.push([route, params.basehead]);
+      if (unavailable) throw new Error("immutable comparison unavailable");
+      return {data: {
+        base_commit: {sha: base}, merge_base_commit: {sha: base}, status: "ahead", files,
+        ...comparison,
+      }};
+    },
+  };
+  await smokeScope(github,
+    {eventName: "repository_dispatch", repo: {owner: "owner", repo: "repo"},
+      payload: {client_payload: {pr_number: 42}}},
+    {warning() {}, setOutput: (key, value) => {output[key] = value;}},
+    {env: {VERIFIED_BASE_SHA: base, VERIFIED_MERGE_SHA: merge}});
+  assert.equal(mutableFileListRequested, false, "typed refresh must never call mutable pulls.listFiles");
+  assert.equal(requests.length, 1, "typed refresh must use one immutable comparison read");
+  return output;
+}
 const refreshEntries = [];
 const runtimeSelector = refreshSelector(
   {rest: {pulls: {listFiles: "listFiles"}}, paginate: async () => refreshEntries},
@@ -770,6 +841,26 @@ for (const publishable of ["false", "", undefined]) {
     assert.equal(await smokeDecision([path]), "true", `${path} must continue to require runtime smoke`);
     assert.equal(await refreshDecision([path]), true, `${path} must continue to select a runtime refresh`);
   }
+  assert.deepEqual(await dispatchSmokeDecision({files: [{filename: "README.md"}]}), {
+    runtime_smoke_required: "false", controller_smoke_required: "false",
+  }, "exact immutable documentation changes must select neither smoke");
+  assert.deepEqual(await dispatchSmokeDecision({files: [{filename: "services/account-service/Dockerfile"}]}), {
+    runtime_smoke_required: "true", controller_smoke_required: "false",
+  }, "exact immutable service changes must select runtime smoke only");
+  assert.deepEqual(await dispatchSmokeDecision({files: [{filename: "services/hosted-environment-identity-controller/Dockerfile"}]}), {
+    runtime_smoke_required: "false", controller_smoke_required: "true",
+  }, "exact immutable controller changes must select controller smoke only");
+  const wrongBase = sha("d");
+  assert.deepEqual(await dispatchSmokeDecision({files: [{filename: "README.md"}],
+    comparison: {base_commit: {sha: wrongBase}, merge_base_commit: {sha: wrongBase}}}), {
+    runtime_smoke_required: "true", controller_smoke_required: "true",
+  }, "a mismatched immutable base must require both smokes");
+  assert.deepEqual(await dispatchSmokeDecision({files: Array.from({length: 300}, (_, index) => ({filename: `docs/${index}.md`}))}), {
+    runtime_smoke_required: "true", controller_smoke_required: "true",
+  }, "a capped immutable comparison must require both smokes");
+  assert.deepEqual(await dispatchSmokeDecision({unavailable: true}), {
+    runtime_smoke_required: "true", controller_smoke_required: "true",
+  }, "an unavailable immutable comparison must require both smokes");
   let dispatched;
   const dispatchClient = {rest: {repos: {createDispatchEvent: async payload => {dispatched = payload;}}}};
   await dispatch(dispatchClient, baseContext, {env: {GITHUB_RUN_ATTEMPT: "2"}});

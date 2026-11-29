@@ -562,11 +562,13 @@ write_compile_classpath_pom_429_cause() {
 LOG
 }
 
-for requester in direct transitive; do
+for requester in direct transitive multiple; do
   new_case "compile-classpath-pom-429-$requester"
   write_compile_classpath_pom_429_cause
   if [[ "$requester" == transitive ]]; then
     sed -i '/^         project /s/$/ > org.springframework.boot:spring-boot-dependencies:4.1.1/' "$CASE_DIR/cause.log"
+  elif [[ "$requester" == multiple ]]; then
+    sed -i '/^         project /{p;s/$/ > org.springframework.boot:spring-boot-dependencies:4.1.1/;}' "$CASE_DIR/cause.log"
   fi
   # shellcheck disable=SC2016
   write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
@@ -577,12 +579,13 @@ for requester in direct transitive; do
   assert_output_contains "with cached dependency metadata"
 done
 
-for mutation in auth wrong-project wrong-coordinate wrong-origin wrong-pom missing-get malformed-path mixed-cause missing-coordinate compile-started task-started; do
+for mutation in auth wrong-project wrong-extra-requester wrong-coordinate wrong-origin wrong-pom missing-get malformed-path mixed-cause missing-coordinate compile-started task-started; do
   new_case "compile-classpath-pom-429-$mutation"
   write_compile_classpath_pom_429_cause
   case "$mutation" in
     auth) sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
     wrong-project) sed -i '/Required by:/{n;s/identity-controller/identity-operator/;}' "$CASE_DIR/cause.log" ;;
+    wrong-extra-requester) sed -i '/^         project /{p;s/identity-controller/identity-operator/;}' "$CASE_DIR/cause.log" ;;
     wrong-coordinate) sed -i '/^      > Could not resolve/s/client:7.9.0/client:7.8.0/' "$CASE_DIR/cause.log" ;;
     wrong-origin) sed -i 's/repo.maven.apache.org/repository.invalid/g' "$CASE_DIR/cause.log" ;;
     wrong-pom) sed -i '/Could not GET/s/client-7.9.0.pom/client-7.8.0.pom/' "$CASE_DIR/cause.log" ;;

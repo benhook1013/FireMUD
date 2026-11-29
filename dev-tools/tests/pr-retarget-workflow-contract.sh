@@ -579,11 +579,19 @@ def callback_group(branch, source_id, source_attempt, source_event="pull_request
 
     folded_values = {key: value.casefold() if isinstance(value, str) else value for key, value in values.items()}
 
+    class ActionsString(str):
+        def __eq__(self, other):
+            if isinstance(other, str):
+                return self.casefold() == other.casefold()
+            return NotImplemented
+        def __ne__(self, other):
+            equal = self.__eq__(other)
+            return NotImplemented if equal is NotImplemented else not equal
+
     def evaluate(match):
         expression = re.sub(
-            r"('(?:''|[^'])*'|\"(?:\\.|[^\"\\])*\")|"
-            r"(github(?:\.[a-z_][a-z_0-9]*)+)|\bnull\b",
-            lambda token: token.group(1)
+            r"('(?:''|[^'])*')|(github(?:\.[a-z_][a-z_0-9]*)+)|\bnull\b",
+            lambda token: f"ActionsString({token.group(1)[1:-1].replace(chr(39) * 2, chr(39))!r})"
             if token.group(1) is not None
             else repr(folded_values.get(token.group(2).casefold(), ""))
             if token.group(2) is not None
@@ -592,7 +600,10 @@ def callback_group(branch, source_id, source_attempt, source_event="pull_request
             flags=re.IGNORECASE,
         )
         expression = expression.replace("&&", " and ").replace("||", " or ")
-        return str(eval(expression, {"__builtins__": {}, "format": lambda pattern, *args: pattern.format(*args)}))
+        return str(eval(expression, {
+            "__builtins__": {}, "format": lambda pattern, *args: pattern.format(*args),
+            "ActionsString": ActionsString,
+        }))
 
     return re.sub(r"\$\{\{(.*?)\}\}", evaluate, selector).casefold()
 
@@ -600,7 +611,11 @@ assert callback_group("Develop", 7101, 1, "push") == callback_group("develop", 7
     "Actions compares protected callback branch names case-insensitively"
 )
 case_only = "${{ github.event.workflow_run.conclusion == 'success' && 'publish' || 'PUBLISH' }}"
+casefold_literal = "${{ github.event.workflow_run.conclusion == 'SUCCESS' && 'publish' || 'failed' }}"
 distinct = "${{ github.event.workflow_run.conclusion == 'success' && 'publish' || 'publish-other' }}"
+assert callback_group("main", 7101, 1, "push", selector=casefold_literal) == "publish", (
+    "Actions comparisons between a context and a differently cased literal must ignore case"
+)
 assert callback_group("main", 7101, 1, "push", selector=case_only) == callback_group(
     "main", 7101, 1, "push", conclusion="failure", selector=case_only
 ), "case-only keys must collide in the same concurrency group"

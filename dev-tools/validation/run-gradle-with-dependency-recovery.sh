@@ -187,10 +187,14 @@ classify_failure_body() {
           pom_chain_disabled = 1
           return
         }
-        # The requester can be the module itself or a dependency path rooted there.
-        if (pom_download_step == 2 && index(line, pom_chain[2]) == 1 &&
-            substr(line, length(pom_chain[2]) + 1) ~ /^( > [[:alnum:]_.-]+:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*)+$/) {
-          line = pom_chain[2]
+        # Gradle lists one requester per dependency path. Every path must
+        # start from the same module before the nested POM failure begins.
+        if ((pom_download_step == 2 || pom_download_step == 3 && !pom_chain_disabled) &&
+            index(line, pom_chain[2]) == 1 &&
+            substr(line, length(pom_chain[2]) + 1) ~ /^( > [[:alnum:]_.-]+:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*)*$/) {
+          if (pom_download_step == 3) pom_additional_requesters++
+          pom_download_step = 3
+          return
         }
         if (line != pom_chain[pom_download_step]) {
           pom_mismatch = 1
@@ -594,7 +598,9 @@ classify_failure_body() {
       if (pom_downloads && valid_pom_shape && !invalid && !pom_mismatch && !pom_download_step &&
           !jar_downloads && !jar_download_step &&
           compile_classpath_wrapper == 1 && resolved_configuration == expected_compile_configuration &&
-          resolver_roots == 1 && other_cause_lines == 2 + 7 * pom_downloads + 2 * pom_disabled_downloads && cache_summary <= 1) {
+          resolver_roots == 1 &&
+          other_cause_lines == 2 + 7 * pom_downloads + 2 * pom_disabled_downloads + pom_additional_requesters &&
+          cache_summary <= 1) {
         print "before-compile-cached-configuration-only"
         exit 0
       }

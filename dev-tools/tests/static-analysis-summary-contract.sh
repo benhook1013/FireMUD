@@ -15,6 +15,9 @@ if not __debug__:
     raise SystemExit("Static analysis summary resolver proof requires Python assertions")
 workflow = yaml.load(Path(sys.argv[1]).read_text(), Loader=yaml.BaseLoader)
 assert "concurrency" not in workflow, "unvalidated callbacks must not share a workflow queue"
+trigger = workflow["on"]["workflow_run"]
+assert set(trigger["workflows"]) == {"License Gate", "CodeQL Analysis"}
+assert trigger["types"] == ["completed"]
 resolver = workflow["jobs"]["resolve-summary-target"]
 publisher = workflow["jobs"]["publish-summary"]
 assert resolver["permissions"] == {}, "resolver must not receive write authority"
@@ -649,17 +652,25 @@ async function assertFinalProducerRead() {
   const originalPaginate = github.paginate;
   const originalRequest = github.request;
   const originalGetRun = github.rest.actions.getWorkflowRun;
+  const originalBody = existingBody;
   for (const change of ["codeql-attempt", "license-outcome", "superseding-codeql", "stable", "codeql-rerun-during-license", "codeql-rerun-during-final-license",
-    "pending-to-failure", "stable-pending"]) {
+    "license-rerun-during-final-codeql", "pending-to-failure", "stable-pending"]) {
     const licensePending = ["pending-to-failure", "stable-pending"].includes(change);
     currentHeadSha = headSha; currentBaseSha = baseSha;
     currentBaseRef = "develop"; pullRequestReads = 0;
     let licenseJobReads = 0;
+    let licenseRerunStarted = false;
     const directReads = [];
     github.paginate = async (method, input) => {
       const rows = await originalPaginate(method, input);
       if (method !== codeqlListWorkflowRuns) return rows;
       const selected = rows.filter(row => row.id === (input.workflow_id === "codeql.yml" ? 200 : 300));
+      if (change === "license-rerun-during-final-codeql" && licenseRerunStarted &&
+          input.workflow_id === "license-scan.yml") {
+        return rememberWorkflowRuns(selected.map(row => ({...row, id: 301,
+          created_at: "2026-09-25T00:00:00Z", run_attempt: 2,
+          status: "completed", conclusion: "failure"})));
+      }
       if (licensePending && input.workflow_id === "license-scan.yml") {
         return rememberWorkflowRuns(selected.map(row => ({...row, status: "in_progress", conclusion: null})));
       }
@@ -687,6 +698,12 @@ async function assertFinalProducerRead() {
       if (change === "codeql-rerun-during-final-license" && id === 200 && directReads.includes(300)) {
         return {data: {...result.data, run_attempt: 2}};
       }
+      if (change === "license-rerun-during-final-codeql" && id === 200 &&
+          directReads.filter(read => read === 200).length === 2 && directReads.includes(300)) {
+        // The bounded snapshot already read License; its rerun starts during
+        // the final CodeQL read and is corrected by that rerun's completion callback.
+        licenseRerunStarted = true;
+      }
       if (change === "license-outcome" && id === 300) {
         return {data: {...result.data, status: "in_progress", conclusion: null}};
       }
@@ -710,6 +727,20 @@ async function assertFinalProducerRead() {
           !published[0].body.includes(headline)) {
         throw new Error("a stable selection must recheck both attempts and publish its current headline");
       }
+    } else if (change === "license-rerun-during-final-codeql") {
+      const firstPublished = [...calls.updated.slice(before[0]), ...calls.created.slice(before[1])];
+      if (!licenseRerunStarted || !directReads.includes(300) || firstPublished.length !== 1 ||
+          !firstPublished[0].body.includes("Static analysis checks passed")) {
+        throw new Error("the bounded producer snapshot must publish the selected success before a later rerun starts");
+      }
+      existingBody = firstPublished[0].body;
+      currentHeadSha = headSha; currentBaseSha = baseSha; currentBaseRef = "develop"; pullRequestReads = 0;
+      const correctionBefore = mutationCounts();
+      await run(github, context, core);
+      const corrected = [...calls.updated.slice(correctionBefore[0]), ...calls.created.slice(correctionBefore[1])];
+      if (corrected.length !== 1 || !corrected[0].body.includes("Static analysis checks failed")) {
+        throw new Error("the License rerun completion callback must correct the bounded success snapshot");
+      }
     } else {
       const changedId = change.startsWith("codeql-") ? 200 : 300;
       const superseded = change === "superseding-codeql";
@@ -724,6 +755,7 @@ async function assertFinalProducerRead() {
       }
     }
   }
+  existingBody = originalBody;
 }
 async function assertLicenseSetupFailureClassification() {
   const originalPaginate = github.paginate;

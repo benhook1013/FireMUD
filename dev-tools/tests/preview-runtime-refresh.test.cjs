@@ -1689,6 +1689,16 @@ function failedPublisherSteps(f) {
   ];
 }
 
+function partialPublisherSteps(f) {
+  const [validation, login, write] = failedPublisherSteps(f);
+  validation.conclusion = 'success';
+  login.conclusion = 'success';
+  write.conclusion = 'failure';
+  write.started_at = new Date(Date.parse(login.completed_at) + 1000).toISOString();
+  write.completed_at = new Date(Date.parse(write.started_at) + 1000).toISOString();
+  return [validation, login, write];
+}
+
 test('native skipped tag step with equal timestamps proves no write after preflight failure', async () => {
   const f = expiredPublicationFixture();
   Object.assign(f.fixed, {conclusion: 'failure', steps: failedPublisherSteps(f)});
@@ -1816,9 +1826,7 @@ test('a successful producer stays held when expiry or the pre-write publisher ou
     'different source attempt': f => {f.attempt.run_attempt = 1;},
     'wrong artifact identifier': f => {f.marker.name = f.marker.name.replace('artifact-9001', 'artifact-9002');},
     'possibly partial publication': f => {
-      const steps = failedPublisherSteps(f);
-      steps[2].conclusion = 'failure';
-      Object.assign(f.fixed, {conclusion: 'failure', steps});
+      Object.assign(f.fixed, {conclusion: 'failure', steps: partialPublisherSteps(f)});
     },
     'contradictory skipped publication': f => {f.fixed.steps.push({name: 'Publish fixed PR image tags',
       status: 'completed', conclusion: 'success', started_at: f.publisher.created_at});},
@@ -1859,9 +1867,7 @@ test('preview-only wake holds a successful receiver with a live artifact or poss
   for (const [name, change] of Object.entries({
     'available archive': f => {f.artifact.expired = false;},
     'possible prior write': f => {
-      const steps = failedPublisherSteps(f);
-      steps[2].conclusion = 'failure';
-      Object.assign(f.fixed, {conclusion: 'failure', steps});
+      Object.assign(f.fixed, {conclusion: 'failure', steps: partialPublisherSteps(f)});
     },
     'successful publisher': f => {f.publisher.conclusion = 'success';},
   })) {
@@ -2438,6 +2444,20 @@ test('admission retains the refresh fallback when active inventory exceeds its b
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
   assert.ok(f.warnings.some(warning => warning.includes('inventory was incomplete')));
+});
+test('admission confirms an empty split inventory after a producer changes status', async () => {
+  const f = admissionFixture();
+  const run = {...producer(f, 'pull_request'), status: 'requested'};
+  f.runs.push(run, ...Array.from({length: 300}, (_, index) => f.makePullRequestRun({
+    id: 400 + index, display_title: 'unrelated work', status: 'completed', conclusion: 'success',
+    created_at: '2024-01-01T00:00:00Z',
+  })));
+  f.state.afterInventory = ({event, status}) => {
+    if (event === 'pull_request' && status === 'requested') run.status = 'queued';
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.state.lookups.filter(call => call.event === 'pull_request' && call.status === 'queued').length, 2);
 });
 function duplicateProducerInventory(f) {
   const originalListRuns = f.admission.github.rest.actions.listWorkflowRuns;

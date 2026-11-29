@@ -354,8 +354,23 @@ jobs:
 
           IMAGE_TAG="$HEAD_SHA"
           if [[ "$ACTION" == deploy ]]; then
-            IMAGE_TAG="$(bash ./dev-tools/hosted/preview/resolve-preview-image-tag.sh \
-              "$MERGE_SHA" "$PR_NUMBER" "$BASE_SHA")"
+            if ! IMAGE_TAG="$(bash ./dev-tools/hosted/preview/resolve-preview-image-tag.sh \
+              "$MERGE_SHA" "$PR_NUMBER" "$BASE_SHA")"; then
+              if [[ -n "$PROOF_RETRY_NONCE" ]] &&
+                PULL_REQUEST_JSON="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")" &&
+                jq -es --arg head "$HEAD_SHA" --arg ref "$CURRENT_BASE_REF" '
+                  length == 1 and (.[0] | .base.ref == $ref and
+                    (.head.sha | strings | ascii_downcase) == $head)
+                ' <<<"$PULL_REQUEST_JSON" >/dev/null &&
+                CURRENT_BASE_REF_JSON="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${CURRENT_BASE_REF}")" &&
+                jq -es --arg ref "refs/heads/$CURRENT_BASE_REF" --arg base "$BASE_SHA" '
+                  length == 1 and (.[0] | .ref == $ref and
+                    (.object.sha | type == "string" and test("^[0-9a-fA-F]{40}$") and ascii_downcase != $base))
+                ' <<<"$CURRENT_BASE_REF_JSON" >/dev/null; then
+                record_obsolete_retry open
+              fi
+              exit 1
+            fi
             EXPECTED_MERGE_IMAGE_TAG="pr-merge-${MERGE_SHA}"
             if [[ "$IMAGE_TAG" != "$EXPECTED_MERGE_IMAGE_TAG" && "$IMAGE_TAG" != "$BASE_SHA" ]]; then
               echo "::error title=Invalid preview image resolution::Expected the tested PR merge tag or immutable base SHA." >&2

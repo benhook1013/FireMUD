@@ -73,15 +73,20 @@ capacity_unavailable() {
   exit "$capacity_unavailable_exit_status"
 }
 
+revalidate_source_attempt() {
+  local stage="$1"
+  if (( ${#source_attempt[@]} )); then
+    bash "$revalidate_source_binding_script" --run-attempt "${source_attempt[@]}" "$stage"
+  fi
+}
+
 revalidate_target() {
   local stage="$1"
 
   bash "$revalidate_deploy_script" "$target_pr_number" "$target_head_sha" || return 1
   bash "$revalidate_source_binding_script" \
     "$target_pr_number" "$target_head_sha" "$target_base_sha" "$target_merge_sha" "$stage" || return 1
-  if (( ${#source_attempt[@]} )); then
-    bash "$revalidate_source_binding_script" --run-attempt "${source_attempt[@]}" "$stage"
-  fi
+  revalidate_source_attempt "$stage"
 }
 
 inspect_labels() {
@@ -614,6 +619,10 @@ if [[ "$namespace_state_available" == "true" &&
 fi
 if [[ -z "$revalidation_failure" && "$namespace_intact" != "true" ]]; then
   revalidation_failure="namespace ${selected_namespace} identity or allocation changed"
+fi
+if [[ -z "$revalidation_failure" ]] &&
+  ! revalidate_source_attempt "after verifying the victim and immediately before deletion"; then
+  revalidation_failure="target PR #${target_pr_number} source attempt could not be revalidated"
 fi
 
 if [[ -n "$revalidation_failure" ]]; then

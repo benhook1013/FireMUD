@@ -898,7 +898,7 @@ verify_branch_publication() {
       (.jobs | type == "array") and .total_count == (.jobs | length) and
       all(.jobs[]; type == "object" and (.name | type == "string")) and
       ([.jobs[] | select(.name == "Promote Smoke-Tested Runtime Images")] |
-        length <= 1 and all(.[]; .run_id == $id and
+        length == 1 and all(.[]; .run_id == $id and
           ((has("run_attempt") | not) or .run_attempt == $attempt) and
           .status == "completed" and (.conclusion | type == "string"))))
   ' <<<"$jobs" >/dev/null || return 2

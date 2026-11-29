@@ -186,8 +186,12 @@ if set(publish.get("needs", [])) != {
     "image-meta", "select-protected-runtime-digests", "pin-protected-runtime-digests", "smoke-full",
 }:
     raise SystemExit("canonical runtime publication must depend on the pinned digests and exact smoke job")
-if publish.get("env", {}).get("RUNTIME_DIGESTS") != pinned_digests:
-    raise SystemExit("canonical promotion must consume the same pinned runtime digest set as smoke")
+publish_env = publish.get("env", {})
+for step in publish.get("steps", []):
+    if "docker buildx imagetools create" in step.get("run", ""):
+        effective_digests = step.get("env", {}).get("RUNTIME_DIGESTS", publish_env.get("RUNTIME_DIGESTS"))
+        if effective_digests != pinned_digests:
+            raise SystemExit("canonical promotion must consume the same pinned runtime digest set as smoke")
 publish_text = "\n".join(
     step.get("run", "")
     for step in publish.get("steps", [])
@@ -253,7 +257,7 @@ grep -Fq 'image-meta is missing exact CI/branch guard' "$fixture_dir/negative-ru
 }
 
 # Keep callback coverage wide while retaining the protected writer and proof guards.
-for mutation in filtered-callback failed-callback unprotected-writer tag-only-smoke unrelated-promotion-digests; do
+for mutation in filtered-callback failed-callback unprotected-writer tag-only-smoke unrelated-promotion-digests step-promotion-digests; do
   negative_runtime_workflow="$fixture_dir/$mutation-runtime-images.yml"
   python3 - "$ROOT_DIR/.github/workflows/runtime-images.yml" "$negative_runtime_workflow" "$mutation" <<'PY'
 import sys
@@ -272,10 +276,14 @@ elif mutation == "unprotected-writer":
     job["if"] = job["if"].replace("needs.image-meta.outputs.head_branch == 'main'", "true")
 elif mutation == "tag-only-smoke":
     del workflow["jobs"]["smoke-full"]["with"]["runtime_digests"]
-else:
+elif mutation == "unrelated-promotion-digests":
     workflow["jobs"]["publish-runtime-images"]["env"]["RUNTIME_DIGESTS"] = (
         "${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}"
     )
+else:
+    step = next(step for step in workflow["jobs"]["publish-runtime-images"]["steps"]
+                if "docker buildx imagetools create" in step.get("run", ""))
+    step.setdefault("env", {})["RUNTIME_DIGESTS"] = "${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}"
 target.write_text(yaml.safe_dump(workflow, sort_keys=False))
 PY
   if assert_branch_publication_contract \
@@ -291,7 +299,7 @@ PY
       expected='registry writer publish-runtime-images is missing protected publication guard' ;;
     tag-only-smoke)
       expected='full-stack smoke must consume the complete pinned runtime digest set' ;;
-    unrelated-promotion-digests)
+    unrelated-promotion-digests|step-promotion-digests)
       expected='canonical promotion must consume the same pinned runtime digest set as smoke' ;;
   esac
   grep -Fq "$expected" "$fixture_dir/$mutation-output" || {

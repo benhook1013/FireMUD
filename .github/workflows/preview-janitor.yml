@@ -50,6 +50,8 @@ jobs:
       - name: Set up canonical Python
         id: canonical-python
         uses: ./.github/actions/setup-python
+        with:
+          requirements: yaml
 
       - name: Verify preview cluster access
         id: cluster-access
@@ -81,6 +83,7 @@ jobs:
           fi
 
       - name: Write hosted identity requester kubeconfig
+        id: requester-kubeconfig
         if: ${{ steps.certificate-identity.outputs.mode == 'hosted-controller' && steps.requester-credentials.outputs.available == 'true' }}
         uses: ./.github/actions/write-kubeconfig
         with:
@@ -117,7 +120,7 @@ jobs:
           esac
 
       - name: Prune stale preview namespaces without certificate tooling
-        if: ${{ failure() && steps.cluster-access.outcome == 'success' && steps.canonical-python.outcome == 'success' && steps.certificate-identity.outcome == 'failure' }}
+        if: ${{ failure() && steps.cluster-access.outcome == 'success' && steps.canonical-python.outcome == 'success' && (steps.certificate-identity.outcome == 'failure' || steps.requester-kubeconfig.outcome == 'failure') }}
         env:
           KUBECONFIG: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
           GH_TOKEN: ${{ github.token }}

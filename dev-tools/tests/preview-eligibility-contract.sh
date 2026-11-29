@@ -384,7 +384,10 @@ import yaml
 
 workflow = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
 steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+metadata = [step for step in steps if step.get("id") == "target-metadata"]
 eligibility = [step for step in steps if step.get("name") == "Resolve preview eligibility"]
+if len(metadata) != 1 or metadata[0].get("env", {}).get("DERIVED_BASE_REF") != "${{ steps.derive.outputs.base_ref }}":
+    raise SystemExit("preview target metadata must bind the base ref from the verified derive outputs")
 if len(eligibility) != 1 or eligibility[0].get("env", {}).get("TARGET_BASE_REF") != "${{ steps.target-metadata.outputs.base_ref }}":
     raise SystemExit("preview eligibility must consume the base ref resolved from the live PR tuple")
 PY
