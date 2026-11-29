@@ -198,11 +198,13 @@ docker() {
           return $?
         fi
         if [[ "$operation" == config && ( $# -eq 1 || ( $# -eq 3 && "$2" == --format && "$3" == json ) ) ]]; then
-          if [[ "${SMOKE_TEST_ASSERT_TAG_ONLY:-false}" == true && $# -eq 1 ]]; then
-            command docker compose "${compose_options[@]}" config --format json |
-              jq -e --arg image "ghcr.io/benhook1013/account-service:$SMOKE_IMAGE_TAG" \
-                '.services["account-service"].image == $image'
-            return $?
+          if [[ "${SMOKE_TEST_ASSERT_TAG_ONLY:-false}" == true ]]; then
+            local model
+            model="$(command docker compose "${compose_options[@]}" config --format json)" || return $?
+            jq -e --arg image "ghcr.io/benhook1013/account-service:$SMOKE_IMAGE_TAG" \
+              '.services["account-service"].image == $image' <<<"$model" >/dev/null || return $?
+            if [[ $# -eq 3 ]]; then printf '%s\n' "$model"; fi
+            return 0
           fi
           command docker compose "${compose_options[@]}" "$@"
           return $?
@@ -367,6 +369,8 @@ steps = (step for job in workflow["jobs"].values() for step in job["steps"])
 print(next(step["run"] for step in steps if step.get("name") == "🧹 Stop Smoke Stack"))
 PY_STOP
   local retained_run_id="$TEST_RUN_ID-deliberate-keep"
+  local check_stop_config=true
+  if [[ "$DIAGNOSTICS_ONLY" == true ]]; then check_stop_config=false; fi
   (
     cd "$ROOT_DIR"
     unset FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH
@@ -374,7 +378,7 @@ PY_STOP
       GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$retained_run_id-1" \
       FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
       SMOKE_IMAGE_TAG=contract-smoke-tag FIREMUD_SMOKE_RUNTIME_DIGESTS='' \
-      SMOKE_TEST_CHECK_STOP_CONFIG=true SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$stop_step"
+      SMOKE_TEST_CHECK_STOP_CONFIG="$check_stop_config" SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$stop_step"
   )
   [[ -e "$TEST_OWNERSHIP_DIR/$retained_run_id.down" && ! -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
   local retained_cert_root

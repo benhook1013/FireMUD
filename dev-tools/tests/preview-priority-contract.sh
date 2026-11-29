@@ -291,11 +291,12 @@ if [[ "$1" == get && "$2" == namespace && "$3" == pr-901 &&
   if [[ "${FAKE_PR_901_PROOF_REMOVED_ON_FRESH_REFRESH:-false}" == true ]]; then
     if [[ "$count" == 2 ]]; then
       proof_complete=true
+      snapshot_resource_version=rv-proof-complete
     elif [[ "$count" -gt 2 ]]; then
       proof_complete=false
       snapshot_resource_version=rv-proof-removed
     fi
-    printf 'proof snapshot %s: %s\n' "$count" "$proof_complete" >> "$FAKE_NAMESPACE_SNAPSHOT_LOG"
+    printf 'proof snapshot %s: %s %s\n' "$count" "$proof_complete" "$snapshot_resource_version" >> "$FAKE_NAMESPACE_SNAPSHOT_LOG"
   fi
   if [[ "$proof_complete" == true ]]; then
     snapshot_proof_base="$snapshot_base"
@@ -1667,8 +1668,8 @@ run_proof_retry_contract() (
   reset_case
   seed_reserved_holder_with_old_namespace_version
   FAKE_PR_901_PROOF_REMOVED_ON_FRESH_REFRESH=true fixture_reconcile >"$case_output"
-  grep -Fqx 'proof snapshot 2: true' "$FAKE_NAMESPACE_SNAPSHOT_LOG"
-  grep -Fqx 'proof snapshot 3: false' "$FAKE_NAMESPACE_SNAPSHOT_LOG"
+  grep -Fqx 'proof snapshot 2: true rv-proof-complete' "$FAKE_NAMESPACE_SNAPSHOT_LOG"
+  grep -Fqx 'proof snapshot 3: false rv-proof-removed' "$FAKE_NAMESPACE_SNAPSHOT_LOG"
   grep -Fq 'Refreshed Namespace resource-version fence' "$case_output"
   test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
   jq -se 'length == 2
@@ -1684,6 +1685,19 @@ run_proof_retry_contract() (
   test ! -e "$FAKE_DISPATCH_LOG"
   jq -e '.data["pr-901"] == null' "$FAKE_RETRY_HOLDER" >/dev/null
   test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 2
+
+  for ambiguous_status in 408 409; do
+    reset_case
+    seed_retry_holder 2
+    if FAKE_DISPATCH_HTTP_STATUS="$ambiguous_status" fixture_reconcile >"$case_output" 2>&1; then
+      echo 'uncertain provider response was reported successful' >&2
+      exit 1
+    fi
+    grep -Fq "HTTP=$ambiguous_status); proof-retry budget remains charged" "$case_output"
+    jq -e '(.data["pr-901"] | fromjson) | .phase == "SEND_STARTED" and .count == 3' "$FAKE_RETRY_HOLDER" >/dev/null
+    test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 2
+    test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+  done
 
   reset_case
   seed_retry_holder 2
@@ -5095,10 +5109,11 @@ reconciler_expired_source_output="$TEMP_DIR/reconciler-expired-source.out"
 grep -Fq 'Dispatching preview render for PR #901' "$reconciler_expired_source_output"
 test -s "$FAKE_DISPATCH_LOG"
 
-for observation_case in duplicate-rows lookup-overflow workflow-run-only consumer-manual-title consumer-source-branch consumer-default-path consumer-nondefault-path consumer-wrong-workflow-id consumer-wrong-tuple consumer-title-only consumer-stale-attempt consumer-finished consumer-finished-without-proof consumer-active-jobs-unavailable consumer-job-attempt-missing consumer-job-attempt-mismatch consumer-job-attempt-null consumer-steps-missing; do
+for observation_case in duplicate-rows lookup-overflow workflow-run-only consumer-manual-title consumer-source-branch consumer-default-path consumer-nondefault-path consumer-wrong-workflow-id consumer-wrong-tuple consumer-title-only consumer-stale-attempt consumer-finished consumer-finished-without-proof consumer-active-jobs-unavailable consumer-job-attempt-missing consumer-job-attempt-mismatch consumer-job-attempt-null consumer-steps-missing retry-consumer-exact retry-consumer-unverified retry-consumer-other-comparison; do
 reset_case
 reconciler_active_status_advance_output="$TEMP_DIR/reconciler-active-status-advance-${observation_case}.out"
-consumer_run="$(jq -cn --arg observation "$observation_case" --arg head "$preview_head_sha" '
+consumer_run="$(jq -cn --arg observation "$observation_case" --arg head "$preview_head_sha" \
+  --arg tuple "pr-901-base-${preview_base_sha}-head-${preview_head_sha}-merge-${preview_merge_sha}" '
   {id:5256,run_attempt:1,event:"workflow_run",
   workflow_id:(if $observation == "consumer-wrong-workflow-id" then 1 else 357129350 end),
   path:(".github/workflows/hosted-identity-request.yml"
@@ -5109,7 +5124,12 @@ consumer_run="$(jq -cn --arg observation "$observation_case" --arg head "$previe
   head_branch:(if $observation | IN("consumer-source-branch", "consumer-default-path", "consumer-nondefault-path",
     "consumer-wrong-workflow-id", "consumer-wrong-tuple") then "feature-preview" else "develop" end),
   head_sha:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  display_title:(if $observation == "consumer-manual-title" then "Preview dispatch pr-901-base-unknown-head-" + $head + "-merge-unknown" else "PR preview 901" end),
+  display_title:(if $observation == "consumer-manual-title" then "Preview dispatch pr-901-base-unknown-head-" + $head + "-merge-unknown"
+    elif $observation | startswith("retry-consumer-") then
+      "Preview retry 01234567-0123-4123-8123-0123456789ab "
+      + (if $observation == "retry-consumer-other-comparison" then ($tuple | sub("pr-901"; "pr-902")) else $tuple end)
+      + " source-run-5255-attempt-1"
+    else "PR preview 901" end),
   repository:{full_name:"example/FireMUD"},head_repository:{full_name:"example/FireMUD"},status:"in_progress"}')"
 namespace_absent_on_initial=false
 proof_complete=false
@@ -5139,7 +5159,7 @@ fi
       {total_count:1,jobs:[{name:"Validate Trusted Preview Target",run_id:5256,
         run_attempt:(if $observation == "consumer-job-attempt-mismatch" then 2 elif $observation == "consumer-job-attempt-null" then null else 1 end),
         head_sha:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",status:"completed",conclusion:"success",
-        steps:[{name:(if $observation == "consumer-title-only" then "Verify workflow source and immutable PR metadata"
+        steps:[{name:(if ($observation | IN("consumer-title-only", "retry-consumer-unverified")) then "Verify workflow source and immutable PR metadata"
           elif $observation == "consumer-wrong-tuple" then ($tuple | sub("pr-901"; "pr-902")) else $tuple end),
           status:"completed",conclusion:"success"}]}]}
         | if $observation == "consumer-job-attempt-missing" then .jobs[0] |= del(.run_attempt)
@@ -5165,7 +5185,8 @@ fi
 ) > "$reconciler_active_status_advance_output" 2>&1
 if [[ "$observation_case" == duplicate-rows || "$observation_case" == workflow-run-only ||
   "$observation_case" == consumer-source-branch || "$observation_case" == consumer-default-path ||
-  "$observation_case" == consumer-job-attempt-missing || "$observation_case" == consumer-manual-title ]]; then
+  "$observation_case" == consumer-job-attempt-missing || "$observation_case" == consumer-manual-title ||
+  "$observation_case" == retry-consumer-exact ]]; then
   grep -Fqx \
     "Skipping proof retry for PR #901: preview source or trusted consumer run 5256 for ${preview_base_sha}/${preview_head_sha}/${preview_merge_sha} is already queued or in progress." \
     "$reconciler_active_status_advance_output"
@@ -5175,7 +5196,7 @@ if [[ "$observation_case" == duplicate-rows || "$observation_case" == workflow-r
   if [[ "$observation_case" == consumer-manual-title ]]; then
     cmp "$TEMP_DIR/active-manual-consumer-holder-before" "$FAKE_RETRY_HOLDER"
   fi
-elif [[ "$observation_case" == consumer-stale-attempt || "$observation_case" == lookup-overflow || "$observation_case" == consumer-active-jobs-unavailable || "$observation_case" == consumer-job-attempt-mismatch || "$observation_case" == consumer-job-attempt-null || "$observation_case" == consumer-steps-missing ]]; then
+elif [[ "$observation_case" == consumer-stale-attempt || "$observation_case" == lookup-overflow || "$observation_case" == consumer-active-jobs-unavailable || "$observation_case" == consumer-job-attempt-mismatch || "$observation_case" == consumer-job-attempt-null || "$observation_case" == consumer-steps-missing || "$observation_case" == retry-consumer-unverified ]]; then
   grep -Fqx \
     "Skipping proof retry for PR #901: active preview tuple lookup unavailable; retry budget unchanged." \
     "$reconciler_active_status_advance_output"

@@ -731,18 +731,30 @@ jobs:
           IMAGE_TAG: ${{ needs.validate-target.outputs.image_tag }}
         run: |
           set -euo pipefail
+          report_unknown_proof() {
+            printf '%s\n' 'proceed=true' 'proof_unknown=true' >> "$GITHUB_OUTPUT"
+          }
           namespace_uid="$RETRY_NAMESPACE_UID"
           if [[ -z "$namespace_uid" ]]; then
-            snapshot="$(kubectl get namespace "$RUNTIME_NAMESPACE" --ignore-not-found -o json --request-timeout=10s)"
+            if ! snapshot="$(kubectl get namespace "$RUNTIME_NAMESPACE" --ignore-not-found -o json --request-timeout=10s)"; then
+              report_unknown_proof
+              exit 0
+            fi
             if [[ -z "$snapshot" ]]; then
               echo 'proceed=true' >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            namespace_uid="$(jq -er '.metadata.uid | select(type == "string" and length > 0)' <<<"$snapshot")"
+            if ! namespace_uid="$(jq -er '.metadata.uid | select(type == "string" and length > 0)' <<<"$snapshot")"; then
+              report_unknown_proof
+              exit 0
+            fi
           fi
 
-          result="$(bash ./dev-tools/hosted/preview/check-preview-proof-retry.sh \
-            "$RUNTIME_NAMESPACE" "$namespace_uid" "$BASE_SHA" "$HEAD_SHA" "$MERGE_SHA" "$IMAGE_TAG")"
+          if ! result="$(bash ./dev-tools/hosted/preview/check-preview-proof-retry.sh \
+            "$RUNTIME_NAMESPACE" "$namespace_uid" "$BASE_SHA" "$HEAD_SHA" "$MERGE_SHA" "$IMAGE_TAG")"; then
+            report_unknown_proof
+            exit 0
+          fi
           case "$result" in
             proof-missing) echo 'proceed=true' >> "$GITHUB_OUTPUT" ;;
             proof-complete|namespace-changed)
@@ -752,13 +764,14 @@ jobs:
                 echo "::notice::Preview preparation failure publication skipped: $result."
               fi
               ;;
-            *) exit 1 ;;
+            *) report_unknown_proof ;;
           esac
 
       - name: Publish trusted preview preparation failure
         if: ${{ steps.recheck-preparation-failure.outputs.proceed == 'true' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
+          PREVIEW_PROOF_UNKNOWN: ${{ steps.recheck-preparation-failure.outputs.proof_unknown }}
           SOURCE_RUN_ID: ${{ needs.validate-target.outputs.render_run_id }}
           SOURCE_RUN_ATTEMPT: ${{ needs.validate-target.outputs.render_run_attempt }}
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}
@@ -778,7 +791,7 @@ jobs:
               context,
               core,
               mode: "failure",
-              markerPolicy: "replace",
+              markerPolicy: process.env.PREVIEW_PROOF_UNKNOWN === "true" ? "preparation-diagnostic" : "replace",
               statePolicy: "expected-open",
               telnetPort: "unavailable",
               failureStage: "prepare-runtime",

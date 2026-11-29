@@ -3,6 +3,7 @@
 const { execFileSync } = require("child_process");
 
 const PREVIEW_SUMMARY_MARKER = "<!-- firemud-preview-summary -->";
+const PREPARATION_DIAGNOSTIC_MARKER = "<!-- firemud-preview-preparation-diagnostic -->";
 const LEGACY_SUMMARY_PREFIX = "### Preview Summary";
 const RECLAIMED_MARKER = "<!-- firemud-preview-reclaimed -->";
 const PREVIEW_STATE_POLICIES = new Set([
@@ -26,7 +27,7 @@ function isRetryableLiveFenceError(error) {
 async function readLiveFence(core, description, operation) {
   for (let attempt = 1; attempt <= LIVE_FENCE_MAX_ATTEMPTS; attempt += 1) {
     try {
-      return await operation();
+      return await operation(attempt);
     } catch (error) {
       if (!isRetryableLiveFenceError(error) || attempt === LIVE_FENCE_MAX_ATTEMPTS) {
         throw error;
@@ -53,12 +54,13 @@ function commentTimestamp(comment) {
   return Number.isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed;
 }
 
-function oldestPreviewComment(comments) {
+function oldestPreviewComment(comments, marker) {
   const isBotAuthored = (comment) => comment.user?.login === "github-actions[bot]";
   const isWorkflowComment = (comment) =>
-    isBotAuthored(comment) && (comment.body ?? "").includes(PREVIEW_SUMMARY_MARKER);
+    isBotAuthored(comment) && (comment.body ?? "").includes(marker);
   const isLegacyWorkflowComment = (comment) =>
-    isBotAuthored(comment) && (comment.body ?? "").startsWith(LEGACY_SUMMARY_PREFIX);
+    marker === PREVIEW_SUMMARY_MARKER && isBotAuthored(comment) &&
+    (comment.body ?? "").startsWith(LEGACY_SUMMARY_PREFIX);
   const previewComments = [];
   const seenCommentIds = new Set();
   for (const comment of comments) {
@@ -267,7 +269,11 @@ async function publishPreviewComment({
   }
 
   const summaryText = summaryExecutor("bash", args, { encoding: "utf8" });
-  const bodyLines = [PREVIEW_SUMMARY_MARKER, LEGACY_SUMMARY_PREFIX, "", summaryText.trimEnd()];
+  const preparationDiagnostic = markerPolicy === "preparation-diagnostic";
+  const marker = preparationDiagnostic ? PREPARATION_DIAGNOSTIC_MARKER : PREVIEW_SUMMARY_MARKER;
+  const bodyLines = preparationDiagnostic
+    ? [marker, "### Preview preparation failed", "", "The cluster could not verify the current preview proof.", "", summaryText.trimEnd()]
+    : [marker, LEGACY_SUMMARY_PREFIX, "", summaryText.trimEnd()];
   if (includeDemoCredentials) {
     bodyLines.push(`- Demo login username: ${process.env.DEMO_SMOKE_USERNAME}`);
     bodyLines.push(`- Demo login email: ${process.env.DEMO_SMOKE_EMAIL}`);
@@ -280,7 +286,7 @@ async function publishPreviewComment({
     issue_number: prNumber,
     per_page: 100,
   });
-  const { existing, previewComments } = oldestPreviewComment(comments);
+  const { existing, previewComments } = oldestPreviewComment(comments, marker);
 
   const verifyCurrentPublicationFence = async () => {
     const { data: latestPullRequest } = await getCurrentPullRequest();
@@ -296,8 +302,10 @@ async function publishPreviewComment({
   const verifyPublicationSourceAttempt = async () => {
     let currentAttemptVerified = false;
     try {
-      currentAttemptVerified = await readLiveFence(core, "source attempt lookup",
-        () => verifyCurrentSourceAttempt(github, context));
+      currentAttemptVerified = await readLiveFence(core, "source attempt lookup", async attempt => {
+        if (attempt > 1 && !(await verifyCurrentPublicationFence())) return false;
+        return verifyCurrentSourceAttempt(github, context);
+      });
     } catch {
       core.info(`Unable to verify the current source attempt for ${staleDescription} on PR #${prNumber}.`);
       return false;

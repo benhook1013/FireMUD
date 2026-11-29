@@ -650,7 +650,13 @@ use_completed_duplicate_publication() {
       attempt_title="${historic_title} attempt-${source_attempt}"
     fi
     if [[ -n "$observed_inventory" ]]; then
-      inventory="$observed_inventory"
+      if [[ -n "$observed_event" ]]; then
+        inventory="$observed_inventory"
+      else
+        inventory="$(jq -ce --arg event "$publisher_event" --arg lower "$older_created" '
+          {workflow_runs: [.[] | .workflow_runs[] | select(.event == $event and .created_at >= $lower)]}
+        ' <<<"$observed_inventory")" || return 2
+      fi
     else
       if ! inventory="$(fetch_publisher_runs "$publisher_event" "$older_created" "$upper" \
         "$(publisher_inventory_budget "$event_share")")"; then
@@ -780,6 +786,7 @@ use_completed_duplicate_publication() {
 
 find_completed_alternate_publication() {
   local alternate_sources="$1" lookup_deadline="$2" proof_origin="${3:-alternate}"
+  local observed_inventory="${4:-}"
   local -a candidates
   local index older_state status pending=false
   mapfile -t candidates <<<"$alternate_sources"
@@ -796,7 +803,7 @@ find_completed_alternate_publication() {
     local candidate_deadline=$((SECONDS + (share < 90 ? share : 90)))
     (( candidate_deadline <= lookup_deadline )) || candidate_deadline="$lookup_deadline"
     status=0
-    use_completed_duplicate_publication "$older_state" "$candidate_deadline" "$proof_origin" || status=$?
+    use_completed_duplicate_publication "$older_state" "$candidate_deadline" "$proof_origin" "$observed_inventory" || status=$?
     if (( status == 0 )); then return 0; fi
     if (( status == 2 || SECONDS >= candidate_deadline )); then pending=true; fi
   done
@@ -982,20 +989,25 @@ wait_for_pr_publisher() {
     local events_left=${#direct_publisher_events[@]} event_share event_deadline
     local -A deferred_proofs=()
     local state run_id run_status run_conclusion run_url
+    local direct_deadline="$publisher_deadline"
+    if [[ "$alternate_sources" == found$'\t'* ]]; then
+      # Preserve half the remaining wall time for known replacement proof.
+      direct_deadline=$((SECONDS + (publisher_deadline - SECONDS + 1) / 2))
+    fi
     publisher_payload=""
     fetch_failed=false
     local poll_upper_bound
     poll_upper_bound="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     # Preserve complete discovery within the verified source creation window.
     for publisher_event in "${direct_publisher_events[@]}"; do
-      event_share="$(publisher_event_budget "$publisher_deadline" "$events_left")"
+      event_share="$(publisher_event_budget "$direct_deadline" "$events_left")"
       events_left=$((events_left - 1))
       if (( event_share <= 0 )); then
         fetch_failed=true
         break
       fi
       event_deadline=$((SECONDS + event_share))
-      (( event_deadline <= publisher_deadline )) || event_deadline="$publisher_deadline"
+      (( event_deadline <= publisher_deadline )) || event_deadline="$direct_deadline"
       if ! event_payload="$(
         fetch_publisher_runs "${publisher_event}" "${source_created_at}" "${poll_upper_bound}" \
           "$(publisher_inventory_budget "$event_share")"
@@ -1012,7 +1024,7 @@ wait_for_pr_publisher() {
       if [[ "$run_status" == "completed" && "$run_conclusion" == "success" ]]; then
         # With enough wall time for slower proof, finish bounded discovery
         # before starting it. Keep the fast path when the entire wait is short.
-        if (( publisher_deadline - SECONDS > 45 )); then
+        if (( direct_deadline - SECONDS > 45 )); then
           deferred_proofs["$publisher_event"]="$event_payload"
           continue
         fi
@@ -1028,14 +1040,14 @@ wait_for_pr_publisher() {
     local deferred_count=${#deferred_proofs[@]}
     for publisher_event in "${direct_publisher_events[@]}"; do
       [[ -n "${deferred_proofs[$publisher_event]:-}" ]] || continue
-      event_share="$(publisher_event_budget "$publisher_deadline" "$deferred_count" "$((publisher_deadline - SECONDS))")"
+      event_share="$(publisher_event_budget "$direct_deadline" "$deferred_count" "$((direct_deadline - SECONDS))")"
       deferred_count=$((deferred_count - 1))
       if (( event_share <= 0 )); then
         receipt_unavailable=true
         break
       fi
       event_deadline=$((SECONDS + event_share))
-      (( event_deadline <= publisher_deadline )) || event_deadline="$publisher_deadline"
+      (( event_deadline <= publisher_deadline )) || event_deadline="$direct_deadline"
       receipt_status=0
       use_completed_duplicate_publication "$source_state" "$event_deadline" direct \
         "${deferred_proofs[$publisher_event]}" "$publisher_event" || receipt_status=$?
@@ -1196,7 +1208,16 @@ wait_for_pr_publisher() {
         # The producer and terminal run details are separate observations.
         # Check for a new publisher only after those reads have completed.
         local fresh_payload fresh_state observed_successes fresh_successes
-        if ! fresh_payload="$(refresh_publisher_inventory "$publisher_deadline" "$source_created_at")" ||
+        local coverage_start="$source_created_at" older_state older_created alternate_coverage
+        while IFS= read -r older_state; do
+          [[ "$older_state" == found$'\t'* ]] || continue
+          IFS=$'\t' read -r _ _ _ _ _ _ older_created _ <<<"$older_state"
+          if [[ "$older_created" < "$coverage_start" ]]; then coverage_start="$older_created"; fi
+        done <<<"$alternate_sources"
+        if ! alternate_coverage="$(refresh_publisher_inventory "$publisher_deadline" "$coverage_start")" ||
+          ! fresh_payload="$(jq -ce --arg lower "$source_created_at" '
+            map(.workflow_runs |= map(select(.created_at >= $lower)))
+          ' <<<"$alternate_coverage")" ||
           ! fresh_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-terminal \
             <<<"$fresh_payload")"; then
           coverage_unavailable=true
@@ -1213,6 +1234,16 @@ wait_for_pr_publisher() {
               [.[] | .workflow_runs[] | select(.id == $publisher.id)] |
                 length == 1 and .[0].run_attempt == $publisher.run_attempt
             ' <<<"$fresh_payload" >/dev/null; }; then
+          sleep "$sleep_seconds"
+          continue
+        fi
+        # Use the complete final publisher inventory for replacement attempts as
+        # well. A replacement can acquire proof without changing its producer row.
+        handoff_status=0
+        find_completed_alternate_publication "$alternate_sources" "$publisher_deadline" handoff "$alternate_coverage" ||
+          handoff_status=$?
+        if (( handoff_status == 0 )); then return 0; fi
+        if (( handoff_status == 2 )); then
           sleep "$sleep_seconds"
           continue
         fi

@@ -1702,13 +1702,18 @@ dispatch_candidates() {
                 and (if .event == "pull_request" then native_pr_binding($pr_number; $head_sha; $merge_sha)
                      else .path == ".github/workflows/preview.yml" and .head_sha == $head_sha
                        and ([.pull_requests[]? | select(.number == $pr_number)] | length) == 1 end);
+              def retry_consumer_title:
+                .event == "workflow_run" and .head_branch == $default_branch
+                and (.display_title | test(
+                  "\\APreview retry [a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12} "
+                  + $retry_run_suffix + " source-run-[1-9][0-9]*-attempt-[1-9][0-9]*\\z"));
               def trusted_consumer:
                 native_same_repo and .workflow_id == $consumer_workflow_id and .event == "workflow_run"
                 and (.head_sha | type == "string" and test("^[0-9a-f]{40}$"))
                 and (.path | IN(".github/workflows/hosted-identity-request.yml",
                   ".github/workflows/hosted-identity-request.yml@" + $default_branch,
                   ".github/workflows/hosted-identity-request.yml@refs/heads/" + $default_branch))
-                and (.display_title == $pr_title or .display_title == $run_name or manual_title);
+                and (.display_title == $pr_title or .display_title == $run_name or manual_title or retry_consumer_title);
               .[]
               | select(
                   (
@@ -1726,7 +1731,8 @@ dispatch_candidates() {
                 )
               | if trusted_dispatch then {id, exact: true}
                 else {id, run_attempt, event, head_sha, exact: false,
-                  manual_title: (if dispatch_source and manual_title then .display_title else "" end)} end
+                  expected_title: (if (dispatch_source and manual_title) or retry_consumer_title
+                                   then .display_title else "" end)} end
             end
           end
         ' <<<"${active_preview_runs_json}"
@@ -1743,7 +1749,7 @@ dispatch_candidates() {
     tuple_step="Preview resolved tuple pr-${pr_number} base-${base_sha} head-${head_sha} merge-${merge_sha}"
     consumer_tuple="Trusted preview deploy tuple pr-${pr_number} base-${base_sha} head-${head_sha} merge-${merge_sha}"
     lookup_count=0
-    while IFS=$'\t' read -r run_id run_attempt run_event run_head manual_title; do
+    while IFS=$'\t' read -r run_id run_attempt run_event run_head expected_title; do
       [[ -n "$run_id" ]] || continue
       if (( lookup_count >= 3 )); then
         active_preview_lookup_unknown=true
@@ -1752,9 +1758,13 @@ dispatch_candidates() {
       lookup_count=$((lookup_count + 1))
       lookup_status=0
       if [[ "$run_event" == workflow_run ]]; then
-        trusted_consumer_has_tuple "$run_id" "$run_attempt" "$run_head" "$consumer_tuple" || lookup_status=$?
+        trusted_consumer_has_tuple "$run_id" "$run_attempt" "$run_head" "$consumer_tuple" "$expected_title" || lookup_status=$?
+        # The exact retry handoff can still be validating its tuple.
+        if [[ -n "$expected_title" && "$lookup_status" -eq 1 ]]; then
+          lookup_status=2
+        fi
       else
-        automatic_preview_has_tuple "$run_id" "$run_attempt" "$run_head" "$tuple_step" "$pr_number" "$run_event" "" "$manual_title" || lookup_status=$?
+        automatic_preview_has_tuple "$run_id" "$run_attempt" "$run_head" "$tuple_step" "$pr_number" "$run_event" "" "$expected_title" || lookup_status=$?
       fi
       if [[ "$lookup_status" -eq 0 ]]; then
         active_preview_run_id="$run_id"
@@ -1768,7 +1778,7 @@ dispatch_candidates() {
         active_preview_lookup_unknown=true
         dispatch_outcome_failed=true
       fi
-    done < <(jq -rs '[.[] | select(.exact | not)] | sort_by(.id) | reverse | .[] | [.id, .run_attempt, .event, .head_sha, .manual_title] | @tsv' <<<"$preview_candidates")
+    done < <(jq -rs '[.[] | select(.exact | not)] | sort_by(.id) | reverse | .[] | [.id, .run_attempt, .event, .head_sha, .expected_title] | @tsv' <<<"$preview_candidates")
   fi
 
   if [[ -n "${active_preview_run_id}" ]]; then
@@ -1881,7 +1891,8 @@ dispatch_candidates() {
     "${dispatch_http_status}" == 204 ]]; then
     dispatch_sent=true
     break
-  elif [[ "${dispatch_status_line_count}" -eq 1 && "${dispatch_http_status}" =~ ^4[0-9][0-9]$ ]]; then
+  elif [[ "${dispatch_exit}" -ne 0 && "${dispatch_status_line_count}" -eq 1 &&
+    ( "${dispatch_http_status}" == 422 || "$rate_limited_dispatch" == true ) ]]; then
     dispatch_outcome_failed=true
     echo "GitHub confirmed preview dispatch rejection for PR #${pr_number} (HTTP ${dispatch_http_status})."
     if ! compensate_rejected_proof_retry "$namespace" "$pr_number" SEND_STARTED; then

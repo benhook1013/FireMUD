@@ -308,7 +308,9 @@ module.exports = async function admitPrRuntimeRefresh({
     const queryIds = new Set();
     for (let page = 1; page <= inventoryPages; page++) {
       const {data: inventory} = await github.rest.actions.listWorkflowRuns({
-        ...contextRepo, workflow_id: runtimeWorkflow.id, event, status, per_page: pageSize, page,
+        ...contextRepo, workflow_id: runtimeWorkflow.id, event, per_page: pageSize, page,
+        ...(status ? {status} : {}),
+        ...(event === 'pull_request' ? {head_sha: input.head_sha} : {}),
         ...(createdSince ? {created: `${createdSince}..${createdUntil ?? "*"}`} : {}),
       });
       if (!Number.isSafeInteger(inventory?.total_count) || inventory.total_count < 0 ||
@@ -323,7 +325,7 @@ module.exports = async function admitPrRuntimeRefresh({
       }
       seen += inventory.workflow_runs.length;
       for (const run of inventory.workflow_runs) {
-        if (run?.event !== event || run.status !== status) {
+        if (run?.event !== event || (status && run.status !== status)) {
           throw new Error('Runtime inventory contains an unexpected event or status.');
         }
         if (isPositiveInteger(run.id)) {
@@ -396,12 +398,10 @@ module.exports = async function admitPrRuntimeRefresh({
     const exactRuns = [];
     try {
       for (const event of inventoryEvents) {
-        for (const status of activeStatuses) {
-          await collectInventory(event, status, undefined, exactRuns);
-        }
+        await collectInventory(event, undefined, undefined, exactRuns);
       }
 
-      const activeRuns = mergeRunObservations(exactRuns);
+      const activeRuns = mergeRunObservations(exactRuns.filter(run => activeStatuses.has(run.status)));
       activeRuns.sort(rankRuns);
       if (activeRuns.length === 0) return null;
       // An older active producer only matters if no newer completed run supersedes it.

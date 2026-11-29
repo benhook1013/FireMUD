@@ -121,12 +121,12 @@ function admissionFixture() {
         const jobs = receiverJobs.get(`${run_id}:${attempt_number}`) || [];
         return {data: {total_count: jobs.length, jobs}};
       },
-      listWorkflowRuns: async ({workflow_id, status, event, per_page, page, created}) => {
+      listWorkflowRuns: async ({workflow_id, status, event, per_page, page, created, head_sha}) => {
         assert.equal(workflow_id, 42);
         assert.equal(per_page, 100);
         assert.ok(Number.isSafeInteger(page) && page > 0 && page <= 3);
         state.afterInventory?.({event, status, page});
-        const matching = runs.filter(run => (!status || run.status === status) && run.event === event &&
+        const matching = runs.filter(run => (!status || run.status === status) && run.event === event && (!head_sha || run.head_sha === head_sha) &&
           (!created || (() => {
             const [start, end] = created.split('..');
             const timestamp = Date.parse(run.created_at);
@@ -326,7 +326,7 @@ test('a newer exact failure visible during live identity lookup defeats stale ac
   let identityReads = 0;
   api.get = async (...args) => {
     if (++identityReads === 3) {
-      assert.ok(f.state.lookups.some(({status, runIds}) => status === 'queued' && runIds.includes(old.id)));
+      assert.ok(f.state.lookups.some(({status, runIds}) => status === undefined && runIds.includes(old.id)));
       assert.deepEqual(f.state.producerReads, [], 'the first inventory does not authorize reuse');
       f.runs.push(failed);
     }
@@ -377,13 +377,13 @@ test('an exact native active producer appearing during live identity validation 
   assert.equal(f.claimRefs.size, 0);
 });
 
-test('a producer changing status between inventory queries is merged and reread', async () => {
+test('a producer changing active status remains visible without separate status filters', async () => {
   const f = admissionFixture();
   const run = f.makePullRequestRun({id: 220, status: 'queued'});
   f.runs.push(run);
   let transitioned = false;
   f.state.afterInventory = ({event, status}) => {
-    if (!transitioned && event === 'pull_request' && status === 'in_progress') {
+    if (!transitioned && event === 'pull_request' && status === undefined) {
       run.status = 'in_progress';
       transitioned = true;
     }
@@ -391,8 +391,8 @@ test('a producer changing status between inventory queries is merged and reread'
 
   assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
   assert.equal(transitioned, true);
-  assert.ok(f.state.lookups.some(call => call.status === 'queued' && call.runIds.includes(run.id)));
-  assert.ok(f.state.lookups.some(call => call.status === 'in_progress' && call.runIds.includes(run.id)));
+  assert.ok(f.state.lookups.some(call => call.status === undefined && call.runIds.includes(run.id)));
+  assert.ok(!f.state.lookups.some(call => call.status === 'in_progress' || call.status === 'queued'));
   assert.deepEqual(f.state.producerReads, [run.id, run.id], 'the selected attempt is reread before suppressing dispatch');
   assert.deepEqual(f.sent, []);
 });
@@ -497,7 +497,7 @@ test('completed producers still permit an exact repair', async () => {
     assert.equal(await admitRuntimeRefresh(f.admission), conclusion ? 'dispatched-observed' : 'already-active');
     assert.equal(f.sent.length, conclusion ? 1 : 0);
     assert.ok(f.state.lookups.some(call => call.event === 'pull_request' &&
-      call.status === 'queued' && call.runIds.includes(299)));
+      call.status === undefined && call.runIds.includes(299)));
     assert.ok(f.state.lookups.some(call => call.event === 'pull_request' &&
       call.status === 'completed' && call.runIds.includes(300) === Boolean(conclusion)));
   }
@@ -528,7 +528,7 @@ test('a still-active exact producer is not excluded by age or pagination', async
   f.runs.push(f.makePullRequestRun({created_at: '2024-01-01T00:00:00Z'}));
   assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
   assert.deepEqual(f.sent, []);
-  assert.ok(f.state.lookups.some(call => call.status === 'queued' && call.page === 2 && !call.created));
+  assert.ok(f.state.lookups.some(call => call.status === undefined && call.page === 2 && !call.created));
 });
 
 test('serialized admission reapplies preview policy after the inventory read only for preview requests', async () => {
@@ -901,8 +901,8 @@ test('a producer that completes while the final live tuple is pending cannot sup
   f.state.afterWait = () => { f.runs[0] = {...f.runs[0], status: 'completed', conclusion: 'failure'}; };
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
   assert.deepEqual(f.state.producerReads, []);
-  assert.deepEqual(f.state.lookups.filter(({event, status}) => event === 'pull_request' && status === 'queued')
-    .map(({runIds}) => runIds), [[300], []]);
+  assert.deepEqual(f.state.lookups.filter(({event, status}) => event === 'pull_request' && status === undefined)
+    .map(({runIds}) => runIds), [[300], [300]]);
   assert.deepEqual(f.state.commitRefs, [A, A, A, A]);
   assert.deepEqual(f.state.waits, [2000, 2000]);
   assert.equal(f.sent.length, 1);
@@ -2358,7 +2358,7 @@ test('duplicate unrelated run ID across the 101-row page boundary keeps fallback
     created_at: '2024-01-01T00:00:00Z',
   }));
   f.admission.github.rest.actions.listWorkflowRuns = async query => {
-    if (query.event === 'pull_request' && query.status === 'queued') {
+    if (query.event === 'pull_request' && query.status === undefined) {
       const rows = query.page === 1 ? firstPage : [{...firstPage[0]}];
       f.state.lookups.push({status: query.status, event: query.event, page: query.page,
         per_page: query.per_page, runIds: rows.map(run => run.id)});

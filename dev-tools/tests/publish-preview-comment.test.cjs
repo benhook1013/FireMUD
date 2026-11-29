@@ -444,7 +444,7 @@ test("publishes a failure only when the current successful render and final comp
     base: { sha: BASE_SHA },
     merge_commit_sha: MERGE_SHA,
   };
-  for (const result of ["current", "changed", "unavailable", "base-advanced", "changed-during-final-fence", "transient-final-lookup"]) {
+  for (const result of ["current", "changed", "unavailable", "base-advanced", "changed-during-final-fence", "transient-final-lookup", "closed-during-source-retry"]) {
     for (const comments of [
       [],
       [
@@ -455,7 +455,8 @@ test("publishes a failure only when the current successful render and final comp
       const observedAtGuard = [];
       const liveBaseShas = [BASE_SHA, BASE_SHA, BASE_SHA];
       const { calls } = await publish({
-        pullRequests: [current, current, current],
+        pullRequests: [current, current, current,
+          result === "closed-during-source-retry" ? {...current, state: "closed"} : current],
         liveBaseShas,
         comments,
         previewBaseSha: BASE_SHA,
@@ -470,7 +471,7 @@ test("publishes a failure only when the current successful render and final comp
             Object.entries(observed).map(([name, requests]) => [name, requests.length]),
           ));
           if (result === "unavailable") throw Object.assign(new Error("run read unavailable"), {status: 404});
-          if (result === "transient-final-lookup" && observed.runs.length === 2) {
+          if (["transient-final-lookup", "closed-during-source-retry"].includes(result) && observed.runs.length === 2) {
             throw Object.assign(new Error("temporary run read failure"), {status: 503});
           }
           if (result === "base-advanced") liveBaseShas[2] = "c".repeat(40);
@@ -489,7 +490,9 @@ test("publishes a failure only when the current successful render and final comp
         get: 2, runs: 1, refs: 2, commits: 2, paginate: 1, deleted: 0, updates: 0, creates: 0,
       });
       const transient = result === "transient-final-lookup";
-      const finalAttemptRecheck = transient || result === "current" || result === "changed-during-final-fence";
+      const closedDuringRetry = result === "closed-during-source-retry";
+      const finalAttemptRecheck = transient || closedDuringRetry || result === "current" ||
+        result === "changed-during-final-fence";
       const expectedAttempts = transient ? 3 : finalAttemptRecheck ? 2 : 1;
       assert.equal(observedAtGuard.length, expectedAttempts);
       if (finalAttemptRecheck) {
@@ -497,10 +500,14 @@ test("publishes a failure only when the current successful render and final comp
           get: 3, runs: 2, refs: 3, commits: 3, paginate: 1, deleted: 0, updates: 0, creates: 0,
         });
       }
-      if (transient) assert.deepEqual(observedAtGuard[2], {...observedAtGuard[1], runs: 3});
+      if (transient) {
+        assert.deepEqual(observedAtGuard[2], {...observedAtGuard[1], get: 4, refs: 4, commits: 4, runs: 3});
+      }
       assert.deepEqual(calls.runs, Array.from({length: expectedAttempts},
         () => ({ ...context.repo, run_id: 77 })));
-      assert.equal(calls.get.length, result === "base-advanced" || finalAttemptRecheck ? 3 : 2);
+      const expectedPullReads = transient || closedDuringRetry ? 4 :
+        result === "base-advanced" || finalAttemptRecheck ? 3 : 2;
+      assert.equal(calls.get.length, expectedPullReads);
       const currentAttempt = transient || result === "current";
       assert.equal(calls.updates.length, currentAttempt && comments.length ? 1 : 0);
       if (currentAttempt && comments.length) {
@@ -511,6 +518,35 @@ test("publishes a failure only when the current successful render and final comp
       assert.equal(calls.creates.length, currentAttempt && !comments.length ? 1 : 0);
       assert.deepEqual(calls.deleted, currentAttempt && comments.length ? ["202"] : []);
     }
+  }
+});
+
+test("reports unknown proof without replacing a verified preview comment", async () => {
+  const current = {state: "open", head: {sha: "head-123"}, base: {sha: BASE_SHA}, merge_commit_sha: MERGE_SHA};
+  const existing = previewComment("201", "<!-- firemud-preview-summary -->\nVerified preview", "2026-09-01T00:00:00Z");
+  const diagnostic = previewComment("202", "<!-- firemud-preview-preparation-diagnostic -->\nEarlier diagnostic", "2026-09-02T00:00:00Z");
+  for (const comments of [[existing], [existing, diagnostic]]) {
+    const result = await publish({
+      pullRequests: [current],
+      comments,
+      previewBaseSha: BASE_SHA,
+      previewMergeSha: MERGE_SHA,
+      previewImageTag: BASE_SHA,
+      mode: "failure",
+      markerPolicy: "preparation-diagnostic",
+      statePolicy: "expected-open",
+      failureStage: "prepare-runtime",
+      requireCurrentSourceAttempt: true,
+      environment: {SOURCE_RUN_ID: "77", SOURCE_RUN_ATTEMPT: "1"},
+      workflowRun: async () => ({id: 77, run_attempt: 1, repository: {full_name: "example/firemud"},
+        status: "completed", conclusion: "success"}),
+    });
+    assert.equal(result.calls.runs.length, 2);
+    assert.deepEqual(result.calls.deleted, []);
+    const written = comments.length === 1 ? result.calls.creates : result.calls.updates;
+    assert.equal(written.length, 1);
+    assert.equal(result.calls.updates[0]?.comment_id, comments.length === 1 ? undefined : "202");
+    assert.match(written[0].body, /The cluster could not verify the current preview proof/);
   }
 });
 

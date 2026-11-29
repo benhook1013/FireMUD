@@ -217,6 +217,10 @@ assert_output_contains "refresh-complete"
 new_case netty-reset-conflicting-cache-task
 sed '/^- Task /s/:load-testing:compileJava/:account-service:compileJava/' \
   "$TEMP_DIR/netty-reset/gradlew" > "$CASE_DIR/gradlew"
+# Match Gradle's literal backtick-delimited task name.
+# shellcheck disable=SC2016
+grep -Fq -- '- Task `:account-service:compileJava`' "$CASE_DIR/gradlew" ||
+  fail "conflicting Netty fixture must change the emitted task attribution"
 chmod +x "$CASE_DIR/gradlew"
 run_case load-testing 1
 assert_no_retry

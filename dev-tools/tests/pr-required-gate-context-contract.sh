@@ -922,6 +922,18 @@ for workflow, (workflow_name, *_rest) in gates.items():
                 raise SystemExit(f"{workflow} PRs {prior_pr} and {pr_number} share concurrency group {rendered!r}")
             rendered_groups.append((workflow, ("pr", pr_number), rendered))
 
+required_push_branches = {
+    "ci.yml": ("main", "develop"),
+    "codeql.yml": ("main",),
+    "security.yml": ("main", "develop"),
+    "license-scan.yml": ("main", "develop"),
+}
+for workflow, branches in required_push_branches.items():
+    triggers = workflow_data[workflow]["on"]
+    for branch in branches:
+        if "push" not in triggers or not push_branch_matches(triggers["push"] or {}, branch):
+            raise SystemExit(f"{workflow} must admit protected push branch {branch}")
+
 for branch in ("main", "develop"):
     for workflow, data in workflow_data.items():
         if "push" not in data["on"]:
@@ -1120,7 +1132,7 @@ assert.deepEqual([...cancellationInventory].sort(), canonicalCancellationInvento
 const context = { repo: { owner: "example", repo: "firemud" }, sha: merge,
   payload: { pull_request: { number: 42, head: { sha: head, repo: {full_name: "example/firemud"}},
     base: { ref: "develop", sha: base }, created_at: "2026-09-01T00:00:00Z" } } };
-const execute = new Function("github", "context", "core", "Date", "setTimeout", `return (async () => {\n${script}\n})()`);
+const execute = new Function("github", "context", "core", "Date", "setTimeout", "require", `return (async () => {\n${script}\n})()`);
 async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   let now = 1000;
   let runLookups = 0;
@@ -1146,7 +1158,11 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     head_sha: head, display_title: title});
   const cancellationJobs = runId => {
     if (selectionCase === "cancelled-empty-inventory") return [];
-    const names = selectionCase === "cancelled-partial-inventory" ? cancellationInventory.slice(1) : cancellationInventory;
+    const outgoing = selectionCase.startsWith("cancelled-outgoing-");
+    const names = outgoing
+      ? cancellationInventory.filter(name =>
+        !["Select Existing Complete Runtime Digest Set", "Pin Runtime Digest Set for Smoke"].includes(name))
+      : selectionCase === "cancelled-partial-inventory" ? cancellationInventory.slice(1) : cancellationInventory;
     return names.map((name, index) => ({id: runId * 100 + index + 1, run_id: runId,
       name,
       status: "completed", conclusion: selectionCase === "cancelled-unknown-outcome" && index === 0
@@ -1155,7 +1171,14 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   };
   const github = { rest: {
     pulls: { get: async () => ({ data: { state: "open", head: { sha: head }, base: { ref: "develop", sha: baseMoved() ? movedBase : base }, merge_commit_sha: baseMoved() ? movedMerge : merge } }) },
-    repos: { getCommit: async ({ref}) => ({ data: { sha: ref, parents: [{ sha: ref === movedMerge ? movedBase : base }, { sha: head }] } }) },
+    repos: {
+      getCommit: async ({ref}) => ({ data: { sha: ref, parents: [{ sha: ref === movedMerge ? movedBase : base }, { sha: head }] } }),
+      getContent: async ({path, ref}) => {
+        assert.equal(path, ".github/workflows/runtime-images.yml");
+        assert.equal(ref, merge);
+        return {data: {type: "file", path, encoding: "base64", size: 7, content: Buffer.from("fixture").toString("base64")}};
+      },
+    },
     git: { getRef: async ({ref}) => {
       assert.equal(ref, "heads/develop");
       if (baseUnavailable()) return {data: {object: null}};
@@ -1198,6 +1221,11 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       replacementSearchMinutes.push(elapsedMinutes);
       const replacement = {...cancelledSource(44), event: "repository_dispatch",
         status: "completed", conclusion: "success", created_at: "2026-09-01T00:08:00Z"};
+      if (selectionCase === "retarget-no-native-ref") {
+        const previous = {...replacement, id: 49, created_at: "2026-09-01T00:01:00Z"};
+        yield {data: [previous, replacement]};
+        return;
+      }
       if (selectionCase === "cancelled-base-moves-during-empty-lookup") {
         const alreadyMoved = movedDuringLookup;
         if (elapsedMinutes >= 5) movedDuringLookup = true;
@@ -1243,7 +1271,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       return;
     }
     if (["cancelled-executed", "cancelled-partial-inventory", "cancelled-empty-inventory",
-      "cancelled-unknown-outcome", "cancelled-changed-attempt", "cancelled-older-success"].includes(selectionCase)) {
+      "cancelled-unknown-outcome", "cancelled-changed-attempt", "cancelled-older-success",
+      "cancelled-outgoing-proven", "cancelled-outgoing-unproven"].includes(selectionCase)) {
       yield {data: [
         makeRun(42, "2026-09-01T00:00:00Z", "completed", "success"),
         makeRun(43, "2026-09-01T00:00:01Z", "completed", "cancelled"),
@@ -1264,10 +1293,22 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const core = { info: () => {}, warning: () => {}, setFailed: message => failures.push(message) };
   const clock = { now: () => now, parse: Date.parse };
   const sleep = (callback, duration) => { now += duration; queueMicrotask(callback); };
-  const event = selectionCase === "retarget-same-sha"
-    ? {...context, payload: {...context.payload, changes: {base: {ref: {from: "main"}}}}}
+  const event = selectionCase.startsWith("retarget-")
+    ? {...context, payload: {...context.payload, changes: {base: {ref: {from: "main"}}},
+      pull_request: {...context.payload.pull_request, updated_at: "2026-09-01T00:03:00Z"}}}
     : context;
-  await execute(github, event, core, clock, sleep);
+  const modules = name => {
+    if (selectionCase !== "cancelled-outgoing-proven") return require(name);
+    assert.equal(name, "node:crypto");
+    return {createHash: algorithm => {
+      assert.equal(algorithm, "sha256");
+      return {update: bytes => {
+        assert.equal(bytes.toString(), "fixture");
+        return {digest: () => "2a769961890119fc91a83b2987537122704f6624035d1572b446569d5f9d11a1"};
+      }};
+    }};
+  };
+  await execute(github, event, core, clock, sleep, modules);
   return { failures, minutes: (now - start) / 60000, runLookups, replacementSearchMinutes,
     latestRunsRead, exactJobInventoriesRead };
 }
@@ -1275,6 +1316,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const retarget = await scenario("success", 0, "retarget-same-sha");
   assert.deepEqual(retarget.failures, [], "native producer must match the new base ref even when its commit stayed fixed");
   assert(retarget.latestRunsRead.includes(42) && !retarget.latestRunsRead.includes(43));
+  const missingAssociation = await scenario("success", 0, "retarget-no-native-ref");
+  assert.deepEqual(missingAssociation.failures, [], "exact trusted refresh may qualify after the retarget");
+  assert(missingAssociation.latestRunsRead.includes(44) && !missingAssociation.latestRunsRead.includes(42) &&
+    !missingAssociation.latestRunsRead.includes(49), "do not use a missing-ref native attempt or a refresh from before the retarget");
   const midLookup = await scenario("cancelled", 0, "cancelled-base-moves-during-empty-lookup");
   assert.deepEqual(midLookup.failures, [], "a base change during the final empty search gets its own bounded window");
   assert(midLookup.latestRunsRead.includes(44));
@@ -1313,6 +1358,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   }
   const olderSuccess = await scenario("success", 0, "cancelled-older-success");
   assert.deepEqual(olderSuccess.failures, [], "only a complete no-step cancellation may be excluded from authority");
+  const outgoing = await scenario("success", 0, "cancelled-outgoing-proven");
+  assert.deepEqual(outgoing.failures, [], "verified outgoing workflow inventory can exclude a no-step cancellation");
+  const incomplete = await scenario("success", 0, "cancelled-outgoing-unproven");
+  assert.equal(incomplete.failures.length, 1, "an unrecognized definition cannot explain missing jobs");
   const ignoredDistractors = await scenario("success", 0, "wrong-tuple-event");
   assert.deepEqual(ignoredDistractors.failures, [], "wrong-event and wrong-head runs must not displace the exact run");
   const cancelled = await scenario("cancelled", 0);
@@ -1599,7 +1648,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
       const attempt = input.attempt_number === 2 && movedNativeCancellation
         ? {...exactPrimary, run_attempt: 2, status: "completed", conclusion: "failure"}
         : cancelledOriginal;
-      nativeCancellationRequests.push([input.attempt_number, attempt.run_attempt]);
+      nativeCancellationRequests.push([input.run_id, input.attempt_number, attempt.run_attempt]);
       assert.equal(input.attempt_number, attempt.run_attempt);
       return {data: attempt};
     }
@@ -1770,10 +1819,10 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   }
   // The consumer can catch unavailable history; wrong fixture requests must
   // still fail the test even if that exception is absorbed in a proof lookup.
-  for (const [requested, returned] of nativeCancellationRequests) assert.equal(requested, returned);
+  for (const [, requested, returned] of nativeCancellationRequests) assert.equal(requested, returned);
   return {failures, refs, snapshots, info, warnings, refreshInventoryReads, alternativeJobsReads, primaryInventoryReads,
     completedPrimaryJobReads, acceptanceLookupAttempts, failedFinalPullReads, rerunStartedDuringFinalTupleRead, lookupFailure,
-    fallbackReadOrder, movedNativeFailureObserved};
+    fallbackReadOrder, movedNativeFailureObserved, nativeCancellationRequests};
 }
 (async () => {
   for (const event of ["pull_request", "repository_dispatch"]) {
@@ -1789,6 +1838,8 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   assert.equal(movedCancellation.failures.length, 1, "a later native failed attempt cannot inherit cancelled-attempt fallback proof");
   const stableCancellation = await scenario("cancelled-native-attempt-stable", "repository_dispatch");
   assert.deepEqual(stableCancellation.failures, [], "unchanged exact cancellation may still admit the proven fallback");
+  assert(stableCancellation.nativeCancellationRequests.some(([id, attempt]) => id === 43 && attempt === 1),
+    "stable cancellation must request the exact cancelled native attempt");
   const cancelledWithPendingRefresh = await scenario("cancelled-native-pending-refresh", "repository_dispatch");
   assert.deepEqual(cancelledWithPendingRefresh.failures, [],
     "a stable pending refresh must not hide older verified refresh proof after native cancellation");

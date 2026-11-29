@@ -445,7 +445,9 @@ async function assertAttemptEvidencePinnedWhenLiveHeadAdvances() {
         throw new Error(`Producer queries for ${workflow} must use the captured head after a live head change`);
       }
     }
-    if (!headAdvancedAfterSelection || reads.length === 0 ||
+    if (!headAdvancedAfterSelection ||
+        [200, 300].some(runId => !reads.some(read => read.run_id === runId &&
+          read.run_attempt === listedAttempts.get(runId))) ||
         reads.some(({head_sha}) => head_sha !== headSha)) {
       throw new Error("native job evidence must stay bound to each selected run ID/attempt after the live PR head advances");
     }
@@ -1259,9 +1261,11 @@ run(github, context, core).then(async () => {
     };
     const unavailableStart = calls.updated.length;
     await run(github, context, core);
-    if (!calls.updated.slice(unavailableStart).some(row =>
-        row.body.includes("Static analysis evidence is unavailable") &&
-        row.body.includes("CodeQL gate: \`unavailable\`"))) {
+    const newWrites = calls.updated.slice(unavailableStart);
+    const last = newWrites.at(-1);
+    if (!last?.body.includes("Static analysis evidence is unavailable") ||
+        !last.body.includes("CodeQL gate: \`unavailable\`") ||
+        newWrites.some(row => row.body.includes("checks passed"))) {
       throw new Error("untrustworthy exact-attempt inventory must not leave a green summary");
     }
   }

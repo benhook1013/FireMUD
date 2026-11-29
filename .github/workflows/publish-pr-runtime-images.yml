@@ -37,7 +37,9 @@ jobs:
         id: resolve
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
-          script: |
+          script: &resolve-exact-publication-source |
+            const expiryArtifactId = process.env.EXPIRY_ARTIFACT_ID;
+            const expiryArtifactDigest = process.env.EXPIRY_ARTIFACT_DIGEST;
             const callback = context.eventName === "workflow_run";
             const payload = context.payload.client_payload;
             if (!callback && (context.eventName !== "repository_dispatch" ||
@@ -89,7 +91,7 @@ jobs:
                 !part.startsWith(".") && !part.endsWith(".lock"));
             }
             const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
-            const deadline = Date.now() + 120000;
+            const deadline = Date.now() + (expiryArtifactId ? 15000 : 120000);
             const missingSourceSuccess = "publication source did not reach a real terminal success within the bounded wait";
             const remainingTime = deadlineError => {
               const remaining = deadline - Date.now();
@@ -217,6 +219,8 @@ jobs:
                     "For an outgoing producer, start a fresh exact-tuple build with the updated definition.",
                   );
                 }
+                if (expiryArtifactId && (!artifact.expired || String(artifact.id) !== expiryArtifactId ||
+                    artifact.digest !== expiryArtifactDigest)) return;
                 if (artifact.expired) {
                   if (!callback && !explicitAttempt) {
                     throw new Error("A legacy source-run handoff cannot attest exact artifact expiry.");
@@ -329,45 +333,10 @@ jobs:
         if: ${{ failure() && steps.download-runtime-source.outcome == 'failure' && (github.event_name == 'workflow_run' || github.event.client_payload.source_run_attempt != '') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
-          SOURCE_RUN: ${{ needs.source.outputs.source }}
-          SOURCE_ARTIFACT_ID: ${{ needs.source.outputs.artifact_id }}
-          SOURCE_ARTIFACT_NAME: ${{ needs.source.outputs.artifact_name }}
-          SOURCE_ARTIFACT_DIGEST: ${{ needs.source.outputs.artifact_digest }}
+          EXPIRY_ARTIFACT_ID: ${{ needs.source.outputs.artifact_id }}
+          EXPIRY_ARTIFACT_DIGEST: ${{ needs.source.outputs.artifact_digest }}
         with:
-          script: |
-            const selected = JSON.parse(process.env.SOURCE_RUN);
-            const {SOURCE_ARTIFACT_ID, SOURCE_ARTIFACT_NAME, SOURCE_ARTIFACT_DIGEST} = process.env;
-            const artifactId = Number(SOURCE_ARTIFACT_ID);
-            const repository = `${context.repo.owner}/${context.repo.repo}`;
-            const positiveId = value => Number.isSafeInteger(value) && value > 0;
-            if (!selected || !/^[1-9][0-9]*$/.test(SOURCE_ARTIFACT_ID) || !positiveId(artifactId) ||
-                !positiveId(selected.id) || !positiveId(selected.workflow_id) || !positiveId(selected.run_attempt) ||
-                !/^sha256:[0-9a-f]{64}$/.test(SOURCE_ARTIFACT_DIGEST) ||
-                !["pull_request", "repository_dispatch"].includes(selected.event) ||
-                selected.status !== "completed" || selected.conclusion !== "success" ||
-                selected.repository?.full_name !== repository || selected.head_repository?.full_name !== repository) {
-              return;
-            }
-            const title = typeof selected.display_title === "string" &&
-              selected.display_title.match(/^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-[0-9a-f]{40} head-[0-9a-f]{40} merge-([0-9a-f]{40}) mode-required$/);
-            if (!title || SOURCE_ARTIFACT_NAME !== `pr-runtime-images-pr-merge-${title[2]}-attempt-${selected.run_attempt}`) return;
-            const request = {signal: AbortSignal.timeout(15000)};
-            const {data: artifact} = await github.rest.actions.getArtifact({...context.repo, artifact_id: artifactId, request});
-            if (artifact?.id !== artifactId || artifact.name !== SOURCE_ARTIFACT_NAME || artifact.expired !== true ||
-                artifact.digest !== SOURCE_ARTIFACT_DIGEST || artifact.workflow_run?.id !== selected.id ||
-                artifact.workflow_run?.head_sha !== selected.head_sha) return;
-
-            const {data: latest} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: selected.id, request});
-            const fields = ["id", "workflow_id", "run_attempt", "display_title", "event", "head_branch",
-              "head_sha", "status", "conclusion"];
-            const workflowPath = ".github/workflows/runtime-images.yml";
-            const paths = [latest?.path, selected.path];
-            const samePath = paths[0] === paths[1] || (selected.event === "pull_request" &&
-              paths.includes(workflowPath) && paths.includes(`${workflowPath}@refs/pull/${title[1]}/merge`));
-            if (request.signal.aborted || !latest || !fields.every(field => latest[field] === selected[field]) ||
-                !samePath || !["Build Runtime Images", selected.display_title].includes(latest.name) ||
-                latest.repository?.full_name !== repository || latest.head_repository?.full_name !== repository) return;
-            core.setOutput("expired_artifact", `source-${selected.id}-${selected.run_attempt} artifact-${artifactId} ${artifact.digest}`);
+          script: *resolve-exact-publication-source
 
       - name: Exact runtime artifact expired after download failure ${{ steps.recheck-download-expiry.outputs.expired_artifact }}
         if: ${{ failure() && steps.download-runtime-source.outcome == 'failure' && steps.recheck-download-expiry.outputs.expired_artifact != '' }}

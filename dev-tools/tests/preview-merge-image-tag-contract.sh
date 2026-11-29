@@ -95,10 +95,10 @@ case "${GH_FIXTURE:-}" in
     printf '%s' '[[]]'
     ;;
   branch_runs|branch_paginated|branch_obsolete|branch_unpromoted_current|branch_ref_unavailable|branch_ref_malformed|branch_ref_wrong_branch|branch_promotion_after_ref_read|branch_inventory_unavailable_after_ref_read)
-    source="$(printf '{"id":103,"run_attempt":2,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/103","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2026-09-21T00:02:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
+    source="$(printf '{"id":103,"run_attempt":2,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/103","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2024-09-21T00:02:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
     case "$*" in
       *actions/runs/104)
-        jq -c '.id = 104 | .created_at = "2026-09-21T00:03:00Z" | .html_url = "https://example.test/runtime/104"' <<<"$source"
+        jq -c '.id = 104 | .created_at = "2024-09-21T00:03:00Z" | .html_url = "https://example.test/runtime/104"' <<<"$source"
         ;;
       *actions/runs/104/attempts/2/jobs?per_page=100)
         printf '%s' '{"total_count":1,"jobs":[{"run_id":104,"run_attempt":2,"name":"Promote Smoke-Tested Runtime Images","status":"completed","conclusion":"success","steps":[{"name":"Promote smoke-tested service digests","status":"completed","conclusion":"success"}]}]}'
@@ -121,7 +121,7 @@ case "${GH_FIXTURE:-}" in
           jq -c '[{total_count:101,workflow_runs:[range(200;300) | {id:.}]},
             {total_count:101,workflow_runs:[.]}]' <<<"$source"
         elif [[ "$GH_FIXTURE" == branch_promotion_after_ref_read && -e "$GH_FIXTURE_STATE" ]]; then
-          jq -c '[{total_count:2,workflow_runs:[., (.id = 104 | .created_at = "2026-09-21T00:03:00Z"
+          jq -c '[{total_count:2,workflow_runs:[., (.id = 104 | .created_at = "2024-09-21T00:03:00Z"
             | .html_url = "https://example.test/runtime/104")]}]' <<<"$source"
         elif [[ "$GH_FIXTURE" == branch_inventory_unavailable_after_ref_read && -e "$GH_FIXTURE_STATE" ]]; then
           exit 1
@@ -144,13 +144,13 @@ case "${GH_FIXTURE:-}" in
     esac
     manual="$(jq -cn --arg branch "$manual_branch" --arg pathRef "$manual_path_ref" --arg sha "$manual_sha" '
       {id:102,run_attempt:2,status:"completed",conclusion:"success",event:"workflow_dispatch",
-       html_url:"https://example.test/runtime/102",display_title:"Build Runtime Images develop",created_at:"2026-09-21T00:01:00Z",
+       html_url:"https://example.test/runtime/102",display_title:"Build Runtime Images develop",created_at:"2024-09-21T00:01:00Z",
        head_branch:$branch,head_sha:$sha,path:(".github/workflows/runtime-images.yml@refs/heads/"+$pathRef),
        repository:{full_name:"example/firemud"},head_repository:{full_name:"example/firemud"}}')"
     if [[ "$GH_FIXTURE" == branch_manual_after_skip ]]; then
       native="$(jq -c --arg sha "$head_sha" '.id=103 | .event="workflow_run" |
         .display_title=("Build Runtime Images trusted-branch branch-develop sha-"+$sha) |
-        .created_at="2026-09-21T00:02:00Z"' <<<"$manual")"
+        .created_at="2024-09-21T00:02:00Z"' <<<"$manual")"
     fi
     case "$*" in
       *actions/workflows/runtime-images.yml/runs?*)
@@ -174,8 +174,8 @@ case "${GH_FIXTURE:-}" in
     esac
     ;;
   branch_wrong)
-    first="$(printf '{"id":104,"run_attempt":1,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/104","display_title":"Build Runtime Images trusted-branch branch-main sha-%s","created_at":"2026-09-21T00:02:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
-    second="$(printf '{"id":105,"run_attempt":1,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/105","display_title":"Build Runtime Images trusted-branch sha-%s branch-develop","created_at":"2026-09-21T00:03:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
+    first="$(printf '{"id":104,"run_attempt":1,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/104","display_title":"Build Runtime Images trusted-branch branch-main sha-%s","created_at":"2024-09-21T00:02:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
+    second="$(printf '{"id":105,"run_attempt":1,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/105","display_title":"Build Runtime Images trusted-branch sha-%s branch-develop","created_at":"2024-09-21T00:03:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
     case "$*" in
       *actions/runs/104) printf '%s' "$first" ;;
       *actions/runs/105) printf '%s' "$second" ;;
@@ -193,7 +193,7 @@ case "${GH_FIXTURE:-}" in
     [[ "$GH_FIXTURE" != branch_ninth_promotion ]] || promoted_id=201
     branch_run() {
       local run_id="$1"
-      printf '{"id":%s,"run_attempt":%s,"status":"%s","conclusion":%s,"event":"workflow_run","html_url":"https://example.test/runtime/%s","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2026-09-21T00:00:%02dZ","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' \
+      printf '{"id":%s,"run_attempt":%s,"status":"%s","conclusion":%s,"event":"workflow_run","html_url":"https://example.test/runtime/%s","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2024-09-21T00:00:%02dZ","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' \
         "$run_id" "$2" "$3" "$4" "$run_id" "$head_sha" "$((run_id - 200))"
     }
     case "$*" in
@@ -244,13 +244,13 @@ case "${GH_FIXTURE:-}" in
     esac
     ;;
   branch_newer_noop|branch_older_jobs_transient|branch_newer_failed|branch_newer_ambiguous|branch_older_mismatch|branch_older_unproved)
-    source="$(printf '{"id":103,"run_attempt":2,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/103","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2026-09-21T00:02:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
+    source="$(printf '{"id":103,"run_attempt":2,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/103","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2024-09-21T00:02:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
     if [[ "$GH_FIXTURE" == branch_newer_failed ]]; then
       source="$(jq -c '.conclusion="failure"' <<<"$source")"
     fi
     older_sha="$head_sha"
     [[ "$GH_FIXTURE" != branch_older_mismatch ]] || older_sha="$base_sha"
-    older="$(printf '{"id":102,"run_attempt":1,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/102","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2026-09-21T00:01:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$older_sha")"
+    older="$(printf '{"id":102,"run_attempt":1,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/102","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2024-09-21T00:01:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$older_sha")"
     case "$*" in
       *actions/runs/103)
         printf '%s' "$source"
@@ -343,11 +343,11 @@ PY_RECEIPT
     source_api_sha="$head_sha" source_api_branch=feature/runtime
     [[ "$GH_FIXTURE" != publisher_pr_merge_head ]] || source_api_sha="$merge_sha"
     [[ "$source_event" != repository_dispatch ]] || source_api_branch=develop
-    source="$(printf '{"id":101,"run_attempt":%s,"workflow_id":50,"path":".github/workflows/runtime-images.yml","status":"completed","conclusion":"success","event":"%s","head_sha":"%s","head_branch":"%s","html_url":"https://example.test/runtime/101","display_title":"%s","created_at":"2026-09-21T00:00:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$source_attempt" "$source_event" "$source_api_sha" "$source_api_branch" "$source_title")"
+    source="$(printf '{"id":101,"run_attempt":%s,"workflow_id":50,"path":".github/workflows/runtime-images.yml","status":"completed","conclusion":"success","event":"%s","head_sha":"%s","head_branch":"%s","html_url":"https://example.test/runtime/101","display_title":"%s","created_at":"2024-09-21T00:00:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$source_attempt" "$source_event" "$source_api_sha" "$source_api_branch" "$source_title")"
     if [[ "$GH_FIXTURE" == source_alternate_inventory_* ]]; then
-      source="$(jq -c '.conclusion="failure" | .created_at="2026-09-21T00:20:00Z"' <<<"$source")"
+      source="$(jq -c '.conclusion="failure" | .created_at="2024-09-21T00:20:00Z"' <<<"$source")"
     fi
-    publisher="$(printf '{"id":%s,"run_attempt":2,"status":"completed","conclusion":"success","event":"workflow_run","display_title":"%s","created_at":"2026-09-21T00:01:00Z","path":".github/workflows/publish-pr-runtime-images.yml","head_branch":"develop","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$publisher_id" "$publisher_title")"
+    publisher="$(printf '{"id":%s,"run_attempt":2,"status":"completed","conclusion":"success","event":"workflow_run","display_title":"%s","created_at":"2024-09-21T00:01:00Z","path":".github/workflows/publish-pr-runtime-images.yml","head_branch":"develop","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$publisher_id" "$publisher_title")"
     if [[ "$GH_FIXTURE" == publisher_explicit_* ]]; then
       publisher="$(jq -c '.event="repository_dispatch" | .display_title="Publish PR Runtime Images source-run-101"' <<<"$publisher")"
     fi
@@ -370,19 +370,19 @@ PY_RECEIPT
     fi
     if [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
       older_peer="$(jq -c '.id=105' <<<"$source")"
-      source="$(jq -c '.created_at="2026-09-21T00:01:00Z"' <<<"$source")"
-      unbound_failed_publisher="$(jq -c '.id=106 | .conclusion="failure" | .created_at="2026-09-21T00:02:00Z"' <<<"$publisher")"
-      publisher="$(jq -c '.display_title += " source-run-101 attempt-1" | .created_at="2026-09-21T00:03:00Z"' <<<"$publisher")"
+      source="$(jq -c '.created_at="2024-09-21T00:01:00Z"' <<<"$source")"
+      unbound_failed_publisher="$(jq -c '.id=106 | .conclusion="failure" | .created_at="2024-09-21T00:02:00Z"' <<<"$publisher")"
+      publisher="$(jq -c '.display_title += " source-run-101 attempt-1" | .created_at="2024-09-21T00:03:00Z"' <<<"$publisher")"
     fi
     if [[ "$GH_FIXTURE" == source_alternate_inventory_* ]]; then
       last_alternate=109
       [[ "$GH_FIXTURE" != source_alternate_inventory_ninth ]] || last_alternate=110
-      alternate_publisher="$(jq -c '.id=120 | .created_at="2026-09-21T00:21:00Z"
+      alternate_publisher="$(jq -c '.id=120 | .created_at="2024-09-21T00:21:00Z"
         | .display_title += " source-run-110 attempt-1"' <<<"$publisher")"
       alternate_inventory="$(jq -cn --argjson source "$source" --argjson last "$last_alternate" '
         [$source, (range(102; $last + 1) as $id |
           $source | .id=$id | .conclusion="success"
-          | .created_at=("2026-09-21T00:" + (121 - $id | tostring) + ":00Z")
+          | .created_at=("2024-09-21T00:" + (121 - $id | tostring) + ":00Z")
           | .html_url=("https://example.test/runtime/" + ($id | tostring)))]')"
       case "$*" in
         *actions/workflows/runtime-images.yml/runs?*)
@@ -417,9 +417,9 @@ PY_RECEIPT
           exit
           ;;
         *actions/workflows/publish-pr-runtime-images.yml/runs?*event=workflow_run*)
-          if [[ "$GH_FIXTURE" == source_alternate_inventory_ninth && "$*" == *created=2026-09-21T00:11:00Z* ]]; then
+          if [[ "$GH_FIXTURE" == source_alternate_inventory_ninth && "$*" == *created=2024-09-21T00:11:00Z* ]]; then
             jq -c '[{total_count:1,workflow_runs:[.]}]' <<<"$alternate_publisher"
-          elif [[ "$*" =~ created=2026-09-21T00:([0-9]{2}):00Z ]]; then
+          elif [[ "$*" =~ created=2024-09-21T00:([0-9]{2}):00Z ]]; then
             candidate_id=$((121 - 10#${BASH_REMATCH[1]}))
             jq -c --arg id "$candidate_id" '
               .display_title |= sub("source-run-110"; "source-run-" + $id) |
@@ -446,11 +446,21 @@ PY_RECEIPT
     if [[ "$GH_FIXTURE" == publisher_replacement_handoff* ]]; then
       reads=0
       [[ ! -e "$GH_FIXTURE_STATE" ]] || read -r reads <"$GH_FIXTURE_STATE"
-      alt_source="$(jq -c '.id=103 | .event="repository_dispatch" | .head_branch="develop" | .created_at="2026-09-21T00:02:00Z"' <<<"$source")"
+      alt_source="$(jq -c '.id=103 | .event="repository_dispatch" | .head_branch="develop" | .created_at="2024-09-21T00:02:00Z"' <<<"$source")"
       alt_publisher="$(jq -c '.id=104 | .display_title += " source-run-103" |
-        .created_at="2026-09-21T00:03:00Z" | .conclusion="success"' <<<"$publisher")"
+        .created_at="2024-09-21T00:03:00Z" | .conclusion="success"' <<<"$publisher")"
       if (( reads <= 3 )); then
         alt_publisher="$(jq -c '.status="queued" | .conclusion=null' <<<"$alt_publisher")"
+      fi
+      if [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget ]]; then
+        source="$(jq -c '.created_at="2024-09-21T00:01:00Z"' <<<"$source")"
+        alt_source="$(jq -c '.created_at="2024-09-21T00:00:00Z"' <<<"$alt_source")"
+        alt_publisher="$(jq -c '.status="completed" | .conclusion="success"' <<<"$alt_publisher")"
+        publisher="$(jq -c '.conclusion="success"' <<<"$publisher")"
+      elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_final_publisher ]]; then
+        publisher="$(jq -c '.display_title += " source-run-101 attempt-1"' <<<"$publisher")"
+        alt_publisher="$(jq -c '.status="completed" | .conclusion="success" | .display_title += " attempt-1"' <<<"$alt_publisher")"
+        failed_alternate="$(jq -c '.id=106 | .conclusion="failure"' <<<"$alt_publisher")"
       fi
       if [[ "$GH_FIXTURE" == publisher_replacement_handoff_workflow_forbidden || "$GH_FIXTURE" == publisher_replacement_handoff_repo_malformed ]]; then
         publisher="$(jq -c '.display_title += " source-run-101 attempt-1"' <<<"$publisher")"
@@ -661,9 +671,9 @@ PY_RECEIPT
             elif $fixture == "publisher_inventory_page_two" then
               [page(101; [range(200; 300) | other(.)]),page(101; [$publisher])]
             elif $fixture == "publisher_inventory_bad_time" then
-              [page(1; [$publisher | .created_at="2026-09-31T00:00:00Z"])]
+              [page(1; [$publisher | .created_at="2024-09-31T00:00:00Z"])]
             elif $fixture == "publisher_inventory_before_window" then
-              [page(1; [$publisher | .created_at="2026-09-20T23:59:59Z"])]
+              [page(1; [$publisher | .created_at="2024-09-20T23:59:59Z"])]
             elif $fixture == "publisher_inventory_wrong_event" then
               [page(1; [$publisher | .event="repository_dispatch"])]
             else
@@ -675,13 +685,24 @@ PY_RECEIPT
         elif [[ "$GH_FIXTURE" == publisher_explicit_* || "$GH_FIXTURE" == publisher_bound_explicit_* ]]; then
           printf '%s' '[{"total_count":0,"workflow_runs":[]}]'
         elif [[ "$GH_FIXTURE" == publisher_failure_same_tuple &&
-          ( ! -e "$GH_FIXTURE_STATE" || "$*" == *created=2026-09-21T00:00:00Z* ) ]]; then
+          ( ! -e "$GH_FIXTURE_STATE" || "$*" == *created=2024-09-21T00:00:00Z* ) ]]; then
           touch "$GH_FIXTURE_STATE"
           printf '[{"total_count":1,"workflow_runs":[%s]}]' "$unbound_failed_publisher"
         elif [[ "$GH_FIXTURE" == publisher_exact_retry && ! -e "$GH_FIXTURE_STATE" ]]; then
           touch "$GH_FIXTURE_STATE"
           jq -c '[{total_count:1,workflow_runs:[. | .id=102 | .conclusion="failure"]}]' <<<"$publisher"
-        elif [[ "$GH_FIXTURE" == publisher_replacement_handoff* && "$*" == *created=2026-09-21T00:02:00Z* ]]; then
+        elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget && "$*" == *created=2024-09-21T00:00:00Z* ]]; then
+          printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$publisher" "$alt_publisher"
+        elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_final_publisher ]]; then
+          if [[ "$*" == *created=2024-09-21T00:02:00Z* ]]; then
+            printf '[{"total_count":1,"workflow_runs":[%s]}]' "$failed_alternate"
+          elif [[ -e "$GH_FIXTURE_STATE.initial-publishers" ]]; then
+            printf '[{"total_count":3,"workflow_runs":[%s,%s,%s]}]' "$publisher" "$failed_alternate" "$alt_publisher"
+          else
+            : >"$GH_FIXTURE_STATE.initial-publishers"
+            printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$publisher" "$failed_alternate"
+          fi
+        elif [[ "$GH_FIXTURE" == publisher_replacement_handoff* && "$*" == *created=2024-09-21T00:02:00Z* ]]; then
           printf '[{"total_count":1,"workflow_runs":[%s]}]' "$alt_publisher"
         elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_missing_direct ]]; then
           printf '%s' '[{"total_count":0,"workflow_runs":[]}]'
@@ -719,7 +740,7 @@ PY_RECEIPT
         fi
         if [[ ( "$GH_FIXTURE" == publisher_bound_late_source_* && -e "$GH_FIXTURE_STATE.after-publishers" ) ||
               ( "$GH_FIXTURE" == publisher_bound_producer_after_publishers_missing && -e "$GH_FIXTURE_STATE.after-publishers" ) ]]; then
-          alternate="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:02:00Z"' <<<"$source")"
+          alternate="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2024-09-21T00:02:00Z"' <<<"$source")"
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alternate"
         elif [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$older_peer"
@@ -737,10 +758,10 @@ PY_RECEIPT
               elif $fixture == "source_inventory_changing_totals" then {total_count:100,workflow_runs:[{id:299}]}
               elif $fixture == "source_inventory_duplicate" then {total_count:101,workflow_runs:[{id:298}]}
               elif $fixture == "source_inventory_active_replacement"
-                   then {total_count:101,workflow_runs:[$failed | .id=299 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:01:00Z"]}
+                   then {total_count:101,workflow_runs:[$failed | .id=299 | .status="in_progress" | .conclusion=null | .created_at="2024-09-21T00:01:00Z"]}
               else {total_count:101,workflow_runs:[{id:299}]} end)]'
         elif [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun* ]]; then
-          failed_source="$(jq -c '.id=105 | .created_at="2026-09-21T00:03:00Z" | .conclusion="failure"' <<<"$source")"
+          failed_source="$(jq -c '.id=105 | .created_at="2024-09-21T00:03:00Z" | .conclusion="failure"' <<<"$source")"
           if [[ "$GH_FIXTURE" != source_failure_with_alternate_rerun && ! -e "$GH_FIXTURE_STATE" ]]; then
             : >"$GH_FIXTURE_STATE"
             printf '[{"total_count":1,"workflow_runs":[%s]}]' "$failed_source"
@@ -748,7 +769,7 @@ PY_RECEIPT
           fi
           if [[ -e "$GH_FIXTURE_STATE.detail" ]]; then
             if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun_post_check ]]; then
-              replacement="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:02:00Z"' <<<"$source")"
+              replacement="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2024-09-21T00:02:00Z"' <<<"$source")"
               source="$(jq -c '.run_attempt=2 | .conclusion="failure"' <<<"$source")"
               printf '[{"total_count":3,"workflow_runs":[%s,%s,%s]}]' "$failed_source" "$source" "$replacement"
               exit
@@ -762,8 +783,10 @@ PY_RECEIPT
             echo 'gh: HTTP 503 Service Unavailable' >&2
             exit 1
           fi
-          if [[ "$GH_FIXTURE" == publisher_replacement_handoff_newest_failed ]]; then
-            failed_source="$(jq -c '.id=105 | .created_at="2026-09-21T00:04:00Z" | .conclusion="failure"' <<<"$source")"
+          if [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget ]]; then
+            printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alt_source"
+          elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_newest_failed ]]; then
+            failed_source="$(jq -c '.id=105 | .created_at="2024-09-21T00:04:00Z" | .conclusion="failure"' <<<"$source")"
             printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$failed_source" "$alt_source"
           elif (( reads == 0 )); then
             printf '[{"total_count":1,"workflow_runs":[%s]}]' "$source"
@@ -784,7 +807,7 @@ PY_RECEIPT
             printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alt_source"
           fi
         elif [[ "$GH_FIXTURE" == publisher_failed_with_active_alternate && -e "$GH_FIXTURE_STATE" ]]; then
-          alternate="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:02:00Z"' <<<"$source")"
+          alternate="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2024-09-21T00:02:00Z"' <<<"$source")"
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alternate"
         else
           if [[ "$GH_FIXTURE" == publisher_failed_with_active_alternate ]]; then
@@ -1116,6 +1139,14 @@ real_timeout="$(command -v timeout)"
 cat >"$TEMP_DIR/timeout" <<'EOF_TIMEOUT'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_budget && "$*" == *'/actions/runs/102' ]]; then
+  if (( $2 > 36 )); then
+    echo 'direct proof consumed the replacement budget' >&2
+    exit 1
+  fi
+  : >"$GH_FIXTURE_STATE.direct-bounded"
+  exit 124
+fi
 if [[ "${GH_FIXTURE:-}" == publisher_bound_historic_slow && "$*" == *'/actions/artifacts/495/zip' ]]; then
   test -f "$GH_FIXTURE_STATE.other-discovered"
   if (( $2 < 49 )); then
@@ -1135,6 +1166,21 @@ test -f "$TEMP_DIR/slow-proof.slow-budget"
 grep -Fq 'Trusted PR image publisher 105 succeeded' "$TEMP_DIR/slow-proof.out"
 # Keep delegating unrelated timeout invocations for the rest of the suite.
 export REAL_TIMEOUT="$real_timeout"
+
+# Direct proof cannot spend the entire wall deadline when a replacement is known.
+GH_FIXTURE=publisher_replacement_handoff_budget GH_FIXTURE_STATE="$TEMP_DIR/replacement-budget" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=70 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+  timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/replacement-budget.out" 2>&1
+test -f "$TEMP_DIR/replacement-budget.direct-bounded"
+grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/replacement-budget.out"
+
+# Replacement producer rows can stay fixed while their publisher evidence changes.
+GH_FIXTURE=publisher_replacement_handoff_final_publisher GH_FIXTURE_STATE="$TEMP_DIR/replacement-final-publisher" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=20 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+  timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/replacement-final-publisher.out" 2>&1
+grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/replacement-final-publisher.out"
 
 # A producer queued during the last publisher inventory read keeps both failure
 # and absence provisional, even with unchanged run detail for the original source.
@@ -1301,7 +1347,7 @@ runs = [
     {"id": number, "status": "completed", "conclusion": "success", "event": "workflow_run",
      "display_title": f"Build Runtime Images trusted-branch branch-develop sha-{head}",
      "html_url": f"https://example.test/runs/{number}",
-     "created_at": (datetime(2026, 7, 24, tzinfo=timezone.utc) + timedelta(seconds=number)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+     "created_at": (datetime(2024, 7, 24, tzinfo=timezone.utc) + timedelta(seconds=number)).strftime("%Y-%m-%dT%H:%M:%SZ")}
     for number in range(102, 0, -1)
 ]
 inventory = json.dumps([

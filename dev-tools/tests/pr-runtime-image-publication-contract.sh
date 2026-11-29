@@ -479,7 +479,13 @@ assert expiry_marker["name"] == (
 assert expiry_marker["run"] == "exit 1"
 assert publisher_steps.index(download_step) < publisher_steps.index(expiry_step) < publisher_steps.index(expiry_marker)
 assert publisher_steps.index(expiry_marker) < step_names.index("Validate exact PR source and artifact before registry login")
-validation_path.with_name("download-expiry.js").write_text(expiry_step["with"]["script"], encoding="utf-8")
+source_job = yaml.load(workflow, Loader=yaml.BaseLoader)["jobs"]["source"]
+source_step, = (step for step in source_job["steps"] if step.get("id") == "resolve")
+assert expiry_step["with"]["script"] == source_step["with"]["script"]
+assert expiry_step["env"] == {
+    "EXPIRY_ARTIFACT_ID": "${{ needs.source.outputs.artifact_id }}",
+    "EXPIRY_ARTIFACT_DIGEST": "${{ needs.source.outputs.artifact_digest }}",
+}
 inputs = download_step["with"]
 assert inputs == {
     "artifact-ids": "${{ needs.source.outputs.artifact_id }}",
@@ -515,7 +521,7 @@ publisher_path.write_text(publisher_steps[publish]["run"], encoding="utf-8")
 validation_path.with_name("publication-receipt.sh").write_text(publisher_steps[receipt]["run"], encoding="utf-8")
 def javascript_step(text, name):
     section = text.split("      - name: " + name + "\n", 1)[1]
-    section = section.split("          script: |\n", 1)[1]
+    section = re.split(r"(?m)^          script:(?: &[-a-z]+)? \|\n", section, maxsplit=1)[1]
     lines = []
     for line in section.splitlines():
         if line and not line.startswith("            "):
@@ -571,7 +577,7 @@ const fs = require("fs");
 const path = require("node:path");
 const assert = require("assert/strict");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const resolver = new AsyncFunction("github", "context", "core", "Date", "setTimeout", fs.readFileSync(process.argv[2], "utf8"));
+const resolver = new AsyncFunction("github", "context", "core", "Date", "setTimeout", "process", fs.readFileSync(process.argv[2], "utf8"));
 const dispatch = new AsyncFunction("github", "context", "process", fs.readFileSync(process.argv[3], "utf8"));
 const smokeScope = new AsyncFunction("github", "context", "core", fs.readFileSync(process.argv[7], "utf8"));
 const refreshSelector = new AsyncFunction("github", "context", "core", `${fs.readFileSync(process.argv[8], "utf8")}\nreturn hasRuntimeChange;`);
@@ -589,7 +595,7 @@ const producer = run => ({id: 8, run_id: run.id, run_attempt: run.run_attempt, h
   name: "PR Full-Stack Smoke (runtime-required=true)", workflow_name: run.name, status: "completed", conclusion: "success",
   started_at: "2026-10-15T12:01:00Z", completed_at: "2026-10-15T12:04:00Z", steps: [playMarker, upload]});
 const digest = "sha256:" + "a".repeat(64);
-async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifactOverride = {}, attemptOverride = {}, missingAttempt = false, legacyArchive = false, expectExpiry = false, lookupDelays = [] } = {}) {
+async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifactOverride = {}, attemptOverride = {}, missingAttempt = false, legacyArchive = false, expectExpiry = false, lookupDelays = [], expiryEnv = {} } = {}) {
   let reads = 0, attemptReads = 0, clock = 0;
   const notices = [];
   class TestDate extends Date { static now() { return clock; } }
@@ -639,7 +645,7 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
   } } };
   try {
     await resolver(github, context, {notice: message => notices.push(message), setOutput: (key, value) => {output[key] = value;}},
-      TestDate, (fn, delay) => {clock += Math.max(delay, 60000); fn();});
+      TestDate, (fn, delay) => {clock += Math.max(delay, 60000); fn();}, {env: expiryEnv});
   } catch (error) {
     assert.deepEqual(output, {}, "unproved source must expose neither publication nor expiry output");
     throw error;
@@ -649,6 +655,10 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
     assert.equal(reads, 2, "expiry proof must recheck the current source attempt after verifying the upload");
     assert.deepEqual(output, {expired_artifact: `source-4242-2 artifact-71 ${digest}`},
       "positive expiry must expose only the exact pre-write marker");
+    return {reads, output};
+  }
+  if (expiryEnv.EXPIRY_ARTIFACT_ID) {
+    assert.deepEqual(output, {}, "download recheck must keep mismatched or unexpired artifacts unproven");
     return {reads, output};
   }
   if (notices.length) {
@@ -784,55 +794,16 @@ for (const publishable of ["false", "", undefined]) {
     await resolve({context, runs: [run], artifactOverride: expired, expectExpiry: true});
   }
   await assert.rejects(resolve({context: legacyContext, artifactOverride: expired}), /legacy source-run handoff/);
-  const recheckExpiry = new AsyncFunction("github", "context", "core", "process",
-    fs.readFileSync(path.join(path.dirname(process.argv[6]), "download-expiry.js"), "utf8"));
-  const artifactName = `pr-runtime-images-pr-merge-${sha("c")}-attempt-2`;
-  const exactArtifact = {id: 71, name: artifactName, expired: true, digest,
-    workflow_run: {id: source.id, head_sha: source.head_sha}};
-  async function afterDownloadFailure(artifact, latest) {
-    const output = {};
-    const calls = [];
-    let signal;
-    const github = {rest: {actions: {
-      getArtifact: async ({artifact_id, request}) => {
-        assert.equal(artifact_id, 71);
-        assert.ok(request.signal instanceof AbortSignal);
-        signal = request.signal;
-        calls.push("exact artifact");
-        if (!artifact) throw Error("artifact inventory unavailable");
-        return {data: artifact};
-      },
-      getWorkflowRun: async ({run_id, request}) => {
-        assert.equal(run_id, source.id);
-        assert.equal(request.signal, signal, "both reads must share one proof deadline");
-        calls.push("current producer attempt");
-        return {data: latest};
-      },
-    }}};
-    const process = {env: {SOURCE_RUN: JSON.stringify(source), SOURCE_ARTIFACT_ID: "71",
-      SOURCE_ARTIFACT_NAME: artifactName, SOURCE_ARTIFACT_DIGEST: digest}};
-    try {
-      await recheckExpiry(github, baseContext, {setOutput: (key, value) => {output[key] = value;}}, process);
-    } catch (error) {
-      assert.deepEqual(output, {});
-      throw error;
-    }
-    return {output, calls};
+  const expiryEnv = {EXPIRY_ARTIFACT_ID: "71", EXPIRY_ARTIFACT_DIGEST: digest};
+  await resolve({expiryEnv, artifactOverride: expired, expectExpiry: true});
+  for (const artifactOverride of [{expired: false}, {...expired, id: 72},
+    {...expired, digest: "sha256:" + "b".repeat(64)}]) {
+    await resolve({expiryEnv, artifactOverride});
   }
-  assert.deepEqual(await afterDownloadFailure(exactArtifact, source), {
-    output: {expired_artifact: `source-4242-2 artifact-71 ${digest}`},
-    calls: ["exact artifact", "current producer attempt"],
-  });
-  for (const mismatch of [{expired:false}, {id:72}, {name:"different"}, {digest:"sha256:" + "b".repeat(64)},
-    {workflow_run:{id:4241, head_sha:source.head_sha}}, {workflow_run:{id:source.id, head_sha:sha("d")}}]) {
-    assert.deepEqual(await afterDownloadFailure({...exactArtifact, ...mismatch}, source),
-      {output:{}, calls:["exact artifact"]});
-  }
-  for (const mismatch of [{run_attempt:3}, {status:"in_progress"}, {workflow_id:778}, {path:".github/workflows/other.yml"}]) {
-    assert.deepEqual(await afterDownloadFailure(exactArtifact, {...source, ...mismatch}),
-      {output:{}, calls:["exact artifact", "current producer attempt"]});
-  }
-  await assert.rejects(afterDownloadFailure(undefined, source), /artifact inventory unavailable/);
+  await assert.rejects(resolve({expiryEnv, artifactOverride: expired,
+    jobs: [{...producer(source), steps: []}]}), /exact successful native artifact upload/);
+  await assert.rejects(resolve({expiryEnv, artifactOverride: expired,
+    runs: [source, {...source, run_attempt: 3}]}), /source attempt changed/);
   for (const source_run_attempt of [null, 2, ["2"], "0", "02", "bad", "9007199254740992"]) {
     await assert.rejects(resolve({context: {...baseContext,
       payload: {...baseContext.payload, client_payload: {source_run_id: "4242", source_run_attempt}}}}),
@@ -2098,14 +2069,15 @@ for receipt_case in unchanged final-verification; do
   test ! -e "$fixture_dir/registry-marker"
   receipt_status=0
   env "${receipt_env[@]}" PR_NUMBER="$pr_number" BASE_SHA="$base_sha" HEAD_SHA="$head_sha" MERGE_SHA="$merge_sha" \
-    SOURCE_WORKFLOW_ID=7 SOURCE_ARTIFACT_ID=900 SOURCE_ARTIFACT_DIGEST="sha256:$(printf '%064d' 1)" \
+    SOURCE_WORKFLOW_ID="$workflow_id" SOURCE_ARTIFACT_ID=900 SOURCE_ARTIFACT_DIGEST="sha256:$(printf '%064d' 1)" \
     GITHUB_WORKFLOW_REF="$repository/.github/workflows/publish-pr-runtime-images.yml@refs/heads/develop" \
     GITHUB_RUN_ID=800 GITHUB_RUN_ATTEMPT=1 bash "$fixture_dir/publication-receipt.sh" \
     2>"$fixture_dir/receipt-error" || receipt_status=$?
   if [[ "$receipt_case" == unchanged ]]; then
     [[ "$receipt_status" == 0 ]]
-    jq -e --argjson run "$source_run_id" --argjson attempt "$source_run_attempt" \
-      '.producerRunId == $run and .producerAttempt == $attempt and .producerArtifactId == 900' \
+    jq -e --argjson run "$source_run_id" --argjson attempt "$source_run_attempt" --argjson workflow "$workflow_id" \
+      '.producerRunId == $run and .producerAttempt == $attempt and
+        .producerWorkflowId == $workflow and .producerArtifactId == 900' \
       "$fixture_dir/exact-pr-runtime-publication.json" >/dev/null
   else
     [[ "$receipt_status" == 1 ]]

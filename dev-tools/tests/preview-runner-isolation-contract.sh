@@ -448,6 +448,7 @@ for required in (
     "needs.preview-plan.outputs.eligible == 'true'",
     "needs.preview-plan.outputs.base_refresh_required == 'true'",
     "needs.preview-plan.outputs.action == 'deploy'",
+    "needs.preview-plan.outputs.proof_retry_namespace_uid == ''",
     "needs.preview-plan.outputs.image_tag != needs.preview-plan.outputs.base_sha",
 ):
     if required not in refresh_terms:

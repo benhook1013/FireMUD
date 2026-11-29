@@ -2537,6 +2537,11 @@ assert "if" not in preparation_failure_check
 assert preparation_failure_comment["if"] == (
     "${{ steps.recheck-preparation-failure.outputs.proceed == 'true' }}"
 )
+assert "proof_unknown=true" in preparation_failure_check["run"]
+assert preparation_failure_comment["env"]["PREVIEW_PROOF_UNKNOWN"] == (
+    "${{ steps.recheck-preparation-failure.outputs.proof_unknown }}"
+)
+assert '"preparation-diagnostic" : "replace"' in preparation_failure_comment["with"]["script"]
 assert preparation_failure_comment["name"] not in prepare_by_name
 assert_immutable_action_pin(preparation_failure_comment, "actions/github-script")
 for source_input in ("SOURCE_RUN_ID", "SOURCE_RUN_ATTEMPT"):

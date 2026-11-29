@@ -733,19 +733,37 @@ jobs:
                     { owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100 }
                   )
                 );
-                if (!Array.isArray(jobs) || jobs.length !== preExecutionCancelledJobNames.size) return false;
+                if (!Array.isArray(jobs)) return false;
+                let expectedJobs = preExecutionCancelledJobNames;
+                if (jobs.length === expectedJobs.size - 2) {
+                  // Before protected digest selection, the canonical PR workflow
+                  // had exactly these remaining jobs. Identify that definition.
+                  const {data: definition} = await withTransientGitHubRetry(
+                    "immutable outgoing cancelled workflow lookup",
+                    () => github.rest.repos.getContent({owner, repo, path: workflowPath, ref: identity.mergeSha})
+                  );
+                  if (definition?.type !== "file" || definition.path !== workflowPath ||
+                      definition.encoding !== "base64" || typeof definition.content !== "string") return false;
+                  const bytes = Buffer.from(definition.content, "base64");
+                  const digest = require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+                  if (bytes.length !== definition.size ||
+                      digest !== "2a769961890119fc91a83b2987537122704f6624035d1572b446569d5f9d11a1") return false;
+                  expectedJobs = new Set([...expectedJobs].filter(name =>
+                    !["Select Existing Complete Runtime Digest Set", "Pin Runtime Digest Set for Smoke"].includes(name)));
+                }
+                if (jobs.length !== expectedJobs.size) return false;
                 const jobIds = new Set();
                 const jobNames = new Set();
                 for (const job of jobs) {
                   if (!positiveInteger(job.id) || jobIds.has(job.id) || job.run_id !== run.id ||
                       jobNames.has(job.name) ||
-                      !preExecutionCancelledJobNames.has(job.name) ||
+                      !expectedJobs.has(job.name) ||
                       job.status !== "completed" || !["cancelled", "skipped"].includes(job.conclusion) ||
                       !Array.isArray(job.steps) || job.steps.length !== 0) return false;
                   jobIds.add(job.id);
                   jobNames.add(job.name);
                 }
-                if (jobNames.size !== preExecutionCancelledJobNames.size) return false;
+                if (jobNames.size !== expectedJobs.size) return false;
                 const { data: after } = await requestAttempt();
                 if (!exactAttempt(after) || !(await latestAttempt())) return false;
                 preExecutionCancelledProofs.add(proofKey);
@@ -1108,6 +1126,7 @@ jobs:
                       if (!Number.isFinite(createdAt) || !positiveInteger(run.id)) {
                         throw new Error("matching runtime-images run has invalid native chronology");
                       }
+                      if (identity.retargetObservedAt != null && createdAt <= identity.retargetObservedAt) continue;
                       matchingRuns.push({ run, createdAt });
                     }
                   }
@@ -1334,9 +1353,27 @@ jobs:
                 currentIdentity,
                 selection
               );
+              if (!matching && currentIdentity.sourceEvent === "pull_request" &&
+                  context.payload.changes?.base?.ref != null) {
+                const retargetObservedAt = Date.parse(context.payload.pull_request.updated_at ?? "");
+                const current = await resolveCurrentIdentity("Checking exact post-retarget runtime refresh", true);
+                if (current?.obsolete) return;
+                if (current && Number.isFinite(retargetObservedAt)) {
+                  const retargetIdentity = {...current, retargetObservedAt};
+                  const retargetTitle = runtimeDisplayTitle(retargetIdentity);
+                  const replacement = await findMatchingRuntimeImagesRun(
+                    "repository_dispatch", retargetTitle, retargetIdentity, selection
+                  );
+                  if (replacement) {
+                    matching = replacement;
+                    selectedIdentity = retargetIdentity;
+                    selectedDisplayTitle = retargetTitle;
+                  }
+                }
+              }
               if (
-                currentIdentity.sourceEvent === "pull_request" &&
-                matching?.status === "completed" &&
+                currentIdentity.sourceEvent === "pull_request" && matching?.event === "pull_request" &&
+                matching.status === "completed" &&
                 matching.conclusion === "cancelled"
               ) {
                 if (cancelledWait?.runId !== matching.id || cancelledWait.attempt !== matching.run_attempt) {
