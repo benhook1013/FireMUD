@@ -3,9 +3,12 @@ package integration.net.firedevops.firemud.recovery;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -35,7 +38,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.recovery.RecoveryControllerServiceApplication;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseConflictException;
 import net.firedevops.firemud.recovery.journal.InitialGameplayReleaseJournal;
@@ -112,8 +117,10 @@ import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.StandardEnvironment;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.ReflectionUtils;
@@ -513,9 +520,11 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     String fixtureUrl = POSTGRES.getJdbcUrl();
     String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
     dsl.execute("CREATE DATABASE " + database);
+    FIXTURE_MIGRATION_STRATEGY_CALLS.set(0);
     try (var application =
             startPackagedApplication(
                 true,
+                ExternalMigrationStrategyConfiguration.class,
                 "--spring.datasource.hikari.maximum-pool-size=1",
                 "--spring.datasource.hikari.connection-timeout=1000",
                 "--spring.sql.init.mode=always",
@@ -544,6 +553,9 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
           .extracting(health -> health.getStatus())
           .isEqualTo(Status.UP);
       assertCompletePackagedMigrationReceipts(packagedUrl);
+      assertThat(application.getBeanNamesForType(FlywayMigrationStrategy.class))
+          .containsExactly("countingMigrationStrategy");
+      assertThat(FIXTURE_MIGRATION_STRATEGY_CALLS).hasValue(0);
 
       InitialGameplayReleaseJournal injected =
           application.getBean(InitialGameplayReleaseJournal.class);
@@ -700,7 +712,7 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @TestConfiguration(proxyBeanMethods = false)
-  static class DriftedFlywayConfiguration {
+  static class ExternalMigrationStrategyConfiguration {
     @Bean
     FlywayMigrationStrategy countingMigrationStrategy() {
       return flyway -> {
@@ -708,7 +720,11 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
         flyway.migrate();
       };
     }
+  }
 
+  @TestConfiguration(proxyBeanMethods = false)
+  @Import(ExternalMigrationStrategyConfiguration.class)
+  static class DriftedFlywayConfiguration {
     @Bean
     FlywayConfigurationCustomizer driftedFlyway(Environment environment) {
       return configuration -> {
@@ -4932,6 +4948,71 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @Test
+  void transactionStartupFailureRetriesOnlyTheExactLocalNoSendReceipt() throws Exception {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    OutboxEntry pending = authorizedPending(journal, base);
+    UUID operationId = pending.effect().operationId();
+    var failNextBegin = new AtomicBoolean();
+    var redactedFailures = new AtomicInteger();
+    var dispatch = new AtomicReference<OutboxEntry>();
+    var transactionProvider = spy(dsl.configuration().transactionProvider());
+    doAnswer(
+            invocation -> {
+              if (failNextBegin.getAndSet(false)) {
+                throw new CannotCreateTransactionException("fixture database connection detail");
+              }
+              return invocation.callRealMethod();
+            })
+        .when(transactionProvider)
+        .begin(any());
+    var journalWithFault =
+        spy(
+            new JooqInitialGameplayReleaseJournal(
+                DSL.using(dsl.configuration().derive(transactionProvider)), tupleCodec));
+    doAnswer(
+            invocation -> {
+              try {
+                return invocation.callRealMethod();
+              } catch (IllegalStateException failure) {
+                assertThat(failure)
+                    .hasMessage("Unable to record recovery journal effect outcome")
+                    .hasNoCause();
+                redactedFailures.incrementAndGet();
+                assertThat(journal.findNextEffect(operationId)).contains(dispatch.get());
+                throw failure;
+              }
+            })
+        .when(journalWithFault)
+        .recordRetryableEffectForDispatch(any(), any(), any(), any());
+    var port = mock(InitialGameplayReleaseEffectPort.class);
+    when(port.apply(eq(pending.effect()), any(), eq(1)))
+        .thenAnswer(invocation -> {
+          dispatch.set(journal.findNextEffect(operationId).orElseThrow());
+          assertThat(dispatch.get().state()).isEqualTo(EffectOutboxState.DISPATCHED);
+          failNextBegin.set(true);
+          return InitialGameplayReleaseEffectPort.EffectApplyResult.notDispatched("NO_SEND");
+        });
+    Instant receiptTime = base.plusSeconds(4);
+    var controller = controllerAt(journalWithFault, port, receiptTime);
+
+    assertThat(controller.reconcileNextEffect(operationId).phase())
+        .isEqualTo(Phase.RESUME_AUTHORIZED);
+    assertThat(redactedFailures).hasValue(1);
+    OutboxEntry exactDispatch = dispatch.get();
+    verify(port).apply(pending.effect(), exactDispatch.lastAttemptId(), 1);
+    verifyNoMoreInteractions(port);
+    verify(journalWithFault, times(2))
+        .recordRetryableEffectForDispatch(
+            exactDispatch, RetrySource.NOT_DISPATCHED, "NO_SEND", receiptTime);
+    assertThat(journal.findNextEffect(operationId))
+        .hasValueSatisfying(retry -> {
+          assertThat(retry.state()).isEqualTo(EffectOutboxState.RETRYABLE);
+          assertThat(retry.attemptCount()).isEqualTo(exactDispatch.attemptCount());
+          assertThat(retry.lastAttemptId()).isEqualTo(exactDispatch.lastAttemptId());
+        });
+  }
+
+  @Test
   void rejectionRequiresDurableReceiptBeforeRecordingRetry() {
     Instant base = Instant.parse("2026-09-01T00:00:00Z");
     var dispatch = authorizedDispatch(base);
@@ -5532,7 +5613,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     boolean closureWithRetainedPreparation = "closure-retained-preparation".equals(scenario);
     boolean closureOnly = "closure-only".equals(scenario) || closureWithRetainedPreparation;
     boolean retainedPreparation = "retained-preparation".equals(scenario);
-    boolean preciseFloor = closureOnly || retainedPreparation;
+    boolean rejectionAfterClosure = "rejection-after-closure".equals(scenario);
+    boolean preciseFloor = closureOnly;
     Instant floor;
     if (retainedPreparation
         || "backward-clock".equals(scenario)
@@ -5548,14 +5630,13 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                 retainedPreparationAt);
         journal.recordEffectReadback(preparation, retained, retainedPreparationAt);
       }
+      Instant rejectedAt =
+          retainedPreparation ? base.plusSeconds(7).plusMillis(500) : base.plusSeconds(4);
       assertThat(
               journal.recordRetryableEffectForDispatch(
-                  original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(4)))
+                  original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", rejectedAt))
           .isTrue();
-      floor =
-          retainedPreparation
-              ? retainedPreparationAt.truncatedTo(ChronoUnit.MICROS)
-              : base.plusSeconds(7);
+      floor = retainedPreparation ? rejectedAt : base.plusSeconds(7);
       if (retainedPreparation) {
         String rejectedOutbox = storedOutbox(operationId, handoffId);
         assertThat(
@@ -5620,12 +5701,25 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
           .isEqualTo(floor);
       journal.recordEffectReadback(original, closure, base.plusSeconds(11));
       assertThat(storedClosure(original)).isEqualTo(retainedClosure);
-      if ("rejection-after-closure".equals(scenario)) {
+      if (rejectionAfterClosure) {
+        var retained =
+            readbackFor(
+                preparation,
+                preparation.lastAttemptId(),
+                EffectReadbackState.PREPARED_FENCED,
+                "retained-after-rejection-before-closure",
+                base.plusSeconds(9).plusMillis(250));
+        journal.recordEffectReadback(preparation, retained, closureRecordedAt);
+        assertThat(journal.findNextEffect(operationId))
+            .hasValueSatisfying(
+                next -> assertThat(next.outboxId()).isEqualTo(preparation.outboxId()));
+        Instant rejectedAt = base.plusSeconds(8).plusMillis(500);
         assertThat(
                 journal.recordRetryableEffectForDispatch(
-                    original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(10)))
+                    original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", rejectedAt))
             .isTrue();
-        floor = base.plusSeconds(10);
+        floor = rejectedAt;
+        assertThat(storedClosure(original)).isEqualTo(retainedClosure);
         String closedOutbox = storedOutbox(operationId, handoffId);
         assertThat(
                 journal.recordRetryableEffectForDispatch(
@@ -5647,6 +5741,22 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                   .get(0, OffsetDateTime.class)
                   .toInstant())
           .isEqualTo(floor);
+    }
+    if (retainedPreparation || rejectionAfterClosure) {
+      // The authenticated rejection predates the already-retained preparation observation.
+      assertThat(journal.findNextEffect(operationId))
+          .hasValueSatisfying(next -> assertThat(next.outboxId()).isEqualTo(original.outboxId()));
+      UUID replacement = UUID.randomUUID();
+      OutboxEntry claimed =
+          journal.claimEffect(operationId, handoffId, replacement, () -> base.plusSeconds(13));
+      assertThat(claimed.lastAttemptId()).isEqualTo(replacement);
+      assertThat(claimed.attemptCount()).isEqualTo(original.attemptCount() + 1);
+      assertThat(
+              journal.recordRetryableEffectForDispatch(
+                  original, RetrySource.OWNER_REJECTED, "OWNER_REJECTED", base.plusSeconds(14)))
+          .isFalse();
+      assertThat(journal.findNextEffect(operationId)).contains(claimed);
+      return;
     }
     var held = journal.findNextEffect(operationId).orElseThrow();
     assertThat(held.outboxId()).isEqualTo(preparation.outboxId());

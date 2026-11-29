@@ -25,6 +25,11 @@ tasks.named<ProcessResources>("processResources") {
             recoveryMigrationSource.listFiles().orEmpty()
                 .filter { it.isFile && it.extension == "sql" }
                 .associateBy { it.name }
+        val versionedMigrationName = Regex("""V[1-9][0-9]*__[a-z0-9]+(?:_[a-z0-9]+)*\.sql""")
+        val invalidMigrationNames = jooqInputs.keys.filterNot(versionedMigrationName::matches)
+        check(invalidMigrationNames.isEmpty()) {
+            "Recovery migration filenames must match V<positive integer>__<snake_case_description>.sql: ${invalidMigrationNames.sorted()}"
+        }
         val packagedRoot = (this as ProcessResources).destinationDir.resolve(recoveryMigrationLocation)
         val packaged =
             packagedRoot.walkTopDown()
