@@ -21,7 +21,7 @@ function admissionFixture() {
   const makeRun = (overrides = {}) => ({
     id: 300, run_attempt: 1, workflow_id: 42, event: 'repository_dispatch', status: 'queued', head_sha: D,
     conclusion: null, path: runtimePath, head_branch: 'develop', repository: {full_name: repository},
-    head_repository: {full_name: repository}, created_at: new Date().toISOString(),
+    head_repository: {full_name: repository}, created_at: new Date(state.now).toISOString(),
     display_title: `Build Runtime Images secure-pr-artifact pr-7 base-${B} head-${C} merge-${A} mode-required`,
     ...overrides,
   });
@@ -620,6 +620,37 @@ test('admission honors a short GitHub throttle during the final identity check',
   assert.equal(f.sent.length, 1);
   const [claim] = f.claimTags.values();
   assert.ok(Date.parse(f.state.newRun.created_at) > Date.parse(claim.tagger.date));
+});
+
+test('a confirmed primary limit waits for an exact reset or holds without a receipt', async t => {
+  for (const validReset of [true, false]) {
+    await t.test(validReset ? 'wait within receipt limit' : 'hold without verified reset', async () => {
+      const f = admissionFixture();
+      const pull = f.admission.github.rest.pulls.get;
+      const createRef = f.admission.github.rest.git.createRef;
+      const sleep = f.admission.sleep;
+      const reset = Math.ceil((f.state.now + 227_000) / 1000);
+      f.state.afterClaim = () => { f.state.now += 205_000; };
+      f.admission.github.rest.pulls.get = async input => {
+        if (!f.claimRefs.size) return pull(input);
+        const headers = {'X-RateLimit-Remaining': '0'};
+        if (validReset) headers['X-RateLimit-Reset'] = String(reset);
+        throw Object.assign(new Error('primary limit'), {status: 403, response: {headers}});
+      };
+      f.admission.sleep = async delay => {
+        f.state.now += delay;
+        return sleep(delay);
+      };
+      f.admission.github.rest.git.createRef = async request => {
+        if (f.claimRefs.size) assert.ok(f.state.now >= reset * 1000);
+        return createRef(request);
+      };
+      assert.equal(await admitRuntimeRefresh(f.admission), validReset ? 'pre-send-unavailable' : 'claim-held');
+      assert.equal(f.outputs.has('pre-send-unavailable_claim'), validReset);
+      assert.equal(f.state.waits.length, validReset ? 1 : 0);
+      assert.deepEqual(f.sent, []);
+    });
+  }
 });
 
 test('an ordinary admission permission refusal does not retry or send', async () => {
@@ -1253,7 +1284,8 @@ test('advancing a generation requires one exact terminal receiver with a success
   const f = admissionFixture();
   f.state.keepHidden = true;
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
-  const run = {...f.state.newRun, created_at: new Date().toISOString(), status: 'completed', conclusion: 'failure'};
+  f.state.now = Date.parse(f.state.newRun.created_at) + 1000;
+  const run = {...f.state.newRun, status: 'completed', conclusion: 'failure'};
   f.runs.push(run);
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
   assert.equal(f.sent.length, 1);
@@ -1318,7 +1350,8 @@ test('attempt-scoped receiver accepts a sibling job without a redundant attempt 
   f.state.keepHidden = true;
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
   const [tag] = f.claimTags.values();
-  const run = {...f.state.newRun, created_at: new Date().toISOString(), status: 'completed', conclusion: 'failure', run_attempt: 2};
+  f.state.now = Date.parse(f.state.newRun.created_at) + 1000;
+  const run = {...f.state.newRun, status: 'completed', conclusion: 'failure', run_attempt: 2};
   f.runs.push(run);
   f.receiverJobs.set(`${run.id}:2`, [
     {id: 1, run_id: run.id, run_attempt: 2, head_sha: run.head_sha,
@@ -1328,6 +1361,13 @@ test('attempt-scoped receiver accepts a sibling job without a redundant attempt 
     {id: 2, run_id: run.id, head_sha: run.head_sha, name: 'Build Runtime Images',
       status: 'completed', conclusion: 'failure'},
   ]);
+  // An older success may have started publication, even when the latest
+  // attempt's exact marker and failure are both proven.
+  const historical = {...run, run_attempt: 1, conclusion: 'success'};
+  f.admissionAttempts.set(`${run.id}:1`, historical);
+  assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
+  assert.equal(f.sent.length, 1);
+  historical.conclusion = 'failure';
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['1', '2']);
 });
@@ -1337,7 +1377,8 @@ test('a successful marker carried from another attempt cannot advance the claim'
   f.state.keepHidden = true;
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
   const [tag] = f.claimTags.values();
-  const run = {...f.state.newRun, created_at: new Date().toISOString(), status: 'completed', conclusion: 'failure', run_attempt: 2};
+  f.state.now = Date.parse(f.state.newRun.created_at) + 1000;
+  const run = {...f.state.newRun, status: 'completed', conclusion: 'failure', run_attempt: 2};
   f.runs.push(run);
   f.receiverJobs.set(`${run.id}:2`, [{id: 1, run_id: run.id, run_attempt: 2, head_sha: run.head_sha,
     name: 'Derive Runtime Image Metadata', status: 'completed', conclusion: 'success',
@@ -1398,6 +1439,10 @@ function expiredPublicationFixture(previewOnly = false) {
     ? {data: {...publisher, ...f.state.currentPublisher}} : getWorkflowRun(request);
   actions.getWorkflowRunAttempt = request => {
     if (request.run_id !== receiver.id) return getWorkflowRunAttempt(request);
+    if (request.attempt_number === 1) {
+      return {data: {...receiver, run_attempt: 1,
+        conclusion: f.state.priorReceiverConclusion ?? 'failure'}};
+    }
     assert.equal(request.attempt_number, receiver.run_attempt);
     return {data: attempt};
   };
@@ -1754,23 +1799,35 @@ test('runtime jobs refuse superseded claims before checking out candidate code',
     const index = steps.findIndex(step => step.name === guardName);
     assert.ok(index >= 0 && index < steps.findIndex(step => step.name === 'Checkout PR merge'));
     assert.deepEqual(steps[index], guard);
+    assert.equal(runtime.jobs[job].permissions['pull-requests'], 'read');
   }
   assert.equal(guard.if, "${{ github.event_name == 'repository_dispatch' }}");
   assert.deepEqual(guard.env, {VERIFIED_CLAIM_TAG: '${{ needs.image-meta.outputs.runtime_refresh_claim_tag }}'});
 
   const verify = new AsyncFunction('github', 'context', 'require', 'process', guard.with.script);
-  const payload = {pr_number: '7', merge_sha: A, base_ref: 'develop', runtime_refresh_claim: '2'};
+  const payload = {pr_number: '7', merge_sha: A, base_ref: 'develop', base_sha: B, head_sha: C,
+    runtime_refresh_claim: '2'};
   const base = createHash('sha256').update(payload.base_ref).digest('hex');
   const prefix = `tags/firemud-runtime-refresh-intent/v1/pr-7/${A}/${base}/`;
   const ref = (generation, sha) => ({ref: `refs/${prefix}g${generation}`, object: {type: 'tag', sha}});
   const current = {status: 200, headers: {}, data: [ref(2, D), ref(1, E)]};
-  async function exercise(response, verifiedTag = D) {
+  async function exercise(response, verifiedTag = D, changed = '') {
     const reads = [];
-    await verify({rest: {git: {listMatchingRefs: async request => {
-      reads.push(request);
-      return response;
-    }}}}, {repo: {owner: 'example', repo: 'FireMUD'}, payload: {client_payload: payload}}, require,
-    {env: {VERIFIED_CLAIM_TAG: verifiedTag}});
+    const repository = {full_name: 'example/FireMUD'};
+    const github = {rest: {
+      pulls: {get: async () => ({data: {number: 7, state: 'open', merge_commit_sha: A,
+        head: {repo: repository, sha: changed === 'head' ? D : C}, base: {repo: repository, ref: 'develop'}}})},
+      git: {
+        listMatchingRefs: async request => {
+          reads.push(request);
+          return response;
+        },
+        getCommit: async () => ({data: {sha: A, parents: (changed === 'parents' ? [C, B] : [B, C]).map(sha => ({sha}))}}),
+        getRef: async () => ({data: {ref: 'refs/heads/develop', object: {sha: changed === 'base' ? D : B}}}),
+      },
+    }};
+    await verify(github, {repo: {owner: 'example', repo: 'FireMUD'}, payload: {client_payload: payload}},
+      require, {env: {VERIFIED_CLAIM_TAG: verifiedTag}});
     assert.equal(reads.length, 1);
     const [{owner, repo, ref: requestedRef, request}] = reads;
     assert.deepEqual({owner, repo, requestedRef}, {owner: 'example', repo: 'FireMUD', requestedRef: prefix});
@@ -1783,6 +1840,9 @@ test('runtime jobs refuse superseded claims before checking out candidate code',
   await assert.rejects(exercise({...current, headers: {link: 'a next page'}}), /inventory is incomplete/);
   await assert.rejects(exercise({...current, data: [ref(2, D)]}), /inventory is incomplete/);
   await assert.rejects(exercise(current, B), /does not match/);
+  for (const changed of ['base', 'head', 'parents']) {
+    await assert.rejects(exercise(current, D, changed), /comparison changed/);
+  }
 });
 
 const tupleStep = (kind, base, merge) => ({

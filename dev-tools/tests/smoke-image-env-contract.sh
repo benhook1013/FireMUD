@@ -109,7 +109,8 @@ docker() {
             [[ "$protected_options_match" == true && $# -eq 3 && "$2" == --format && "$3" == json ]] || return 93
             printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" >"$config_marker"
             local drift="${SMOKE_TEST_PROTECTED_DRIFT:-}"
-            if [[ "$drift" == retry && -e "$startup_marker" ]]; then
+            if [[ "$drift" == retry && -e "$startup_marker" ]] ||
+              [[ "$drift" == teardown && -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.down" ]]; then
               drift=image
             fi
             jq -cn --argjson digests "$FIREMUD_SMOKE_RUNTIME_DIGESTS" --arg drift "$drift" '
@@ -137,6 +138,7 @@ docker() {
         if [[ "$operation" == up ]]; then
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
         elif [[ "$operation" == down ]]; then
+          touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.down"
           if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" && "${SMOKE_TEST_CLEANUP_FAIL:-false}" == true ]]; then
             return 92
           fi
@@ -510,7 +512,7 @@ PY_EXPORT
   FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
     run_diagnostic_smoke_case digest-pinned false 0 false 0
   [[ -s "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-pinned.up" ]]
-  for drift in image build retry; do
+  for drift in image build teardown retry; do
     FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
       SMOKE_TEST_PROTECTED_DRIFT="$drift" SMOKE_COMPOSE_UP_ATTEMPTS=2 SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS=0 \
       run_diagnostic_smoke_case "digest-$drift" false 0 false 1
@@ -524,6 +526,9 @@ PY_EXPORT
       [[ ! -e "$marker" && ! -L "$marker" ]]
     else
       [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.up" ]]
+      if [[ "$drift" == teardown ]]; then
+        [[ -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.down" ]]
+      fi
     fi
   done
 )

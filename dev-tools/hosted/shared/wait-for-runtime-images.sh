@@ -446,14 +446,17 @@ read_handoff_metadata() {
 
 # Resolve exactly one unexpired artifact. Producer proof can retain the ID and
 # digest of an expired row or use the authenticated publisher's receipt when
-# GitHub no longer lists the producer artifact. Status 2 is an unavailable read.
+# GitHub no longer lists the producer artifact. Status 2 means the inventory is unavailable or incomplete.
 read_exact_run_artifact() {
   local deadline="$1" run_id="$2" name="$3" producer="${4:-false}"
   local inventory
   inventory="$(fetch_alternate_run_metadata "$deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?name=${name}&per_page=100")" || return 2
+  jq -se '
+    length == 1 and (.[0] | type == "object" and
+      (.artifacts | type == "array") and .total_count == (.artifacts | length))
+  ' <<<"$inventory" >/dev/null || return 2
   jq -cer --argjson run "$run_id" --arg name "$name" --argjson producer "$producer" '
-      select((.artifacts | type == "array") and .total_count == (.artifacts | length))
-      | if $producer and .total_count == 0 then {id:null, digest:null}
+      if $producer and .total_count == 0 then {id:null, digest:null}
         else select(.total_count == 1) | .artifacts[0]
           | select(.name == $name and .workflow_run.id == $run)
           | select(.id | type == "number" and floor == . and . > 0)
@@ -877,6 +880,21 @@ recheck_branch_publication_after_ref_move() {
   verify_branch_candidate "$run_id" "$selected_state" "$inventory"
 }
 
+refresh_publisher_inventory() {
+  local deadline="$1" lower="$2" upper event share payload
+  local combined="" events_left=2
+  upper="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || return 1
+  for event in workflow_run repository_dispatch; do
+    share="$(publisher_event_budget "$deadline" "$events_left")"
+    (( share > 0 )) || return 1
+    payload="$(fetch_publisher_runs "$event" "$lower" "$upper" "$share")" || return 1
+    combined+="${combined:+,}${payload}"
+    events_left=$((events_left - 1))
+  done
+  (( SECONDS < deadline )) || return 1
+  printf '[%s]\n' "$combined"
+}
+
 wait_for_pr_publisher() {
   local source_state="$1"
   local alternate_sources="$2"
@@ -957,6 +975,9 @@ wait_for_pr_publisher() {
               ;;
             completed)
               if [[ "$selected_conclusion" == success && "$selected_source" != "$source_state" ]]; then
+                if [[ "$source_attempt" != "$selected_attempt" ]]; then
+                  publisher_start_epoch="$SECONDS"
+                fi
                 source_state="$selected_source"
                 source_created_at="$selected_created_at"
                 source_attempt="$selected_attempt"
@@ -1026,24 +1047,41 @@ wait_for_pr_publisher() {
         sleep "${sleep_seconds}"
         continue
       fi
-      if [[ "${state}" == "missing" ]]; then
-        local elapsed_seconds=$((SECONDS - publisher_start_epoch))
-        if (( elapsed_seconds >= missing_workflow_timeout_seconds )); then
-          printf 'No trusted PR image publisher appeared for %s after %ss.\n' \
-            "${image_tag}" "${elapsed_seconds}" >&2
+      local elapsed_seconds=$((SECONDS - publisher_start_epoch))
+      if [[ "$state" == "missing" ]] && (( elapsed_seconds < missing_workflow_timeout_seconds )); then
+        printf 'Waiting for trusted PR image publisher for %s after %ss.\n' "$image_tag" "$elapsed_seconds"
+        sleep "$sleep_seconds"
+        continue
+      fi
+      local fresh_payload fresh_state
+      if ! fresh_payload="$(refresh_publisher_inventory "$publisher_deadline" "$source_created_at")" ||
+        ! fresh_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll \
+          <<<"$fresh_payload")"; then
+        coverage_unavailable=true
+        sleep "$sleep_seconds"
+        continue
+      fi
+      if [[ "$fresh_state" != "$publisher_state" ]]; then
+        sleep "$sleep_seconds"
+        continue
+      fi
+      local bound_state latest_publisher latest_source latest_source_state
+      if [[ "$state" == "missing" ]]; then
+        if latest_source="$(fetch_alternate_run_metadata "$publisher_deadline" \
+          "repos/${GITHUB_REPOSITORY}/actions/runs/${source_run_id}")" &&
+          latest_source_state="$(jq -c '{workflow_runs:[.]}' <<<"$latest_source" | read_run_state)" &&
+          [[ "$latest_source_state" == "$source_state" ]]; then
+          printf 'No trusted PR image publisher appeared for %s after %ss.\n' "$image_tag" "$elapsed_seconds" >&2
           exit 1
         fi
-        printf 'Waiting for trusted PR image publisher for %s after %ss.\n' \
-          "${image_tag}" "${elapsed_seconds}"
-        sleep "${sleep_seconds}"
+        sleep "$sleep_seconds"
         continue
       fi
       # Only an attempt-bound callback can prove failure for this source.
       # Recheck the source last so a newly observed attempt keeps waiting.
-      local bound_state latest_publisher latest_source latest_source_state
       if bound_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-exact \
-          <<<"$publisher_payload")" &&
-        [[ "$bound_state" == "$publisher_state" && "$run_id" =~ ^[1-9][0-9]*$ ]] &&
+          <<<"$fresh_payload")" &&
+        [[ "$bound_state" == "$fresh_state" && "$run_id" =~ ^[1-9][0-9]*$ ]] &&
         latest_publisher="$(fetch_alternate_run_metadata "$publisher_deadline" \
           "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" &&
         latest_source="$(fetch_alternate_run_metadata "$publisher_deadline" \

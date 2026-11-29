@@ -29,9 +29,11 @@ function makeGithub({
   mergeCommitParents = [],
   refErrors = [],
   commitErrors = [],
+  workflowRun,
 }) {
   const calls = {
     get: [],
+    runs: [],
     refs: [],
     commits: [],
     paginate: [],
@@ -50,6 +52,12 @@ function makeGithub({
   let commitIndex = 0;
   const github = {
     rest: {
+      actions: {
+        getWorkflowRun: async (params) => {
+          calls.runs.push(params);
+          return { data: await workflowRun(calls) };
+        },
+      },
       pulls: {
         get: async (params) => {
           calls.get.push(params);
@@ -160,7 +168,7 @@ async function publish(options = {}) {
     refErrors,
     commitErrors,
     environment = {},
-    verifySourceAttempt,
+    workflowRun,
     ...publisherOptions
   } = options;
   const { github, calls } = makeGithub({
@@ -171,6 +179,7 @@ async function publish(options = {}) {
     mergeCommitParents,
     refErrors,
     commitErrors,
+    workflowRun,
   });
   const infos = [];
   const core = { info: (message) => infos.push(message) };
@@ -200,7 +209,6 @@ async function publish(options = {}) {
         core,
         mode: "success",
         summaryExecutor,
-        verifySourceAttempt: verifySourceAttempt && (() => verifySourceAttempt(calls)),
         ...publisherOptions,
       });
     },
@@ -429,14 +437,14 @@ test("final stale check prevents a changed parent or merge tuple from publishing
   }
 });
 
-test("requires current successful render custody after the final comparison before publishing a failure", async () => {
+test("publishes a failure only when the current successful render and final comparison match", async () => {
   const current = {
     state: "open",
     head: { sha: "head-123" },
     base: { sha: BASE_SHA },
     merge_commit_sha: MERGE_SHA,
   };
-  for (const result of ["current", "changed", "unavailable"]) {
+  for (const result of ["current", "changed", "unavailable", "base-advanced"]) {
     for (const comments of [
       [],
       [
@@ -445,26 +453,39 @@ test("requires current successful render custody after the final comparison befo
       ],
     ]) {
       let observedAtGuard;
+      const liveBaseShas = [BASE_SHA, BASE_SHA, BASE_SHA];
       const { calls } = await publish({
-        pullRequests: [current],
+        pullRequests: [current, current, current],
+        liveBaseShas,
         comments,
         previewBaseSha: BASE_SHA,
         previewMergeSha: MERGE_SHA,
         previewImageTag: `pr-merge-${MERGE_SHA}`,
         mode: "failure",
         statePolicy: "expected-open",
-        verifySourceAttempt: async (observed) => {
+        requireCurrentSourceAttempt: true,
+        environment: { SOURCE_RUN_ID: "77", SOURCE_RUN_ATTEMPT: "1" },
+        workflowRun: async (observed) => {
           observedAtGuard = Object.fromEntries(
             Object.entries(observed).map(([name, requests]) => [name, requests.length]),
           );
           if (result === "unavailable") throw new Error("run read unavailable");
-          return result === "current";
+          if (result === "base-advanced") liveBaseShas[2] = "c".repeat(40);
+          return {
+            id: 77,
+            run_attempt: result === "changed" ? 2 : 1,
+            repository: { full_name: "example/firemud" },
+            status: "completed",
+            conclusion: "success",
+          };
         },
       });
 
       assert.deepEqual(observedAtGuard, {
-        get: 2, refs: 2, commits: 2, paginate: 1, deleted: 0, updates: 0, creates: 0,
+        get: 2, runs: 1, refs: 2, commits: 2, paginate: 1, deleted: 0, updates: 0, creates: 0,
       });
+      assert.deepEqual(calls.runs, [{ ...context.repo, run_id: 77 }]);
+      assert.equal(calls.get.length, result === "base-advanced" || result === "current" ? 3 : 2);
       const currentAttempt = result === "current";
       assert.equal(calls.updates.length, currentAttempt && comments.length ? 1 : 0);
       assert.equal(calls.creates.length, currentAttempt && !comments.length ? 1 : 0);

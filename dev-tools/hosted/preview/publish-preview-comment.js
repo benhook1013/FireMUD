@@ -96,6 +96,25 @@ async function deleteCommentIfPresent(github, context, comment) {
   }
 }
 
+async function verifyCurrentSourceAttempt(github, context) {
+  const { SOURCE_RUN_ID: sourceRunId, SOURCE_RUN_ATTEMPT: sourceRunAttempt } = process.env;
+  const runId = Number(sourceRunId);
+  const attempt = Number(sourceRunAttempt);
+  if (
+    !Number.isSafeInteger(runId) || runId <= 0 || String(runId) !== sourceRunId ||
+    !Number.isSafeInteger(attempt) || attempt <= 0 || String(attempt) !== sourceRunAttempt
+  ) {
+    return false;
+  }
+  const { data: run } = await github.rest.actions.getWorkflowRun({
+    ...context.repo,
+    run_id: runId,
+  });
+  return run?.id === runId && run.run_attempt === attempt &&
+    run.repository?.full_name === `${context.repo.owner}/${context.repo.repo}` &&
+    run.status === "completed" && run.conclusion === "success";
+}
+
 async function publishPreviewComment({
   github,
   context,
@@ -108,7 +127,7 @@ async function publishPreviewComment({
   failureStage = "unknown",
   staleDescription = "preview result",
   summaryExecutor = execFileSync,
-  verifySourceAttempt,
+  requireCurrentSourceAttempt = false,
 }) {
   if (!PREVIEW_STATE_POLICIES.has(statePolicy)) {
     throw new Error(`Unknown preview pull request state policy: ${statePolicy}`);
@@ -263,19 +282,21 @@ async function publishPreviewComment({
   });
   const { existing, previewComments } = oldestPreviewComment(comments);
 
-  const { data: latestPullRequest } = await getCurrentPullRequest();
-  if (!(await validatePublicationFence(latestPullRequest))) {
+  const verifyCurrentPublicationFence = async () => {
+    const { data: latestPullRequest } = await getCurrentPullRequest();
+    if (await validatePublicationFence(latestPullRequest)) return true;
     core.info(
       `Skipping superseded ${staleDescription} for PR #${prNumber}: ` +
         `expected ${headSha}, current ${latestPullRequest?.state}/${latestPullRequest?.head?.sha}`
     );
-    return;
-  }
+    return false;
+  };
+  if (!(await verifyCurrentPublicationFence())) return;
 
-  if (verifySourceAttempt) {
+  if (requireCurrentSourceAttempt) {
     let currentAttemptVerified = false;
     try {
-      currentAttemptVerified = await verifySourceAttempt();
+      currentAttemptVerified = await verifyCurrentSourceAttempt(github, context);
     } catch {
       core.info(`Unable to verify the current source attempt for ${staleDescription} on PR #${prNumber}.`);
       return;
@@ -284,6 +305,9 @@ async function publishPreviewComment({
       core.info(`Skipping ${staleDescription} for PR #${prNumber}: the pinned source attempt is no longer verified.`);
       return;
     }
+    // The run and PR APIs are separate reads. Check the comparison again after
+    // the run lookup to catch an update observed while that lookup was in flight.
+    if (!(await verifyCurrentPublicationFence())) return;
   }
 
   const reclaimedComment = previewComments.find((comment) =>

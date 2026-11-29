@@ -348,7 +348,7 @@ PY_RECEIPT
       publisher="$(jq -c --arg run "$title_run" --arg attempt "$title_attempt" '
         .display_title += (" source-run-" + $run + " attempt-" + $attempt)
       ' <<<"$publisher")"
-      [[ "$GH_FIXTURE" != *failure ]] || publisher="$(jq -c '.conclusion="failure"' <<<"$publisher")"
+      [[ "$GH_FIXTURE" != *failure && "$GH_FIXTURE" != *_late_failed ]] || publisher="$(jq -c '.conclusion="failure"' <<<"$publisher")"
     fi
     if [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
       older_peer="$(jq -c '.id=105' <<<"$source")"
@@ -488,6 +488,10 @@ PY_RECEIPT
         if [[ "$GH_FIXTURE" == publisher_replacement_handoff_artifact_transient && "$reads" == 2 ]]; then
           exit 1
         fi
+        if [[ "$GH_FIXTURE" == publisher_replacement_handoff_artifact_incomplete && "$reads" == 2 ]]; then
+          printf '%s' '{"total_count":1,"artifacts":[]}'
+          exit
+        fi
         jq -cn --arg name "pr-runtime-images-pr-merge-${merge_sha}-attempt-1" \
           '{total_count:1,artifacts:[{name:$name,id:301,expired:false,workflow_run:{id:103},digest:("sha256:"+("8"*64))}]}'
         ;;
@@ -584,7 +588,18 @@ PY_RECEIPT
         '
         ;;
       *actions/workflows/publish-pr-runtime-images.yml/runs?*event=workflow_run*)
-        if [[ "$GH_FIXTURE" == publisher_inventory_decimal_count ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* ]]; then
+          if [[ -e "$GH_FIXTURE_STATE.initial" ]]; then
+            : >"$GH_FIXTURE_STATE.refresh"
+          else
+            : >"$GH_FIXTURE_STATE.initial"
+          fi
+          if [[ "$GH_FIXTURE" == *_missing ]]; then
+            printf '%s' '[{"total_count":0,"workflow_runs":[]}]'
+          else
+            printf '[{"total_count":1,"workflow_runs":[%s]}]' "$publisher"
+          fi
+        elif [[ "$GH_FIXTURE" == publisher_inventory_decimal_count ]]; then
           printf '[{"total_count":1.0,"workflow_runs":[%s]}]' "$publisher"
         elif [[ "$GH_FIXTURE" == publisher_inventory_decimal_id ]]; then
           printf '[{"total_count":1,"workflow_runs":[%s]}]' "${publisher/\"id\":102,/\"id\":102.0,}"
@@ -627,7 +642,10 @@ PY_RECEIPT
         fi
         ;;
       *actions/workflows/publish-pr-runtime-images.yml/runs?*event=repository_dispatch*)
-        if [[ "$GH_FIXTURE" == publisher_explicit_* || "$GH_FIXTURE" == publisher_bound_explicit_* ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* && -e "$GH_FIXTURE_STATE.refresh" ]]; then
+          jq -c '[{total_count:1,workflow_runs:[. | .id=104 | .event="repository_dispatch"
+            | .status="queued" | .conclusion=null | .display_title="Publish PR Runtime Images source-run-101 attempt-2"]}]' <<<"$publisher"
+        elif [[ "$GH_FIXTURE" == publisher_explicit_* || "$GH_FIXTURE" == publisher_bound_explicit_* ]]; then
           printf '[{"total_count":1,"workflow_runs":[%s]}]' "$publisher"
         else
           if [[ "$GH_FIXTURE" == publisher_native_before_other ]]; then
@@ -915,7 +933,7 @@ test "$selected_rerun_status" = 1
 grep -Fq 'Matching runtime-images workflow 101 completed with failure' <<<"$selected_rerun_output"
 
 for handoff_fixture in publisher_replacement_handoff publisher_replacement_handoff_unobserved \
-  publisher_replacement_handoff_transient publisher_replacement_handoff_artifact_transient \
+  publisher_replacement_handoff_transient publisher_replacement_handoff_artifact_transient publisher_replacement_handoff_artifact_incomplete \
   publisher_replacement_handoff_missing_direct publisher_replacement_handoff_newest_failed \
   publisher_replacement_handoff_workflow_transient publisher_replacement_handoff_repo_transient \
   publisher_replacement_handoff_inventory_transient; do
@@ -1017,12 +1035,25 @@ test "$publisher_status" -eq 1
 grep -Fxq "Trusted PR image publisher 102 completed with failure for pr-merge-${merge_sha}." <<<"$publisher_output"
 if grep -Fq 'Timed out waiting' <<<"$publisher_output"; then exit 1; fi
 
+# An exact publisher on the other route can queue before either early exit.
+for publisher_fixture in publisher_bound_native_failure_late_failed publisher_bound_native_failure_late_missing; do
+  publisher_status=0
+  publisher_output="$(
+    GH_FIXTURE="$publisher_fixture" GH_FIXTURE_STATE="$TEMP_DIR/$publisher_fixture" GH_FIXTURE_CLOCK_STEP=4 \
+      HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+      HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+      timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+  )" || publisher_status=$?
+  test "$publisher_status" -eq 1
+  grep -Fq 'Waiting for trusted PR image publisher 104' <<<"$publisher_output"
+  grep -Fq 'Timed out waiting for trusted PR image publisher' <<<"$publisher_output"
+done
+
 # New producer attempt cannot borrow the old receipt; its own exact publisher can qualify.
 GH_FIXTURE=publisher_exact_retry GH_FIXTURE_STATE="$TEMP_DIR/publisher-exact-retry.state" \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
   HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
   timeout 20s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/publisher-exact-retry.out" 2>&1
-grep -Fq 'publisher 102 completed with failure' "$TEMP_DIR/publisher-exact-retry.out"
 grep -Fq 'Trusted PR image publisher 103 succeeded' "$TEMP_DIR/publisher-exact-retry.out"
 
 for publisher_fixture in publisher_expired_producer publisher_missing_producer; do
@@ -1157,11 +1188,14 @@ harness = (
 )
 run = subprocess.run(["bash", "-euo", "pipefail", "-c", harness, "branch-pages", head, "0"],
                      input=inventory, capture_output=True, text=True, check=True)
-assert run.stdout.splitlines()[:-1] == [f"confirm {number}" for number in range(102, 0, -1)]
-assert "Earlier trusted branch runtime-image run 1 has verified promotion" in run.stdout
+if run.stdout.splitlines()[:-1] != [f"confirm {number}" for number in range(102, 0, -1)]:
+    raise SystemExit(f"unexpected branch confirmation order: {run.stdout}")
+if "Earlier trusted branch runtime-image run 1 has verified promotion" not in run.stdout:
+    raise SystemExit(f"missing verified branch promotion: {run.stdout}")
 run = subprocess.run(["bash", "-euo", "pipefail", "-c", harness, "branch-pages", head, "2"],
                      input=inventory, capture_output=True, text=True)
-assert run.returncode == 2 and "confirm 2\n" in run.stdout and "has verified promotion" not in run.stdout
+if run.returncode != 2 or "confirm 2\n" not in run.stdout or "has verified promotion" in run.stdout:
+    raise SystemExit(f"stale intermediate branch run was not withheld: {run.returncode} {run.stdout}")
 PY_BRANCH_PAGES
 
 # An intermediate skip can be bypassed only while its exact attempt remains

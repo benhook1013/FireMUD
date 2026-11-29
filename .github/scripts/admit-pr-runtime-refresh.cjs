@@ -51,14 +51,29 @@ module.exports = async function admitPrRuntimeRefresh({
     const status = error?.status ?? error?.response?.status;
     if (status === 403 || status === 429) {
       const headers = error?.response?.headers;
-      const retryAfter = isRecord(headers)
-        ? Object.entries(headers).filter(([name]) => name.toLowerCase() === 'retry-after') : [];
-      const value = retryAfter[0]?.[1];
-      const seconds = Number(value);
-      const delayMs = seconds * 1000;
-      if (retryAfter.length !== 1 || typeof value !== 'string' || String(seconds) !== value ||
-          seconds < 0 || !Number.isSafeInteger(delayMs)) throw error;
-      return {error: new IdentityThrottle(error, now() + delayMs)};
+      const header = name => isRecord(headers)
+        ? Object.entries(headers).filter(([key]) => key.toLowerCase() === name).map(([, value]) => value)
+        : [];
+      const seconds = name => {
+        const values = header(name);
+        if (values.length !== 1 || typeof values[0] !== 'string' || !/^(0|[1-9][0-9]*)$/.test(values[0])) return null;
+        const milliseconds = Number(values[0]) * 1000;
+        return Number.isSafeInteger(milliseconds) ? milliseconds : null;
+      };
+      const remaining = header('x-ratelimit-remaining');
+      const primaryLimit = remaining.includes('0');
+      const delay = seconds('retry-after');
+      if (!primaryLimit && delay === null && status !== 429 && header('retry-after').length === 0) throw error;
+      const observedAt = now();
+      const resetAt = seconds('x-ratelimit-reset');
+      const retryAfter = delay !== null && Number.isSafeInteger(observedAt + delay)
+        ? observedAt + delay : null;
+      const retryAt = primaryLimit
+        ? remaining.length === 1 && resetAt !== null && resetAt >= observedAt
+          ? Math.max(resetAt, retryAfter ?? 0)
+          : Infinity
+        : retryAfter ?? Infinity;
+      return {error: new IdentityThrottle(error, retryAt)};
     }
     if ([408, 500, 502, 503, 504].includes(status)) return {error};
     throw error;
@@ -699,7 +714,7 @@ module.exports = async function admitPrRuntimeRefresh({
 
   const terminalReceiver = async claim => {
     const runs = [];
-    const ranges = [[Date.parse(claim.date) / 1000, Math.floor(Date.now() / 1000)]];
+    const ranges = [[Date.parse(claim.date) / 1000, Math.floor(now() / 1000)]];
     // Search the entire observed claim interval, including its creation second.
     // Subdivide only overfull inventories. A dense second or exhausted budget
     // cannot prove a unique receiver.
@@ -733,6 +748,21 @@ module.exports = async function admitPrRuntimeRefresh({
       latest.created_at === receiver.created_at && latest.status === 'completed' &&
       latest.conclusion === receiver.conclusion &&
       (deadline === undefined || sameRunAttemptIdentity(receiver, latest));
+  };
+
+  const priorAttemptsCouldNotPublish = async (run, deadline) => {
+    for (let attempt = 1; attempt < run.run_attempt; attempt++) {
+      const historical = dataOf(await github.rest.actions.getWorkflowRunAttempt({
+        ...contextRepo, run_id: run.id, attempt_number: attempt, ...identityRequest(deadline),
+      }));
+      // An earlier successful attempt may already have handed off fixed tags,
+      // regardless of the newest attempt's outcome or artifact visibility.
+      if (!historical || !sameRunAttemptIdentity(
+        {...run, run_attempt: attempt}, {...historical, created_at: run.created_at}
+      ) || historical.status !== 'completed' ||
+          !['failure', 'cancelled', 'timed_out'].includes(historical.conclusion)) return false;
+    }
+    return true;
   };
 
   const successfulProducerOf = ({jobs}) => {
@@ -930,6 +960,13 @@ module.exports = async function admitPrRuntimeRefresh({
       if (!provenPreSendOutcome && !receiver) {
         core.info('Runtime refresh claim has no proven terminal receiver or trusted owner outcome; no dispatch.');
         return 'claim-held';
+      }
+      if (receiver?.run.run_attempt > 1) {
+        jobDeadline = await admissionJobDeadline();
+        if (!await priorAttemptsCouldNotPublish(receiver.run, jobDeadline - minimumClaimBudgetMs)) {
+          core.info('Earlier runtime receiver attempts may have published fixed tags; retaining the claim.');
+          return 'claim-held';
+        }
       }
       if (receiver?.run.conclusion === 'success') {
         jobDeadline = await admissionJobDeadline();

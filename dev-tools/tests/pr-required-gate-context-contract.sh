@@ -420,6 +420,9 @@ import sys
 
 import yaml
 
+if not __debug__:
+    raise SystemExit("Required-gate assertions must run with Python optimization disabled")
+
 root = Path(sys.argv[1])
 META = "github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null"
 SUBSTANTIVE = "(github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null)"
@@ -1339,7 +1342,9 @@ const execute = new Function("github", "context", "core", "Date", "setTimeout", 
 const head = "a".repeat(40), base = "b".repeat(40), merge = "c".repeat(40), defaultSha = "d".repeat(40);
 const repository = "example/firemud";
 const title = `Build Runtime Images secure-pr-artifact pr-42 base-${base} head-${head} merge-${merge} mode-required`;
-async function scenario(kind, event = "pull_request", captureLookupFailure = false) {
+async function scenario(kind, event = "pull_request", captureLookupFailure = false, {
+  finalComparisonUnavailable = false,
+} = {}) {
   let now = 1000, snapshots = 0, reads = 0, currentRunReads = 0, refreshInventoryReads = 0;
   const baseMovesDuringOrdering = kind === "pending-native-dual-base-moves-during-ordering";
   const liveFallback = kind.startsWith("trusted-current-base") || kind === "optional-final-acceptance-transient" ||
@@ -1433,8 +1438,14 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
         failedFinalPullReads += 1;
         throw Object.assign(new Error("optional refresh PR identity temporarily unavailable"), {status: 503});
       }
-      if (kind === "optional-final-acceptance-transient" && primaryInventoryReads >= 2 && acceptanceLookupAttempts === 0) {
-        acceptanceLookupArmed = true;
+      if (kind === "optional-final-acceptance-transient" && primaryInventoryReads >= 2) {
+        if (finalComparisonUnavailable && acceptanceLookupAttempts < 4) {
+          acceptanceLookupAttempts += 1;
+          throw Object.assign(new Error("final PR comparison unavailable"), {status: 503});
+        }
+        if (!finalComparisonUnavailable && acceptanceLookupAttempts === 0) {
+          acceptanceLookupArmed = true;
+        }
       }
       if (kind === "trusted-current-base-attempt-advances" && currentRunReads === 1) {
         rerunStartedDuringLatestIdentityRead = true;
@@ -1835,6 +1846,12 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     assert.deepEqual(result.failures, [], kind);
     if (kind.endsWith("-snapshot")) assert.equal(result.alternativeJobsReads, 11, kind);
   }
+  const currentComparisonRetry = await scenario(
+    "optional-final-acceptance-transient", "repository_dispatch", false, { finalComparisonUnavailable: true });
+  assert.equal(currentComparisonRetry.acceptanceLookupAttempts, 4);
+  assert(currentComparisonRetry.warnings.some(line => line.includes("Rechecking the selected smoke comparison.")));
+  assert.deepEqual(currentComparisonRetry.failures, []);
+
   const finalCurrentBaseRetry = await scenario("optional-final-acceptance-transient", "repository_dispatch");
   assert.equal(finalCurrentBaseRetry.acceptanceLookupAttempts, 4,
     "the final optional current-base attempt read must exhaust only its bounded transient retries");

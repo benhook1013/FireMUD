@@ -74,27 +74,15 @@ jobs:
 
       - name: 💬 Publish Static Analysis Summary Comment
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          SUMMARY_PULL_NUMBER: ${{ needs.resolve-summary-target.outputs.pull-number }}
         with:
           script: |
-            const sourceRun = context.payload.workflow_run;
-            const sourceRepositoryId = sourceRun.head_repository?.id;
-            const sourceBranch = sourceRun.head_branch;
-            if (!Number.isSafeInteger(sourceRepositoryId) || sourceRepositoryId <= 0 ||
-                typeof sourceBranch !== "string" || !sourceBranch.trim()) return;
-            const sourceTitle = String(sourceRun.display_title || "").match(
-              /^(CodeQL Analysis|License Gate) pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40})$/
-            );
-            if (!sourceTitle) return;
-            const issueNumber = Number(sourceTitle[2]);
-            if (!Number.isSafeInteger(issueNumber)) return;
-            const pullRequests = sourceRun.pull_requests;
-            if (!Array.isArray(pullRequests) ||
-                pullRequests.filter((pr) => pr?.number === issueNumber).length !== 1) {
-              core.info("Exactly one association must match the canonical title's pull request.");
-              return;
-            }
-            const sourceHeadSha = sourceRun.head_sha;
-            if (!/^[0-9a-f]{40}$/.test(sourceHeadSha || "")) return;
+            // The resolver validates the immutable callback before this job enters
+            // its PR queue. Use that same PR number to address every API call.
+            const issueNumber = Number(process.env.SUMMARY_PULL_NUMBER);
+            const {head_repository: {id: sourceRepositoryId}, head_branch: sourceBranch} =
+              context.payload.workflow_run;
             const { data: currentPullRequest } = await github.rest.pulls.get({
               ...context.repo,
               pull_number: issueNumber,
@@ -109,28 +97,10 @@ jobs:
             if (typeof baseRef !== "string" || !baseRef.trim()) {
               throw new Error("The current pull-request base ref is unavailable.");
             }
-            const sourceWorkflowPath = String(context.payload.workflow_run.path || "")
-              .replace(new RegExp(`@refs/pull/${issueNumber}/merge$`), "");
-            const sourceWorkflowName = ({
-              ".github/workflows/codeql.yml": "CodeQL Analysis",
-              ".github/workflows/license-scan.yml": "License Gate",
-            })[sourceWorkflowPath];
-            // The completion is a wake signal, never proof for the current base.
-            // An older-head or older-base callback may run after newer work for this PR.
-            // Validate its original identity, then derive proof only from the live tuple.
-            const sourceBaseSha = String(context.payload.workflow_run.display_title || "")
-              .match(/ base-([0-9a-f]{40}) head-/)?.[1];
-            const expectedSourceTitle = `${sourceWorkflowName} pr-${issueNumber} base-${sourceBaseSha} head-${sourceHeadSha}`;
-            if (
-              currentPullRequest.state !== "open" ||
-              currentPullRequest.head?.repo?.id !== sourceRepositoryId ||
-              currentPullRequest.head?.ref !== sourceBranch ||
-              !sourceWorkflowName ||
-              !sourceBaseSha ||
-              (context.payload.workflow_run.name !== sourceWorkflowName &&
-                context.payload.workflow_run.name !== expectedSourceTitle) ||
-              context.payload.workflow_run.display_title !== expectedSourceTitle
-            ) {
+            // Old-head and old-base completions wake a snapshot of the live PR.
+            if (currentPullRequest.state !== "open" ||
+                currentPullRequest.head?.repo?.id !== sourceRepositoryId ||
+                currentPullRequest.head?.ref !== sourceBranch) {
               core.info("The source run is not attributable to this open pull request.");
               return;
             }
@@ -180,10 +150,23 @@ jobs:
               return typeof ref === "string" && ref.trim() ? ref : null;
             };
 
+            const matrixPlaceholder = "CodeQL Analysis ($" + "{{ matrix.language }})";
+            const completedWith = (record, ...outcomes) =>
+              record?.status === "completed" && outcomes.includes(record.conclusion);
+            const attemptMatches = (current, selected) =>
+              current?.id === selected.id && current.run_attempt === selected.run_attempt &&
+              current.event === "pull_request" && current.head_sha === headSha &&
+              current.display_title === selected.display_title && associatedBaseRef(current) === baseRef;
+            const readAttempt = async (runId) => (await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: runId,
+            })).data;
+
             let remainingJobInventories = 24;
             let jobInventoryExhausted = false;
-            const workflowRunFor = async (workflowId, gateName) => {
-              const workflowName = workflowId === "codeql.yml" ? "CodeQL Analysis" : "License Gate";
+            const workflowRunFor = async (workflowId, workflowName, gateName, changeJob, enforcementName) => {
+              const isCodeQL = workflowId === "codeql.yml";
+              const evidenceNames = [gateName, changeJob, ...(isCodeQL
+                ? [...detailChecks.map(([, name]) => name), matrixPlaceholder] : [])];
               const expectedTitle = `${workflowName} pr-${issueNumber} base-${baseSha} head-${headSha}`;
               const workflowRuns = await github.paginate(github.rest.actions.listWorkflowRuns, {
                 ...context.repo,
@@ -223,25 +206,13 @@ jobs:
                   job.run_id !== candidate.id ||
                   (job.run_attempt !== undefined && job.run_attempt !== candidate.run_attempt) ||
                   job.head_sha !== headSha);
-                const licenseChangeJob = "Detect License-Relevant Changes";
-                const codeqlChangeJob = "Detect CodeQL-Relevant Changes";
-                const evidenceNames = [gateName, ...(workflowId === "codeql.yml" ? [
-                  ...detailChecks.map(([, name]) => name), "CodeQL Analysis ($" + "{{ matrix.language }})",
-                  codeqlChangeJob,
-                ] : [licenseChangeJob])];
                 const duplicate = !mismatched &&
                   evidenceNames.some(name => data.jobs.filter(job => job.name === name).length > 1);
-                // Keep the native outcome separate from the displayed job evidence.
-                // The final read fences both terminal and pending snapshots.
+                // Preserve the native status for the final continuity check.
                 const attempt = {...candidate, nativeStatus: candidate.status, nativeConclusion: candidate.conclusion};
                 if (mismatched || duplicate) {
                   // Do not replace a summary from a newer attempt with an older ambiguous snapshot.
-                  const {data: currentRun} = await github.rest.actions.getWorkflowRun({
-                    ...context.repo, run_id: candidate.id,
-                  });
-                  if (currentRun?.id !== candidate.id || currentRun.run_attempt !== candidate.run_attempt ||
-                      currentRun.event !== "pull_request" || currentRun.head_sha !== headSha ||
-                      currentRun.display_title !== expectedTitle || associatedBaseRef(currentRun) !== baseRef) {
+                  if (!attemptMatches(await readAttempt(candidate.id), candidate)) {
                     throw new Error("Static summary cannot confirm the current workflow attempt.");
                   }
                   return { ...attempt, status: "unavailable", conclusion: null, jobs: [] };
@@ -255,36 +226,25 @@ jobs:
                 const gate = data.jobs.find(job => job.name === gateName);
                 if (historicalMetadata && !gate && candidate.conclusion === "skipped") continue;
                 const steps = Array.isArray(gate?.steps) ? gate.steps : [];
-                const enforcement = steps.filter(step => step?.name === (workflowId === "license-scan.yml"
-                  ? "Verify ORT results" : "Enforce successful CodeQL analysis"));
-                const preservation = steps.filter(step => step?.name ===
+                const uniqueStep = (matching) => matching.length === 1 ? matching[0] : undefined;
+                const enforcement = uniqueStep(steps.filter(step => step?.name === enforcementName));
+                const preservationSteps = steps.filter(step => step?.name ===
                   "Preserve successful required gate on metadata-only edit");
-                const enforcementCompleted = enforcement.length === 1 && enforcement[0].status === "completed";
+                const preservation = uniqueStep(preservationSteps);
                 if (candidate.status === "completed" && gate?.status === "completed" &&
-                    enforcementCompleted && enforcement[0].conclusion === "skipped") {
-                  if (preservation.length === 1 && preservation[0].status === "completed" &&
-                      ["success", "failure"].includes(preservation[0].conclusion)) continue;
-                  // The native change job is skipped on metadata-only edits even when
-                  // runner setup fails before the preservation step can execute.
-                  const changes = data.jobs.find(job => job.name === licenseChangeJob);
-                  if (workflowId === "license-scan.yml" &&
-                      changes?.status === "completed" && changes.conclusion === "skipped") continue;
-                  // CodeQL deliberately skips its exact change detector for metadata-only
-                  // edits. That remains authoritative if gate checkout failed before its
-                  // preservation action could run; substantive analysis failures stay eligible.
-                  const codeqlChanges = data.jobs.find(job => job.name === codeqlChangeJob);
-                  if (workflowId === "codeql.yml" &&
-                      codeqlChanges?.status === "completed" && codeqlChanges.conclusion === "skipped") continue;
-                  // Older License metadata jobs may only expose the completed deferral guard.
-                  const deferral = steps.filter(step => step?.name === "Report dependency-deferred required gate");
-                  if (workflowId === "license-scan.yml" && candidate.conclusion === "success" &&
-                      preservation.length === 0 && deferral.length === 1 &&
-                      deferral[0].status === "completed" && deferral[0].conclusion === "success") continue;
+                    completedWith(enforcement, "skipped")) {
+                  // The detector still proves metadata-only when gate setup failed.
+                  if (completedWith(preservation, "success", "failure") ||
+                      completedWith(data.jobs.find(job => job.name === changeJob), "skipped")) continue;
+                  // Historical License attempts can expose only the deferral guard.
+                  const deferral = uniqueStep(steps.filter(step => step?.name ===
+                    "Report dependency-deferred required gate"));
+                  if (!isCodeQL && candidate.conclusion === "success" && !preservationSteps.length &&
+                      completedWith(deferral, "success")) continue;
                 }
-                if (gate?.status === "completed" && gate.conclusion === "success" &&
-                    (!enforcementCompleted || enforcement[0].conclusion !== "success" ||
-                     (preservation.length > 0 && (preservation.length !== 1 ||
-                      preservation[0].status !== "completed" || preservation[0].conclusion !== "skipped")))) {
+                if (completedWith(gate, "success") &&
+                    (!completedWith(enforcement, "success") ||
+                     (preservationSteps.length && !completedWith(preservation, "skipped")))) {
                   return { ...attempt, jobs: data.jobs.map(job => job === gate
                     ? { ...job, status: "unavailable", conclusion: null } : job) };
                 }
@@ -292,7 +252,7 @@ jobs:
                   if (candidate.status === "completed" && terminalFailure.has(candidate.conclusion)) {
                     return { ...attempt, jobs: data.jobs };
                   }
-                  const status = ["queued", "in_progress", "pending", "requested", "waiting"].includes(candidate.status)
+                  const status = pendingStatuses.has(candidate.status)
                     ? "in_progress"
                     : "unavailable";
                   return { ...attempt, status, conclusion: null, jobs: data.jobs };
@@ -302,50 +262,34 @@ jobs:
               return null;
             };
 
-            const normalizeStatus = (checkRun, checkName, workflowRun) => {
-              if (!checkRun) {
-                if (
-                  checkName.startsWith("CodeQL Analysis (") &&
-                  workflowRun?.status === "completed"
-                ) {
-                  // A failed run or partial rerun without a language job did not prove a skip.
-                  if (terminalFailure.has(workflowRun.conclusion) || workflowRun.run_attempt > 1) return "unavailable";
-                  return "skipped";
-                }
-                if (workflowRun?.status === "completed") {
-                  return workflowRun.conclusion ?? "pending";
-                }
-                if (workflowRun?.status) return workflowRun.status;
-                return "pending";
+            const checkStatus = (job, run, isGate) => {
+              const evidence = job ?? run;
+              if (!job && !isGate && run?.status === "completed") {
+                // Failed runs and partial reruns cannot prove a missing language was skipped.
+                return terminalFailure.has(run.conclusion) || run.run_attempt > 1 ? "unavailable" : "skipped";
               }
-              if (checkRun.status !== "completed") return checkRun.status;
-              if (checkRun.conclusion === "skipped" &&
-                  gateChecks.some(([, gateName]) => gateName === checkName)) return "unavailable";
-              return checkRun.conclusion ?? "pending";
+              const result = evidence?.status === "completed"
+                ? evidence.conclusion ?? "pending"
+                : (job ? job.status : run?.status || "pending");
+              return !isGate || result === "success" || terminalFailure.has(result) || pendingStatuses.has(result)
+                ? result : "unavailable";
             };
 
             const resolveStatuses = (workflowRuns) =>
-              [...gateChecks, ...detailChecks].map(([label, checkName, workflowKey]) => {
-                const isCodeQlAnalysis = checkName.startsWith("CodeQL Analysis (");
-                const emptyMatrixCodeQlCheck =
-                  "CodeQL Analysis ($" + "{{ matrix.language }})";
-                const workflowRun = workflowRuns?.[workflowKey] || null;
-                const jobs = workflowRun?.jobs ?? [];
-                let candidates = jobs.filter(job => job.name === checkName);
-                if (!candidates.length && isCodeQlAnalysis) {
-                  candidates = jobs.filter(job => job.name === emptyMatrixCodeQlCheck);
-                }
-                const result = normalizeStatus(candidates[0], checkName, workflowRun);
-                const isGate = gateChecks.some(([, gateName]) => gateName === checkName);
-                if (isGate && result !== "success" && !terminalFailure.has(result) && !pendingStatuses.has(result)) {
-                  return [label, "unavailable"];
-                }
-                return [label, result];
+              [...gateChecks, ...detailChecks].map(([label, name, producer], index) => {
+                const isGate = index < gateChecks.length;
+                const run = workflowRuns[producer];
+                const jobs = run?.jobs ?? [];
+                const job = jobs.find(job => job.name === name) ??
+                  (isGate ? undefined : jobs.find(job => job.name === matrixPlaceholder));
+                return [label, checkStatus(job, run, isGate)];
               });
 
             const selectWorkflowRuns = async () => ({
-              codeql: await workflowRunFor("codeql.yml", "CodeQL Gate"),
-              license: await workflowRunFor("license-scan.yml", "License Gate"),
+              codeql: await workflowRunFor("codeql.yml", "CodeQL Analysis", "CodeQL Gate",
+                "Detect CodeQL-Relevant Changes", "Enforce successful CodeQL analysis"),
+              license: await workflowRunFor("license-scan.yml", "License Gate", "License Gate",
+                "Detect License-Relevant Changes", "Verify ORT results"),
             });
             const workflowRuns = await selectWorkflowRuns();
             // Each serialized producer completion publishes one bounded snapshot.
@@ -380,13 +324,8 @@ jobs:
             // Check attempt continuity before looking for newer eligible producers.
             for (const run of Object.values(workflowRuns)) {
               if (!run?.id) continue;
-              const { data: current } = await github.rest.actions.getWorkflowRun({
-                ...context.repo,
-                run_id: run.id,
-              });
-              if (current?.id !== run.id || current.run_attempt !== run.run_attempt ||
-                  current.event !== "pull_request" || current.head_sha !== headSha ||
-                  current.display_title !== run.display_title || associatedBaseRef(current) !== baseRef ||
+              const current = await readAttempt(run.id);
+              if (!attemptMatches(current, run) ||
                   current.status !== run.nativeStatus || current.conclusion !== run.nativeConclusion) {
                 core.info("A selected producer attempt changed while static analysis was being summarized.");
                 return;
@@ -423,21 +362,13 @@ jobs:
             const gateResults = checks.slice(0, gateChecks.length);
             const detailResults = checks.slice(gateChecks.length);
 
-            const failedChecks = gateResults.filter(([, result]) =>
-              terminalFailure.has(result)
-            );
-            const pendingChecks = gateResults.filter(([, result]) =>
-              pendingStatuses.has(result)
-            );
-
-            const unavailableChecks = gateResults.filter(([, result]) => result === "unavailable");
-
+            const gateStatuses = gateResults.map(([, result]) => result);
             let headline = "⏳ Static analysis evidence is unavailable";
-            if (gateResults.every(([, result]) => result === "success")) {
+            if (gateStatuses.every(result => result === "success")) {
               headline = "✅ Static analysis checks passed";
-            } else if (failedChecks.length > 0) {
+            } else if (gateStatuses.some(result => terminalFailure.has(result))) {
               headline = "❌ Static analysis checks failed";
-            } else if (unavailableChecks.length === 0 && pendingChecks.length > 0) {
+            } else if (!gateStatuses.includes("unavailable") && gateStatuses.some(result => pendingStatuses.has(result))) {
               headline = "⏳ Static analysis checks are still running";
             }
 

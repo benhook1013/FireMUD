@@ -663,10 +663,10 @@ jobs:
               current_head="${current_head,,}"
               current_merge="${current_merge,,}"
               current_merge_json="$(GH_TOKEN="$retry_read_token" timeout 20s gh api "repos/${GITHUB_REPOSITORY}/commits/${current_merge}")" || exit 1
-              if jq -e --arg repo "$GITHUB_REPOSITORY" --arg base "$current_base" --arg head "$current_head" --arg merge "$current_merge" '
+              if jq -e --arg repo "$GITHUB_REPOSITORY" --arg head "$current_head" --arg merge "$current_merge" '
                 .state == "open" and .base.repo.full_name == $repo and .head.repo.full_name == $repo
-                and .mergeable == true and (.mergeable_state | type == "string" and IN("clean", "unstable", "blocked", "behind"))
-                and (.base.sha | ascii_downcase) == $base and (.head.sha | ascii_downcase) == $head
+                and .mergeable == true and (.mergeable_state | type == "string" and IN("clean", "unstable", "blocked", "behind", "draft"))
+                and (.head.sha | ascii_downcase) == $head
                 and (.merge_commit_sha | ascii_downcase) == $merge
               ' <<<"$current_pr" >/dev/null && jq -e \
                 --arg base "$current_base" --arg head "$current_head" --arg merge "$current_merge" '

@@ -1073,6 +1073,7 @@ assert jobs["prepare-runtime"]["permissions"] == {
     "pull-requests": "read",
 }
 assert jobs["publish-preparation-failure"]["permissions"] == {
+    "actions": "read",
     "contents": "read",
     "issues": "write",
     "pull-requests": "read",
@@ -2438,9 +2439,7 @@ for fragment in (
     'statePolicy: "expected-open"',
     'telnetPort: "unavailable"',
     'failureStage: "deploy-runtime"',
-    'verifySourceAttempt: async () =>',
-    'github.rest.actions.getWorkflowRun',
-    'run.run_attempt === attempt',
+    'requireCurrentSourceAttempt: true',
 ):
     assert fragment in deploy_failure_script, fragment
 
@@ -2533,6 +2532,16 @@ assert preparation_failure_comment["if"] == (
     "${{ steps.recheck-preparation-failure.outputs.proceed == 'true' }}"
 )
 assert preparation_failure_comment["name"] not in prepare_by_name
+assert_immutable_action_pin(preparation_failure_comment, "actions/github-script")
+for source_input in ("SOURCE_RUN_ID", "SOURCE_RUN_ATTEMPT"):
+    assert preparation_failure_comment["env"][source_input] == deploy_failure["env"][source_input]
+for fragment in (
+    'mode: "failure"',
+    'statePolicy: "expected-open"',
+    'failureStage: "prepare-runtime"',
+    'requireCurrentSourceAttempt: true',
+):
+    assert fragment in preparation_failure_comment["with"]["script"], fragment
 
 verify_steps = jobs["verify-runtime"]["steps"]
 verify_by_name = {
@@ -5647,7 +5656,8 @@ if [[ "$1" == api && "$2" == repos/example/FireMUD/actions/runs/77 ]]; then
     attempt="$(<"$TEST_SOURCE_ATTEMPT_FILE")"
   fi
   printf 'source-attempt-%s\n' "$attempt" >>"${TEST_APPLY_LOG:?}"
-  if [[ "${TEST_APPLY_SCENARIO:?}" == base-advanced-during-final-attempt ]]; then
+  if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-post-dry-run-attempt && $(<"${TEST_GH_COUNT:?}") == 3 ]] ||
+    [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-attempt && $(<"${TEST_GH_COUNT:?}") == 5 ]]; then
     : >"${TEST_BASE_ADVANCED_MARKER:?}"
   fi
   jq -nc --argjson attempt "$attempt" \
@@ -5657,7 +5667,7 @@ fi
 if [[ "$1" == api && "$2" == repos/example/FireMUD/git/ref/heads/develop ]]; then
   branch_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
   if [[ "${TEST_APPLY_SCENARIO:?}" == wrong-base ]] ||
-    { [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-attempt && -f "${TEST_BASE_ADVANCED_MARKER:?}" ]]; } ||
+    { [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-*-attempt && -f "${TEST_BASE_ADVANCED_MARKER:?}" ]]; } ||
     { [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-comparison && -f "${TEST_GH_COUNT:?}" ]] &&
       (( $(<"$TEST_GH_COUNT") >= 2 )); }; then
     branch_sha=dddddddddddddddddddddddddddddddddddddddd
@@ -5697,7 +5707,7 @@ repository_name=example/FireMUD
 base_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
 merge_sha="${TEST_EXPECTED_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}"
 case "${TEST_APPLY_SCENARIO:?}" in
-  success|source-reran|source-reran-before-apply|source-reran-during-final-eligibility|base-advanced-during-final-comparison|base-advanced-during-final-attempt)
+  success|source-reran|source-reran-before-apply|source-reran-during-final-eligibility|base-advanced-during-final-comparison|base-advanced-during-post-dry-run-attempt|base-advanced-during-final-attempt)
     ;;
   closed-first)
     state=closed
@@ -5811,7 +5821,7 @@ run_apply_fixture() {
   status=$?
   set -e
 
-  if [[ "$scenario" == success ]]; then
+  if [[ "$scenario" == success || "$scenario" == base-advanced-during-final-attempt ]]; then
     [[ "$status" -eq 0 ]]
     (
       cd "$ROOT_DIR"
@@ -5833,6 +5843,9 @@ run_apply_fixture() {
   fi
 
   [[ "$(paste -sd ' ' "$apply_log")" == "$expected_log" ]]
+  if [[ "$scenario" == base-advanced-during-*-attempt ]]; then
+    [[ -f "$TEMP_DIR/apply-${scenario}.base-advanced" ]]
+  fi
 }
 
 run_apply_fixture closed-first \
@@ -5859,7 +5872,7 @@ run_apply_fixture source-reran \
 run_apply_fixture base-advanced-during-final-comparison \
   "gh-1 gh-2 dry-run gh-3" \
   "Preview source binding changed"
-run_apply_fixture base-advanced-during-final-attempt \
+run_apply_fixture base-advanced-during-post-dry-run-attempt \
   "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4" \
   "Preview source binding changed"
 run_apply_fixture source-reran-before-apply \
@@ -5868,6 +5881,10 @@ run_apply_fixture source-reran-before-apply \
 run_apply_fixture source-reran-during-final-eligibility \
   "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 source-attempt-2" \
   "Preview source attempt changed"
+# The final run-attempt read does not provide a fresh comparison. A base move
+# during that read can race the cluster apply after the last PR comparison.
+run_apply_fixture base-advanced-during-final-attempt \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 source-attempt-1 apply deployed-tuple"
 run_apply_fixture success \
   "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 source-attempt-1 apply deployed-tuple"
 

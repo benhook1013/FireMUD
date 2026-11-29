@@ -688,6 +688,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     permissions:
+      actions: read # Verify the current completed source run attempt before reporting.
       contents: read # Check out the trusted comment publisher and proof guard.
       pull-requests: read # Revalidate the current pull-request target before reporting.
       issues: write # Publish the preparation failure state.
@@ -747,6 +748,8 @@ jobs:
         if: ${{ steps.recheck-preparation-failure.outputs.proceed == 'true' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
+          SOURCE_RUN_ID: ${{ needs.validate-target.outputs.render_run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ needs.validate-target.outputs.render_run_attempt }}
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}
           PREVIEW_HEAD_SHA: ${{ needs.validate-target.outputs.head_sha }}
           PREVIEW_BASE_SHA: ${{ needs.validate-target.outputs.base_sha }}
@@ -769,6 +772,7 @@ jobs:
               telnetPort: "unavailable",
               failureStage: "prepare-runtime",
               staleDescription: "trusted preview preparation failure",
+              requireCurrentSourceAttempt: true,
             });
 
       - name: Remove preparation failure kubeconfig
@@ -1384,23 +1388,7 @@ jobs:
               telnetPort: "unavailable",
               failureStage: "deploy-runtime",
               staleDescription: "trusted preview deployment failure",
-              verifySourceAttempt: async () => {
-                const runId = Number(process.env.SOURCE_RUN_ID);
-                const attempt = Number(process.env.SOURCE_RUN_ATTEMPT);
-                if (
-                  !Number.isSafeInteger(runId) || runId <= 0 || String(runId) !== process.env.SOURCE_RUN_ID ||
-                  !Number.isSafeInteger(attempt) || attempt <= 0 || String(attempt) !== process.env.SOURCE_RUN_ATTEMPT
-                ) {
-                  return false;
-                }
-                const { data: run } = await github.rest.actions.getWorkflowRun({
-                  ...context.repo,
-                  run_id: runId,
-                });
-                return run?.id === runId && run.run_attempt === attempt &&
-                  run.repository?.full_name === `${context.repo.owner}/${context.repo.repo}` &&
-                  run.status === "completed" && run.conclusion === "success";
-              },
+              requireCurrentSourceAttempt: true,
             });
 
       - name: Remove runtime kubeconfig

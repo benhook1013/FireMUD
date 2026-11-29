@@ -1029,7 +1029,7 @@ require_contains(
 require_contains(
     "design/architecture/infrastructure/deployment-environments.md",
     [
-        "builds and smoke-tests PR merge images without registry credentials",
+        "builds PR merge images locally and runs held-admission smoke when required by runtime scope, without registry credentials",
         "verifies their exact base/head/merge provenance and publishes immutable",
     ],
 )

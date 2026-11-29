@@ -222,7 +222,7 @@ compose_up_with_retry() {
   local attempt=1
   local max_attempts="$SMOKE_COMPOSE_UP_ATTEMPTS"
   while true; do
-    if (( attempt > 1 )) && [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+    if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
       verify_pinned_runtime_images || return 1
     fi
     if docker compose "${COMPOSE_FILES[@]}" "${COMPOSE_UP_ARGS[@]}"; then

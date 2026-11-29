@@ -628,7 +628,7 @@ jobs:
             }
 
             // Current producer definition; the contract test reports fingerprint upkeep.
-            const canonicalRuntimeWorkflowSha256 = "9343e36e05f3064de6292ca702c3649c24e71d851a14fa536989de433ba72818";
+            const canonicalRuntimeWorkflowSha256 = "e964feba92c31ad146cd98c0f3effb6c4ca4b0aa101ec4594b683fce9299c258";
             // The previous archive format does not change this definition's independently valid smoke proof.
             const canonicalMergeOnlyArtifactRuntimeWorkflowSha256 = "004af984d2aa7ab023758cbc38c6c20f92976b8f07040c9a4965bda6616d5dd5";
             const outgoingTrustedRefreshRuntimeWorkflowSha256 = new Set([
@@ -643,7 +643,7 @@ jobs:
             const canonicalLegacyRuntimeWorkflowSha256 = "db0acb4e51630b729eb92362ea3e748f3f96b06d8ef5ca466a718ded67725804";
             // Include held-admission proof, authenticated cleanup, and their executed inputs.
             const canonicalPlayClassifierSha256 = {
-              "dev-tools/verify-smoke-images.sh": "3dcf692a0d10f34282b3cedef247a0c28d77fcc0534dd2e96ca7eb263d3dd31b",
+              "dev-tools/verify-smoke-images.sh": "f569343bd089e19556320542ffa6d80b1b8ed6e535a679beec8aeaf5a026fbee",
               "dev-tools/smoke/smoke_common.py": "a1e36948b500ac796295560cb8c22321ebe47eab78be9e1f4d58837053547534",
               "services/game-session-service/websocket-login-look-smoke.sh": "0a6fbc66f7bf16aaf065bf1228d5190be340ce25543112e39482b9325ad9a90b",
               "dev-tools/smoke/demo-smoke-defaults.sh": "8c9aae1abf005b47af3f313e0d635a666c74776733bcf5278a2e11ac9c8a18fb",
@@ -1309,7 +1309,7 @@ jobs:
                 const remainingMs = timeoutMs - (Date.now() - started);
                 if (remainingMs <= 0 || (requirePendingPrimary && !selection.pendingPrimary)) return false;
                 core.warning(message);
-                retryPrimary = selection.pendingPrimary ? {
+                retryPrimary = selection.pendingPrimary && currentIdentity ? {
                   id: selection.pendingPrimary.id,
                   run_attempt: selection.pendingPrimary.run_attempt,
                   identity: identityKey(currentIdentity),

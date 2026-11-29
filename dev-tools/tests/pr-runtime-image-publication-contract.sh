@@ -133,9 +133,12 @@ for branch in ("develop", "main"):
                                        results={"pin-protected-runtime-digests": "failure"})
         assert not admitted_branch_job(guard, "workflow_run", branch, cancelled=True)
     promotion = jobs["publish-runtime-images"]
-    for dependency in promotion["needs"]:
-        assert not admitted_branch_job(promotion["if"], "workflow_run", branch,
-                                       dependencies=promotion["needs"], results={dependency: "failure"})
+    for event in ("workflow_run", "workflow_dispatch"):
+        assert admitted_branch_job(promotion["if"], event, branch,
+                                   dependencies=promotion["needs"])
+        for dependency in promotion["needs"]:
+            assert not admitted_branch_job(promotion["if"], event, branch,
+                                           dependencies=promotion["needs"], results={dependency: "failure"})
 
 assert jobs["build-runtime-images"]["strategy"]["matrix"]["service"] == (
     "${{ fromJSON(needs.select-protected-runtime-digests.outputs.missing_services) }}"
@@ -446,7 +449,10 @@ download_step, = (step for step in publisher_steps if step["name"] == "Download 
 assert download_step["id"] == "download-runtime-source" and "continue-on-error" not in download_step
 expiry_step, = (step for step in publisher_steps if step.get("id") == "recheck-download-expiry")
 expiry_marker, = (step for step in publisher_steps if step["name"].startswith("Exact runtime artifact expired after download failure "))
-assert expiry_step["if"] == "${{ failure() && steps.download-runtime-source.outcome == 'failure' }}"
+assert expiry_step["if"] == (
+    "${{ failure() && steps.download-runtime-source.outcome == 'failure' && "
+    "(github.event_name == 'workflow_run' || github.event.client_payload.source_run_attempt != '') }}"
+)
 assert expiry_marker["if"] == (
     "${{ failure() && steps.download-runtime-source.outcome == 'failure' && "
     "steps.recheck-download-expiry.outputs.expired_artifact != '' }}"
@@ -1330,7 +1336,7 @@ root, fixture = map(Path, sys.argv[1:3])
 merge_sha, feature_base_sha = sys.argv[3:5]
 workflow = yaml.load((root / ".github/workflows/runtime-images.yml").read_text(), Loader=yaml.BaseLoader)
 job = workflow["jobs"]["pr-local-smoke"]
-assert job["permissions"] == {"contents": "read"}
+assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
 assert job["env"]["SMOKE_IMAGE_LOCAL_ONLY"] == "true"
 assert job["env"]["SMOKE_MINIO_LOCAL_ONLY"] == "true"
 gradle_setup = [step for step in job["steps"] if step.get("uses", "").startswith("gradle/actions/setup-gradle@")]

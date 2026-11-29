@@ -4,85 +4,10 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 workflow="$repo_root/.github/workflows/static-analysis-summary.yml"
 
-if ! awk '
-  $0 == "  publish-summary:" { in_job = 1; next }
-  in_job && $0 ~ /^  [^ ]/ { exit 1 }
-  in_job && $0 == "    timeout-minutes: 15" { found = 1 }
-  END { exit(found ? 0 : 1) }
-' "$workflow"; then
-  echo "publish-summary must retain a 15-minute timeout" >&2
-  exit 1
-fi
-
-grep -Fq 'github.paginate(github.rest.actions.listWorkflowRuns' "$workflow"
-grep -Fq 'workflowRunFor("codeql.yml", "CodeQL Gate")' "$workflow"
-grep -Fq 'workflowRunFor("license-scan.yml", "License Gate")' "$workflow"
-grep -Fq 'head_sha: headSha,' "$workflow"
-grep -Fq 'return "skipped";' "$workflow"
-grep -Fq 'run_attempt' "$workflow"
-grep -Fq 'job.run_attempt !== candidate.run_attempt' "$workflow"
-if grep -Fq 'github.rest.checks.listForRef' "$workflow"; then
-  echo "static analysis summary must not reuse a head-level check snapshot across attempts" >&2
-  exit 1
-fi
-grep -Fq 'github.paginate(github.rest.issues.listComments' "$workflow"
-grep -Fq 'per_page: 100' "$workflow"
-grep -Fq 'cancel-in-progress: false' "$workflow"
-# GitHub expressions are literal workflow text, not shell expansions.
-# shellcheck disable=SC2016
-grep -Fq 'group: static-analysis-summary-pr-${{ needs.resolve-summary-target.outputs.pull-number }}' "$workflow"
-grep -Fq 'const headSha = currentPullRequest.head?.sha;' "$workflow"
-grep -Fq 'context.payload.workflow_run.display_title !== expectedSourceTitle' "$workflow"
-grep -Fq 'current.base?.sha === baseSha' "$workflow"
-grep -Fq 'run?.display_title === expectedTitle' "$workflow"
-grep -Fq 'comment.user?.login === "github-actions[bot]"' "$workflow"
-grep -Fq 'if (comment.id === existing?.id) continue;' "$workflow"
-grep -Fq "Source: base \${baseRef}@\${baseSha}, head \${headSha}" "$workflow"
-
-if grep -Fq 'listWorkflowRunsForRepo' "$workflow"; then
-  echo "static analysis summary must query the CodeQL workflow directly" >&2
-  exit 1
-fi
-
 test_root="$(mktemp -d)"
 trap 'rm -rf -- "$test_root"' EXIT
-script_path="$test_root/static-analysis-summary.js"
-python3 - "$workflow" "$script_path" <<'PY'
-import sys
-import textwrap
-from pathlib import Path
 
-workflow_path, script_path = map(Path, sys.argv[1:])
-lines = workflow_path.read_text(encoding="utf-8").splitlines()
-step_name = "- name: 💬 Publish Static Analysis Summary Comment"
-step_start = next(
-    (index for index, line in enumerate(lines) if line.strip() == step_name),
-    None,
-)
-if step_start is None:
-    raise SystemExit(f"missing workflow step: {step_name}")
-step_indent = len(lines[step_start]) - len(lines[step_start].lstrip())
-start = None
-for index in range(step_start + 1, len(lines)):
-    line = lines[index]
-    if line.strip() and len(line) - len(line.lstrip()) <= step_indent:
-        break
-    if line.strip() == "script: |":
-        start = index
-        break
-if start is None:
-    raise SystemExit(f"missing script block after workflow step: {step_name}")
-base_indent = len(lines[start]) - len(lines[start].lstrip())
-body = []
-for line in lines[start + 1 :]:
-    if line.strip() and len(line) - len(line.lstrip()) <= base_indent:
-        break
-    body.append(line)
-script_path.write_text(textwrap.dedent("\n".join(body)) + "\n", encoding="utf-8")
-PY
-
-# Execute the actual pre-queue resolver and verify the job-level lock boundary.
-python3 - "$workflow" "$test_root/summary-target.js" <<'PY_TARGET'
+python3 - "$workflow" "$test_root" <<'PY'
 import sys
 from pathlib import Path
 import yaml
@@ -103,38 +28,53 @@ assert publisher["concurrency"] == {
 }
 step = next(step for step in resolver["steps"] if step.get("id") == "target")
 assert resolver["outputs"]["pull-number"] == "${{ steps.target.outputs.pull-number }}"
-Path(sys.argv[2]).write_text(step["with"]["script"])
-PY_TARGET
-node - "$test_root/summary-target.js" <<'NODE_TARGET'
-const assert = require("node:assert/strict");
+assert publisher["timeout-minutes"] == "15"
+publish = next(step for step in publisher["steps"] if "script" in step.get("with", {}))
+assert publish["env"]["SUMMARY_PULL_NUMBER"] == "${{ needs.resolve-summary-target.outputs.pull-number }}"
+test_root = Path(sys.argv[2])
+(test_root / "summary-target.js").write_text(step["with"]["script"])
+(test_root / "static-analysis-summary.js").write_text(publish["with"]["script"])
+PY
+node - "$test_root/static-analysis-summary.js" "$test_root/summary-target.js" <<'NODE'
 const fs = require("node:fs");
-const resolve = new Function("context", "core", fs.readFileSync(process.argv[2], "utf8"));
-const head = "a".repeat(40), base = "b".repeat(40);
-function source(number = 42, workflow = "CodeQL Analysis", sha = head) {
+const assert = require("node:assert/strict");
+const script = fs.readFileSync(process.argv[2], "utf8");
+const resolve = new Function("context", "core", fs.readFileSync(process.argv[3], "utf8"));
+const headSha = "a".repeat(40);
+const baseSha = "b".repeat(40);
+
+function callbackFixture(number = 42, workflow = "CodeQL Analysis", sha = headSha) {
   return {event: "pull_request", name: workflow,
     path: workflow === "CodeQL Analysis" ? ".github/workflows/codeql.yml" : ".github/workflows/license-scan.yml",
-    display_title: `${workflow} pr-${number} base-${base} head-${sha}`, head_sha: sha,
+    display_title: `${workflow} pr-${number} base-${baseSha} head-${sha}`, head_sha: sha,
     head_repository: {id: 123}, head_branch: "shared", pull_requests: [{number}]};
 }
-function group(run) {
-  const outputs = {};
-  resolve({payload: {workflow_run: run}}, {setOutput: (key, value) => { outputs[key] = value; }});
-  return outputs["pull-number"] ? `static-analysis-summary-pr-${outputs["pull-number"]}` : null;
+function resolvePullNumber(context) {
+  let pullNumber;
+  resolve(context, {setOutput: (key, value) => {
+    assert.equal(key, "pull-number");
+    pullNumber = value;
+  }});
+  return pullNumber;
 }
-const a = group(source()), b = group(source(99));
+function group(run) {
+  const number = resolvePullNumber({payload: {workflow_run: run}});
+  return number ? `static-analysis-summary-pr-${number}` : null;
+}
+const a = group(callbackFixture()), b = group(callbackFixture(99));
 assert.equal(a, "static-analysis-summary-pr-42");
 assert.equal(b, "static-analysis-summary-pr-99");
-assert.equal(group({...source(), display_title: source().display_title + " mode-metadata"}), null);
+assert.equal(group({...callbackFixture(), display_title: callbackFixture().display_title + " mode-metadata"}), null);
 
-assert.equal(a, group(source(42, "License Gate")), "producer channels must serialize per PR");
-for (const run of [source(), source(42, "License Gate")]) {
+assert.equal(a, group(callbackFixture(42, "License Gate")), "producer channels must serialize per PR");
+for (const run of [callbackFixture(), callbackFixture(42, "License Gate")]) {
   assert.equal(a, group({...run, path: run.path + "@refs/pull/42/merge"}));
   assert.equal(null, group({...run, path: run.path + "@refs/pull/99/merge"}));
   assert.equal(null, group({...run, path: run.path + "@refs/heads/develop"}));
 }
-assert.equal(a, group(source(42, "CodeQL Analysis", "c".repeat(40))), "head advance must keep the PR queue");
+assert.equal(a, group(callbackFixture(42, "CodeQL Analysis", "c".repeat(40))), "head advance must keep the PR queue");
 for (const pull_requests of [[{number: 99}, {number: 42}], [{number: 42}, {number: 99}]]) {
-  assert.equal(group({...source(), pull_requests}), a, "association order must not select another PR");
+  assert.equal(group({...callbackFixture(), pull_requests}), a, "association order must not select another PR");
 }
 for (const override of [
   {event: "push"}, {event: "schedule"}, {display_title: "malformed"},
@@ -142,24 +82,12 @@ for (const override of [
   {head_repository: {id: 0}}, {head_repository: null}, {head_branch: ""},
   {pull_requests: null}, {pull_requests: [{number: 99}]},
   {pull_requests: [{number: 42}, {number: 42}]},
-]) assert.equal(group({...source(), ...override}), null, JSON.stringify(override));
+]) assert.equal(group({...callbackFixture(), ...override}), null, JSON.stringify(override));
 // Fork identity is not authority: keep a valid association routable; the existing
 // publisher independently verifies the live PR repository/branch before any write.
-assert.equal(group({...source(), head_repository: {id: 456}}), a);
-const pending = new Map();
-pending.set(a, "42-final"); pending.set(b, "99-old");
-const push = group({...source(), event: "push"});
-if (push) pending.set(push, "push");
-assert.equal(pending.get(a), "42-final", "other PR and push cannot replace PR42 pending work");
-assert.equal(pending.get(b), "99-old");
+assert.equal(group({...callbackFixture(), head_repository: {id: 456}}), a);
 console.log("static summary target and queue isolation contract passed");
-NODE_TARGET
 
-node - "$script_path" <<'NODE'
-const fs = require("node:fs");
-const script = fs.readFileSync(process.argv[2], "utf8");
-const headSha = "a".repeat(40);
-const baseSha = "b".repeat(40);
 let currentHeadSha = headSha;
 let currentBaseSha = baseSha;
 let currentBaseRef = "develop";
@@ -173,7 +101,6 @@ const calls = { paginate: [], deleted: [], updated: [], created: [] };
 const mutationCounts = () => [calls.updated.length, calls.created.length, calls.deleted.length];
 const mutationsChanged = before => mutationCounts().some((count, index) => count !== before[index]);
 const codeqlListWorkflowRuns = async () => undefined;
-const checksListForRef = async () => undefined;
 const commentsList = async () => undefined;
 const association = (ref, number = 42) => ({number, base: {ref}});
 const jobRequests = [];
@@ -183,6 +110,35 @@ const rememberWorkflowRuns = rows => {
   for (const row of rows) workflowRunsById.set(row.id, {...row});
   return rows;
 };
+const completedJob = (id, name, conclusion, steps) =>
+  ({id, name, status: "completed", conclusion, steps});
+const step = (name, conclusion) => ({name, status: "completed", conclusion});
+const codeqlGate = "CodeQL Gate";
+const licenseGate = "License Gate";
+const javaAnalysis = "CodeQL Analysis (java)";
+const nativeJobs = {
+  100: [completedJob(1001, codeqlGate, "success"), completedJob(1002, javaAnalysis, "success")],
+  200: [completedJob(2001, codeqlGate, "failure"), completedJob(2002, javaAnalysis, "failure")],
+  270: [completedJob(2701,
+    "github.event.action == 'edited' && 'PR Metadata Edit (CodeQL Gate)' || 'CodeQL Gate'", "skipped")],
+  275: [completedJob(2751, codeqlGate, "success", [
+    step("Preserve successful required gate on metadata-only edit", "success"),
+    step("Enforce successful CodeQL analysis", "skipped"),
+  ])],
+  300: [completedJob(3001, licenseGate, "success")],
+};
+let jobFixtures = (runId) => nativeJobs[runId] ?? [];
+function withOutcome(job, conclusion) {
+  const status = conclusion === null ? "in_progress" : "completed";
+  return {...job, status, conclusion, steps: job.steps?.map(step => ({...step, status, conclusion}))};
+}
+function completedRun(id, created_at, conclusion, {name = "CodeQL Analysis", number = 42, base = baseSha} = {}) {
+  return {
+    id, created_at, conclusion, run_attempt: 1, event: "pull_request", status: "completed",
+    head_sha: headSha, pull_requests: [association("develop", number)],
+    display_title: `${name} pr-${number} base-${base} head-${headSha}`,
+  };
+}
 const github = {
   request: async (route, input) => {
     if (route !== "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs") throw new Error("unexpected native request");
@@ -199,24 +155,7 @@ const github = {
           status: "completed", conclusion: row.conclusion},
       ]} : {}),
     });
-    if (input.run_id === 275) {
-      return {data: {total_count: 1, jobs: [fromAttempt({id: 2751,
-        name: "CodeQL Gate", status: "completed", conclusion: "success", steps: [
-          {name: "Preserve successful required gate on metadata-only edit", status: "completed", conclusion: "success"},
-          {name: "Enforce successful CodeQL analysis", status: "completed", conclusion: "skipped"},
-        ]})]}};
-    }
-    if (input.run_id === 270) {
-      return {data: {total_count: 1, jobs: [fromAttempt({id: 2701,
-        name: "github.event.action == 'edited' && 'PR Metadata Edit (CodeQL Gate)' || 'CodeQL Gate'",
-        status: "completed", conclusion: "skipped"})]}};
-    }
-    // Reuse the existing status fixtures as native jobs. Each callback reads them
-    // from this same selected-attempt response, not via a real head-check query.
-    const callCount = calls.paginate.length;
-    const fixtures = await github.paginate(checksListForRef, {ref: currentHeadSha, per_page: 100});
-    calls.paginate.splice(callCount);
-    let jobs = fixtures.filter(row => row.details_url.includes(`/runs/${input.run_id}/`)).map(fromAttempt);
+    let jobs = jobFixtures(input.run_id).map(fromAttempt);
     if (input.attempt_number === 2) jobs = jobs.map(job => ({...job, id: job.id + 10000,
       status: "in_progress", conclusion: null}));
     return {data: {total_count: jobs.length, jobs}};
@@ -236,7 +175,6 @@ const github = {
         throw new Error("unexpected current producer read " + run_id);
       },
     },
-    checks: { listForRef: checksListForRef },
     issues: {
       listComments: commentsList,
       deleteComment: async (input) => {
@@ -250,146 +188,20 @@ const github = {
   paginate: async (method, input) => {
     calls.paginate.push({ method, input });
     if (method === codeqlListWorkflowRuns) {
-      if (input.workflow_id === "codeql.yml") {
-        const rows = [
-          {
-            id: 100,
-            event: "pull_request",
-            head_sha: headSha,
-            display_title: `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`,
-            created_at: "2026-09-19T00:00:00Z",
-            run_attempt: 1,
-            status: "completed",
-            conclusion: "success",
-          },
-          {
-            id: 200,
-            event: "pull_request",
-            head_sha: headSha,
-            display_title: `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`,
-            created_at: "2026-09-20T00:00:00Z",
-            run_attempt: 1,
-            status: "completed",
-            conclusion: "failure",
-          },
-          {
-            // A later metadata-only edit run: its gate is skipped under a
-            // non-required name and must not mask the substantive failure.
-            id: 270,
-            event: "pull_request",
-            head_sha: headSha,
-            display_title: `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`,
-            created_at: "2026-09-20T12:00:00Z",
-            run_attempt: 1,
-            status: "completed",
-            conclusion: "skipped",
-          },
-          {
-            // The same-name preservation gate cannot mask the source failure.
-            id: 275,
-            event: "pull_request",
-            head_sha: headSha,
-            display_title: `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`,
-            created_at: "2026-09-20T15:00:00Z",
-            run_attempt: 1,
-            status: "completed",
-            conclusion: "success",
-          },
-          {
-            id: 250,
-            event: "pull_request",
-            head_sha: headSha,
-            display_title: `CodeQL Analysis pr-99 base-${baseSha} head-${headSha}`,
-            created_at: "2026-09-21T00:00:00Z",
-            run_attempt: 1,
-            status: "completed",
-            conclusion: "success",
-          },
-          {
-            id: 260,
-            event: "pull_request",
-            head_sha: headSha,
-            display_title: `CodeQL Analysis pr-42 base-${"c".repeat(40)} head-${headSha}`,
-            created_at: "2026-09-21T01:00:00Z",
-            run_attempt: 1,
-            status: "completed",
-            conclusion: "success",
-          },
-        ].map(row => ({...row, pull_requests: [association("develop", row.id === 250 ? 99 : 42)]}));
-        return rememberWorkflowRuns(rows);
-      }
-      return rememberWorkflowRuns([
-        {
-          id: 300,
-          event: "pull_request",
-          head_sha: headSha,
-          display_title: `License Gate pr-42 base-${baseSha} head-${headSha}`,
-          created_at: "2026-09-20T00:00:00Z",
-          run_attempt: 1,
-          status: "completed",
-          conclusion: "success",
-          pull_requests: [association("develop")],
-        },
+      assert.equal(input.event, "pull_request");
+      if (input.workflow_id === "codeql.yml") return rememberWorkflowRuns([
+        completedRun(100, "2026-09-19T00:00:00Z", "success"),
+        completedRun(200, "2026-09-20T00:00:00Z", "failure"),
+        // Neither historical skipped jobs nor same-name preservation may hide the failure.
+        completedRun(270, "2026-09-20T12:00:00Z", "skipped"),
+        completedRun(275, "2026-09-20T15:00:00Z", "success"),
+        completedRun(250, "2026-09-21T00:00:00Z", "success", {number: 99}),
+        completedRun(260, "2026-09-21T01:00:00Z", "success", {base: "c".repeat(40)}),
       ]);
-    }
-    if (method === checksListForRef) {
-      return [
-        {
-          id: 1001,
-          name: "CodeQL Gate",
-          status: "completed",
-          conclusion: "success",
-          created_at: "2026-09-19T00:01:00Z",
-          completed_at: "2026-09-19T00:02:00Z",
-          details_url: "https://github.example/actions/runs/100/job/1001",
-        },
-        {
-          id: 2701,
-          // Initial checks precede the new metadata run; candidate jobs classify it later.
-          name: "Unrelated earlier snapshot",
-          status: "completed",
-          conclusion: "skipped",
-          created_at: "2026-09-20T12:00:01Z",
-          completed_at: "2026-09-20T12:00:01Z",
-          details_url: "https://github.example/actions/runs/270/job/2701",
-        },
-        {
-          id: 2001,
-          name: "CodeQL Gate",
-          status: "completed",
-          conclusion: "failure",
-          created_at: "2026-09-20T00:01:00Z",
-          completed_at: "2026-09-20T00:02:00Z",
-          details_url: "https://github.example/actions/runs/200/job/2001",
-        },
-        {
-          id: 1002,
-          name: "CodeQL Analysis (java)",
-          status: "completed",
-          conclusion: "success",
-          created_at: "2026-09-19T00:01:00Z",
-          completed_at: "2026-09-19T00:02:00Z",
-          details_url: "https://github.example/actions/runs/100/job/1002",
-        },
-        {
-          id: 2002,
-          name: "CodeQL Analysis (java)",
-          status: "completed",
-          conclusion: "failure",
-          created_at: "2026-09-20T00:01:00Z",
-          completed_at: "2026-09-20T00:02:00Z",
-          details_url: "https://github.example/actions/runs/200/job/2002",
-        },
-        {
-          id: 3001,
-          name: "License Gate",
-          status: "completed",
-          conclusion: "success",
-          created_at: "2026-09-20T00:01:00Z",
-          completed_at: "2026-09-20T00:02:00Z",
-          details_url: "https://github.example/actions/runs/300/job/3001",
-        },
-      ];
+      assert.equal(input.workflow_id, "license-scan.yml");
+      return rememberWorkflowRuns([
+        completedRun(300, "2026-09-20T00:00:00Z", "success", {name: licenseGate}),
+      ]);
     }
     if (method === commentsList) {
       if (changeHeadDuringComments) currentHeadSha = "9".repeat(40);
@@ -436,25 +248,24 @@ const github = {
 const context = {
   repo: { owner: "owner", repo: "repo" },
   payload: {
-    workflow_run: {
-      event: "pull_request",
-      name: "CodeQL Analysis",
-      path: ".github/workflows/codeql.yml",
-      head_sha: headSha,
-      head_branch: "feature",
-      head_repository: { id: 123 },
-      display_title: `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`,
-      pull_requests: [{ number: 42 }],
-    },
+    workflow_run: {...callbackFixture(), head_branch: "feature"},
   },
 };
 const core = { info: () => {} };
-const run = new Function("github", "context", "core", `return (async () => {\n${script}\n})()`);
+const publish = new Function("github", "context", "core", "process",
+  `return (async () => {
+${script}
+})()`);
+async function run(github, context, core) {
+  const number = resolvePullNumber(context);
+  if (number) await publish(github, context, core, {env: {SUMMARY_PULL_NUMBER: number}});
+}
 // Model the two serialized workflow_run callbacks against a persistent comment store.
 async function assertCompletionOrders() {
   const advancedHeadSha = "f".repeat(40);
   const originalPaginate = github.paginate;
   const originalIssues = github.rest.issues;
+  const originalJobFixtures = jobFixtures;
   const originalTimeout = global.setTimeout;
   global.setTimeout = () => { throw new Error("completion snapshots must not sleep or poll"); };
   try {
@@ -484,31 +295,31 @@ async function assertCompletionOrders() {
         github.paginate = async (method, input) => {
           const rows = await originalPaginate(method, input);
           if (method === commentsList) return comments;
-          const requestedHead = method === codeqlListWorkflowRuns ? input.head_sha : input.ref;
-          const liveHead = requestedHead === advancedHeadSha;
-          const proofHead = liveHead ? advancedHeadSha : headSha;
-          const runOffset = (currentBaseSha === baseSha ? 0 : 1000) + (liveHead ? 2000 : 0);
-          if (method === codeqlListWorkflowRuns) {
-            if (!currentTuplePublished) return rows;
-            const key = input.workflow_id === "codeql.yml" ? "codeql" : "license";
-            if (!completed.has(key) && absentCounterpart) return [];
-            return rememberWorkflowRuns(rows.filter((row) => [100, 200, 300].includes(row.id)).map((row) => ({ ...row,
-              id: row.id + runOffset,
-              head_sha: proofHead,
-              pull_requests: [association(currentBaseRef)],
-              display_title: row.display_title.replace(`base-${baseSha}`, `base-${currentBaseSha}`).replace(`head-${headSha}`, `head-${proofHead}`),
-              status: completed.has(key) ? "completed" : "in_progress",
-              conclusion: completed.has(key) ? "success" : null,
-            })));
-          }
-          return rows.filter((row) => !absentCounterpart || completed.has(row.id === 3001 ? "license" : "codeql"))
-            .map((row) => ({ ...row,
-              id: row.id + runOffset,
-              details_url: row.details_url.replace(/runs\/(\d+)/, (_, id) => `runs/${Number(id) + runOffset}`),
-              status: completed.has(row.id === 3001 ? "license" : "codeql") ? "completed" : "in_progress",
-              conclusion: completed.has(row.id === 3001 ? "license" : "codeql")
-                ? (!liveHead && currentBaseSha !== baseSha && row.id === 2001 ? "failure" : "success") : null,
-            }));
+          if (!currentTuplePublished) return rows;
+          const key = input.workflow_id === "codeql.yml" ? "codeql" : "license";
+          if (!completed.has(key) && absentCounterpart) return [];
+          const shiftedHead = input.head_sha === advancedHeadSha;
+          return rememberWorkflowRuns(rows.filter(row => [100, 200, 300].includes(row.id)).map(row => ({
+            ...row,
+            id: row.id + runOffset(shiftedHead),
+            head_sha: input.head_sha,
+            pull_requests: [association(currentBaseRef)],
+            display_title: row.display_title.replace(`base-${baseSha}`, `base-${currentBaseSha}`)
+              .replace(`head-${headSha}`, `head-${input.head_sha}`),
+            status: completed.has(key) ? "completed" : "in_progress",
+            conclusion: completed.has(key) ? "success" : null,
+          })));
+        };
+        const runOffset = (shiftedHead) => (currentBaseSha === baseSha ? 0 : 1000) + (shiftedHead ? 2000 : 0);
+        jobFixtures = (runId) => {
+          const offset = runOffset(currentHeadSha === advancedHeadSha);
+          const fixtureId = runId - offset;
+          const key = fixtureId === 300 ? "license" : "codeql";
+          return originalJobFixtures(fixtureId).map(job => ({
+            ...withOutcome(job, !completed.has(key) ? null :
+              offset === 1000 && job.id === 2001 ? "failure" : "success"),
+            id: job.id + offset,
+          }));
         };
         const callback = async (key) => {
           const name = key === "codeql" ? "CodeQL Analysis" : "License Gate";
@@ -584,6 +395,7 @@ async function assertCompletionOrders() {
     currentBaseRef = "develop";
     github.paginate = originalPaginate;
     github.rest.issues = originalIssues;
+    jobFixtures = originalJobFixtures;
     global.setTimeout = originalTimeout;
   }
 }
@@ -705,9 +517,6 @@ async function assertProducerSelectionRace() {
         readComments = true;
         return comments;
       }
-      if (method === checksListForRef) {
-        return rows.map(row => ({...row, status: "completed", conclusion: "success"}));
-      }
       if (method !== codeqlListWorkflowRuns) return rows;
       const selected = rows.filter(row => row.id === (input.workflow_id === "codeql.yml" ? 200 : 300));
       if (!readComments || input.workflow_id !== movedWorkflow) return selected;
@@ -717,9 +526,12 @@ async function assertProducerSelectionRace() {
     let lostEnforcementRead = false;
     github.request = async (route, input) => {
       const result = await originalRequest(route, input);
-      if (movedWorkflow !== "gate-evidence" || !readComments || input.run_id !== 200) return result;
-      lostEnforcementRead = true;
-      const jobs = result.data.jobs.map(job => job.name === "CodeQL Gate" ? {...job, steps: []} : job);
+      const missingEnforcement = movedWorkflow === "gate-evidence" && readComments && input.run_id === 200;
+      if (missingEnforcement) lostEnforcementRead = true;
+      const jobs = result.data.jobs.map(job => {
+        const successful = withOutcome(job, "success");
+        return missingEnforcement && job.name === codeqlGate ? {...successful, steps: []} : successful;
+      });
       return {data: {...result.data, jobs}};
     };
     const before = mutationCounts();
@@ -817,11 +629,6 @@ async function assertFinalProducerRead() {
     const directReads = [];
     github.paginate = async (method, input) => {
       const rows = await originalPaginate(method, input);
-      if (method === checksListForRef) {
-        return rows.map(row => licensePending && row.details_url.includes("/runs/300/")
-          ? {...row, status: "in_progress", conclusion: null}
-          : {...row, status: "completed", conclusion: "success"});
-      }
       if (method !== codeqlListWorkflowRuns) return rows;
       const selected = rows.filter(row => row.id === (input.workflow_id === "codeql.yml" ? 200 : 300));
       if (licensePending && input.workflow_id === "license-scan.yml") {
@@ -836,7 +643,9 @@ async function assertFinalProducerRead() {
     github.request = async (route, input) => {
       const result = await originalRequest(route, input);
       if (input.run_id === 300) licenseJobReads += 1;
-      return result;
+      const jobs = result.data.jobs.map(job => withOutcome(job,
+        input.run_id === 300 && licensePending ? null : "success"));
+      return {data: {...result.data, jobs}};
     };
     github.rest.actions.getWorkflowRun = async (input) => {
       const result = await originalGetRun(input);
@@ -1229,285 +1038,254 @@ run(github, context, core).then(async () => {
   if (!calls.updated[0].body.includes("❌ Static analysis checks failed")) throw new Error("new failure was masked by the older success");
   if (!calls.updated[0].body.includes("CodeQL gate: `failure`")) throw new Error("latest CodeQL gate result was not selected");
   const canonicalBody = calls.updated[0].body;
-  context.payload.workflow_run.name = "Forged workflow name";
-  await run(github, context, core);
-  if (calls.paginate.length !== 3 || calls.updated.length !== 1 || calls.created.length !== 0 || calls.deleted.length !== 1) {
-    throw new Error("unrelated source names must not query runs or alter comments");
+  assert(canonicalBody.includes(`Source: base develop@${baseSha}, head ${headSha}`));
+  const source = context.payload.workflow_run;
+  const validSource = {...source};
+  for (const invalid of [
+    {name: "Forged workflow name"},
+    {head_sha: "invalid"},
+    {display_title: `CodeQL Analysis pr-42 base-invalid head-${headSha}`},
+    {path: ".github/workflows/unrelated.yml"},
+  ]) {
+    Object.assign(source, validSource, invalid);
+    const before = mutationCounts();
+    await run(github, context, core);
+    assert(!mutationsChanged(before), "invalid source must not alter comments");
+    assert.equal(calls.paginate.length, 3, "invalid source must not query runs");
   }
-  context.payload.workflow_run.name = "CodeQL Analysis";
-  context.payload.workflow_run.head_sha = "invalid";
-  return run(github, context, core).then(() => {
-    if (calls.paginate.length !== 3 || calls.updated.length !== 1 || calls.created.length !== 0 || calls.deleted.length !== 1) {
-      throw new Error("malformed source head should not query runs or alter comments");
-    }
-    context.payload.workflow_run.head_sha = headSha;
-    currentHeadSha = headSha;
-    currentBaseSha = baseSha;
-    pullRequestReads = 0;
-    context.payload.workflow_run.display_title = `CodeQL Analysis pr-42 base-invalid head-${headSha}`;
-    return run(github, context, core).then(() => {
-      if (calls.paginate.length !== 3 || calls.updated.length !== 1 || calls.created.length !== 0 || calls.deleted.length !== 1) {
-        throw new Error("source run with a malformed canonical title must not query runs or alter comments");
-      }
-      context.payload.workflow_run.display_title = `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`;
-      context.payload.workflow_run.path = ".github/workflows/unrelated.yml";
-      return run(github, context, core).then(() => {
-        if (calls.paginate.length !== 3 || calls.updated.length !== 1 || calls.created.length !== 0 || calls.deleted.length !== 1) {
-          throw new Error("an unrelated source workflow must not query runs or alter comments");
-        }
-        context.payload.workflow_run.path = ".github/workflows/codeql.yml";
-        pullRequestReads = 0;
-        changeBaseDuringRun = true;
-        return run(github, context, core).then(() => {
-          if (calls.paginate.length !== 6 || calls.updated.length !== 1 || calls.created.length !== 0 || calls.deleted.length !== 1) {
-            throw new Error("base changes during summarization must not alter comments");
-          }
-          currentHeadSha = headSha;
-          currentBaseSha = baseSha;
-          pullRequestReads = 0;
-          changeBaseDuringRun = false;
-          context.payload.workflow_run.display_title = `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`;
-          calls.paginate.length = 0;
-          calls.deleted.length = 0;
-          calls.updated.length = 0;
-          calls.created.length = 0;
-          context.payload.workflow_run.name = `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`;
-          deleteStatus = 404;
-          return run(github, context, core).then(async () => {
-            if (calls.deleted.length !== 1 || calls.deleted[0] !== 3) {
-              throw new Error("HTTP 404 duplicate deletion must be ignored after the delete attempt");
-            }
-            calls.paginate.length = 0;
-            calls.deleted.length = 0;
-            calls.updated.length = 0;
-            calls.created.length = 0;
-            existingBody = canonicalBody;
-            deleteStatus = null;
-            await run(github, context, core);
-            if (calls.updated.length || calls.created.length) throw new Error("identical static summaries must not write comments");
-            if (calls.deleted.length !== 1 || calls.deleted[0] !== 3) throw new Error("unchanged static summaries still remove duplicates");
-            existingBody = "### Static Analysis Summary\nold";
-            calls.paginate.length = 0;
-            calls.deleted.length = 0;
-            deleteStatus = 500;
-            return run(github, context, core).then(
-              () => { throw new Error("non-404 duplicate deletion errors must propagate"); },
-              async (error) => {
-                 if (error?.status !== 500) throw error;
-                 deleteStatus = null;
-                 await assertDuplicateDeletionRecovery();
-                 await assertCompletionOrders();
-                await assertAttemptEvidencePinnedWhenLiveHeadAdvances();
-                await assertProducerSelectionRace();
-                await assertSharedJobInventoryBudget();
-                await assertSharedJobInventoryBudget(true);
-                await assertFinalProducerRead();
-                await assertLicenseSetupFailureClassification();
-                await assertCodeqlSetupFailureClassification();
-                await assertUnclassifiedCancellation();
-                await assertExactBaseRef();
-                await assertSkippedRequiredGates();
-                await assertInterruptedRecovery();
-                await assertAssociationSelection();
-                const savedRequest = github.request;
-                const savedPaginate = github.paginate;
-                github.paginate = async (method, input) => {
-                  const rows = await savedPaginate(method, input);
-                  return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
-                    ? rememberWorkflowRuns(rows.map(row =>
-                      row.id === 200 ? {...row, run_attempt: 2, status: "in_progress", conclusion: null} : row))
-                    : rows;
-                };
-                const rerunStart = calls.updated.length;
-                await run(github, context, core);
-                const rerunWrites = calls.updated.slice(rerunStart);
-                github.paginate = savedPaginate;
-                if (!jobRequests.some(input => input.run_id === 200 && input.attempt_number === 2) ||
-                    !rerunWrites.some(row => row.body.includes("CodeQL gate: \`in_progress\`")) ||
-                    rerunWrites.some(row => row.body.includes("checks passed"))) {
-                  throw new Error("a prior attempt's status cannot replace the selected running rerun");
-                }
-                github.paginate = async (method, input) => {
-                  const rows = await savedPaginate(method, input);
-                  return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
-                    ? rememberWorkflowRuns(rows.map(row => row.id === 270 ? {...row, conclusion: "startup_failure"} : row))
-                    : rows;
-                };
-                const rawNameStart = calls.updated.length;
-                await run(github, context, core);
-                if (!calls.updated.slice(rawNameStart).some(row => row.body.includes("CodeQL gate: \`startup_failure\`"))) {
-                  throw new Error("a terminal workflow failure with a raw skipped gate name must remain visible");
-                }
-                github.paginate = savedPaginate;
-                github.request = async (route, input) => {
-                  if (input.run_id !== 200) return savedRequest(route, input);
-                  const job = (id, name) => ({id, name, run_id: 200, run_attempt: 2, head_sha: currentHeadSha,
-                    status: "completed", conclusion: "success",
-                    steps: name === "CodeQL Gate" ? [
-                      {name: "Enforce successful CodeQL analysis", status: "completed", conclusion: "success"},
-                    ] : [],
-                  });
-                  return {data: {total_count: 2, jobs: [job(20021, "CodeQL Gate"), job(20022, "CodeQL Analysis (javascript-typescript)")]}};
-                };
-                github.paginate = async (method, input) => {
-                  const rows = await savedPaginate(method, input);
-                  return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
-                    ? rememberWorkflowRuns(rows.map(row => row.id === 200 ? {...row, run_attempt: 2, conclusion: "success"} : row))
-                    : rows;
-                };
-                const partialStart = calls.updated.length;
-                await run(github, context, core);
-                if (!calls.updated.slice(partialStart).some(row => row.body.includes("CodeQL analysis (java): \`unavailable\`") &&
-                    row.body.includes("CodeQL analysis (javascript-typescript): \`success\`"))) {
-                  throw new Error("a partial rerun cannot report an unobserved language as skipped");
-                }
-                github.paginate = savedPaginate;
-                github.request = async (route, input) => {
-                  if (input.run_id !== 270) return savedRequest(route, input);
-                  return {data: {total_count: 1, jobs: [{
-                    id: 2701, run_id: input.run_id, run_attempt: input.attempt_number,
-                    head_sha: currentHeadSha, name: "Unrelated job",
-                    status: "completed", conclusion: "success",
-                  }]}};
-                };
-                for (const [status, conclusion, shown, headline] of [
-                  ["in_progress", null, "in_progress", "still running"],
-                  ["completed", "success", "unavailable", "evidence is unavailable"],
-                  ["completed", "skipped", "unavailable", "evidence is unavailable"],
-                  ["completed", null, "unavailable", "evidence is unavailable"],
-                  ...["failure", "cancelled", "timed_out", "action_required", "startup_failure"]
-                    .map(value => ["completed", value, value, "checks failed"]),
-                ]) {
-                  github.paginate = async (method, input) => {
-                    const rows = await savedPaginate(method, input);
-                    return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
-                      ? rememberWorkflowRuns(rows.map(row => row.id === 270 ? {...row, status, conclusion} : row))
-                      : rows;
-                  };
-                  const start = calls.updated.length;
-                  await run(github, context, core);
-                  const writes = calls.updated.slice(start);
-                  if (!writes.some(row => row.body.includes("CodeQL gate: \`" + shown + "\`") && row.body.includes(headline)) ||
-                      writes.some(row => row.body.includes("checks passed"))) {
-                    throw new Error(`no-gate candidate ${status}/${conclusion} must display ${shown} and ${headline}`);
-                  }
-                  if (status === "completed" && ["startup_failure", "failure"].includes(conclusion)) {
-                    const unavailable = String.fromCharCode(96) + "unavailable" + String.fromCharCode(96);
-                    if (!writes.some(row =>
-                      row.body.includes("CodeQL analysis (java): " + unavailable) &&
-                      row.body.includes("CodeQL analysis (javascript-typescript): " + unavailable))) {
-                      throw new Error("missing CodeQL language jobs on " + conclusion + " must display unavailable");
-                    }
-                  }
-                }
-                github.paginate = savedPaginate;
-                for (const nonterminal of ["requested", "waiting"]) {
-                  github.request = async (route, input) => {
-                    const response = await savedRequest(route, input);
-                    if (input.run_id === 200) {
-                      const gate = response.data.jobs.find(job => job.name === "CodeQL Gate");
-                      gate.status = nonterminal;
-                      gate.conclusion = null;
-                    }
-                    return response;
-                  };
-                  const requestedStart = calls.updated.length;
-                  await run(github, context, core);
-                  if (!calls.updated.slice(requestedStart).some(row =>
-                      row.body.includes("Static analysis checks are still running") &&
-                      row.body.includes("⏳ CodeQL gate: `" + nonterminal + "`")) ||
-                      calls.updated.slice(requestedStart).some(row => row.body.includes("checks passed"))) {
-                    throw new Error("a " + nonterminal + " exact gate must display as pending");
-                  }
-                }
-                github.request = async (route, input) => {
-                  const response = await savedRequest(route, input);
-                  if (input.run_id === 200) {
-                    const gate = response.data.jobs.find(job => job.name === "CodeQL Gate");
-                    gate.conclusion = "stale";
-                  }
-                  return response;
-                };
-                const staleGateStart = calls.updated.length;
-                await run(github, context, core);
-                const staleGateWrites = calls.updated.slice(staleGateStart);
-                if (!staleGateWrites.some(row => row.body.includes("evidence is unavailable") &&
-                    row.body.includes("CodeQL gate: `unavailable`")) ||
-                    staleGateWrites.some(row => row.body.includes("checks passed"))) {
-                  throw new Error("a completed stale gate cannot report a passing summary");
-                }
-                github.request = savedRequest;
-                const savedActions = github.rest.actions;
-                const staleBefore = mutationCounts();
-                github.rest.actions = {...savedActions, getWorkflowRun: async (input) => {
-                  const {data} = await savedActions.getWorkflowRun(input);
-                  return {data: {...data, run_attempt: data.run_attempt + 1}};
-                }};
-                try { await run(github, context, core); }
-                finally { github.rest.actions = savedActions; }
-                if (mutationsChanged(staleBefore)) {
-                  throw new Error("a producer rerun after evidence read must not mutate comments");
-                }
-                const beforeHeadMovement = mutationCounts();
-                github.rest.actions = {...savedActions, getWorkflowRun: async (input) => {
-                  const response = await savedActions.getWorkflowRun(input);
-                  currentHeadSha = "e".repeat(40);
-                  return response;
-                }};
-                try { await run(github, context, core); }
-                finally { github.rest.actions = savedActions; currentHeadSha = headSha; }
-                if (mutationsChanged(beforeHeadMovement)) {
-                  throw new Error("head movement during producer recheck must not mutate comments");
-                }
+  Object.assign(source, validSource);
+  pullRequestReads = 0;
+  changeBaseDuringRun = true;
+  const beforeRetarget = mutationCounts();
+  await run(github, context, core);
+  assert(!mutationsChanged(beforeRetarget), "base change during summarization must prevent writes");
 
-                let currentAttempt = 1;
-                github.rest.actions = {...savedActions, getWorkflowRun: async (input) => {
-                  const {data} = await savedActions.getWorkflowRun(input);
-                  return {data: input.run_id === 200 ? {...data, run_attempt: currentAttempt} : data};
-                }};
-                for (const fault of ["attempt", "duplicate", "head"]) {
-                  github.request = async (route, input) => {
-                    const response = await savedRequest(route, input);
-                    if (input.run_id !== 200) return response;
-                    const jobs = response.data.jobs;
-                    const gate = jobs.find(job => job.name === "CodeQL Gate");
-                    if (fault === "duplicate") jobs.push({...gate, id: gate.id + 50000});
-                    else if (fault === "head") gate.head_sha = "e".repeat(40);
-                    else gate.run_attempt = input.attempt_number + 1;
-                    return {data: {jobs, total_count: jobs.length}};
-                  };
-                  const unavailableStart = calls.updated.length;
-                  await run(github, context, core);
-                  if (!calls.updated.slice(unavailableStart).some(row =>
-                      row.body.includes("Static analysis evidence is unavailable") &&
-                      row.body.includes("CodeQL gate: \`unavailable\`"))) {
-                    throw new Error("untrustworthy exact-attempt inventory must not leave a green summary");
-                  }
-                }
-                currentAttempt = 2;
-                const staleAttemptWrites = mutationCounts();
-                let staleAttemptRefused = false;
-                try { await run(github, context, core); } catch (error) {
-                  staleAttemptRefused = error.message.includes("cannot confirm the current workflow attempt");
-                } finally { github.rest.actions = savedActions; }
-                if (!staleAttemptRefused || mutationsChanged(staleAttemptWrites)) {
-                  throw new Error("an older ambiguous snapshot must not overwrite a newer summary");
-                }
-                const writesBefore = mutationCounts();
-                github.request = async () => ({ data: { total_count: 101, jobs: [] } });
-                let refused = false;
-                try { await run(github, context, core); } catch (error) {
-                  refused = error.message.includes("jobs are incomplete");
-                } finally { github.request = savedRequest; }
-                if (!refused || mutationsChanged(writesBefore)) throw new Error("incomplete candidate jobs must not mutate comments");
-                console.log("static analysis summary behavioral contract passed");
-              },
-            );
-          });
-        });
-      });
+  currentBaseSha = baseSha;
+  pullRequestReads = 0;
+  changeBaseDuringRun = false;
+  source.name = source.display_title;
+  calls.deleted.length = 0;
+  deleteStatus = 404;
+  await run(github, context, core);
+  assert.deepEqual(calls.deleted, [3], "an already-deleted duplicate remains harmless");
+
+  const beforeUnchanged = mutationCounts();
+  existingBody = canonicalBody;
+  deleteStatus = null;
+  await run(github, context, core);
+  assert.deepEqual(mutationCounts(), [beforeUnchanged[0], beforeUnchanged[1], beforeUnchanged[2] + 1],
+    "identical summaries still remove duplicates");
+
+  existingBody = "### Static Analysis Summary\nold";
+  deleteStatus = 500;
+  await assert.rejects(() => run(github, context, core), {status: 500});
+  deleteStatus = null;
+  await assertDuplicateDeletionRecovery();
+  await assertCompletionOrders();
+  await assertAttemptEvidencePinnedWhenLiveHeadAdvances();
+  await assertProducerSelectionRace();
+  await assertSharedJobInventoryBudget();
+  await assertSharedJobInventoryBudget(true);
+  await assertFinalProducerRead();
+  await assertLicenseSetupFailureClassification();
+  await assertCodeqlSetupFailureClassification();
+  await assertUnclassifiedCancellation();
+  await assertExactBaseRef();
+  await assertSkippedRequiredGates();
+  await assertInterruptedRecovery();
+  await assertAssociationSelection();
+  const savedRequest = github.request;
+  const savedPaginate = github.paginate;
+  github.paginate = async (method, input) => {
+    const rows = await savedPaginate(method, input);
+    return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
+      ? rememberWorkflowRuns(rows.map(row =>
+        row.id === 200 ? {...row, run_attempt: 2, status: "in_progress", conclusion: null} : row))
+      : rows;
+  };
+  const rerunStart = calls.updated.length;
+  await run(github, context, core);
+  const rerunWrites = calls.updated.slice(rerunStart);
+  github.paginate = savedPaginate;
+  if (!jobRequests.some(input => input.run_id === 200 && input.attempt_number === 2) ||
+      !rerunWrites.some(row => row.body.includes("CodeQL gate: \`in_progress\`")) ||
+      rerunWrites.some(row => row.body.includes("checks passed"))) {
+    throw new Error("a prior attempt's status cannot replace the selected running rerun");
+  }
+  github.paginate = async (method, input) => {
+    const rows = await savedPaginate(method, input);
+    return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
+      ? rememberWorkflowRuns(rows.map(row => row.id === 270 ? {...row, conclusion: "startup_failure"} : row))
+      : rows;
+  };
+  const rawNameStart = calls.updated.length;
+  await run(github, context, core);
+  if (!calls.updated.slice(rawNameStart).some(row => row.body.includes("CodeQL gate: \`startup_failure\`"))) {
+    throw new Error("a terminal workflow failure with a raw skipped gate name must remain visible");
+  }
+  github.paginate = savedPaginate;
+  github.request = async (route, input) => {
+    if (input.run_id !== 200) return savedRequest(route, input);
+    const job = (id, name) => ({id, name, run_id: 200, run_attempt: 2, head_sha: currentHeadSha,
+      status: "completed", conclusion: "success",
+      steps: name === "CodeQL Gate" ? [
+        {name: "Enforce successful CodeQL analysis", status: "completed", conclusion: "success"},
+      ] : [],
     });
-  });
+    return {data: {total_count: 2, jobs: [job(20021, "CodeQL Gate"), job(20022, "CodeQL Analysis (javascript-typescript)")]}};
+  };
+  github.paginate = async (method, input) => {
+    const rows = await savedPaginate(method, input);
+    return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
+      ? rememberWorkflowRuns(rows.map(row => row.id === 200 ? {...row, run_attempt: 2, conclusion: "success"} : row))
+      : rows;
+  };
+  const partialStart = calls.updated.length;
+  await run(github, context, core);
+  if (!calls.updated.slice(partialStart).some(row => row.body.includes("CodeQL analysis (java): \`unavailable\`") &&
+      row.body.includes("CodeQL analysis (javascript-typescript): \`success\`"))) {
+    throw new Error("a partial rerun cannot report an unobserved language as skipped");
+  }
+  github.paginate = savedPaginate;
+  github.request = async (route, input) => {
+    if (input.run_id !== 270) return savedRequest(route, input);
+    return {data: {total_count: 1, jobs: [{
+      id: 2701, run_id: input.run_id, run_attempt: input.attempt_number,
+      head_sha: currentHeadSha, name: "Unrelated job",
+      status: "completed", conclusion: "success",
+    }]}};
+  };
+  for (const [status, conclusion, shown, headline] of [
+    ["in_progress", null, "in_progress", "still running"],
+    ["completed", "success", "unavailable", "evidence is unavailable"],
+    ["completed", "skipped", "unavailable", "evidence is unavailable"],
+    ["completed", null, "unavailable", "evidence is unavailable"],
+    ...["failure", "cancelled", "timed_out", "action_required", "startup_failure"]
+      .map(value => ["completed", value, value, "checks failed"]),
+  ]) {
+    github.paginate = async (method, input) => {
+      const rows = await savedPaginate(method, input);
+      return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
+        ? rememberWorkflowRuns(rows.map(row => row.id === 270 ? {...row, status, conclusion} : row))
+        : rows;
+    };
+    const start = calls.updated.length;
+    await run(github, context, core);
+    const writes = calls.updated.slice(start);
+    if (!writes.some(row => row.body.includes("CodeQL gate: \`" + shown + "\`") && row.body.includes(headline)) ||
+        writes.some(row => row.body.includes("checks passed"))) {
+      throw new Error(`no-gate candidate ${status}/${conclusion} must display ${shown} and ${headline}`);
+    }
+    if (status === "completed" && ["startup_failure", "failure"].includes(conclusion)) {
+      const unavailable = String.fromCharCode(96) + "unavailable" + String.fromCharCode(96);
+      if (!writes.some(row =>
+        row.body.includes("CodeQL analysis (java): " + unavailable) &&
+        row.body.includes("CodeQL analysis (javascript-typescript): " + unavailable))) {
+        throw new Error("missing CodeQL language jobs on " + conclusion + " must display unavailable");
+      }
+    }
+  }
+  github.paginate = savedPaginate;
+  for (const nonterminal of ["requested", "waiting"]) {
+    github.request = async (route, input) => {
+      const response = await savedRequest(route, input);
+      if (input.run_id === 200) {
+        const gate = response.data.jobs.find(job => job.name === "CodeQL Gate");
+        gate.status = nonterminal;
+        gate.conclusion = null;
+      }
+      return response;
+    };
+    const requestedStart = calls.updated.length;
+    await run(github, context, core);
+    if (!calls.updated.slice(requestedStart).some(row =>
+        row.body.includes("Static analysis checks are still running") &&
+        row.body.includes("⏳ CodeQL gate: `" + nonterminal + "`")) ||
+        calls.updated.slice(requestedStart).some(row => row.body.includes("checks passed"))) {
+      throw new Error("a " + nonterminal + " exact gate must display as pending");
+    }
+  }
+  github.request = async (route, input) => {
+    const response = await savedRequest(route, input);
+    if (input.run_id === 200) {
+      const gate = response.data.jobs.find(job => job.name === "CodeQL Gate");
+      gate.conclusion = "stale";
+    }
+    return response;
+  };
+  const staleGateStart = calls.updated.length;
+  await run(github, context, core);
+  const staleGateWrites = calls.updated.slice(staleGateStart);
+  if (!staleGateWrites.some(row => row.body.includes("evidence is unavailable") &&
+      row.body.includes("CodeQL gate: `unavailable`")) ||
+      staleGateWrites.some(row => row.body.includes("checks passed"))) {
+    throw new Error("a completed stale gate cannot report a passing summary");
+  }
+  github.request = savedRequest;
+  const savedActions = github.rest.actions;
+  const staleBefore = mutationCounts();
+  github.rest.actions = {...savedActions, getWorkflowRun: async (input) => {
+    const {data} = await savedActions.getWorkflowRun(input);
+    return {data: {...data, run_attempt: data.run_attempt + 1}};
+  }};
+  try { await run(github, context, core); }
+  finally { github.rest.actions = savedActions; }
+  if (mutationsChanged(staleBefore)) {
+    throw new Error("a producer rerun after evidence read must not mutate comments");
+  }
+  const beforeHeadMovement = mutationCounts();
+  github.rest.actions = {...savedActions, getWorkflowRun: async (input) => {
+    const response = await savedActions.getWorkflowRun(input);
+    currentHeadSha = "e".repeat(40);
+    return response;
+  }};
+  try { await run(github, context, core); }
+  finally { github.rest.actions = savedActions; currentHeadSha = headSha; }
+  if (mutationsChanged(beforeHeadMovement)) {
+    throw new Error("head movement during producer recheck must not mutate comments");
+  }
+
+  let currentAttempt = 1;
+  github.rest.actions = {...savedActions, getWorkflowRun: async (input) => {
+    const {data} = await savedActions.getWorkflowRun(input);
+    return {data: input.run_id === 200 ? {...data, run_attempt: currentAttempt} : data};
+  }};
+  for (const fault of ["attempt", "duplicate", "head"]) {
+    github.request = async (route, input) => {
+      const response = await savedRequest(route, input);
+      if (input.run_id !== 200) return response;
+      const jobs = response.data.jobs;
+      const gate = jobs.find(job => job.name === "CodeQL Gate");
+      if (fault === "duplicate") jobs.push({...gate, id: gate.id + 50000});
+      else if (fault === "head") gate.head_sha = "e".repeat(40);
+      else gate.run_attempt = input.attempt_number + 1;
+      return {data: {jobs, total_count: jobs.length}};
+    };
+    const unavailableStart = calls.updated.length;
+    await run(github, context, core);
+    if (!calls.updated.slice(unavailableStart).some(row =>
+        row.body.includes("Static analysis evidence is unavailable") &&
+        row.body.includes("CodeQL gate: \`unavailable\`"))) {
+      throw new Error("untrustworthy exact-attempt inventory must not leave a green summary");
+    }
+  }
+  currentAttempt = 2;
+  const staleAttemptWrites = mutationCounts();
+  let staleAttemptRefused = false;
+  try { await run(github, context, core); } catch (error) {
+    staleAttemptRefused = error.message.includes("cannot confirm the current workflow attempt");
+  } finally { github.rest.actions = savedActions; }
+  if (!staleAttemptRefused || mutationsChanged(staleAttemptWrites)) {
+    throw new Error("an older ambiguous snapshot must not overwrite a newer summary");
+  }
+  const writesBefore = mutationCounts();
+  github.request = async () => ({ data: { total_count: 101, jobs: [] } });
+  let refused = false;
+  try { await run(github, context, core); } catch (error) {
+    refused = error.message.includes("jobs are incomplete");
+  } finally { github.request = savedRequest; }
+  if (!refused || mutationsChanged(writesBefore)) throw new Error("incomplete candidate jobs must not mutate comments");
+  console.log("static analysis summary behavioral contract passed");
 }).catch((error) => {
   console.error(error.stack || error);
   process.exit(1);

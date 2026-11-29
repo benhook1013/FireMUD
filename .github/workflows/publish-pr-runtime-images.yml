@@ -318,7 +318,7 @@ jobs:
 
       - name: Recheck exact runtime artifact expiry after failed download
         id: recheck-download-expiry
-        if: ${{ failure() && steps.download-runtime-source.outcome == 'failure' }}
+        if: ${{ failure() && steps.download-runtime-source.outcome == 'failure' && (github.event_name == 'workflow_run' || github.event.client_payload.source_run_attempt != '') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           SOURCE_RUN: ${{ needs.source.outputs.source }}

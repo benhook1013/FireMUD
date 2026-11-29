@@ -1002,6 +1002,7 @@ case "$resource" in
         case "${metadata_sequence[$sequence_index]}" in
           unknown) mergeable_state=unknown ;;
           clean) : ;;
+          draft) mergeable_state=draft ;;
           conflict) mergeable_json=false; mergeable_state=conflicting ;;
           malformed) mergeable_json='"invalid"'; mergeable_state=clean ;;
           *) echo "unsupported mergeability fixture state" >&2; exit 1 ;;
@@ -1782,16 +1783,15 @@ run_proof_retry_contract() (
 
   reset_case
   seed_reserved_holder_with_old_namespace_version
+  holder_before="$(<"$FAKE_RETRY_HOLDER")"
   FAKE_PR_901_NAMESPACE_UID=uid-replacement fixture_reconcile >"$case_output"
-  test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
-  jq -se 'length == 3 and .[0][2].op == "remove"
-    and (.[1][2].value | fromjson | .phase == "RESERVED"
-      and .namespaceUid == "uid-replacement" and .count == 1 and .predecessor == null)' \
-    "$FAKE_RETRY_PATCH_LOG" >/dev/null
+  test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
+  test ! -e "$FAKE_DISPATCH_LOG"
 
   reset_case
   seed_reserved_holder_with_old_namespace_version
-  jq -c '.data["pr-901"] |= (fromjson | .namespaceUid = "uid-replacement"
+  jq -c '.data["pr-901"] |= (fromjson | .base = ("d" * 40) | .image = .base
     | .namespaceResourceVersion = "rv-901" | tojson)' \
     "$FAKE_RETRY_HOLDER" > "$FAKE_RETRY_HOLDER.next"
   mv "$FAKE_RETRY_HOLDER.next" "$FAKE_RETRY_HOLDER"
@@ -1839,11 +1839,24 @@ run_proof_retry_contract() (
   reset_case
   seed_staged_holder RESERVED
   predecessor="$(jq -c '.data["pr-901"] | fromjson | .predecessor' "$FAKE_RETRY_HOLDER")"
+  holder_before="$(<"$FAKE_RETRY_HOLDER")"
   FAKE_PR_901_SNAPSHOT_HEAD="$other_base" fixture_reconcile >"$case_output" 2>&1
+  test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
+  test ! -e "$FAKE_DISPATCH_LOG"
+
+  reset_case
+  seed_staged_holder RESERVED
+  jq -c --arg base "$other_base" '.data["pr-901"] |=
+    (fromjson | .base=$base | .image=$base | .predecessor.base=$base | .predecessor.image=$base | tojson)' \
+    "$FAKE_RETRY_HOLDER" > "$FAKE_RETRY_HOLDER.next"
+  mv "$FAKE_RETRY_HOLDER.next" "$FAKE_RETRY_HOLDER"
+  predecessor="$(jq -c '.data["pr-901"] | fromjson | .predecessor' "$FAKE_RETRY_HOLDER")"
+  FAKE_PR_901_BASE_SHA="$other_base" fixture_reconcile >"$case_output" 2>&1
   jq -se --argjson prior "$predecessor" 'length == 1 and .[0][0].value == "uid-holder"
     and .[0][1].value == "1" and (.[0][2].value | fromjson) == $prior' "$FAKE_RETRY_PATCH_LOG" >/dev/null
   test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
-  if grep -Fq 'proof_retry_nonce' "$FAKE_DISPATCH_LOG"; then exit 1; fi
+  if grep -Eq 'proof_retry_(nonce|namespace_uid)' "$FAKE_DISPATCH_LOG"; then exit 1; fi
 
   reset_case
   seed_staged_holder RESERVED
@@ -2745,6 +2758,46 @@ run_reserved_retry_retirement_contract() (
 
 run_proof_retry_contract
 
+render_step="$TEMP_DIR/render-step.sh"
+extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
+  "Render and sanitize preview without credentials" "$render_step"
+(
+  reset_case
+  current_head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  current_merge=cccccccccccccccccccccccccccccccccccccccc
+  previous_base=dddddddddddddddddddddddddddddddddddddddd
+  previous_merge=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  # Stub only the checkout observation; provider calls use the local gh fixture.
+  git() {
+    case "$*" in
+      "-C candidate rev-parse --verify HEAD^{commit}") printf '%s\n' "$current_merge" ;;
+      "-C candidate rev-list --parents -n 1 $current_merge")
+        printf '%s %s %s\n' "$current_merge" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "$current_head"
+        ;;
+      *) return 2 ;;
+    esac
+  }
+  export -f git
+  export current_head current_merge
+  for mergeable_state in clean draft conflict; do
+    : >"$TEMP_DIR/render.output"
+    status=0
+    FAKE_TARGET_HEAD="$current_head" FAKE_TARGET_BASE_SHA="$previous_base" \
+      FAKE_TARGET_MERGEABILITY_SEQUENCE="$mergeable_state" \
+      PR_NUMBER=900 BASE_SHA="$previous_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$previous_merge" \
+      PROOF_RETRY_NONCE=01234567-0123-4123-8123-0123456789ab GITHUB_OUTPUT="$TEMP_DIR/render.output" \
+      bash "$render_step" >"$TEMP_DIR/render.log" 2>&1 || status=$?
+    if [[ "$mergeable_state" == conflict ]]; then
+      test "$status" -eq 1
+      test ! -s "$TEMP_DIR/render.output"
+      grep -Fq 'checked-out merge ref is not the planned two-parent merge' "$TEMP_DIR/render.log"
+    else
+      if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/render.log" >&2; exit 1; fi
+      grep -Fxq 'no_handoff=true' "$TEMP_DIR/render.output"
+    fi
+  done
+)
+
 preparation_proof_step="$TEMP_DIR/preparation-proof-step.sh"
 extract_workflow_step_run "$ROOT_DIR/.github/workflows/hosted-identity-request.yml" \
   "Recheck proof retry before publishing preparation failure" "$preparation_proof_step"
@@ -2757,7 +2810,10 @@ for preparation_case in ordinary-complete ordinary-missing ordinary-absent ordin
   case "$preparation_case" in
     ordinary-complete) proof_complete=true ;;
     ordinary-absent) namespace_absent=true ;;
-    ordinary-other-tuple) deployed_head=dddddddddddddddddddddddddddddddddddddddd ;;
+    ordinary-other-tuple)
+      deployed_head=dddddddddddddddddddddddddddddddddddddddd
+      proof_complete=true
+      ;;
     retry-changed) retry_uid=previous-uid ;;
   esac
   : > "$TEMP_DIR/preparation-proof.output"
@@ -4582,18 +4638,26 @@ test ! -e "$FAKE_DISPATCH_LOG"
 
 # A completed manual dispatch keeps its unknown tuple in the run title. Defer
 # only when its trusted Plan tuple and artifact upload prove this exact tuple.
-for manual_completed_case in exact wrong-tuple missing-upload; do
+for manual_completed_case in exact known-base known-merge wrong-tuple missing-upload; do
   reset_case
   recent_source_updated_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   make_recent_dispatch_source_evidence "$recent_source_updated_at" render
   manual_title="Preview dispatch pr-901-base-unknown-head-${preview_head_sha}-merge-unknown"
+  case "$manual_completed_case" in
+    known-base|wrong-tuple|missing-upload)
+      manual_title="Preview dispatch pr-901-base-${preview_base_sha}-head-${preview_head_sha}-merge-unknown"
+      ;;
+    known-merge)
+      manual_title="Preview dispatch pr-901-base-unknown-head-${preview_head_sha}-merge-${preview_merge_sha}"
+      ;;
+  esac
   FAKE_PREVIEW_DISPATCH_LATEST_JSON="$(jq -c --arg title "$manual_title" '.display_title=$title' <<<"$FAKE_PREVIEW_DISPATCH_LATEST_JSON")"
   FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$(jq -c --arg title "$manual_title" '.workflow_runs[0].display_title=$title' <<<"$FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON")"
   case "$manual_completed_case" in
     wrong-tuple)
       FAKE_PREVIEW_DISPATCH_JOBS_JSON="$(jq -c --arg tuple "Preview resolved tuple pr-901 base-${preview_base_sha} head-${preview_head_sha} merge-dddddddddddddddddddddddddddddddddddddddd"         '.jobs[0].steps = [{name:$tuple,status:"completed",conclusion:"success"}]' <<<"$FAKE_PREVIEW_DISPATCH_JOBS_JSON")"
       ;;
-    exact)
+    exact|known-base|known-merge)
       FAKE_PREVIEW_DISPATCH_JOBS_JSON="$(jq -c --arg tuple "Preview resolved tuple pr-901 base-${preview_base_sha} head-${preview_head_sha} merge-${preview_merge_sha}"         '.jobs[0].steps = [{name:$tuple,status:"completed",conclusion:"success"}]' <<<"$FAKE_PREVIEW_DISPATCH_JOBS_JSON")"
       ;;
     missing-upload)
@@ -4609,7 +4673,7 @@ for manual_completed_case in exact wrong-tuple missing-upload; do
       PREVIEW_MAX_ACTIVE=2 bash "$RECONCILER_RUN"
   ) >"$manual_completed_output" 2>&1
   case "$manual_completed_case" in
-    exact)
+    exact|known-base|known-merge)
       grep -Fq 'Deferring proof retry for PR #901: exact successful preview source run 5255 is within the 600-second trusted-consumer handoff window.' "$manual_completed_output"
       test ! -e "$FAKE_DISPATCH_LOG"
       ;;
@@ -5100,6 +5164,8 @@ grep -Fqx "Dispatching preview render for PR #901 (${preview_base_sha}/${preview
 test ! -e "$FAKE_ANNOTATE_LOG"
 test "$(<"$FAKE_NAMESPACE_SNAPSHOT_CALLS")" -eq 2
 grep -Fqx 'get namespace pr-901 --ignore-not-found -o json' "$FAKE_NAMESPACE_SNAPSHOT_LOG"
+test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+if grep -Eq 'proof_retry_(nonce|namespace_uid)' "$FAKE_DISPATCH_LOG"; then exit 1; fi
 
 reset_case
 reconciler_unvalidated_priority_output="$TEMP_DIR/reconciler-unvalidated-priority.out"

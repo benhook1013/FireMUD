@@ -185,7 +185,7 @@ repair_requested_tuple() {
 
 current_preview_dispatch_priority() {
   local pr_number="$1" base_sha="$2" head_sha="$3" merge_sha="$4" image_tag="$5" expected_base_ref="$6"
-  local live_pr base_ref live_base live_image author labels eligibility current_priority
+  local live_pr base_ref live_base live_merge live_image author labels eligibility current_priority
   live_pr="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}")" || return 1
   base_ref="$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg head "$head_sha" --arg merge "$merge_sha" '
     select(.state == "open" and .mergeable == true and .head.repo.full_name == $repo
@@ -195,6 +195,11 @@ current_preview_dispatch_priority() {
   [[ "$base_ref" == "$expected_base_ref" ]] || return 1
   live_base="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${base_ref}")" || return 1
   jq -e --arg base "$base_sha" '.object.sha == $base' <<<"$live_base" >/dev/null || return 1
+  live_merge="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/commits/${merge_sha}")" || return 1
+  jq -e --arg base "$base_sha" --arg head "$head_sha" --arg merge "$merge_sha" '
+    .sha == $merge and (.parents | type) == "array" and (.parents | length) == 2
+      and .parents[0].sha == $base and .parents[1].sha == $head
+  ' <<<"$live_merge" >/dev/null || return 1
   live_image="$(timeout 30s bash ./dev-tools/hosted/preview/resolve-preview-image-tag.sh \
     "$merge_sha" "$pr_number" "$base_sha")" || return 1
   [[ "$live_image" == "$image_tag" ]] || return 1
@@ -286,20 +291,18 @@ prepare_preview_dispatch() {
   phase="$(jq -r '.phase // empty' <<<"$prior")" || return 1
   if [[ "$phase" == RESERVED ]] && {
     [[ -z "$snapshot" ]] ||
-      [[ "$deployed_exact" != true && "$deployed_base" =~ ^[0-9a-f]{40}$ &&
-        "$deployed_head" =~ ^[0-9a-f]{40}$ && "$deployed_merge" =~ ^[0-9a-f]{40}$ &&
-        "$deployed_image" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] ||
-      ! jq -e --arg base "$base_sha" --arg head "$head_sha" \
-      --arg merge "$merge_sha" --arg image "$image_tag" --arg uid "$namespace_uid" '
-        .base == $base and .head == $head and .merge == $merge and .image == $image
-        and ($uid == "" or .namespaceUid == $uid)
+      jq -e --arg base "$base_sha" --arg head "$head_sha" --arg merge "$merge_sha" '
+        [.base,.head,.merge] != [$base,$head,$merge]
       ' <<<"$prior" >/dev/null
   }; then
     # The exact holder CAS excludes a concurrent transition to SEND_STARTED.
-    # A superseded reservation or a confirmed missing Namespace can restore the predecessor.
-    local predecessor
+    local predecessor current_namespace
     predecessor="$(jq -c '.predecessor' <<<"$prior")" || return 1
-    local current_namespace current_uid snapshot_uid snapshot_rv
+    if ! current_preview_dispatch_priority \
+      "$pr_number" "$base_sha" "$head_sha" "$merge_sha" "$image_tag" "$pr_base_ref" >/dev/null; then
+      echo "Unable to reconfirm the exact PR comparison before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
+      return 1
+    fi
     if ! current_namespace="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)"; then
       echo "Unable to reconfirm Namespace identity before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
       return 1
@@ -309,27 +312,12 @@ prepare_preview_dispatch() {
         echo "Namespace appeared before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
         return 1
       }
-    else
-      snapshot_uid="$(jq -er '.metadata.uid' <<<"$snapshot")" || return 1
-      snapshot_rv="$(jq -er '.metadata.resourceVersion' <<<"$snapshot")" || return 1
-      current_uid="$(jq -er --arg uid "$snapshot_uid" --arg rv "$snapshot_rv" '
-        select(.metadata.uid == $uid and .metadata.resourceVersion == $rv) | .metadata.uid
-      ' <<<"$current_namespace")" || {
-        echo "Namespace identity changed before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
-        return 1
-      }
-      if jq -e --arg uid "$current_uid" --argjson current "$current_namespace" --argjson row "$prior" '
-        ($current.metadata.annotations // {}) as $a
-        | $row.namespaceUid == $uid
-          and [$row.base,$row.head,$row.merge,$row.image] == [
-            $a["firemud.dev/last-preview-base-sha"],
-            $a["firemud.dev/last-preview-head-sha"],
-            $a["firemud.dev/last-preview-merge-sha"],
-            $a["firemud.dev/last-preview-image-tag"]]
-      ' <<<"null" >/dev/null 2>&1; then
-        echo "Proof-retry reservation for PR #${pr_number} still matches the live Namespace tuple; leaving it charged." >&2
-        return 1
-      fi
+    elif ! jq -e --arg namespace "$namespace" --arg uid "$namespace_uid" --arg rv "$namespace_resource_version" '
+      .metadata.name == $namespace and .metadata.uid == $uid and .metadata.resourceVersion == $rv
+        and $uid != "" and $rv != ""
+    ' <<<"$current_namespace" >/dev/null; then
+      echo "Namespace identity changed before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
+      return 1
     fi
     if ! holder="$(write_preview_retry_entry "$holder" "$namespace" "$predecessor" true)"; then
       echo "Unable to confirm release of the superseded proof-retry reservation for PR #${pr_number}; refusing dispatch." >&2
@@ -1224,6 +1212,16 @@ recent_successful_source_handoff() {
   evaluate_recent_source_handoff "$pr_number" "$head_sha" "$tuple_step"     "$source_runs" "$completed_default_dispatch_inventory"
 }
 
+# shellcheck disable=SC2016 # Expansions belong to jq.
+readonly preview_manual_dispatch_title_jq='
+  def manual_title:
+    ("Preview dispatch pr-" + ($pr_number | tostring)) as $prefix
+    | .display_title | IN(
+      $prefix + "-base-unknown-head-" + $head_sha + "-merge-unknown",
+      $prefix + "-base-unknown-head-" + $head_sha + "-merge-" + $merge_sha,
+      $prefix + "-base-" + $base_sha + "-head-" + $head_sha + "-merge-unknown");
+'
+
 evaluate_recent_source_handoff() {
   local pr_number="$1" head_sha="$2" tuple_step="$3" source_runs="$4" dispatch_source_runs="$5"
   local source_candidates source_candidate_count source_inventory_now
@@ -1231,17 +1229,16 @@ evaluate_recent_source_handoff() {
   local consumer_runs consumer_candidates consumer_candidate_count
   local consumer_run_id consumer_attempt consumer_head consumer_status consumer_created_after
   local run_name="Preview dispatch pr-${pr_number}-base-${base_sha}-head-${head_sha}-merge-${merge_sha}"
-  local manual_run_name="Preview dispatch pr-${pr_number}-base-unknown-head-${head_sha}-merge-unknown"
   local pr_title="PR preview ${pr_number}"
 
   source_inventory_now="$(date -u +%s)"
   if ! source_candidates="$(printf '%s\n' "$source_runs" "$dispatch_source_runs" | jq -r -s \
     --arg repository "$GITHUB_REPOSITORY" --arg head "$head_sha" \
     --arg default_branch "$DEFAULT_BRANCH" --arg workflow_name "$preview_workflow_name" \
-    --arg pr_title "$pr_title" --arg run_name "$run_name" --arg manual_run_name "$manual_run_name" \
+    --arg pr_title "$pr_title" --arg run_name "$run_name" --arg base_sha "$base_sha" --arg head_sha "$head_sha" --arg merge_sha "$merge_sha" \
     --argjson workflow_id "$preview_workflow_id" \
     --argjson now "$source_inventory_now" --argjson window "$preview_handoff_window_seconds" \
-    --argjson pr_number "$pr_number" --arg merge "$merge_sha" "$preview_native_pr_binding_jq"'
+    --argjson pr_number "$pr_number" --arg merge "$merge_sha" "$preview_native_pr_binding_jq$preview_manual_dispatch_title_jq"'
       def positive_int: type == "number" and . > 0 and . == floor;
       [ (.[0].workflow_runs[]
         | select(type == "object" and (.id | positive_int) and (.run_attempt | positive_int)
@@ -1257,7 +1254,7 @@ evaluate_recent_source_handoff() {
           and .workflow_id == $workflow_id and .event == "repository_dispatch"
           and .status == "completed" and .conclusion == "success"
           and (.name == $workflow_name or .name == .display_title)
-          and (.display_title == $run_name or .display_title == $manual_run_name)
+          and (.display_title == $run_name or manual_title)
           and .repository.full_name == $repository and .head_repository.full_name == $repository
           and .head_branch == $default_branch
           and (.path | IN(".github/workflows/preview.yml",
@@ -1285,8 +1282,8 @@ evaluate_recent_source_handoff() {
     completed_preview_source_updated_at=""
     lookup_status=0
     local manual_title=""
-    if [[ "$run_event" == repository_dispatch && "$run_display_title" == "$manual_run_name" ]]; then
-      manual_title="$manual_run_name"
+    if [[ "$run_event" == repository_dispatch && "$run_display_title" != "$run_name" ]]; then
+      manual_title="$run_display_title"
     fi
     automatic_preview_has_tuple "$run_id" "$run_attempt" "$run_head" "$tuple_step" "$pr_number" "$run_event" "" "$manual_title" || lookup_status=$?
     if [[ "$lookup_status" -eq 6 ]]; then
@@ -1657,7 +1654,7 @@ dispatch_candidates() {
       --arg base_sha "$base_sha" --arg head_sha "$head_sha" --arg merge_sha "$merge_sha" \
       --arg run_name "Preview dispatch pr-${pr_number}-base-${base_sha}-head-${head_sha}-merge-${merge_sha}" \
       --arg retry_run_suffix "pr-${pr_number}-base-${base_sha}-head-${head_sha}-merge-${merge_sha}" \
-      "$preview_native_pr_binding_jq"'
+      "$preview_native_pr_binding_jq$preview_manual_dispatch_title_jq"'
           if type != "array" then
             error("workflow runs are not an array")
           else
@@ -1680,12 +1677,6 @@ dispatch_candidates() {
               def native_preview:
                 native_same_repo and .workflow_id == $workflow_id
                 and (.name == $workflow_name or .name == .display_title);
-              def manual_title:
-                ("Preview dispatch pr-" + ($pr_number | tostring)) as $prefix
-                | .display_title | IN(
-                  $prefix + "-base-unknown-head-" + $head_sha + "-merge-unknown",
-                  $prefix + "-base-unknown-head-" + $head_sha + "-merge-" + $merge_sha,
-                  $prefix + "-base-" + $base_sha + "-head-" + $head_sha + "-merge-unknown");
               def dispatch_source:
                 native_preview and .event == "repository_dispatch"
                 and .head_branch == $default_branch

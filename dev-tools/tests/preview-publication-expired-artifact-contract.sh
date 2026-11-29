@@ -19,6 +19,7 @@ fetch_alternate_run_metadata() {
   [[ "$1" == 30 && "$2" == "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=$name&per_page=100" ]] || return 1
   case "$artifact_state" in
     missing) printf '%s' '{"total_count":0,"artifacts":[]}' ;;
+    incomplete) printf '%s' '{"total_count":1,"artifacts":[]}' ;;
     unreadable) return 1 ;;
     present|expired)
       local expired=false
@@ -53,3 +54,9 @@ artifact_state=unreadable
 unreadable_status=0
 read_exact_run_artifact 30 "$run" "$name" true || unreadable_status=$?
 test "$unreadable_status" -eq 2
+
+artifact_state=incomplete
+incomplete_status=0
+read_exact_run_artifact 30 "$run" "$name" true >"$tmp/incomplete" || incomplete_status=$?
+test "$incomplete_status" -eq 2
+[[ ! -s "$tmp/incomplete" ]]
