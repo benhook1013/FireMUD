@@ -127,9 +127,12 @@ grep -F 'prospective stored values: 1048577 bytes' diagnostic_binary >/dev/null
       "pr-124":($row | .namespace = "pr-124" | tojson)}
   ')
   printf '%s\n' "$snapshot" > sweep-holder
+  # The sourced retirement function invokes these fixture functions.
+  # shellcheck disable=SC2329
   read_preview_retry_holder() {
     validate_preview_retry_holder "$(cat sweep-holder)"
   }
+  # shellcheck disable=SC2329
   timeout() {
     [[ "$1" == 10s && "$2" == gh && "$3" == api ]] || return 1
     local number="${4##*/}"
@@ -139,9 +142,11 @@ grep -F 'prospective stored values: 1048577 bytes' diagnostic_binary >/dev/null
         head:{repo:{full_name:env.GITHUB_REPOSITORY}},base:{repo:{full_name:env.GITHUB_REPOSITORY}}}
     '
   }
+  # shellcheck disable=SC2329
   kubectl() {
     [[ "$*" == "get namespace pr-$merged_pr --ignore-not-found -o json --request-timeout=10s" ]]
   }
+  # shellcheck disable=SC2329
   write_preview_retry_entry() {
     [[ "$2" == "pr-$merged_pr" && "$3" == null ]] || return 1
     jq -c --arg key "$2" 'del(.data[$key])' <<<"$1" > sweep-holder
