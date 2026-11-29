@@ -348,6 +348,13 @@ all_statuses = selectors[-1:] == ["all-statuses"]
 all_candidates = all_statuses or selectors[-1:] == ["all"]
 if all_candidates:
     selectors.pop()
+if selectors == ["successful-identities"]:
+    print(json.dumps(sorted(
+        (run["id"], run.get("run_attempt"), run["event"], run["display_title"])
+        for run, _ in matching_runs
+        if run.get("status") == "completed" and run.get("conclusion") == "success"
+    )))
+    raise SystemExit(0)
 poll_exact = selectors == ["poll-exact"]
 poll_terminal = selectors == ["poll-terminal"]
 polling = poll_exact or poll_terminal or selectors == ["poll"]
@@ -427,8 +434,9 @@ read_handoff_metadata() {
   local http_error='(^|[[:space:](])http[[:space:]]+([1-5][0-9]{2})([[:space:])]|$)'
   local transport_error='could[[:space:]]not[[:space:]]resolve|failed[[:space:]]to[[:space:]](connect|make[[:space:]]request)|error[[:space:]]connecting|unable[[:space:]]to[[:space:]]connect|connection[[:space:]](reset|refused|timed|closed)|network[[:space:]]is[[:space:]]unreachable|timed[[:space:]]out|timeout|temporary[[:space:]]failure|tls|eof'
   if [[ "$proof_origin" != "handoff" ]]; then
-    fetch_alternate_run_metadata "$lookup_deadline" "$endpoint" || return 1
-    return 0
+    fetch_alternate_run_metadata "$lookup_deadline" "$endpoint" && return 0
+    [[ "$proof_origin" != "direct" ]] || return 2
+    return 1
   fi
   if response="$(fetch_alternate_run_metadata "$lookup_deadline" "$endpoint" 2>&1)"; then
     printf '%s' "$response"
@@ -477,9 +485,10 @@ read_exact_run_artifact() {
 
 verify_exact_publication_receipt() {
   local deadline="$1" receipt_id="$2" receipt_digest="$3" expected="$4" remaining
+  local -a receipt_status
   remaining=$((deadline - SECONDS))
-  (( remaining > 0 )) || return 1
-  timeout --signal=KILL "$remaining" gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${receipt_id}/zip" |
+  (( remaining > 0 )) || return 2
+  if timeout --signal=KILL "$remaining" gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${receipt_id}/zip" |
     python3 -c '
 import hashlib
 import io
@@ -528,13 +537,19 @@ try:
         raise ValueError("invalid exact attempt receipt")
 except (OSError, TypeError, ValueError, RuntimeError, zipfile.BadZipFile):
     sys.exit(1)
-' "$receipt_digest" "$expected"
+' "$receipt_digest" "$expected"; then
+    return 0
+  else
+    receipt_status=("${PIPESTATUS[@]}")
+  fi
+  (( receipt_status[0] == 0 )) || return 2
+  return 1
 }
 
 confirm_publication_source_attempt() {
   local lookup_deadline="$1" source_id="$2" workflow_id="$3" source_attempt="$4" source_title="$5" source_state="$6" source_branch="$7"
   local latest
-  latest="$(fetch_alternate_run_metadata "$lookup_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${source_id}")" || return 1
+  latest="$(read_handoff_metadata "$lookup_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${source_id}" "${8:-alternate}")" || return "$?"
   jq -e --argjson id "$source_id" --argjson workflow "$workflow_id" --argjson attempt "$source_attempt" \
     --arg repo "$GITHUB_REPOSITORY" --arg title "$source_title" --arg head "$head_sha" --arg branch "$source_branch" '
     .id == $id and .workflow_id == $workflow and .run_attempt == $attempt
@@ -547,7 +562,7 @@ confirm_publication_source_attempt() {
 
 confirm_publication_publisher_attempt() {
   local lookup_deadline="$1" run_id="$2" original="$3" latest
-  latest="$(fetch_alternate_run_metadata "$lookup_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 1
+  latest="$(read_handoff_metadata "$lookup_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" "${4:-alternate}")" || return "$?"
   jq -se --argjson original "$original" '
     def identity: {id, run_attempt, status, conclusion, path, head_branch, event, display_title,
       repository: .repository.full_name, head_repository: .head_repository.full_name};
@@ -567,13 +582,14 @@ use_completed_duplicate_publication() {
   local run attempt jobs publisher_path default_branch repository_info
   local source_workflow source_workflow_id source_pr producer_artifact publisher_artifact expected_receipt artifact_status
   local -a publisher_events=(workflow_run repository_dispatch)
-  local pending_handoff=false publisher_seen=false publisher_selector=all
+  local pending_handoff=false publisher_seen=false publisher_selector=all unavailable=false read_status
   [[ "$proof_origin" != "handoff" ]] || publisher_selector=all-statuses
   IFS=$'\t' read -r state older_id _ _ _ source_event older_created _ <<<"$source_state"
   [[ "$state" == "found" ]] || return 1
-  source="$(fetch_alternate_run_metadata "$lookup_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${older_id}")" || {
+  source="$(read_handoff_metadata "$lookup_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${older_id}" "$proof_origin")" || {
+    read_status=$?
     if [[ "$proof_origin" == "handoff" ]]; then return 2; fi
-    return 1
+    return "$read_status"
   }
   if [[ "$(jq -c '{workflow_runs:[.]}' <<<"$source" | read_run_state)" != "$source_state" ]]; then
     if [[ "$proof_origin" == "handoff" ]]; then return 2; fi
@@ -602,7 +618,7 @@ use_completed_duplicate_publication() {
   source_pr="${BASH_REMATCH[1]}"
   producer_artifact="$(read_exact_run_artifact "$lookup_deadline" "$older_id" "pr-runtime-images-${image_tag}-attempt-${source_attempt}" true)" || {
     artifact_status=$?
-    if [[ "$proof_origin" == "handoff" && "$artifact_status" == 2 ]]; then return 2; fi
+    if [[ "$proof_origin" != "alternate" && "$artifact_status" == 2 ]]; then return 2; fi
     return 1
   }
   [[ -z "$observed_event" ]] || publisher_events=("$observed_event")
@@ -661,13 +677,19 @@ use_completed_duplicate_publication() {
       fi
       [[ "$state" == "found" && "$publisher_id" =~ ^[1-9][0-9]*$ &&
          "$publisher_status" == "completed" && "$publisher_conclusion" == "success" ]] || continue
-      (( SECONDS < event_deadline && publisher_candidates_left > 0 )) || break
+      if (( SECONDS >= event_deadline || publisher_candidates_left == 0 )); then
+        unavailable=true
+        break
+      fi
       candidate_share="$(publisher_event_budget "$event_deadline" "$publisher_candidates_left")"
       publisher_candidates_left=$((publisher_candidates_left - 1))
       (( candidate_share > 0 )) || break
       candidate_deadline=$((SECONDS + candidate_share))
       (( candidate_deadline <= event_deadline )) || candidate_deadline="$event_deadline"
-      run="$(fetch_alternate_run_metadata "$candidate_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}")" || continue
+      run="$(read_handoff_metadata "$candidate_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}" "$proof_origin")" || {
+        if [[ "$?" == 2 ]]; then unavailable=true; fi
+        continue
+      }
       publisher_path="$(jq -er '.path | select(type == "string")' <<<"$run")" || continue
       # Either event runs on the default branch; a qualified path must agree.
       [[ "$publisher_path" == ".github/workflows/publish-pr-runtime-images.yml" ||
@@ -691,7 +713,10 @@ use_completed_duplicate_publication() {
             and .status == "completed" and .conclusion == "success")
           | .run_attempt | select(type == "number" and . >= 1 and floor == .)
         ' <<<"$run")" || continue
-      jobs="$(fetch_alternate_run_metadata "$candidate_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}/attempts/${attempt}/jobs?per_page=100")" || continue
+      jobs="$(read_handoff_metadata "$candidate_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_id}/attempts/${attempt}/jobs?per_page=100" "$proof_origin")" || {
+        if [[ "$?" == 2 ]]; then unavailable=true; fi
+        continue
+      }
       jq -e --argjson id "$publisher_id" --argjson attempt "$attempt" '
         (.jobs | type == "array") and (.total_count == (.jobs | length)) and
         ([.jobs[] | select(.name == "Publish Fixed PR Merge Image Tags")] as $jobs |
@@ -702,7 +727,10 @@ use_completed_duplicate_publication() {
             ([.steps[] | select(.name == "Publish fixed PR image tags")] as $steps |
               ($steps | length) == 1 and $steps[0].status == "completed" and $steps[0].conclusion == "success")))
       ' <<<"$jobs" >/dev/null || continue
-      publisher_artifact="$(read_exact_run_artifact "$candidate_deadline" "$publisher_id" "pr-runtime-publication-${publisher_id}-attempt-${attempt}")" || continue
+      publisher_artifact="$(read_exact_run_artifact "$candidate_deadline" "$publisher_id" "pr-runtime-publication-${publisher_id}-attempt-${attempt}")" || {
+        if [[ "$?" == 2 ]]; then unavailable=true; fi
+        continue
+      }
       expected_receipt="$(jq -cn --arg repo "$GITHUB_REPOSITORY" --argjson pr "$source_pr" \
         --arg base "$base_sha" --arg head "$head_sha" --arg merge "$merge_sha" --arg tag "$image_tag" \
         --argjson workflow "$source_workflow_id" --argjson source "$older_id" --argjson sourceAttempt "$source_attempt" \
@@ -714,13 +742,21 @@ use_completed_duplicate_publication() {
          publisherRunId:$publisher, publisherAttempt:$attempt, publishJob:"Publish Fixed PR Merge Image Tags",
          publishStep:"Publish fixed PR image tags"}')" || continue
       verify_exact_publication_receipt "$candidate_deadline" "$(jq -r '.id' <<<"$publisher_artifact")" \
-        "$(jq -r '.digest' <<<"$publisher_artifact")" "$expected_receipt" || continue
+        "$(jq -r '.digest' <<<"$publisher_artifact")" "$expected_receipt" || {
+        if [[ "$?" == 2 ]]; then unavailable=true; fi
+        continue
+      }
       # The producer read can overlap a publisher rerun. Require the same
       # exact publisher attempt on both sides before accepting its receipt.
-      confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" || continue
-      confirm_publication_source_attempt "$candidate_deadline" "$older_id" "$source_workflow_id" \
-        "$source_attempt" "$source_title" "$source_state" "$source_branch" || continue
-      confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" || continue
+      (
+        confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" "$proof_origin" &&
+        confirm_publication_source_attempt "$candidate_deadline" "$older_id" "$source_workflow_id" \
+          "$source_attempt" "$source_title" "$source_state" "$source_branch" "$proof_origin" &&
+        confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" "$proof_origin"
+      ) || {
+        if [[ "$?" == 2 ]]; then unavailable=true; fi
+        continue
+      }
       (( SECONDS < candidate_deadline )) || continue
       if [[ "$proof_origin" == "direct" ]]; then
         printf 'Trusted PR image publisher %s succeeded for %s as the direct source.\n' "$publisher_id" "$image_tag"
@@ -732,7 +768,8 @@ use_completed_duplicate_publication() {
   done
   # Distinguish bounded handoff waits from terminal failure. This state is
   # never sufficient for publication acceptance.
-  if [[ "$proof_origin" == "handoff" && ( "$pending_handoff" == "true" || "$publisher_seen" == "false" ) ]]; then
+  if [[ "$proof_origin" == "direct" && "$unavailable" == "true" ]] ||
+    [[ "$proof_origin" == "handoff" && ( "$pending_handoff" == "true" || "$publisher_seen" == "false" ) ]]; then
     return 2
   fi
   return 1
@@ -920,6 +957,7 @@ wait_for_pr_publisher() {
   fi
   while (( SECONDS < publisher_deadline )); do
     local publisher_payload publisher_state event_payload event_state publisher_event fetch_failed
+    local receipt_unavailable=false receipt_status
     local events_left=${#direct_publisher_events[@]} event_share event_deadline
     local state run_id run_status run_conclusion run_url
     publisher_payload=""
@@ -949,9 +987,12 @@ wait_for_pr_publisher() {
         continue
       fi
       IFS=$'\t' read -r state run_id run_status run_conclusion _ <<<"$event_state"
-      if [[ "$run_status" == "completed" && "$run_conclusion" == "success" ]] &&
-        use_completed_duplicate_publication "$source_state" "$event_deadline" direct "$event_payload" "$publisher_event"; then
-        return 0
+      if [[ "$run_status" == "completed" && "$run_conclusion" == "success" ]]; then
+        receipt_status=0
+        use_completed_duplicate_publication "$source_state" "$event_deadline" direct "$event_payload" "$publisher_event" ||
+          receipt_status=$?
+        if (( receipt_status == 0 )); then return 0; fi
+        if (( receipt_status == 2 )); then receipt_unavailable=true; fi
       fi
     done
     publisher_payload="[${publisher_payload}]"
@@ -1062,7 +1103,11 @@ wait_for_pr_publisher() {
         sleep "$sleep_seconds"
         continue
       fi
-      local fresh_payload fresh_state
+      if [[ "$receipt_unavailable" == "true" ]]; then
+        sleep "$sleep_seconds"
+        continue
+      fi
+      local fresh_payload fresh_state observed_successes fresh_successes
       if ! fresh_payload="$(refresh_publisher_inventory "$publisher_deadline" "$source_created_at")" ||
         ! fresh_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-terminal \
           <<<"$fresh_payload")"; then
@@ -1070,7 +1115,12 @@ wait_for_pr_publisher() {
         sleep "$sleep_seconds"
         continue
       fi
-      if [[ "$fresh_state" != "$publisher_state" ]]; then
+      if [[ "$fresh_state" != "$publisher_state" ]] ||
+        ! observed_successes="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" successful-identities \
+          <<<"$publisher_payload")" ||
+        ! fresh_successes="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" successful-identities \
+          <<<"$fresh_payload")" ||
+        [[ "$fresh_successes" != "$observed_successes" ]]; then
         sleep "$sleep_seconds"
         continue
       fi

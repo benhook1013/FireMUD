@@ -558,11 +558,13 @@ def selector_equal(left, right):
         if type(value) in (bool, int):
             return int(value)
         if type(value) is str:
-            if not value:
+            number = value.strip()
+            if not number:
                 return 0
-            number = value.strip(" \t\r\n")
-            if re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", number):
+            if re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", number):
                 return float(number)
+            if number.startswith(("0x", "0o")) or number.lstrip("+-").casefold() == "infinity":
+                raise ValueError("Unsupported concurrency numeric string")
             return float("nan")
         raise ValueError("Unsupported concurrency comparison operand")
 
@@ -602,7 +604,9 @@ for expression, expected in (
     ("False == 0", True),
     ("None == 0", True),
     ("1 == 'one'", False),
-    ("1 == '01'", False),
+    ("1 == '01'", True),
+    ("2 == '+002.0'", True),
+    ("0 == '   '", True),
 ):
     assert interpret_selector(ast.parse(expression, mode="eval").body) is expected
 
@@ -1284,10 +1288,11 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.match(cancelled.failures[0], /cancelled/i);
   assert.ok(cancelled.minutes <= 5.25, "cancelled source without an exact replacement remains bounded");
   const unavailableComparison = await scenario("cancelled", 0, "cancelled-live-tuple-unavailable");
-  assert.deepEqual(unavailableComparison.failures, []);
+  assert.equal(unavailableComparison.failures.length, 1);
+  assert.match(unavailableComparison.failures[0], /cancelled/i);
   assert.equal(unavailableComparison.replacementSearchMinutes[0], 7);
-  assert.equal(unavailableComparison.minutes, 8,
-    "the replacement receives a fresh wait once its comparison first resolves");
+  assert.equal(unavailableComparison.minutes, 7,
+    "a first verified comparison permits the absence decision without restarting the clock");
   const visibleOnFirstComparison = await scenario("cancelled", 0, "cancelled-replacement-visible-on-first-comparison");
   assert.equal(visibleOnFirstComparison.minutes, 8);
   assert(visibleOnFirstComparison.replacementSearchMinutes.every(minute => minute === 8));
@@ -1597,6 +1602,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     }
     assert.equal(input.run_id, 42);
     if (kind === "sole-final-jobs-missing") {
+      assert.equal(input.attempt_number, source.run_attempt);
       throw Object.assign(new Error("sole final jobs missing"), {status: 404});
     }
     if (h0) alternativeJobsReads += 1;

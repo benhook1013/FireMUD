@@ -192,6 +192,10 @@ jobs:
             test "$(git -C "$tools_root" rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
           fi
           source "$tools_root/dev-tools/smoke/run-owned-compose.sh"
+          # Restore the run-owned mount paths required to parse the startup Compose files.
+          _firemud_smoke_prepare
+          _firemud_smoke_initial_admission_context
+          export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
           if ! stop_run_owned_compose_project \
             -f docker/docker-compose.yml \
             -f docker/docker-compose.override.yml \

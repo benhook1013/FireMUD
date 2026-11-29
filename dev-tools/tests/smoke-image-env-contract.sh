@@ -128,16 +128,24 @@ docker() {
             [[ "$protected_options_match" == true && $# -eq 3 && "$2" == -d && "$3" == --remove-orphans &&
               -f "$config_marker" && "$(<"$config_marker")" == "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" ]] || return 94
             printf '%s\n' up >>"$startup_marker"
-            if [[ "${SMOKE_TEST_PROTECTED_DRIFT:-}" == retry ]]; then
-              [[ -f "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT%.grpc-mtls}.marker" ]] || return 94
-              touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
-              return 95
-            fi
           fi
         fi
+        local startup_mounts="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.mounts"
         if [[ "$operation" == up ]]; then
+          printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" \
+            "$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH" >"$startup_mounts"
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
+          if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${SMOKE_TEST_PROTECTED_DRIFT:-}" == retry ]]; then
+            [[ -f "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT%.grpc-mtls}.marker" ]] || return 94
+            return 95
+          fi
         elif [[ "$operation" == down ]]; then
+          if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" ]]; then
+            [[ -n "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" &&
+              -n "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" &&
+              "$(printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" \
+                "$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH")" == "$(<"$startup_mounts")" ]] || return 96
+          fi
           if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
             [[ "$protected_options_match" == true && $# -eq 3 &&
               "$2" == -v && "$3" == --remove-orphans ]] || return 96
@@ -337,6 +345,31 @@ run_failure_diagnostic_regressions() {
   [[ -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-combined-failure.resources" ]]
   run_diagnostic_smoke_case deliberate-keep false 0 false 0 keep
   [[ -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-deliberate-keep.resources" ]]
+
+  local stop_step="$TEST_OWNERSHIP_DIR/stop-smoke-stack.sh"
+  python3 - "$ROOT_DIR/.github/workflows/smoke-full.yml" <<'PY_STOP' >"$stop_step"
+import sys
+from pathlib import Path
+
+import yaml
+
+workflow = yaml.safe_load(Path(sys.argv[1]).read_text())
+steps = (step for job in workflow["jobs"].values() for step in job["steps"])
+print(next(step["run"] for step in steps if step.get("name") == "🧹 Stop Smoke Stack"))
+PY_STOP
+  local retained_run_id="$TEST_RUN_ID-deliberate-keep"
+  (
+    cd "$ROOT_DIR"
+    unset FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH
+    GITHUB_ACTIONS=true GITHUB_RUN_ID="$retained_run_id" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$retained_run_id-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      FIREMUD_SMOKE_RUNTIME_DIGESTS='' SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$stop_step"
+  )
+  [[ -e "$TEST_OWNERSHIP_DIR/$retained_run_id.down" && ! -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
+  local retained_cert_root
+  IFS= read -r retained_cert_root <"$TEST_OWNERSHIP_DIR/$retained_run_id.mounts"
+  [[ ! -e "${retained_cert_root%.grpc-mtls}.marker" ]]
   run_diagnostic_smoke_case probe-failure false 37 false 37
   for service in game-design-service game-session-service world-management-service; do
     if ! grep -Fq "MOCK_LOG service=$service safeDiagnostic=true" "$OUT_FILE"; then

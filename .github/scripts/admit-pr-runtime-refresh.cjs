@@ -20,6 +20,7 @@ module.exports = async function admitPrRuntimeRefresh({
   const inventoryPages = 3;
   const pageSize = 100;
   const inventoryLimit = inventoryPages * pageSize;
+  const claimGenerationLimit = 300;
   const admissionJobTimeoutMs = 4 * 60 * 1000;
   const minimumClaimBudgetMs = 70 * 1000;
   const ownerReceiptReserveMs = 20 * 1000;
@@ -809,9 +810,12 @@ module.exports = async function admitPrRuntimeRefresh({
         producer.name.endsWith('=true)') && !['Run credential-free full-stack smoke', 'Stop smoke stack',
           'Require successful runtime smoke and authenticated cleanup'].every(name => successfulStep(producer, name))) return false;
     const timestamp = value => {
-      if (!validChronology(value)) return NaN;
-      const time = Date.parse(value);
-      return secondsUtc(time) === value.replace(/\.\d+Z$/, 'Z') ? time : NaN;
+      if (typeof value !== 'string') return NaN;
+      const wallTime = value.replace(/[+-]\d{2}:\d{2}$/, 'Z');
+      // Round-trip the original wall clock so Date.parse cannot normalize an invalid day.
+      if (!validChronology(wallTime) ||
+          secondsUtc(Date.parse(wallTime)) !== wallTime.replace(/\.\d+Z$/, 'Z')) return NaN;
+      return Date.parse(value);
     };
     const [runCreated, jobStart, uploadStart, uploadEnd, jobEnd] =
       [run.created_at, producer.started_at, upload.started_at, upload.completed_at, producer.completed_at].map(timestamp);
@@ -955,6 +959,10 @@ module.exports = async function admitPrRuntimeRefresh({
   let replacingDiagnostic = false;
   try {
     const prior = await latestClaim();
+    if (prior?.generation >= claimGenerationLimit) {
+      core.info('Runtime refresh claim inventory is full; no dispatch.');
+      return 'claim-held';
+    }
     let jobDeadline;
     let receiver;
     if (prior) {

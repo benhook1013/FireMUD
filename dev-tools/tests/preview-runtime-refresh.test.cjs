@@ -1486,10 +1486,51 @@ function expiredPublicationFixture(previewOnly = false) {
   return {...f, artifact, publisher, publicationRuns, receiver, attempt, fixed, marker};
 }
 
+test('admission permits generation 300 and holds a full claim inventory', async () => {
+  const f = admissionFixture();
+  const receiver = f.makeRun({status: 'completed', conclusion: 'failure',
+    created_at: new Date(f.state.now - 2000).toISOString()});
+  f.runs.push(receiver);
+  proveFixtureDispatchBase(f, receiver);
+  const [original] = f.claimTags.values();
+  for (let generation = 2; generation <= 299; generation++) {
+    const sha = generation.toString(16).padStart(40, '0');
+    const tag = original.tag.replace(/g1$/, `g${generation}`);
+    const message = JSON.stringify({...JSON.parse(original.message), generation: String(generation)}) + '\n';
+    f.claimTags.set(sha, {...original, sha, tag, message});
+    const ref = `refs/tags/${tag}`;
+    f.claimRefs.set(ref, {ref, object: {type: 'tag', sha}});
+  }
+  const [{steps: [marker]}] = f.receiverJobs.get(`${receiver.id}:1`);
+  const priorSha = (299).toString(16).padStart(40, '0');
+  marker.name = `Runtime refresh claim generation 299 attempt 1 tag ${priorSha}`;
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['300']);
+  const successor = f.runs.at(-1);
+  Object.assign(successor, {status: 'completed', conclusion: 'failure'});
+  const successorSha = [...f.claimTags.keys()].at(-1);
+  f.receiverJobs.set(`${successor.id}:1`, [{id: 2, run_id: successor.id, run_attempt: 1, head_sha: successor.head_sha,
+    name: 'Derive Runtime Image Metadata', status: 'completed', steps: [{
+      name: `Runtime refresh claim generation 300 attempt 1 tag ${successorSha}`,
+      status: 'completed', conclusion: 'success',
+    }]}]);
+  assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
+  assert.ok(f.messages.includes('Runtime refresh claim inventory is full; no dispatch.'));
+  assert.equal(f.claimTags.size, 300);
+  assert.equal(f.claimRefs.size, 300);
+  assert.equal(f.sent.length, 1);
+});
+
 test('exact retained expired upload and publisher refusal admit one replacement', async t => {
   for (const previewOnly of [false, true]) {
     await t.test(previewOnly ? 'preview-only' : 'ordinary', async () => {
       const f = expiredPublicationFixture(previewOnly);
+      if (previewOnly) {
+        f.artifact.created_at = new Date(Date.parse(f.artifact.created_at) + 330 * 60_000)
+          .toISOString().replace(/Z$/, '+05:30');
+        f.publisher.created_at = new Date(Date.parse(f.publisher.created_at) - 240 * 60_000)
+          .toISOString().replace(/Z$/, '-04:00');
+      }
       assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
       assert.equal(f.claimRefs.size, 2);
       assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['2']);
@@ -1597,6 +1638,11 @@ test('a diagnostic without affirmative skipped-upload evidence cannot be replace
 test('a successful producer stays held when expiry or the pre-write publisher outcome is uncertain', async t => {
   for (const [name, change] of Object.entries({
     'available archive': f => {f.artifact.expired = false;},
+    'invalid offset calendar day': f => {f.artifact.created_at = '2026-02-30T00:00:00+05:30';},
+    'invalid offset minutes': f => {f.artifact.created_at = f.artifact.created_at.replace(/Z$/, '+05:60');},
+    'offset artifact outside upload window': f => {
+      f.artifact.created_at = f.artifact.created_at.replace(/Z$/, '+00:01');
+    },
     'different source attempt': f => {f.attempt.run_attempt = 1;},
     'wrong artifact identifier': f => {f.marker.name = f.marker.name.replace('artifact-9001', 'artifact-9002');},
     'possibly partial publication': f => {

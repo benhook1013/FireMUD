@@ -205,12 +205,13 @@ jobs:
           record_obsolete_retry() {
             if [[ -n "$PROOF_RETRY_NONCE" &&
               ( "$PLANNED_IMAGE_TAG" == "$PLANNED_BASE_SHA" || "$PLANNED_IMAGE_TAG" == "pr-merge-$PLANNED_MERGE_SHA" ) ]] &&
-              jq -es --arg pr "$PR_NUMBER" '
-                length == 1 and (.[0] | .state == "open" and (.number | type == "number" and tostring == $pr))
+              jq -es --arg pr "$PR_NUMBER" --arg repo "$GITHUB_REPOSITORY" --arg state "$1" '
+                length == 1 and (.[0] | .state == $state and (.number | type == "number" and tostring == $pr)
+                  and .head.repo.full_name == $repo and .base.repo.full_name == $repo)
               ' <<<"$PULL_REQUEST_JSON" >/dev/null &&
-              jq -es --arg ref "refs/heads/$CURRENT_BASE_REF" '
+              { [[ "$1" == closed ]] || jq -es --arg ref "refs/heads/$CURRENT_BASE_REF" '
                 length == 1 and .[0].ref == $ref
-              ' <<<"$CURRENT_BASE_REF_JSON" >/dev/null; then
+              ' <<<"$CURRENT_BASE_REF_JSON" >/dev/null; }; then
               printf 'obsolete_retry_nonce=%s\n' "$PROOF_RETRY_NONCE" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -230,6 +231,11 @@ jobs:
             if [[ "$(jq -r '.head.repo.full_name // empty' <<<"$PULL_REQUEST_JSON")" != "$GITHUB_REPOSITORY" ]] ||
               [[ "$(jq -r '.base.repo.full_name // empty' <<<"$PULL_REQUEST_JSON")" != "$GITHUB_REPOSITORY" ]]; then
               echo "::error title=Untrusted preview pull request::Preview operations require a pull request from this repository." >&2
+              exit 1
+            fi
+            if [[ -n "$PROOF_RETRY_NONCE" ]] && jq -e '.state == "closed"' <<<"$PULL_REQUEST_JSON" >/dev/null; then
+              record_obsolete_retry closed
+              echo "::error title=Unverifiable closed preview retry::Unable to verify the exact closed pull request or retry identity." >&2
               exit 1
             fi
             if ! CURRENT_HEAD_SHA="$(jq -er '.head.sha | select(type == "string")' <<<"$PULL_REQUEST_JSON")" ||
@@ -253,13 +259,13 @@ jobs:
               exit 1
             fi
             if [[ "${HEAD_SHA,,}" != "$CURRENT_HEAD_SHA" ]]; then
-              record_obsolete_retry
+              record_obsolete_retry open
               echo "::error title=Stale preview head SHA::Supplied head SHA does not equal the current pull request head." >&2
               exit 1
             fi
             if [[ -n "$PROOF_RETRY_NONCE" &&
               ( "$PLANNED_BASE_REF" != "$CURRENT_BASE_REF" || "$PLANNED_BASE_SHA" != "$CURRENT_BASE_SHA" ) ]]; then
-              record_obsolete_retry
+              record_obsolete_retry open
             fi
             if [[ "$ACTION" == deploy && "$EVENT_NAME" == pull_request && "${EVENT_BASE_SHA,,}" != "$CURRENT_BASE_SHA" ]]; then
               BASE_REFRESH_REQUIRED=true
@@ -328,7 +334,7 @@ jobs:
             { [[ "$PLANNED_BASE_REF" != "$CURRENT_BASE_REF" ]] ||
               [[ "$PLANNED_BASE_SHA" != "$BASE_SHA" ]] ||
               [[ -n "$PLANNED_MERGE_SHA" && "$PLANNED_MERGE_SHA" != "$MERGE_SHA" ]]; }; then
-            record_obsolete_retry
+            record_obsolete_retry open
             echo "::error title=Stale preview dispatch tuple::The live pull request no longer matches the reconciler's requested base tuple." >&2
             exit 1
           fi

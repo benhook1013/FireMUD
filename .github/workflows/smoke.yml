@@ -1343,7 +1343,7 @@ jobs:
                 if (replacementIdentity?.obsolete) return;
                 if (replacementIdentity) {
                   const replacementKey = identityKey(replacementIdentity);
-                  if (cancelledWait.identity !== replacementKey) {
+                  if (cancelledWait.identity !== null && cancelledWait.identity !== replacementKey) {
                     cancelledWait.observedAt = Date.now();
                   }
                   cancelledWait.identity = replacementKey;

@@ -823,7 +823,8 @@ if [[ "$1" == api && "$resource" == 'repos/example/FireMUD/actions/runs/5255' ]]
   if [[ "${FAKE_CONSUMER_RERUN_DURING_FINAL_SOURCE_READ:-false}" == true && -e "$FAKE_FINAL_CONSUMER_READ_MARKER" ]]; then
     : >"$FAKE_CONSUMER_RERAN_MARKER"
   fi
-  if [[ "${FAKE_SOURCE_RERUN_DURING_FINAL_CONSUMER_READ:-false}" == true && -e "$FAKE_FINAL_CONSUMER_READ_MARKER" ]]; then
+  if [[ "${FAKE_SOURCE_RERUN_VISIBLE_ON_SOURCE_RECHECK:-false}" == true && -e "$FAKE_FINAL_CONSUMER_READ_MARKER" ]]; then
+    : >"$FAKE_SOURCE_RERAN_MARKER"
     jq -c '.run_attempt = 2 | .status = "in_progress" | .conclusion = null' <<<"$FAKE_PREVIEW_DISPATCH_LATEST_JSON"
   else
     printf '%s' "${FAKE_PREVIEW_DISPATCH_LATEST_JSON:-null}"
@@ -1397,6 +1398,7 @@ export FAKE_RETRY_HOLDER_READ_MARKER="$TEMP_DIR/retry-holder-read"
 export FAKE_RETRY_POST_ACK_GET_MARKER="$TEMP_DIR/retry-post-ack-get"
 export FAKE_FINAL_CONSUMER_READ_MARKER="$TEMP_DIR/final-consumer-read"
 export FAKE_CONSUMER_RERAN_MARKER="$TEMP_DIR/consumer-reran"
+export FAKE_SOURCE_RERAN_MARKER="$TEMP_DIR/source-reran"
 export FAKE_TRUSTED_CONSUMER_COMPLETED_MARKER="$TEMP_DIR/trusted-consumer-completed.marker"
 export FAKE_COMMENT_TARGET_LOG="$TEMP_DIR/comment-target.log"
 export FAKE_PREVIOUS_COMMENT_ID_LOG="$TEMP_DIR/previous-comment-id.log"
@@ -1435,7 +1437,8 @@ adversarial_labels_base64="$(printf '%s' '[{"name":"custom:label"},{"name":"quot
 invalid_json_labels_base64="$(printf '%s' '{invalid-json' | base64 | tr -d '\n')"
 
 reset_case() {
-  rm -f "$FAKE_RETRY_HOLDER_READ_MARKER" "$FAKE_FINAL_CONSUMER_READ_MARKER" "$FAKE_RETRY_POST_ACK_GET_MARKER" "$FAKE_CONSUMER_RERAN_MARKER"
+  rm -f "$FAKE_RETRY_HOLDER_READ_MARKER" "$FAKE_FINAL_CONSUMER_READ_MARKER" "$FAKE_RETRY_POST_ACK_GET_MARKER" \
+    "$FAKE_CONSUMER_RERAN_MARKER" "$FAKE_SOURCE_RERAN_MARKER"
   rm -f "$FAKE_DELETE_LOG" "$FAKE_DELETE_TIMEOUT_LOG" "$FAKE_PUBLISH_LOG" "$FAKE_PUBLISHED_STATE" "$FAKE_PUBLISH_CALLS" "$FAKE_SOURCE_BINDING_CALLS" "$FAKE_COMMENT_METHOD_LOG" "$FAKE_COMMENT_TARGET_LOG" "$FAKE_PREVIOUS_COMMENT_ID_LOG" "$FAKE_ANNOTATE_LOG" "$FAKE_ANNOTATE_FAILURE_MARKER" "$FAKE_DISPATCH_LOG" "$FAKE_RETRY_PATCH_LOG" "$FAKE_RETRY_HOLDER" "$FAKE_TRUSTED_CONSUMER_COMPLETED_MARKER" "$FAKE_SLEEP_LOG" "$FAKE_NAMESPACE_LIST_CALLS" "$FAKE_RECENT_HANDOFF_LOOKUP_LOG" "$FAKE_TARGET_CALLS" "$FAKE_TARGET_METADATA_CALLS" "$FAKE_PR_101_CALLS" "$FAKE_PRUNE_QUERY_LOG" "$FAKE_PRIORITY_QUERY_LOG" "$FAKE_NAMESPACE_JSON_CALLS" "$FAKE_RECONCILER_RESOLUTION_LOG" "$FAKE_NAMESPACE_SNAPSHOT_LOG" "$FAKE_NAMESPACE_SNAPSHOT_CALLS" "$FAKE_RUNTIME_KUBECTL_LOG" "$FAKE_RUNTIME_DELETE_UID_LOG" "$FAKE_RUNTIME_NAMESPACE_DELETED_MARKER" "$FAKE_RUNTIME_WAIT_MARKER" "$FAKE_HELM_LOG" "$FAKE_IDENTITY_LOG" "$FAKE_IDENTITY_LIST_KUBECONFIG_LOG" "$FAKE_IDENTITY_REQUEST_LOG" "$FAKE_IDENTITY_WAIT_LOG" "$FAKE_OPERATION_SEQUENCE" "$TEMP_DIR/output"
   export GITHUB_OUTPUT="$TEMP_DIR/output"
   export FAKE_TARGET_PRIORITY=true
@@ -2202,9 +2205,10 @@ run_proof_retry_contract() (
     FAKE_PREVIEW_DISPATCH_LATEST_JSON="$source_latest" FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$source_inventory" \
     FAKE_TRUSTED_CONSUMER_LATEST_JSON="$consumer" FAKE_TRUSTED_CONSUMER_JOBS_JSON="$consumer_jobs" \
     FAKE_RETRY_TERMINAL_CONSUMER="$(jq -c '[{total_count:1,workflow_runs:[.]}]' <<<"$consumer")" \
-    FAKE_RETRY_RENDER_RECEIPT="$receipt" FAKE_SOURCE_RERUN_DURING_FINAL_CONSUMER_READ=true \
+    FAKE_RETRY_RENDER_RECEIPT="$receipt" FAKE_SOURCE_RERUN_VISIBLE_ON_SOURCE_RECHECK=true \
     fixture_reconcile >"$case_output" 2>&1
   test -e "$FAKE_FINAL_CONSUMER_READ_MARKER"
+  test -e "$FAKE_SOURCE_RERAN_MARKER"
   grep -Fq 'send-start for aligned PR #901 remains charged' "$case_output"
   test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
   test ! -e "$FAKE_RETRY_PATCH_LOG"
@@ -2841,6 +2845,42 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
     else
       test "$status" -eq 1
       test ! -s "$TEMP_DIR/render.output"
+    fi
+  done
+)
+
+derive_step="$TEMP_DIR/derive-step.sh"
+extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" "Derive preview identifiers" "$derive_step"
+(
+  reset_case
+  base=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  merge=cccccccccccccccccccccccccccccccccccccccc
+  nonce=01234567-0123-4123-8123-0123456789ab
+  for plan_case in closed wrong-repository unavailable-pr invalid-image; do
+    repository="$GITHUB_REPOSITORY"
+    query_fail=false
+    image="$base"
+    case "$plan_case" in
+      wrong-repository) repository=example/other ;;
+      unavailable-pr) query_fail=true ;;
+      invalid-image) image=another-image ;;
+    esac
+    : >"$TEMP_DIR/derive.output"
+    status=0
+    EVENT_NAME=repository_dispatch EVENT_ACTION=preview-deploy CLIENT_ACTION=deploy \
+      GITHUB_REF=refs/heads/develop DEFAULT_BRANCH=develop CLIENT_PR_NUMBER=900 CLIENT_HEAD_SHA="$head" CLIENT_BASE_REF=develop CLIENT_BASE_SHA="$base" \
+      CLIENT_MERGE_SHA="$merge" CLIENT_IMAGE_TAG="$image" CLIENT_PREVIEW_DOMAIN=preview.firedevops.net \
+      CLIENT_PROOF_RETRY_NAMESPACE_UID=uid-pr-900 CLIENT_PROOF_RETRY_NONCE="$nonce" \
+      FAKE_TARGET_STATE=closed FAKE_TARGET_REPOSITORY="$repository" FAKE_TARGET_RAW_QUERY_FAIL="$query_fail" \
+      FAKE_PRUNE_BASE_REF_STATUS=404 GITHUB_OUTPUT="$TEMP_DIR/derive.output" \
+      bash "$derive_step" >"$TEMP_DIR/derive.log" 2>&1 || status=$?
+    if [[ "$plan_case" == closed ]]; then
+      if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/derive.log" >&2; exit 1; fi
+      test "$(<"$TEMP_DIR/derive.output")" = "obsolete_retry_nonce=$nonce"
+    else
+      test "$status" -ne 0
+      test ! -s "$TEMP_DIR/derive.output"
     fi
   done
 )

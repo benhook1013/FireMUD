@@ -339,8 +339,9 @@ PY_RECEIPT
       publisher="$(jq -c '.event="repository_dispatch" | .display_title="Publish PR Runtime Images source-run-101"' <<<"$publisher")"
     fi
     if [[ "$GH_FIXTURE" == publisher_bound_* ]]; then
-      if [[ "$GH_FIXTURE" == publisher_bound_historic_failure ]]; then
+      if [[ "$GH_FIXTURE" == publisher_bound_historic_* ]]; then
         historical_publisher="$(jq -c '.id=105' <<<"$publisher")"
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_failure ]]; then recorded_attempt=1; fi
       fi
       case "$GH_FIXTURE" in
         publisher_bound_explicit_*) publisher="$(jq -c '.event="repository_dispatch" | .display_title="Publish PR Runtime Images"' <<<"$publisher")" ;;
@@ -351,7 +352,7 @@ PY_RECEIPT
       publisher="$(jq -c --arg run "$title_run" --arg attempt "$title_attempt" '
         .display_title += (" source-run-" + $run + " attempt-" + $attempt)
       ' <<<"$publisher")"
-      [[ "$GH_FIXTURE" != *failure && "$GH_FIXTURE" != *_late_failed ]] || publisher="$(jq -c '.conclusion="failure"' <<<"$publisher")"
+      [[ "$GH_FIXTURE" != *failure && "$GH_FIXTURE" != *_late_failed && "$GH_FIXTURE" != publisher_bound_historic_* ]] || publisher="$(jq -c '.conclusion="failure"' <<<"$publisher")"
     fi
     if [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
       older_peer="$(jq -c '.id=105' <<<"$source")"
@@ -476,10 +477,27 @@ PY_RECEIPT
           '{total_count:1,artifacts:[{name:$name,id:(300+$attempt),expired:$expired,workflow_run:{id:101},digest:("sha256:"+("8"*64))}]}'
         ;;
       *actions/runs/105/artifacts?*)
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_* ]]; then
+          receipt_sha="$(receipt_zip 105 | sha256sum | cut -d' ' -f1)"
+          jq -cn --arg dig "sha256:$receipt_sha" \
+            '{total_count:1,artifacts:[{name:"pr-runtime-publication-105-attempt-2",id:495,expired:false,workflow_run:{id:105},digest:$dig}]}'
+          exit
+        fi
         printf '%s' '{"total_count":0,"artifacts":[]}'
         ;;
+      *actions/runs/105/attempts/2/jobs?per_page=100)
+        printf '%s' '{"total_count":1,"jobs":[{"run_id":105,"run_attempt":2,"name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"success","steps":[{"name":"Publish fixed PR image tags","status":"completed","conclusion":"success"}]}]}'
+        ;;
+      *actions/artifacts/495/zip)
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_transient && ! -e "$GH_FIXTURE_STATE.download" ]]; then
+          : >"$GH_FIXTURE_STATE.download"
+          echo 'gh: HTTP 503 Service Unavailable' >&2
+          exit 1
+        fi
+        receipt_zip 105
+        ;;
       *actions/runs/105)
-        if [[ "$GH_FIXTURE" == publisher_bound_historic_failure ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_* ]]; then
           printf '%s' "$historical_publisher"
           exit
         fi
@@ -595,7 +613,10 @@ PY_RECEIPT
         '
         ;;
       *actions/workflows/publish-pr-runtime-images.yml/runs?*event=workflow_run*)
-        if [[ "$GH_FIXTURE" == publisher_bound_historic_failure ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_late && ! -e "$GH_FIXTURE_STATE.initial" ]]; then
+          : >"$GH_FIXTURE_STATE.initial"
+          printf '[{"total_count":1,"workflow_runs":[%s]}]' "$publisher"
+        elif [[ "$GH_FIXTURE" == publisher_bound_historic_* ]]; then
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$historical_publisher" "$publisher"
         elif [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* || "$GH_FIXTURE" == publisher_bound_late_source_* ]]; then
           if [[ -e "$GH_FIXTURE_STATE.initial" ]]; then
@@ -1047,6 +1068,15 @@ for publisher_fixture in publisher_bound_native_failure publisher_bound_historic
   test "$publisher_status" -eq 1
   grep -Fxq "Trusted PR image publisher 102 completed with failure for pr-merge-${merge_sha}." <<<"$publisher_output"
   if grep -Fq 'Timed out waiting' <<<"$publisher_output"; then exit 1; fi
+done
+
+# An independently verified historical-title receipt can still prove the current attempt.
+for publisher_fixture in publisher_bound_historic_late publisher_bound_historic_transient; do
+  GH_FIXTURE="$publisher_fixture" GH_FIXTURE_STATE="$TEMP_DIR/$publisher_fixture" \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=15 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+    timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/$publisher_fixture.out" 2>&1
+  grep -Fq 'Trusted PR image publisher 105 succeeded' "$TEMP_DIR/$publisher_fixture.out"
 done
 
 # A producer queued during the last publisher inventory read keeps both failure

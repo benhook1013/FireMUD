@@ -344,10 +344,23 @@ jobs:
               printf '%s=%s\n' "$output_key" "$SOURCE_RETRY_NONCE" >> "$GITHUB_OUTPUT"
             fi
           }
-          if [[ -n "${SOURCE_RETRY_NONCE:-}" && "$ARTIFACT_KIND" == render &&
-            "$current_head_sha" != "$EXPECTED_HEAD_SHA" ]]; then
-            record_retry_rejection stale_head_retry_nonce
-            emit_no_action "Ignoring stale lifecycle event for an earlier PR head."
+          if [[ -n "${SOURCE_RETRY_NONCE:-}" && "$ARTIFACT_KIND" == render ]]; then
+            jq -es --arg pr "$PR_NUMBER" --arg repo "$GITHUB_REPOSITORY" '
+              length == 1 and (.[0] | (.number | type == "number" and tostring == $pr)
+                and .head.repo.full_name == $repo and .base.repo.full_name == $repo)
+            ' <<<"$pull_request_json" >/dev/null ||
+              emit_no_action "Ignoring retry render because the current PR identity is unavailable."
+            if [[ "$state" == closed ]]; then
+              record_retry_rejection stale_comparison_retry_nonce
+              emit_no_action "Source render completed after PR closure; no preview activation is required."
+            fi
+            if [[ "$state" != open ]]; then
+              emit_no_action "Ignoring retry render because the current PR state is unavailable."
+            fi
+            if [[ "$current_head_sha" != "$EXPECTED_HEAD_SHA" ]]; then
+              record_retry_rejection stale_head_retry_nonce
+              emit_no_action "Ignoring stale lifecycle event for an earlier PR head."
+            fi
           fi
           if [[ "$EVENT_NAME" == workflow_run && "$ARTIFACT_KIND" == render ]]; then
             if ! ARTIFACT_BASE_SHA="$(normalize_sha "$ARTIFACT_BASE_SHA")"; then
@@ -368,8 +381,6 @@ jobs:
               emit_no_action "Ignoring lifecycle event with an invalid current base branch ref SHA."
             fi
             if [[ -n "${SOURCE_RETRY_NONCE:-}" && "$ARTIFACT_KIND" == render ]]; then
-              jq -e --argjson pr "$PR_NUMBER" '.number == $pr' <<<"$pull_request_json" >/dev/null ||
-                emit_no_action "Ignoring retry render because the current PR identity is unavailable."
               jq -e --arg ref "refs/heads/$base_ref" '.ref == $ref' <<<"$current_base_ref_json" >/dev/null ||
                 emit_no_action "Ignoring retry render because the current base branch ref identity is unavailable."
               # A verified live base change can reject this exact receipt while

@@ -1780,9 +1780,22 @@ assert 'case "$exposure_mode" in' in target_script
 assert 'private|public) ;;' in target_script
 assert 'Private bridge proof requires hosted-controller identity.' in target_script
 assert '"${{ steps.certificate-identity.outputs.mode }}"' in target_script
-validation_start = target_script.index('python3 ./dev-tools/hosted/preview/validate-preview-artifact.py')
-validation_end = target_script.index('proof_retry_namespace_uid=', validation_start)
-assert '"$SOURCE_RUN_ATTEMPT"' in target_script[validation_start:validation_end]
+validator_invocations = [
+    line.strip()
+    for line in re.sub(r"[ \t]*\\\n[ \t]*", " ", target_script).splitlines()
+    if line.strip().startswith(
+        'python3 ./dev-tools/hosted/preview/validate-preview-artifact.py "$ARTIFACT_DIRECTORY/preview-metadata.json" '
+    )
+]
+assert validator_invocations == [
+    'python3 ./dev-tools/hosted/preview/validate-preview-artifact.py '
+    '"$ARTIFACT_DIRECTORY/preview-metadata.json" '
+    '"$ARTIFACT_DIRECTORY/preview-rendered-sanitized.yaml" '
+    '"$GITHUB_REPOSITORY" "$SOURCE_RUN_ID" "$PR_NUMBER" "$base_sha" '
+    '"$current_head_sha" "$merge_sha" "$effective_image_tag" '
+    '"pr-${PR_NUMBER}.preview.firedevops.net" '
+    '"${{ steps.certificate-identity.outputs.mode }}" "$SOURCE_RUN_ATTEMPT"'
+], validator_invocations
 assert target_script.count('download_source_artifact "$ARTIFACT_ID" "$ARTIFACT_KIND"') == 1
 assert target_script.count('metadata_event="$(jq -r') == 1
 workflow_run_start = target_script.index('if [[ "$EVENT_NAME" == workflow_run ]]; then')
@@ -6887,9 +6900,13 @@ case "$resource" in
       --argjson labels "${TEST_PR_LABELS_JSON:-[]}" \
       --argjson changed_files "$changed_file_count" \
       --argjson number "${TEST_PR_NUMBER:-900}" \
-      '{number:$number,state:$state,changed_files:$changed_files,head:{sha:$head,repo:{full_name:$repository}},base:{ref:$base_ref,sha:$base_sha,repo:{full_name:"example/FireMUD"}},merge_commit_sha:$merge,mergeable:$mergeable,mergeable_state:$mergeable_state,labels:$labels,user:{login:"human"}}'
+      '{number:$number,state:$state,changed_files:$changed_files,head:{sha:$head,repo:{full_name:$repository}},base:{ref:$base_ref,sha:$base_sha,repo:{full_name:"example/FireMUD"}},merge_commit_sha:(if $merge == "null" then null else $merge end),mergeable:$mergeable,mergeable_state:$mergeable_state,labels:$labels,user:{login:"human"}}'
     ;;
   repos/example/FireMUD/git/ref/heads/*)
+    if [[ "${TEST_PR_BASE_REF_UNAVAILABLE:-false}" == true ]]; then
+      printf '%s\n' "$*" >>"${SOURCE_GH_LOG:?}"
+      exit 1
+    fi
     jq -cn --arg ref "refs/heads/${resource#repos/example/FireMUD/git/ref/heads/}" '
       {ref:$ref,object:{sha:("b" * 40)}}'
     ;;
@@ -7288,6 +7305,38 @@ FAKE_FIXTURE_WORKFLOW_RUN_JSON="$retry_source_run_json" FAKE_METADATA_EVENT=repo
   run_deploy_target_fixture retry-stale-head 0 'Ignoring stale lifecycle event for an earlier PR head.'
 grep -Fxq 'action=none' "$TEMP_DIR/deploy-target-retry-stale-head.output"
 grep -Fxq "stale_head_retry_nonce=${retry_nonce}" "$TEMP_DIR/deploy-target-retry-stale-head.output"
+
+for closed_retry_case in exact wrong-number missing-number superseded; do
+  closed_retry_number=900
+  closed_retry_source=''
+  closed_retry_message='Source render completed after PR closure; no preview activation is required.'
+  closed_retry_output=$'action=none\nretire_identity=false\ncleanup_state=none'
+  case "$closed_retry_case" in
+    exact)
+      closed_retry_output="stale_comparison_retry_nonce=$retry_nonce"$'\n'"$closed_retry_output"
+      ;;
+    wrong-number|missing-number)
+      closed_retry_number=901
+      [[ "$closed_retry_case" != missing-number ]] || closed_retry_number=null
+      closed_retry_message='Ignoring retry render because the current PR identity is unavailable.'
+      ;;
+    superseded)
+      closed_retry_source="$(jq -c '.run_attempt = 2' <<<"$retry_source_run_json")"
+      ;;
+  esac
+  TEST_PR_STATE=closed TEST_PR_NUMBER="$closed_retry_number" TEST_PR_BASE_REF=main \
+    TEST_PR_BASE_REF_UNAVAILABLE=true TEST_PR_MERGE_SHA=null TEST_PR_MERGEABLE=null \
+    FAKE_FIXTURE_WORKFLOW_RUN_JSON="$retry_source_run_json" \
+    FAKE_FIXTURE_REFRESHED_WORKFLOW_RUN_JSON="$closed_retry_source" \
+    FAKE_METADATA_EVENT=repository_dispatch FAKE_METADATA_ACTION=deploy FAKE_METADATA_RETRY_NONCE="$retry_nonce" \
+    run_deploy_target_fixture "retry-closed-$closed_retry_case" 0 "$closed_retry_message"
+  closed_retry_result="$TEMP_DIR/deploy-target-retry-closed-$closed_retry_case"
+  test "$(cat "$closed_retry_result.output")" = "$closed_retry_output"
+  if grep -Fq '/git/ref/heads/main' "$closed_retry_result.gh.log"; then
+    echo "closed retry unexpectedly queried the live main ref: $closed_retry_case" >&2
+    exit 1
+  fi
+done
 
 for retry_eligibility_case in priority removed malformed superseded; do
   case "$retry_eligibility_case" in

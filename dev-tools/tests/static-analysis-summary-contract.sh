@@ -548,7 +548,7 @@ async function assertProducerSelectionRace() {
     jobRequests.length = 0;
   }
 }
-async function assertSharedJobInventoryBudget(confirmPassingSummary = false) {
+async function assertSharedJobInventoryBudget(metadataCount = null) {
   const assert = require("node:assert/strict");
   const savedPaginate = github.paginate;
   const savedRequest = github.request;
@@ -567,10 +567,10 @@ async function assertSharedJobInventoryBudget(confirmPassingSummary = false) {
     const rows = await savedPaginate(method, input);
     if (method !== codeqlListWorkflowRuns) return rows;
     const codeql = input.workflow_id === "codeql.yml";
-    if (codeql && !confirmPassingSummary) return rows.filter(row => row.id === 200);
+    if (codeql && metadataCount === null) return rows.filter(row => row.id === 200);
     const substantive = rows.find(row => row.id === (codeql ? 100 : 300));
     assert(substantive);
-    const laterMetadata = Array.from({length: confirmPassingSummary ? (codeql ? 11 : 0) : 30}, (_, offset) => ({
+    const laterMetadata = Array.from({length: metadataCount === null ? 30 : (codeql ? metadataCount : 0)}, (_, offset) => ({
       ...substantive, id: (codeql ? 9000 : 8000) + offset, created_at: "2026-09-25T00:00:00Z",
       status: "completed", conclusion: "skipped",
     }));
@@ -587,11 +587,13 @@ async function assertSharedJobInventoryBudget(confirmPassingSummary = false) {
   };
   try {
     await run(github, context, core);
-    assert.equal(jobRequests.length - initialRealInventories, confirmPassingSummary ? 4 : 1);
-    assert.equal(syntheticInventories, confirmPassingSummary ? 11 : 23, "both selections share the callback budget");
+    const exhaustedOnConfirmation = metadataCount === 21;
+    const expectedRealInventories = metadataCount === null ? 1 : exhaustedOnConfirmation ? 3 : 4;
+    assert.equal(jobRequests.length - initialRealInventories, expectedRealInventories);
+    assert.equal(syntheticInventories, metadataCount ?? 23, "both selections share the callback budget");
     const published = calls.updated.slice(start);
     assert.equal(published.length, 1);
-    if (confirmPassingSummary) {
+    if (metadataCount !== null && !exhaustedOnConfirmation) {
       assert(published[0].body.includes("Static analysis checks passed"));
     } else {
       assert(published[0].body.includes("License gate: `unavailable`"));
@@ -1071,7 +1073,9 @@ run(github, context, core).then(async () => {
   await assertAttemptEvidencePinnedWhenLiveHeadAdvances();
   await assertProducerSelectionRace();
   await assertSharedJobInventoryBudget();
-  await assertSharedJobInventoryBudget(true);
+  await assertSharedJobInventoryBudget(11);
+  await assertSharedJobInventoryBudget(20);
+  await assertSharedJobInventoryBudget(21);
   await assertFinalProducerRead();
   await assertLicenseSetupFailureClassification();
   await assertCodeqlSetupFailureClassification();
