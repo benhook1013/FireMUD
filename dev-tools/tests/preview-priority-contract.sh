@@ -847,6 +847,7 @@ if [[ "$1" == api && "$resource" =~ ^repos/example/FireMUD/actions/runs/(525[6-9
   exit 0
 fi
 if [[ "$1" == api && "$resource" =~ ^repos/example/FireMUD/actions/runs/(525[6-9])$ ]]; then
+  [[ "${FAKE_TRUSTED_CONSUMER_LATEST_FAIL:-false}" != true ]] || exit 1
   run_id="${BASH_REMATCH[1]}"
   latest_json="$(jq -c --argjson id "$run_id" '.id = $id' <<<"${FAKE_TRUSTED_CONSUMER_LATEST_JSON:-null}")"
   if [[ "$run_id" == 5256 ]] && jq -e '.status == "completed"' <<<"$latest_json" >/dev/null; then
@@ -1074,6 +1075,9 @@ case "$resource" in
     esac
     live_state="${FAKE_PR_901_STATE:-open}"
     live_priority="${FAKE_PR_901_PRIORITY:-true}"
+    if [[ -n "${FAKE_PR_901_PRIORITY_AFTER_HOLDER_READ:-}" && -e "$FAKE_RETRY_HOLDER_READ_MARKER" ]]; then
+      live_priority="$FAKE_PR_901_PRIORITY_AFTER_HOLDER_READ"
+    fi
     if [[ -n "${FAKE_PR_901_PRIORITY_AFTER_SETTLEMENT:-}" && -s "${FAKE_RETRY_PATCH_LOG:-}" ]]; then
       live_priority="$FAKE_PR_901_PRIORITY_AFTER_SETTLEMENT"
     fi
@@ -1878,6 +1882,22 @@ run_proof_retry_contract() (
   test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
   if grep -Fq 'proof_retry_nonce' "$FAKE_DISPATCH_LOG"; then exit 1; fi
   test ! -e "$FAKE_RETRY_PATCH_LOG"
+
+  for refreshed_priority in true false; do
+    reset_case
+    seed_staged_holder RESERVED
+    expected_predecessor="$(jq -c '.data["pr-901"] | fromjson | .predecessor' "$FAKE_RETRY_HOLDER")"
+    FAKE_FIXTURE_INITIAL_PRIORITY=true FAKE_PR_901_NAMESPACE_ABSENT=true FAKE_NAMESPACE_COUNT_SEQUENCE=2 \
+      FAKE_PR_901_PRIORITY_AFTER_HOLDER_READ="$refreshed_priority" fixture_reconcile >"$case_output" 2>&1
+    jq -e --argjson predecessor "$expected_predecessor"       '(.data["pr-901"] | fromjson) == $predecessor' "$FAKE_RETRY_HOLDER" >/dev/null
+    test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 1
+    if [[ "$refreshed_priority" == true ]]; then
+      test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+    else
+      grep -Fq 'preview capacity is still full after refresh' "$case_output"
+      test ! -e "$FAKE_DISPATCH_LOG"
+    fi
+  done
 
   reset_case
   seed_staged_holder RESERVED
@@ -5064,21 +5084,32 @@ FAKE_TRUSTED_CONSUMER_JOBS_JSON="$(jq -cn --arg tuple "$recent_consumer_tuple" '
 export FAKE_TRUSTED_CONSUMER_JOBS_JSON
 export FAKE_TRUSTED_CONSUMER_LATEST_JSON='{"id":5256,"run_attempt":1,"event":"workflow_run","workflow_id":357129350,"path":".github/workflows/hosted-identity-request.yml","name":"Trusted Hosted Identity Request","head_branch":"feature-preview","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","display_title":"PR preview 901","repository":{"full_name":"example/FireMUD"},"head_repository":{"full_name":"example/FireMUD"},"status":"queued"}'
 export FAKE_RECENT_TRUSTED_CONSUMER_RUNS_JSON='{"total_count":1,"workflow_runs":[{"id":5256,"run_attempt":1,"event":"workflow_run","workflow_id":357129350,"path":".github/workflows/hosted-identity-request.yml","name":"Trusted Hosted Identity Request","head_branch":"feature-preview","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","display_title":"PR preview 901","repository":{"full_name":"example/FireMUD"},"head_repository":{"full_name":"example/FireMUD"},"status":"queued"}]}'
-reconciler_handoff_race_output="$TEMP_DIR/reconciler-handoff-race.out"
-(
-  cd "$ROOT_DIR"
-  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
-    FAKE_PR_901_HEAD=head-901 \
-    FAKE_PR_901_REQUESTED_HEAD=head-901 \
-    FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[]}]' \
-    PREVIEW_MAX_ACTIVE=2 \
-    bash "$RECONCILER_RUN"
-) > "$reconciler_handoff_race_output"
-grep -Fq 'trusted consumer run 5256' "$reconciler_handoff_race_output"
-test -s "$FAKE_RECENT_HANDOFF_LOOKUP_LOG"
-test ! -e "$FAKE_ANNOTATE_LOG"
-test ! -e "$FAKE_DISPATCH_LOG"
+for consumer_read_failure in false true; do
+  reconciler_handoff_race_output="$TEMP_DIR/reconciler-handoff-race-$consumer_read_failure.out"
+  status=0
+  (
+    cd "$ROOT_DIR"
+    FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+      FAKE_PR_901_HEAD=head-901 \
+      FAKE_PR_901_REQUESTED_HEAD=head-901 \
+      FAKE_PR_901_PROOF_COMPLETE=false \
+      FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[]}]' \
+      FAKE_TRUSTED_CONSUMER_LATEST_FAIL="$consumer_read_failure" \
+      PREVIEW_MAX_ACTIVE=2 \
+      bash "$RECONCILER_RUN"
+  ) > "$reconciler_handoff_race_output" 2>&1 || status=$?
+  if [[ "$consumer_read_failure" == true ]]; then
+    test "$status" -ne 0
+    grep -Fq 'Unable to read fresh trusted-consumer run 5256' "$reconciler_handoff_race_output"
+  else
+    test "$status" -eq 0
+    grep -Fq 'trusted consumer run 5256' "$reconciler_handoff_race_output"
+  fi
+  test -s "$FAKE_RECENT_HANDOFF_LOOKUP_LOG"
+  test ! -e "$FAKE_ANNOTATE_LOG"
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
+  test ! -e "$FAKE_DISPATCH_LOG"
+done
 
 reset_case
 recent_source_updated_at="$(date -u -d '20 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
@@ -5109,7 +5140,7 @@ reconciler_expired_source_output="$TEMP_DIR/reconciler-expired-source.out"
 grep -Fq 'Dispatching preview render for PR #901' "$reconciler_expired_source_output"
 test -s "$FAKE_DISPATCH_LOG"
 
-for observation_case in duplicate-rows lookup-overflow workflow-run-only consumer-manual-title consumer-source-branch consumer-default-path consumer-nondefault-path consumer-wrong-workflow-id consumer-wrong-tuple consumer-title-only consumer-stale-attempt consumer-finished consumer-finished-without-proof consumer-active-jobs-unavailable consumer-job-attempt-missing consumer-job-attempt-mismatch consumer-job-attempt-null consumer-steps-missing retry-consumer-exact retry-consumer-unverified retry-consumer-other-comparison; do
+for observation_case in duplicate-rows lookup-overflow workflow-run-only consumer-manual-title consumer-source-branch consumer-default-path consumer-nondefault-path consumer-wrong-workflow-id consumer-wrong-tuple consumer-title-only consumer-stale-attempt consumer-finished consumer-finished-without-proof consumer-active-jobs-unavailable consumer-active-run-unavailable consumer-job-attempt-missing consumer-job-attempt-mismatch consumer-job-attempt-null consumer-steps-missing retry-consumer-exact retry-consumer-unverified retry-consumer-other-comparison; do
 reset_case
 reconciler_active_status_advance_output="$TEMP_DIR/reconciler-active-status-advance-${observation_case}.out"
 consumer_run="$(jq -cn --arg observation "$observation_case" --arg head "$preview_head_sha" \
@@ -5144,6 +5175,7 @@ if [[ "$observation_case" == consumer-manual-title ]]; then
   printf '%s\n' '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"firemud-preview-proof-retries","namespace":"firemud-system","uid":"uid-holder","resourceVersion":"1"},"data":{"schemaVersion":"1"}}' >"$FAKE_RETRY_HOLDER"
   cp "$FAKE_RETRY_HOLDER" "$TEMP_DIR/active-manual-consumer-holder-before"
 fi
+status=0
 (
   cd "$ROOT_DIR"
   FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
@@ -5152,6 +5184,7 @@ fi
     FAKE_PR_901_NAMESPACE_ABSENT_ON_INITIAL="$namespace_absent_on_initial" \
     FAKE_PR_901_PROOF_COMPLETE="$proof_complete" \
     FAKE_PR_901_PROOF_COMPLETE_AFTER_CONSUMER_COMPLETION="$proof_after_consumer_completion" \
+    FAKE_TRUSTED_CONSUMER_LATEST_FAIL="$([[ "$observation_case" == consumer-active-run-unavailable ]] && echo true || echo false)" \
     FAKE_TRUSTED_CONSUMER_JOBS_FAIL="$([[ "$observation_case" == consumer-finished-without-proof || "$observation_case" == consumer-active-jobs-unavailable ]] && echo true || echo false)" \
     FAKE_TRUSTED_CONSUMER_JOBS_JSON="$(jq -cn \
       --arg observation "$observation_case" \
@@ -5182,7 +5215,12 @@ fi
           end)}]')" \
     PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
-) > "$reconciler_active_status_advance_output" 2>&1
+) > "$reconciler_active_status_advance_output" 2>&1 || status=$?
+if [[ "$observation_case" == consumer-active-jobs-unavailable || "$observation_case" == consumer-active-run-unavailable ]]; then
+  test "$status" -ne 0
+else
+  test "$status" -eq 0
+fi
 if [[ "$observation_case" == duplicate-rows || "$observation_case" == workflow-run-only ||
   "$observation_case" == consumer-source-branch || "$observation_case" == consumer-default-path ||
   "$observation_case" == consumer-job-attempt-missing || "$observation_case" == consumer-manual-title ||
@@ -5196,7 +5234,7 @@ if [[ "$observation_case" == duplicate-rows || "$observation_case" == workflow-r
   if [[ "$observation_case" == consumer-manual-title ]]; then
     cmp "$TEMP_DIR/active-manual-consumer-holder-before" "$FAKE_RETRY_HOLDER"
   fi
-elif [[ "$observation_case" == consumer-stale-attempt || "$observation_case" == lookup-overflow || "$observation_case" == consumer-active-jobs-unavailable || "$observation_case" == consumer-job-attempt-mismatch || "$observation_case" == consumer-job-attempt-null || "$observation_case" == consumer-steps-missing || "$observation_case" == retry-consumer-unverified ]]; then
+elif [[ "$observation_case" == consumer-stale-attempt || "$observation_case" == lookup-overflow || "$observation_case" == consumer-active-jobs-unavailable || "$observation_case" == consumer-active-run-unavailable || "$observation_case" == consumer-job-attempt-mismatch || "$observation_case" == consumer-job-attempt-null || "$observation_case" == consumer-steps-missing || "$observation_case" == retry-consumer-unverified ]]; then
   grep -Fqx \
     "Skipping proof retry for PR #901: active preview tuple lookup unavailable; retry budget unchanged." \
     "$reconciler_active_status_advance_output"

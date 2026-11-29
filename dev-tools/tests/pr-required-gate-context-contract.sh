@@ -450,7 +450,7 @@ def translate_actions(body, values):
         if token.lastgroup == "single":
             return repr(value[1:-1].replace("''", "'"))
         if token.lastgroup == "double":
-            return value
+            raise ValueError("Actions expression string literals must be single-quoted")
         if token.lastgroup == "context":
             return values[value]
         return translations[value]
@@ -477,6 +477,8 @@ def push_branch_matches(push_config, branch):
         raise ValueError("Unsupported push trigger shape")
     if "branches-ignore" in push_config:
         raise ValueError("Unsupported push branch exclusion syntax")
+    if "paths" in push_config or "paths-ignore" in push_config:
+        raise ValueError("Protected push triggers must not filter paths")
     branches = push_config.get("branches")
     if branches is None:
         return "tags" not in push_config and "tags-ignore" not in push_config
@@ -503,6 +505,8 @@ for unsupported_filter in (
     {"branches": ["feature/?"]}, {"branches": ["release/[0-9]"]},
     {"branches": ["m+ain", "develop"]},
     {"branches-ignore": ["main"]},
+    {"branches": ["main"], "paths": ["README.md"]},
+    {"branches": ["main"], "paths-ignore": ["**"]},
 ):
     try:
         push_branch_matches(unsupported_filter, "main")
@@ -546,7 +550,13 @@ def selector_equal(left, right):
     # to numbers. Object values compare only with values of the same kind.
     if type(left) is type(right):
         if isinstance(left, str):
-            return left.casefold() == right.casefold()
+            if left == right:
+                return True
+            # The harness also uses the known Unicode display name for Validation.
+            # Its em dash has no case variants.
+            if not left.replace("—", "").isascii() or not right.replace("—", "").isascii():
+                raise ValueError("Unsupported non-ASCII Actions string comparison")
+            return left.lower() == right.lower()
         if type(left) is int:
             return float(left) == float(right)
         return left == right
@@ -571,6 +581,15 @@ def selector_equal(left, right):
         raise ValueError("Unsupported concurrency comparison operand")
 
     return to_number(left) == to_number(right)
+
+
+assert selector_equal("DeVeLoP", "develop")
+try:
+    selector_equal("straße", "strasse")
+except ValueError:
+    pass
+else:
+    raise AssertionError("non-ASCII Actions equality must not use Python folding")
 
 
 def interpret_selector(node):
@@ -615,6 +634,13 @@ for expression, expected in (
     assert interpret_selector(ast.parse(expression, mode="eval").body) is expected
 
 assert not evaluate(SUBSTANTIVE + " && github.event.action != 'SYNCHRONIZE'", "synchronize", None)
+try:
+    evaluate('github.event.action == "synchronize"', "synchronize", None)
+except ValueError as error:
+    assert "single-quoted" in str(error)
+else:
+    raise AssertionError("double-quoted Actions literal was accepted")
+
 
 
 assert literal_format("metadata-{0}", 123) == "metadata-123"
@@ -1221,9 +1247,18 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       replacementSearchMinutes.push(elapsedMinutes);
       const replacement = {...cancelledSource(44), event: "repository_dispatch",
         status: "completed", conclusion: "success", created_at: "2026-09-01T00:08:00Z"};
-      if (selectionCase === "retarget-no-native-ref") {
+      if (["retarget-no-native-ref", "retarget-no-event-merge"].includes(selectionCase)) {
         const previous = {...replacement, id: 49, created_at: "2026-09-01T00:01:00Z"};
         yield {data: [previous, replacement]};
+        return;
+      }
+      if (selectionCase === "cancelled-failed-replacement-after-base-move") {
+        const movedTitle = title.replace(`base-${base}`, `base-${movedBase}`).replace(`merge-${merge}`, `merge-${movedMerge}`);
+        if (movedDuringLookup) yield {data: [{...replacement, display_title: movedTitle}]};
+        else {
+          movedDuringLookup = true;
+          yield {data: [{...replacement, id: 43, conclusion: "failure"}]};
+        }
         return;
       }
       if (selectionCase === "cancelled-base-moves-during-empty-lookup") {
@@ -1294,7 +1329,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const clock = { now: () => now, parse: Date.parse };
   const sleep = (callback, duration) => { now += duration; queueMicrotask(callback); };
   const event = selectionCase.startsWith("retarget-")
-    ? {...context, payload: {...context.payload, changes: {base: {ref: {from: "main"}}},
+    ? {...context, sha: selectionCase === "retarget-no-event-merge" ? null : context.sha,
+      payload: {...context.payload, changes: {base: {ref: {from: "main"}}},
       pull_request: {...context.payload.pull_request, updated_at: "2026-09-01T00:03:00Z"}}}
     : context;
   const modules = name => {
@@ -1316,10 +1352,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const retarget = await scenario("success", 0, "retarget-same-sha");
   assert.deepEqual(retarget.failures, [], "native producer must match the new base ref even when its commit stayed fixed");
   assert(retarget.latestRunsRead.includes(42) && !retarget.latestRunsRead.includes(43));
-  const missingAssociation = await scenario("success", 0, "retarget-no-native-ref");
-  assert.deepEqual(missingAssociation.failures, [], "exact trusted refresh may qualify after the retarget");
-  assert(missingAssociation.latestRunsRead.includes(44) && !missingAssociation.latestRunsRead.includes(42) &&
-    !missingAssociation.latestRunsRead.includes(49), "do not use a missing-ref native attempt or a refresh from before the retarget");
+  for (const kind of ["retarget-no-native-ref", "retarget-no-event-merge"]) {
+    const refresh = await scenario("success", 0, kind);
+    assert.deepEqual(refresh.failures, [], "exact trusted refresh may qualify after the retarget");
+    assert(refresh.latestRunsRead.includes(44) && !refresh.latestRunsRead.includes(42) &&
+      !refresh.latestRunsRead.includes(49), "do not use a missing-ref native attempt or a refresh from before the retarget");
+  }
   const midLookup = await scenario("cancelled", 0, "cancelled-base-moves-during-empty-lookup");
   assert.deepEqual(midLookup.failures, [], "a base change during the final empty search gets its own bounded window");
   assert(midLookup.latestRunsRead.includes(44));
@@ -1382,6 +1420,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert(visibleOnFirstComparison.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 1));
   assert.deepEqual(visibleOnFirstComparison.failures, [],
     "a replacement already visible when the first verified comparison is available still qualifies");
+  const retiredFailure = await scenario("cancelled", 0, "cancelled-failed-replacement-after-base-move");
+  assert.deepEqual(retiredFailure.failures, [],
+    "a failed replacement from the previous base must not fail the refreshed comparison");
+  assert(retiredFailure.latestRunsRead.includes(44));
   const movedCancellation = await scenario("cancelled", 0, "cancelled-live-tuple-moves");
   assert.equal(movedCancellation.failures.length, 1);
   assert.match(movedCancellation.failures[0], /cancelled/i);
@@ -4924,7 +4966,7 @@ async function verifyFinalPlayFence(conclusion, event, change) {
   const matching = {...source, event, conclusion, created_at: "2026-09-01T00:00:01Z"};
   const latest = {...matching};
   const order = [], outputs = [], failed = [];
-  const fallback = change === "stable-fallback" || change.startsWith("ordering-");
+  const fallback = change === "stable-fallback" || change === "base-during-final-attempt" || change.startsWith("ordering-");
   const cancelledNative = fallback ? {...source, id: 98, event: "pull_request", conclusion: "cancelled",
     created_at: "2026-09-01T00:00:02Z"} : null;
   let now = 0;
@@ -4988,7 +5030,10 @@ async function verifyFinalPlayFence(conclusion, event, change) {
       if (change === "nonterminal") Object.assign(latest, {status: "in_progress", conclusion: null});
       if (change === "conclusion") latest.conclusion = "cancelled";
       if (change === "deadline") now = 10_000;
-      return {...identity, canonicalPlayEligible: change !== "withdrawn" &&
+      const baseMoved = change === "base-during-final-attempt" &&
+        order.filter(value => value === "attempt").length === 2;
+      const fresh = baseMoved ? {...identity, baseSha: "e".repeat(40), mergeSha: "d".repeat(40)} : identity;
+      return {...fresh, canonicalPlayEligible: change !== "withdrawn" &&
         !(change === "late-withdrawn" && order.filter(value => value === "comparison").length === 2)};
     },
     findMatchingRuntimeImagesRun: async (sourceEvent, _title, _identity, options) => {
@@ -5022,11 +5067,12 @@ async function verifyFinalPlayFence(conclusion, event, change) {
     if (change === "ordering-rerun") assert.deepEqual(order.slice(3), ["retry"]);
     if (change === "ordering-new-refresh") assert.deepEqual(order.slice(3), ["refresh-order", "retry"]);
   }
-  if (accepted || ["attempt-during-final-comparison", "final-attempt-transient"].includes(change)) {
-    assert.deepEqual(order.filter(item => ["comparison", "attempt"].includes(item)),
-      ["comparison", "attempt", "comparison", "attempt"]);
+  if (accepted || ["attempt-during-final-comparison", "final-attempt-transient", "base-during-final-attempt"].includes(change)) {
+    const expected = ["comparison", "attempt", "comparison", "attempt"];
+    if (accepted || change === "base-during-final-attempt") expected.push("comparison");
+    assert.deepEqual(order.filter(item => ["comparison", "attempt"].includes(item)), expected);
   }
-  if (["attempt-during-final-comparison", "final-attempt-transient"].includes(change)) {
+  if (["attempt-during-final-comparison", "final-attempt-transient", "base-during-final-attempt"].includes(change)) {
     assert.equal(order.at(-1), "retry");
   }
   if (change === "late-withdrawn") {
@@ -5078,7 +5124,7 @@ function markerAccepted(overrides = {}) {
     for (const conclusion of ["success", "failure"]) {
       const changes = ["stable", "attempt", "attempt-during-final-comparison", "final-attempt-transient",
         "nonterminal", "conclusion", "deadline", "deadline-during-attempt", "withdrawn", "late-withdrawn"];
-      if (event === "repository_dispatch") changes.push("stable-fallback", "ordering-rerun", "ordering-new-refresh");
+      if (event === "repository_dispatch") changes.push("stable-fallback", "base-during-final-attempt", "ordering-rerun", "ordering-new-refresh");
       for (const change of changes) {
         await verifyFinalPlayFence(conclusion, event, change);
       }

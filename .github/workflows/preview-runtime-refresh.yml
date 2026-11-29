@@ -256,16 +256,6 @@ jobs:
               core.info('Canonical image policy selects base images; no refresh.');
               return;
             }
-            const {data: latestRun} = await github.rest.actions.getWorkflowRun({
-              ...context.repo, run_id: run.id,
-            });
-            if (latestRun?.id !== run.id || latestRun.run_attempt !== attempt ||
-                latestRun.head_sha !== run.head_sha || latestRun.event !== run.event ||
-                latestRun.path !== run.path || latestRun.status !== 'completed' ||
-                latestRun.conclusion !== run.conclusion) {
-              core.info('Source attempt changed during tuple verification; no dispatch.');
-              return;
-            }
             const {data: latestPr} = await github.rest.pulls.get({
               ...context.repo, pull_number: sourceNumber,
             });
@@ -280,6 +270,16 @@ jobs:
             });
             if (latestBase.object?.sha !== base.object.sha) {
               core.info('Preview base changed during tuple verification; no dispatch.');
+              return;
+            }
+            const {data: latestRun} = await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: run.id,
+            });
+            if (latestRun?.id !== run.id || latestRun.run_attempt !== attempt ||
+                latestRun.head_sha !== run.head_sha || latestRun.event !== run.event ||
+                latestRun.path !== run.path || latestRun.status !== 'completed' ||
+                latestRun.conclusion !== run.conclusion) {
+              core.info('Source attempt changed during tuple verification; no dispatch.');
               return;
             }
             await github.rest.repos.createDispatchEvent({

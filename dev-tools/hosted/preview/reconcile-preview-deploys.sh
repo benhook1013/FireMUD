@@ -298,10 +298,10 @@ prepare_preview_dispatch() {
       ' <<<"$prior" >/dev/null
   }; then
     # The exact holder CAS excludes a concurrent transition to SEND_STARTED.
-    local predecessor current_namespace
+    local predecessor current_namespace refreshed_priority
     predecessor="$(jq -c '.predecessor' <<<"$prior")" || return 1
-    if ! current_preview_dispatch_priority \
-      "$pr_number" "$base_sha" "$head_sha" "$merge_sha" "$image_tag" "$pr_base_ref" >/dev/null; then
+    if ! refreshed_priority="$(current_preview_dispatch_priority \
+      "$pr_number" "$base_sha" "$head_sha" "$merge_sha" "$image_tag" "$pr_base_ref")"; then
       echo "Unable to reconfirm the exact PR comparison before releasing the proof-retry reservation for PR #${pr_number}; leaving it charged." >&2
       return 1
     fi
@@ -328,6 +328,17 @@ prepare_preview_dispatch() {
     fi
     prior="$predecessor"
     phase=""
+    if [[ -z "$snapshot" && "$refreshed_priority" != true ]]; then
+      if ! refresh_available_slots; then
+        echo "Unable to refresh preview capacity for ordinary PR #${pr_number}; refusing dispatch." >&2
+        dispatch_outcome_failed=true
+        return 1
+      fi
+      if [[ "$available_slots" -le 0 ]]; then
+        echo "Skipping ordinary PR #${pr_number}: preview capacity is still full after refresh."
+        return 1
+      fi
+    fi
   fi
   if [[ "$phase" == RESERVED ]]; then
     if [[ "$deployed_exact" != true ]]; then
@@ -1383,6 +1394,9 @@ evaluate_recent_source_handoff() {
       elif [[ "$consumer_status" -eq 2 ]]; then
         echo "Fresh trusted-consumer run ${consumer_run_id} could not be verified; retry budget unchanged." >&2
         return 2
+      elif [[ "$consumer_status" -eq 6 ]]; then
+        echo "Unable to read fresh trusted-consumer run ${consumer_run_id}; retry budget unchanged." >&2
+        return 4
       fi
     done <<<"$consumer_candidates"
     echo "Deferring proof retry for PR #${pr_number}: exact successful preview source run ${run_id} is within the ${preview_handoff_window_seconds}-second trusted-consumer handoff window."
@@ -1395,7 +1409,7 @@ trusted_consumer_has_tuple() {
   local run_id="$1" attempt="$2" run_head="$3" tuple="$4" expected_title="${5:-}" retry_nonce="${6:-}"
   local jobs latest jobs_available=true current status evidence
   jobs="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100")" || jobs_available=false
-  latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
+  latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 6
   jq -e --argjson id "$run_id" --argjson workflow_id "$consumer_workflow_id" \
     --arg repository "$GITHUB_REPOSITORY" --arg default_branch "$DEFAULT_BRANCH" --arg head "$run_head" \
     --arg expected_title "$expected_title" '
@@ -1413,7 +1427,7 @@ trusted_consumer_has_tuple() {
   if [[ -z "$expected_title" ]] && jq -e '.status == "completed"' <<<"$latest" >/dev/null; then
     return 1
   fi
-  [[ "$jobs_available" == true ]] || return 2
+  [[ "$jobs_available" == true ]] || return 6
   jq -e --argjson attempt "$attempt" '.run_attempt == $attempt' <<<"$latest" >/dev/null || return 2
   jq -e --argjson id "$run_id" --argjson attempt "$attempt" --arg head "$run_head" '
     .jobs as $jobs
@@ -1439,7 +1453,7 @@ trusted_consumer_has_tuple() {
       else empty end
   ' <<<"$jobs")" || return 1
   [[ -n "$expected_title" ]] || return 0
-  current="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
+  current="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 6
   jq -e --argjson id "$run_id" --argjson attempt "$attempt" --arg head "$run_head" \
     --arg title "$expected_title" --arg evidence "$evidence" '
     .id == $id and .run_attempt == $attempt and .head_sha == $head

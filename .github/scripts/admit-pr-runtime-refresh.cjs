@@ -178,6 +178,11 @@ module.exports = async function admitPrRuntimeRefresh({
       return mergeBase !== input.base_sha || mergeHead !== input.head_sha ? null : false;
     }
     if (mergeBase !== input.base_sha || mergeHead !== input.head_sha) return false;
+    const previewOnly = Object.hasOwn(input, 'preview_only');
+    if (previewOnly) {
+      const finalBaseMatches = await baseMatches(deadline);
+      if (finalBaseMatches !== true) return finalBaseMatches;
+    }
     let fresh;
     try {
       fresh = dataOf(await github.rest.pulls.get({...contextRepo, pull_number: pullNumber,
@@ -190,7 +195,7 @@ module.exports = async function admitPrRuntimeRefresh({
     if (fresh.mergeable === null || fresh.mergeable_state === 'unknown' || fresh.merge_commit_sha === null) return null;
     if (fresh.merge_commit_sha !== reportedMerge ||
         (requireNoTransitionLabel && !transitionLabelAbsent(fresh))) return false;
-    if (Object.hasOwn(input, 'preview_only')) {
+    if (previewOnly) {
       try {
         execFileSync('python3', [
           resolve(__dirname, '../../dev-tools/hosted/preview/preview-eligibility.py'), '--revalidate-deploy',
@@ -202,7 +207,7 @@ module.exports = async function admitPrRuntimeRefresh({
         return false;
       }
     }
-    return baseMatches(deadline);
+    return previewOnly ? true : baseMatches(deadline);
   };
 
   const currentIdentity = async (deadline, requireNoTransitionLabel = false) => {
@@ -320,7 +325,7 @@ module.exports = async function admitPrRuntimeRefresh({
       }
       total = inventory.total_count;
       if (total > inventoryLimit) {
-        if (createdUntil && page === 1) return false;
+        if ((!status || createdUntil) && page === 1) return false;
         throw new Error('Incomplete runtime run inventory.');
       }
       seen += inventory.workflow_runs.length;
@@ -398,7 +403,12 @@ module.exports = async function admitPrRuntimeRefresh({
     const exactRuns = [];
     try {
       for (const event of inventoryEvents) {
-        await collectInventory(event, undefined, undefined, exactRuns);
+        if (!await collectInventory(event, undefined, undefined, exactRuns)) {
+          // Retained completed history must not exhaust the active-work budget.
+          for (const status of activeStatuses) {
+            await collectInventory(event, status, undefined, exactRuns);
+          }
+        }
       }
 
       const activeRuns = mergeRunObservations(exactRuns.filter(run => activeStatuses.has(run.status)));
@@ -874,13 +884,28 @@ module.exports = async function admitPrRuntimeRefresh({
     const suffix = ` attempt-${run.run_attempt}`;
     const readPublisher = async () => {
       // A publisher can accept a handoff before the runtime artifact is uploaded.
-      const listing = dataOf(await github.rest.actions.listWorkflowRuns(request({
-        workflow_id: owner.id, created: `${run.created_at}..*`, per_page: pageSize, page: 1,
-      })));
-      if (!completeRows(listing, 'workflow_runs')) return null;
-      const possible = listing.workflow_runs.filter(candidate =>
-        [dispatchTitle, callbackTitle, callbackSource, dispatchTitle + suffix, callbackSource + suffix].includes(candidate?.display_title));
-      return possible.length === 1 ? possible[0] : null;
+      const ids = new Set();
+      const possible = [];
+      let total;
+      for (let page = 1; page <= inventoryPages; page++) {
+        const listing = dataOf(await github.rest.actions.listWorkflowRuns(request({
+          workflow_id: owner.id, created: `${run.created_at}..*`, per_page: pageSize, page,
+        })));
+        if (!Number.isSafeInteger(listing?.total_count) || listing.total_count < 0 ||
+            listing.total_count > inventoryLimit || (total !== undefined && listing.total_count !== total) ||
+            !Array.isArray(listing.workflow_runs) || listing.workflow_runs.length > pageSize) return null;
+        total = listing.total_count;
+        for (const candidate of listing.workflow_runs) {
+          if (!isPositiveInteger(candidate?.id) || ids.has(candidate.id)) return null;
+          ids.add(candidate.id);
+          if ([dispatchTitle, callbackTitle, callbackSource, dispatchTitle + suffix, callbackSource + suffix]
+              .includes(candidate.display_title)) possible.push(candidate);
+        }
+        if (possible.length > 1 || ids.size > total) return null;
+        if (ids.size === total) return possible[0] ?? null;
+        if (listing.workflow_runs.length < pageSize) return null;
+      }
+      return null;
     };
     const publisher = await readPublisher();
     if (!isPositiveInteger(publisher?.id) || publisher.workflow_id !== owner.id || publisher.run_attempt !== 1 ||
@@ -930,6 +955,7 @@ module.exports = async function admitPrRuntimeRefresh({
       if (fixed.conclusion !== 'failure') return false;
       const validation = exactStep(fixed, 'Validate exact PR source and artifact before registry login');
       const download = exactStep(fixed, 'Download successful PR image artifacts');
+      const load = exactStep(fixed, 'Load fixed-tag images');
       const fence = exactStep(fixed, 'Fence current source attempt before registry login');
       const login = exactStep(fixed, 'Login to GHCR');
       const write = exactStep(fixed, 'Publish fixed PR image tags');
@@ -942,10 +968,14 @@ module.exports = async function admitPrRuntimeRefresh({
         neverStarted(validation) && fixed.steps.indexOf(download) < fixed.steps.indexOf(expiryMark) &&
         fixed.steps.indexOf(expiryMark) < fixed.steps.indexOf(validation);
       const refusedBeforeLogin = stepCompletedWith(download, 'success') &&
-        stepCompletedWith(validation, 'success') && stepCompletedWith(fence, 'failure') &&
+        stepCompletedWith(validation, 'success') &&
         fixed.steps.indexOf(download) < fixed.steps.indexOf(validation) &&
         fixed.steps.indexOf(validation) < fixed.steps.indexOf(fence) &&
-        fixed.steps.indexOf(fence) < fixed.steps.indexOf(login);
+        fixed.steps.indexOf(fence) < fixed.steps.indexOf(login) &&
+        (stepCompletedWith(fence, 'failure') ||
+          (stepCompletedWith(load, 'failure') && neverStarted(fence) &&
+            fixed.steps.indexOf(validation) < fixed.steps.indexOf(load) &&
+            fixed.steps.indexOf(load) < fixed.steps.indexOf(fence)));
       if ((!stepCompletedWith(validation, 'failure') && !expiredDuringDownload && !refusedBeforeLogin) ||
           !neverStarted(login) || !neverStarted(write) ||
           fixed.steps.indexOf(validation) >= fixed.steps.indexOf(login) ||

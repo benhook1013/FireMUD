@@ -233,6 +233,8 @@ case "${GH_FIXTURE:-}" in
         if [[ "$GH_FIXTURE" == branch_intermediate_rerun && "$id" == 208 && -e "$GH_FIXTURE_STATE.promotion-read" ]]; then
           touch "$GH_FIXTURE_STATE.rerun-observed"
           branch_run "$id" 2 in_progress null
+        elif [[ "$GH_FIXTURE" == branch_newer_during_fallback && "$id" == 210 ]]; then
+          branch_run "$id" 1 queued null
         else
           branch_run "$id" 1 completed '"success"'
         fi
@@ -457,6 +459,19 @@ PY_RECEIPT
         alt_source="$(jq -c '.created_at="2024-09-21T00:00:00Z"' <<<"$alt_source")"
         alt_publisher="$(jq -c '.status="completed" | .conclusion="success"' <<<"$alt_publisher")"
         publisher="$(jq -c '.conclusion="success"' <<<"$publisher")"
+      elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_cached_stall ]]; then
+        source="$(jq -c '.created_at="2024-09-21T00:01:00Z"' <<<"$source")"
+        cached_source="$(jq -c '.id=107 | .created_at="2024-09-21T00:00:00Z"' <<<"$alt_source")"
+        alt_publisher="$(jq -c '.status="completed" | .conclusion="success"' <<<"$alt_publisher")"
+      elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_slow_proof || "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun ]]; then
+        alt_publisher="$(jq -c '.status="completed" | .conclusion="success" | .display_title += " attempt-1"' <<<"$alt_publisher")"
+        if [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun ]]; then
+          if (( reads <= 1 )); then
+            alt_publisher="$(jq -c '.conclusion="failure"' <<<"$alt_publisher")"
+          else
+            alt_publisher="$(jq -c '.run_attempt += 1 | .status="queued" | .conclusion=null' <<<"$alt_publisher")"
+          fi
+        fi
       elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_final_publisher ]]; then
         publisher="$(jq -c '.display_title += " source-run-101 attempt-1"' <<<"$publisher")"
         alt_publisher="$(jq -c '.status="completed" | .conclusion="success" | .display_title += " attempt-1"' <<<"$alt_publisher")"
@@ -703,6 +718,9 @@ PY_RECEIPT
             printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$publisher" "$failed_alternate"
           fi
         elif [[ "$GH_FIXTURE" == publisher_replacement_handoff* && "$*" == *created=2024-09-21T00:02:00Z* ]]; then
+          if [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun && "$reads" -ge 2 ]]; then
+            : >"$GH_FIXTURE_STATE.alternate-rerun-observed"
+          fi
           printf '[{"total_count":1,"workflow_runs":[%s]}]' "$alt_publisher"
         elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_missing_direct ]]; then
           printf '%s' '[{"total_count":0,"workflow_runs":[]}]'
@@ -711,7 +729,7 @@ PY_RECEIPT
         fi
         ;;
       *actions/workflows/publish-pr-runtime-images.yml/runs?*event=repository_dispatch*)
-        if [[ "$GH_FIXTURE" == publisher_bound_historic_slow ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_slow || "$GH_FIXTURE" == publisher_replacement_handoff_slow_proof ]]; then
           : >"$GH_FIXTURE_STATE.other-discovered"
         fi
         if [[ ( "$GH_FIXTURE" == publisher_bound_producer_after_publishers_* ||
@@ -785,7 +803,15 @@ PY_RECEIPT
           fi
           if [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget ]]; then
             printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alt_source"
-          elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_newest_failed ]]; then
+          elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_cached_stall ]]; then
+            if [[ -e "$GH_FIXTURE_STATE.cached-bounded" ]]; then
+              printf '[{"total_count":3,"workflow_runs":[%s,%s,%s]}]' "$source" "$cached_source" "$alt_source"
+            else
+              printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$cached_source"
+            fi
+          elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_newest_failed ||
+                   "$GH_FIXTURE" == publisher_replacement_handoff_slow_proof ||
+                   "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun ]]; then
             failed_source="$(jq -c '.id=105 | .created_at="2024-09-21T00:04:00Z" | .conclusion="failure"' <<<"$source")"
             printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$failed_source" "$alt_source"
           elif (( reads == 0 )); then
@@ -1139,6 +1165,14 @@ real_timeout="$(command -v timeout)"
 cat >"$TEMP_DIR/timeout" <<'EOF_TIMEOUT'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_cached_stall && "$*" == *'/actions/runs/107' ]]; then
+  if (( $2 > 30 )); then
+    echo 'cached proof consumed the fresh producer discovery budget' >&2
+    exit 1
+  fi
+  : >"$GH_FIXTURE_STATE.cached-bounded"
+  exit 124
+fi
 if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_budget && "$*" == *'/actions/runs/102' ]]; then
   if (( $2 > 36 )); then
     echo 'direct proof consumed the replacement budget' >&2
@@ -1147,7 +1181,8 @@ if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_budget && "$*" == *'/ac
   : >"$GH_FIXTURE_STATE.direct-bounded"
   exit 124
 fi
-if [[ "${GH_FIXTURE:-}" == publisher_bound_historic_slow && "$*" == *'/actions/artifacts/495/zip' ]]; then
+if [[ ( "${GH_FIXTURE:-}" == publisher_bound_historic_slow && "$*" == *'/actions/artifacts/495/zip' ) ||
+      ( "${GH_FIXTURE:-}" == publisher_replacement_handoff_slow_proof && "$*" == *'/actions/artifacts/498/zip' ) ]]; then
   test -f "$GH_FIXTURE_STATE.other-discovered"
   if (( $2 < 49 )); then
     echo 'mock receipt needs at least 49 seconds of proof budget' >&2
@@ -1166,6 +1201,35 @@ test -f "$TEMP_DIR/slow-proof.slow-budget"
 grep -Fq 'Trusted PR image publisher 105 succeeded' "$TEMP_DIR/slow-proof.out"
 # Keep delegating unrelated timeout invocations for the rest of the suite.
 export REAL_TIMEOUT="$real_timeout"
+
+# Alternate discovery leaves enough budget for the only identified receipt.
+GH_FIXTURE=publisher_replacement_handoff_slow_proof GH_FIXTURE_STATE="$TEMP_DIR/slow-alternate" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=70 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+  timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/slow-alternate.out" 2>&1
+test -f "$TEMP_DIR/slow-alternate.slow-budget"
+grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/slow-alternate.out"
+
+# A stalled cached alternate cannot starve discovery of a different producer.
+GH_FIXTURE=publisher_replacement_handoff_cached_stall GH_FIXTURE_STATE="$TEMP_DIR/cached-alternate" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=60 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+  timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/cached-alternate.out" 2>&1
+test -f "$TEMP_DIR/cached-alternate.cached-bounded"
+grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/cached-alternate.out"
+
+# The alternate publisher reruns after the original failed handoff observation.
+rerun_status=0
+rerun_output="$(
+  GH_FIXTURE=publisher_replacement_handoff_terminal_rerun GH_FIXTURE_STATE="$TEMP_DIR/terminal-alternate" \
+    GH_FIXTURE_CLOCK_STEP=4 HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    timeout 20s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+)" || rerun_status=$?
+test "$rerun_status" = 1
+test -e "$TEMP_DIR/terminal-alternate.alternate-rerun-observed"
+grep -Fq 'Waiting for publication of an exact replacement producer' <<<"$rerun_output"
+grep -Fq 'Timed out waiting for runtime-images workflow' <<<"$rerun_output"
+if grep -Fq 'workflow 105 completed with failure' <<<"$rerun_output"; then exit 1; fi
 
 # Direct proof cannot spend the entire wall deadline when a replacement is known.
 GH_FIXTURE=publisher_replacement_handoff_budget GH_FIXTURE_STATE="$TEMP_DIR/replacement-budget" \

@@ -704,15 +704,18 @@ jobs:
       pull-requests: read # Revalidate the current pull-request target before reporting.
       issues: write # Publish the preparation failure state.
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: preparation-failure-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Set up kubectl for preparation failure proof check
+        id: preparation-failure-kubectl
         uses: ./.github/actions/setup-kubectl
 
       - name: Write namespace-manager kubeconfig for preparation failure proof check
+        id: preparation-failure-kubeconfig
         uses: ./.github/actions/write-kubeconfig
         with:
           content: ${{ secrets.TRUSTED_HOSTED_PREVIEW_NAMESPACE_MANAGER_KUBECONFIG }}
@@ -768,10 +771,10 @@ jobs:
           esac
 
       - name: Publish trusted preview preparation failure
-        if: ${{ steps.recheck-preparation-failure.outputs.proceed == 'true' }}
+        if: ${{ !cancelled() && steps.preparation-failure-checkout.outcome == 'success' && (steps.recheck-preparation-failure.outputs.proceed == 'true' || steps.preparation-failure-kubectl.outcome == 'failure' || steps.preparation-failure-kubeconfig.outcome == 'failure') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
-          PREVIEW_PROOF_UNKNOWN: ${{ steps.recheck-preparation-failure.outputs.proof_unknown }}
+          PREVIEW_PROOF_UNKNOWN: ${{ steps.recheck-preparation-failure.outputs.proof_unknown == 'true' || steps.preparation-failure-kubectl.outcome == 'failure' || steps.preparation-failure-kubeconfig.outcome == 'failure' }}
           SOURCE_RUN_ID: ${{ needs.validate-target.outputs.render_run_id }}
           SOURCE_RUN_ATTEMPT: ${{ needs.validate-target.outputs.render_run_attempt }}
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}

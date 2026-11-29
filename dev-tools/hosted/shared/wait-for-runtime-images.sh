@@ -630,17 +630,10 @@ use_completed_duplicate_publication() {
     | select(type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._/-]*$"))
   ' <<<"$repository_info")" || return 1
   local events_left=${#publisher_events[@]} event_share event_deadline
-  local proof_cap=45
-  [[ "$proof_origin" != direct ]] || proof_cap=$((lookup_deadline - SECONDS))
+  local -A observed_lines=() historic_titles=() attempt_titles=()
+  local proof_events_left=0 publisher_candidates_left candidate_share candidate_deadline
+  # Bound discovery independently so a slow proof cannot hide the other route.
   for publisher_event in "${publisher_events[@]}"; do
-    event_share="$(publisher_event_budget "$lookup_deadline" "$events_left" "$proof_cap")"
-    events_left=$((events_left - 1))
-    if (( event_share <= 0 )); then
-      pending_handoff=true
-      break
-    fi
-    event_deadline=$((SECONDS + event_share))
-    (( event_deadline <= lookup_deadline )) || event_deadline="$lookup_deadline"
     if [[ "$publisher_event" == "workflow_run" ]]; then
       historic_title="Publish PR Runtime Images ${source_title}"
       attempt_title="${historic_title} source-run-${older_id} attempt-${source_attempt}"
@@ -658,6 +651,12 @@ use_completed_duplicate_publication() {
         ' <<<"$observed_inventory")" || return 2
       fi
     else
+      event_share="$(publisher_event_budget "$lookup_deadline" "$events_left")"
+      events_left=$((events_left - 1))
+      if (( event_share <= 0 )); then
+        pending_handoff=true
+        break
+      fi
       if ! inventory="$(fetch_publisher_runs "$publisher_event" "$older_created" "$upper" \
         "$(publisher_inventory_budget "$event_share")")"; then
         [[ "$proof_origin" != "handoff" ]] || pending_handoff=true
@@ -673,8 +672,26 @@ use_completed_duplicate_publication() {
       continue
     fi
     publisher_seen=true
-    local publisher_candidates_left candidate_share candidate_deadline
+    observed_lines["$publisher_event"]="$publisher_lines"
+    historic_titles["$publisher_event"]="$historic_title"
+    attempt_titles["$publisher_event"]="$attempt_title"
+    if grep -Eq $'^found\t[1-9][0-9]*\tcompleted\tsuccess\t' <<<"$publisher_lines"; then
+      proof_events_left=$((proof_events_left + 1))
+    fi
+  done
+
+  for publisher_event in "${publisher_events[@]}"; do
+    publisher_lines="${observed_lines[$publisher_event]:-}"
+    [[ -n "$publisher_lines" ]] || continue
+    historic_title="${historic_titles[$publisher_event]}"
+    attempt_title="${attempt_titles[$publisher_event]}"
     publisher_candidates_left="$(grep -Ec $'^found\t[1-9][0-9]*\tcompleted\tsuccess\t' <<<"$publisher_lines" || true)"
+    if (( publisher_candidates_left > 0 )); then
+      event_share="$(publisher_event_budget "$lookup_deadline" "$proof_events_left" "$((lookup_deadline - SECONDS))")"
+      proof_events_left=$((proof_events_left - 1))
+      event_deadline=$((SECONDS + event_share))
+      (( event_deadline <= lookup_deadline )) || event_deadline="$lookup_deadline"
+    fi
     while IFS=$'\t' read -r state publisher_id publisher_status publisher_conclusion _; do
       if [[ "$proof_origin" == "handoff" && "$state" == "found" &&
             "$publisher_id" =~ ^[1-9][0-9]*$ ]]; then
@@ -690,7 +707,7 @@ use_completed_duplicate_publication() {
         unavailable=true
         break
       fi
-      candidate_share="$(publisher_event_budget "$event_deadline" "$publisher_candidates_left" "$proof_cap")"
+      candidate_share="$(publisher_event_budget "$event_deadline" "$publisher_candidates_left" "$((event_deadline - SECONDS))")"
       publisher_candidates_left=$((publisher_candidates_left - 1))
       (( candidate_share > 0 )) || break
       candidate_deadline=$((SECONDS + candidate_share))
@@ -1059,16 +1076,18 @@ wait_for_pr_publisher() {
     if publisher_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-terminal <<<"$publisher_payload")"; then
       IFS=$'\t' read -r state run_id run_status run_conclusion run_url <<<"${publisher_state}"
     fi
-    # An inventory refresh can consume the rest of the deadline. Give
-    # already-known exact candidates their bounded proof reads first.
-    if find_completed_alternate_publication "$alternate_sources" "$publisher_deadline"; then
+    # Try known replacements promptly, while reserving time to discover and
+    # prove a different replacement under the same publication deadline.
+    local remaining=$((publisher_deadline - SECONDS))
+    local cached_proof_deadline=$((SECONDS + remaining / 2))
+    if find_completed_alternate_publication "$alternate_sources" "$cached_proof_deadline"; then
       return 0
     fi
     local refreshed_source_payload refreshed_alternates new_alternates active_replacement
     local selected_source selected_id selected_status selected_conclusion selected_event selected_created_at selected_attempt
     local source_refresh_unavailable=true
     active_replacement=""
-    local source_refresh_remaining=$((publisher_deadline - SECONDS))
+    local source_refresh_remaining=$(((publisher_deadline - SECONDS + 1) / 2))
     if (( source_refresh_remaining > 0 )) && refreshed_source_payload="$(fetch_workflow_runs \
       "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
       "refreshing alternate runtime-image sources while waiting for publication" "$source_refresh_remaining")"; then
@@ -1394,30 +1413,25 @@ while (( SECONDS < deadline )); do
 
   if [[ "${run_status}" == "completed" ]]; then
     if [[ "$wait_mode" == "pull-request" ]] && (( SECONDS < deadline )); then
-      # A successful alternate can start a rerun during publication lookup.
-      # Only a fresh, complete inventory can justify a terminal decision.
-      while (( SECONDS < deadline )); do
-        if ! terminal_inventory="$(fetch_workflow_runs \
-          "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-          "confirming terminal runtime-image failure" "$((deadline - SECONDS))")" ||
-          ! terminal_state="$(read_run_state <<<"$terminal_inventory")" ||
-          ! active_alternates="$(read_run_state "$run_id" active-alternates <<<"$terminal_inventory")" ||
-          ! terminal_alternates="$(read_run_state "$run_id" alternates <<<"$terminal_inventory")"; then
-          sleep "${sleep_seconds}"
-          continue 2
-        fi
-        if [[ "$terminal_state" != "$run_state" || "$active_alternates" == found$'\t'* ]]; then
-          printf 'Exact runtime-images producer ordering changed or a replacement is active for %s; continuing bounded wait.\n' "$image_tag"
-          sleep "${sleep_seconds}"
-          continue 2
-        fi
-        [[ "$terminal_alternates" != "$older_states" && "$terminal_alternates" != missing ]] || break
-        older_states="$terminal_alternates"
-        alternate_status=0
-        find_completed_alternate_publication "$older_states" "$deadline" handoff || alternate_status=$?
-        if (( alternate_status == 0 )); then exit 0; fi
-        (( alternate_status != 2 )) || break
-      done
+      # Reread producer ordering, then refresh publication even for unchanged
+      # replacements. Publisher reruns do not change producer rows.
+      if ! terminal_inventory="$(fetch_workflow_runs \
+        "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
+        "confirming terminal runtime-image failure" "$((deadline - SECONDS))")" ||
+        ! terminal_state="$(read_run_state <<<"$terminal_inventory")" ||
+        ! active_alternates="$(read_run_state "$run_id" active-alternates <<<"$terminal_inventory")" ||
+        ! terminal_alternates="$(read_run_state "$run_id" alternates <<<"$terminal_inventory")"; then
+        sleep "${sleep_seconds}"
+        continue
+      fi
+      if [[ "$terminal_state" != "$run_state" || "$active_alternates" == found$'\t'* ]]; then
+        printf 'Exact runtime-images producer ordering changed or a replacement is active for %s; continuing bounded wait.\n' "$image_tag"
+        sleep "${sleep_seconds}"
+        continue
+      fi
+      alternate_status=0
+      find_completed_alternate_publication "$terminal_alternates" "$deadline" handoff || alternate_status=$?
+      if (( alternate_status == 0 )); then exit 0; fi
     fi
     if (( alternate_status == 2 )); then
       printf 'Waiting for publication of an exact replacement producer for %s.\n' "$image_tag"

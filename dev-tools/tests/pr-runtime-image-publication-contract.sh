@@ -246,6 +246,13 @@ with tempfile.TemporaryDirectory() as temporary:
                 assert "head_branch=develop\n" in output.read_text()
             else:
                 assert not output.read_text(), output.read_text()
+        output.write_text("")
+        mixed_case = {**environment, "EVENT_HEAD_BRANCH": "Develop", "GITHUB_REF_NAME": "Develop",
+                      "FIXTURE_LIVE_HEAD": branch_head}
+        refused = subprocess.run(["bash", "-c", script], env=mixed_case, capture_output=True, text=True)
+        assert refused.returncode != 0
+        assert "Runtime branch publication is restricted to main or develop." in refused.stderr
+        assert not output.read_text()
 assert "github.event_name == 'workflow_dispatch' && steps.meta.outputs.head_sha != ''" in source
 
 base = {
@@ -264,6 +271,14 @@ def evaluate(event, expression_source=group):
         return str(eval(code, {"__builtins__": {}}, {
             "github": Context(event), "format": lambda template, *args: template.format(*args)}))
     return re.sub(r"\$\{\{(.*?)\}\}", expression, expression_source)
+
+run_name = yaml.load(source, Loader=yaml.BaseLoader)["run-name"]
+callback_event = dict(base, event_name="workflow_run", event={"workflow_run": {
+    "event": "push", "conclusion": "success", "head_branch": "develop", "head_sha": branch_head,
+}})
+assert evaluate(callback_event, run_name) == f"Build Runtime Images trusted-branch branch-develop sha-{branch_head}"
+callback_event["event"]["workflow_run"]["event"] = "pull_request"
+assert evaluate(callback_event, run_name) == f"Build Runtime Images base-refresh-only branch-develop sha-{branch_head} ci-success"
 
 def check(event, suffix):
     expected = "runtime-images-Build Runtime Images-" + suffix
@@ -517,6 +532,7 @@ receipt_artifact = publisher_steps[retain]["with"]
 assert receipt_artifact["name"] == "pr-runtime-publication-${{ github.run_id }}-attempt-${{ github.run_attempt }}"
 assert receipt_artifact["path"] == "${{ runner.temp }}/exact-pr-runtime-publication.json"
 assert receipt_artifact["path"].endswith("exact-pr-runtime-publication.json")
+assert receipt_artifact["if-no-files-found"] == "error"
 publisher_path.write_text(publisher_steps[publish]["run"], encoding="utf-8")
 validation_path.with_name("publication-receipt.sh").write_text(publisher_steps[receipt]["run"], encoding="utf-8")
 def javascript_step(text, name):
@@ -1156,7 +1172,8 @@ try:
     for http_status, persistent, count, succeeds, retry_after in [
         (503, False, 2, True, 0),
         (503, True, 3, False, 0),
-        (404, True, 1, False, 0),
+        (404, False, 2, True, 0),
+        (404, True, 3, False, 0),
         (429, False, 2, True, 1),
         (429, False, 2, True, 0),
         (429, True, 3, False, 0),

@@ -309,7 +309,8 @@ jobs:
             // Each serialized producer completion publishes one bounded snapshot.
             // A running counterpart stays pending until its completion callback refreshes this comment.
             let checks = resolveStatuses(workflowRuns);
-            const passing = checks.slice(0, gateChecks.length).every(([, result]) => result === "success");
+            const initialGateResults = checks.slice(0, gateChecks.length).map(([, result]) => result);
+            const passing = initialGateResults.every(result => result === "success");
 
             const comments = await github.paginate(github.rest.issues.listComments, {
               ...context.repo,
@@ -335,7 +336,7 @@ jobs:
               return Number(comment.id) < Number(oldest.id) ? comment : oldest;
             }, null);
 
-            if (passing) {
+            if (passing || initialGateResults.some(result => terminalFailure.has(result))) {
               const latest = await selectWorkflowRuns();
               const latestChecks = resolveStatuses(latest);
               if (jobInventoryExhausted) {
@@ -344,7 +345,7 @@ jobs:
                 ["id", "run_attempt", "status", "conclusion"].some(field =>
                   selected?.[field] !== latest[name]?.[field])) ||
                   checks.some(([, result], index) => result !== latestChecks[index][1])) {
-                core.info("A producer selection or check result changed before publishing the passing summary.");
+                core.info("A producer selection or check result changed before publishing the summary.");
                 return;
               }
             }
@@ -361,9 +362,12 @@ jobs:
               if (!matches) core.info("The pull-request base or head changed while static analysis was being summarized.");
               return matches;
             };
-            // Reread the selected attempts after both producer inventories.
-            for (const run of Object.values(workflowRuns)) {
-              if (!run?.id) continue;
+            // Recheck the first passing producer after the second read. These
+            // observations remain separate and have a bounded cutoff.
+            const selectedAttempts = Object.values(workflowRuns).filter(run => run?.id);
+            const finalAttempts = passing && selectedAttempts.length > 1
+              ? [...selectedAttempts, selectedAttempts[0]] : selectedAttempts;
+            for (const run of finalAttempts) {
               const current = await readAttempt(run.id);
               if (!attemptMatches(current, run) ||
                   current.status !== run.nativeStatus || current.conclusion !== run.nativeConclusion) {

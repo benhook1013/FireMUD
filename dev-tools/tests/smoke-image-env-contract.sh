@@ -88,6 +88,7 @@ docker() {
       local protected_options_match=false
       if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
         local compose_root="$FIREMUD_SMOKE_SOURCE_ROOT/docker"
+        if [[ "${SMOKE_TEST_WORKFLOW_STOP:-false}" == true ]]; then compose_root=docker; fi
         local -a expected_options=(-f "$compose_root/docker-compose.yml" -f "$compose_root/docker-compose.override.yml"
           -f "$compose_root/docker-compose.smoke-images.override.yml" -f "$compose_root/docker-compose.grpc-mtls.override.yml")
         if (( ${#compose_options[@]} == ${#expected_options[@]} )); then
@@ -560,8 +561,27 @@ PY_EXPORT
 
   local drift
   FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
-    run_diagnostic_smoke_case digest-pinned false 0 false 0
-  [[ -s "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-pinned.up" ]]
+    run_diagnostic_smoke_case digest-pinned false 0 false 0 keep
+  local retained_run_id="$TEST_RUN_ID-digest-pinned" workflow_sha
+  [[ -s "$TEST_OWNERSHIP_DIR/$retained_run_id.up" && -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
+  [[ ! -e "$source_root/.env" && ! -e "$source_root/docker/.env" ]]
+  workflow_sha="$(git -C "$ROOT_DIR" rev-parse HEAD)"
+  ln -s "$ROOT_DIR" "$source_root/.trusted-runtime-workflow"
+  (
+    cd "$source_root"
+    unset FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH
+    GITHUB_WORKFLOW_SHA="$workflow_sha" \
+      GITHUB_ACTIONS=true GITHUB_RUN_ID="$retained_run_id" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$retained_run_id-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      SMOKE_IMAGE_TAG=contract-smoke-tag FIREMUD_SMOKE_SOURCE_ROOT="$source_root" \
+      FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" SMOKE_TEST_WORKFLOW_STOP=true \
+      SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$TEST_OWNERSHIP_DIR/stop-smoke-stack.sh"
+  )
+  [[ -e "$TEST_OWNERSHIP_DIR/$retained_run_id.down" && ! -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
+  local retained_cert_root
+  IFS= read -r retained_cert_root <"$TEST_OWNERSHIP_DIR/$retained_run_id.mounts"
+  [[ ! -e "${retained_cert_root%.grpc-mtls}.marker" ]]
   for drift in image build teardown retry; do
     FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
       SMOKE_TEST_PROTECTED_DRIFT="$drift" SMOKE_COMPOSE_UP_ATTEMPTS=2 SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS=0 \

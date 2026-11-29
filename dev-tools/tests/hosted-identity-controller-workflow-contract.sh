@@ -2534,12 +2534,24 @@ assert preparation_failure_check["env"]["RETRY_NAMESPACE_UID"] == (
 )
 assert preparation_failure["concurrency"]["group"] == "preview-allocation-lifecycle"
 assert "if" not in preparation_failure_check
+assert preparation_failure["steps"][0]["id"] == "preparation-failure-checkout"
+assert preparation_failure_steps["Set up kubectl for preparation failure proof check"]["id"] == (
+    "preparation-failure-kubectl"
+)
+assert preparation_failure_steps["Write namespace-manager kubeconfig for preparation failure proof check"]["id"] == (
+    "preparation-failure-kubeconfig"
+)
+setup_failure = (
+    "steps.preparation-failure-kubectl.outcome == 'failure' || "
+    "steps.preparation-failure-kubeconfig.outcome == 'failure'"
+)
 assert preparation_failure_comment["if"] == (
-    "${{ steps.recheck-preparation-failure.outputs.proceed == 'true' }}"
+    "${{ !cancelled() && steps.preparation-failure-checkout.outcome == 'success' && "
+    "(steps.recheck-preparation-failure.outputs.proceed == 'true' || " + setup_failure + ") }}"
 )
 assert "proof_unknown=true" in preparation_failure_check["run"]
 assert preparation_failure_comment["env"]["PREVIEW_PROOF_UNKNOWN"] == (
-    "${{ steps.recheck-preparation-failure.outputs.proof_unknown }}"
+    "${{ steps.recheck-preparation-failure.outputs.proof_unknown == 'true' || " + setup_failure + " }}"
 )
 assert '"preparation-diagnostic" : "replace"' in preparation_failure_comment["with"]["script"]
 assert preparation_failure_comment["name"] not in prepare_by_name
@@ -7521,6 +7533,8 @@ retry_workflow_run='{"conclusion":"success","run_attempt":2,"display_title":"Pre
 run_target_without_pull_request_metadata retry-stale-callback "$retry_workflow_run" 1
 run_target_without_pull_request_metadata retry-malformed-callback "$retry_workflow_run" 02
 run_target_without_pull_request_metadata retry-exact-callback "$retry_workflow_run" 2 2
+test "$(sed -n '2p' "$TEMP_DIR/target-retry-exact-callback.gh.log")" = \
+  'api --paginate --slurp repos/example/FireMUD/actions/runs/42/artifacts?per_page=100'
 
 # Source validation is integrated into the target step. Reject invalid source
 # identity before downloading any artifact or considering a privileged action.

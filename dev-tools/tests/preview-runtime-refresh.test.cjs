@@ -520,6 +520,19 @@ test('a newer completed dispatch displaces an active PR producer only with the e
   }
 });
 
+test('retained unrelated completed runs do not exhaust active-producer lookup', async () => {
+  const f = admissionFixture();
+  f.runs.push(...Array.from({length: 301}, (_, index) => f.makePullRequestRun({
+    id: 500 + index, status: 'completed', conclusion: 'success', display_title: 'Unrelated completed run',
+    created_at: '2024-01-01T00:00:00Z',
+  })));
+  const active = f.makePullRequestRun({id: 1100, created_at: '2024-01-01T00:01:00Z'});
+  f.runs.push(active);
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
+  assert.ok(f.state.producerReads.includes(active.id));
+  assert.deepEqual(f.sent, []);
+});
+
 test('a still-active exact producer is not excluded by age or pagination', async () => {
   const f = admissionFixture();
   f.runs.push(...Array.from({length: 100}, (_, i) => f.makePullRequestRun({
@@ -747,6 +760,23 @@ test('an unchanged final PR response cannot mask a base advance before send', as
   assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
   assert.equal(readsAfterClaim, 2);
   assert.deepEqual(f.sent, []);
+});
+
+test('preview-only admission applies current priority after the final base read', async () => {
+  const f = admissionFixture();
+  f.admission.input.base_ref = 'feature/stack';
+  f.admission.input.preview_only = true;
+  const getRef = f.admission.github.rest.git.getRef;
+  let claimedBaseReads = 0;
+  f.admission.github.rest.git.getRef = async request => {
+    const result = await getRef(request);
+    if (request.ref.startsWith('heads/') && f.claimRefs.size > 0 && ++claimedBaseReads === 2) {
+      f.state.labels = [];
+    }
+    return result;
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
+  assert.equal(f.sent.length, 0);
 });
 
 test('a headerless secondary limit waits one minute before rechecking the claimed tuple', async () => {
@@ -1552,8 +1582,10 @@ function expiredPublicationFixture(previewOnly = false) {
     assert.equal(request.request.retries, 0);
     const createdSince = request.created.slice(0, -3);
     const runs = publicationRuns.filter(run => Date.parse(run.created_at) >= Date.parse(createdSince));
-    (f.state.publisherCensus ??= []).push({createdSince, ids: runs.map(run => run.id)});
-    return {data: {total_count: runs.length, workflow_runs: runs}};
+    const offset = (request.page - 1) * request.per_page;
+    const page = runs.slice(offset, offset + request.per_page);
+    (f.state.publisherCensus ??= []).push({createdSince, ids: page.map(run => run.id)});
+    return {data: {total_count: runs.length, workflow_runs: page}};
   };
   actions.listWorkflowRunArtifacts = async request => {
     assert.deepEqual([request.run_id, request.name], [receiver.id, `pr-runtime-images-pr-merge-${A}-attempt-2`]);
@@ -1651,6 +1683,18 @@ test('exact expiry recorded after a failed download permits one replacement befo
       assert.equal(f.sent.length, proof === 'exact' ? 1 : 0);
     });
   }
+});
+
+test('an expired artifact can be replaced after an exact load failure before registry work', async () => {
+  const f = expiredPublicationFixture();
+  const [validation, login, write] = failedPublisherSteps(f);
+  validation.conclusion = 'success';
+  const download = {name: 'Download successful PR image artifacts', status: 'completed', conclusion: 'success'};
+  const load = {name: 'Load fixed-tag images', status: 'completed', conclusion: 'failure'};
+  const fence = {...login, name: 'Fence current source attempt before registry login'};
+  Object.assign(f.fixed, {conclusion: 'failure', steps: [download, validation, load, fence, login, write]});
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(f.sent.length, 1);
 });
 
 test('an expiry after a proven pre-login refusal permits one replacement', async () => {
@@ -1795,6 +1839,16 @@ test('preview-only wake holds a successful receiver with a live artifact or poss
       assert.deepEqual(f.sent, []);
     });
   }
+});
+
+test('complete publisher pagination discovers exact pre-write evidence on the second page', async () => {
+  const f = expiredPublicationFixture();
+  f.publicationRuns.unshift(...Array.from({length: 100}, (_, index) => ({
+    ...f.publisher, id: 1000 + index, display_title: 'Unrelated publication',
+  })));
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.deepEqual(f.state.publisherCensus.map(page => page.ids.length), [100, 1, 100, 1]);
+  assert.equal(f.sent.length, 1);
 });
 
 test('publisher census includes a matching handoff created before the upload', async () => {
@@ -2063,6 +2117,7 @@ async function execute(f, sent = []) {
     git: {getRef: async ({ref}) => {
       assert.equal(ref, 'heads/' + f.pr.base.ref);
       f.baseReads = (f.baseReads ?? 0) + 1;
+      f.afterBaseRead?.();
       return {data: f.baseReads === 1 ? f.base : f.latestBase ?? f.base};
     }},
     repos: {
@@ -2326,8 +2381,21 @@ for (const [name, mutate] of Object.entries({
     assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
   }
   mutate(r);
+  let unexpectedEventRows = 0;
+  if (name === 'wrongEvent') {
+    const actions = f.admission.github.rest.actions;
+    const list = actions.listWorkflowRuns;
+    actions.listWorkflowRuns = query => {
+      if (query.event === event && query.status === undefined) {
+        unexpectedEventRows++;
+        return {data: {total_count: 1, workflow_runs: [r]}};
+      }
+      return list(query);
+    };
+  }
   const expected = event === 'pull_request' ? 'dispatched-observed' : 'claim-held';
   assert.equal(await admitRuntimeRefresh(f.admission), expected);
+  if (name === 'wrongEvent') assert.ok(unexpectedEventRows > 0);
   assert.equal(f.sent.length, expected === 'dispatched-observed' ? 1 : 0);
 });
 for (const [name, mutate] of Object.entries({
@@ -2420,6 +2488,16 @@ test('priority removed before the final observer fence refuses dispatch', async 
   f.latestPr = {...f.pr, labels: []};
   assert.deepEqual(await execute(f), []);
   assert.equal(f.pullReads, 2);
+});
+
+test('observer compares source attempt after the final base read', async () => {
+  const f = fixture();
+  f.afterBaseRead = () => {
+    if (f.baseReads === 2) f.latestRun = {...f.run, run_attempt: f.run.run_attempt + 1};
+  };
+  assert.deepEqual(await execute(f), []);
+  assert.equal(f.baseReads, 2);
+  assert.equal(f.runReads, 2);
 });
 
 test('observer waits for a pending test merge and rereads a formerly stale merge tuple', async () => {

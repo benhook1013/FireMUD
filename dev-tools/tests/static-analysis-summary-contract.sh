@@ -329,8 +329,8 @@ async function assertCompletionOrders() {
           });
           calls.paginate.length = 0;
           await run(github, context, core);
-          const reads = comments[0]?.body.includes("checks passed") ? 5 : 3;
-          if (calls.paginate.length !== reads) throw new Error("producer selection should repeat only before publishing a pass");
+          const reads = /checks (passed|failed)/.test(comments[0]?.body ?? "") ? 5 : 3;
+          if (calls.paginate.length !== reads) throw new Error("producer selection should repeat for terminal snapshots");
         };
         await callback(first);
         if (creates !== 1 || updates !== 0 || comments.length !== 1 || !comments[0].body.includes("still running")) {
@@ -474,9 +474,19 @@ async function assertAssociationSelection() {
     pullRequestReads = 0;
     for (const values of Object.values(calls)) values.length = 0;
   };
+  const getPull = github.rest.pulls.get;
   for (const associations of [[{number: 99}, {number: 42}], [{number: 42}, {number: 99}]]) {
     reset(); source.pull_requests = associations;
-    await run(github, context, core);
+    github.rest.pulls.get = async input => {
+      if (input.pull_number !== 42) throw new Error("canonical live reads must use PR 42");
+      return getPull(input);
+    };
+    try {
+      await run(github, context, core);
+    } finally {
+      github.rest.pulls.get = getPull;
+    }
+    if (pullRequestReads < 2) throw new Error("both live comparison reads are required");
     const commentLookups = calls.paginate.filter(({method}) => method === commentsList);
     if (calls.updated.length !== 1 || commentLookups.length !== 1 || commentLookups[0].input.issue_number !== 42) {
       throw new Error("unrelated associations must not hide or redirect canonical PR publication");
@@ -610,7 +620,7 @@ async function assertFinalProducerRead() {
   const originalPaginate = github.paginate;
   const originalRequest = github.request;
   const originalGetRun = github.rest.actions.getWorkflowRun;
-  for (const change of ["codeql-attempt", "license-outcome", "superseding-codeql", "stable", "codeql-rerun-during-license",
+  for (const change of ["codeql-attempt", "license-outcome", "superseding-codeql", "stable", "codeql-rerun-during-license", "codeql-rerun-during-final-license",
     "pending-to-failure", "stable-pending"]) {
     const licensePending = ["pending-to-failure", "stable-pending"].includes(change);
     currentHeadSha = headSha; currentBaseSha = baseSha;
@@ -645,6 +655,9 @@ async function assertFinalProducerRead() {
       if (change === "codeql-rerun-during-license" && id === 200 && licenseJobReads === 2) {
         return {data: {...result.data, run_attempt: 2}};
       }
+      if (change === "codeql-rerun-during-final-license" && id === 200 && directReads.includes(300)) {
+        return {data: {...result.data, run_attempt: 2}};
+      }
       if (change === "license-outcome" && id === 300) {
         return {data: {...result.data, status: "in_progress", conclusion: null}};
       }
@@ -664,7 +677,7 @@ async function assertFinalProducerRead() {
     if (change === "stable" || change === "stable-pending") {
       const published = [...calls.updated.slice(before[0]), ...calls.created.slice(before[1])];
       const headline = licensePending ? "Static analysis checks are still running" : "Static analysis checks passed";
-      if (directReads.join(",") !== "200,300" || published.length !== 1 ||
+      if (![200, 300].every(id => directReads.includes(id)) || published.length !== 1 ||
           !published[0].body.includes(headline)) {
         throw new Error("a stable selection must recheck both attempts and publish its current headline");
       }
@@ -1005,6 +1018,26 @@ async function assertInterruptedRecovery() {
     throw new Error("head movement while listing comments must not write stale proof");
   }
   reset();
+  let commentsListed = false;
+  github.paginate = async (method, input) => {
+    const rows = await originalPaginate(method, input);
+    if (method === commentsList) commentsListed = true;
+    if (commentsListed && method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml") {
+      const next = {...rows.find(row => row.id === 200), id: 390, created_at: "2026-09-27T00:00:00Z",
+        status: "in_progress", conclusion: null};
+      return rememberWorkflowRuns([...rows, next]);
+    }
+    return rows;
+  };
+  try {
+    await run(github, context, core);
+    if (!commentsListed || calls.updated.length || calls.created.length || calls.deleted.length) {
+      throw new Error("newer pending producer must prevent an obsolete failure comment");
+    }
+  } finally {
+    github.paginate = originalPaginate;
+  }
+  reset();
   github.paginate = async () => { throw new Error("provider interrupted"); };
   let failed = false;
   try { await run(github, context, core); } catch (error) {
@@ -1026,7 +1059,7 @@ run(github, context, core).then(async () => {
   if (!jobRequests.slice(initialCallbackStart).some(input => input.run_id === 270 && input.attempt_number === 1)) {
     throw new Error("initial metadata race was not classified from its exact candidate attempt");
   }
-  if (calls.paginate.length !== 3) throw new Error(`expected three paginated calls, got ${calls.paginate.length}`);
+  if (calls.paginate.length !== 5) throw new Error(`expected five paginated calls for the failed snapshot, got ${calls.paginate.length}`);
   if (!calls.paginate.every(({ input }) => input.per_page === 100)) throw new Error("all API listings must request page size 100");
   if (calls.updated.length !== 1 || calls.updated[0].comment_id !== 2) throw new Error("oldest bot summary was not updated");
   if (calls.deleted.length !== 1 || calls.deleted[0] !== 3) throw new Error("only the later duplicate should be deleted");
@@ -1047,7 +1080,7 @@ run(github, context, core).then(async () => {
     const before = mutationCounts();
     await run(github, context, core);
     assert(!mutationsChanged(before), "invalid source must not alter comments");
-    assert.equal(calls.paginate.length, 3, "invalid source must not query runs");
+    assert.equal(calls.paginate.length, 5, "invalid source must not query runs");
   }
   Object.assign(source, validSource);
   pullRequestReads = 0;
@@ -1124,6 +1157,7 @@ run(github, context, core).then(async () => {
   github.paginate = savedPaginate;
   github.request = async (route, input) => {
     if (input.run_id !== 200) return savedRequest(route, input);
+    if (input.attempt_number !== 2) throw new Error("partial rerun must read attempt 2");
     const job = (id, name) => ({id, name, run_id: 200, run_attempt: 2, head_sha: currentHeadSha,
       status: "completed", conclusion: "success",
       steps: name === "CodeQL Gate" ? [

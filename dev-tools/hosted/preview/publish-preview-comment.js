@@ -57,7 +57,10 @@ function commentTimestamp(comment) {
 function oldestPreviewComment(comments, marker) {
   const isBotAuthored = (comment) => comment.user?.login === "github-actions[bot]";
   const isWorkflowComment = (comment) =>
-    isBotAuthored(comment) && (comment.body ?? "").includes(marker);
+    isBotAuthored(comment) && (marker === PREPARATION_DIAGNOSTIC_MARKER
+      ? (comment.body ?? "").startsWith(marker)
+      : !(comment.body ?? "").startsWith(PREPARATION_DIAGNOSTIC_MARKER) &&
+        (comment.body ?? "").includes(marker));
   const isLegacyWorkflowComment = (comment) =>
     marker === PREVIEW_SUMMARY_MARKER && isBotAuthored(comment) &&
     (comment.body ?? "").startsWith(LEGACY_SUMMARY_PREFIX);
@@ -355,6 +358,14 @@ async function publishPreviewComment({
       issue_number: prNumber,
       body,
     });
+  }
+
+  if (mode === "success" && !preparationDiagnostic) {
+    const diagnostics = oldestPreviewComment(comments, PREPARATION_DIAGNOSTIC_MARKER).previewComments;
+    for (const diagnostic of diagnostics) {
+      if (String(diagnostic.id) === String(existing?.id)) continue;
+      await deleteCommentIfPresent(github, context, diagnostic);
+    }
   }
 
   for (const comment of previewComments) {

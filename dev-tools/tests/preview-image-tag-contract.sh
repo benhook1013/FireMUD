@@ -119,6 +119,7 @@ assert_base_image_reuse_contract "$trusted_workflow"
 assert_branch_publication_contract() {
   local runtime_workflow="$1" docker_workflow="$2"
   python3 - "$runtime_workflow" "$docker_workflow" <<'PY'
+import re
 import sys
 from pathlib import Path
 
@@ -199,7 +200,13 @@ for required in (
 ):
     if required not in publish_text:
         raise SystemExit(f"canonical promotion is missing: {required}")
-if "needs.smoke-full.result == 'success'" not in str(publish.get("if", "")):
+promotion_guard = str(publish.get("if", "")).strip()
+promotion_guard = re.sub(
+    r"\(needs\.image-meta\.outputs\.head_branch == 'main' \|\| needs\.image-meta\.outputs\.head_branch == 'develop'\)",
+    "protected_branch", promotion_guard,
+)
+promotion_terms = {term.strip() for term in promotion_guard[3:-2].split("&&")}
+if "||" in promotion_guard or "needs.smoke-full.result == 'success'" not in promotion_terms:
     raise SystemExit("canonical promotion must require successful full-stack smoke")
 
 docker_text = str(docker)
@@ -271,7 +278,8 @@ elif mutation == "unprotected-writer":
     job["if"] = job["if"].replace("needs.image-meta.outputs.head_branch == 'main'", "true")
 elif mutation == "unqualified-promotion":
     job = workflow["jobs"]["publish-runtime-images"]
-    job["if"] = job["if"].replace("needs.smoke-full.result == 'success'", "true")
+    clause = "needs.smoke-full.result == 'success'"
+    job["if"] = job["if"].replace(clause, f"({clause} || needs.smoke-full.result == 'failure')")
 elif mutation == "tag-only-smoke":
     del workflow["jobs"]["smoke-full"]["with"]["runtime_digests"]
 else:

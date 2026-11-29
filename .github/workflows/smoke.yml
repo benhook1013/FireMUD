@@ -553,6 +553,8 @@ jobs:
             const repo = context.repo.repo;
             const headSha = context.payload.pull_request.head.sha;
             const baseRef = context.payload.pull_request.base.ref;
+            const isBaseRetarget = context.payload.changes?.base?.ref != null;
+            const retargetObservedAt = isBaseRetarget ? Date.parse(context.payload.pull_request.updated_at ?? "") : null;
             const eventBaseSha = context.payload.pull_request.base.sha;
             const eventMergeSha = context.sha;
             const prNumber = String(context.payload.pull_request.number);
@@ -628,7 +630,7 @@ jobs:
             }
 
             // Current producer definition; the contract test reports fingerprint upkeep.
-            const canonicalRuntimeWorkflowSha256 = "c3117366b4217c9203e8c3c5e167f227c329de1529e37e21915a65353eda3f23";
+            const canonicalRuntimeWorkflowSha256 = "beed919b461dae0817968607e949967dabb121aa0cf1216d626c2a079eb63ff3";
             // The previous archive format does not change this definition's independently valid smoke proof.
             const canonicalMergeOnlyArtifactRuntimeWorkflowSha256 = "004af984d2aa7ab023758cbc38c6c20f92976b8f07040c9a4965bda6616d5dd5";
             const outgoingTrustedRefreshRuntimeWorkflowSha256 = new Set([
@@ -1107,7 +1109,6 @@ jobs:
                       }
                       if (sourceEvent === "pull_request") {
                         const pullRequests = run.pull_requests ?? [];
-                        const isBaseRetarget = context.payload.changes?.base?.ref != null;
                         // Equal base commits can belong to different branches.
                         // A retarget requires positive native ref attribution.
                         if (
@@ -1126,7 +1127,8 @@ jobs:
                       if (!Number.isFinite(createdAt) || !positiveInteger(run.id)) {
                         throw new Error("matching runtime-images run has invalid native chronology");
                       }
-                      if (identity.retargetObservedAt != null && createdAt <= identity.retargetObservedAt) continue;
+                      if (sourceEvent === "repository_dispatch" && isBaseRetarget &&
+                          (!Number.isFinite(retargetObservedAt) || createdAt <= retargetObservedAt)) continue;
                       matchingRuns.push({ run, createdAt });
                     }
                   }
@@ -1353,20 +1355,17 @@ jobs:
                 currentIdentity,
                 selection
               );
-              if (!matching && currentIdentity.sourceEvent === "pull_request" &&
-                  context.payload.changes?.base?.ref != null) {
-                const retargetObservedAt = Date.parse(context.payload.pull_request.updated_at ?? "");
+              if (!matching && currentIdentity.sourceEvent === "pull_request" && isBaseRetarget) {
                 const current = await resolveCurrentIdentity("Checking exact post-retarget runtime refresh", true);
                 if (current?.obsolete) return;
-                if (current && Number.isFinite(retargetObservedAt)) {
-                  const retargetIdentity = {...current, retargetObservedAt};
-                  const retargetTitle = runtimeDisplayTitle(retargetIdentity);
+                if (current) {
+                  const retargetTitle = runtimeDisplayTitle(current);
                   const replacement = await findMatchingRuntimeImagesRun(
-                    "repository_dispatch", retargetTitle, retargetIdentity, selection
+                    "repository_dispatch", retargetTitle, current, selection
                   );
                   if (replacement) {
                     matching = replacement;
-                    selectedIdentity = retargetIdentity;
+                    selectedIdentity = current;
                     selectedDisplayTitle = retargetTitle;
                   }
                 }
@@ -1520,7 +1519,9 @@ jobs:
                   const afterAttempt = await compare();
                   if (Date.now() - started >= timeoutMs) return "retry";
                   if (afterAttempt !== "current") return afterAttempt;
-                  return await currentCanonicalPlayAttempt(matching) ? "current" : "retry";
+                  if (!await currentCanonicalPlayAttempt(matching)) return "retry";
+                  const finalPlayComparison = await compare();
+                  return Date.now() - started >= timeoutMs ? "retry" : finalPlayComparison;
                 } catch (error) {
                   if (error instanceof TerminalGitHubRequestError) throw error;
                   if (!isTransientOptionalGitHubError(error)) throw error;
@@ -1573,6 +1574,17 @@ jobs:
                         .addRaw("Known PLAY failed: ERROR ENTITLEMENT_UNAVAILABLE after LOGIN. Held-admission qualification and authenticated cleanup passed. No runtime qualification, image export, or publication.")
                         .write();
                       return;
+                    }
+                  }
+                  if (matching.event === "repository_dispatch") {
+                    const failedComparison = await resolveCurrentIdentity(
+                      "Rechecking the comparison before reporting a failed runtime refresh", true
+                    );
+                    if (failedComparison?.obsolete) return;
+                    if (!failedComparison || identityKey(failedComparison) !== identityKey(selectedIdentity)) {
+                      if (currentIdentity.sourceEvent === "repository_dispatch") currentIdentity = failedComparison;
+                      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                      continue;
                     }
                   }
                   core.setFailed(
@@ -1952,7 +1964,7 @@ jobs:
                     break smokeGatePolling;
                   }
                 }
-                // The selected completed-success attempt is the last awaited validation.
+                // Observe the exact selected attempt before the last live comparison check.
                 let finalSelected;
                 try {
                   ({ data: finalSelected } = await withTransientGitHubRetry(
@@ -1975,6 +1987,19 @@ jobs:
                   )) continue smokeGatePolling;
                   break smokeGatePolling;
                 }
+                if (needsLiveComparison) {
+                  const afterProducer = await resolveCurrentIdentity("Checking comparison after final runtime attempt", true);
+                  if (afterProducer?.obsolete) return;
+                  if (!afterProducer || identityKey(afterProducer) !== identityKey(selectedIdentity)) {
+                    if (currentIdentity.sourceEvent === "repository_dispatch") currentIdentity = afterProducer;
+                    if (await retryExactSelection(
+                      "PR comparison changed after the final runtime attempt read; retry exact selection.",
+                      {requirePendingPrimary: false}
+                    )) continue smokeGatePolling;
+                    break smokeGatePolling;
+                  }
+                }
+                if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                 return;
               }
 
