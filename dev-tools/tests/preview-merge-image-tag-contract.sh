@@ -463,9 +463,11 @@ PY_RECEIPT
         source="$(jq -c '.created_at="2024-09-21T00:01:00Z"' <<<"$source")"
         cached_source="$(jq -c '.id=107 | .created_at="2024-09-21T00:00:00Z"' <<<"$alt_source")"
         alt_publisher="$(jq -c '.status="completed" | .conclusion="success"' <<<"$alt_publisher")"
-      elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_slow_proof || "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun ]]; then
+      elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_slow_proof || "$GH_FIXTURE" == publisher_replacement_handoff_terminal_* ]]; then
         alt_publisher="$(jq -c '.status="completed" | .conclusion="success" | .display_title += " attempt-1"' <<<"$alt_publisher")"
-        if [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun ]]; then
+        if [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_producer_rerun ]]; then
+          alt_publisher="$(jq -c '.conclusion="failure"' <<<"$alt_publisher")"
+        elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun ]]; then
           if (( reads <= 1 )); then
             alt_publisher="$(jq -c '.conclusion="failure"' <<<"$alt_publisher")"
           else
@@ -581,6 +583,10 @@ PY_RECEIPT
         printf '%s' "$alt_publisher"
         ;;
       *actions/runs/104/attempts/2/jobs?per_page=100)
+        if [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_skip ]]; then
+          printf '%s' '{"total_count":1,"jobs":[{"run_id":104,"run_attempt":2,"name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"skipped","steps":[]}]}'
+          exit
+        fi
         printf '%s' '{"total_count":1,"jobs":[{"run_id":104,"run_attempt":2,"name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"success","steps":[{"name":"Publish fixed PR image tags","status":"completed","conclusion":"success"}]}]}'
         ;;
       *actions/runs/"$publisher_id"/artifacts?*)
@@ -632,6 +638,12 @@ PY_RECEIPT
         printf '%s' "$publisher"
         ;;
       *actions/runs/"$publisher_id"/attempts/2/jobs?per_page=100)
+        if [[ "$GH_FIXTURE" == publisher_bound_skip* ]]; then
+          count=1
+          [[ "$GH_FIXTURE" != publisher_bound_skip_incomplete ]] || count=2
+          printf '{"total_count":%s,"jobs":[{"run_id":102,"run_attempt":2,"name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"skipped","steps":[]}]}' "$count"
+          exit
+        fi
         publication_step='{"name":"Publish fixed PR image tags","status":"completed","conclusion":"success"}'
         unrelated_step='{"name":"Load fixed-tag images","status":"completed","conclusion":"success"}'
         case "$GH_FIXTURE" in
@@ -680,7 +692,9 @@ PY_RECEIPT
           jq -cn --argjson publisher "$publisher" --arg fixture "$GH_FIXTURE" '
             def other($id): $publisher | .id=$id | .display_title="Unrelated publication";
             def page($total; $runs): {total_count:$total,workflow_runs:$runs};
-            if $fixture == "publisher_inventory_over_limit" then
+            if $fixture == "publisher_inventory_at_limit" then
+              [range(0; 10) as $n | page(1000; [range(200 + $n*100; 300 + $n*100) | other(.)])]
+            elif $fixture == "publisher_inventory_over_limit" then
               [range(0; 10) as $n | page(1001; [range(200 + $n*100; 300 + $n*100) | other(.)])]
               + [page(1001; [$publisher])]
             elif $fixture == "publisher_inventory_page_two" then
@@ -720,6 +734,9 @@ PY_RECEIPT
         elif [[ "$GH_FIXTURE" == publisher_replacement_handoff* && "$*" == *created=2024-09-21T00:02:00Z* ]]; then
           if [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun && "$reads" -ge 2 ]]; then
             : >"$GH_FIXTURE_STATE.alternate-rerun-observed"
+          fi
+          if [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_producer_rerun && "$reads" -ge 2 ]]; then
+            : >"$GH_FIXTURE_STATE.producer-rerun"
           fi
           printf '[{"total_count":1,"workflow_runs":[%s]}]' "$alt_publisher"
         elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_missing_direct ]]; then
@@ -811,8 +828,11 @@ PY_RECEIPT
             fi
           elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_newest_failed ||
                    "$GH_FIXTURE" == publisher_replacement_handoff_slow_proof ||
-                   "$GH_FIXTURE" == publisher_replacement_handoff_terminal_rerun ]]; then
+                   "$GH_FIXTURE" == publisher_replacement_handoff_terminal_* ]]; then
             failed_source="$(jq -c '.id=105 | .created_at="2024-09-21T00:04:00Z" | .conclusion="failure"' <<<"$source")"
+            if [[ "$GH_FIXTURE" == publisher_replacement_handoff_terminal_producer_rerun && -e "$GH_FIXTURE_STATE.producer-rerun" ]]; then
+              failed_source="$(jq -c '.run_attempt += 1 | .status="in_progress" | .conclusion=null' <<<"$failed_source")"
+            fi
             printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$failed_source" "$alt_source"
           elif (( reads == 0 )); then
             printf '[{"total_count":1,"workflow_runs":[%s]}]' "$source"
@@ -925,7 +945,7 @@ GH_FIXTURE=publisher_inventory_page_two HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 \
   timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/publisher-page-two.out"
 grep -Fq 'Trusted PR image publisher 102 succeeded' "$TEMP_DIR/publisher-page-two.out"
 for publisher_fixture in publisher_inventory_missing_page publisher_inventory_truncated \
-  publisher_inventory_over_limit publisher_inventory_bad_time publisher_inventory_before_window \
+  publisher_inventory_over_limit publisher_inventory_at_limit publisher_inventory_bad_time publisher_inventory_before_window \
   publisher_inventory_wrong_event publisher_inventory_decimal_count publisher_inventory_decimal_id; do
   publisher_status=0
   publisher_output="$(
@@ -935,7 +955,7 @@ for publisher_fixture in publisher_inventory_missing_page publisher_inventory_tr
   )" || publisher_status=$?
   test "$publisher_status" = 1
   case "$publisher_fixture" in
-    publisher_inventory_missing_page|publisher_inventory_truncated|publisher_inventory_over_limit)
+    publisher_inventory_missing_page|publisher_inventory_truncated|publisher_inventory_over_limit|publisher_inventory_at_limit)
       grep -Fq 'GitHub runtime-image publisher inventory is incomplete or inconsistent' <<<"$publisher_output"
       ;;
     *)
@@ -1238,6 +1258,36 @@ GH_FIXTURE=publisher_replacement_handoff_budget GH_FIXTURE_STATE="$TEMP_DIR/repl
   timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/replacement-budget.out" 2>&1
 test -f "$TEMP_DIR/replacement-budget.direct-bounded"
 grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/replacement-budget.out"
+
+# A verified skipped publication job is a terminal no-op, while an incomplete
+# job inventory cannot establish the same outcome.
+for publisher_fixture in publisher_bound_skip publisher_bound_skip_incomplete publisher_replacement_handoff_terminal_skip publisher_replacement_handoff_terminal_producer_rerun; do
+  publisher_status=0
+  publisher_output="$(
+    GH_FIXTURE="$publisher_fixture" GH_FIXTURE_STATE="$TEMP_DIR/$publisher_fixture" GH_FIXTURE_CLOCK_STEP=4 \
+      HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+      HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+      timeout 20s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+  )" || publisher_status=$?
+  test "$publisher_status" = 1
+  case "$publisher_fixture" in
+    publisher_bound_skip)
+      grep -Fq 'skipped fixed-tag publication' <<<"$publisher_output"
+      ;;
+    publisher_bound_skip_incomplete)
+      grep -Fq 'Timed out waiting for trusted PR image publisher' <<<"$publisher_output"
+      if grep -Fq 'skipped fixed-tag publication' <<<"$publisher_output"; then exit 1; fi
+      ;;
+    publisher_replacement_handoff_terminal_skip)
+      grep -Fq 'workflow 105 completed with failure' <<<"$publisher_output"
+      ;;
+    publisher_replacement_handoff_terminal_producer_rerun)
+      test -e "$TEMP_DIR/$publisher_fixture.producer-rerun"
+      grep -Fq 'Timed out waiting for runtime-images workflow' <<<"$publisher_output"
+      if grep -Fq 'workflow 105 completed with failure' <<<"$publisher_output"; then exit 1; fi
+      ;;
+  esac
+done
 
 # Replacement producer rows can stay fixed while their publisher evidence changes.
 GH_FIXTURE=publisher_replacement_handoff_final_publisher GH_FIXTURE_STATE="$TEMP_DIR/replacement-final-publisher" \

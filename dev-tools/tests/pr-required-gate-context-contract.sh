@@ -412,11 +412,13 @@ EOF
 
 python3 - "$ROOT_DIR" <<'PY'
 import ast
+import io
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tokenize
 
 import yaml
 
@@ -455,7 +457,15 @@ def translate_actions(body, values):
             return values[value]
         return translations[value]
 
-    return tokens.sub(translate, body)
+    translated = tokens.sub(translate, body)
+    previous = None
+    for token in tokenize.generate_tokens(io.StringIO(translated.strip()).readline):
+        if token.type in (tokenize.NEWLINE, tokenize.NL):
+            continue
+        if token.type == tokenize.STRING and previous == tokenize.STRING:
+            raise ValueError("Actions expression does not allow adjacent string literals")
+        previous = token.type
+    return translated
 
 
 def evaluate(expression, action, base_ref, event="pull_request"):
@@ -655,6 +665,13 @@ for forbidden in ("{name}", "{0.attr}", "{0[0]}", "{0:04}", "{0!r}", "{{0}}", "{
 
 assert evaluate("github.event.changes.base.ref == null", "edited", None)
 assert not evaluate("'null' == 'None'", "edited", None)
+assert evaluate("'it''s' == 'IT''S'", "edited", None)
+try:
+    evaluate("true && 'run' 'me'", "edited", None)
+except ValueError:
+    pass
+else:
+    raise AssertionError("Actions expressions cannot concatenate adjacent literals")
 assert evaluate("'room!=hall||garden' == 'room!=hall||garden'", "edited", None)
 assert not evaluate("'room!=hall' == 'room != hall'", "edited", None)
 
@@ -1149,12 +1166,11 @@ const assert = require("node:assert/strict");
 const script = require("node:fs").readFileSync(process.argv[2], "utf8");
 const head = "a".repeat(40), base = "b".repeat(40), merge = "c".repeat(40);
 const title = `Build Runtime Images secure-pr-artifact pr-42 base-${base} head-${head} merge-${merge} mode-required`;
-const cancellationInventoryBody = script.match(/const preExecutionCancelledJobNames = new Set\(\[([\s\S]*?)\]\);/)[1];
-const cancellationInventory = new Function(`return [${cancellationInventoryBody}];`)();
-const canonicalCancellationInventory = JSON.parse(require("node:fs").readFileSync(process.argv[2] + ".cancelled-job-names.json", "utf8"));
+// The mock inventory comes from the real workflow's declared jobs, so the
+// executed tracker must accept the canonical inventory and refuse partial ones.
+const cancellationInventory = JSON.parse(require("node:fs").readFileSync(
+  process.argv[2] + ".cancelled-job-names.json", "utf8"));
 assert.equal(new Set(cancellationInventory).size, cancellationInventory.length);
-assert.deepEqual([...cancellationInventory].sort(), canonicalCancellationInventory.sort(),
-  "bounded cancellation inventory must match all canonical runtime workflow job names");
 const context = { repo: { owner: "example", repo: "firemud" }, sha: merge,
   payload: { pull_request: { number: 42, head: { sha: head, repo: {full_name: "example/firemud"}},
     base: { ref: "develop", sha: base }, created_at: "2026-09-01T00:00:00Z" } } };

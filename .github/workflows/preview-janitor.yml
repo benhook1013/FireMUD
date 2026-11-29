@@ -34,17 +34,6 @@ jobs:
       - name: Set up canonical GitHub CLI
         uses: ./.github/actions/setup-gh
 
-      - name: Set up canonical Python
-        uses: ./.github/actions/setup-python
-        with:
-          requirements: yaml
-
-      - name: Resolve certificate identity mode
-        id: certificate-identity
-        uses: ./.github/actions/resolve-certificate-identity-mode
-        with:
-          values-file: k8s/helm/firemud/values-hosted-shared.example.yaml
-
       - name: Set up kubectl
         uses: ./.github/actions/setup-kubectl
 
@@ -57,6 +46,21 @@ jobs:
           content: ${{ secrets.TRUSTED_HOSTED_PREVIEW_NAMESPACE_MANAGER_KUBECONFIG }}
           path: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
           export-to-github-env: 'false'
+
+      - name: Verify preview cluster access
+        id: cluster-access
+        env:
+          KUBECONFIG: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
+        run: |
+          kubectl get namespace kube-system >/dev/null
+          kubectl auth can-i list namespaces --all-namespaces
+          bash ./dev-tools/hosted/shared/check-kubectl-version-skew.sh
+
+      - name: Resolve certificate identity mode
+        id: certificate-identity
+        uses: ./.github/actions/resolve-certificate-identity-mode
+        with:
+          values-file: k8s/helm/firemud/values-hosted-shared.example.yaml
 
       - name: Check hosted identity requester credentials
         id: requester-credentials
@@ -79,14 +83,6 @@ jobs:
           content: ${{ secrets.TRUSTED_HOSTED_IDENTITY_REQUESTER_KUBECONFIG }}
           path: ${{ runner.temp }}/hosted-identity-requester.kubeconfig
           export-to-github-env: 'false'
-
-      - name: Verify preview cluster access
-        env:
-          KUBECONFIG: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
-        run: |
-          kubectl get namespace kube-system >/dev/null
-          kubectl auth can-i list namespaces --all-namespaces
-          bash ./dev-tools/hosted/shared/check-kubectl-version-skew.sh
 
       - name: Prune stale preview namespaces
         env:
@@ -115,6 +111,15 @@ jobs:
               exit 1
               ;;
           esac
+
+      - name: Prune stale preview namespaces without certificate tooling
+        if: ${{ failure() && steps.cluster-access.outcome == 'success' && steps.certificate-identity.outcome == 'failure' }}
+        env:
+          KUBECONFIG: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh --apply
 
       - name: Remove hosted identity requester kubeconfig
         if: ${{ always() }}

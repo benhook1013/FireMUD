@@ -674,6 +674,9 @@ if [[ "$1" == api && "$resource" == 'repos/example/FireMUD/actions/workflows/173
     echo "recent source inventory used an unexpected event filter: $*" >&2
     exit 1
   fi
+  if [[ -n "${FAKE_COMPLETED_SOURCE_LOOKUPS:-}" ]]; then
+    printf '%s\n' "$*" >> "$FAKE_COMPLETED_SOURCE_LOOKUPS"
+  fi
   [[ -n "$payload" ]] || payload='{"total_count":0,"workflow_runs":[]}'
   if [[ "$*" == *per_page=1 ]]; then
     jq -c 'if type == "array" then .[0] else . end | {total_count,workflow_runs:(.workflow_runs[:1])}' <<<"$payload"
@@ -1944,12 +1947,14 @@ run_proof_retry_contract() (
 
   reset_case
   seed_staged_holder RESERVED
+  competing_row="$(jq -c '.data["pr-901"] | fromjson | .phase = "SEND_STARTED"' "$FAKE_RETRY_HOLDER")"
   if FAKE_PR_901_NAMESPACE_ABSENT=true FAKE_RETRY_PATCH_CASE=superseded-rollback-conflict \
     fixture_reconcile >"$case_output" 2>&1; then
     echo 'a competing send-start allowed the Namespace absence rollback' >&2
     exit 1
   fi
-  jq -e '.data["pr-901"] | fromjson | .phase == "SEND_STARTED" and .count == 2' "$FAKE_RETRY_HOLDER" >/dev/null
+  jq -e --argjson expected "$competing_row" \
+    '(.data["pr-901"] | fromjson) == $expected' "$FAKE_RETRY_HOLDER" >/dev/null
   test ! -e "$FAKE_DISPATCH_LOG"
 
   reset_case
@@ -4844,6 +4849,7 @@ for native_completed_case in head merge; do
       FAKE_PR_901_REQUESTED_HEAD=head-901 \
       FAKE_PR_901_PROOF_COMPLETE=false \
       FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[]}]' \
+      FAKE_COMPLETED_SOURCE_LOOKUPS="$TEMP_DIR/completed-source-$native_completed_case.calls" \
       PREVIEW_MAX_ACTIVE=2 \
       bash "$RECONCILER_RUN"
   ) > "$reconciler_recent_source_handoff_output"
@@ -4853,6 +4859,11 @@ for native_completed_case in head merge; do
   test ! -e "$FAKE_ANNOTATE_LOG"
   test ! -e "$FAKE_DISPATCH_LOG"
   test -s "$FAKE_RECENT_HANDOFF_LOOKUP_LOG"
+  mapfile -t completed_queries < "$TEMP_DIR/completed-source-$native_completed_case.calls"
+  test "${#completed_queries[@]}" -eq 3
+  [[ "${completed_queries[0]}" == *"event=repository_dispatch -f status=completed -f branch=develop -f per_page=1" ]]
+  [[ "${completed_queries[1]}" == *"event=pull_request -f status=completed -f head_sha=$preview_head_sha -f per_page=1" ]]
+  [[ "${completed_queries[2]}" == *"event=pull_request -f status=completed -f head_sha=$preview_merge_sha -f per_page=1" ]]
 done
 unset FAKE_RECENT_PREVIEW_MERGE_RUNS_JSON
 

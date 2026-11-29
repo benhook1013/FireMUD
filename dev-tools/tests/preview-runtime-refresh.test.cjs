@@ -151,9 +151,9 @@ function admissionFixture() {
       createDispatchEvent: async payload => {
         sent.push(payload);
         if (state.dispatchError) throw state.dispatchError;
-        // Registration becomes visible after the fixture's first two-second wait.
         state.newRun = makeRun({id: state.nextId++, created_at: state.dispatchCreatedAt ??
           new Date(state.now + 2000).toISOString()});
+        if (!state.keepHidden && (state.dispatchStatus ?? 204) === 204) runs.push(state.newRun);
         if (state.loseDispatchResponse) throw new Error('response lost after dispatch acceptance');
         return {status: state.dispatchStatus ?? 204};
       },
@@ -168,7 +168,6 @@ function admissionFixture() {
   sleep: async milliseconds => {
     state.waits.push(milliseconds);
     state.afterWait?.();
-    if (!state.keepHidden && state.newRun && !runs.includes(state.newRun)) runs.push(state.newRun);
   }};
   return {admission, makeRun, makePullRequestRun, runs, admissionRuns, admissionAttempts, sent, state,
     warnings, messages, outputs, claimRefs, claimTags, receiverJobs};
@@ -249,9 +248,9 @@ function proveFixtureDispatchBase(f, run) {
   }]);
 }
 
-test('serialized admission waits for the first exact receiver before releasing the permit', async () => {
+test('later admission suppresses dispatch after observing the existing exact receiver', async () => {
   const f = admissionFixture();
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   proveFixtureDispatchBase(f, f.runs[0]);
   assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
   const [tag] = f.claimTags.values();
@@ -326,13 +325,12 @@ test('a newer exact failure visible during live identity lookup defeats stale ac
   let identityReads = 0;
   api.get = async (...args) => {
     if (++identityReads === 3) {
-      assert.ok(f.state.lookups.some(({status, runIds}) => status === undefined && runIds.includes(old.id)));
-      assert.deepEqual(f.state.producerReads, [], 'the first inventory does not authorize reuse');
+      assert.deepEqual(f.state.lookups, [], 'inventory starts after the live comparison is read');
       f.runs.push(failed);
     }
     return readPull(...args);
   };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
   assert.ok(identityReads >= 4, 'changed inventory must recheck tuple before claim and dispatch');
 });
@@ -351,7 +349,7 @@ test('a completed successor observed after the active attempt lookup defeats sta
     if (request.run_id === active.id && !f.runs.includes(completed)) f.runs.push(completed);
     return retained;
   };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
 });
 
@@ -363,8 +361,7 @@ test('an exact native active producer appearing during live identity validation 
   let identityReads = 0;
   api.get = async (...args) => {
     if (++identityReads === 3) {
-      assert.ok(f.state.lookups.length > 0);
-      assert.ok(f.state.lookups.every(({runIds}) => runIds.length === 0));
+      assert.deepEqual(f.state.lookups, [], 'inventory starts after the live comparison is read');
       f.runs.push(producer);
     }
     return readPull(...args);
@@ -407,7 +404,7 @@ test('a direct producer finishing during the last completed-run query cannot sup
       Object.assign(producer, {status: 'completed', conclusion: 'failure'});
     }
   };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.state.producerReads, [producer.id, producer.id]);
   assert.equal(f.sent.length, 1);
 });
@@ -494,7 +491,7 @@ test('completed producers still permit an exact repair', async () => {
         id: 300, status: 'completed', conclusion, created_at: new Date(f.state.now - 60000).toISOString(),
       }));
     }
-    assert.equal(await admitRuntimeRefresh(f.admission), conclusion ? 'dispatched-observed' : 'already-active');
+    assert.equal(await admitRuntimeRefresh(f.admission), conclusion ? 'dispatch-accepted' : 'already-active');
     assert.equal(f.sent.length, conclusion ? 1 : 0);
     assert.ok(f.state.lookups.some(call => call.event === 'pull_request' &&
       call.status === undefined && call.runIds.includes(299)));
@@ -515,7 +512,7 @@ test('a newer completed dispatch displaces an active PR producer only with the e
     proveFixtureDispatchBase(f, completed);
     f.admission.input.base_ref = 'develop';
     assert.equal(await admitRuntimeRefresh(f.admission),
-      bindsRequestedBase ? 'dispatched-observed' : 'already-active');
+      bindsRequestedBase ? 'dispatch-accepted' : 'already-active');
     assert.equal(f.sent.length, bindsRequestedBase ? 1 : 0);
   }
 });
@@ -550,7 +547,7 @@ test('serialized admission reapplies preview policy after the inventory read onl
     f.admission.input.base_ref = 'feature/stack';
     if (previewOnly) f.admission.input.preview_only = true;
     f.state.afterInventory = () => { f.state.labels = []; };
-    assert.equal(await admitRuntimeRefresh(f.admission), previewOnly ? 'obsolete' : 'dispatched-observed');
+    assert.equal(await admitRuntimeRefresh(f.admission), previewOnly ? 'obsolete' : 'dispatch-accepted');
     assert.equal(f.sent.length, previewOnly ? 0 : 1);
   }
 });
@@ -607,7 +604,7 @@ test('a bounded dispatch POST preserves custody on an ambiguous timeout', async 
 test('preview marker stays within the admission request and the schema stays closed', async () => {
   const f = admissionFixture();
   f.admission.input.preview_only = true;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(Object.hasOwn(f.sent[0].client_payload, 'preview_only'), false);
   for (const invalid of [{preview_only: 'true'}, {preview_only: false}, {preview_only: true, extra: true}]) {
     const bad = admissionFixture();
@@ -640,10 +637,10 @@ test('admission rereads PR and base through pending mergeability, a stale base p
   ];
   f.state.alternateCommit = {sha: E, parents: [{sha: D}, {sha: C}]};
   f.state.missingExactCommitReads = 1;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.state.commitRefs, [E, A, A, A, A, A]);
   assert.equal(f.state.baseReads, 12);
-  assert.deepEqual(f.state.waits, [2000, 2000, 2000, 2000, 2000]);
+  assert.deepEqual(f.state.waits, [2000, 2000, 2000, 2000]);
   assert.equal(f.sent[0].client_payload.merge_sha, A);
 });
 
@@ -651,7 +648,7 @@ test('admission waits for the test merge of the live head to replace an older te
   const f = admissionFixture();
   f.state.pullObservations = [{merge_commit_sha: E}];
   f.state.alternateCommit = {sha: E, parents: [{sha: B}, {sha: D}]};
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.state.waits.slice(0, 1), [2000]);
   assert.equal(f.sent[0].client_payload.merge_sha, A);
 });
@@ -671,7 +668,7 @@ test('admission honors a short GitHub throttle during the final identity check',
     f.state.now += milliseconds;
     await wait(milliseconds);
   };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.state.waits[0], 7000);
   assert.equal(f.sent.length, 1);
   const [claim] = f.claimTags.values();
@@ -729,7 +726,7 @@ test('an elapsed primary limit reset retries within the deadline and still honor
         f.state.now += delay;
         return sleep(delay);
       };
-      assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+      assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
       assert.equal(f.sent.length, 1);
       assert.equal(f.state.waits[0], retryAfter ? 7000 : 0);
     });
@@ -797,7 +794,7 @@ test('a headerless secondary limit waits one minute before rechecking the claime
     f.state.now += delay;
     await wait(delay);
   };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.state.waits[0], 60_000);
   assert.equal(f.sent.length, 1);
 });
@@ -916,7 +913,7 @@ test('a stale or unavailable selected producer leaves an exact refresh eligible'
       comparisonAtProducerRead = [...f.state.commitRefs];
       return refreshProducer(run);
     };
-    assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+    assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
     assert.deepEqual(f.state.producerReads, [300]);
     assert.deepEqual(comparisonAtProducerRead, [A, A]);
     assert.deepEqual(f.state.commitRefs, [A, A, A, A]);
@@ -929,12 +926,12 @@ test('a producer that completes while the final live tuple is pending cannot sup
   f.runs.push(f.makePullRequestRun());
   f.state.pullObservations = [{}, {}, {mergeable: null, merge_commit_sha: null}];
   f.state.afterWait = () => { f.runs[0] = {...f.runs[0], status: 'completed', conclusion: 'failure'}; };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.state.producerReads, []);
   assert.deepEqual(f.state.lookups.filter(({event, status}) => event === 'pull_request' && status === undefined)
-    .map(({runIds}) => runIds), [[300], [300]]);
+    .map(({runIds}) => runIds), [[300]]);
   assert.deepEqual(f.state.commitRefs, [A, A, A, A]);
-  assert.deepEqual(f.state.waits, [2000, 2000]);
+  assert.deepEqual(f.state.waits, [2000]);
   assert.equal(f.sent.length, 1);
 });
 
@@ -964,7 +961,7 @@ test('only a same-repository exact native producer can suppress the repair', asy
   foreign.runs.push(foreign.makePullRequestRun({
     head_repository: {full_name: 'example/Other'},
   }));
-  assert.equal(await admitRuntimeRefresh(foreign.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(foreign.admission), 'dispatch-accepted');
   assert.deepEqual(foreign.state.producerReads, []);
   assert.equal(foreign.sent.length, 1);
 });
@@ -974,17 +971,18 @@ test('a native producer for a different base ref at the same SHA leaves refresh 
   f.runs.push(f.makePullRequestRun({
     pull_requests: [{number: 7, head: {sha: C}, base: {sha: B, ref: 'main'}}],
   }));
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.state.producerReads, []);
   assert.equal(f.sent.length, 1);
 });
 
-test('indeterminate dispatch visibility does not silently consume a repair or cause an immediate duplicate', async () => {
+test('a 204 with no visible receiver keeps the claim held on a later admission', async () => {
   const f = admissionFixture();
   f.state.keepHidden = true;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
-  assert.ok(f.warnings.length > 0);
+  assert.deepEqual(f.state.waits, []);
+  assert.deepEqual(f.state.lookups.map(call => call.event), ['pull_request', 'repository_dispatch']);
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
   assert.equal(f.sent.length, 1);
 });
@@ -993,7 +991,7 @@ test('run 601 remains held across repeated callbacks for the same tuple', async 
   const f = admissionFixture();
   f.state.keepHidden = true;
   f.admission.context.runId = 601;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(await admitOrdinaryRefresh(f), 'claim-held');
   assert.equal(await admitOrdinaryRefresh(f), 'claim-held');
   assert.equal(f.sent.length, 1);
@@ -1049,7 +1047,7 @@ test('an exact native provider rejection receipt allows one currently valid succ
   delete f.state.dispatchError;
   assert.equal(await admitOrdinaryRefresh(f), 'claim-held');
   completeOwnerReceiptAttempt(f, 'rejected');
-  assert.equal(await admitOrdinaryRefresh(f), 'dispatched-observed');
+  assert.equal(await admitOrdinaryRefresh(f), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['1', '2']);
 });
 
@@ -1139,7 +1137,7 @@ test('admission retries a transient identity read after acknowledging the claim'
     }
     return exactPull(request);
   };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(transientReads, 1);
   assert.equal(f.claimRefs.size, 1);
   assert.equal(f.sent.length, 1);
@@ -1167,7 +1165,7 @@ test('an ordinary claim can resume after the exact final merge computation becom
   assert.equal(f.outputs.has('unsent_claim'), false);
   completeOwnerReceiptAttempt(f, 'pre-send-unavailable');
 
-  assert.equal(await admitOrdinaryRefresh(f), 'dispatched-observed');
+  assert.equal(await admitOrdinaryRefresh(f), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['2']);
 });
 
@@ -1182,7 +1180,7 @@ test('an exact successful native preview refusal allows ordinary CI to claim the
   assert.equal(f.outputs.get('unsent_claim'), `generation 1 run 600 attempt 1 tag ${claim.sha}`);
   completeOwnerReceiptAttempt(f);
 
-  assert.equal(await admitOrdinaryRefresh(f), 'dispatched-observed');
+  assert.equal(await admitOrdinaryRefresh(f), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['2']);
 });
 
@@ -1253,7 +1251,7 @@ test('final identity failure before dispatch records a distinct native claim rec
   assert.equal(await admitOrdinaryRefresh(f), 'obsolete');
   assert.deepEqual(f.sent, []);
   f.state.base = B;
-  assert.equal(await admitOrdinaryRefresh(f), 'dispatched-observed');
+  assert.equal(await admitOrdinaryRefresh(f), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['2']);
 });
 
@@ -1280,7 +1278,7 @@ test('exact native pre-send-unavailable proof survives a stable newer owner atte
     await t.test(state.status, async () => {
       const {f, latest} = await historicalOwnerReceiptFixture();
       Object.assign(latest, state);
-      assert.equal(await admitOrdinaryRefresh(f), 'dispatched-observed');
+      assert.equal(await admitOrdinaryRefresh(f), 'dispatch-accepted');
       assert.deepEqual(f.state.ownerAttemptReads, ['600:1']);
       assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['2']);
     });
@@ -1406,7 +1404,7 @@ test('a preview that invokes dispatch with ambiguous acceptance cannot record a 
 test('advancing a generation requires one exact terminal receiver with a successful claim marker', async () => {
   const f = admissionFixture();
   f.state.keepHidden = true;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   f.state.now = Date.parse(f.state.newRun.created_at) + 1000;
   const run = {...f.state.newRun, status: 'completed', conclusion: 'failure'};
   f.runs.push(run);
@@ -1426,7 +1424,7 @@ test('advancing a generation requires one exact terminal receiver with a success
   assert.equal(f.sent.length, 1);
   delete jobs[0].run_attempt;
   f.receiverJobs.set(`${run.id}:${run.run_attempt}`, jobs);
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['1', '2']);
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
   assert.equal(f.sent.length, 2);
@@ -1462,7 +1460,7 @@ test('terminal receiver search subdivides a crowded creation interval', async ()
     created_at: new Date(now - 100000 + index * 250).toISOString(),
     display_title: 'Unrelated protected-branch build',
   })), run);
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['2']);
   const observations = f.state.lookups.filter(({event, status}) => event === 'repository_dispatch' && status === 'completed');
   const originalRange = observations[0].created;
@@ -1478,7 +1476,7 @@ test('terminal receiver search subdivides a crowded creation interval', async ()
 test('attempt-scoped receiver accepts a sibling job without a redundant attempt field', async () => {
   const f = admissionFixture();
   f.state.keepHidden = true;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   const [tag] = f.claimTags.values();
   f.state.now = Date.parse(f.state.newRun.created_at) + 1000;
   const run = {...f.state.newRun, status: 'completed', conclusion: 'failure', run_attempt: 2};
@@ -1498,14 +1496,14 @@ test('attempt-scoped receiver accepts a sibling job without a redundant attempt 
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
   assert.equal(f.sent.length, 1);
   historical.conclusion = 'failure';
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['1', '2']);
 });
 
 test('a successful marker carried from another attempt cannot advance the claim', async () => {
   const f = admissionFixture();
   f.state.keepHidden = true;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   const [tag] = f.claimTags.values();
   f.state.now = Date.parse(f.state.newRun.created_at) + 1000;
   const run = {...f.state.newRun, status: 'completed', conclusion: 'failure', run_attempt: 2};
@@ -1613,7 +1611,7 @@ test('admission permits generation 300 and holds a full claim inventory', async 
   const [{steps: [marker]}] = f.receiverJobs.get(`${receiver.id}:1`);
   const priorSha = (299).toString(16).padStart(40, '0');
   marker.name = `Runtime refresh claim generation 299 attempt 1 tag ${priorSha}`;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['300']);
   const successor = f.runs.at(-1);
   Object.assign(successor, {status: 'completed', conclusion: 'failure'});
@@ -1640,7 +1638,7 @@ test('exact retained expired upload and publisher refusal admit one replacement'
         f.publisher.created_at = new Date(Date.parse(f.publisher.created_at) - 240 * 60_000)
           .toISOString().replace(/Z$/, '-04:00');
       }
-      assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+      assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
       assert.equal(f.claimRefs.size, 2);
       assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['2']);
       assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
@@ -1662,7 +1660,7 @@ function failedPublisherSteps(f) {
 test('native skipped tag step with equal timestamps proves no write after preflight failure', async () => {
   const f = expiredPublicationFixture();
   Object.assign(f.fixed, {conclusion: 'failure', steps: failedPublisherSteps(f)});
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
 });
 
@@ -1679,7 +1677,7 @@ test('exact expiry recorded after a failed download permits one replacement befo
       if (proof === 'login started') login.conclusion = 'success';
       const steps = [download, ...(proof === 'missing marker' ? [] : [marker]), validation, login, write];
       Object.assign(f.fixed, {conclusion: 'failure', steps});
-      assert.equal(await admitRuntimeRefresh(f.admission), proof === 'exact' ? 'dispatched-observed' : 'already-complete');
+      assert.equal(await admitRuntimeRefresh(f.admission), proof === 'exact' ? 'dispatch-accepted' : 'already-complete');
       assert.equal(f.sent.length, proof === 'exact' ? 1 : 0);
     });
   }
@@ -1693,7 +1691,7 @@ test('an expired artifact can be replaced after an exact load failure before reg
   const load = {name: 'Load fixed-tag images', status: 'completed', conclusion: 'failure'};
   const fence = {...login, name: 'Fence current source attempt before registry login'};
   Object.assign(f.fixed, {conclusion: 'failure', steps: [download, validation, load, fence, login, write]});
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
 });
 
@@ -1704,7 +1702,7 @@ test('an expiry after a proven pre-login refusal permits one replacement', async
   const download = {name: 'Download successful PR image artifacts', status: 'completed', conclusion: 'success'};
   const fence = {name: 'Fence current source attempt before registry login', status: 'completed', conclusion: 'failure'};
   Object.assign(f.fixed, {conclusion: 'failure', steps: [download, validation, fence, login, write]});
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
   assert.equal(f.sent.length, 1);
@@ -1747,7 +1745,7 @@ test('a proven diagnostic without an upload requalifies only after the exact PR 
   assert.equal(await admitRuntimeRefresh(f.admission), 'diagnostic-no-publication');
   assert.deepEqual(f.sent, []);
   f.state.labels = [];
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['2']);
 });
 
@@ -1846,7 +1844,7 @@ test('complete publisher pagination discovers exact pre-write evidence on the se
   f.publicationRuns.unshift(...Array.from({length: 100}, (_, index) => ({
     ...f.publisher, id: 1000 + index, display_title: 'Unrelated publication',
   })));
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.deepEqual(f.state.publisherCensus.map(page => page.ids.length), [100, 1, 100, 1]);
   assert.equal(f.sent.length, 1);
 });
@@ -1864,9 +1862,9 @@ test('publisher census includes a matching handoff created before the upload', a
 test('an equal commit on a different base ref gets an independent exact claim', async () => {
   const f = admissionFixture();
   f.state.keepHidden = true;
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   f.admission.input.base_ref = 'feature/stack';
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.claimRefs.size, 2);
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['1', '1']);
 });
@@ -1887,7 +1885,7 @@ test('a claim with inconsistent annotation or tag target stays held despite a na
       fixtureTest.mock.method(Date, 'now', () => clock);
       const f = admissionFixture();
       f.state.dispatchCreatedAt = '2026-11-22T12:00:01Z';
-      assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+      assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
       clock += 2000;
       f.state.now = clock;
       const [run] = f.runs;
@@ -1901,7 +1899,7 @@ test('a claim with inconsistent annotation or tag target stays held despite a na
         assert.equal(f.sent.length, 1);
       } else {
         f.state.dispatchCreatedAt = '2026-11-22T12:00:03Z';
-        assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+        assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
         assert.ok(f.state.receiverJobReads.includes(`${run.id}:${run.run_attempt}`));
         assert.deepEqual(f.sent.map(call => call.client_payload.runtime_refresh_claim), ['1', '2']);
       }
@@ -1918,7 +1916,7 @@ test('an ambiguous legacy merge-target claim permits retry after an exact failed
   assert.equal(f.sent.length, 0);
 
   f.runs.push(legacyRun);
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent[0].client_payload.runtime_refresh_claim, '2');
   assert.deepEqual(f.claimTags.get(E), prior);
   const successor = [...f.claimTags.values()].find(tag => tag.tag.endsWith('/g2'));
@@ -1926,32 +1924,9 @@ test('an ambiguous legacy merge-target claim permits retry after an exact failed
   assert.equal(JSON.parse(successor.message).owner_revision, D);
 });
 
-test('unseen same-second activity is ambiguous dispatch attribution and never triggers a retry', async t => {
-  t.mock.method(Date, 'now', () => Date.parse('2026-11-22T12:00:00.750Z'));
-  for (const milliseconds of ['000', '749', '750', '999']) {
-    const f = admissionFixture();
-    f.state.keepHidden = true;
-    const unseen = f.makeRun({created_at: `2026-11-22T12:00:00.${milliseconds}Z`});
-    f.state.afterWait = () => { if (!f.runs.includes(unseen)) f.runs.push(unseen); };
-    assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
-    assert.equal(f.sent.length, 1);
-    assert.equal(f.state.waits.length, 7);
-    assert.ok(f.warnings.some(warning => warning.includes('No exact active runtime producer became visible')));
-  }
-});
-
-test('unseen exact activity in the next second can confirm bounded dispatch observation', async t => {
-  t.mock.method(Date, 'now', () => Date.parse('2026-11-22T12:00:00.750Z'));
-  const f = admissionFixture();
-  f.state.dispatchCreatedAt = '2026-11-22T12:00:01Z';
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
-  assert.equal(f.sent.length, 1);
-  assert.deepEqual(f.state.waits, [2000]);
-});
-
 test('active dispatch suppression proves the exact base-ref claim and current attempt', async () => {
   const f = admissionFixture();
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   const run = f.runs[0];
   const [ref] = f.claimRefs.values();
   const [delivery] = f.sent;
@@ -1968,7 +1943,7 @@ test('active dispatch suppression proves the exact base-ref claim and current at
   assert.equal(f.sent.length, 1);
 
   f.admission.input.base_ref = 'stack/retargeted';
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 2);
   assert.equal(f.sent[1].client_payload.base_ref, 'stack/retargeted');
   assert.equal(f.claimRefs.size, 2);
@@ -1977,7 +1952,7 @@ test('active dispatch suppression proves the exact base-ref claim and current at
 test('an unmarked native producer without the exact-base claim cannot suppress claim admission', async () => {
   const f = admissionFixture();
   f.runs.push(f.makeRun());
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
 });
 
@@ -2393,10 +2368,10 @@ for (const [name, mutate] of Object.entries({
       return list(query);
     };
   }
-  const expected = event === 'pull_request' ? 'dispatched-observed' : 'claim-held';
+  const expected = event === 'pull_request' ? 'dispatch-accepted' : 'claim-held';
   assert.equal(await admitRuntimeRefresh(f.admission), expected);
   if (name === 'wrongEvent') assert.ok(unexpectedEventRows > 0);
-  assert.equal(f.sent.length, expected === 'dispatched-observed' ? 1 : 0);
+  assert.equal(f.sent.length, expected === 'dispatch-accepted' ? 1 : 0);
 });
 for (const [name, mutate] of Object.entries({
   head: r => r.head_sha = D,
@@ -2406,7 +2381,7 @@ for (const [name, mutate] of Object.entries({
   associationHead: r => r.pull_requests[0].head.sha = D,
 })) test(`PR title alone cannot suppress: ${name}`, async () => {
   const f = admissionFixture(); const r = producer(f, 'pull_request'); mutate(r); f.runs.push(r);
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
 });
 test('admission retains the refresh fallback when active inventory exceeds its bound', async () => {
@@ -2414,7 +2389,7 @@ test('admission retains the refresh fallback when active inventory exceeds its b
   f.runs.push(...Array.from({length: 301}, (_, i) => f.makeRun({
     id: 400 + i, display_title: 'unrelated work', created_at: '2024-01-01T00:00:00Z',
   })));
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
   assert.ok(f.warnings.some(warning => warning.includes('inventory was incomplete')));
 });
@@ -2435,7 +2410,7 @@ test('duplicate unrelated run ID across the 101-row page boundary keeps fallback
     return originalListRuns(query);
   };
 
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.state.lookups[0].runIds.length + f.state.lookups[1].runIds.length, 101);
   assert.equal(f.state.lookups[0].runIds[0], f.state.lookups[1].runIds[0]);
   assert.equal(f.sent.length, 1);
@@ -2465,7 +2440,7 @@ test('qualified exact PR merge workflow path suppresses native producer', async 
 test('qualified other PR workflow path cannot suppress native producer', async () => {
   const f = admissionFixture(); const r = producer(f, 'pull_request');
   r.path += '@refs/pull/8/merge'; f.runs.push(r);
-  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
 });
 
 test('immutable title repairs base despite current mutable association', async () => {

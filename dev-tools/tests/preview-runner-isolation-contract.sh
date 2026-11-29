@@ -685,7 +685,7 @@ def check_candidate_execution(job):
             raise AssertionError("preview render uses a candidate local action")
         script = step.get("run", "").replace("\\\n", "")
         if re.search(
-            r"""\b(?:bash|sh|python3)(?:\s+(?:-[A-Za-z0-9]+|--[A-Za-z0-9_-]+))*\s+['"]?(?:\./)?candidate/""",
+            r"""\b(?:bash|sh|python3)(?:\s+(?:-[A-Za-z0-9]+|--[A-Za-z0-9_-]+))*(?:\s+--)?\s+['"]?(?:\./)?candidate/""",
             script,
         ) or re.search(
             r"""(?:^|[;&|()]|\b(?:then|do|else)\s)\s*['"]?(?:\./)?candidate/""",
@@ -713,7 +713,7 @@ for interpreter in ("bash", "sh", "python3"):
         pass
     else:
         raise AssertionError(f"quoted candidate operand for {interpreter} escaped isolation checking")
-for command in ("bash -e", "sh -eu", "python3 -I"):
+for command in ("bash -e", "sh -eu", "python3 -I", "bash --", "python3 -I --"):
     try:
         check_candidate_execution({"steps": [{"run": f"{command} './candidate/inert-fixture.sh'"}]})
     except AssertionError:

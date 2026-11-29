@@ -186,7 +186,11 @@ async function publish(options = {}) {
     workflowRun,
   });
   const infos = [];
-  const core = { info: (message) => infos.push(message) };
+  const warnings = [];
+  const core = {
+    info: (message) => infos.push(message),
+    warning: (message) => warnings.push(message),
+  };
   const summaryCalls = [];
   const summaryExecutor = (...args) => {
     summaryCalls.push(args);
@@ -218,7 +222,7 @@ async function publish(options = {}) {
     },
   );
 
-  return { calls, infos, summaryCalls };
+  return { calls, infos, summaryCalls, warnings };
 }
 
 test("selects the oldest bot preview comment by creation time, then id", async () => {
@@ -557,7 +561,7 @@ test("reports unknown proof without replacing a verified preview comment", async
   }
 });
 
-test("retires only owned preparation diagnostics after fenced success", async () => {
+test("retires only owned preparation diagnostics after fenced success or removal", async () => {
   const current = {state: "open", head: {sha: "head-123"}, base: {sha: BASE_SHA}, merge_commit_sha: MERGE_SHA};
   const summary = previewComment("201", "<!-- firemud-preview-summary -->\nVerified preview", "2026-09-01T00:00:00Z");
   const diagnostic = previewComment("202", "<!-- firemud-preview-preparation-diagnostic -->\nEarlier diagnostic", "2026-09-02T00:00:00Z");
@@ -577,11 +581,27 @@ test("retires only owned preparation diagnostics after fenced success", async ()
   const success = await publish({...options, pullRequests: [current]});
   assert.deepEqual(success.calls.commentWrites, [["updates", "201"], ["deleted", "202"]]);
 
+  const closed = {...current, state: "closed"};
+  const removed = await publish({...options, pullRequests: [closed], mode: "removed", statePolicy: "expected-closed"});
+  assert.deepEqual(removed.calls.commentWrites, [["updates", "201"], ["deleted", "202"]]);
+
+  const secondDiagnostic = {...diagnostic, id: "205"};
+  const partialCleanup = await publish({
+    ...options, pullRequests: [current], comments: [...options.comments, secondDiagnostic],
+    deletedCommentStatuses: {"202": 403},
+  });
+  assert.deepEqual(partialCleanup.calls.commentWrites, [["updates", "201"], ["deleted", "202"], ["deleted", "205"]]);
+  assert.deepEqual(partialCleanup.warnings, [
+    "Could not remove 1 obsolete preview preparation diagnostic comment(s) for PR #123.",
+  ]);
+
   const stale = await publish({...options, pullRequests: [current, current, {...current, state: "closed"}]});
   assert.deepEqual(stale.calls.commentWrites, []);
 
-  const failure = await publish({...options, pullRequests: [current], mode: "failure"});
-  assert.deepEqual(failure.calls.commentWrites, [["updates", "201"]]);
+  const removalFailure = await publish({
+    ...options, pullRequests: [closed], mode: "failure", statePolicy: "expected-closed", failureStage: "destroy-runtime",
+  });
+  assert.deepEqual(removalFailure.calls.commentWrites, [["updates", "201"]]);
 });
 
 test("rejects malformed or incomplete optional tuple inputs before reading the pull request", async () => {

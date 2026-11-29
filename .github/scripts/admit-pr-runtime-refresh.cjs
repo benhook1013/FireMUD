@@ -306,7 +306,6 @@ module.exports = async function admitPrRuntimeRefresh({
     activeStatuses.has(run.status) && run.conclusion == null && validChronology(run.created_at);
   const secondsUtc = timestamp => new Date(timestamp).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
-  const seenBeforeDispatch = new Set();
   const collectInventory = async (event, status, createdSince, runs, createdUntil) => {
     let total;
     let seen = 0;
@@ -344,8 +343,6 @@ module.exports = async function admitPrRuntimeRefresh({
             (createdUntil && Date.parse(run.created_at) >= Date.parse(createdUntil) + 1000)) {
           throw new Error('Exact runtime run has invalid native chronology.');
         }
-        const identity = `${run.event}:${run.id}:${run.run_attempt}`;
-        seenBeforeDispatch.add(identity);
         if (activeStatuses.has(run.status)) {
           if (run.conclusion != null) throw new Error('Active runtime run has a conclusion.');
         } else if (run.status !== 'completed' || typeof run.conclusion !== 'string' || run.conclusion.length === 0) {
@@ -987,13 +984,10 @@ module.exports = async function admitPrRuntimeRefresh({
       await completedReceiverStillCurrent(run, deadline);
   };
 
-  // Preserve observed run identities for the later dispatch visibility check.
-  await readNewestExact();
   if (!await currentIdentity()) {
     core.info('Runtime refresh tuple changed during admission; no dispatch.');
     return 'obsolete';
   }
-  // A producer may have appeared while the PR comparison was resolving.
   const currentProducer = await readNewestExact();
   if (currentProducer && isExactActiveRun(currentProducer) && await selectedProducerIsActive(currentProducer)) {
     core.info('The unique newest exact runtime producer is already active; no dispatch.');
@@ -1128,8 +1122,6 @@ module.exports = async function admitPrRuntimeRefresh({
     return 'obsolete';
   }
 
-  const dispatchCreatedSince = secondsUtc(now());
-  const nextDispatchSecond = Date.parse(dispatchCreatedSince) + 1000;
   try {
     const dispatched = await github.rest.repos.createDispatchEvent({
       ...contextRepo,
@@ -1154,33 +1146,8 @@ module.exports = async function admitPrRuntimeRefresh({
   } finally {
     witness = undefined;
   }
-  core.info('Runtime refresh dispatch returned HTTP 204; terminal claim receipt is not established.');
-
-  for (let observation = 0; observation < 8; observation += 1) {
-    try {
-      const {data: inventory} = await github.rest.actions.listWorkflowRuns({
-        ...contextRepo,
-        workflow_id: runtimeWorkflow.id,
-        event: 'repository_dispatch',
-        created: `${dispatchCreatedSince}..*`,
-        per_page: 100,
-        page: 1,
-      });
-      if (Array.isArray(inventory?.workflow_runs) &&
-          inventory.workflow_runs.some(run => isExactActiveRun(run) &&
-            // Unseen activity in the dispatch second may predate this request.
-            // Second-resolution chronology cannot confirm its attribution.
-            run.event === 'repository_dispatch' && Date.parse(run.created_at) >= nextDispatchSecond &&
-            !seenBeforeDispatch.has(`${run.event}:${run.id}:${run.run_attempt}`))) {
-        core.info('An exact active runtime producer became visible after dispatch; this is not claim receipt.');
-        return 'dispatched-observed';
-      }
-    } catch {
-      core.warning('Runtime refresh registration is not yet observable.');
-    }
-    if (observation < 7) await sleep(2000);
-  }
-
-  core.warning('No exact active runtime producer became visible after dispatch within the bounded poll.');
-  return 'dispatched-unconfirmed';
+  // Registration is asynchronous. A visible run cannot establish ownership;
+  // later admission reads the exact receiver receipt before advancing the claim.
+  core.info('GitHub accepted the dispatch request. The exact receiver receipt is still pending.');
+  return 'dispatch-accepted';
 };

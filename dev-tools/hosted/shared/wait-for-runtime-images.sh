@@ -75,7 +75,7 @@ fetch_workflow_runs() {
         all(.[]; type == "object" and (.workflow_runs | type == "array")) and
         (.[0].total_count as $total |
           ($total | type == "number" and floor == . and . >= 0) and
-          ($kind != "publisher" or $total <= 1000) and
+          ($kind != "publisher" or $total < 1000) and
           length == ([1, (($total / 100) | ceil)] | max) and
           all(to_entries[]; .key as $page | .value |
             .total_count == $total and
@@ -355,6 +355,9 @@ if selectors == ["successful-identities"]:
         if run.get("status") == "completed" and run.get("conclusion") == "success"
     )))
     raise SystemExit(0)
+if selectors == ["active-identities"]:
+    print(json.dumps(sorted(run["id"] for run, _ in matching_runs if run.get("status") != "completed")))
+    raise SystemExit(0)
 poll_exact = selectors == ["poll-exact"]
 poll_terminal = selectors == ["poll-terminal"]
 polling = poll_exact or poll_terminal or selectors == ["poll"]
@@ -584,6 +587,7 @@ use_completed_duplicate_publication() {
   local source_workflow source_workflow_id source_pr producer_artifact publisher_artifact expected_receipt artifact_status
   local -a publisher_events=(workflow_run repository_dispatch)
   local pending_handoff=false publisher_seen=false publisher_selector=all unavailable=false read_status
+  local successful_candidates=0 skipped_candidates=0
   [[ "$proof_origin" != "handoff" ]] || publisher_selector=all-statuses
   IFS=$'\t' read -r state older_id _ _ _ source_event older_created _ <<<"$source_state"
   [[ "$state" == "found" ]] || return 1
@@ -630,7 +634,7 @@ use_completed_duplicate_publication() {
     | select(type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._/-]*$"))
   ' <<<"$repository_info")" || return 1
   local events_left=${#publisher_events[@]} event_share event_deadline
-  local -A observed_lines=() historic_titles=() attempt_titles=()
+  local -A observed_lines=() observed_inventories=() historic_titles=() attempt_titles=()
   local proof_events_left=0 publisher_candidates_left candidate_share candidate_deadline
   # Bound discovery independently so a slow proof cannot hide the other route.
   for publisher_event in "${publisher_events[@]}"; do
@@ -673,6 +677,7 @@ use_completed_duplicate_publication() {
     fi
     publisher_seen=true
     observed_lines["$publisher_event"]="$publisher_lines"
+    observed_inventories["$publisher_event"]="$inventory"
     historic_titles["$publisher_event"]="$historic_title"
     attempt_titles["$publisher_event"]="$attempt_title"
     if grep -Eq $'^found\t[1-9][0-9]*\tcompleted\tsuccess\t' <<<"$publisher_lines"; then
@@ -686,6 +691,7 @@ use_completed_duplicate_publication() {
     historic_title="${historic_titles[$publisher_event]}"
     attempt_title="${attempt_titles[$publisher_event]}"
     publisher_candidates_left="$(grep -Ec $'^found\t[1-9][0-9]*\tcompleted\tsuccess\t' <<<"$publisher_lines" || true)"
+    successful_candidates=$((successful_candidates + publisher_candidates_left))
     if (( publisher_candidates_left > 0 )); then
       event_share="$(publisher_event_budget "$lookup_deadline" "$proof_events_left" "$((lookup_deadline - SECONDS))")"
       proof_events_left=$((proof_events_left - 1))
@@ -696,7 +702,7 @@ use_completed_duplicate_publication() {
       if [[ "$proof_origin" == "handoff" && "$state" == "found" &&
             "$publisher_id" =~ ^[1-9][0-9]*$ ]]; then
         case "$publisher_status/$publisher_conclusion" in
-          queued/pending|requested/pending|pending/pending|waiting/pending|in_progress/pending|completed/success)
+          queued/pending|requested/pending|pending/pending|waiting/pending|in_progress/pending)
             pending_handoff=true
             ;;
         esac
@@ -743,6 +749,31 @@ use_completed_duplicate_publication() {
         if [[ "$?" == 2 ]]; then unavailable=true; fi
         continue
       }
+      if ! jq -se 'length == 1 and (.[0] |
+        (.jobs | type == "array") and (.total_count == (.jobs | length)) and
+        all(.jobs[]; type == "object" and (.name | type == "string")))
+      ' <<<"$jobs" >/dev/null; then
+        unavailable=true
+        continue
+      fi
+      # Only the exact attempt-bound title can prove a skip for this
+      # producer. A historical title needs a receipt to bind the attempt.
+      if jq -se --arg title "$attempt_title" 'length == 1 and .[0].display_title == $title' <<<"$run" >/dev/null &&
+        jq -e --argjson id "$publisher_id" --argjson attempt "$attempt" '
+          [.workflow_runs[] | select(.id == $id)] | length == 1 and .[0].run_attempt == $attempt
+        ' <<<"${observed_inventories[$publisher_event]}" >/dev/null &&
+        jq -se --argjson id "$publisher_id" --argjson attempt "$attempt" '
+          .[0] | [.jobs[] | select(.name == "Publish Fixed PR Merge Image Tags")] as $jobs |
+          ($jobs | length) == 1 and ($jobs[0] |
+            .run_id == $id and ((has("run_attempt") | not) or .run_attempt == $attempt) and
+            .status == "completed" and .conclusion == "skipped" and
+            (.steps == null or (.steps | type == "array" and
+              all(.[]; .status == "completed" and .conclusion == "skipped"))))
+        ' <<<"$jobs" >/dev/null &&
+        confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" "$proof_origin"; then
+        skipped_candidates=$((skipped_candidates + 1))
+        continue
+      fi
       jq -e --argjson id "$publisher_id" --argjson attempt "$attempt" '
         (.jobs | type == "array") and (.total_count == (.jobs | length)) and
         ([.jobs[] | select(.name == "Publish Fixed PR Merge Image Tags")] as $jobs |
@@ -795,8 +826,14 @@ use_completed_duplicate_publication() {
   # Distinguish bounded handoff waits from terminal failure. This state is
   # never sufficient for publication acceptance.
   if [[ "$proof_origin" == "direct" && "$unavailable" == "true" ]] ||
-    [[ "$proof_origin" == "handoff" && ( "$pending_handoff" == "true" || "$publisher_seen" == "false" ) ]]; then
+    { [[ "$proof_origin" == "handoff" ]] &&
+      { [[ "$pending_handoff" == "true" || "$publisher_seen" == "false" ]] ||
+        (( successful_candidates != skipped_candidates )); }; }; then
     return 2
+  fi
+  if [[ "$proof_origin" == "direct" ]] &&
+    (( skipped_candidates > 0 && skipped_candidates == successful_candidates )); then
+    return 3
   fi
   return 1
 }
@@ -1003,6 +1040,7 @@ wait_for_pr_publisher() {
   while (( SECONDS < publisher_deadline )); do
     local publisher_payload publisher_state event_payload event_state publisher_event fetch_failed
     local receipt_unavailable=false receipt_status
+    local success_routes=0 skipped_routes=0 publication_skipped=false
     local events_left=${#direct_publisher_events[@]} event_share event_deadline
     local -A deferred_proofs=()
     local state run_id run_status run_conclusion run_url
@@ -1039,6 +1077,7 @@ wait_for_pr_publisher() {
       fi
       IFS=$'\t' read -r state run_id run_status run_conclusion _ <<<"$event_state"
       if [[ "$run_status" == "completed" && "$run_conclusion" == "success" ]]; then
+        success_routes=$((success_routes + 1))
         # With enough wall time for slower proof, finish bounded discovery
         # before starting it. Keep the fast path when the entire wait is short.
         if (( direct_deadline - SECONDS > 45 )); then
@@ -1049,7 +1088,9 @@ wait_for_pr_publisher() {
         use_completed_duplicate_publication "$source_state" "$event_deadline" direct "$event_payload" "$publisher_event" ||
           receipt_status=$?
         if (( receipt_status == 0 )); then return 0; fi
-        if (( receipt_status == 2 || SECONDS >= event_deadline )); then
+        if (( receipt_status == 3 )); then
+          skipped_routes=$((skipped_routes + 1))
+        elif (( receipt_status == 2 || SECONDS >= event_deadline )); then
           deferred_proofs["$publisher_event"]="$event_payload"
         fi
       fi
@@ -1069,12 +1110,18 @@ wait_for_pr_publisher() {
       use_completed_duplicate_publication "$source_state" "$event_deadline" direct \
         "${deferred_proofs[$publisher_event]}" "$publisher_event" || receipt_status=$?
       if (( receipt_status == 0 )); then return 0; fi
-      if (( receipt_status == 2 || SECONDS >= event_deadline )); then receipt_unavailable=true; fi
+      if (( receipt_status == 3 )); then skipped_routes=$((skipped_routes + 1))
+      elif (( receipt_status == 2 || SECONDS >= event_deadline )); then receipt_unavailable=true
+      fi
     done
     publisher_payload="[${publisher_payload}]"
     publisher_state=""
     if publisher_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-terminal <<<"$publisher_payload")"; then
       IFS=$'\t' read -r state run_id run_status run_conclusion run_url <<<"${publisher_state}"
+    fi
+    if (( skipped_routes > 0 && skipped_routes == success_routes )) &&
+      [[ "$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" active-identities <<<"$publisher_payload")" == "[]" ]]; then
+      publication_skipped=true
     fi
     # Try known replacements promptly, while reserving time to discover and
     # prove a different replacement under the same publication deadline.
@@ -1148,7 +1195,7 @@ wait_for_pr_publisher() {
       continue
     fi
 
-    if [[ "$run_status" == "completed" && "$run_conclusion" == "success" ]]; then
+    if [[ "$run_status" == "completed" && "$run_conclusion" == "success" && "$publication_skipped" == "false" ]]; then
       printf 'Trusted PR image publisher %s completed successfully, but its exact current-attempt fixed-tag publication proof is unavailable; retrying.\n' \
         "$run_id" >&2
       sleep "${sleep_seconds}"
@@ -1190,7 +1237,7 @@ wait_for_pr_publisher() {
         continue
       fi
       local bound_state latest_publisher latest_source latest_source_state terminal=false
-      if [[ "$state" == "missing" ]]; then
+      if [[ "$state" == "missing" || "$publication_skipped" == "true" ]]; then
         if latest_source="$(fetch_alternate_run_metadata "$publisher_deadline" \
           "repos/${GITHUB_REPOSITORY}/actions/runs/${source_run_id}")" &&
           latest_source_state="$(jq -c '{workflow_runs:[.]}' <<<"$latest_source" | read_run_state)" &&
@@ -1249,7 +1296,9 @@ wait_for_pr_publisher() {
           ! fresh_successes="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" successful-identities \
             <<<"$fresh_payload")" ||
           [[ "$fresh_successes" != "$observed_successes" ]] ||
-          { [[ "$state" != "missing" ]] && ! jq -e --argjson publisher "$latest_publisher" '
+          { [[ "$publication_skipped" == "true" ]] &&
+            [[ "$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" active-identities <<<"$fresh_payload")" != "[]" ]]; } ||
+          { [[ "$state" != "missing" && "$publication_skipped" == "false" ]] && ! jq -e --argjson publisher "$latest_publisher" '
               [.[] | .workflow_runs[] | select(.id == $publisher.id)] |
                 length == 1 and .[0].run_attempt == $publisher.run_attempt
             ' <<<"$fresh_payload" >/dev/null; }; then
@@ -1277,7 +1326,9 @@ wait_for_pr_publisher() {
           sleep "$sleep_seconds"
           continue
         fi
-        if [[ "$state" == "missing" ]]; then
+        if [[ "$publication_skipped" == "true" ]]; then
+          printf 'Trusted PR image publishers skipped fixed-tag publication for %s.\n' "$image_tag" >&2
+        elif [[ "$state" == "missing" ]]; then
           printf 'No trusted PR image publisher appeared for %s after %ss.\n' "$image_tag" "$elapsed_seconds" >&2
         else
           printf 'Trusted PR image publisher %s completed with %s for %s.\n' \
@@ -1432,6 +1483,16 @@ while (( SECONDS < deadline )); do
       alternate_status=0
       find_completed_alternate_publication "$terminal_alternates" "$deadline" handoff || alternate_status=$?
       if (( alternate_status == 0 )); then exit 0; fi
+      if (( alternate_status == 1 )) &&
+        { ! final_inventory="$(fetch_workflow_runs \
+           "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
+           "confirming producer ordering after alternate publication" "$((deadline - SECONDS))")" ||
+          [[ "$(read_run_state <<<"$final_inventory")" != "$run_state" ||
+             "$(read_run_state "$run_id" alternates <<<"$final_inventory")" != "$terminal_alternates" ||
+             "$(read_run_state "$run_id" active-alternates <<<"$final_inventory")" != "missing" ]]; }; then
+        sleep "${sleep_seconds}"
+        continue
+      fi
     fi
     if (( alternate_status == 2 )); then
       printf 'Waiting for publication of an exact replacement producer for %s.\n' "$image_tag"

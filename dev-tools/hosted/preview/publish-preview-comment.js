@@ -360,11 +360,20 @@ async function publishPreviewComment({
     });
   }
 
-  if (mode === "success" && !preparationDiagnostic) {
+  if ((mode === "success" || mode === "removed") && !preparationDiagnostic) {
+    // Reuse the canonical comment snapshot so cleanup needs no separate list request.
     const diagnostics = oldestPreviewComment(comments, PREPARATION_DIAGNOSTIC_MARKER).previewComments;
+    let failedDeletes = 0;
     for (const diagnostic of diagnostics) {
       if (String(diagnostic.id) === String(existing?.id)) continue;
-      await deleteCommentIfPresent(github, context, diagnostic);
+      try {
+        await deleteCommentIfPresent(github, context, diagnostic);
+      } catch {
+        failedDeletes += 1;
+      }
+    }
+    if (failedDeletes > 0) {
+      core.warning(`Could not remove ${failedDeletes} obsolete preview preparation diagnostic comment(s) for PR #${prNumber}.`);
     }
   }
 

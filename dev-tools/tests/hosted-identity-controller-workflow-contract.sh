@@ -1726,8 +1726,25 @@ assert not any(
     step.get("name") == "Restore preview kubeconfig" for step in janitor_steps
 )
 assert janitor_steps.index(janitor_runtime_writer) < janitor_steps.index(
+    janitor_verify_step
+) < janitor_steps.index(janitor_mode_step) < janitor_steps.index(
     janitor_requester_step
-) < janitor_steps.index(janitor_verify_step) < janitor_steps.index(janitor_prune_step)
+) < janitor_steps.index(janitor_prune_step)
+janitor_simple_prune_step = next(
+    step for step in janitor_steps if step.get("name") == "Prune stale preview namespaces without certificate tooling"
+)
+assert janitor_verify_step["id"] == "cluster-access"
+assert janitor_simple_prune_step["if"] == (
+    "${{ failure() && steps.cluster-access.outcome == 'success' && steps.certificate-identity.outcome == 'failure' }}"
+)
+assert set(janitor_simple_prune_step["env"]) == {"KUBECONFIG", "GH_TOKEN", "DEFAULT_BRANCH"}
+assert janitor_simple_prune_step["env"]["KUBECONFIG"] == janitor_runtime_path_expression
+assert janitor_simple_prune_step["run"].strip() == (
+    "bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh --apply"
+)
+assert janitor_steps.index(janitor_prune_step) < janitor_steps.index(
+    janitor_simple_prune_step
+) < janitor_steps.index(janitor_runtime_cleanup_step)
 assert janitor_steps.index(janitor_cleanup_step) > janitor_steps.index(janitor_prune_step)
 assert janitor_cleanup_step.get("if") == "${{ always() }}"
 assert janitor_cleanup_step.get("run") == (

@@ -577,14 +577,19 @@ def callback_group(branch, source_id, source_attempt, source_event="pull_request
         "github.run_id": 9000 + source_id,
     }
 
+    folded_values = {key: value.casefold() if isinstance(value, str) else value for key, value in values.items()}
+
     def evaluate(match):
-        expression = re.sub(r"github(?:\.[A-Za-z_][A-Za-z_0-9]*)+",
-                            lambda variable: repr(values.get(variable.group(), "")), match.group(1))
+        expression = re.sub(r"github(?:\.[a-z_][a-z_0-9]*)+",
+                            lambda variable: repr(folded_values.get(variable.group(), "")), match.group(1).casefold())
         expression = expression.replace("&&", " and ").replace("||", " or ").replace("null", "None")
         return str(eval(expression, {"__builtins__": {}, "format": lambda pattern, *args: pattern.format(*args)}))
 
     return re.sub(r"\$\{\{(.*?)\}\}", evaluate, selector).casefold()
 
+assert callback_group("Develop", 7101, 1, "push") == callback_group("develop", 7101, 1, "push"), (
+    "Actions compares protected callback branch names case-insensitively"
+)
 case_only = "${{ github.event.workflow_run.conclusion == 'success' && 'publish' || 'PUBLISH' }}"
 distinct = "${{ github.event.workflow_run.conclusion == 'success' && 'publish' || 'publish-other' }}"
 assert callback_group("main", 7101, 1, "push", selector=case_only) == callback_group(
@@ -3043,14 +3048,15 @@ async function choose(runs, verifiedId, smokeConclusion = "success") {
   const execute = new Function("owner", "repo", "prNumber", "github", "context", "core",
     "withTransientGitHubRetry", "positiveInteger", "isPreExecutionCancelledAttempt",
     "canonicalSmokeJobName", "verifyCanonicalSmokeProducer", "TerminalGitHubRequestError",
-    "identity", "title", source + "\nreturn findMatchingRuntimeImagesRun('pull_request', title, identity);");
+    "isBaseRetarget", "identity", "title",
+    source + "\nreturn findMatchingRuntimeImagesRun('pull_request', title, identity);");
   const selected = await execute("example", "repo", "7", github, {}, {info() {}},
     (_label, run) => run(), n => Number.isInteger(n) && n > 0, async () => false, name,
     async (run, job, tuple) => {
       assert.equal(job.id, run.id);
       assert.equal(tuple, identity);
       return run.id === verifiedId;
-    }, class extends Error {}, identity, title);
+    }, class extends Error {}, false, identity, title);
   return {id: selected.id, lookedUp};
 }
 (async () => {

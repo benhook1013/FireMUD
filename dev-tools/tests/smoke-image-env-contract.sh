@@ -637,6 +637,7 @@ FIREMUD_AUTH_JWT_SECRET=contract-override-jwt-secret
 SMOKE_IMAGE_REF_ACCOUNT_SERVICE=example.invalid/account-service:older
 EOF
 
+unset FIREMUD_SMOKE_RUNTIME_DIGESTS
 if [[ "$DIAGNOSTICS_ONLY" == true ]]; then
   run_failure_diagnostic_regressions
   echo "smoke image failure diagnostics contract checks passed"

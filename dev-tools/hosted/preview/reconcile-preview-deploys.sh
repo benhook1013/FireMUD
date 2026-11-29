@@ -1207,12 +1207,13 @@ completed_default_dispatch_inventory=""
 recent_successful_source_handoff() {
   local pr_number="$1" head_sha="$2" tuple_step="$3"
   local source_runs status=0
-  if ! source_runs="$(completed_native_preview_inventory "$head_sha" "$merge_sha")"; then
-    echo "Recent completed preview-source inventory is unavailable, malformed, or truncated; retry budget unchanged." >&2
-    return 4
-  fi
   if [[ -n "$completed_default_dispatch_inventory" ]]; then
-    evaluate_recent_source_handoff "$pr_number" "$head_sha" "$tuple_step"       "$source_runs" "$completed_default_dispatch_inventory" || status=$?
+    if ! source_runs="$(completed_native_preview_inventory "$head_sha" "$merge_sha")"; then
+      echo "Recent completed preview-source inventory is unavailable, malformed, or truncated; retry budget unchanged." >&2
+      return 4
+    fi
+    evaluate_recent_source_handoff "$pr_number" "$head_sha" "$tuple_step" \
+      "$source_runs" "$completed_default_dispatch_inventory" || status=$?
     [[ "$status" == 1 ]] || return "$status"
   fi
   if ! completed_default_dispatch_inventory="$(completed_preview_inventory repository_dispatch "branch=${DEFAULT_BRANCH}")"; then
@@ -1220,14 +1221,15 @@ recent_successful_source_handoff() {
     echo "Recent completed preview-source inventory is unavailable, malformed, or truncated; retry budget unchanged." >&2
     return 4
   fi
-  # Re-observe the native inventory after refreshing the dispatch inventory.
+  # Observe the native inventory after obtaining fresh dispatch inventory.
   # These provider reads are not atomic; the final successful read is only
   # the observation cutoff, not a claim about changes after it.
   if ! source_runs="$(completed_native_preview_inventory "$head_sha" "$merge_sha")"; then
     echo "Recent completed preview-source inventory is unavailable, malformed, or truncated; retry budget unchanged." >&2
     return 4
   fi
-  evaluate_recent_source_handoff "$pr_number" "$head_sha" "$tuple_step"     "$source_runs" "$completed_default_dispatch_inventory"
+  evaluate_recent_source_handoff "$pr_number" "$head_sha" "$tuple_step" \
+    "$source_runs" "$completed_default_dispatch_inventory"
 }
 
 # shellcheck disable=SC2016 # Expansions belong to jq.
