@@ -111,6 +111,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.DefaultTransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -637,8 +639,9 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
       throw new CommittedCandidateExpiredException(candidate);
     });
 
-    // Enter the five-second transaction while the evaluation is still current.
-    awaitDatabaseExpiry(f.dsl, request.evidence().expiresAt().minusSeconds(4));
+    // This case tests receipt commit across actual source expiry, independent of the
+    // separately tested production transaction-time limit.
+    f.allowControlledClockCrossing = true;
     f.clock.setInstant(databaseNow(f.dsl));
     assertThat(f.clock.instant()).isBefore(request.evidence().expiresAt());
     var decisionId = new AtomicReference<UUID>();
@@ -1078,6 +1081,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     private final AccountPlayerAdmissionEntitlementOwner owner;
     private final AccountTenantCapacityOwner capacityOwner;
     private final AccountRepository capacityAccounts;
+    private boolean allowControlledClockCrossing;
     private final AtomicReference<java.util.function.Consumer<CommittedCandidateVerificationData>>
         onCapacitySourceRead = new AtomicReference<>();
 
@@ -1086,7 +1090,19 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
       dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
       now = initializeCapacity ? databaseNow(dsl) : NOW;
       clock = new MutableClock(now, ZoneOffset.UTC);
-      var transactions = new DataSourceTransactionManager(dataSource);
+      var transactions =
+          new DataSourceTransactionManager(dataSource) {
+            @Override
+            protected void doBegin(Object transaction, TransactionDefinition definition) {
+              if (allowControlledClockCrossing && !definition.isReadOnly()) {
+                var clockCrossing = new DefaultTransactionDefinition(definition);
+                clockCrossing.setTimeout(25);
+                super.doBegin(transaction, clockCrossing);
+                return;
+              }
+              super.doBegin(transaction, definition);
+            }
+          };
       transaction = new TransactionTemplate(transactions);
       accounts = new AccountRepository(dsl);
       var tenants = new FreshTenantIdentityAssociationRepository(dsl, NAMESPACE);
