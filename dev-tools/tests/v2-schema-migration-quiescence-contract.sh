@@ -97,11 +97,15 @@ case "$*" in
     printf '%s\n' 'deployment/automation-scripting-service'
     ;;
   "-n contract get deployment account-service --ignore-not-found -o json")
-    observed=2
+    observed=2 replicas=0
     if [[ "${QUIESCE_MODE:-}" == unobserved-deployment ]]; then
       observed=1
     fi
-    printf '{"metadata":{"generation":2},"status":{"observedGeneration":%s},"spec":{"replicas":0}}\n' "$observed"
+    if [[ "${QUIESCE_MODE:-}" == rescaled-account ]] &&
+      grep -Fq 'get deployment game-session-service --ignore-not-found -o json' "$QUIESCE_CALLS"; then
+      replicas=1
+    fi
+    printf '{"metadata":{"generation":2},"status":{"observedGeneration":%s},"spec":{"replicas":%s}}\n' "$observed" "$replicas"
     ;;
   "-n contract get deployment game-session-service --ignore-not-found -o json"|\
   "-n contract get deployment automation-scripting-service --ignore-not-found -o json")
@@ -112,7 +116,11 @@ case "$*" in
     if [[ "${QUIESCE_MODE:-}" == active-replicaset ]]; then
       replicas=1
     fi
-    printf '{"kind":"ReplicaSetList","items":[{"kind":"ReplicaSet","metadata":{"ownerReferences":[{"kind":"Deployment","name":"account-service","controller":true}]},"spec":{"replicas":%s}}]}\n' "$replicas"
+    observed=2
+    if [[ "${QUIESCE_MODE:-}" == unobserved-replicaset ]]; then
+      observed=1
+    fi
+    printf '{"kind":"ReplicaSetList","items":[{"kind":"ReplicaSet","metadata":{"name":"retained-writer","uid":"writer-rs-uid","generation":2,"ownerReferences":[{"kind":"Deployment","name":"account-service","controller":true}]},"status":{"observedGeneration":%s},"spec":{"replicas":%s}},{"kind":"ReplicaSet","metadata":{"name":"unrelated-worker","uid":"unrelated-rs-uid"},"spec":{"replicas":1}}]}\n' "$observed" "$replicas"
     ;;
   "-n contract scale deployment/account-service --replicas=0")
     [[ "${QUIESCE_MODE:-}" != account-scale-failure ]] || { echo 'scale denied' >&2; exit 1; }
@@ -123,7 +131,15 @@ case "$*" in
   "-n contract scale deployment/automation-scripting-service --replicas=0")
     ;;
   "-n contract get pods -o json")
-    if [[ "${QUIESCE_MODE:-}" == registry-port-writer-pod ]]; then
+    if [[ "${QUIESCE_MODE:-}" == markerless-writer-pod || "${QUIESCE_MODE:-}" == unrelated-pod ]]; then
+      owner_name=retained-writer
+      owner_uid=writer-rs-uid
+      if [[ "$QUIESCE_MODE" == unrelated-pod ]]; then
+        owner_name=unrelated-worker
+        owner_uid=unrelated-rs-uid
+      fi
+      printf '{"kind":"%s","items":[{"kind":"Pod","metadata":{"deletionTimestamp":"2026-01-01T00:00:00Z","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"%s","uid":"%s","controller":true}]},"spec":{"containers":[{"name":"worker","image":"registry.example/runtime-neutral:1"}]}}]}\n' "$pod_list_kind" "$owner_name" "$owner_uid"
+    elif [[ "${QUIESCE_MODE:-}" == registry-port-writer-pod ]]; then
       marker="$QUIESCE_STATE/pod-list-call-count"
       count=0
       [[ ! -f "$marker" ]] || count="$(<"$marker")"
@@ -176,18 +192,32 @@ run_quiesce() {
 
 run_quiesce success >/dev/null
 run_quiesce typed-lists >/dev/null
-for mode in success unobserved-deployment active-replicaset; do
+if run_quiesce rescaled-account >"$fixture_dir/rescaled-account.out" 2>&1; then
+  echo "quiescence accepted an Account writer that restarted during the drain" >&2
+  exit 1
+fi
+grep -Fq 'Deployment/account-service did not remain at zero replicas' "$fixture_dir/rescaled-account.out"
+for service in account-service game-session-service automation-scripting-service; do
+  [[ "$(<"$fixture_dir/state-rescaled-account/$service")" == firemud-v2-migration-quiesced ]]
+done
+for mode in success unrelated-pod unobserved-deployment unobserved-replicaset active-replicaset markerless-writer-pod; do
   calls="$fixture_dir/verify-calls-$mode"
   if QUIESCE_MODE="$mode" QUIESCE_CALLS="$calls" \
     QUIESCE_STATE="$fixture_dir/state-success" PATH="$fake_bin:$PATH" \
     bash "$helper" --verify-only contract >"$fixture_dir/verify-out" 2>&1; then
-    [[ "$mode" == success ]] || {
+    [[ "$mode" == success || "$mode" == unrelated-pod ]] || {
       echo "verify-only accepted $mode" >&2
       exit 1
     }
   else
-    [[ "$mode" != success ]] || { cat "$fixture_dir/verify-out" >&2; exit 1; }
+    if [[ "$mode" == success || "$mode" == unrelated-pod ]]; then
+      cat "$fixture_dir/verify-out" >&2
+      exit 1
+    fi
     grep -Fq 'writer account-service is not quiescent' "$fixture_dir/verify-out"
+    if [[ "$mode" == markerless-writer-pod ]]; then
+      grep -Fq 'old writer pods: 1' "$fixture_dir/verify-out"
+    fi
   fi
   if rg -q ' (scale|patch) ' "$calls"; then
     echo "verify-only attempted a writer or Service mutation" >&2
@@ -198,7 +228,7 @@ mkdir -p "$fixture_dir/state-registry-port-writer-pod"
 QUIESCE_MODE=registry-port-writer-pod QUIESCE_CALLS="$fixture_dir/calls-registry-port-writer-pod" \
   QUIESCE_STATE="$fixture_dir/state-registry-port-writer-pod" PATH="$fake_bin:$PATH" \
   bash "$helper" contract >/dev/null
-[[ "$(<"$fixture_dir/state-registry-port-writer-pod/pod-list-call-count")" == 5 ]] || {
+[[ "$(<"$fixture_dir/state-registry-port-writer-pod/pod-list-call-count")" == 8 ]] || {
   echo "registry-port writer Pod was not retained through the quiescence poll" >&2
   exit 1
 }

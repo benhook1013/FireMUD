@@ -24,11 +24,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DataSourceConnectionProvider;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.postgresql.jdbc.PgConnection;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -57,6 +59,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
+
+  @BeforeAll
+  static void awaitReady() {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+  }
 
   @Override
   PostgreSQLContainer<?> postgresContainer() {
@@ -1124,5 +1131,45 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       }
       throw failure;
     }
+  }
+
+  @Test
+  void ownerMovementBeforeCapacityAuthorizationRefusesOriginalDispatchWithoutMutation()
+      throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var binding = source.candidate().bindingIdentity();
+    assertThat(
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE game_session_region_runtime_status SET executor_fence = executor_fence + 1 WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                    binding.tenantId(),
+                    binding.gameInstanceId(),
+                    binding.regionId()))
+        .isEqualTo(1);
+    var account = controlledAccountOpen();
+    var issuer = issuerOpen();
+    String rows = sqlImage();
+    var physical = physicalImage();
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var raw = credential.template();
+        var bound = raw.bindCapacityExecution(controlledCapacity)) {
+      assertThatThrownBy(() ->
+              capacityOwner()
+                  .authorize(source, bound, account, issuer, controlledCapacity, deadline()))
+          .isExactlyInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate")
+          .satisfies(failure -> {
+            var refusal = failure.getStackTrace()[1];
+            assertThat(refusal.getClassName())
+                .isEqualTo(CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName());
+            assertThat(refusal.getMethodName()).isEqualTo("requireSelectedOwner");
+          });
+    }
+    assertThat(sqlImage()).isEqualTo(rows);
+    assertThat(physicalImage()).isEqualTo(physical);
   }
 }

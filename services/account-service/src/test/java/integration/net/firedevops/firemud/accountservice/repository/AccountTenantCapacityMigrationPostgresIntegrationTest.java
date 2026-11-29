@@ -32,7 +32,7 @@ import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Real forward migration with retained tenant provenance. No existing usage is guessed. */
+/** PostgreSQL proof of the installed Account capacity schema and its durable write boundaries. */
 class AccountTenantCapacityMigrationPostgresIntegrationTest {
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
@@ -57,197 +57,96 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
   }
 
   @Test
-  void duplicateHistoricalOriginAttemptsStopUpgradeWithoutRewritingEvidence() {
-    String schema = "capacity_duplicate_" + UUID.randomUUID().toString().replace("-", "");
+  void refusalsRequireTypedCauseAndGloballyUniqueAttempt() {
+    String schema = "capacity_typed_refusals_" + UUID.randomUUID().toString().replace("-", "");
     new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
     var data = POSTGRES.dataSource(schema);
     try {
-      capacityMigrations(data, schema).target("1040.1").load().migrate();
-      var dsl = DSL.using(data, SQLDialect.POSTGRES);
-      UUID attempt = UUID.randomUUID();
-      for (int index = 0; index < 2; index++) {
-        dsl.execute(
-            "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id,"
-                + " capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload,"
-                + " decision, decision_id) VALUES (?, ?, ?, 1, ?, ?, ?, 'NO_ACCEPT', ?)",
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            attempt,
-            "a".repeat(64),
-            new byte[] {1},
-            UUID.randomUUID());
-      }
-      capacityMigrations(data, schema).target("1040.3").load().migrate();
-      var original =
-          dsl.fetch(
-                  "SELECT tenant_uuid, request_id, admission_id, capacity_rearm_fence,"
-                      + " admission_attempt_id, mutation_digest, encode(canonical_payload, 'hex')"
-                      + " AS payload, decision, decision_id, refusal_code, xmin::text AS"
-                      + " row_version FROM account_capacity_origin_decisions ORDER BY decision_id")
-              .intoMaps();
-      assertThatThrownBy(() -> capacityMigrations(data, schema).target("1040.4").load().migrate())
-          .isInstanceOf(org.flywaydb.core.api.FlywayException.class)
-          .hasStackTraceContaining("account_capacity_origin_attempt_unique")
-          .satisfies(failure -> {
-            Throwable cause = failure;
-            while (cause != null && !(cause instanceof java.sql.SQLException))
-              cause = cause.getCause();
-            assertThat(cause).isInstanceOf(java.sql.SQLException.class);
-            assertThat(((java.sql.SQLException) cause).getSQLState()).isEqualTo("23505");
-          });
-      assertThat(
-              dsl.fetch(
-                      "SELECT tenant_uuid, request_id, admission_id, capacity_rearm_fence,"
-                          + " admission_attempt_id, mutation_digest, encode(canonical_payload,"
-                          + " 'hex') AS payload, decision, decision_id, refusal_code, xmin::text AS"
-                          + " row_version FROM account_capacity_origin_decisions ORDER BY"
-                          + " decision_id")
-                  .intoMaps())
-          .isEqualTo(original);
-      assertThat(original).hasSize(2);
-    } finally {
-      new JdbcTemplate(POSTGRES.dataSource()).execute("DROP SCHEMA " + schema + " CASCADE");
-    }
-  }
-
-  @Test
-  void budgetConflictDoesNotMaskRetainedHistoryAndFirstInstallStillChecksIt() {
-    String schema = "capacity_budget_" + UUID.randomUUID().toString().replace("-", "");
-    new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
-    var data = POSTGRES.dataSource(schema);
-    try {
-      capacityMigrations(data, schema).target("1040.1").load().migrate();
+      capacityMigrations(data, schema).load().migrate();
       var dsl = DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES);
       var transaction = new TransactionTemplate(new DataSourceTransactionManager(data));
       var tenant = source();
       transaction.executeWithoutResult(status ->
           new FreshTenantIdentityAssociationRepository(dsl, "prod").importVerified(tenant));
+      transaction.executeWithoutResult(status ->
+          new AccountCapacityRefusalBudgetRepository(dsl).provision(tenant.canonicalTenantId(), 2));
       UUID retainedAttempt = UUID.randomUUID();
-      for (int index = 0; index < 3; index++) {
-        dsl.execute(
-            "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id,"
-                + " capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload,"
-                + " decision, decision_id) VALUES (?, ?, ?, 1, ?, ?, ?, 'NO_ACCEPT', ?)",
-            tenant.canonicalTenantId(),
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            index == 0 ? retainedAttempt : UUID.randomUUID(),
-            "a".repeat(64),
-            new byte[] {1},
-            UUID.randomUUID());
-      }
-      capacityMigrations(data, schema).load().migrate();
-      var budgets = new AccountCapacityRefusalBudgetRepository(dsl);
-      assertThatThrownBy(() ->
-              transaction.executeWithoutResult(
-                  status -> budgets.provision(tenant.canonicalTenantId(), 2)))
+      String insertRefusal =
+          "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id,"
+              + " capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload,"
+              + " decision, decision_id, refusal_code) VALUES (?, ?, ?, 1, ?, ?, ?, 'NO_ACCEPT', ?, ?)";
+      Object[] exact = {
+        tenant.canonicalTenantId(),
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        retainedAttempt,
+        "c".repeat(64),
+        new byte[] {3},
+        UUID.randomUUID(),
+        null
+      };
+      assertThatThrownBy(() -> dsl.execute(insertRefusal, exact))
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
               failure -> {
                 assertThat(failure.sqlState()).isEqualTo("23514");
                 assertThat(failure)
-                    .hasMessageContaining(
-                        "Capacity refusal budget cannot exclude retained evidence");
+                    .hasMessageContaining("account_capacity_origin_refusal_cause_required");
               });
-      assertThat(dsl.fetchCount(DSL.table("account_capacity_origin_refusal_budget"))).isZero();
-      assertThatThrownBy(() ->
-              transaction.executeWithoutResult(status -> {
-                budgets.provision(tenant.canonicalTenantId(), 4);
-                budgets.requireReady(tenant.canonicalTenantId(), 4, 2);
-              }))
-          .isInstanceOf(AccountTenantCapacityRepository.CapacityException.class);
-      assertThat(dsl.fetchCount(DSL.table("account_capacity_origin_refusal_budget"))).isZero();
-      transaction.executeWithoutResult(status -> budgets.provision(tenant.canonicalTenantId(), 5));
-      assertThat(
-              transaction.<Long>execute(
-                  status -> budgets.requireReady(tenant.canonicalTenantId(), 5, 2)))
-          .isEqualTo(2);
-      assertThatThrownBy(() ->
-              transaction.execute(status -> budgets.requireReady(tenant.canonicalTenantId(), 6, 2)))
-          .isInstanceOfSatisfying(
-              AccountTenantCapacityRepository.CapacityException.class,
-              failure ->
-                  assertThat(failure.code())
-                      .isEqualTo(
-                          net.firedevops.firemud.common.account.capacity
-                              .TenantCapacityAdmissionGrpcCodec.Failure.IDEMPOTENCY_CONFLICT));
-      assertThatThrownBy(() ->
-              transaction.execute(status -> budgets.requireReady(tenant.canonicalTenantId(), 5, 3)))
-          .isInstanceOfSatisfying(
-              AccountTenantCapacityRepository.CapacityException.class,
-              failure ->
-                  assertThat(failure.code())
-                      .isEqualTo(
-                          net.firedevops.firemud.common.account.capacity
-                              .TenantCapacityAdmissionGrpcCodec.Failure.ENTITLEMENT_UNAVAILABLE));
-      var original =
-          Objects.requireNonNull(
-                  dsl.fetchOne(
-                      "SELECT *, xmin::text AS row_version FROM"
-                          + " account_capacity_origin_refusal_budget"))
-              .intoMap();
-      transaction.executeWithoutResult(status -> budgets.provision(tenant.canonicalTenantId(), 5));
-      assertThatThrownBy(() ->
-              transaction.executeWithoutResult(
-                  status -> budgets.provision(tenant.canonicalTenantId(), 2)))
-          .isInstanceOfSatisfying(
-              AccountTenantCapacityRepository.CapacityException.class,
-              failure ->
-                  assertThat(failure.code())
-                      .isEqualTo(
-                          net.firedevops.firemud.common.account.capacity
-                              .TenantCapacityAdmissionGrpcCodec.Failure.IDEMPOTENCY_CONFLICT));
-      assertThat(
-              Objects.requireNonNull(
-                      dsl.fetchOne(
-                          "SELECT *, xmin::text AS row_version FROM"
-                              + " account_capacity_origin_refusal_budget"))
-                  .intoMap())
-          .isEqualTo(original);
-      assertThatThrownBy(() ->
-              dsl.execute(
-                  "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id,"
-                      + " admission_id, capacity_rearm_fence, admission_attempt_id,"
-                      + " mutation_digest, canonical_payload, decision, decision_id) VALUES (?, ?,"
-                      + " ?, 1, ?, ?, ?, 'NO_ACCEPT', ?)",
-                  tenant.canonicalTenantId(),
-                  UUID.randomUUID(),
-                  UUID.randomUUID(),
-                  retainedAttempt,
-                  "b".repeat(64),
-                  new byte[] {2},
-                  UUID.randomUUID()))
+      exact[exact.length - 1] = "UNKNOWN";
+      assertThatThrownBy(() -> dsl.execute(insertRefusal, exact))
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
-              failure -> assertThat(failure.sqlState()).isEqualTo("23505"));
-      assertThat(dsl.fetchCount(DSL.table("account_capacity_origin_decisions"))).isEqualTo(3);
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23514");
+                assertThat(failure)
+                    .hasMessageContaining("account_capacity_origin_refusal_code_check");
+              });
+      assertThat(originRows(dsl, tenant.canonicalTenantId())).isEmpty();
+      assertThat(refusalSlots(dsl)).isEmpty();
+      exact[exact.length - 1] = "CAPACITY_QUOTA_EXCEEDED";
+      assertThat(dsl.execute(insertRefusal, exact)).isEqualTo(1);
+      var original = originRows(dsl, tenant.canonicalTenantId());
+      Object[] duplicate = exact.clone();
+      duplicate[0] = UUID.randomUUID();
+      duplicate[1] = UUID.randomUUID();
+      duplicate[2] = UUID.randomUUID();
+      duplicate[6] = UUID.randomUUID();
+      assertThatThrownBy(() -> dsl.execute(insertRefusal, duplicate))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23505");
+                assertThat(failure).hasMessageContaining("account_capacity_origin_attempt_unique");
+              });
+      assertThat(originRows(dsl, tenant.canonicalTenantId())).isEqualTo(original);
+      assertThat(refusalSlots(dsl))
+          .containsExactly(new RefusalSlot(tenant.canonicalTenantId(), 1, (UUID) exact[6]));
     } finally {
       new JdbcTemplate(POSTGRES.dataSource()).execute("DROP SCHEMA " + schema + " CASCADE");
     }
   }
 
   @Test
-  void historicalBootstrapCompletionAndPlainNewImportCannotInitializeCapacity() {
+  void lateBootstrapCompletionAndPlainNewImportCannotInitializeCapacity() {
     String schema = "capacity_migration_" + UUID.randomUUID().toString().replace("-", "");
     new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
     var data = POSTGRES.dataSource(schema);
     try {
-      capacityMigrations(data, schema).target("1038").load().migrate();
+      capacityMigrations(data, schema).load().migrate();
       var dsl = DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES);
       var transaction = new TransactionTemplate(new DataSourceTransactionManager(data));
       var repository = new FreshTenantIdentityAssociationRepository(dsl, "prod");
       var operations = new AccountTenantCreationBootstrapOperationRepository(dsl);
       var existing = source();
-      var historical =
+      var claimed =
           Objects.requireNonNull(
               transaction.execute(status -> {
                 repository.importVerified(existing);
                 return AccountTenantCreatorBootstrapIntegrationFixture.claimBootstrap(
                     operations, new AccountRepository(dsl).save(creator()), existing);
               }));
-      assertThat(historical.status()).isEqualTo("IN_PROGRESS");
-      capacityMigrations(data, schema).load().migrate();
+      assertThat(claimed.status()).isEqualTo("IN_PROGRESS");
       var retained = transaction.execute(status -> repository.read(existing.canonicalTenantId()));
       assertThat(retained).contains(existing);
       assertThat(
@@ -258,14 +157,14 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                               + " canonical_tenant_id = ?",
                           existing.canonicalTenantId()))
                   .get("capacity_birth_transaction"))
-          .isNull();
+          .isNotNull();
       var completed =
           Objects.requireNonNull(
               transaction.execute(status -> {
-                var operation = operations.findForUpdate(historical.requestId()).orElseThrow();
+                var operation = operations.findForUpdate(claimed.requestId()).orElseThrow();
                 assertThat(operation.status()).isEqualTo("IN_PROGRESS");
                 assertThat(operation.creationOperationId()).isEqualTo(existing.operationId());
-                assertThat(operation.requestPayload()).isEqualTo(historical.requestPayload());
+                assertThat(operation.requestPayload()).isEqualTo(claimed.requestPayload());
                 return operations.complete(
                     operation.requestId(),
                     AccountTenantCreatorBootstrapIntegrationFixture.completion(operation));
@@ -328,66 +227,6 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_reservations"))).isZero();
       assertThat(dsl.fetchCount(DSL.table("account_capacity_origin_decisions"))).isZero();
 
-    } finally {
-      new JdbcTemplate(POSTGRES.dataSource()).execute("DROP SCHEMA " + schema + " CASCADE");
-    }
-  }
-
-  @Test
-  void v1040_5AllowsTheFinalRefusalAndAnExactRetryWithoutSpendingAnotherSlot() {
-    String schema = "capacity_v1040_5_" + UUID.randomUUID().toString().replace("-", "");
-    new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
-    var data = POSTGRES.dataSource(schema);
-    try {
-      var flyway = capacityMigrations(data, schema).target("1040.5").load();
-      flyway.migrate();
-      assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1040.5");
-      var dsl = DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES);
-      var transaction = new TransactionTemplate(new DataSourceTransactionManager(data));
-      var tenant = source();
-      transaction.executeWithoutResult(status -> {
-        new FreshTenantIdentityAssociationRepository(dsl, "prod").importVerified(tenant);
-        new AccountCapacityRefusalBudgetRepository(dsl).provision(tenant.canonicalTenantId(), 1);
-      });
-      String insert =
-          """
-          INSERT INTO account_capacity_origin_decisions
-          (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id,
-           mutation_digest, canonical_payload, decision, decision_id, refusal_code)
-          VALUES (?, ?, ?, 1, ?, ?, ?, 'NO_ACCEPT', ?, 'CAPACITY_QUOTA_EXCEEDED')
-          ON CONFLICT DO NOTHING
-          """;
-      UUID decision = UUID.randomUUID();
-      Object[] original = {
-        tenant.canonicalTenantId(),
-        UUID.randomUUID(),
-        UUID.randomUUID(),
-        UUID.randomUUID(),
-        "a".repeat(64),
-        new byte[] {1},
-        decision
-      };
-      assertThat(dsl.execute(insert, original)).isOne();
-      Object[] retry = original.clone();
-      retry[retry.length - 1] = UUID.randomUUID();
-      assertThat(dsl.execute(insert, retry)).isZero();
-      assertThatThrownBy(() ->
-              dsl.execute(
-                  insert,
-                  tenant.canonicalTenantId(),
-                  UUID.randomUUID(),
-                  UUID.randomUUID(),
-                  UUID.randomUUID(),
-                  "b".repeat(64),
-                  new byte[] {2},
-                  UUID.randomUUID()))
-          .isInstanceOfSatisfying(
-              org.jooq.exception.DataAccessException.class,
-              failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
-      assertThat(
-              dsl.fetch("SELECT decision_id FROM account_capacity_origin_decisions")
-                  .getValues("decision_id", UUID.class))
-          .containsExactly(decision);
     } finally {
       new JdbcTemplate(POSTGRES.dataSource()).execute("DROP SCHEMA " + schema + " CASCADE");
     }
@@ -619,67 +458,31 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
   }
 
   @Test
-  void refusalSlotsBackfillRetainedDecisionsAndOnlyFreshRefusalsSpendSlots() {
+  void onlyFreshRefusalsSpendSlotsAndAcceptedOriginsRetainExactEvidence() {
     String schema = "capacity_refusal_slots_" + UUID.randomUUID().toString().replace("-", "");
     new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
     var data = POSTGRES.dataSource(schema);
     try {
-      capacityMigrations(data, schema).target("1038").load().migrate();
+      capacityMigrations(data, schema).load().migrate();
       var dsl = DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES);
       var transaction = new TransactionTemplate(new DataSourceTransactionManager(data));
       var budgets = new AccountCapacityRefusalBudgetRepository(dsl);
-      var historicalTenant = source();
-      var otherHistoricalTenant = source();
-      assertThat(otherHistoricalTenant.canonicalTenantId())
-          .isNotEqualTo(historicalTenant.canonicalTenantId());
+      var tenant = source();
+      var otherTenant = source();
+      assertThat(otherTenant.canonicalTenantId()).isNotEqualTo(tenant.canonicalTenantId());
       transaction.executeWithoutResult(status -> {
         var tenants = new FreshTenantIdentityAssociationRepository(dsl, "prod");
-        tenants.importVerified(historicalTenant);
-        tenants.importVerified(otherHistoricalTenant);
+        tenants.importVerified(tenant);
+        tenants.importVerified(otherTenant);
       });
 
-      capacityMigrations(data, schema).target("1040.1").load().migrate();
-      UUID firstHistoricalRequest = UUID.randomUUID();
-      UUID firstHistoricalAdmission = UUID.randomUUID();
-      UUID firstHistoricalAttempt = UUID.randomUUID();
-      UUID firstHistoricalDecision = UUID.fromString("00000000-0000-0000-0000-000000001041");
-      UUID secondHistoricalRequest = UUID.randomUUID();
-      UUID secondHistoricalAdmission = UUID.randomUUID();
-      UUID secondHistoricalAttempt = UUID.randomUUID();
-      UUID secondHistoricalDecision = UUID.fromString("00000000-0000-0000-0000-000000001042");
-      UUID otherHistoricalDecision = UUID.fromString("00000000-0000-0000-0000-000000001043");
-      String historicalInsert =
-          "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id,"
-              + " capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload,"
-              + " decision, decision_id) VALUES (?, ?, ?, 1, ?, ?, ?, 'NO_ACCEPT', ?)";
-      dsl.execute(
-          historicalInsert,
-          historicalTenant.canonicalTenantId(),
-          firstHistoricalRequest,
-          firstHistoricalAdmission,
-          firstHistoricalAttempt,
-          "a".repeat(64),
-          new byte[] {1, 2, 3},
-          firstHistoricalDecision);
-      dsl.execute(
-          historicalInsert,
-          historicalTenant.canonicalTenantId(),
-          secondHistoricalRequest,
-          secondHistoricalAdmission,
-          secondHistoricalAttempt,
-          "b".repeat(64),
-          new byte[] {4, 5, 6},
-          secondHistoricalDecision);
-      dsl.execute(
-          historicalInsert,
-          otherHistoricalTenant.canonicalTenantId(),
-          UUID.randomUUID(),
-          UUID.randomUUID(),
-          UUID.randomUUID(),
-          "6".repeat(64),
-          new byte[] {26, 27, 28},
-          otherHistoricalDecision);
-
+      transaction.executeWithoutResult(status -> {
+        budgets.provision(tenant.canonicalTenantId(), 3);
+        budgets.provision(otherTenant.canonicalTenantId(), 3);
+      });
+      UUID firstDecision = insertQuotaRefusal(dsl, tenant.canonicalTenantId());
+      UUID secondDecision = insertQuotaRefusal(dsl, tenant.canonicalTenantId());
+      UUID otherDecision = insertQuotaRefusal(dsl, otherTenant.canonicalTenantId());
       var acceptedTenant = source();
       var operations = new AccountTenantCreationBootstrapOperationRepository(dsl);
       transaction.executeWithoutResult(status -> {
@@ -694,180 +497,21 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
             AccountTenantCreatorBootstrapIntegrationFixture.completion(current));
       });
 
-      UUID acceptedRequest = UUID.randomUUID();
-      UUID acceptedAdmission = UUID.randomUUID();
-      UUID acceptedAttempt = UUID.randomUUID();
-      UUID acceptedDecision = UUID.randomUUID();
-      UUID reservationId = UUID.randomUUID();
-      String acceptedDigest = "c".repeat(64);
-      byte[] acceptedPayload = new byte[] {7, 0, 8, 9};
-      String evaluationIdentity = "sha256:" + "d".repeat(64);
-      String snapshotIdentity = "sha256:" + "e".repeat(64);
-      String callerWorkload = "controlled-capacity-fixture";
-      Instant evaluatedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
-      Instant evaluationExpiresAt = evaluatedAt.plusSeconds(60);
-      Instant reservationExpiresAt = evaluatedAt.plusSeconds(30);
-      Instant reconcileDeadline = reservationExpiresAt.plusSeconds(60);
-      transaction.executeWithoutResult(status -> {
-        dsl.execute(
-            "INSERT INTO account_tenant_capacity_evaluations (evaluation_identity,"
-                + " snapshot_identity, tenant_uuid, caller_workload, owner_service,"
-                + " canonical_evidence, evaluated_at, expires_at) VALUES (?, ?, ?, ?,"
-                + " 'game-session-service', ?, ?::timestamptz, ?::timestamptz)",
-            evaluationIdentity,
-            snapshotIdentity,
-            acceptedTenant.canonicalTenantId(),
-            callerWorkload,
-            new byte[] {10, 11, 12},
-            AccountTenantCapacityRepository.at(evaluatedAt),
-            AccountTenantCapacityRepository.at(evaluationExpiresAt));
-        assertThat(
-                dsl.execute(
-                    "UPDATE account_tenant_capacity_usage SET held_units = 1, usage_revision = 2"
-                        + " WHERE tenant_uuid = ? AND owner_service = 'game-session-service' AND"
-                        + " held_units = 0 AND used_units = 0 AND usage_revision = 1",
-                    acceptedTenant.canonicalTenantId()))
-            .isEqualTo(1);
-        dsl.execute(
-            "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id,"
-                + " capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload,"
-                + " decision, decision_id) VALUES (?, ?, ?, 1, ?, ?, ?, 'ACCEPTED', ?)",
-            acceptedTenant.canonicalTenantId(),
-            acceptedRequest,
-            acceptedAdmission,
-            acceptedAttempt,
-            acceptedDigest,
-            acceptedPayload,
-            acceptedDecision);
-        dsl.execute(
-            "INSERT INTO account_tenant_capacity_reservations (tenant_uuid, request_id,"
-                + " admission_id, reservation_id, owner_service, caller_workload,"
-                + " admission_attempt_id, capacity_rearm_fence, reservation_fence, mutation_digest,"
-                + " canonical_payload, evaluation_identity, capacity_delta, expires_at,"
-                + " reconcile_deadline, state, execution_status) VALUES (?, ?, ?, ?,"
-                + " 'game-session-service', ?, ?, 1, 1, ?, ?, ?, 1, ?::timestamptz, ?::timestamptz,"
-                + " 'RESERVED', 'OWNER_EXECUTION_PENDING')",
-            acceptedTenant.canonicalTenantId(),
-            acceptedRequest,
-            acceptedAdmission,
-            reservationId,
-            callerWorkload,
-            acceptedAttempt,
-            acceptedDigest,
-            acceptedPayload,
-            evaluationIdentity,
-            AccountTenantCapacityRepository.at(reservationExpiresAt),
-            AccountTenantCapacityRepository.at(reconcileDeadline));
-      });
-
-      capacityMigrations(data, schema).target("1040.5").load().migrate();
-      transaction.executeWithoutResult(status -> {
-        budgets.provision(historicalTenant.canonicalTenantId(), 3);
-        budgets.provision(otherHistoricalTenant.canonicalTenantId(), 3);
-      });
-      var provisionedBudgetAtV1040_5 =
-          dsl.fetchSingle(
-                  "SELECT *, xmin::text AS row_version FROM account_capacity_origin_refusal_budget"
-                      + " WHERE tenant_uuid = ?",
-                  historicalTenant.canonicalTenantId())
-              .intoMap();
-      var otherProvisionedBudgetAtV1040_5 =
-          dsl.fetchSingle(
-                  "SELECT *, xmin::text AS row_version FROM account_capacity_origin_refusal_budget"
-                      + " WHERE tenant_uuid = ?",
-                  otherHistoricalTenant.canonicalTenantId())
-              .intoMap();
-      var originalDecisions =
-          dsl.fetch(
-                  "SELECT tenant_uuid, request_id, admission_id, capacity_rearm_fence,"
-                      + " admission_attempt_id, mutation_digest, encode(canonical_payload, 'hex')"
-                      + " AS payload, decision, decision_id, refusal_code, xmin::text AS"
-                      + " row_version FROM account_capacity_origin_decisions ORDER BY decision_id")
-              .intoMaps();
-      assertThat(originalDecisions).hasSize(4);
-      var acceptedReservationsAtV1040_5 = reservationRows(dsl, acceptedTenant.canonicalTenantId());
-      var acceptedUsageAtV1040_5 = usageRows(dsl, acceptedTenant.canonicalTenantId());
-
-      capacityMigrations(data, schema).target("1040.6").load().migrate();
-
-      assertThat(reservationRows(dsl, acceptedTenant.canonicalTenantId()))
-          .isEqualTo(acceptedReservationsAtV1040_5);
-      assertThat(usageRows(dsl, acceptedTenant.canonicalTenantId()))
-          .isEqualTo(acceptedUsageAtV1040_5);
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT *, xmin::text AS row_version FROM"
-                          + " account_capacity_origin_refusal_budget WHERE tenant_uuid = ?",
-                      historicalTenant.canonicalTenantId())
-                  .intoMap())
-          .isEqualTo(provisionedBudgetAtV1040_5);
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT *, xmin::text AS row_version FROM"
-                          + " account_capacity_origin_refusal_budget WHERE tenant_uuid = ?",
-                      otherHistoricalTenant.canonicalTenantId())
-                  .intoMap())
-          .isEqualTo(otherProvisionedBudgetAtV1040_5);
       Long remainingHeadroom =
-          transaction.execute(
-              status -> budgets.requireReady(historicalTenant.canonicalTenantId(), 3, 1));
+          transaction.execute(status -> budgets.requireReady(tenant.canonicalTenantId(), 3, 1));
       assertThat(remainingHeadroom).isEqualTo(1L);
+      assertThatThrownBy(() ->
+              transaction.execute(status -> budgets.requireReady(tenant.canonicalTenantId(), 3, 2)))
+          .isInstanceOf(AccountTenantCapacityRepository.CapacityException.class);
       Long otherRemainingHeadroom =
           transaction.execute(
-              status -> budgets.requireReady(otherHistoricalTenant.canonicalTenantId(), 3, 2));
+              status -> budgets.requireReady(otherTenant.canonicalTenantId(), 3, 2));
       assertThat(otherRemainingHeadroom).isEqualTo(2L);
-      assertThat(
-              dsl.fetch(
-                      "SELECT tenant_uuid, request_id, admission_id, capacity_rearm_fence,"
-                          + " admission_attempt_id, mutation_digest, encode(canonical_payload,"
-                          + " 'hex') AS payload, decision, decision_id, refusal_code, xmin::text AS"
-                          + " row_version FROM account_capacity_origin_decisions ORDER BY"
-                          + " decision_id")
-                  .intoMaps())
-          .isEqualTo(originalDecisions);
-      assertThat(refusalSlots(dsl))
-          .containsExactlyInAnyOrder(
-              new RefusalSlot(historicalTenant.canonicalTenantId(), 1, firstHistoricalDecision),
-              new RefusalSlot(historicalTenant.canonicalTenantId(), 2, secondHistoricalDecision),
-              new RefusalSlot(
-                  otherHistoricalTenant.canonicalTenantId(), 1, otherHistoricalDecision));
-      assertThat(
-              dsl.fetchOne(
-                  "SELECT 1 FROM account_capacity_origin_refusal_budget WHERE tenant_uuid = ?",
-                  acceptedTenant.canonicalTenantId()))
-          .isNull();
-      assertThat(
-              dsl.fetchOne(
-                  "SELECT 1 FROM account_capacity_origin_refusal_slots WHERE decision_id = ?",
-                  acceptedDecision))
-          .isNull();
-
       var expectedSlots =
           List.of(
-              new RefusalSlot(historicalTenant.canonicalTenantId(), 1, firstHistoricalDecision),
-              new RefusalSlot(historicalTenant.canonicalTenantId(), 2, secondHistoricalDecision),
-              new RefusalSlot(
-                  otherHistoricalTenant.canonicalTenantId(), 1, otherHistoricalDecision));
-      assertThatThrownBy(() ->
-              dsl.execute(
-                  "INSERT INTO account_capacity_origin_refusal_slots (tenant_uuid, slot,"
-                      + " decision_id) VALUES (?, 3, ?)",
-                  acceptedTenant.canonicalTenantId(),
-                  acceptedDecision))
-          .isInstanceOfSatisfying(
-              org.jooq.exception.DataAccessException.class,
-              failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
-      assertThatThrownBy(() ->
-              dsl.execute(
-                  "INSERT INTO account_capacity_origin_refusal_slots (tenant_uuid, slot,"
-                      + " decision_id) VALUES (?, 3, ?)",
-                  acceptedTenant.canonicalTenantId(),
-                  firstHistoricalDecision))
-          .isInstanceOfSatisfying(
-              org.jooq.exception.DataAccessException.class,
-              failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
-      assertThat(refusalSlots(dsl)).containsExactlyInAnyOrderElementsOf(expectedSlots);
-
+              new RefusalSlot(tenant.canonicalTenantId(), 1, firstDecision),
+              new RefusalSlot(tenant.canonicalTenantId(), 2, secondDecision),
+              new RefusalSlot(otherTenant.canonicalTenantId(), 1, otherDecision));
       String insertedDecision =
           "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id,"
               + " capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload,"
@@ -878,10 +522,9 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   "SELECT 1 FROM account_capacity_origin_refusal_budget WHERE tenant_uuid = ?",
                   acceptedTenant.canonicalTenantId()))
           .isNull();
-      var acceptedAfterMigration = freshAcceptedAttempt();
+      var accepted = freshAcceptedAttempt();
       transaction.executeWithoutResult(status ->
-          insertAcceptedCapacityAttempt(
-              dsl, acceptedTenant.canonicalTenantId(), acceptedAfterMigration, 1, 2));
+          insertAcceptedCapacityAttempt(dsl, acceptedTenant.canonicalTenantId(), accepted, 0, 1));
       assertThat(
               dsl.fetchOne(
                   "SELECT 1 FROM account_capacity_origin_refusal_slots WHERE tenant_uuid = ?",
@@ -889,6 +532,25 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
           .isNull();
       assertThat(refusalSlots(dsl)).containsExactlyInAnyOrderElementsOf(expectedSlots);
       assertTenantCapacityInventoryMatches(dsl, acceptedTenant.canonicalTenantId());
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "INSERT INTO account_capacity_origin_refusal_slots (tenant_uuid, slot,"
+                      + " decision_id) VALUES (?, 3, ?)",
+                  acceptedTenant.canonicalTenantId(),
+                  accepted.decisionId()))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "INSERT INTO account_capacity_origin_refusal_slots (tenant_uuid, slot,"
+                      + " decision_id) VALUES (?, 3, ?)",
+                  acceptedTenant.canonicalTenantId(),
+                  firstDecision))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
+      assertThat(refusalSlots(dsl)).containsExactlyInAnyOrderElementsOf(expectedSlots);
 
       var acceptedOriginsBeforeReplay = originRows(dsl, acceptedTenant.canonicalTenantId());
       var acceptedReservationsBeforeReplay =
@@ -897,36 +559,34 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(acceptedOriginsBeforeReplay)
           .anySatisfy(row ->
               assertThat(row)
-                  .containsEntry("request_id", acceptedAfterMigration.requestId())
-                  .containsEntry("admission_id", acceptedAfterMigration.admissionId())
-                  .containsEntry("admission_attempt_id", acceptedAfterMigration.attemptId())
-                  .containsEntry("mutation_digest", acceptedAfterMigration.digest())
+                  .containsEntry("request_id", accepted.requestId())
+                  .containsEntry("admission_id", accepted.admissionId())
+                  .containsEntry("admission_attempt_id", accepted.attemptId())
+                  .containsEntry("mutation_digest", accepted.digest())
                   .containsEntry("decision", "ACCEPTED")
                   .containsEntry(
-                      "payload",
-                      java.util.HexFormat.of().formatHex(acceptedAfterMigration.payload())));
+                      "payload", java.util.HexFormat.of().formatHex(accepted.payload())));
       assertThat(acceptedReservationsBeforeReplay)
           .anySatisfy(row ->
               assertThat(row)
-                  .containsEntry("request_id", acceptedAfterMigration.requestId())
-                  .containsEntry("admission_id", acceptedAfterMigration.admissionId())
-                  .containsEntry("admission_attempt_id", acceptedAfterMigration.attemptId())
-                  .containsEntry("mutation_digest", acceptedAfterMigration.digest())
+                  .containsEntry("request_id", accepted.requestId())
+                  .containsEntry("admission_id", accepted.admissionId())
+                  .containsEntry("admission_attempt_id", accepted.attemptId())
+                  .containsEntry("mutation_digest", accepted.digest())
                   .containsEntry("capacity_delta", 1L)
                   .containsEntry(
-                      "payload",
-                      java.util.HexFormat.of().formatHex(acceptedAfterMigration.payload())));
+                      "payload", java.util.HexFormat.of().formatHex(accepted.payload())));
 
       assertThat(
               dsl.execute(
                   insertedDecision,
                   acceptedTenant.canonicalTenantId(),
-                  acceptedAfterMigration.requestId(),
-                  acceptedAfterMigration.admissionId(),
+                  accepted.requestId(),
+                  accepted.admissionId(),
                   1L,
-                  acceptedAfterMigration.attemptId(),
-                  acceptedAfterMigration.digest(),
-                  acceptedAfterMigration.payload(),
+                  accepted.attemptId(),
+                  accepted.digest(),
+                  accepted.payload(),
                   "ACCEPTED",
                   UUID.randomUUID(),
                   null))
@@ -941,7 +601,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       var rolledBackAccepted = freshAcceptedAttempt();
       transaction.executeWithoutResult(status -> {
         insertAcceptedCapacityAttempt(
-            dsl, acceptedTenant.canonicalTenantId(), rolledBackAccepted, 2, 3);
+            dsl, acceptedTenant.canonicalTenantId(), rolledBackAccepted, 1, 2);
         status.setRollbackOnly();
       });
       assertThat(
@@ -1007,7 +667,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       UUID freshAttempt = UUID.randomUUID();
       UUID freshDecision = UUID.randomUUID();
       Object[] freshRefusal = {
-        historicalTenant.canonicalTenantId(),
+        tenant.canonicalTenantId(),
         freshRequest,
         freshAdmission,
         1L,
@@ -1026,11 +686,10 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(dsl.execute(insertedDecision, freshRefusal)).isEqualTo(1);
       expectedSlots =
           List.of(
-              new RefusalSlot(historicalTenant.canonicalTenantId(), 1, firstHistoricalDecision),
-              new RefusalSlot(historicalTenant.canonicalTenantId(), 2, secondHistoricalDecision),
-              new RefusalSlot(historicalTenant.canonicalTenantId(), 3, freshDecision),
-              new RefusalSlot(
-                  otherHistoricalTenant.canonicalTenantId(), 1, otherHistoricalDecision));
+              new RefusalSlot(tenant.canonicalTenantId(), 1, firstDecision),
+              new RefusalSlot(tenant.canonicalTenantId(), 2, secondDecision),
+              new RefusalSlot(tenant.canonicalTenantId(), 3, freshDecision),
+              new RefusalSlot(otherTenant.canonicalTenantId(), 1, otherDecision));
       assertThat(refusalSlots(dsl)).containsExactlyInAnyOrderElementsOf(expectedSlots);
 
       Object[] refusalReplay = freshRefusal.clone();
@@ -1040,7 +699,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(
               dsl.execute(
                   insertedDecision,
-                  historicalTenant.canonicalTenantId(),
+                  tenant.canonicalTenantId(),
                   UUID.randomUUID(),
                   UUID.randomUUID(),
                   1L,
@@ -1052,26 +711,11 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   "CAPACITY_QUOTA_EXCEEDED"))
           .isZero();
       assertThat(refusalSlots(dsl)).containsExactlyInAnyOrderElementsOf(expectedSlots);
-      assertThat(
-              dsl.execute(
-                  insertedDecision,
-                  acceptedTenant.canonicalTenantId(),
-                  acceptedRequest,
-                  acceptedAdmission,
-                  1L,
-                  acceptedAttempt,
-                  acceptedDigest,
-                  acceptedPayload,
-                  "ACCEPTED",
-                  UUID.randomUUID(),
-                  null))
-          .isZero();
-      assertThat(refusalSlots(dsl)).containsExactlyInAnyOrderElementsOf(expectedSlots);
 
       assertThatThrownBy(() ->
               dsl.execute(
                   insertedDecision,
-                  historicalTenant.canonicalTenantId(),
+                  tenant.canonicalTenantId(),
                   UUID.randomUUID(),
                   UUID.randomUUID(),
                   1L,
@@ -1087,14 +731,14 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                 assertThat(failure.sqlState()).isEqualTo("23514");
                 assertThat(failure).hasMessageContaining("Capacity refusal budget is exhausted");
               });
-      assertThat(dsl.fetchCount(DSL.table("account_capacity_origin_decisions"))).isEqualTo(6);
+      assertThat(dsl.fetchCount(DSL.table("account_capacity_origin_decisions"))).isEqualTo(5);
       assertThat(refusalSlots(dsl)).containsExactlyInAnyOrderElementsOf(expectedSlots);
 
       assertThatThrownBy(() ->
               dsl.execute(
                   "UPDATE account_capacity_origin_refusal_slots SET slot = slot + 10 WHERE"
                       + " tenant_uuid = ? AND slot = 1",
-                  historicalTenant.canonicalTenantId()))
+                  tenant.canonicalTenantId()))
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
               failure ->
@@ -1104,7 +748,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
               dsl.execute(
                   "DELETE FROM account_capacity_origin_refusal_slots WHERE tenant_uuid = ? AND slot"
                       + " = 1",
-                  historicalTenant.canonicalTenantId()))
+                  tenant.canonicalTenantId()))
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
               failure ->
@@ -1123,12 +767,12 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
   }
 
   @Test
-  void v1040_7PreservesQuotaDecisionsAndChargesExpiredDecisionsAgainstTheSameBudget() {
+  void quotaAndExpiredEvaluationRefusalsShareOneBudget() {
     String schema = "capacity_expiry_" + UUID.randomUUID().toString().replace("-", "");
     new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
     var data = POSTGRES.dataSource(schema);
     try {
-      capacityMigrations(data, schema).target("1040.6").load().migrate();
+      capacityMigrations(data, schema).load().migrate();
       var dsl = DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES);
       var transaction = new TransactionTemplate(new DataSourceTransactionManager(data));
       var tenant = source();
@@ -1162,14 +806,6 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       String retainedRow =
           "SELECT *, xmin::text AS row_version FROM account_capacity_origin_decisions WHERE decision_id = ?";
       var quotaBefore = dsl.fetchSingle(retainedRow, quotaDecision).intoMap();
-
-      var flyway = capacityMigrations(data, schema).target("1040.7").load();
-      flyway.migrate();
-      assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1040.7");
-      assertThat(dsl.fetchSingle(retainedRow, quotaDecision).intoMap())
-          .usingRecursiveComparison()
-          .isEqualTo(quotaBefore);
-      assertThat(refusalSlots(dsl)).containsExactly(new RefusalSlot(tenantId, 1, quotaDecision));
 
       UUID expiredDecision = UUID.randomUUID();
       Object[] expired = {
@@ -1208,6 +844,9 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
           .containsExactly(
               new RefusalSlot(tenantId, 1, quotaDecision),
               new RefusalSlot(tenantId, 2, expiredDecision));
+      assertThat(dsl.fetchSingle(retainedRow, quotaDecision).intoMap())
+          .usingRecursiveComparison()
+          .isEqualTo(quotaBefore);
       assertThat(dsl.fetchSingle(retainedRow, expiredDecision).get("refusal_code", String.class))
           .isEqualTo("CAPACITY_EVALUATION_EXPIRED");
       assertThat(reservationRows(dsl, tenantId)).isEmpty();
@@ -1218,12 +857,12 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
   }
 
   @Test
-  void v1040_8RollsBackNewReservationWhenEvaluationExpiresBeforeDeferredValidation() {
+  void newReservationRollsBackWhenEvaluationExpiresBeforeDeferredValidation() {
     String schema = "capacity_commit_expiry_" + UUID.randomUUID().toString().replace("-", "");
     new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
     var data = POSTGRES.dataSource(schema);
     try {
-      capacityMigrations(data, schema).target("1040.7").load().migrate();
+      capacityMigrations(data, schema).load().migrate();
       var dsl = DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES);
       var transaction = new TransactionTemplate(new DataSourceTransactionManager(data));
       var tenant = source();
@@ -1239,17 +878,19 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
             current.requestId(),
             AccountTenantCreatorBootstrapIntegrationFixture.completion(current));
       });
-      var retained = freshAcceptedAttempt();
+      Instant retainedExpiry =
+          dsl.fetchSingle("SELECT clock_timestamp() AS observed")
+              .get("observed", java.time.OffsetDateTime.class)
+              .toInstant()
+              .plusSeconds(8);
+      var retained =
+          acceptedAttempt(
+              retainedExpiry.minusSeconds(60), retainedExpiry, retainedExpiry.minusSeconds(1));
       transaction.executeWithoutResult(
           status -> insertAcceptedCapacityAttempt(dsl, tenantId, retained, 0, 1));
       var oldReservations = reservationRows(dsl, tenantId);
       var oldOrigins = originRows(dsl, tenantId);
       var oldUsage = usageRows(dsl, tenantId);
-      capacityMigrations(data, schema).target("1040.8").load().migrate();
-      assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
-      assertThat(originRows(dsl, tenantId)).isEqualTo(oldOrigins);
-      assertThat(usageRows(dsl, tenantId)).isEqualTo(oldUsage);
-
       var provisional = new java.util.concurrent.atomic.AtomicBoolean();
       assertThatThrownBy(() ->
               transaction.executeWithoutResult(status -> {
@@ -1257,7 +898,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                     dsl.fetchSingle("SELECT clock_timestamp() AS observed")
                         .get("observed", java.time.OffsetDateTime.class)
                         .toInstant();
-                Instant expiresAt = evaluatedAt.plusSeconds(3);
+                Instant expiresAt = evaluatedAt.plusSeconds(10);
                 var expiresDuringTransaction =
                     acceptedAttempt(evaluatedAt, expiresAt, expiresAt.minusMillis(1));
                 insertAcceptedCapacityAttempt(dsl, tenantId, expiresDuringTransaction, 1, 2);
@@ -1267,6 +908,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                                 AccountTenantCapacityRepository.at(expiresAt))
                             .get("fresh", Boolean.class))
                     .isTrue();
+                dsl.execute("SET LOCAL statement_timeout = '15s'");
                 dsl.execute(
                     "SELECT pg_sleep_until(?::timestamptz)",
                     AccountTenantCapacityRepository.at(expiresAt));
@@ -1290,9 +932,63 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(reservationRows(dsl, tenantId)).hasSize(2);
       assertThat(originRows(dsl, tenantId)).hasSize(2);
       assertTenantCapacityInventoryMatches(dsl, tenantId);
+
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT clock_timestamp() > ?::timestamptz AS expired",
+                      AccountTenantCapacityRepository.at(retainedExpiry))
+                  .get("expired", Boolean.class))
+          .isTrue();
+      String recoverEvaluation =
+          "UPDATE account_tenant_capacity_reservations SET evaluation_identity = ? "
+              + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?";
+      transaction.executeWithoutResult(status ->
+          assertThat(
+                  dsl.execute(
+                      recoverEvaluation,
+                      retained.evaluationIdentity(),
+                      tenantId,
+                      retained.requestId(),
+                      retained.admissionId()))
+              .isOne());
+      var reservationsBeforeMismatch = reservationRows(dsl, tenantId);
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status ->
+                  dsl.execute(
+                      recoverEvaluation,
+                      fresh.evaluationIdentity(),
+                      tenantId,
+                      retained.requestId(),
+                      retained.admissionId())))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              java.sql.SQLException.class,
+              failure -> assertThat(failure.getSQLState()).isEqualTo("23514"))
+          .hasMessageContaining("Changed capacity attempt is an idempotency conflict");
+      assertThat(reservationRows(dsl, tenantId)).isEqualTo(reservationsBeforeMismatch);
+      assertTenantCapacityInventoryMatches(dsl, tenantId);
     } finally {
       new JdbcTemplate(POSTGRES.dataSource()).execute("DROP SCHEMA " + schema + " CASCADE");
     }
+  }
+
+  private static UUID insertQuotaRefusal(org.jooq.DSLContext dsl, UUID tenantId) {
+    UUID decision = UUID.randomUUID();
+    assertThat(
+            dsl.execute(
+                "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id,"
+                    + " capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload,"
+                    + " decision, decision_id, refusal_code)"
+                    + " VALUES (?, ?, ?, 1, ?, ?, ?, 'NO_ACCEPT', ?, 'CAPACITY_QUOTA_EXCEEDED')",
+                tenantId,
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "a".repeat(64),
+                new byte[] {1},
+                decision))
+        .isOne();
+    return decision;
   }
 
   private static List<RefusalSlot> refusalSlots(org.jooq.DSLContext dsl) {

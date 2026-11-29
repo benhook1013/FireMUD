@@ -243,7 +243,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
         assertThat(invocationCompletedAt.get())
             .as("the time captured when the submitted FINAL invocation completed")
-            .isGreaterThanOrEqualTo(invocationStartedAt)
+            .isGreaterThanOrEqualTo(acquisitionDeadline - 25L)
             .as("the supplied 1.5 second deadline, not the five second fallback, ended the call")
             .isLessThan(invocationStartedAt + 5_000L);
       } finally {

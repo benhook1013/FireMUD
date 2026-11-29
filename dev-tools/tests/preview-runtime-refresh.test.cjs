@@ -22,7 +22,7 @@ function admissionFixture() {
   });
   const makePullRequestRun = (overrides = {}) => makeRun({
     event: 'pull_request', head_sha: C,
-    pull_requests: [{number: 7, head: {sha: C}, base: {sha: B}}],
+    pull_requests: [{number: 7, head: {sha: C}, base: {sha: B, ref: input.base_ref}}],
     ...overrides,
   });
   const sent = [];
@@ -159,10 +159,11 @@ function preparePreviewRefusal(f) {
 function completeOwnerReceiptAttempt(f, kind = 'unsent') {
   const run = f.makeRun({id: 600, workflow_id: 43, path: '.github/workflows/admit-pr-runtime-refresh.yml',
     status: 'completed', conclusion: 'success'});
+  const receipt = f.outputs.get(`${kind}_claim`);
   const job = {id: 2, run_id: run.id, head_sha: run.head_sha, name: 'Admit Exact Runtime Tuple',
     status: 'completed', conclusion: 'success',
-    steps: [{name: `Runtime refresh ${kind} claim ${f.outputs.get(`${kind}_claim`)}`,
-      status: 'completed', conclusion: 'success'}]};
+    steps: [{name: `Runtime refresh ${kind} claim${receipt ? ` ${receipt}` : ''}`,
+      status: 'completed', conclusion: receipt ? 'success' : 'skipped'}]};
   f.admissionRuns.set(run.id, run);
   const originalAttempt = structuredClone(run);
   f.admissionAttempts.set(`${run.id}:${run.run_attempt}`, originalAttempt);
@@ -234,6 +235,21 @@ test('serialized admission waits for the first exact receiver before releasing t
     client_payload: {...f.admission.input, image_tag: `pr-merge-${A}`, runtime_refresh_claim: '1',
       runtime_refresh_claim_witness: witness},
     request: {retries: 0, redirect: 'error'}}]);
+});
+
+test('a typed-proof request ignores native producers and does not forward the admission option', async () => {
+  const f = admissionFixture();
+  f.runs.push(f.makePullRequestRun());
+  f.admission.input.require_typed_proof = false;
+  await assert.rejects(admitRuntimeRefresh(f.admission), /Invalid runtime refresh input/);
+  delete f.admission.input.require_typed_proof;
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
+  f.admission.input.require_typed_proof = true;
+  f.state.lookups.length = 0;
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert(f.state.lookups.every(({event}) => event === 'repository_dispatch'));
+  assert.equal(f.sent.length, 1);
+  assert(!Object.hasOwn(f.sent[0].client_payload, 'require_typed_proof'));
 });
 
 test('a non-native admission context cannot create a tag or dispatch', async t => {
@@ -318,6 +334,20 @@ test('incomplete active inventory must converge or leave the refresh undispatche
   }
 });
 
+test('a repeated unrelated row does not qualify a paginated run inventory', async () => {
+  const f = admissionFixture();
+  const actions = f.admission.github.rest.actions;
+  const list = actions.listWorkflowRuns;
+  const unrelated = Array.from({length: 100}, (_, index) =>
+    f.makePullRequestRun({id: 200 + index, display_title: 'Unrelated runtime comparison', status: 'queued'}));
+  actions.listWorkflowRuns = async input => {
+    if (input.event !== 'pull_request' || input.status !== 'queued') return list(input);
+    return {data: {total_count: 101, workflow_runs: input.page === 1 ? unrelated : [unrelated[0]]}};
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'inventory-unavailable');
+  assert.equal(f.sent.length, 0);
+});
+
 test('identity retries are bounded and do not retry authorization failure', async () => {
   for (const [status, observations] of [[503, 6], [403, 1]]) {
     const f = admissionFixture();
@@ -345,9 +375,11 @@ test('completed producers still permit an exact repair', async () => {
 
 test('a newer failed exact producer keeps the tuple eligible despite an older active run', async () => {
   const f = admissionFixture();
-  f.runs.push(f.makeRun({id: 299, event: 'pull_request', head_sha: C,
-    pull_requests: [{number: 7, head: {sha: C}, base: {sha: B}}],
+  f.runs.push(f.makePullRequestRun({id: 299,
     created_at: new Date(Date.now() - 70 * 60 * 1000).toISOString()}));
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
+  assert.equal(f.sent.length, 0);
+
   f.runs.push(f.makeRun({id: 300, status: 'completed', conclusion: 'failure',
     created_at: new Date(Date.now() - 60000).toISOString()}));
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
@@ -406,7 +438,7 @@ test('admission refuses the exact merge SHA when its ordered parents disagree', 
 test('admission rereads PR and base through pending mergeability, a stale base parent and missing test merge', async () => {
   const f = admissionFixture();
   f.state.pullObservations = [
-    {mergeable: null, merge_commit_sha: null},
+    {mergeable: null, mergeable_state: null, merge_commit_sha: null},
     {mergeable_state: 'unknown'},
     {merge_commit_sha: E},
   ];
@@ -634,6 +666,26 @@ test('a thrown final identity read records a pre-send outcome in both request mo
   }
 });
 
+test('a final identity response after its budget records a no-send receipt', async () => {
+  const f = admissionFixture();
+  let now = 0;
+  let claimed = false;
+  f.admission.elapsed = () => now;
+  f.state.afterClaim = () => { claimed = true; };
+  const exactPull = f.admission.github.rest.pulls.get;
+  f.admission.github.rest.pulls.get = async request => {
+    if (claimed) {
+      assert.ok(request.request.signal instanceof AbortSignal);
+      assert.equal(request.request.retries, 0);
+      now += 20_001;
+    }
+    return exactPull(request);
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'pre-send-unavailable');
+  assert.equal(f.sent.length, 0);
+  assert.match(f.outputs.get('pre-send-unavailable_claim'), /^generation 1 run 600 attempt 1 tag /);
+});
+
 test('ambiguous dispatch responses never produce rejection or no-send receipts', async t => {
   const variants = {
     'bare 422': e => { delete e.response; },
@@ -772,7 +824,7 @@ test('only the exact successful admission attempt can prove an unsent or rejecte
     'wrong qualified path': (f, {run}) => { run.path += '@refs/heads/stacked'; },
     'wrong repository': (f, {run}) => { run.head_repository.full_name = 'fork/FireMUD'; },
     'wrong owner revision': (f, {run, job}) => { run.head_sha = E; job.head_sha = E; },
-    'receipt attempt identity differs': (f, {run}) => { run.run_attempt++; },
+    'receipt attempt identity differs': (f, {run, originalAttempt}) => { run.run_attempt++; originalAttempt.run_attempt++; },
     'failed run': (f, {run}) => { run.conclusion = 'failure'; },
     'wrong job head': (f, {job}) => { job.head_sha = E; },
     'skipped marker': (f, {job}) => { job.steps[0].conclusion = 'skipped'; },
@@ -797,8 +849,8 @@ test('only the exact successful admission attempt can prove an unsent or rejecte
         else f.state.dispatchError = dispatchValidationError();
         assert.equal(await admitRuntimeRefresh(f.admission), kind === 'unsent' ? 'obsolete' : 'dispatch-rejected');
         const evidence = completeOwnerReceiptAttempt(f, kind);
-        // Rejection is attributed to historical evidence. Current-run movement
-        // blocks unsent receipts, while historical contradictions block either kind.
+        // Rejection uses its exact attempt directly. An unsent proof also fences
+        // the latest observation, so movement during that proof remains ambiguous.
         const receiptRun = kind === 'rejected' && name !== 'attempt moves during marker read'
           ? evidence.originalAttempt : evidence.run;
         change(f, {...evidence, run: receiptRun, kind});
@@ -818,7 +870,7 @@ test('only the exact successful admission attempt can prove an unsent or rejecte
   }
 });
 
-test('a newer native attempt preserves only an attributable original final identity failure', async t => {
+test('a newer native attempt preserves an attributable original pre-send failure', async t => {
   for (const [name, change, expected] of [
     ['exact scoped attempt', () => {}, 'dispatched-observed'],
     ['wrong exact attempt identity', ({originalAttempt}) => { originalAttempt.run_attempt = 2; }, 'claim-held'],
@@ -855,6 +907,22 @@ test('a newer native attempt preserves only an attributable original final ident
       assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim),
         expected === 'dispatched-observed' ? ['2'] : []);
     });
+  }
+});
+
+test('an exact unsent receipt remains usable after its native run is rerun', async () => {
+  for (const conflictingMarker of [false, true]) {
+    const f = admissionFixture();
+    preparePreviewRefusal(f);
+    assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
+    const {run, job} = completeOwnerReceiptAttempt(f, 'unsent');
+    Object.assign(run, {run_attempt: 2, status: 'queued', conclusion: null});
+    if (conflictingMarker) {
+      job.steps.push({name: 'Runtime refresh pre-send-unavailable claim', status: 'completed', conclusion: 'success'});
+    }
+    assert.equal(await admitOrdinaryRefresh(f), conflictingMarker ? 'claim-held' : 'dispatched-observed');
+    assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim),
+      conflictingMarker ? [] : ['2']);
   }
 });
 
@@ -930,13 +998,82 @@ test('advancing a generation requires one exact terminal receiver with a success
   assert.equal(f.sent.length, 2);
 });
 
-test('attempt-scoped receiver accepts a sibling job without a redundant attempt field', async () => {
+test('a terminal predecessor cannot advance beyond the complete claim inventory limit', async t => {
+  for (const limit of [299, 300]) await t.test(String(limit), async () => {
+    const f = admissionFixture();
+    f.state.keepHidden = true;
+    assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+    const [first] = f.claimTags.values();
+    let latest = first;
+    for (let generation = 2; generation <= limit; generation++) {
+      const tag = first.tag.replace(/g1$/, `g${generation}`);
+      const sha = String(generation).padStart(40, '0');
+      const message = JSON.stringify({...JSON.parse(first.message), generation: String(generation)}) + '\n';
+      latest = {...first, sha, tag, message};
+      f.claimTags.set(sha, latest);
+      const ref = `refs/tags/${tag}`;
+      f.claimRefs.set(ref, {ref, object: {type: 'tag', sha}});
+    }
+    const run = {...f.state.newRun, created_at: latest.tagger.date, status: 'completed', conclusion: 'failure'};
+    const attemptReads = [];
+    const read = f.admission.github.rest.actions.listJobsForWorkflowRunAttempt;
+    f.admission.github.rest.actions.listJobsForWorkflowRunAttempt = async request => {
+      if (request.run_id === run.id) attemptReads.push(request.attempt_number);
+      return read(request);
+    };
+    f.runs.push(run);
+    f.receiverJobs.set(`${run.id}:${run.run_attempt}`, [{
+      id: 1, run_id: run.id, run_attempt: run.run_attempt, head_sha: run.head_sha,
+      name: 'Derive Runtime Image Metadata', status: 'completed', conclusion: 'success',
+      steps: [{name: `Runtime refresh claim generation ${limit} attempt 1 tag ${latest.sha}`,
+        status: 'completed', conclusion: 'success'}],
+    }]);
+    assert.equal(await admitRuntimeRefresh(f.admission), limit === 299 ? 'dispatched-unconfirmed' : 'claim-held');
+    assert.ok(attemptReads.includes(run.run_attempt), 'the exact terminal receiver must be read at either boundary');
+    assert.equal(f.claimRefs.size, 300);
+    assert.equal(f.claimTags.size, 300);
+    assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim),
+      limit === 299 ? ['1', '300'] : ['1']);
+  });
+});
+
+test('a preview wake leaves successful exact claimed publication to the publisher', async () => {
+  const f = admissionFixture();
+  f.admission.input.preview_only = true;
+  f.state.keepHidden = true;
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
+  const [tag] = f.claimTags.values();
+  const run = {...f.state.newRun, status: 'completed', conclusion: 'success'};
+  f.runs.push(run);
+  f.receiverJobs.set(`${run.id}:${run.run_attempt}`, [
+    {id: 1, run_id: run.id, run_attempt: run.run_attempt, head_sha: run.head_sha,
+      name: 'Derive Runtime Image Metadata', status: 'completed', conclusion: 'success',
+      steps: [{name: `Runtime refresh claim generation 1 attempt 1 tag ${tag.sha}`,
+        status: 'completed', conclusion: 'success'}]},
+  ]);
+  assert.equal(await admitRuntimeRefresh(f.admission), 'publication-pending');
+  assert.equal(f.sent.length, 1);
+});
+
+test('a native run for an old base ref does not suppress the current exact refresh', async () => {
+  const f = admissionFixture();
+  const oldRun = f.makePullRequestRun({id: 250});
+  f.admission.input.base_ref = 'stack/retargeted';
+  f.runs.push(oldRun);
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(f.sent[0].client_payload.base_ref, 'stack/retargeted');
+});
+
+test('an exact receiver rerun can prove the original claim without a new POST', async () => {
   const f = admissionFixture();
   f.state.keepHidden = true;
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
   const [tag] = f.claimTags.values();
-  const run = {...f.state.newRun, status: 'completed', conclusion: 'failure', run_attempt: 2};
+  const run = {...f.state.newRun, status: 'completed', conclusion: 'failure', run_attempt: 1};
   f.runs.push(run);
+  assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
+  assert.equal(f.sent.length, 1);
+  run.run_attempt = 2;
   f.receiverJobs.set(`${run.id}:2`, [
     {id: 1, run_id: run.id, run_attempt: 2, head_sha: run.head_sha,
       name: 'Derive Runtime Image Metadata', status: 'completed', conclusion: 'success',

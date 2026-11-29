@@ -24,6 +24,7 @@ import net.firedevops.firemud.accountservice.repository.AccountCapacityOriginDec
 import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateExpiredException;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository.CapacityException;
@@ -215,19 +216,20 @@ public final class AccountTenantCapacityOwner {
           var parsed = currentMembership(request);
           requireSupportedShape(request);
           EvaluationLifetime lifetime = observeLifetime(evidence, retainedExpiry);
-          if (!lifetime.expired()) {
-            try {
-              currentDelegationAndScope(request, parsed, lifetime.accountNow());
-            } catch (CommittedCandidateExpiredException expired) {
-              if (!evidence.permitsCreation()
-                  || !expired.matches(sourceTokenJti(evidence), retainedExpiry))
-                throw unavailable();
-              lifetime = observeLifetime(evidence, retainedExpiry);
-              if (!lifetime.expired()) throw unavailable();
-              return refuseExpired(request);
-            }
-            lifetime = observeLifetime(evidence, retainedExpiry);
+          // An already elapsed original can only commit a denial. It binds the
+          // exact retained evaluation and current membership without renewing
+          // the historical delegation or connect scope.
+          if (lifetime.expired() && evidence.permitsCreation()) return refuseExpired(request);
+          boolean delegationElapsed = false;
+          try {
+            currentDelegation(request, lifetime.accountNow());
+          } catch (CommittedCandidateExpiredException expired) {
+            delegationElapsed = true;
           }
+          currentScope(request, parsed, lifetime.accountNow());
+          lifetime = observeLifetime(evidence, retainedExpiry);
+          if (delegationElapsed && (!evidence.permitsCreation() || !lifetime.expired()))
+            throw unavailable();
           if (lifetime.expired() && evidence.permitsCreation()) return refuseExpired(request);
           requireFresh(lifetime);
           if (!evidence.permitsCreation())
@@ -259,6 +261,10 @@ public final class AccountTenantCapacityOwner {
     boolean databaseExpired = capacity.retainedEvaluationExpired(retainedExpiry);
     Instant accountNow = clock.instant();
     boolean accountExpired = !accountNow.isBefore(retainedExpiry);
+    if (!databaseExpired && accountExpired) {
+      // The PostgreSQL sample precedes the Account sample and can straddle the deadline.
+      databaseExpired = capacity.retainedEvaluationExpired(retainedExpiry);
+    }
     if (databaseExpired != accountExpired || accountNow.isBefore(evidence.evaluatedAt()))
       throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
     return new EvaluationLifetime(accountNow, databaseExpired);
@@ -327,10 +333,11 @@ public final class AccountTenantCapacityOwner {
               CapacityAdmissionDigest.preimage(prior),
               row.get("owner_readback", byte[].class));
       if (history != 1) throw unavailable();
+      requireClaim(row, recoveryOwner, claimFence, clock.instant());
       int changed =
           dsl.execute(
               "UPDATE account_tenant_capacity_reservations SET admission_attempt_id = ?, capacity_rearm_fence = ?, reservation_fence = ?, mutation_digest = ?, canonical_payload = ?, evaluation_identity = ?, expires_at = ?::timestamptz, reconcile_deadline = ?::timestamptz, next_reconcile_at = NULL, recovery_attempt_count = 0, execution_status = 'OWNER_EXECUTION_PENDING', owner_readback = NULL, owner_readback_digest = NULL "
-                  + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND admission_attempt_id = ? AND capacity_rearm_fence = ? AND mutation_digest = ? AND recovery_owner = ? AND recovery_claim_fence = ? AND state = 'RESERVED' AND execution_status = 'NOT_EXECUTED_AFTER_AUTHORIZATION' AND clock_timestamp() < ?::timestamptz",
+                  + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND admission_attempt_id = ? AND capacity_rearm_fence = ? AND mutation_digest = ? AND recovery_owner = ? AND recovery_claim_fence = ? AND state = 'RESERVED' AND execution_status = 'NOT_EXECUTED_AFTER_AUTHORIZATION' AND recovery_claim_expires_at > clock_timestamp() AND clock_timestamp() < ?::timestamptz",
               next.admissionAttemptId(),
               next.capacityRearmFence(),
               Math.incrementExact(number(row, "reservation_fence")),
@@ -360,10 +367,11 @@ public final class AccountTenantCapacityOwner {
     requireCurrentLifetime(evidence, now);
     var parsed = currentMembership(request);
     try {
-      currentDelegationAndScope(request, parsed, now);
+      currentDelegation(request, now);
     } catch (CommittedCandidateExpiredException expired) {
       throw unavailable();
     }
+    currentScope(request, parsed, now);
     requireCurrentLifetime(evidence, clock.instant());
   }
 
@@ -388,32 +396,55 @@ public final class AccountTenantCapacityOwner {
         throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
       throw unavailable();
     }
-    if (!current.membershipExists()
-        || !current.gameplayAdmissionAllowed()
-        || !"ACTIVE".equals(current.membershipLifecycleState())) throw unavailable();
+    if (evidence.permitsCreation()
+        && (!current.membershipExists()
+            || !current.gameplayAdmissionAllowed()
+            || !"ACTIVE".equals(current.membershipLifecycleState()))) throw unavailable();
     return parsed;
   }
 
-  private void currentDelegationAndScope(
-      Request request, RuntimePlayerAdmissionEntitlementEvidence parsed, Instant now) {
+  private void currentDelegation(Request request, Instant now) {
+    var source = sourceReferences(request.evidence());
+    var tokenJti = UUID.fromString((String) source.get("callerTokenJti"));
+    CommittedCandidateVerificationData issuance;
+    try {
+      issuance =
+          qualifiedSource(() -> issuances.readCurrentCommittedCandidateByJti(tokenJti))
+              .orElseThrow(AccountTenantCapacityRepository::unavailable);
+    } catch (CommittedCandidateExpiredException expired) {
+      requireExactDelegation(request, source, tokenJti, expired.verifiedCandidate());
+      throw expired;
+    }
+    requireExactDelegation(request, source, tokenJti, issuance);
+    if (now.getEpochSecond() < issuance.identity().notBeforeEpochSecond()
+        || now.getEpochSecond() >= issuance.identity().expiresAtEpochSecond()) throw unavailable();
+  }
+
+  private static void requireExactDelegation(
+      Request request,
+      Map<?, ?> source,
+      UUID tokenJti,
+      CommittedCandidateVerificationData issuance) {
     if (!(request.context() instanceof PlayerContext player)) throw unavailable();
-    var fields = request.evidence().fields();
-    if (!(fields.get("sourceReferences") instanceof Map<?, ?> source)) throw unavailable();
-    var issuance =
-        qualifiedSource(() ->
-                issuances.readCurrentCommittedCandidateByJti(sourceTokenJti(request.evidence())))
-            .orElseThrow(AccountTenantCapacityRepository::unavailable);
     if (!issuance.identity().accountId().equals(player.accountId())
         || !issuance.identity().callerWorkload().equals(request.evidence().callerWorkload())
         || !issuance.identity().callerContextId().toString().equals(source.get("callerContextId"))
         || !issuance.identity().operationId().toString().equals(source.get("callerOperationId"))
+        || !issuance.identity().tokenJti().equals(tokenJti)
+        || !Instant.ofEpochSecond(issuance.identity().expiresAtEpochSecond())
+            .equals(Instant.parse((String) source.get("callerTokenExpiresAt")))
         || !issuance.tokenSha256().equals(source.get("callerTokenSha256"))
         || !issuance
             .canonicalRegistryRecordSha256()
             .equals(source.get("callerRegistryRecordSha256"))
-        || !issuance.commitProofSha256().equals(source.get("callerCommitProofSha256"))
-        || now.getEpochSecond() < issuance.identity().notBeforeEpochSecond()
-        || now.getEpochSecond() >= issuance.identity().expiresAtEpochSecond()) throw unavailable();
+        || !issuance.commitProofSha256().equals(source.get("callerCommitProofSha256")))
+      throw unavailable();
+  }
+
+  private void currentScope(
+      Request request, RuntimePlayerAdmissionEntitlementEvidence parsed, Instant now) {
+    if (!(request.context() instanceof PlayerContext player)) throw unavailable();
+    var source = sourceReferences(request.evidence());
     var scope =
         qualifiedSource(() ->
                 scopes.findCanonicalEvidenceByTokenHash(parsed.verifiedConnectScopeTokenHash()))
@@ -428,10 +459,10 @@ public final class AccountTenantCapacityOwner {
         || !now.isBefore(Instant.parse(scope.connectScopeExpiresAt()))) throw unavailable();
   }
 
-  private static UUID sourceTokenJti(Evidence evidence) {
+  private static Map<?, ?> sourceReferences(Evidence evidence) {
     if (!(evidence.fields().get("sourceReferences") instanceof Map<?, ?> source))
       throw unavailable();
-    return UUID.fromString((String) source.get("callerTokenJti"));
+    return source;
   }
 
   private static <T> T qualifiedSource(Supplier<T> read) {

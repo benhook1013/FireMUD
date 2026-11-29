@@ -1,8 +1,10 @@
 package net.firedevops.firemud.accountservice.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
@@ -44,6 +46,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -60,6 +63,8 @@ class AccountTenantCapacityGrpcServiceTest {
     ACCEPTED,
     MATCHING_RESERVATION,
     GENERIC_NO_ACCEPT,
+    WRONG_ATTEMPT,
+    WRONG_DIGEST,
     WRONG_FINGERPRINT,
     WRITABLE_CONNECTION,
     AUTOCOMMIT_CONNECTION
@@ -223,6 +228,46 @@ class AccountTenantCapacityGrpcServiceTest {
   }
 
   @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void completionCallbackFailureDoesNotSignalAnotherTerminalEvent(boolean readDenial) {
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
+    var peer = request.evidence().callerWorkload();
+    var decisionId = UUID.randomUUID();
+    var completionFailure = new IllegalStateException("Controlled completion callback failure");
+    try (var guards = readDenial ? retainedAdmissionReader(peer) : authenticatedCaller()) {
+      AccountTenantCapacityOwner owner = mock();
+      if (readDenial) {
+        when(owner.readRetainedAdmissionOutcome(request, peer))
+            .thenReturn(
+                new AccountTenantCapacityOwner.AdmissionOutcome(
+                    null, new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, decisionId)));
+      } else {
+        when(owner.commit(request, peer))
+            .thenThrow(new CapacityException(Failure.CAPACITY_QUOTA_EXCEEDED, decisionId));
+      }
+      StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
+      doThrow(completionFailure).when(observer).onCompleted();
+      var service = new AccountTenantCapacityGrpcService(owner, "prod");
+
+      assertThatThrownBy(
+              () -> {
+                if (readDenial) {
+                  service.readTenantCapacityAdmissionOutcome(wire, observer);
+                } else {
+                  service.commitTenantCapacityAdmission(wire, observer);
+                }
+              })
+          .isSameAs(completionFailure);
+
+      var ordered = inOrder(observer);
+      ordered.verify(observer).onNext(any());
+      ordered.verify(observer).onCompleted();
+      verifyNoMoreInteractions(observer);
+    }
+  }
+
+  @ParameterizedTest
   @EnumSource(RetainedEvidence.class)
   void retainedDenialReadUsesOnlyTheImmutableSelect(RetainedEvidence evidence) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
@@ -250,8 +295,16 @@ class AccountTenantCapacityGrpcServiceTest {
         .connection(any(ConnectionRunnable.class));
     Record row = evidence == RetainedEvidence.ABSENT ? null : mock(Record.class);
     if (row != null) {
-      when(row.get("admission_attempt_id", UUID.class)).thenReturn(request.admissionAttemptId());
-      when(row.get("mutation_digest", String.class)).thenReturn(request.mutationDigest());
+      when(row.get("admission_attempt_id", UUID.class))
+          .thenReturn(
+              evidence == RetainedEvidence.WRONG_ATTEMPT
+                  ? UUID.randomUUID()
+                  : request.admissionAttemptId());
+      when(row.get("mutation_digest", String.class))
+          .thenReturn(
+              evidence == RetainedEvidence.WRONG_DIGEST
+                  ? "0".repeat(64)
+                  : request.mutationDigest());
       when(row.get("canonical_payload", byte[].class))
           .thenReturn(
               evidence == RetainedEvidence.WRONG_FINGERPRINT
@@ -319,6 +372,25 @@ class AccountTenantCapacityGrpcServiceTest {
           return row;
         });
     PlatformTransactionManager transactions = mock();
+    Runnable endReadTransaction =
+        () -> {
+          TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
+          TransactionSynchronizationManager.setActualTransactionActive(false);
+        };
+    doAnswer(
+            invocation -> {
+              endReadTransaction.run();
+              return null;
+            })
+        .when(transactions)
+        .commit(any());
+    doAnswer(
+            invocation -> {
+              endReadTransaction.run();
+              return null;
+            })
+        .when(transactions)
+        .rollback(any());
     when(transactions.getTransaction(any(TransactionDefinition.class)))
         .thenAnswer(invocation -> {
           var definition = invocation.getArgument(0, TransactionDefinition.class);
@@ -341,6 +413,29 @@ class AccountTenantCapacityGrpcServiceTest {
         new AccountTenantCapacityOwner(
             dsl, accounts, memberships, issuances, scopes, transactions, clock, "prod");
     StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              return null;
+            })
+        .when(observer)
+        .onNext(any());
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              return null;
+            })
+        .when(observer)
+        .onCompleted();
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly())
+                  .isFalse();
+              return null;
+            })
+        .when(observer)
+        .onError(any());
     try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionOutcome(

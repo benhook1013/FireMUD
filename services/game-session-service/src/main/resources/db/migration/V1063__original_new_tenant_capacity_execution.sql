@@ -1,4 +1,6 @@
--- Execution evidence only. Account remains sole reservation, fence and usage authority.
+-- Account owns reservation, fence, and usage authority. These tables retain exact execution evidence.
+
+-- The fixed 1 MiB evidence charge reserves 512 bytes for terminal readback.
 CREATE TABLE game_session_original_new_capacity_execution (
     tenant_id UUID NOT NULL,
     request_id UUID NOT NULL,
@@ -17,13 +19,59 @@ CREATE TABLE game_session_original_new_capacity_execution (
     status VARCHAR(24) NOT NULL CHECK (status IN ('INSTALL_DISPATCHED', 'AUTHORIZED', 'COMMITTED', 'CLOSED')),
     terminal_readback BYTEA CHECK (octet_length(terminal_readback) BETWEEN 1 AND 1048576),
     PRIMARY KEY (tenant_id, request_id, admission_id, admission_attempt_id),
-    CHECK ((status IN ('COMMITTED', 'CLOSED')) = (terminal_readback IS NOT NULL))
+    CHECK ((status IN ('COMMITTED', 'CLOSED')) = (terminal_readback IS NOT NULL)),
+    CONSTRAINT gs_capacity_execution_record_bytes CHECK (octet_length(canonical_execution) <= 1048064),
+    CONSTRAINT gs_capacity_terminal_record_bytes CHECK (octet_length(terminal_readback) <= 512)
 );
+
 ALTER TABLE game_session_canonical_binding_transition
     ADD COLUMN original_new_capacity_execution_digest VARCHAR(71)
         REFERENCES game_session_original_new_capacity_execution(execution_digest);
 
+CREATE TABLE game_session_capacity_evidence_budget (
+    tenant_id UUID PRIMARY KEY REFERENCES game_session_canonical_tenant_gameplay_tag(tenant_id),
+    maximum_records INTEGER NOT NULL CHECK (maximum_records > 0),
+    maximum_binding_bytes BIGINT NOT NULL CHECK (maximum_binding_bytes >= 1048576),
+    maximum_retained_records INTEGER CHECK (maximum_retained_records >= maximum_records)
+);
+
+CREATE TABLE game_session_capacity_evidence_charge (
+    admission_attempt_id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES game_session_capacity_evidence_budget(tenant_id),
+    request_id UUID NOT NULL,
+    admission_id UUID NOT NULL REFERENCES game_session_canonical_binding_transition(transition_id),
+    capacity_rearm_fence BIGINT NOT NULL CHECK (capacity_rearm_fence > 0),
+    mutation_digest CHAR(64) NOT NULL CHECK (mutation_digest ~ '^[0-9a-f]{64}$'),
+    candidate_digest VARCHAR(71) NOT NULL CHECK (candidate_digest ~ '^sha256:[0-9a-f]{64}$'),
+    selected_owner_id VARCHAR(120) NOT NULL CHECK (selected_owner_id ~ '^[A-Za-z0-9._:-]{1,120}$'),
+    selected_owner_fence BIGINT NOT NULL CHECK (selected_owner_fence > 0),
+    reserved_binding_bytes INTEGER NOT NULL DEFAULT 1048576 CHECK (reserved_binding_bytes = 1048576),
+    account_denial_id UUID UNIQUE CHECK (account_denial_id <> '00000000-0000-0000-0000-000000000000'),
+    account_denial_kind VARCHAR(40),
+    CONSTRAINT gs_capacity_evidence_charge_account_denial_kind CHECK (
+        account_denial_kind IS NULL OR (
+            account_denial_id IS NOT NULL
+            AND account_denial_kind IN ('CAPACITY_QUOTA_EXCEEDED', 'CAPACITY_EVALUATION_EXPIRED')
+        )
+    )
+);
+
+CREATE INDEX gs_capacity_evidence_charge_tenant
+    ON game_session_capacity_evidence_charge(tenant_id, admission_attempt_id);
+CREATE INDEX gs_capacity_evidence_execution_tenant
+    ON game_session_original_new_capacity_execution(tenant_id, admission_attempt_id);
+CREATE INDEX gs_capacity_evidence_charge_active
+    ON game_session_capacity_evidence_charge(tenant_id, admission_attempt_id)
+    WHERE account_denial_id IS NULL;
+
+-- A retained INITIALIZING row without a claim generation supplies no exact local no-dispatch proof.
+ALTER TABLE game_session_region_timeline_preparation
+    ADD COLUMN initialization_claim_generation UUID,
+    ADD CONSTRAINT gs_region_timeline_prepared_has_no_claim
+        CHECK (phase <> 'PREPARED' OR initialization_claim_generation IS NULL);
+
 -- [jooq ignore start]
+
 CREATE FUNCTION guard_gs_original_new_capacity_execution() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -45,6 +93,10 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+CREATE TRIGGER gs_original_new_capacity_execution_guard BEFORE UPDATE OR DELETE
+    ON game_session_original_new_capacity_execution FOR EACH ROW
+    EXECUTE FUNCTION guard_gs_original_new_capacity_execution();
+
 CREATE FUNCTION reject_gs_original_new_capacity_truncate() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION 'Original NEW capacity execution is retained' USING ERRCODE = '23514';
@@ -53,9 +105,124 @@ $$;
 CREATE TRIGGER gs_original_new_capacity_execution_no_truncate BEFORE TRUNCATE
     ON game_session_original_new_capacity_execution FOR EACH STATEMENT
     EXECUTE FUNCTION reject_gs_original_new_capacity_truncate();
-CREATE TRIGGER gs_original_new_capacity_execution_guard BEFORE UPDATE OR DELETE
-    ON game_session_original_new_capacity_execution FOR EACH ROW
-    EXECUTE FUNCTION guard_gs_original_new_capacity_execution();
+
+CREATE FUNCTION require_gs_initial_capacity_execution_dispatch() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    -- The status constraint and any separately guarded custody states determine the legal
+    -- initial markers. Positive authorization and terminal proof require a later transition.
+    IF NEW.status IN ('AUTHORIZED','COMMITTED','CLOSED') OR NEW.terminal_readback IS NOT NULL THEN
+        RAISE EXCEPTION 'Original NEW capacity execution cannot start with an authorization or terminal proof' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_capacity_execution_initial_dispatch BEFORE INSERT ON game_session_original_new_capacity_execution
+    FOR EACH ROW EXECUTE FUNCTION require_gs_initial_capacity_execution_dispatch();
+
+CREATE FUNCTION guard_gs_capacity_evidence_charge() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE limits game_session_capacity_evidence_budget%ROWTYPE; used_records BIGINT; record_limit BIGINT;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed'
+        OR NEW.reserved_binding_bytes IS DISTINCT FROM 1048576 THEN
+        RAISE EXCEPTION 'Capacity evidence charge requires READ COMMITTED and the fixed record reservation' USING ERRCODE='23514';
+    END IF;
+    SELECT * INTO limits FROM game_session_capacity_evidence_budget
+        WHERE tenant_id=NEW.tenant_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Capacity evidence budget is unavailable' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM game_session_canonical_binding_transition t
+        WHERE t.transition_id=NEW.admission_id AND t.tenant_id=NEW.tenant_id
+            AND t.status='PROVISIONAL' AND t.original_new_candidate_digest=NEW.candidate_digest)
+        OR EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
+        WHERE e.tenant_id=NEW.tenant_id AND NOT EXISTS (
+            SELECT 1 FROM game_session_capacity_evidence_charge c
+            WHERE c.admission_attempt_id=e.admission_attempt_id)) THEN
+        RAISE EXCEPTION 'Capacity evidence source or predecessor coverage is unavailable'
+            USING ERRCODE='23514';
+    END IF;
+    record_limit := least(limits.maximum_records, limits.maximum_binding_bytes / NEW.reserved_binding_bytes);
+    SELECT count(*) INTO used_records FROM (
+        SELECT 1 FROM game_session_capacity_evidence_charge
+        WHERE tenant_id=NEW.tenant_id AND account_denial_id IS NULL LIMIT record_limit
+    ) retained;
+    IF used_records >= record_limit THEN
+        RAISE EXCEPTION 'Capacity evidence budget is exhausted' USING ERRCODE='23514';
+    END IF;
+    record_limit := coalesce(limits.maximum_retained_records, limits.maximum_records);
+    SELECT count(*) INTO used_records FROM (
+        SELECT 1 FROM game_session_capacity_evidence_charge
+        WHERE tenant_id=NEW.tenant_id LIMIT record_limit
+    ) retained;
+    IF used_records >= record_limit OR NEW.account_denial_id IS NOT NULL THEN
+        RAISE EXCEPTION 'Retained capacity evidence history is exhausted or invalid' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_capacity_evidence_charge_bounded BEFORE INSERT ON game_session_capacity_evidence_charge
+    FOR EACH ROW EXECUTE FUNCTION guard_gs_capacity_evidence_charge();
+
+CREATE FUNCTION require_gs_capacity_evidence_charge() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Capacity evidence dispatch requires READ COMMITTED' USING ERRCODE='23514';
+    END IF;
+    PERFORM 1 FROM game_session_capacity_evidence_budget WHERE tenant_id=NEW.tenant_id FOR UPDATE;
+    IF NOT FOUND OR NOT EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_tenant_gameplay_tag t ON t.tenant_id=c.tenant_id
+        WHERE c.admission_attempt_id=NEW.admission_attempt_id AND c.tenant_id=NEW.tenant_id
+            AND c.request_id=NEW.request_id AND c.admission_id=NEW.admission_id
+            AND NEW.transition_id=c.admission_id AND c.capacity_rearm_fence=NEW.capacity_rearm_fence
+            AND c.mutation_digest=NEW.mutation_digest AND c.selected_owner_id=NEW.selected_owner_id
+            AND c.selected_owner_fence=NEW.selected_owner_fence
+            AND c.account_denial_id IS NULL AND t.tenant_gameplay_tag=NEW.tenant_gameplay_tag
+            AND octet_length(NEW.canonical_execution)<=c.reserved_binding_bytes
+            AND (convert_from(NEW.canonical_execution, 'UTF8')::jsonb)->>'candidateDigest'=c.candidate_digest
+    ) THEN
+        RAISE EXCEPTION 'Exact retained capacity evidence charge required' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_capacity_execution_evidence_charge BEFORE INSERT ON game_session_original_new_capacity_execution
+    FOR EACH ROW EXECUTE FUNCTION require_gs_capacity_evidence_charge();
+
+CREATE FUNCTION reject_gs_capacity_evidence_budget_mutation() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'Original NEW capacity evidence budget and charges are retained' USING ERRCODE='23514';
+END;
+$$;
+CREATE TRIGGER gs_capacity_evidence_budget_retained BEFORE UPDATE OR DELETE ON game_session_capacity_evidence_budget
+    FOR EACH ROW EXECUTE FUNCTION reject_gs_capacity_evidence_budget_mutation();
+CREATE TRIGGER gs_capacity_evidence_budget_no_truncate BEFORE TRUNCATE ON game_session_capacity_evidence_budget
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_gs_capacity_evidence_budget_mutation();
+CREATE TRIGGER gs_capacity_evidence_charge_no_truncate BEFORE TRUNCATE ON game_session_capacity_evidence_charge
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_gs_capacity_evidence_budget_mutation();
+
+CREATE FUNCTION settle_gs_capacity_evidence_charge() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'UPDATE' OR current_setting('transaction_isolation') <> 'read committed'
+        OR OLD.account_denial_id IS NOT NULL OR NEW.account_denial_id IS NULL
+        OR NEW.account_denial_kind IS NULL
+        OR (to_jsonb(NEW) - 'account_denial_id' - 'account_denial_kind')
+            IS DISTINCT FROM (to_jsonb(OLD) - 'account_denial_id' - 'account_denial_kind') THEN
+        RAISE EXCEPTION 'Only exact original NEW capacity denial settlement may change the charge'
+            USING ERRCODE='23514';
+    END IF;
+    PERFORM 1 FROM game_session_capacity_evidence_budget WHERE tenant_id=OLD.tenant_id FOR UPDATE;
+    IF NOT FOUND OR EXISTS (
+        SELECT 1 FROM game_session_original_new_capacity_execution
+        WHERE admission_attempt_id=OLD.admission_attempt_id
+    ) THEN
+        RAISE EXCEPTION 'Execution custody prevents capacity evidence settlement' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_capacity_evidence_charge_retained BEFORE UPDATE OR DELETE ON game_session_capacity_evidence_charge
+    FOR EACH ROW EXECUTE FUNCTION settle_gs_capacity_evidence_charge();
 
 CREATE FUNCTION guard_gs_original_new_capacity_receipt() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
@@ -67,11 +234,17 @@ BEGIN
         RAISE EXCEPTION 'Original NEW capacity receipt binds only a final admission' USING ERRCODE = '23514';
     END IF;
     IF NEW.original_new_final_session_sha256 IS NOT NULL AND OLD.original_new_final_session_sha256 IS NULL THEN
-        IF NEW.original_new_capacity_execution_digest IS NULL OR NOT EXISTS (
-            SELECT 1 FROM game_session_original_new_capacity_execution e
-            WHERE e.execution_digest = NEW.original_new_capacity_execution_digest
-                AND e.transition_id = NEW.transition_id AND e.status = 'AUTHORIZED') THEN
-            RAISE EXCEPTION 'Original NEW final receipt requires its exact capacity execution' USING ERRCODE = '23514';
+        -- The transition is already locked by its UPDATE. Touch the exact execution tuple in
+        -- transition -> execution order so an older REPEATABLE READ closer cannot miss this
+        -- receipt after waiting on the execution row.
+        UPDATE game_session_original_new_capacity_execution e
+           SET status=e.status
+         WHERE e.execution_digest=NEW.original_new_capacity_execution_digest
+           AND e.transition_id=NEW.transition_id AND e.tenant_id=NEW.tenant_id
+           AND e.request_id=NEW.admission_request_id AND e.admission_id=NEW.transition_id
+           AND e.status='AUTHORIZED';
+        IF NEW.original_new_capacity_execution_digest IS NULL OR NOT FOUND THEN
+            RAISE EXCEPTION 'Original NEW final receipt requires its exact authorized capacity execution' USING ERRCODE = '23514';
         END IF;
     END IF;
     RETURN NEW;
@@ -81,9 +254,34 @@ CREATE TRIGGER gs_original_new_capacity_receipt_guard BEFORE UPDATE
     ON game_session_canonical_binding_transition FOR EACH ROW
     EXECUTE FUNCTION guard_gs_original_new_capacity_receipt();
 
--- Preserve the complete original runtime/source and terminal-release guards. Only their
--- already-approved final receipt branch gains the exact capacity-execution receipt field;
--- guard_gs_original_new_capacity_receipt independently requires its authorized exact attempt.
+-- Final settlement and negative closure both use the immutable receipt for the exact execution.
+CREATE FUNCTION reject_gs_capacity_close_after_final_receipt() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.status='AUTHORIZED' AND NEW.status='CLOSED' AND EXISTS (
+        SELECT 1 FROM game_session_canonical_binding_transition t
+        WHERE t.transition_id=OLD.transition_id
+          AND t.original_new_final_session_sha256 IS NOT NULL
+          AND t.original_new_capacity_execution_digest=OLD.execution_digest) THEN
+        RAISE EXCEPTION 'Original NEW execution cannot close after retained final receipt' USING ERRCODE='23514';
+    END IF;
+    IF OLD.status='AUTHORIZED' AND NEW.status='COMMITTED' AND NOT EXISTS (
+        SELECT 1 FROM game_session_canonical_binding_transition t
+        WHERE t.transition_id=OLD.transition_id
+          AND t.tenant_id=OLD.tenant_id
+          AND t.admission_request_id=OLD.request_id
+          AND t.transition_id=OLD.admission_id
+          AND t.status='COMMITTED'
+          AND t.original_new_final_session_sha256 IS NOT NULL
+          AND t.original_new_capacity_execution_digest=OLD.execution_digest) THEN
+        RAISE EXCEPTION 'Original NEW execution requires its exact committed final receipt' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_capacity_close_after_final_receipt BEFORE UPDATE
+    ON game_session_original_new_capacity_execution FOR EACH ROW
+    EXECUTE FUNCTION reject_gs_capacity_close_after_final_receipt();
+
 CREATE OR REPLACE FUNCTION require_running_runtime_for_lease_bound_binding_decision()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -521,7 +719,7 @@ BEGIN
                       AND completion.game_instance_id = NEW.admission_target_game_instance_id
                       AND completion.control_plane_request_id = launch.control_plane_request_id
                       AND completion.captured_starting_row_version = launch.captured_starting_row_version
-                      AND completion.completed_running_row_version = runtime.row_version
+                      AND completion.completed_running_row_version <= runtime.row_version
                       AND completion.launch_descriptor_id = launch.launch_descriptor_id
                       AND completion.descriptor_request_digest =
                           launch.complete_launch_binding_evidence -> 'descriptor' ->> 'requestDigest'
@@ -720,36 +918,36 @@ VALUES ('game_session_canonical_binding_transition.original_new_capacity_executi
     'CONTROL','NOT_PAYLOAD','CONTROL_ONLY','OWNER_POLICY_RETAINED',
     'Final original NEW receipt binds the exact retained capacity execution; no independent reservation or usage authority.');
 
+INSERT INTO game_session_runtime_family_classification
+    (family_id,relation_name,family_role,state_class,fresh_disposition,retention_disposition,owner_consequence)
+VALUES ('game_session_capacity_evidence_budget','game_session_capacity_evidence_budget','CONTROL','NOT_PAYLOAD',
+    'CONTROL_ONLY','OWNER_POLICY_RETAINED','Retain the owner-defined finite tenant evidence budget across recovery. Missing budget refuses new charges.'),
+    ('game_session_capacity_evidence_charge','game_session_capacity_evidence_charge','CONTROL','NOT_PAYLOAD',
+    'CONTROL_ONLY','OWNER_POLICY_RETAINED','Retain the exact original attempt and its reserved evidence bytes. Do not use a charge as admission, Account, or physical execution authority.');
+
+CREATE FUNCTION gs_runtime_family_catalog_installers()
+RETURNS TABLE (version TEXT, script TEXT)
+LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
+    VALUES
+        ('1057','V1057__game_session_owner_runtime_family_catalog.sql'),
+        ('1058','V1058__game_session_catalog_view_options.sql'),
+        ('1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'),
+        ('1060','V1060__private_catalog_lifecycle_revisions.sql'),
+        ('1061','V1061__private_fresh_runtime_identity_allocation.sql'),
+        ('1062','V1062__private_preparation_source_protection.sql'),
+        ('1063','V1063__original_new_tenant_capacity_execution.sql');
+$$;
+
 CREATE OR REPLACE FUNCTION gs_runtime_family_catalog_installed() RETURNS BOOLEAN
 LANGUAGE SQL STABLE SET search_path = "${serviceSchema}", pg_catalog AS $$
-    SELECT (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1057__game_session_owner_runtime_family_catalog.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1057'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1058__game_session_catalog_view_options.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1058'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1059__private_lifecycle_preparation_after_catalog_allocation.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1059'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1060__private_catalog_lifecycle_revisions.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1060'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1061__private_fresh_runtime_identity_allocation.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1061'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1062__private_preparation_source_protection.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1062'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1063__original_new_tenant_capacity_execution.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1063'
+    SELECT NOT EXISTS (
+        SELECT expected.version
+        FROM gs_runtime_family_catalog_installers() expected
+        LEFT JOIN "${flyway:table}" history ON history.version=expected.version
+        GROUP BY expected.version,expected.script
+        HAVING count(history.version)<>1
+            OR NOT coalesce(bool_and(history.type='SQL'
+                AND history.script=expected.script AND history.success),false)
     );
 $$;
 
@@ -804,7 +1002,8 @@ BEGIN
         SELECT 'INDEX',c.relname::TEXT,jsonb_build_array(pg_get_indexdef(c.oid),i.indisvalid,i.indisready)::TEXT
         FROM relations c JOIN pg_index i ON i.indexrelid=c.oid
         UNION ALL
-        SELECT 'TRIGGER',c.relname||'.'||t.tgname,jsonb_build_array(pg_get_triggerdef(t.oid,true),t.tgenabled)::TEXT
+        SELECT 'TRIGGER',c.relname||'.'||t.tgname,jsonb_build_array(
+            pg_get_triggerdef(t.oid,true),t.tgenabled,t.tgtype,t.tgdeferrable,t.tginitdeferred)::TEXT
         FROM relations c JOIN pg_trigger t ON t.tgrelid=c.oid WHERE NOT t.tgisinternal
         UNION ALL
         SELECT 'POLICY',c.relname||'.'||p.polname,jsonb_build_array(p.polcmd,p.polpermissive,
@@ -831,26 +1030,15 @@ BEGIN
         UNION ALL
         SELECT 'MIGRATION',installed_rank::TEXT||':'||coalesce(version,'repeatable')||':'||script,
             jsonb_build_array(version,type,script,checksum,success)::TEXT
-        FROM "${flyway:table}" WHERE version IS DISTINCT FROM '1057' AND version IS DISTINCT FROM '1058'
-            AND version IS DISTINCT FROM '1059' AND version IS DISTINCT FROM '1060'
-            AND version IS DISTINCT FROM '1061' AND version IS DISTINCT FROM '1062'
-            AND version IS DISTINCT FROM '1063'
+        FROM "${flyway:table}" history
+        WHERE NOT EXISTS (
+            SELECT 1 FROM gs_runtime_family_catalog_installers() expected
+            WHERE expected.version=history.version
+        )
         UNION ALL
-        -- The seven installer rows are independently required as exact successful SQL scripts.
-        -- Stable markers bind their installation without inventing future Flyway checksums.
-        SELECT 'MIGRATION','catalog-installation:1057','V1057__game_session_owner_runtime_family_catalog.sql'
-        UNION ALL
-        SELECT 'MIGRATION','catalog-installation:1058','V1058__game_session_catalog_view_options.sql'
-        UNION ALL
-        SELECT 'MIGRATION','catalog-installation:1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'
-        UNION ALL
-        SELECT 'MIGRATION','catalog-installation:1060','V1060__private_catalog_lifecycle_revisions.sql'
-        UNION ALL
-        SELECT 'MIGRATION','catalog-installation:1061','V1061__private_fresh_runtime_identity_allocation.sql'
-        UNION ALL
-        SELECT 'MIGRATION','catalog-installation:1062','V1062__private_preparation_source_protection.sql'
-        UNION ALL
-        SELECT 'MIGRATION','catalog-installation:1063','V1063__original_new_tenant_capacity_execution.sql'
+        -- Exact installing rows are checked separately after Flyway records success.
+        SELECT 'MIGRATION','catalog-installation:'||expected.version,expected.script
+        FROM gs_runtime_family_catalog_installers() expected
     )
     SELECT jsonb_agg(jsonb_build_object('kind',kind,'identity',identity,
         'definitionDigest','sha256:'||encode(sha256(convert_to(definition,'UTF8')),'hex'))
@@ -870,8 +1058,6 @@ BEGIN
 END;
 $$;
 
--- Seal only after every routine replacement; old epochs and snapshots stay byte-for-byte
--- retained and old requests conflict with this explicitly installed next owner revision.
 INSERT INTO game_session_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
 SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex')
 FROM (
@@ -879,4 +1065,5 @@ FROM (
     FROM (SELECT coalesce(max(catalog_epoch),0)+1 AS epoch
         FROM game_session_runtime_family_catalog_epoch) next_epoch
 ) seal;
+
 -- [jooq ignore stop]

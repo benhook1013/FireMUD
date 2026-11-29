@@ -72,7 +72,6 @@ import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.ConnectionRunnable;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -641,8 +640,8 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
 
   @Test
   void firstRecoveryAfterDeadlineFinalizesAnExactPositiveOnce() {
-    var f = capacityPersistenceFixture(true);
-    assertThat(Instant.now()).isAfter(f.initial.expiresAt().plusSeconds(60));
+    var f = capacityPersistenceFixture();
+    Instant late = f.initial.expiresAt().plusSeconds(61);
     var calls = new java.util.concurrent.atomic.AtomicInteger();
     var recovery =
         new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
@@ -650,15 +649,14 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             f.context.dsl,
             (request, reservation, deadline) -> {
               calls.incrementAndGet();
-              assertThat(deadline).isAfter(Instant.now());
-              assertThat(deadline).isBeforeOrEqualTo(Instant.now().plusSeconds(5));
+              assertThat(deadline).isEqualTo(late.plusSeconds(5));
               return capacityObservation(
                   request,
                   reservation,
                   net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
                       .Disposition.COMMITTED);
             },
-            java.time.Clock.systemUTC());
+            Clock.fixed(late, ZoneOffset.UTC));
     var result =
         recovery.reconcile(
             f.request,
@@ -688,10 +686,20 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
 
   @Test
   void firstLateNegativeMalformedUnavailableAndOverBudgetReadsQuarantineWithoutReleasing() {
-    for (String outcome :
-        List.of("negative", "indeterminate", "malformed", "unavailable", "late")) {
-      var f = capacityPersistenceFixture(true);
-      assertThat(Instant.now()).isAfter(f.initial.expiresAt().plusSeconds(60));
+    var outcomes = List.of("negative", "indeterminate", "malformed", "unavailable", "late");
+    var fixtures = outcomes.stream().map(ignored -> capacityPersistenceFixture()).toList();
+    for (int index = 0; index < outcomes.size(); index++) {
+      String outcome = outcomes.get(index);
+      var f = fixtures.get(index);
+      org.awaitility.Awaitility.await("PostgreSQL reaches the stored reconciliation deadline")
+          .atMost(java.time.Duration.ofSeconds(90))
+          .until(() ->
+              Boolean.TRUE.equals(
+                  f.context
+                      .dsl
+                      .fetchSingle(
+                          "SELECT clock_timestamp() >= reconcile_deadline FROM account_tenant_capacity_reservations")
+                      .get(0, Boolean.class)));
       var now = new java.util.concurrent.atomic.AtomicReference<>(Instant.now());
       var recoveryClock =
           new java.time.Clock() {
@@ -781,13 +789,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
 
   /** Genuine same-transaction fresh creation; controlled entitlement and owner execution source. */
   private static CapacityPersistenceFixture capacityPersistenceFixture() {
-    return capacityPersistenceFixture(false);
-  }
-
-  private static CapacityPersistenceFixture capacityPersistenceFixture(boolean expired) {
-    StorageContext c =
-        storageContext(
-            300, 30, expired ? MigrationVersion.fromVersion("1040.7") : MigrationVersion.LATEST);
+    StorageContext c = storageContext();
     var fixture = storageFixture(c);
     var assembled = assembleStoredOwner(c, fixture, new AccountAuditOutboxRepository(c.dsl));
     assembled.owner.complete(
@@ -799,12 +801,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     var base =
         net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture.worldRequest(
             17L);
-    // Seed an expired historical reservation on the predecessor schema before upgrading.
-    // No immutable row or database clock is changed.
-    var now =
-        java.time.Instant.now()
-            .minusSeconds(expired ? 120 : 0)
-            .truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    var now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
     String json =
         new String(base.evidence().canonicalBytes(), java.nio.charset.StandardCharsets.UTF_8)
             .replace(base.identity().tenantId().toString(), tenant.toString())
@@ -868,7 +865,6 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                   Clock.fixed(evidence.evaluatedAt(), ZoneOffset.UTC))
               .orElseThrow(() -> new AssertionError("Controlled fixture must have capacity"));
         });
-    if (expired) c.currentMigrations.migrate();
     var owner =
         new net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner(
             c.dsl,
@@ -1754,11 +1750,6 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
   }
 
   private static StorageContext storageContext(int recentAgeSeconds, int maxClockSkewSeconds) {
-    return storageContext(recentAgeSeconds, maxClockSkewSeconds, MigrationVersion.LATEST);
-  }
-
-  private static StorageContext storageContext(
-      int recentAgeSeconds, int maxClockSkewSeconds, MigrationVersion initialMigration) {
     String schema = "creation_source_order_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -1771,8 +1762,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             .defaultSchema(schema)
             .placeholders(Map.of("serviceSchema", schema))
             .locations("classpath:db/migration");
-    var currentMigrations = migrations.load();
-    migrations.target(initialMigration).load().migrate();
+    migrations.load().migrate();
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var manager = new DataSourceTransactionManager(source);
     var transaction = new TransactionTemplate(manager);
@@ -1838,8 +1828,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             manager,
             Clock.systemUTC(),
             reauthenticationCryptography(Clock.systemUTC()));
-    return new StorageContext(
-        dsl, accounts, evidence, service, transaction, manager, currentMigrations);
+    return new StorageContext(dsl, accounts, evidence, service, transaction, manager);
   }
 
   private static AccountControlUiResponseCryptography reauthenticationCryptography(Clock clock) {
@@ -1882,8 +1871,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
       AccountRecentReauthenticationRepository evidenceRepository,
       AccountRecentReauthenticationService service,
       TransactionTemplate transaction,
-      org.springframework.transaction.PlatformTransactionManager manager,
-      Flyway currentMigrations) {
+      org.springframework.transaction.PlatformTransactionManager manager) {
     <T> T tx(Supplier<T> action) {
       return transaction.execute(ignored -> action.get());
     }

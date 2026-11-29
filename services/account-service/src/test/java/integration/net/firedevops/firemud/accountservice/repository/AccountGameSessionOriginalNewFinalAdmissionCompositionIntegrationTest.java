@@ -25,6 +25,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -392,6 +394,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(session.capacityImage()).isEqualTo(capacityBefore);
         assertThat(session.gs.capacityStateImage()).isEqualTo(gsBefore);
         assertThat(session.gs.finalReadCalls()).isZero();
+        assertThat(session.capacityCommitRpcCalls)
+            .as("Account capacity commit RPC calls")
+            .hasValue(0);
       }
 
       // A structurally valid non-creating observation reaches the real Account policy owner.
@@ -566,10 +571,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
   // The fresh owner path takes the account row lock after retained-decision lookup;
   // sequential replay never takes it. A second waiter may queue behind the first waiter.
-  private static void awaitCompetingFreshAccountDecisions(DSLContext inspector, int blocker)
-      throws InterruptedException {
+  private static void awaitCompetingFreshAccountDecisions(Connection connection, int blocker)
+      throws InterruptedException, SQLException {
+    var inspector = DSL.using(connection, SQLDialect.POSTGRES);
     long expiry = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-    do {
+    for (long remaining = expiry - System.nanoTime();
+        remaining > 0L;
+        remaining = expiry - System.nanoTime()) {
+      connection.setNetworkTimeout(
+          Runnable::run, (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
       long waiting =
           inspector
               .fetchSingle(
@@ -582,8 +592,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   blocker)
               .get(0, Long.class);
       if (waiting >= 2) return;
-      Thread.sleep(10);
-    } while (System.nanoTime() < expiry);
+      TimeUnit.NANOSECONDS.sleep(
+          Math.min(TimeUnit.MILLISECONDS.toNanos(10), Math.max(0, expiry - System.nanoTime())));
+    }
     throw new AssertionError("Both fresh Account decisions did not wait on the held owner row");
   }
 
@@ -607,7 +618,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         java.util.concurrent.Future<CapacityRefusedException> first;
         java.util.concurrent.Future<CapacityRefusedException> second;
         var player = (TenantCapacityAdmission.PlayerContext) request.context();
-        try (var holder = session.account.dataSource.getConnection()) {
+        try (var inspector = session.account.dataSource.getConnection();
+            var holder = session.account.dataSource.getConnection()) {
           holder.setAutoCommit(false);
           var locked = DSL.using(holder, SQLDialect.POSTGRES);
           assertThat(
@@ -619,7 +631,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           first = callers.submit(deny);
           second = callers.submit(deny);
           try {
-            awaitCompetingFreshAccountDecisions(session.dsl, blocker);
+            awaitCompetingFreshAccountDecisions(inspector, blocker);
             assertThat(first.isDone()).isFalse();
             assertThat(second.isDone()).isFalse();
           } finally {

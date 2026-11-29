@@ -1438,9 +1438,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
    * connection identity are changed.
    */
   StatefulRedisConnection<byte[], byte[]> connectForRead() {
-    if (budget == null)
-      return within(
-          Long.MAX_VALUE, CanonicalGameplayOriginalNewCapacityExecutionOwner::connectForRead);
+    if (budget == null) {
+      noSql();
+      return CanonicalGameplayOriginalNewCapacityExecutionBudget.runOwnedRedisConnection(
+          clock, scoped -> connectForRead(redis, scoped));
+    }
     return connectForRead(redis, budget);
   }
 
@@ -1524,13 +1526,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     }
 
     void abandonAndClose(CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-      boolean cancelledBeforeCompletion = false;
-      try {
-        cancelledBeforeCompletion = task.cancel(true);
-      } catch (RuntimeException | Error ignored) {
-        // Keep waiting for the independent execution signal if interruption itself fails.
-      }
-      if (cancelledBeforeCompletion && !runStarted.get()) {
+      // Interrupting Lettuce's blocking wait does not prove its underlying connect has ended.
+      if (task.cancel(false) && !runStarted.get()) {
         physicalFinished.complete(null);
       }
       physicalFinished.join();
@@ -1539,14 +1536,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       opened.complete(null);
       StatefulRedisConnection<byte[], byte[]> lateConnection =
           opened.handle((connection, failure) -> connection).join();
-      if (lateConnection == null) return;
-      var close =
-          CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(lateConnection);
-      try {
-        budget.awaitAsyncClose(close);
-      } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable ignored) {
-        // The budget retains disposal custody. Preserve the original connect failure.
-      }
+      if (lateConnection != null) budget.closeAbandonedRedisConnection(lateConnection);
     }
   }
 

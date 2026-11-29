@@ -828,14 +828,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          statusRepository.prepareInitialTimeline(
-              evidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              source,
-              incarnation,
-              redisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+          prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
       var owner =
           owner(
               inventory, statusRepository, redisOwner, world, "missing-binding", incarnationSource);
@@ -1786,14 +1779,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          statusRepository.prepareInitialTimeline(
-              evidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              source,
-              incarnation,
-              redisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+          prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
       var now = new AtomicReference<>(Instant.now());
       Clock clock =
           new Clock() {
@@ -1894,14 +1880,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          statusRepository.prepareInitialTimeline(
-              evidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              source,
-              incarnation,
-              redisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+          prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
       var deadlineObservation = new PreparedTimelineDeadlineObservation(redis.ownerClient(), true);
       var controlledRepository = org.mockito.Mockito.spy(statusRepository);
       var requireFirstPhysicalExpiry = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -2103,14 +2082,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          repository.prepareInitialTimeline(
-              evidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              source,
-              incarnation,
-              redisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+          prepareTimeline(repository, redisOwner, world, evidence, source, incarnation);
       var owner =
           new CanonicalGameplayRegionLeaseOwner(
               inventory,
@@ -2183,6 +2155,23 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     } finally {
       dropSchema(schema.schema());
     }
+  }
+
+  private static CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation prepareTimeline(
+      CanonicalGameplayRegionRuntimeStatusRepository repository,
+      CanonicalGameplayRegionLeaseRedisOwner redisOwner,
+      WorldFixture world,
+      CanonicalGameplayBindingProvisionalCasEvidence evidence,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation) {
+    return repository.prepareInitialTimeline(
+        evidence,
+        world.request(),
+        world.resolver().resolve(world.request()),
+        source,
+        incarnation,
+        redisOwner.requireTimelineAbsent(source, incarnation),
+        NOW);
   }
 
   private static UUID initializationClaim(DSLContext dsl, UUID operationId) {
@@ -2306,14 +2295,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          repository.prepareInitialTimeline(
+          prepareTimeline(
+              repository,
+              redisOwner,
+              world,
               provisionalEvidence(world.request()),
-              world.request(),
-              world.resolver().resolve(world.request()),
               source,
-              incarnation,
-              redisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+              incarnation);
       assertThat(repository.beginInitialTimeline(preparation, NOW)).isPresent();
       assertThat(repository.beginInitialTimeline(preparation, NOW)).isEmpty();
 
@@ -2383,14 +2371,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          statusRepository.prepareInitialTimeline(
-              bindingEvidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              source,
-              incarnation,
-              validRedisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+          prepareTimeline(
+              statusRepository, validRedisOwner, world, bindingEvidence, source, incarnation);
       assertPreparedTimelineUnchanged(
           testSchema.dsl(), statusRepository, redis, source, preparation);
 
@@ -2659,14 +2641,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          repository.prepareInitialTimeline(
+          prepareTimeline(
+              repository,
+              redisOwner,
+              world,
               provisionalEvidence(world.request()),
-              world.request(),
-              world.resolver().resolve(world.request()),
               source,
-              incarnation,
-              redisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+              incarnation);
       var provider = schema.dsl().configuration().connectionProvider();
       var originals =
           java.util.Collections.synchronizedMap(
@@ -2866,14 +2847,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          repository.prepareInitialTimeline(
-              evidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              source,
-              incarnation,
-              redisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+          prepareTimeline(repository, redisOwner, world, evidence, source, incarnation);
       var identity =
           new RuntimeIdentity(
               "game-session-service",
@@ -3399,14 +3373,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                   qualifiedSource.gameInstanceId(),
                   qualifiedSource.regionId()));
       var preparation =
-          statusRepository.prepareInitialTimeline(
-              bindingEvidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              qualifiedSource,
-              incarnation,
-              redisOwner.requireTimelineAbsent(qualifiedSource, incarnation),
-              NOW);
+          prepareTimeline(
+              statusRepository, redisOwner, world, bindingEvidence, qualifiedSource, incarnation);
       assertThat(preparation.phase())
           .isEqualTo(
               CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.PREPARED);

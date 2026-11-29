@@ -1333,77 +1333,39 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         if (!redis.admin().pexpire(redisKey, 0L)) {
           throw new IllegalStateException("Fixture requires a live reused region grant to expire");
         }
-        List<List<String>> sqlBeforeExpiredGrant =
-            snapshotBridgeSqlState(
-                dsl,
-                identity.tenantId(),
-                identity.gameInstanceId(),
-                identity.regionId(),
-                secondTransitionId);
-        RegionRedisState redisBeforeExpiredGrant =
-            snapshotRegionRedisState(redis, redisKey, initialMetaKey);
-        if (redisBeforeExpiredGrant.metadataTtlMillis() != -1L) {
-          throw new IllegalStateException("Fixture requires persistent timeline metadata");
-        }
-        byte[] bindingBeforeExpiredGrant = redis.admin().dump(secondBindingKey);
-        if (bindingBeforeExpiredGrant != null) {
-          throw new IllegalStateException("Fixture requires an unbridged second Redis binding");
-        }
-        boolean bridgeRejectedAtCurrentGrantCheck = false;
-        try {
-          bridgeOwner.bridge(secondInstallation);
-        } catch (IllegalStateException expected) {
-          bridgeRejectedAtCurrentGrantCheck = failedRedisGrantCheck(expected, "renew");
-        }
-        boolean bridgePreservedSql =
-            sqlBeforeExpiredGrant.equals(
+        Supplier<List<List<String>>> readSql =
+            () ->
                 snapshotBridgeSqlState(
                     dsl,
                     identity.tenantId(),
                     identity.gameInstanceId(),
                     identity.regionId(),
-                    secondTransitionId));
-        boolean bridgePreservedRedis =
-            redisBeforeExpiredGrant.equals(
-                snapshotRegionRedisState(redis, redisKey, initialMetaKey));
-        boolean bridgePreservedBinding =
-            Arrays.equals(bindingBeforeExpiredGrant, redis.admin().dump(secondBindingKey));
-        if (!bridgeRejectedAtCurrentGrantCheck
-            || !bridgePreservedSql
-            || !bridgePreservedRedis
-            || !bridgePreservedBinding) {
+                    secondTransitionId);
+        Supplier<RegionRedisState> readTimeline =
+            () -> snapshotRegionRedisState(redis, redisKey, initialMetaKey);
+        var sqlBefore = readSql.get();
+        var timelineBefore = readTimeline.get();
+        if (timelineBefore.metadataTtlMillis() != -1L
+            || redis.admin().dump(secondBindingKey) != null) {
           throw new IllegalStateException(
-              "Bridge did not refuse the expired second grant without changing SQL or Redis");
+              "Fixture requires persistent timeline metadata and an unbridged second binding");
         }
-        boolean rejectedAtCurrentGrantCheck = false;
-        try {
-          bridgeOwner.installForTransition(
-              installation, secondTransitionId, secondBinding.worldRequest());
-        } catch (IllegalStateException expected) {
-          rejectedAtCurrentGrantCheck = failedRedisGrantCheck(expected, "requireCurrent");
-        }
-        boolean reinstallPreservedSql =
-            sqlBeforeExpiredGrant.equals(
-                snapshotBridgeSqlState(
-                    dsl,
-                    identity.tenantId(),
-                    identity.gameInstanceId(),
-                    identity.regionId(),
-                    secondTransitionId));
-        boolean reinstallPreservedRedis =
-            redisBeforeExpiredGrant.equals(
-                snapshotRegionRedisState(redis, redisKey, initialMetaKey));
-        boolean reinstallPreservedBinding =
-            Arrays.equals(bindingBeforeExpiredGrant, redis.admin().dump(secondBindingKey));
-        boolean expiredProvisionalGrantRejectedWithoutStateChange =
-            rejectedAtCurrentGrantCheck
-                && reinstallPreservedSql
-                && reinstallPreservedRedis
-                && reinstallPreservedBinding;
-        if (!expiredProvisionalGrantRejectedWithoutStateChange) {
-          throw new IllegalStateException(
-              "Expired provisional grant did not fail at currentness without state changes");
-        }
+        Runnable requireUnchangedState =
+            () -> {
+              if (!sqlBefore.equals(readSql.get())
+                  || !timelineBefore.equals(readTimeline.get())
+                  || redis.admin().dump(secondBindingKey) != null) {
+                throw new IllegalStateException("Expired grant refusal changed SQL or Redis");
+              }
+            };
+        requireExpiredGrantRefusal(() -> bridgeOwner.bridge(secondInstallation), "renew");
+        requireUnchangedState.run();
+        requireExpiredGrantRefusal(
+            () ->
+                bridgeOwner.installForTransition(
+                    installation, secondTransitionId, secondBinding.worldRequest()),
+            "requireCurrent");
+        requireUnchangedState.run();
         return new TwoBindingProof(firstProof, null, firstAbort, false, false, false, false, true);
       }
       var secondAcknowledgement = bridgeOwner.bridge(secondInstallation).obligation();
@@ -2241,6 +2203,18 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
               .getValues("image", String.class));
     }
     return rows;
+  }
+
+  private static void requireExpiredGrantRefusal(Runnable operation, String expectedOwnerMethod) {
+    try {
+      operation.run();
+    } catch (IllegalStateException failure) {
+      if (failedRedisGrantCheck(failure, expectedOwnerMethod)) {
+        return;
+      }
+      throw failure;
+    }
+    throw new IllegalStateException("Expired grant passed " + expectedOwnerMethod);
   }
 
   private static RegionRedisState snapshotRegionRedisState(
