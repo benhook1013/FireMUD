@@ -62,10 +62,12 @@ run_gradle_check() {
 
 has_substantive_failure() {
   local log_path="$1"
+  local resolution_boundary="$2"
 
   grep -Eq '(^|[[:space:]])(Compilation failed|Compilation error|error:|e: file:|There were failing tests)' "$log_path" && return 0
+  grep -Fxq '# A fatal error has been detected by the Java Runtime Environment:' "$log_path" && return 0
 
-  awk '
+  awk -v resolution_boundary="$resolution_boundary" '
     /^> Task / {
       task = $3
       outcome = $4
@@ -78,11 +80,15 @@ has_substantive_failure() {
       # module sources whose successful execution must remain unretried.
       is_build_logic = task ~ /^:buildSrc(:|$)/
       is_compile = !is_build_logic && is_compile
+      cached_or_skipped = outcome == "FROM-CACHE" || outcome == "UP-TO-DATE" || outcome == "NO-SOURCE" || outcome == "SKIPPED"
+      # These configuration-cache writes occur before the application tasks run.
+      if (resolution_boundary == "before-compile-cached-configuration-only" && !is_build_logic && !cached_or_skipped) {
+        found = 1
+      }
       if (!is_test && !is_compile) {
         next
       }
 
-      cached_or_skipped = outcome == "FROM-CACHE" || outcome == "UP-TO-DATE" || outcome == "NO-SOURCE" || outcome == "SKIPPED"
       if (is_test && !cached_or_skipped) {
         found = 1
       } else if (is_compile && outcome != "FAILED" && !cached_or_skipped) {
@@ -159,6 +165,58 @@ classify_failure_body() {
       sub(/[[:space:]]+$/, "", s)
       return s
     }
+    function is_compile_pom_429(   i, coordinate, parts, group_path, url) {
+      if (!cached_compile_resolver || resolver_roots != 1 || jar_downloads ||
+          other_cause_lines < 9 || (other_cause_lines - 2) % 7 != 0) {
+        return 0
+      }
+      for (i = 3; i <= other_cause_lines; i += 7) {
+        if (cause_lines[i] !~ /^> Could not resolve [[:alnum:]_-]+(\.[[:alnum:]_-]+)*:[[:alnum:]_-]+:[0-9][[:alnum:]_.-]*\.$/ ||
+            cause_lines[i+1] != "Required by:" ||
+            cause_lines[i+2] != "project " quote compile_owner quote ||
+            cause_lines[i+3] != cause_lines[i]) {
+          return 0
+        }
+        coordinate = cause_lines[i]
+        sub(/^> Could not resolve /, "", coordinate)
+        sub(/\.$/, "", coordinate)
+        split(coordinate, parts, ":")
+        group_path = parts[1]
+        gsub(/\./, "/", group_path)
+        url = "https://repo.maven.apache.org/maven2/" group_path "/" parts[2] "/" parts[3] "/" parts[2] "-" parts[3] ".pom"
+        if (cause_lines[i+4] != "> Could not get resource " quote url quote "." ||
+            cause_lines[i+5] != "> Could not GET " quote url quote "." ||
+            cause_lines[i+6] != "> Received status code 429 from server: Too Many Requests") {
+          return 0
+        }
+      }
+      return 1
+    }
+    function is_disabled_processor_pom_429(   processor_module, version, pom_url) {
+      if (invalid || jar_download_step || jar_downloads || cache_summary > 1 ||
+          wrapped_resolution_causes != 1 || !wrapped_cache_cause || cache_cause != 1 ||
+          resolver_roots != 1 || resolved_configuration != expected_wrapped_configuration ||
+          mavenrepo_disabled != 1 || other_cause_lines != 11) {
+        return 0
+      }
+      processor_module = resolved_configuration
+      sub(/:annotationProcessor$/, "", processor_module)
+      if (cause_lines[2] != "> Could not resolve all files for configuration " quote resolved_configuration quote "." ||
+          cause_lines[3] !~ /^> Could not resolve org\.projectlombok:lombok:[0-9]+(\.[0-9]+)+\.$/ ||
+          cause_lines[4] != "Required by:" || cause_lines[5] != "project " quote processor_module quote ||
+          cause_lines[6] != "> Repository MavenRepo is disabled due to earlier error below:" ||
+          cause_lines[7] !~ /^> Could not resolve org\.springframework\.boot:spring-boot-starter-validation:[0-9]+(\.[0-9]+)+\.$/) {
+        return 0
+      }
+      version = cause_lines[7]
+      sub(/^.*:/, "", version)
+      sub(/\.$/, "", version)
+      pom_url = "https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-starter-validation/" version "/spring-boot-starter-validation-" version ".pom"
+      return cause_lines[8] == "> Could not get resource " quote pom_url quote "." &&
+        cause_lines[9] == "> Could not GET " quote pom_url quote "." &&
+        cause_lines[10] == "> Received status code 429 from server: Too Many Requests" &&
+        cause_lines[11] == "> There is 1 more failure with an identical cause."
+    }
     {
       line = trim($0)
       if (line == "" || line == "* What went wrong:") {
@@ -188,9 +246,9 @@ classify_failure_body() {
         }
         next
       }
-      if (((buildsrc_configuration == 1 && buildsrc_classpath == 1 && resolved_configuration == "classpath") ||
-           fixtures_resolver || (wrapped_cache_cause && resolved_configuration == expected_wrapped_configuration) ||
-           (compile_classpath_wrapper && resolved_configuration == expected_compile_configuration) || jooq_execution_resolver ||
+      if ((buildsrc_jar_resolver || cache_jar_resolver || fixtures_resolver ||
+           compile_jar_resolver || jooq_execution_resolver ||
+           (wrapped_cache_cause && resolved_configuration == expected_wrapped_configuration) ||
            (jooq_throttled && jooq_wrapper_causes == 1 && jooq_module != "" && jooq_root_module == jooq_module)) &&
           line ~ /^> Could not download [[:alnum:]_.-]+\.jar \([[:alnum:]_-]+(\.[[:alnum:]_-]+)*:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*\)$/) {
         artifact_coordinate = line
@@ -203,22 +261,27 @@ classify_failure_body() {
         jar_version = jar_coordinate[3]
         # Gradle may report the requested Guava Android coordinate while
         # the JVM variant resolves its matching JRE artifact and URL.
-        if (fixtures_resolver && jar_coordinate[1] == "com.google.guava" &&
+        if ((fixtures_resolver || (cache_jar_resolver && !checkstyle_configuration)) &&
+            jar_coordinate[1] == "com.google.guava" &&
             jar_coordinate[2] == "guava" && jar_version ~ /-android$/) {
           jre_version = jar_version
           sub(/-android$/, "-jre", jre_version)
           if (jar_name == "guava-" jre_version ".jar") jar_version = jre_version
         }
         jar_stem = jar_coordinate[2] "-" jar_version
-        buildsrc_jar = buildsrc_configuration == 1 && buildsrc_classpath == 1
+        buildsrc_jar = buildsrc_jar_resolver
         # The Plugin Portal may select a Kotlin variant for the running Gradle.
         gradle_variant_jar = buildsrc_jar && jar_coordinate[1] == "org.jetbrains.kotlin" &&
           index(jar_name, jar_stem "-") == 1 &&
           substr(jar_name, length(jar_stem) + 2) ~ /^gradle[0-9]+\.jar$/
+        # Checkstyle resolves the matching data JAR alongside xmlresolver.
+        checkstyle_data_jar = cache_jar_resolver && checkstyle_configuration &&
+          jar_coordinate[1] == "org.xmlresolver" && jar_coordinate[2] == "xmlresolver" &&
+          jar_name == jar_stem "-data.jar"
         # Fixture classpaths can resolve platform-specific classifier JARs.
         classified_fixture_jar = fixtures_resolver && index(jar_name, jar_stem "-") == 1 &&
           substr(jar_name, length(jar_stem) + 2) ~ /^[[:alnum:]][[:alnum:]_.-]*\.jar$/
-        if ((jar_name != jar_stem ".jar" && !classified_fixture_jar && !gradle_variant_jar) ||
+        if ((jar_name != jar_stem ".jar" && !classified_fixture_jar && !gradle_variant_jar && !checkstyle_data_jar) ||
             jar_coordinate[2] == "." || jar_coordinate[2] == "..") {
           invalid++
         }
@@ -247,9 +310,9 @@ classify_failure_body() {
           line ~ /^Retry-After: .+$/) {
         next
       }
-      # A fixture JAR failure may have only two other cause lines: its typed
-      # cache wrapper and the matching resolver root. Keep legacy parsing below.
+      # A JAR-only failure may have only its owning wrapper and resolver root.
       other_cause_lines++
+      cause_lines[other_cause_lines] = line
 
       # buildSrc plugin resolution may wrap a pinned dependency HTTP 429 in
       # configuration, repository-disablement and parent-POM context. These
@@ -272,12 +335,15 @@ classify_failure_body() {
       }
       if (line == "> Received status code 429 from server: Too Many Requests") {
         if (buildsrc_configuration) buildsrc_http_429++
-        else if (resolved_configuration ~ /^:[[:alnum:]-]+:compileClasspath$/) cached_compile_http_429++
         transient++
         next
       }
       if (line == "> Repository MavenRepo is disabled due to earlier error below:") {
         mavenrepo_disabled++
+        next
+      }
+      if (wrapped_cache_cause && mavenrepo_disabled == 1 &&
+          line == "> There is 1 more failure with an identical cause.") {
         next
       }
       if (line ~ /^> Connect to repo\.maven\.apache\.org:443 \[repo\.maven\.apache\.org\/[0-9a-fA-F:.]+\] failed: Connect timed out$/) {
@@ -351,6 +417,24 @@ classify_failure_body() {
         jooq_execution_causes++
         next
       }
+      # The root Buf verification task can fail while storing its classpath
+      # in the configuration cache, before the generated sources are compiled.
+      if (line == "Configuration cache state could not be cached: field `classpath` of task `:compileBufGeneratedJava` of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type " quote "org.gradle.api.internal.artifacts.configurations.DefaultLegacyConfiguration" quote) {
+        expected_cache_jar_configuration = ":bufGeneratedJavaClasspath"
+        cache_jar_cause++
+        cache_cause++
+        next
+      }
+      if (line ~ /^Configuration cache state could not be cached: field `checkstyleClasspath` of task `:[[:alnum:]-]+:checkstyle(Main|Test|TestFixtures|IntegrationTest|CrossServiceTest)` of type `org\.gradle\.api\.plugins\.quality\.Checkstyle`: error writing value of type \047org\.gradle\.api\.internal\.artifacts\.configurations\.DefaultLegacyConfiguration\047$/) {
+        module = line
+        sub(/^.* of task `/, "", module)
+        sub(/:checkstyle(Main|Test|TestFixtures|IntegrationTest|CrossServiceTest)`.*$/, "", module)
+        expected_cache_jar_configuration = module ":checkstyle"
+        checkstyle_configuration = 1
+        cache_jar_cause++
+        cache_cause++
+        next
+      }
       # Gradle 9.9 can resolve annotation processors while serializing the
       # compiler-fork predicate, before it starts the Java compile task.
       if (line ~ /^Configuration cache state could not be cached: field `annotationProcessorPath` of `org\.gradle\.api\.tasks\.compile\.CompileOptions_Decorated` bean found in captured state from method `org\.gradle\.api\.internal\.tasks\.compile\.CompilerForkUtils\.doNotCacheIfForkingViaExecutable\$[[:xdigit:]]+` of lambda of type `org\.gradle\.api\.internal\.lambdas\.SerializableLambdas\$SerializableSpec` returning `boolean` found in field `spec` of `org\.gradle\.api\.internal\.tasks\.execution\.SelfDescribingSpec` bean found in doNotCacheIf specs of task `:[[:alnum:]-]+:compileJava` of type `org\.gradle\.api\.tasks\.compile\.JavaCompile`: error writing value of type \047org\.gradle\.api\.internal\.artifacts\.configurations\.DefaultLegacyConfiguration\047$/) {
@@ -398,6 +482,12 @@ classify_failure_body() {
       }
       if (line ~ /^> Could not resolve all (artifacts|files) for configuration .+\.$/) {
         resolver_roots++
+        if (buildsrc_configuration == 1 && line == "> Could not resolve all artifacts for configuration " quote "classpath" quote ".") {
+          buildsrc_jar_resolver = 1
+        }
+        if (cache_jar_cause == 1 && line == "> Could not resolve all files for configuration " quote expected_cache_jar_configuration quote ".") {
+          cache_jar_resolver = 1
+        }
         if (fixtures_configuration != "" && line == "> Could not resolve all files for configuration " quote fixtures_configuration quote ".") {
           fixtures_resolver = 1
         }
@@ -415,7 +505,13 @@ classify_failure_body() {
         if (compile_classpath_wrapper && configuration_name != expected_compile_configuration) invalid++
         if (configuration_name == "classpath") buildsrc_classpath++
         jooq_execution_resolver = jooq_execution_causes == 1 &&
-          configuration_name == (jooq_execution_module ":jooqCodegen")
+          line == "> Could not resolve all files for configuration " quote jooq_execution_module ":jooqCodegen" quote "."
+        compile_jar_resolver = compile_classpath_wrapper == 1 &&
+          line == "> Could not resolve all files for configuration " quote expected_compile_configuration quote "."
+        if (compile_jar_resolver && configuration_name ~ /^:[[:alnum:]-]+:compileClasspath$/) {
+          compile_owner = compile_classpath_module
+          cached_compile_resolver = 1
+        }
         if (configuration_name ~ /^:[[:alnum:]-]+:jooqCodegen$/) {
           jooq_codegen_roots++
           root_module = configuration_name
@@ -486,11 +582,19 @@ classify_failure_body() {
       invalid++
     }
     END {
+      if (is_disabled_processor_pom_429()) {
+        print "before-compile-cached-configuration-only"
+        exit 0
+      }
       if (invalid || jar_download_step || resolver_roots == 0 || coordinates == 0 ||
           (jar_downloads &&
             (coordinates != jar_downloads || transient != jar_downloads ||
              repository_requests != 2 * jar_downloads || searched || repository_urls ||
-             ((fixtures_resolver || jooq_execution_resolver) && other_cause_lines != 2))) ||
+             ((fixtures_resolver || cached_compile_resolver || jooq_execution_resolver) &&
+              (resolver_roots != 1 || other_cause_lines != 2)))) ||
+          (cache_jar_cause &&
+            (cache_jar_cause != 1 || !cache_jar_resolver || resolver_roots != 1 ||
+             !jar_downloads || other_cause_lines != 2)) ||
           ((mavenrepo_disabled || protoc_connect_timeout) &&
             (mavenrepo_disabled != 1 || protoc_connect_timeout != 1 ||
              protoc_coordinates != 1 || protoc_pom_resource != 1 || protoc_pom_get != 1 ||
@@ -505,15 +609,13 @@ classify_failure_body() {
             (compile_classpath_wrapper != 1 || compile_classpath_module == "" ||
              resolver_roots != 1 || resolved_configuration != expected_compile_configuration ||
              cache_cause > 1 || compile_task_failure || jar_downloads == 0 ||
-             coordinates != jar_downloads || transient != jar_downloads ||
-             repository_requests != 2 * jar_downloads || searched || repository_urls ||
              other_cause_lines != 2 ||
              buildsrc_configuration || buildsrc_context || buildsrc_repository || buildsrc_pom ||
              mavenrepo_disabled || protoc_connect_timeout || jooq_wrapper_causes || jooq_execution_causes ||
              wrapped_resolution_causes || fixtures_resolver)) ||
           (buildsrc_jar_downloads &&
             (buildsrc_configuration != 1 || buildsrc_classpath != 1 || resolver_roots != 1 ||
-             buildsrc_jar_downloads != jar_downloads || other_cause_lines != 2 ||
+             buildsrc_jar_downloads != jar_downloads || other_cause_lines != 2 || cache_summary ||
              buildsrc_context || buildsrc_repository || buildsrc_pom || buildsrc_http_429 ||
              cache_cause || compile_task_failure || jooq_wrapper_causes ||
              jooq_execution_causes || wrapped_resolution_causes || fixtures_resolver)) ||
@@ -543,12 +645,12 @@ classify_failure_body() {
           !((transient && repository_requests) || (searched && repository_urls))) {
         exit 1
       }
-      if (jooq_execution_resolver && jar_downloads) print "before-compile-rate-limit"
-      else if (wrapped_resolution_causes || buildsrc_jar_downloads || buildsrc_http_429 ||
-          (compile_classpath_wrapper && cached_compile_http_429) ||
-          ((compile_classpath_wrapper || fixtures_resolver || (jooq_throttled && jooq_wrapper_causes)) && jar_downloads)) {
-        print "before-compile"
-      }
+      if (checkstyle_configuration) print "before-compile-cached-configuration-only"
+      else if (buildsrc_jar_downloads || buildsrc_http_429 || cache_jar_resolver ||
+               ((jooq_execution_resolver || compile_jar_resolver ||
+                 (jooq_throttled && jooq_wrapper_causes)) && jar_downloads) ||
+               is_compile_pom_429()) print "before-compile-cached"
+      else if (wrapped_resolution_causes || (fixtures_resolver && jar_downloads)) print "before-compile"
       exit 0
     }
   ' "$log_path"
@@ -609,7 +711,7 @@ is_dependency_resolution_failure() {
         else if (outcome == "FAILED") jooq_failures++
         # Gradle --info emits a leading task banner when its classpath
         # starts resolving, before it prints the terminal FAILED outcome.
-        else if (boundary == "before-compile-rate-limit" && NF == 3 && !jooq_failures) jooq_banners++
+        else if (boundary == "before-compile-cached" && NF == 3 && !jooq_failures) jooq_banners++
         else invalid++
       }
       is_compile = name ~ /^compile[A-Z][A-Za-z0-9]*$/
@@ -634,11 +736,11 @@ is_dependency_resolution_failure() {
     return 1
   fi
 
-  has_substantive_failure "$log_path" || substantive_status=$?
+  has_substantive_failure "$log_path" "$resolution_boundary" || substantive_status=$?
   rm -f -- "$body_path"
   case "$substantive_status" in
     0) return 1 ;;
-    1) return 0 ;;
+    1) printf '%s\n' "$resolution_boundary" ;;
     2) [[ "$resolution_boundary" != before-compile* ]] ;;
     *) return 1 ;;
   esac
@@ -830,7 +932,7 @@ if recover_wrapper_distribution; then
   exit "$GRADLE_EXIT"
 fi
 
-if ! is_dependency_resolution_failure "$NORMAL_LOG"; then
+if ! RESOLUTION_BOUNDARY="$(is_dependency_resolution_failure "$NORMAL_LOG")"; then
   exit "$GRADLE_EXIT"
 fi
 
@@ -838,15 +940,19 @@ if ! RETRY_DELAY="$(retry_delay_seconds "$NORMAL_LOG")"; then
   exit "$GRADLE_EXIT"
 fi
 
-# Revalidating the whole cache in a throttled build adds requests to both the
-# affected repository and unrelated repositories needed during configuration.
 retry_refresh=true
 retry_description="with dependency metadata refresh"
-if failure_body "$NORMAL_LOG" | contains_http_429; then
+if [[ "$RESOLUTION_BOUNDARY" == before-compile-cached* ]] || failure_body "$NORMAL_LOG" | contains_http_429; then
+  # Keep the original cache policy after recognized repository throttling.
   retry_refresh=false
   retry_description="with cached dependency metadata"
+  for gradle_argument in "${GRADLE_ARGS[@]}"; do
+    if [[ "$gradle_argument" == --refresh-dependencies || "$gradle_argument" == -U ]]; then
+      retry_description="with the caller-requested dependency metadata refresh"
+      break
+    fi
+  done
 fi
-
 echo "Recognized Gradle dependency-resolution failure at the bounded pre-substantive boundary; retrying the complete Gradle command once $retry_description after ${RETRY_DELAY}s."
 sleep "$RETRY_DELAY"
 run_gradle_check "$retry_refresh" "$RETRY_LOG"

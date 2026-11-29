@@ -634,8 +634,12 @@ if receipts:
     print(f"{match[1]}\t{match[2]}")
     raise SystemExit(0)
 
-if requalification or retained_expiries:
+if requalification:
     unavailable("publication requalification requires a native receipt")
+if historical and int(attempt) > 1 and int(source_attempt) > 1:
+    # A publisher rerun retains its original callback. Its later execution
+    # time cannot bind that callback to a newer source attempt.
+    unavailable("historical publisher rerun does not identify the selected source attempt")
 
 # Earlier publishers can still use the native artifact inventory while it
 # identifies the original, successful upload. An expired artifact cannot
@@ -678,6 +682,8 @@ if verified_empty(inventory):
     artifact_name = legacy_artifact_name
     inventory = artifact_inventory(artifact_name)
     if verified_empty(inventory):
+        if retained_expiries:
+            unavailable("failed requalification expiry cannot be bound to the original legacy artifact")
         unavailable("legacy publication artifact is absent from the complete inventory", 4)
 artifacts = inventory.get("artifacts")
 if (not positive_int(inventory.get("total_count")) or inventory["total_count"] != 1
@@ -693,6 +699,9 @@ if (not positive_int(artifact.get("id")) or artifact.get("name") != artifact_nam
 created = timestamp(artifact, "created_at")
 if not upload_start.replace(microsecond=0) <= created < upload_end.replace(microsecond=0) + timedelta(seconds=1):
     unavailable("legacy artifact did not originate in the selected upload step")
+if retained_expiries and (not artifact["expired"] or
+        any(expiry != (str(artifact["id"]), digest) for expiry in retained_expiries)):
+    unavailable("failed requalification expiry does not match the original legacy artifact")
 if artifact["expired"]:
     unavailable("legacy publication artifact has expired", 4)
 print(f"{artifact['id']}\t{digest}")
@@ -797,6 +806,10 @@ wait_for_pr_publisher() {
       check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
         "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
       if (( source_status > 1 )); then return "${source_status}"; fi
+      if (( source_status == 0 )) && queue_later_typed_source \
+        "${source_run_id}" "${source_created_at}" "${source_workflow_id}" "${publisher_deadline}"; then
+        return 75
+      fi
       sleep "${sleep_seconds}"
       continue
     fi
@@ -857,6 +870,14 @@ wait_for_pr_publisher() {
         sleep "${sleep_seconds}"
         continue
       fi
+      local source_status=0 artifact_id artifact_digest
+      check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
+        "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
+      case "${source_status}" in
+        0) ;;
+        1) sleep "${sleep_seconds}"; continue ;;
+        *) return "${source_status}" ;;
+      esac
       local refreshed_publisher_state
       if ! refreshed_publisher_state="$(select_pr_publisher "${source_run_id}" "${source_run_attempt}" \
         "${source_created_at}" "${source_event}" "${publisher_deadline}")"; then
@@ -868,14 +889,6 @@ wait_for_pr_publisher() {
         printf 'Trusted PR image publisher selection changed for %s; selecting fresh proof.\n' "${image_tag}"
         continue
       fi
-      local source_status=0 artifact_id artifact_digest
-      check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
-        "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
-      case "${source_status}" in
-        0) ;;
-        1) sleep "${sleep_seconds}"; continue ;;
-        *) return "${source_status}" ;;
-      esac
       (( SECONDS < publisher_deadline )) || break
       IFS=$'\t' read -r artifact_id artifact_digest <<<"${artifact_evidence}"
       printf 'Trusted PR image publisher %s succeeded for %s using source artifact %s (%s).\n' \

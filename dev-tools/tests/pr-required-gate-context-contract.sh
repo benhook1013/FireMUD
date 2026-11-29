@@ -570,7 +570,7 @@ for path in classifier_paths:
     if classifiers[path] != expected:
         raise SystemExit(
             f"Smoke Gate PLAY classifier fingerprint is stale: after reviewing {path}, update "
-            f"canonicalPlayClassifierSha256 in smoke.yml to {expected} for that path and rerun this contract."
+            f"canonicalPlayClassifierSha256 in .github/scripts/track-runtime-smoke.cjs to {expected} for that path and rerun this contract."
         )
     classifier_definitions[path] = {
         "type": "file", "path": path, "encoding": "base64",
@@ -665,6 +665,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
   const start = now;
   const failures = [];
   let typedCurrentChecks = 0;
+  let nativeCurrentChecks = 0;
+  let primaryInventoryReads = 0;
   const typedJobAttempts = [];
   const listRuns = async () => {}, listJobs = async () => {};
   const cancelledSource = runId => ({id: runId, workflow_id: 7, run_attempt: 1, event: "pull_request",
@@ -753,6 +755,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
           : []};
     });
   };
+  let failedTypedJobReads = 0;
   const github = { rest: {
     pulls: { get: async () => ({ data: { state: "open", head: { sha: head }, base: { ref: "develop", sha: base }, merge_commit_sha: merge } }) },
     repos: {
@@ -773,7 +776,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
         assert.equal(input.attempt_number, failedTyped.run_attempt);
         const job = smokeJob(failedTyped.id, failedTyped.run_attempt, failedTyped.conclusion, true);
         const marker = job.steps.find(step => step.name.startsWith("Known canonical transition"));
-        if (selectionCase === "recoverable-ambiguous-failure") marker.conclusion = null;
+        failedTypedJobReads++;
+        if (selectionCase === "recoverable-ambiguous-failure" ||
+            selectionCase === "recoverable-converging-failure" && failedTypedJobReads === 1) marker.conclusion = null;
         if (selectionCase === "recoverable-mixed-marker-time") delete marker.completed_at;
         return {data: {total_count: 2, jobs: [job, claimJobFor(failedTyped)]}};
       },
@@ -789,6 +794,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
         if (run_id === 42 && originalRerunComplete()) {
           return {data: currentPullRun(42, 2, "completed", "success")};
         }
+        if (selectionCase === "native-rerun-after-job-read") {
+          nativeCurrentChecks++;
+          return {data: currentPullRun(run_id, 2, nativeCurrentChecks === 1 ? "in_progress" : "completed",
+            nativeCurrentChecks === 1 ? null : outcome)};
+        }
+        if (!isPreExecutionCancelledRun(run_id)) return {data: currentPullRun(run_id, 1, "completed", outcome)};
         return {data: {...cancelledSource(run_id),
           run_attempt: selectionCase === "cancelled-changed-attempt" ? 2 : 1}};
       } },
@@ -809,14 +820,18 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
       assert.equal(input.attempt_number, 1);
       return {data: cancelledSource(input.run_id)};
   }, paginate: async (method, input) => {
-    if (method === listJobs) {
-      if (input.run_id === 44) return [smokeJob(44,
-        selectionCase === "recoverable-replacement-rerun" && typedCurrentChecks > 0 ? 2 : 1, typedSmokeConclusion)];
+    assert.equal(method, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs");
+    if (input.run_id === failedTyped.id && selectionCase.startsWith("recoverable-")) {
+      assert.equal(input.attempt_number, failedTyped.run_attempt);
+      return cancellationJobs(input.run_id);
+    }
+    if (input.run_id !== 44) {
       if (isPreExecutionCancelledRun(input.run_id)) return cancellationJobs(input.run_id);
       const runConclusion = selectionCase === "newer-failure-over-success" && input.run_id === 43 ? "failure" : outcome;
-      return [smokeJob(input.run_id, originalRerunComplete() && input.run_id === 42 ? 2 : 1, runConclusion)];
+      const expectedAttempt = originalRerunComplete() && input.run_id === 42 || nativeCurrentChecks > 0 ? 2 : 1;
+      assert.equal(input.attempt_number, expectedAttempt);
+      return [smokeJob(input.run_id, expectedAttempt, runConclusion)];
     }
-    assert.equal(method, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs");
     if (input.run_id === 44) {
       assert.ok([1, ...(selectionCase === "recoverable-replacement-rerun" ? [2] : [])].includes(input.attempt_number));
       typedJobAttempts.push(input.attempt_number);
@@ -833,7 +848,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
     assert.equal(method, listRuns);
     assert.equal(input.workflow_id, "runtime-images.yml");
     if (input.event === "repository_dispatch") {
-      if (["recoverable-failed-typed", "recoverable-ambiguous-failure"].includes(selectionCase) || rerunFailure) {
+      if (["recoverable-failed-typed", "recoverable-ambiguous-failure", "recoverable-converging-failure"].includes(selectionCase) || rerunFailure) {
         yield {data: now - start >= 6 * 60 * 1000 ? [refreshSource(1), failedTyped] : [failedTyped]};
         return;
       }
@@ -847,6 +862,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
       return;
     }
     assert.equal(input.head_sha, head);
+    if (selectionCase === "transient-primary-inventory" && ++primaryInventoryReads <= 4) {
+      throw Object.assign(new Error("fixture transient primary inventory"), {code: "ECONNRESET"});
+    }
     const complete = now - start >= completedAtMinutes * 60 * 1000;
     const makeRun = (id, createdAt, status, conclusion) => ({id, workflow_id: 7, run_attempt: 1,
       event: "pull_request", head_sha: head, display_title: title, created_at: createdAt,
@@ -856,6 +874,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
         path: ".github/workflows/runtime-images.yml"} : {})});
     const active = makeRun(42, "2026-09-01T00:00:00Z", complete ? "completed" : "in_progress", complete ? outcome : null);
     const cancelled = makeRun(43, "2026-09-01T00:00:00Z", "completed", "cancelled");
+    if (selectionCase === "native-rerun-after-job-read") {
+      yield {data: [{...active, run_attempt: nativeCurrentChecks > 0 ? 2 : 1}]};
+      return;
+    }
     if (selectionCase === "recoverable-original-rerun" || selectionCase === "recoverable-replacement-rerun") {
       const originalPassing = selectionCase === "recoverable-original-rerun" && complete;
       yield {data: [{...cancelled, id: 42, run_attempt: originalPassing ? 2 : 1,
@@ -917,6 +939,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
   const success = await scenario("success", 30);
   assert.deepEqual(success.failures, [], "exact producer success after 25 minutes must be admitted");
   assert.equal(success.minutes, 30);
+  const transientInventory = await scenario("success", 0, "transient-primary-inventory");
+  assert.deepEqual(transientInventory.failures, []);
+  assert(transientInventory.minutes > 0.5, "an exhausted transport retry returns to bounded polling");
+  const nativeRerun = await scenario("success", 0, "native-rerun-after-job-read");
+  assert.deepEqual(nativeRerun.failures, []);
+  assert.equal(nativeRerun.minutes, 0.5, "superseded attempt proof must wait for a new exact selection");
   const failed = await scenario("failure", 30);
   assert.equal(failed.failures.length, 1);
   assert.match(failed.failures[0], /did not complete successfully/);
@@ -962,6 +990,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
   assert.deepEqual(delayedAfterTypedFailure.failures, []);
   assert.equal(delayedAfterTypedFailure.minutes, 6, "an authenticated ordinary typed failure waits beyond snapshot convergence for its replacement");
   assert.deepEqual(delayedAfterTypedFailure.typedJobAttempts, [1, 1], "the newer run still needs exact terminal smoke proof");
+  const convergingFailure = await scenario("cancelled", 0, "recoverable-converging-failure");
+  assert.deepEqual(convergingFailure.failures, [], "a sparse failure marker can converge and authorize replacement discovery");
+  assert.equal(convergingFailure.minutes, 6.25, "one sparse marker observation adds one snapshot interval");
   const failedTypedRerun = await scenario("cancelled", 0, "recoverable-failed-typed-rerun");
   assert.deepEqual(failedTypedRerun.failures, []);
   assert.equal(failedTypedRerun.minutes, 6, "a failed exact rerun may report a distinct creation time");
@@ -1127,13 +1158,14 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
   const github = {rest: {
     pulls: {get: async () => {
       reads += 1;
-      const afterFinalGet = finalGetDrift && qualifiedAttemptReads >= 2;
+      const afterFinalGet = finalGetDrift && qualifiedAttemptReads >=
+        (kind === "ordinary-final-get-cutoff-base-drift" ? 4 : 2);
       if (afterFinalGet) postAttemptIdentityReads++;
       if (kind === "ordinary-final-comparison-deadline" && qualifiedAttemptReads === 3) {
         now += 90 * 60 * 1000;
       }
       const moved = kind === "ordinary-final-base-drift" && qualifiedAttemptReads > 0 ||
-        kind === "ordinary-final-get-base-drift" && afterFinalGet;
+        ["ordinary-final-get-base-drift", "ordinary-final-get-cutoff-base-drift"].includes(kind) && afterFinalGet;
       observedBaseMove ||= moved;
       observedAttemptMove ||= kind === "ordinary-final-attempt-drift" && qualifiedAttemptReads >= 2 ||
         kind === "ordinary-final-attempt-after-last-comparison" && qualifiedAttemptReads >= 3;
@@ -1199,7 +1231,6 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
     }
     return {data: {...source, ...(sourceMutations[kind] || {})}};
   }, paginate: async (method, input) => {
-    if (method === listJobs) { snapshots += 1; return kind === "duplicate-jobs" ? [job, {...job, id: 101}] : [job]; }
     assert.equal(method, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs");
     if (event === "repository_dispatch" && input.run_id === cancelledOriginal.id) return [];
     assert.equal(input.run_id, 42); assert.equal(input.attempt_number, 1);
@@ -1438,6 +1469,10 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
   assert.equal(finalGetBase.failures.length, 1);
   assert.match(finalGetBase.failures[0], /^Timed out waiting for the exact runtime-images/,
     "base movement between source observations cannot accept the old typed proof");
+  const finalCutoffBase = await scenario("ordinary-final-get-cutoff-base-drift", "repository_dispatch");
+  assert(finalCutoffBase.observedBaseMove && finalCutoffBase.postAttemptIdentityReads > 0);
+  assert.match(finalCutoffBase.failures[0], /^Timed out waiting for the exact runtime-images/,
+    "base movement during the last attempt observation blocks the old typed proof");
   const finalGetRef = await scenario("ordinary-final-get-ref-drift", "repository_dispatch");
   assert(finalGetRef.observedBaseMove && finalGetRef.postAttemptIdentityReads > 0);
   assert.equal(finalGetRef.failures.length, 1);
@@ -4271,6 +4306,24 @@ const transientTransportCodes = [...transientCodeList[1].matchAll(/"([^"]+)"/g)]
 const isTransientGitHubFailure = new Function("TerminalGitHubRequestError", "retryableStatuses", "transientTransportCodes",
   `${script.slice(retryHelpersStart, retryHelpersEnd)}; return isTransientGitHubFailure;`)(
     TerminalGitHubRequestError, new Set([408, 425, 429]), new Set(transientTransportCodes));
+async function retryWithProviderDelay(status, headers, deadline) {
+  const end = script.indexOf("// Current producer definition", retryHelpersEnd);
+  const sleeps = [];
+  let now = 0, calls = 0;
+  const execute = new Function("TerminalGitHubRequestError", "retryableStatuses", "Date", "setTimeout",
+    "core", "started", "timeoutMs", `${script.slice(retryHelpersStart, end)}; return withTransientGitHubRetry;`);
+  const retry = execute(TerminalGitHubRequestError, new Set([408, 425, 429]), {now: () => now},
+    (resolve, milliseconds) => {sleeps.push(milliseconds); now += milliseconds; resolve();},
+    {warning() {}}, 0, 90000);
+  const error = Object.assign(new Error("provider refused the request"), {status, response: {headers}});
+  try {
+    await retry("fixture", async () => {if (++calls === 1) throw error;}, deadline);
+    return {calls, sleeps, rejected: false};
+  } catch (rejected) {
+    assert.ok(rejected === error || rejected.cause === error);
+    return {calls, sleeps, rejected: true};
+  }
+}
 async function finalAttemptCheck(latest, error = null, onLookup = () => {},
   selected = {id: 99, run_attempt: 2, conclusion: "success"}) {
   const start = script.indexOf("async function readLatestCanonicalAttempt(");
@@ -4293,10 +4346,14 @@ assert.ok(script.includes("const completedSnapshotTimeoutMs = 8 * snapshotSleepM
 // A failed original event may recover only through a newer exact verified exception.
 const refreshStart = script.indexOf("async function verifyFailedPullCanonicalRefresh(");
 const refreshEnd = script.indexOf("// Commit objects", refreshStart);
-const refreshFunction = script.slice(refreshStart, refreshEnd);
+const runtimeTitle = script.slice(script.indexOf("function runtimeDisplayTitle("),
+  script.indexOf("// Preserve the difference between", script.indexOf("function runtimeDisplayTitle(")));
+const exactRuntimeJobs = script.slice(script.indexOf("function listExactRuntimeJobs("),
+  script.indexOf("async function verifyCanonicalSmokeProducer("));
+const refreshFunction = runtimeTitle + exactRuntimeJobs + script.slice(refreshStart, refreshEnd);
 const cancelledTypedFunction = script.slice(script.indexOf("function isReplaceableTypedProducer("), refreshStart);
 const isReplaceableTypedProducer = new Function("prNumber", "positiveInteger", "repositoryName", "isRuntimeSourceWorkflowPath", "context",
-  `${cancelledTypedFunction}; return isReplaceableTypedProducer;`)("3390", value => Number.isSafeInteger(value) && value > 0,
+  `${runtimeTitle}${cancelledTypedFunction}; return isReplaceableTypedProducer;`)("3390", value => Number.isSafeInteger(value) && value > 0,
     repositoryName, isRuntimeSourceWorkflowPath, {payload: {repository: {default_branch: "develop"}}});
 async function recoveredFailure(options = {}, selectedRun = null, selectedIdentity = identity, raw = false) {
   const original = selectedRun ?? {id: 98, event: "pull_request", status: "completed", conclusion: "failure", ...options.original};
@@ -4480,7 +4537,7 @@ async function selectedProducerFinalFence(event, moved = false, superseded = fal
   assert.equal(proofs, superseded ? 2 : 1);
   assert.equal(sleeps, superseded || rerunDuringIdentity || duringFinal === "rerun" ? 1 : 0);
   const fenceCount = typed && (duringFinal === null || duringFinal === "label") && !moved && !rerunDuringIdentity
-    ? 3 : !(typed && moved) && !rerunDuringIdentity ? 2 : 1;
+    ? (duringFinal === null ? 4 : 3) : !(typed && moved) && !rerunDuringIdentity ? 2 : 1;
   assert.deepEqual(required, Array((proofs - (superseded ? 1 : 0)) * fenceCount).fill(event === "repository_dispatch"));
   assert.deepEqual(failures, duringFinal === "label"
     ? ["Canonical PLAY transition exception label is absent or no longer eligible."] : []);
@@ -4490,7 +4547,7 @@ async function selectedProducerFinalFence(event, moved = false, superseded = fal
 // Execute the failed-run branch so proof errors retain the deterministic failure diagnostic.
 const legacyFailedStart = script.indexOf('if (matching.conclusion !== "success")');
 const legacyFailedEnd = script.indexOf("async function fenceCompletedRuntimeIdentity", legacyFailedStart);
-const legacyFailedBranch = script.slice(legacyFailedStart, legacyFailedEnd);
+const legacyFailedBranch = exactRuntimeJobs + script.slice(legacyFailedStart, legacyFailedEnd);
 // Ordinary recovery brackets the final comparison with source reads.
 // The diagnostic exception keeps its separate final live label check.
 async function recoveredFinalFence(disposition, change = null) {
@@ -4533,7 +4590,7 @@ async function recoveredFinalFence(disposition, change = null) {
     }, resolve => resolve(), 0, () => {resumedPolling = true;}, {now: () => now}, 0, 1000);
   const reachedSecondAttempt = [null, "rerun-at-final-attempt"].includes(change);
   assert.equal(finalAttempts, 1 + Number(reachedSecondAttempt) + Number(change === null));
-  assert.equal(postAttemptFences, change === null ? 2 : 1);
+  assert.equal(postAttemptFences, change === null ? 3 : 1);
   assert.deepEqual(failures, disposition === "verified" && change === "label"
     ? ["Canonical PLAY transition exception label is absent or no longer eligible."] : []);
   assert.deepEqual(outputs, disposition === "verified" && change === null ? [["known_play_exception", "true"]] : []);
@@ -4569,7 +4626,7 @@ const loopStart = script.indexOf("let currentIdentity = null;");
 const replacementVerifier = script.indexOf("async function verifySameTupleReplacementProof(", loopStart);
 const pollStart = script.indexOf("smokeGatePolling: while", replacementVerifier);
 assert.ok(loopStart >= 0 && replacementVerifier > loopStart && pollStart > replacementVerifier);
-const actualPollingLoop = cancelledTypedFunction + script.slice(loopStart, replacementVerifier) + script.slice(pollStart);
+const actualPollingLoop = runtimeTitle + exactRuntimeJobs + cancelledTypedFunction + script.slice(loopStart, replacementVerifier) + script.slice(pollStart);
 async function sameTupleProof(marker, ordinaryProof, exceptionProof, omitJobAttempt = false) {
   const replacement = {...source, event: "repository_dispatch", head_sha: workflowSha};
   const job = {...candidate, head_sha: workflowSha, steps: candidate.steps.map(value =>
@@ -4578,7 +4635,7 @@ async function sameTupleProof(marker, ordinaryProof, exceptionProof, omitJobAtte
   const verifiers = [];
   const proof = new Function("positiveInteger", "withTransientGitHubRetry", "github", "owner", "repo",
     "repositoryName", "canonicalSmokeJobName", "verifyCanonicalSmokeProducer", "verifyKnownPlayFailure",
-    `${script.slice(replacementVerifier, pollStart)}; return verifySameTupleReplacementProof;`)(
+    `${exactRuntimeJobs}${script.slice(replacementVerifier, pollStart)}; return verifySameTupleReplacementProof;`)(
       Number.isSafeInteger, (_label, call) => call(), {paginate: async (_route, input) => {
         assert.equal(input.run_id, replacement.id);
         assert.equal(input.attempt_number, replacement.run_attempt);
@@ -4946,27 +5003,28 @@ async function sameTupleCancellation(replacementStatus, proofSequence = [], spar
       if (now < (options.transientReplacementUntil ?? 0)) {
         throw Object.assign(new Error("temporary replacement discovery failure"), {status: 503});
       }
+      const listed = structuredClone(replacement);
       if (options.olderReplacementUntil !== undefined) {
-        replacement.id = now < options.olderReplacementUntil ? 97 : 99;
+        listed.id = now < options.olderReplacementUntil ? 97 : 99;
       }
       if (now < (options.visibleAt ?? 0)) return null;
       if (options.hiddenAfter !== undefined && now >= options.hiddenAfter) return null;
       if (options.completeAt !== undefined) {
-        replacement.status = now < options.completeAt ? "in_progress" : "completed";
-        replacement.conclusion = replacement.status === "completed" ? "success" : null;
+        listed.status = now < options.completeAt ? "in_progress" : "completed";
+        listed.conclusion = listed.status === "completed" ? "success" : null;
       }
       if (options.listedAttempts) {
-        replacement.run_attempt = options.listedAttempts[Math.min(listedReplacements++, options.listedAttempts.length - 1)];
+        listed.run_attempt = options.listedAttempts[Math.min(listedReplacements++, options.listedAttempts.length - 1)];
       }
       if (options.listedConclusions) {
-        replacement.conclusion = options.listedConclusions[Math.min(listedReplacements++, options.listedConclusions.length - 1)];
+        listed.conclusion = options.listedConclusions[Math.min(listedReplacements++, options.listedConclusions.length - 1)];
       }
       if (options.cancelledUntil !== undefined) {
-        replacement.conclusion = now < options.cancelledUntil ? options.unusableConclusion ?? "cancelled" : "success";
-        replacement.id = now < options.cancelledUntil ? 99 : 100;
-        if (options.invalidCancelledSource) replacement.head_repository = {full_name: "other/repo"};
+        listed.conclusion = now < options.cancelledUntil ? options.unusableConclusion ?? "cancelled" : "success";
+        listed.id = now < options.cancelledUntil ? 99 : 100;
+        if (options.invalidCancelledSource) listed.head_repository = {full_name: "other/repo"};
       }
-      return replacement;
+      return listed;
     },
     "3390", "test identity", 50,
     {payload: {repository: {default_branch: "develop"}, pull_request: {head: {ref: "feature", repo: {full_name: repositoryName}}}}},
@@ -4977,7 +5035,7 @@ async function sameTupleCancellation(replacementStatus, proofSequence = [], spar
     },
     async (run, selected) => {
       proofReads++;
-      assert.equal(run, replacement);
+      assert.equal(run.event, replacement.event);
       assert.ok(Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0);
       assert.ok(["success", "failure"].includes(run.conclusion));
       assert.deepEqual(selected, sameIdentity);
@@ -5095,6 +5153,17 @@ function markerAccepted(overrides = {}) {
   }
   const currentAttempt = {id: 99, run_attempt: 2, status: "completed", conclusion: "success"};
   assert.equal(await finalAttemptCheck(currentAttempt), true);
+  for (const status of [403, 429]) {
+    const rateHeaders = {"retry-after": "60", "x-ratelimit-remaining": "49"};
+    assert.deepEqual(await retryWithProviderDelay(status, rateHeaders, 61000),
+      {calls: 2, sleeps: [60000], rejected: false});
+    assert.deepEqual(await retryWithProviderDelay(status, rateHeaders, 60000),
+      {calls: 1, sleeps: [], rejected: true});
+    assert.deepEqual(await retryWithProviderDelay(status, {"retry-after": "91"}, Infinity),
+      {calls: 1, sleeps: [], rejected: true});
+  }
+  assert.deepEqual(await retryWithProviderDelay(403, {"retry-after": "0"}, 61000),
+    {calls: 1, sleeps: [], rejected: true});
   assert.equal(await finalAttemptCheck(null, Object.assign(new Error("temporary"), {status: 502})), false);
   assert.equal(await finalAttemptCheck(null, Object.assign(new Error("network"), {code: "ECONNRESET"})), false);
   const denied = new TerminalGitHubRequestError("denied");
@@ -6496,6 +6565,9 @@ async function dispatch(kind) {
     display_title: title, name: "Build Runtime Images", path: ".github/workflows/runtime-images.yml",
     repository: {full_name: repository}, head_repository: {full_name: repository}, head_branch: "develop",
     head_sha: "d".repeat(40), created_at: new Date(start).toISOString(), status: "queued", conclusion: null};
+  const completedRefresh = {...refresh, status: "completed", conclusion: "success",
+    run_started_at: refresh.created_at, updated_at: new Date(start + 10_000).toISOString()};
+  const earlierGainsClaim = ["earlier-gains-claim", "earlier-completes-with-claim"].includes(kind);
   const native = {...refresh, id: 109, event: "pull_request", head_branch: "feature", head_sha: head};
   const noise = Array.from({length: 101}, (_, i) => ({...refresh, id: 1000 + i, display_title: "unrelated"}));
   const github = {rest: {
@@ -6503,7 +6575,11 @@ async function dispatch(kind) {
       getWorkflow: async () => ({data: {id: 7, path: ".github/workflows/runtime-images.yml", name: "Build Runtime Images"}}),
       getWorkflowRun: async ({run_id}) => {
         assert.equal(run_id, refresh.id);
-        return {data: refresh};
+        return {data: posts && kind === "earlier-completes-with-claim" ? completedRefresh : refresh};
+      },
+      getWorkflowRunAttempt: async ({run_id, attempt_number}) => {
+        assert.deepEqual([run_id, attempt_number], [refresh.id, 1]);
+        return {data: completedRefresh};
       },
       listJobsForWorkflowRunAttempt: async ({run_id, attempt_number, per_page, page}) => {
         assert.deepEqual([run_id, attempt_number, per_page, page], [refresh.id, 1, 100, 1]);
@@ -6511,12 +6587,21 @@ async function dispatch(kind) {
         const marker = {name: `Runtime refresh claim generation 1 attempt ${claimAttempt} tag ${claimTag}`,
           status: "completed", conclusion: "success"};
         if (!posts) preflightJobReads++;
-        const steps = !posts && kind === "earlier-gains-claim" ? [] : [marker];
-        return {data: {total_count: 1, jobs: [{
+        const steps = !posts && earlierGainsClaim ? [] : [marker];
+        const jobs = [{
           id: 301, name: "Derive Runtime Image Metadata", run_id, run_attempt: attempt_number,
           head_sha: refresh.head_sha, status: "completed", conclusion: "success",
           steps,
-        }]}};
+        }];
+        if (posts && kind === "earlier-completes-with-claim") jobs.push({
+          ...jobs[0], id: 302, workflow_name: refresh.name, name: "PR Full-Stack Smoke (runtime-required=true)",
+          started_at: refresh.created_at, completed_at: completedRefresh.updated_at,
+          steps: ["Known canonical transition PLAY failure with successful authenticated cleanup",
+            "Run credential-free full-stack smoke", "Stop smoke stack",
+            "Require successful runtime smoke and authenticated cleanup"]
+            .map((name, index) => ({name, status: "completed", conclusion: index === 0 ? "skipped" : "success"})),
+        });
+        return {data: {total_count: jobs.length, jobs}};
       },
       listWorkflowRuns: async ({page, event}) => {
         events.push(event);
@@ -6525,13 +6610,13 @@ async function dispatch(kind) {
             : {total_count: 0, workflow_runs: []}};
         }
         if (!posts && kind !== "preflight-drift") {
-          return {data: ["existing-typed", "earlier-gains-claim"].includes(kind) ? {total_count: 1, workflow_runs: [refresh]}
+          return {data: (kind === "existing-typed" || earlierGainsClaim) ? {total_count: 1, workflow_runs: [refresh]}
             : {total_count: 0, workflow_runs: []}};
         }
         if (posts) observations++;
         pages.push(page);
         if (kind === "native-only") return {data: {total_count: 0, workflow_runs: []}};
-        if (["wrong-claim-attempt", "wrong-claim-ref", "earlier-gains-claim"].includes(kind)) {
+        if ((["wrong-claim-attempt", "wrong-claim-ref"].includes(kind) || earlierGainsClaim)) {
           return {data: {total_count: 1, workflow_runs: [refresh]}};
         }
         const drift = kind === "preflight-drift" || kind === "persistent-drift" || observations <= 2;
@@ -6608,6 +6693,11 @@ async function dispatch(kind) {
   assert.deepEqual(boundEarlier.failures, []);
   assert(boundEarlier.infos.some(message => /^Existing exact typed runtime producer 110\/1 is active/.test(message)),
     "same-base claim readback recognizes existing active work without attributing it to this POST");
+  const completedEarlier = await dispatch("earlier-completes-with-claim");
+  assert.equal(completedEarlier.posts, 1);
+  assert.deepEqual(completedEarlier.failures, []);
+  assert(completedEarlier.infos.some(message => message.includes("producer 110/1 is reusable")),
+    "same earlier attempt remains reusable after a proven completion");
   for (const kind of ["native-only", "wrong-claim-attempt", "wrong-claim-ref"]) {
     const result = await dispatch(kind);
     assert.equal(result.posts, 1, "unqualified producers cannot suppress or cause a repeat POST");

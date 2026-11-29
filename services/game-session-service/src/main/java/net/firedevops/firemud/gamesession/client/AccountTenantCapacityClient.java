@@ -7,6 +7,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -228,8 +229,20 @@ public final class AccountTenantCapacityClient
     if (resolverTarget && !target.regionMatches(true, 0, "dns://", 0, 6)) {
       return target;
     }
-    String endpoint = resolverTarget ? target.substring(target.lastIndexOf('/') + 1) : target;
     try {
+      String endpoint = target;
+      if (resolverTarget) {
+        URI resolver = URI.create(target);
+        String path = resolver.getPath();
+        if (path == null
+            || path.length() <= 1
+            || path.indexOf('/', 1) >= 0
+            || resolver.getRawQuery() != null
+            || resolver.getRawFragment() != null) {
+          return null;
+        }
+        endpoint = path.substring(1);
+      }
       URI address = URI.create("grpc://" + endpoint);
       int port = address.getPort();
       if (address.getHost() != null
@@ -239,9 +252,13 @@ public final class AccountTenantCapacityClient
           && address.getRawFragment() == null
           && port > 0
           && port <= 65535) {
+        // The shared address builder splits bare targets on colons. Use its resolver path for IPv6.
+        if (!resolverTarget && address.getHost().startsWith("[")) {
+          return new URI("dns", "", "/" + endpoint, null).toASCIIString();
+        }
         return target;
       }
-    } catch (IllegalArgumentException ignored) {
+    } catch (IllegalArgumentException | URISyntaxException ignored) {
       // Treat a malformed address as an absent explicit target.
     }
     return null;

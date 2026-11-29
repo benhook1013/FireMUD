@@ -97,6 +97,9 @@ class AccountTenantCapacityClientMtlsTest {
         " \t ",
         "account.internal",
         "dns:///account.internal",
+        "dns:///account.internal/extra:7443",
+        "dns:///account.internal%2Fextra:7443",
+        "dns:///account.internal:7443?alternate=1",
         "account.internal:0",
         "account.internal:65536"
       })
@@ -132,11 +135,18 @@ class AccountTenantCapacityClientMtlsTest {
                 "wrong", "spiffe://firemud/ns/prod/sa/world-management-service", true));
   }
 
-  @Test
-  void explicitAccountEndpointIsPreserved() throws Exception {
+  @ParameterizedTest
+  @CsvSource({
+    "account.internal:7443, account.internal:7443",
+    "dns:///account.internal:7443, dns:///account.internal:7443",
+    "dns://resolver.internal/%5B::1%5D:7443, dns://resolver.internal/%5B::1%5D:7443",
+    "test:///account, test:///account",
+    "[::1]:7443, dns:///%5B::1%5D:7443"
+  })
+  void channelFactoryReceivesValidatedAccountEndpoint(String configured, String target)
+      throws Exception {
     var endpoints = new ServiceEndpointsProperties();
-    String target = "account.internal:7443";
-    endpoints.setAccountService(target);
+    endpoints.setAccountService(configured);
     var factory = mock(GrpcChannelFactory.class);
     when(factory.buildChannelWithoutRetries(eq(target), anyInt(), any(), anyBoolean()))
         .thenReturn(mock(ManagedChannel.class));
@@ -149,6 +159,22 @@ class AccountTenantCapacityClientMtlsTest {
             Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC))) {
       client.init();
       verify(factory).buildChannelWithoutRetries(eq(target), anyInt(), any(), anyBoolean());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"[::1]:7443", "dns:///%5B::1%5D:7443"})
+  void ipv6EndpointBuildsARealNettyChannel(String target) throws Exception {
+    var endpoints = new ServiceEndpointsProperties();
+    endpoints.setAccountService(target);
+    try (var client =
+        new AccountTenantCapacityClient(
+            endpoints,
+            pki.clientProperties(directory, pki.identity("client")),
+            new GrpcChannelFactory(),
+            "prod",
+            Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC))) {
+      client.init();
     }
   }
 
@@ -361,13 +387,11 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void quotaRefusalExposesAReceiptOnlyWhenTheAuthenticatedAccountSuppliesOne(boolean retained)
-      throws Exception {
+  void quotaRefusalRequiresTheAuthenticatedAccountReceipt(boolean retained) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
-    UUID decisionId = retained ? UUID.randomUUID() : null;
-    var response =
-        TenantCapacityAdmissionGrpcCodec.toRefusal(
-            request, TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED, decisionId);
+    UUID decisionId = UUID.randomUUID();
+    var response = denialResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED, decisionId, retained);
+    var capturedRequest = new AtomicReference<CommitTenantCapacityAdmissionRequest>();
     Server server =
         startServer(
             "account",
@@ -376,24 +400,46 @@ class AccountTenantCapacityClientMtlsTest {
               public void commitTenantCapacityAdmission(
                   CommitTenantCapacityAdmissionRequest wire,
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
-                assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
+                capturedRequest.set(wire);
                 observer.onNext(response);
                 observer.onCompleted();
               }
             });
     try (var client = client(server)) {
       client.init();
-      assertThatThrownBy(() -> client.commit(request, deadline()))
-          .isInstanceOfSatisfying(
-              AccountTenantCapacityClient.CapacityRefusedException.class,
-              refusal -> {
-                assertThat(refusal.code())
-                    .isEqualTo(TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED);
-                assertThat(refusal.durableDenialId()).isEqualTo(decisionId);
-              });
+      if (retained) {
+        assertThatThrownBy(() -> client.commit(request, deadline()))
+            .isInstanceOfSatisfying(
+                AccountTenantCapacityClient.CapacityRefusedException.class,
+                refusal -> {
+                  assertThat(refusal.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+                  assertThat(refusal.durableDenialId()).isEqualTo(decisionId);
+                });
+      } else {
+        assertThatThrownBy(() -> client.commit(request, deadline()))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure -> {
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNKNOWN);
+                  assertThat(failure.getStatus().getDescription())
+                      .isEqualTo("Account capacity commitment response was inexact");
+                });
+      }
+      assertThat(capturedRequest.get())
+          .isEqualTo(TenantCapacityAdmissionGrpcCodec.toRequest(request));
     } finally {
       stop(server);
     }
+  }
+
+  private static CommitTenantCapacityAdmissionResponse denialResponse(
+      TenantCapacityAdmission.Request request, Failure code, UUID decisionId, boolean retained) {
+    var response = TenantCapacityAdmissionGrpcCodec.toRefusal(request, code, decisionId);
+    return retained
+        ? response
+        : response.toBuilder()
+            .setRefusal(0, response.getRefusal(0).toBuilder().clearDurableDenialId())
+            .build();
   }
 
   @Test
@@ -495,7 +541,11 @@ class AccountTenantCapacityClientMtlsTest {
                   return;
                 }
                 observer.onNext(
-                    TenantCapacityAdmissionGrpcCodec.toRefusal(denialRequest, code, denialId));
+                    denialResponse(
+                        denialRequest,
+                        code,
+                        denialId == null ? UUID.randomUUID() : denialId,
+                        denialId != null));
                 observer.onCompleted();
               }
             });
@@ -555,12 +605,12 @@ class AccountTenantCapacityClientMtlsTest {
     assertThat(replay.code())
         .isEqualTo(TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED);
     assertThat(replay.durableDenialId()).isEqualTo(denialId);
+    var receiptless = new Refusal(Failure.TENANT_BILLING_BLOCKED, null);
     assertThatThrownBy(() ->
-            assertThat(
-                    AccountTenantCapacityClient.CapacityRefusedException.retainedAdmissionDenial(
-                        new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, null)))
-                .isNotNull())
-        .isInstanceOf(IllegalArgumentException.class);
+            AccountTenantCapacityClient.CapacityRefusedException.retainedAdmissionDenial(
+                receiptless))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("A retained capacity denial requires its decision ID");
   }
 
   @Test

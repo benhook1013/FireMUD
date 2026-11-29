@@ -219,8 +219,11 @@ for mode in success unrelated-pod unobserved-deployment unobserved-replicaset ac
       grep -Fq 'old writer pods: 1' "$fixture_dir/verify-out"
     fi
   fi
-  if rg -q ' (scale|patch) ' "$calls"; then
+  if grep -Eq ' (scale|patch) ' "$calls"; then
     echo "verify-only attempted a writer or Service mutation" >&2
+    exit 1
+  elif [[ $? != 1 ]]; then
+    echo "cannot inspect verify-only writer and Service calls" >&2
     exit 1
   fi
 done

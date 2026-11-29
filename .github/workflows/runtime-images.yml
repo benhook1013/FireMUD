@@ -724,7 +724,7 @@ jobs:
               /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) &&
               Number.isFinite(Date.parse(value));
 
-            const readInventory = async (createdSince, events = runtimeRunEvents, deadline = fanoutDeadline, phase = "Runtime fan-out", validateVisibilityRun = null) => {
+            const readInventory = async (createdSince, events = runtimeRunEvents, deadline = fanoutDeadline, phase = "Runtime fan-out", validateVisibilityRun = null, headSha = null) => {
               const inventory = [];
               let complete = true;
               let incompleteReason = null;
@@ -734,6 +734,7 @@ jobs:
                 for (let page = 1; page <= 10; page += 1) {
                   const response = await github.rest.actions.listWorkflowRuns(withRequestDeadline({
                     ...context.repo, workflow_id: "runtime-images.yml", event,
+                    ...(headSha ? {head_sha: headSha} : {}),
                     created: `${createdSince}..*`, per_page: runtimeRunPageSize, page,
                   }, deadline, phase));
                   const payload = response?.data;
@@ -857,14 +858,14 @@ jobs:
             // Release only a proved pre-write publisher failure with a retained,
             // expired artifact attributable to the selected producer attempt.
             // A missing artifact, active publisher, or possibly partial write holds.
-            const expiredPublicationCanBeRebuilt = async (run, job, tuple, timestamp) => {
+            const expiredPublicationCanBeRebuilt = async (run, job, tuple, timestamp, options) => {
               const entry = job.steps.filter(step => step?.name === "Upload preview image artifact");
               if (entry.length !== 1 || entry[0].status !== "completed" || entry[0].conclusion !== "success") return false;
               const started = timestamp(entry[0].started_at), completed = timestamp(entry[0].completed_at);
               if (!Number.isFinite(started) || !Number.isFinite(completed) ||
                   started < timestamp(job.started_at) || completed < started || completed > timestamp(job.completed_at)) return false;
               const legacyArtifactName = `pr-runtime-images-pr-merge-${tuple.mergeSha}`;
-              const readArtifacts = async name => (await github.rest.actions.listWorkflowRunArtifacts(fanoutOptions({
+              const readArtifacts = async name => (await github.rest.actions.listWorkflowRunArtifacts(options({
                 ...context.repo, run_id: run.id, name, per_page: 100, page: 1,
               }))).data;
               let artifactName = `${legacyArtifactName}-attempt-${run.run_attempt}`;
@@ -891,7 +892,7 @@ jobs:
                   artifactTime > Math.floor(completed / 1000) * 1000 + 999) return false;
               const publisherPath = ".github/workflows/publish-pr-runtime-images.yml";
               const publisherName = "Publish PR Runtime Images";
-              const {data: owner} = await github.rest.actions.getWorkflow(fanoutOptions({
+              const {data: owner} = await github.rest.actions.getWorkflow(options({
                 ...context.repo, workflow_id: "publish-pr-runtime-images.yml",
               }));
               if (!Number.isSafeInteger(owner?.id) || owner.id <= 0 || owner.path !== publisherPath || owner.name !== publisherName) return false;
@@ -903,7 +904,7 @@ jobs:
               const callbackTitle = `${publisherName} ${run.display_title}`;
               const attemptSuffix = `attempt-${run.run_attempt}`;
               const readPublishers = async () => {
-                const {data: listing} = await github.rest.actions.listWorkflowRuns(fanoutOptions(request));
+                const {data: listing} = await github.rest.actions.listWorkflowRuns(options(request));
                 if (!Array.isArray(listing?.workflow_runs) || listing.workflow_runs.length > 100 ||
                     listing.workflow_runs.length !== listing.total_count) return null;
                 return listing.workflow_runs.filter(candidate => [
@@ -927,7 +928,7 @@ jobs:
                       publisher.event !== "workflow_run" || publisher.display_title !== `${callbackTitle} source-run-${run.id} ${attemptSuffix}`) ||
                     !Number.isFinite(timestamp(publisher.created_at)) || timestamp(publisher.created_at) < artifactTime ||
                     publisher.status !== "completed" || publisher.conclusion !== "failure") return false;
-                const {data: evidence} = await github.rest.actions.listJobsForWorkflowRunAttempt(fanoutOptions({
+                const {data: evidence} = await github.rest.actions.listJobsForWorkflowRunAttempt(options({
                   ...context.repo, run_id: publisher.id, attempt_number: publisher.run_attempt, per_page: 100, page: 1,
                 }));
                 if (!Array.isArray(evidence?.jobs) || evidence.jobs.length > 100 || evidence.jobs.length !== evidence.total_count) return false;
@@ -959,7 +960,7 @@ jobs:
               if (!refreshed || refreshed.length !== matching.length ||
                   matching.some(publisher => !refreshed.some(candidate => exactPublisher(publisher, candidate)))) return false;
               for (const publisher of matching) {
-                const {data: current} = await github.rest.actions.getWorkflowRun(fanoutOptions({...context.repo, run_id: publisher.id}));
+                const {data: current} = await github.rest.actions.getWorkflowRun(options({...context.repo, run_id: publisher.id}));
                 if (!exactPublisher(publisher, current)) return false;
               }
               return true;
@@ -967,7 +968,7 @@ jobs:
             // The older PLAY diagnostic can leave the source run red. Only a
             // complete native attempt with its marker explicitly skipped can
             // prove that a failed producer did not supply that exception.
-            const classifyTypedOutcome = async (run, workflowName, tuple) => {
+            const classifyTypedOutcome = async (run, workflowName, tuple, options = fanoutOptions) => {
               const successful = run.conclusion === "success";
               const repository = `${context.repo.owner}/${context.repo.repo}`;
               const matchesSelected = candidate => candidate &&
@@ -975,14 +976,14 @@ jobs:
                   .every(field => candidate[field] === run[field]) &&
                 [workflowName, run.display_title].includes(candidate.name) &&
                 candidate.repository?.full_name === repository && candidate.head_repository?.full_name === repository;
-              const {data: attempt} = await github.rest.actions.getWorkflowRunAttempt(fanoutOptions({
+              const {data: attempt} = await github.rest.actions.getWorkflowRunAttempt(options({
                 ...context.repo, run_id: run.id, attempt_number: run.run_attempt,
               }));
               if (!matchesSelected(attempt)) {
                 if (successful) throw new Error(`Successful typed runtime producer ${run.id} has inconsistent exact attempt identity`);
                 return false;
               }
-              const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt(fanoutOptions({
+              const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt(options({
                 ...context.repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100, page: 1,
               }));
               if (!Array.isArray(data?.jobs) || data.jobs.length > 100 || data.total_count !== data.jobs.length) {
@@ -1043,8 +1044,8 @@ jobs:
                 }
                 if (job.steps.some(step => step?.status !== "completed" || !["success", "skipped"].includes(step.conclusion))) return false;
               }
-              const rebuild = successful && !diagnostic && await expiredPublicationCanBeRebuilt(run, job, tuple, timestamp);
-              const {data: latest} = await github.rest.actions.getWorkflowRun(fanoutOptions({...context.repo, run_id: run.id}));
+              const rebuild = successful && !diagnostic && await expiredPublicationCanBeRebuilt(run, job, tuple, timestamp, options);
+              const {data: latest} = await github.rest.actions.getWorkflowRun(options({...context.repo, run_id: run.id}));
               if (successful && (!matchesSelected(latest) || latest.created_at !== run.created_at)) {
                 throw new Error(`Successful typed runtime producer ${run.id} changed during exact attempt proof`);
               }
@@ -1777,10 +1778,15 @@ jobs:
                   }
                   // The earlier run can acquire its exact-base claim marker
                   // while admission queues. It only proves reusable existing work.
-                  if (earlierProducer &&
-                      activeTypedProducer(await currentTypedProducerForBaseRef(earlierProducer, tuple, options))) {
+                  if (!earlierProducer) continue;
+                  const earlier = await currentTypedProducerForBaseRef(earlierProducer, tuple, options);
+                  const active = activeTypedProducer(earlier);
+                  const outcome = earlier?.status === "completed" && earlier.conclusion === "success"
+                    ? await classifyTypedOutcome(earlier, runtimeWorkflow.name, tuple, options)
+                    : null;
+                  if (active || ["ordinary", "diagnostic"].includes(outcome)) {
                     pendingVisibility.splice(index, 1);
-                    core.info(`Existing exact typed runtime producer ${earlierProducer.id}/${earlierProducer.run_attempt} is active for PR #${tuple.prNumber}. Producer visibility is separate from admission of this request.`);
+                    core.info(`Existing exact typed runtime producer ${earlier.id}/${earlier.run_attempt} is ${active ? "active" : "reusable"} for PR #${tuple.prNumber}. Producer visibility is separate from admission of this request.`);
                   }
                 }
                 if (pendingVisibility.length > 0) {
@@ -1788,11 +1794,20 @@ jobs:
                   // Native PR work may already have held the tuple's concurrency
                   // group when the separate typed admission request was sent.
                   const nativeSince = new Date(Date.parse(visibilitySince) - runtimeRunLookbackMilliseconds).toISOString();
-                  const native = await readInventory(nativeSince, ["pull_request"], visibilityDeadline, phase, () => {});
-                  if (!native.complete) throw new Error("Native runtime producer visibility is incomplete; no retry issued");
+                  const nativeByHead = new Map();
                   const options = request => withRequestDeadline(request, visibilityDeadline, phase);
                   for (let index = pendingVisibility.length - 1; index >= 0; index--) {
                     const {tuple} = pendingVisibility[index];
+                    if (!nativeByHead.has(tuple.headSha)) {
+                      nativeByHead.set(tuple.headSha, await readInventory(
+                        nativeSince, ["pull_request"], visibilityDeadline, phase, () => {}, tuple.headSha
+                      ));
+                    }
+                    const native = nativeByHead.get(tuple.headSha);
+                    if (!native.complete) {
+                      core.warning(`Native runtime inventory is incomplete for PR #${tuple.prNumber}; continuing typed visibility observation.`);
+                      continue;
+                    }
                     const title = exactRuntimeProducerTitle(tuple);
                     const newest = native.runs.filter(run => run.display_title === title && validTimestamp(run.created_at))
                       .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at));

@@ -193,7 +193,7 @@ class AccountTenantCapacityOwnerTest {
     String originLookupSql =
         "SELECT * FROM account_capacity_origin_decisions WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND capacity_rearm_fence = ?";
     String originInsertSql =
-        "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload, decision, decision_id, refusal_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING";
+        "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload, decision, decision_id, refusal_code, evaluation_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING";
     Object[] originKey = {
       f.request.identity().tenantId(),
       f.request.identity().requestId(),
@@ -234,7 +234,7 @@ class AccountTenantCapacityOwnerTest {
     doAnswer(
             invocation -> {
               Object[] arguments = (Object[]) invocation.getRawArguments()[1];
-              assertThat(arguments).hasSize(10);
+              assertThat(arguments).hasSize(11);
               assertThat(arguments[0]).isEqualTo(f.request.identity().tenantId());
               assertThat(arguments[1]).isEqualTo(f.request.identity().requestId());
               assertThat(arguments[2]).isEqualTo(f.request.identity().admissionId());
@@ -248,6 +248,7 @@ class AccountTenantCapacityOwnerTest {
               assertThat(arguments[7]).isEqualTo("NO_ACCEPT");
               assertThat(arguments[8]).isInstanceOf(UUID.class);
               assertThat(arguments[9]).isEqualTo(cause.name());
+              assertThat(arguments[10]).isNull();
               when(genericRefusal.get("decision_id", UUID.class)).thenReturn((UUID) arguments[8]);
               f.pendingOriginDecision = genericRefusal;
               return 1;
@@ -667,9 +668,16 @@ class AccountTenantCapacityOwnerTest {
                             : Failure.IDEMPOTENCY_CONFLICT));
     var lockOrder = org.mockito.Mockito.inOrder(f.dsl);
     lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
-    lockOrder
-        .verify(f.dsl, times(evaluationExpires ? 0 : 1))
-        .execute(startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
+    if (evaluationExpires) {
+      verify(f.dsl, never())
+          .execute(
+              startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
+    } else {
+      lockOrder
+          .verify(f.dsl)
+          .execute(
+              startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
+    }
     verify(f.dsl, times(expiry == RearmExpiry.CLAIM_DURING_HISTORY_INSERT ? 1 : 0))
         .execute(
             startsWith("INSERT INTO account_tenant_capacity_attempt_history "),
@@ -689,6 +697,8 @@ class AccountTenantCapacityOwnerTest {
     when(retained.get("canonical_payload", byte[].class))
         .thenReturn(CapacityAdmissionDigest.preimage(request));
     when(retained.get("decision", String.class)).thenReturn(decision);
+    when(retained.get("evaluation_identity", String.class))
+        .thenReturn("ACCEPTED".equals(decision) ? request.evidence().evaluationIdentity() : null);
     when(retained.get("decision_id", UUID.class)).thenReturn(UUID.randomUUID());
     when(retained.get("refusal_code", String.class))
         .thenReturn("NO_ACCEPT".equals(decision) ? "CAPACITY_QUOTA_EXCEEDED" : null);
@@ -1028,6 +1038,9 @@ class AccountTenantCapacityOwnerTest {
               assertThat(failure.code()).isEqualTo(Failure.TENANT_BILLING_BLOCKED);
               assertThat(failure.durableDenialId()).isNull();
             });
+    verify(f.issuances)
+        .readCurrentCommittedCandidateByJti(CapacityAdmissionTestFixture.DELEGATION_JTI);
+    verify(f.scopes).findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 

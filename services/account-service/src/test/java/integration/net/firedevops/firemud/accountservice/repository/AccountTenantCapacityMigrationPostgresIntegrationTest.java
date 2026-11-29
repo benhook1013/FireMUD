@@ -515,8 +515,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       String insertedDecision =
           "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id,"
               + " capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload,"
-              + " decision, decision_id, refusal_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON"
-              + " CONFLICT DO NOTHING";
+              + " decision, decision_id, refusal_code, evaluation_identity) VALUES"
+              + " (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING";
       assertThat(
               dsl.fetchOne(
                   "SELECT 1 FROM account_capacity_origin_refusal_budget WHERE tenant_uuid = ?",
@@ -564,6 +564,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   .containsEntry("admission_attempt_id", accepted.attemptId())
                   .containsEntry("mutation_digest", accepted.digest())
                   .containsEntry("decision", "ACCEPTED")
+                  .containsEntry("evaluation_identity", accepted.evaluationIdentity())
                   .containsEntry(
                       "payload", java.util.HexFormat.of().formatHex(accepted.payload())));
       assertThat(acceptedReservationsBeforeReplay)
@@ -574,6 +575,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   .containsEntry("admission_attempt_id", accepted.attemptId())
                   .containsEntry("mutation_digest", accepted.digest())
                   .containsEntry("capacity_delta", 1L)
+                  .containsEntry("evaluation_identity", accepted.evaluationIdentity())
                   .containsEntry(
                       "payload", java.util.HexFormat.of().formatHex(accepted.payload())));
 
@@ -589,7 +591,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   accepted.payload(),
                   "ACCEPTED",
                   UUID.randomUUID(),
-                  null))
+                  null,
+                  accepted.evaluationIdentity()))
           .isZero();
       assertThat(originRows(dsl, acceptedTenant.canonicalTenantId()))
           .isEqualTo(acceptedOriginsBeforeReplay);
@@ -647,7 +650,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   new byte[] {24, 25},
                   "NO_ACCEPT",
                   UUID.randomUUID(),
-                  "CAPACITY_QUOTA_EXCEEDED"))
+                  "CAPACITY_QUOTA_EXCEEDED",
+                  null))
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
               failure -> {
@@ -676,7 +680,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
         new byte[] {13, 14},
         "NO_ACCEPT",
         freshDecision,
-        "CAPACITY_QUOTA_EXCEEDED"
+        "CAPACITY_QUOTA_EXCEEDED",
+        null
       };
       transaction.executeWithoutResult(status -> {
         assertThat(dsl.execute(insertedDecision, freshRefusal)).isEqualTo(1);
@@ -708,7 +713,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   new byte[] {15},
                   "NO_ACCEPT",
                   UUID.randomUUID(),
-                  "CAPACITY_QUOTA_EXCEEDED"))
+                  "CAPACITY_QUOTA_EXCEEDED",
+                  null))
           .isZero();
       assertThat(refusalSlots(dsl)).containsExactlyInAnyOrderElementsOf(expectedSlots);
 
@@ -724,7 +730,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   new byte[] {16},
                   "NO_ACCEPT",
                   UUID.randomUUID(),
-                  "CAPACITY_QUOTA_EXCEEDED"))
+                  "CAPACITY_QUOTA_EXCEEDED",
+                  null))
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
               failure -> {
@@ -1061,15 +1068,16 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
             dsl.execute(
                 "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id,"
                     + " admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest,"
-                    + " canonical_payload, decision, decision_id, refusal_code) VALUES (?, ?, ?, 1,"
-                    + " ?, ?, ?, 'ACCEPTED', ?, NULL)",
+                    + " canonical_payload, decision, decision_id, refusal_code, evaluation_identity)"
+                    + " VALUES (?, ?, ?, 1, ?, ?, ?, 'ACCEPTED', ?, NULL, ?)",
                 tenantUuid,
                 attempt.requestId(),
                 attempt.admissionId(),
                 attempt.attemptId(),
                 attempt.digest(),
                 attempt.payload(),
-                attempt.decisionId()))
+                attempt.decisionId(),
+                attempt.evaluationIdentity()))
         .isEqualTo(1);
     assertThat(
             dsl.execute(
@@ -1099,7 +1107,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
     return dsl.fetch(
             "SELECT tenant_uuid, request_id, admission_id, capacity_rearm_fence,"
                 + " admission_attempt_id, mutation_digest, encode(canonical_payload, 'hex') AS"
-                + " payload, decision, decision_id, refusal_code, xmin::text AS row_version FROM"
+                + " payload, decision, decision_id, refusal_code, evaluation_identity, xmin::text"
+                + " AS row_version FROM"
                 + " account_capacity_origin_decisions WHERE tenant_uuid = ? ORDER BY decision_id",
             tenantUuid)
         .intoMaps();

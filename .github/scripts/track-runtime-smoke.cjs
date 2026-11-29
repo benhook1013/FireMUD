@@ -60,13 +60,19 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         const quotaExhausted = status === 403 &&
           String(headers["x-ratelimit-remaining"]) === "0" &&
           /^[0-9]+$/.test(reset) && Number.isSafeInteger(resetSeconds) && resetSeconds > 0;
-        const delayMs = quotaExhausted
-          ? Math.max(1000, resetSeconds * 1000 - Date.now() + 1000)
-          : retryDelayMs;
+        const retryAfter = String(headers["retry-after"] ?? "");
+        const retryAfterSeconds = Number(retryAfter);
+        const rateLimited = (status === 403 || status === 429) &&
+          /^[0-9]+$/.test(retryAfter) && Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0;
+        const delayMs = Math.max(
+          rateLimited ? retryAfterSeconds * 1000 : 0,
+          quotaExhausted ? resetSeconds * 1000 - Date.now() + 1000 : 0,
+          retryDelayMs
+        );
         const remainingMs = Math.min(started + timeoutMs, deadline) - Date.now();
-        const retryable = quotaExhausted || status == null || isRetryableGitHubStatus(status);
+        const retryable = rateLimited || quotaExhausted || status == null || isRetryableGitHubStatus(status);
         if (!retryable || attempt === maxAttempts || delayMs >= remainingMs) {
-          if (status === 403) {
+          if (status === 403 || rateLimited) {
             throw new TerminalGitHubRequestError(`${label}: ${error.message ?? "GitHub refused the request"}`, { cause: error });
           }
           throw error;
@@ -82,7 +88,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
   }
 
   // Current producer definition; the contract test reports fingerprint upkeep.
-  const canonicalRuntimeWorkflowSha256 = "f849765d835a558bb3eb2602e4fff88d6db76633f73226a9437f6bd44f04cd26";
+  const canonicalRuntimeWorkflowSha256 = "e97d41d70c61ae3e5a459efcd608821b89df1596bc8eabfc5d9760f6dfc597b9";
   // The fail-red definition remains eligible only for native PR-event proof.
   const canonicalLegacyRuntimeWorkflowSha256 = "db0acb4e51630b729eb92362ea3e748f3f96b06d8ef5ca466a718ded67725804";
   // Include held-admission proof, authenticated cleanup, and their executed inputs.
@@ -168,13 +174,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       );
       if (workflow.id !== before.workflow_id || workflow.path !== workflowPath ||
           workflow.name !== "Build Runtime Images") return false;
-      const jobs = await withTransientGitHubRetry(
-        "exact cancelled runtime attempt jobs lookup",
-        () => github.paginate(
-          "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
-          { owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100 }
-        )
-      );
+      const jobs = await listExactRuntimeJobs(run, "exact cancelled runtime attempt jobs lookup");
       if (!Array.isArray(jobs) || jobs.length !== preExecutionCancelledJobNames.size) return false;
       const jobIds = new Set();
       const jobNames = new Set();
@@ -286,35 +286,47 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     }
   }
 
-  async function verifyCanonicalSmokeProducer(run, candidate, identity, requireTerminalSmokeProof = false) {
-    if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt)) return false;
-    const exactSnapshotPending = requireTerminalSmokeProof && run.event === "repository_dispatch";
-    const pendingExactSnapshot = () => exactSnapshotPending ? "snapshot-pending" : false;
-    const { data: source } = await withTransientGitHubRetry(
+  function runtimeDisplayTitle({baseSha, headSha, mergeSha}) {
+    return `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
+      `base-${baseSha} head-${headSha} merge-${mergeSha} mode-required`;
+  }
+
+  // Preserve the difference between conflicting provenance and sparse native
+  // fields. Only existing bounded callers may wait for the latter to converge.
+  async function readExactRuntimeAttempt(run, identity) {
+    const {data: source} = await withTransientGitHubRetry(
       "exact runtime workflow attempt lookup",
       () => github.request("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}", {
         owner, repo, run_id: run.id, attempt_number: run.run_attempt,
       })
     );
-    const expectedTitle = `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${identity.baseSha} head-${identity.headSha} merge-${identity.mergeSha} mode-required`;
+    const repository = source.repository?.full_name;
     if ((source.id != null && source.id !== run.id) ||
-        (source.run_attempt != null && source.run_attempt !== run.run_attempt)) return false;
-    if ((source.path != null && !isRuntimeSourceWorkflowPath(source.path, run.event, prNumber)) ||
-        (source.repository?.full_name != null && source.repository.full_name !== repositoryName) ||
+        (source.run_attempt != null && source.run_attempt !== run.run_attempt) ||
+        (source.path != null && !isRuntimeSourceWorkflowPath(source.path, run.event, prNumber)) ||
+        (repository != null && repository !== repositoryName) ||
         (source.workflow_id != null && !positiveInteger(source.workflow_id)) ||
-        (source.display_title != null && source.display_title !== expectedTitle) ||
+        (source.display_title != null && source.display_title !== runtimeDisplayTitle(identity)) ||
         (source.event != null && (source.event !== run.event ||
           !["pull_request", "repository_dispatch"].includes(source.event)))) return false;
-    if ([source.id, source.run_attempt, source.path, source.repository?.full_name,
-      source.workflow_id, source.display_title, source.event].some(value => value == null)) {
-      return pendingExactSnapshot();
-    }
-    if (
-      !isRuntimeSourceWorkflowPath(source.path, source.event, prNumber) || source.repository?.full_name !== repositoryName ||
-      !positiveInteger(source.workflow_id) || source.display_title !== expectedTitle ||
-      source.event !== run.event || !["pull_request", "repository_dispatch"].includes(source.event)
-    ) return false;
+    return [source.id, source.run_attempt, source.path, repository,
+      source.workflow_id, source.display_title, source.event].some(value => value == null) ? null : source;
+  }
+
+  function listExactRuntimeJobs(run, label = "exact runtime attempt jobs lookup") {
+    return withTransientGitHubRetry(label, () => github.paginate(
+      "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
+      {owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100}
+    ));
+  }
+
+  async function verifyCanonicalSmokeProducer(run, candidate, identity, requireTerminalSmokeProof = false) {
+    if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt)) return false;
+    const exactSnapshotPending = requireTerminalSmokeProof && run.event === "repository_dispatch";
+    const pendingExactSnapshot = () => exactSnapshotPending ? "snapshot-pending" : false;
+    const source = await readExactRuntimeAttempt(run, identity);
+    if (source === false) return false;
+    if (source == null) return pendingExactSnapshot();
     if (source.status !== "completed" || source.conclusion == null) {
       if (exactSnapshotPending && source.status == null && source.conclusion === run.conclusion) {
         return pendingExactSnapshot();
@@ -364,13 +376,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       if (latest.run_attempt !== run.run_attempt || latest.status !== "completed" ||
           latest.conclusion !== run.conclusion) return pendingExactSnapshot();
     }
-    const jobs = await withTransientGitHubRetry(
-      "exact runtime attempt jobs lookup",
-      () => github.paginate(
-        "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
-        { owner, repo, run_id: source.id, attempt_number: source.run_attempt, per_page: 100 }
-      )
-    );
+    const jobs = await listExactRuntimeJobs(source);
     if (!Array.isArray(jobs)) return false;
     const producers = jobs.filter((job) => job.name === canonicalSmokeJobName);
     if (producers.length > 1) return false;
@@ -516,31 +522,9 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     if (repositoryName !== "benhook1013/FireMUD" ||
         !["pull_request", "repository_dispatch"].includes(run.event)) return false;
     if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt)) return false;
-    const { data: source } = await withTransientGitHubRetry(
-      "exact runtime workflow attempt lookup",
-      () => github.request("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}", {
-        owner, repo, run_id: run.id, attempt_number: run.run_attempt,
-      })
-    );
-    const expectedTitle = `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${identity.baseSha} head-${identity.headSha} merge-${identity.mergeSha} mode-required`;
-    if ((source.id != null && source.id !== run.id) ||
-        (source.run_attempt != null && source.run_attempt !== run.run_attempt)) return false;
-    if ((source.path != null && !isRuntimeSourceWorkflowPath(source.path, run.event, prNumber)) ||
-        (source.repository?.full_name != null && source.repository.full_name !== repositoryName) ||
-        (source.workflow_id != null && !positiveInteger(source.workflow_id)) ||
-        (source.display_title != null && source.display_title !== expectedTitle) ||
-        (source.event != null && (source.event !== run.event ||
-          !["pull_request", "repository_dispatch"].includes(source.event)))) return false;
-    if ([source.id, source.run_attempt, source.path, source.repository?.full_name,
-      source.workflow_id, source.display_title, source.event].some(value => value == null)) {
-      return allowIncompleteSteps ? "snapshot-pending" : false;
-    }
-    if (
-      !isRuntimeSourceWorkflowPath(source.path, source.event, prNumber) || source.repository?.full_name !== repositoryName ||
-      !positiveInteger(source.workflow_id) || source.display_title !== expectedTitle ||
-      source.event !== run.event
-    ) return false;
+    const source = await readExactRuntimeAttempt(run, identity);
+    if (source === false) return false;
+    if (source == null) return allowIncompleteSteps ? "snapshot-pending" : false;
     if (source.status !== "completed" || source.conclusion == null) {
       if (allowIncompleteSteps && source.status == null && source.conclusion === run.conclusion) {
         return "snapshot-pending";
@@ -583,13 +567,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     if (source.conclusion === "success"
         ? !isSuccessfulRuntimeWorkflowDefinition(workflowHash)
         : source.event !== "pull_request" || workflowHash !== canonicalLegacyRuntimeWorkflowSha256) return false;
-    const jobs = await withTransientGitHubRetry(
-      "exact runtime attempt jobs lookup",
-      () => github.paginate(
-        "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
-        { owner, repo, run_id: source.id, attempt_number: source.run_attempt, per_page: 100 }
-      )
-    );
+    const jobs = await listExactRuntimeJobs(source);
     if (!Array.isArray(jobs)) return false;
     const producers = jobs.filter((job) => job.name === canonicalSmokeJobName);
     if (producers.length > 1 || (!allowIncompleteSteps && producers.length === 0)) return false;
@@ -776,8 +754,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
   // Cancellation/timeout grants waiting time, never smoke proof. Even that bounded
   // recovery requires an attributable native typed producer for this tuple.
   function isReplaceableTypedProducer(run, identity, conclusions = ["cancelled", "timed_out"]) {
-    const title = `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${identity.baseSha} head-${identity.headSha} merge-${identity.mergeSha} mode-required`;
+    const title = runtimeDisplayTitle(identity);
     return run.event === "repository_dispatch" && run.status === "completed" &&
       conclusions.includes(run.conclusion) && positiveInteger(run.id) && positiveInteger(run.run_attempt) &&
       positiveInteger(run.workflow_id) && run.repository?.full_name === repositoryName &&
@@ -812,17 +789,29 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       () => github.rest.actions.listJobsForWorkflowRunAttempt({
         owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100, page: 1,
       }));
-    if (!Array.isArray(data?.jobs) || data.jobs.length > 100 || data.total_count !== data.jobs.length) return false;
+    if (!Array.isArray(data?.jobs) || data.jobs.length > 100 ||
+        !Number.isSafeInteger(data.total_count) || data.total_count > 100 ||
+        data.total_count < data.jobs.length) return false;
     const producers = data.jobs.filter(job => job?.name === canonicalSmokeJobName);
+    if (producers.length === 0) return "snapshot-pending";
     const job = producers[0];
-    if (producers.length !== 1 || !positiveInteger(job.id) || job.run_id !== run.id ||
-        (Object.hasOwn(job, "run_attempt") && job.run_attempt !== run.run_attempt) ||
-        job.head_sha !== run.head_sha ||
-        ![workflow.name, run.display_title].includes(job.workflow_name) ||
-        job.status !== "completed" || job.conclusion !== "failure" || !Array.isArray(job.steps)) return false;
-    const markers = job.steps.filter(step =>
+    if (producers.length !== 1 || (job.id != null && !positiveInteger(job.id)) ||
+        (job.run_id != null && job.run_id !== run.id) ||
+        (job.run_attempt != null && job.run_attempt !== run.run_attempt) ||
+        (job.head_sha != null && job.head_sha !== run.head_sha) ||
+        (job.workflow_name != null && ![workflow.name, run.display_title].includes(job.workflow_name)) ||
+        (job.status != null && job.status !== "completed") ||
+        (job.conclusion != null && job.conclusion !== "failure") ||
+        (job.steps != null && !Array.isArray(job.steps))) return false;
+    const markers = (job.steps ?? []).filter(step =>
       step?.name === "Known canonical transition PLAY failure with successful authenticated cleanup");
-    if (markers.length !== 1 || markers[0].status !== "completed" || markers[0].conclusion !== "skipped") return false;
+    const marker = markers[0];
+    if (markers.length > 1 || (marker?.status != null && marker.status !== "completed") ||
+        (marker?.conclusion != null && marker.conclusion !== "skipped")) return false;
+    if (data.total_count !== data.jobs.length ||
+        (Object.hasOwn(job, "run_attempt") && job.run_attempt == null) ||
+        [job.id, job.run_id, job.head_sha, job.workflow_name, job.status, job.conclusion,
+          marker?.status, marker?.conclusion].some(value => value == null)) return "snapshot-pending";
     const timestamp = value => {
       const match = typeof value === "string" && /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
       const time = match ? Date.parse(value) : NaN;
@@ -832,10 +821,11 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     };
     const [created, attemptCreated, start, jobStart, jobEnd, end] =
       [run.created_at, attempt.created_at, attempt.run_started_at, job.started_at, job.completed_at, attempt.updated_at].map(timestamp);
+    if ([run.created_at, attempt.created_at, attempt.run_started_at, job.started_at,
+        job.completed_at, attempt.updated_at].some(value => value == null)) return "snapshot-pending";
     if (![created, attemptCreated, start, jobStart, jobEnd, end].every(Number.isFinite) ||
         attemptCreated < created || attemptCreated > start + 1000 || attemptCreated > end || start < created || end < start ||
         jobStart < Math.floor(start / 1000) * 1000 || jobEnd < jobStart || jobEnd > Math.floor(end / 1000) * 1000 + 999) return false;
-    const marker = markers[0];
     const hasMarkerStart = Object.hasOwn(marker, "started_at");
     if (hasMarkerStart !== Object.hasOwn(marker, "completed_at")) return false;
     if (hasMarkerStart && (marker.started_at !== null || marker.completed_at !== null)) {
@@ -843,7 +833,9 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       if (!Number.isFinite(markerStart) || !Number.isFinite(markerEnd) ||
           markerStart < jobStart || markerEnd < markerStart || markerEnd > jobEnd) return false;
     }
-    if (!await verifyTypedBaseClaim(attempt, identity, data.jobs)) return false;
+    const claim = await verifyTypedBaseClaim(attempt, identity, data.jobs);
+    if (claim == null) return "snapshot-pending";
+    if (claim !== true) return false;
     const {data: latest} = await withTransientGitHubRetry("current failed typed attempt lookup",
       () => github.rest.actions.getWorkflowRun({owner, repo, run_id: run.id}));
     return matchesSelected(latest) && latest.created_at === run.created_at;
@@ -855,8 +847,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         run.event !== "pull_request" ||
         run.status !== "completed" || !["failure", "timed_out"].includes(run.conclusion) ||
         !positiveInteger(run.id)) return false;
-    const title = `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${identity.baseSha} head-${identity.headSha} merge-${identity.mergeSha} mode-required`;
+    const title = runtimeDisplayTitle(identity);
     const replacement = await findMatchingRuntimeImagesRun("repository_dispatch", title, identity);
     if (!replacement) return "absent";
     if (!positiveInteger(replacement.id) ||
@@ -879,12 +870,10 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     if (replacement.run_attempt == null || replacement.conclusion == null) {
       return {status: "snapshot-pending", run: proofRun};
     }
-    if (await provesOrdinaryTypedFailure(replacement, identity)) return "replaceable-failure";
-    const jobs = await withTransientGitHubRetry("canonical transition refresh jobs lookup", () =>
-      github.paginate("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs", {
-        owner, repo, run_id: replacement.id, attempt_number: replacement.run_attempt, per_page: 100,
-      })
-    );
+    const failedProof = await provesOrdinaryTypedFailure(replacement, identity);
+    if (failedProof === "snapshot-pending") return {status: failedProof, run: proofRun};
+    if (failedProof === true) return "replaceable-failure";
+    const jobs = await listExactRuntimeJobs(replacement, "canonical transition refresh jobs lookup");
     const candidate = jobs.find((job) => job.name === canonicalSmokeJobName);
     const canonicalProof = replacement.conclusion === "success"
       ? await verifyCanonicalSmokeProducer(replacement, candidate, identity, true) : false;
@@ -1051,9 +1040,14 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       // independently verified current tuple's trusted refresh.
       const validEventTuple = /^[0-9a-f]{40}$/.test(eventBaseSha ?? "") &&
         /^[0-9a-f]{40}$/.test(eventMergeSha ?? "");
-      const mergeCommit = !requireCurrent && validEventTuple
-        ? await immutableCommit(eventMergeSha, "event test-merge lookup")
-        : null;
+      let mergeCommit = null;
+      if (!requireCurrent && validEventTuple) {
+        try {
+          mergeCommit = await immutableCommit(eventMergeSha, "event test-merge lookup");
+        } catch (error) {
+          if ((error?.status ?? error?.response?.status) !== 404) throw error;
+        }
+      }
       const parents = mergeCommit?.parents ?? [];
       if (
         !requireCurrent &&
@@ -1159,11 +1153,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         replacement.status !== "completed" || !["success", "failure"].includes(replacement.conclusion)) {
       return false;
     }
-    const jobs = await withTransientGitHubRetry("same-tuple replacement exact jobs lookup", () =>
-      github.paginate("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs", {
-        owner, repo, run_id: replacement.id, attempt_number: replacement.run_attempt, per_page: 100,
-      })
-    );
+    const jobs = await listExactRuntimeJobs(replacement, "same-tuple replacement exact jobs lookup");
     if (!Array.isArray(jobs)) return false;
     const producers = jobs.filter((job) => job.name === canonicalSmokeJobName);
     if (producers.length > 1) return false;
@@ -1227,15 +1217,20 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     }
     pollIteration += 1;
 
-    const expectedDisplayTitle =
-      `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${currentIdentity.baseSha} head-${currentIdentity.headSha} ` +
-      `merge-${currentIdentity.mergeSha} mode-required`;
-    let matching = await findMatchingRuntimeImagesRun(
-      currentIdentity.sourceEvent,
-      expectedDisplayTitle,
-      currentIdentity
-    );
+    const expectedDisplayTitle = runtimeDisplayTitle(currentIdentity);
+    let matching;
+    try {
+      matching = await findMatchingRuntimeImagesRun(
+        currentIdentity.sourceEvent,
+        expectedDisplayTitle,
+        currentIdentity
+      );
+    } catch (error) {
+      if (!isTransientGitHubFailure(error)) throw error;
+      core.warning(`Exact runtime producer inventory temporarily unavailable: ${error.message ?? String(error)}`);
+      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+      continue;
+    }
     let sameTupleCancellationDeadline = null;
     if (
       currentIdentity.sourceEvent === "pull_request" &&
@@ -1383,7 +1378,20 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           continue smokeGatePolling;
         }
       }
-      if (cancelledOrTimedOut || ordinaryTypedFailure) {
+      if (ordinaryTypedFailure === "snapshot-pending") {
+        const snapshotKey = `same-tuple-replacement:${identityKey(currentIdentity)}:${replacement.id}:${replacement.run_attempt}`;
+        if (incompleteRefreshKey !== snapshotKey) {
+          incompleteRefreshKey = snapshotKey;
+          incompleteRefreshObservedAt = Date.now();
+        }
+        if (Date.now() - incompleteRefreshObservedAt >= completedSnapshotTimeoutMs) {
+          core.setFailed("Terminal typed failure did not expose complete smoke-job proof within the snapshot convergence allowance.");
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, snapshotSleepMs));
+        continue smokeGatePolling;
+      }
+      if (cancelledOrTimedOut || ordinaryTypedFailure === true) {
         if (cancelledOrTimedOut && !isReplaceableTypedProducer(replacement, currentIdentity)) {
           core.setFailed("Cancelled or timed-out typed runtime producer has an invalid source identity.");
           return;
@@ -1594,11 +1602,29 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         }
         continue smokeGatePolling;
       }
+      const finalEligibleIdentity = await resolveCurrentIdentity("Confirming typed cancelled-run replacement comparison", true);
+      if (finalEligibleIdentity?.obsolete) return;
+      if (!finalEligibleIdentity ||
+          identityKey({...finalEligibleIdentity, sourceEvent: currentIdentity.sourceEvent}) !== identityKey(currentIdentity)) {
+        if (finalEligibleIdentity) {
+          cancelledRecoveryMoved = true;
+          requireCurrentIdentity = true;
+          currentIdentity = finalEligibleIdentity;
+        }
+        continue smokeGatePolling;
+      }
+      if (Date.now() >= sameTupleCancellationDeadline) {
+        core.setFailed(
+          `Cancelled runtime-images run ${cancelledRunId} has no freshly proven exact replacement ` +
+          `after ${cancellationDiscoveryMs / 60000} minutes`
+        );
+        return;
+      }
       if (replacementProof === "ordinary") {
         core.info(`Exact repository_dispatch replacement ${replacement.id}/${replacement.run_attempt} passed full-stack smoke and authenticated cleanup.`);
         return;
       }
-      if (!eligibleIdentity.canonicalPlayEligible) {
+      if (!finalEligibleIdentity.canonicalPlayEligible) {
         core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
         return;
       }
@@ -1641,7 +1667,20 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           continue smokeGatePolling;
         }
       }
-      if (cancelledOrTimedOut || ordinaryTypedFailure) {
+      if (ordinaryTypedFailure === "snapshot-pending") {
+        const snapshotKey = `direct:${identityKey(currentIdentity)}:${matching.id}:${matching.run_attempt}`;
+        if (incompleteRefreshKey !== snapshotKey) {
+          incompleteRefreshKey = snapshotKey;
+          incompleteRefreshObservedAt = Date.now();
+        }
+        if (Date.now() - incompleteRefreshObservedAt >= completedSnapshotTimeoutMs) {
+          core.setFailed("Terminal typed failure did not expose complete smoke-job proof within the snapshot convergence allowance.");
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, snapshotSleepMs));
+        continue smokeGatePolling;
+      }
+      if (cancelledOrTimedOut || ordinaryTypedFailure === true) {
         if (cancelledOrTimedOut && !isReplaceableTypedProducer(matching, currentIdentity)) {
           core.setFailed("Cancelled or timed-out typed runtime producer has an invalid source identity.");
           return;
@@ -1675,11 +1714,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           let refreshVerified = false;
           let verifiedRefreshRun = null;
           try {
-            const jobs = await withTransientGitHubRetry("canonical transition PLAY failure jobs lookup", () =>
-              github.paginate("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs", {
-                owner, repo, run_id: matching.id, attempt_number: matching.run_attempt, per_page: 100,
-              })
-            );
+            const jobs = await listExactRuntimeJobs(matching, "canonical transition PLAY failure jobs lookup");
             const candidate = jobs.find((job) => job.name === canonicalSmokeJobName);
             const directRefresh = matching.event === "repository_dispatch" && matching.conclusion === "failure";
             const directProof = matching.conclusion !== "failure" ? false
@@ -1842,6 +1877,16 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
                   await new Promise((resolve) => setTimeout(resolve, sleepMs));
                   continue smokeGatePolling;
                 }
+                const finalComparison = await resolveCurrentIdentity("Accepting exact passing typed smoke recovery", true);
+                if (finalComparison?.obsolete) return;
+                if (!finalComparison || identityKey({...finalComparison, sourceEvent: currentIdentity.sourceEvent}) !==
+                    identityKey(currentIdentity)) {
+                  if (finalComparison) {
+                    requireCurrentIdentity = true;
+                    currentIdentity = finalComparison;
+                  }
+                  continue smokeGatePolling;
+                }
                 if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                 return;
               }
@@ -1891,9 +1936,11 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
             }
             // Observe the typed comparison before and after the final attempt
             // lookup. Native proof retains its immutable event comparison.
-            for (let pass = 0; pass < (needsLiveTuple ? 2 : 1); pass++) {
+            for (let pass = 0; pass < (needsLiveTuple ? 3 : 1); pass++) {
               if (Date.now() - started >= timeoutMs) break smokeGatePolling;
-              if ((pass > 0 || !needsLiveTuple) && !await isCurrentCanonicalAttempt(selectedProofRun)) {
+              if ((pass > 0 || !needsLiveTuple) &&
+                  !await isCurrentCanonicalAttempt(selectedProofRun, started + timeoutMs)) {
+                if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                 await new Promise((resolve) => setTimeout(resolve, sleepMs));
                 continue smokeGatePolling;
               }
@@ -1915,11 +1962,6 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
                 core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
                 return;
               }
-            }
-            if (needsLiveTuple && !await isCurrentCanonicalAttempt(selectedProofRun, started + timeoutMs)) {
-              if (Date.now() - started >= timeoutMs) break smokeGatePolling;
-              await new Promise((resolve) => setTimeout(resolve, sleepMs));
-              continue smokeGatePolling;
             }
             if (Date.now() - started >= timeoutMs) break smokeGatePolling;
             core.setOutput("known_play_exception", "true");
@@ -2070,6 +2112,13 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           await new Promise((resolve) => setTimeout(resolve, sleepMs));
           continue smokeGatePolling;
         }
+        freshIdentity = await resolveCurrentIdentity("Fencing moved cancelled-run recovery acceptance", true);
+        if (freshIdentity?.obsolete) return;
+        if (!freshIdentity || identityKey(freshIdentity) !== identityKey(currentIdentity)) {
+          if (freshIdentity) currentIdentity = freshIdentity;
+          continue smokeGatePolling;
+        }
+        if (Date.now() - started >= timeoutMs) break smokeGatePolling;
         if (proof === "ordinary") return;
         if (!freshIdentity.canonicalPlayEligible) {
           core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
@@ -2084,8 +2133,9 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       let fullSmokeStep = null;
       let canonicalProducerVerified = false;
       const typedRuntimeProof = matching.event === "repository_dispatch";
-      if (typedRuntimeProof && matching.run_attempt != null && !positiveInteger(matching.run_attempt)) {
-        core.setFailed("Typed runtime smoke producer lacks an exact attempt.");
+      if (matching.run_attempt != null && !positiveInteger(matching.run_attempt)) {
+        core.setFailed(typedRuntimeProof ? "Typed runtime smoke producer lacks an exact attempt." :
+          "Native runtime smoke producer lacks an exact attempt.");
         return;
       }
       async function failNonTerminalSnapshot(reason) {
@@ -2099,7 +2149,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           `step=${fullSmokeStep?.status ?? "missing"}/${fullSmokeStep?.conclusion ?? "unknown"}`
         );
       }
-      if (typedRuntimeProof && (matching.run_attempt == null || matching.head_sha == null)) {
+      if (matching.run_attempt == null || matching.head_sha == null) {
         // Retrying the jobs lookup cannot fill a sparse run-list row.
         const snapshotKey = `typed-list-identity:${matching.id}:${matching.run_attempt ?? "missing"}:${identityKey(currentIdentity)}`;
         if (incompleteRefreshKey !== snapshotKey) {
@@ -2107,7 +2157,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           incompleteRefreshObservedAt = Date.now();
         }
         if (Date.now() - incompleteRefreshObservedAt >= completedSnapshotTimeoutMs) {
-          await failNonTerminalSnapshot("without the typed run-list attempt or head SHA");
+          await failNonTerminalSnapshot(`without the ${typedRuntimeProof ? "typed" : "native"} run-list attempt or head SHA`);
           return;
         }
         await new Promise((resolve) => setTimeout(resolve, snapshotSleepMs));
@@ -2126,21 +2176,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         }
         let jobs;
         try {
-          jobs = await withTransientGitHubRetry(
-            "runtime-images job lookup",
-            () => github.paginate(
-              typedRuntimeProof
-                ? "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs"
-                : github.rest.actions.listJobsForWorkflowRun,
-              {
-                owner,
-                repo,
-                run_id: matching.id,
-                ...(typedRuntimeProof ? {attempt_number: matching.run_attempt} : {}),
-                per_page: 100,
-              }
-            )
-          );
+          jobs = await listExactRuntimeJobs(matching, "runtime-images job lookup");
         } catch (error) {
           if (error instanceof TerminalGitHubRequestError) throw error;
           if (!isTransientGitHubFailure(error)) throw error;
@@ -2373,9 +2409,11 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
             await new Promise((resolve) => setTimeout(resolve, sleepMs));
             continue smokeGatePolling;
           }
-          for (let pass = 0; pass < (needsLiveTuple ? 2 : 1); pass++) {
+          for (let pass = 0; pass < (needsLiveTuple ? 3 : 1); pass++) {
             if (Date.now() - started >= timeoutMs) break smokeGatePolling;
-            if ((pass > 0 || !needsLiveTuple) && !await isCurrentCanonicalAttempt(matching)) {
+            if ((pass > 0 || !needsLiveTuple) &&
+                !await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
+              if (Date.now() - started >= timeoutMs) break smokeGatePolling;
               await new Promise((resolve) => setTimeout(resolve, sleepMs));
               continue smokeGatePolling;
             }
@@ -2397,11 +2435,6 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
               core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
               return;
             }
-          }
-          if (needsLiveTuple && !await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
-            if (Date.now() - started >= timeoutMs) break smokeGatePolling;
-            await new Promise((resolve) => setTimeout(resolve, sleepMs));
-            continue smokeGatePolling;
           }
           if (Date.now() - started >= timeoutMs) break smokeGatePolling;
           core.setOutput("known_play_exception", "true");
@@ -2490,7 +2523,18 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           await new Promise((resolve) => setTimeout(resolve, sleepMs));
           continue smokeGatePolling;
         }
+        const finalComparison = await fenceCompletedRuntimeIdentity(
+          "Stopping stale smoke gate after the final source attempt");
+        if (finalComparison?.obsolete) return;
+        if (!finalComparison || identityKey(finalComparison) !== identityKey(currentIdentity)) {
+          currentIdentity = finalComparison;
+          continue smokeGatePolling;
+        }
         if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+      } else if (!await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
+        if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+        await new Promise((resolve) => setTimeout(resolve, sleepMs));
+        continue smokeGatePolling;
       }
       return;
     }
