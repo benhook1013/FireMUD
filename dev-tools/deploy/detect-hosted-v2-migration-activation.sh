@@ -101,9 +101,7 @@ game_session_v2="services/game-session-service/src/main/resources/db/migration/V
 automation_v2="services/automation-scripting-service/src/main/resources/db/migration/V2__script_patch_readiness_single_active.sql"
 account_v25="services/account-service/src/main/resources/db/migration/V25__scope_profile_identity.sql"
 account_migrations="services/account-service/src/main/resources/db/migration"
-account_uniqueness_migration="$account_migrations/V1040.4__unique_capacity_origin_attempt.sql"
 migration_changed=false
-hold_account_uniqueness=false
 while IFS= read -r changed_path; do
   [[ -z "$changed_path" ]] && continue
   if [[ "$changed_path" =~ ^services/[^/]+/src/main/(java/db/migration/.+\.java|kotlin/db/migration/.+\.kt)$ ]]; then
@@ -112,13 +110,7 @@ while IFS= read -r changed_path; do
   fi
   if [[ "$changed_path" =~ ^services/[^/]+/src/main/resources/db/migration/.+[.]sql$ ]]; then
     case "$changed_path" in
-      "$game_session_v2"|"$automation_v2"|"$account_v25"|\
-      "$account_migrations/V1040.1__account_capacity_origin_decisions.sql"|\
-      "$account_migrations/V1040.2__bound_capacity_origin_refusals.sql"|\
-      "$account_migrations/V1040.3__validate_only_inserted_refusal_budgets.sql"|\
-      "$account_uniqueness_migration"|\
-      "$account_migrations/V1040.5__arbitrate_origin_identity_before_refusal_budget.sql"|\
-      "$account_migrations/V1040.6__index_retained_capacity_refusal_slots.sql")
+      "$game_session_v2"|"$automation_v2"|"$account_v25")
         # A retained-database activation is safe only for the first addition of a supported
         # migration. Re-editing or deleting a retained migration cannot prove
         # Flyway checksum/data compatibility, so stop before namespace mutation.
@@ -128,12 +120,9 @@ while IFS= read -r changed_path; do
           exit 1
         fi
         migration_changed=true
-        if [[ "$changed_path" == "$account_uniqueness_migration" ]]; then
-          hold_account_uniqueness=true
-        fi
         ;;
-      "$account_migrations/V1040.7__retain_expired_original_capacity_denials.sql")
-        echo "refusing hosted deployment: Account V1040.7 retained activation is held pending an approved writer and consumer boundary: $changed_path" >&2
+      "$account_migrations"/V1040.*__*.sql)
+        echo "refusing hosted deployment: Account capacity origin must pass the pre-v1 reset safety gate before activation: $changed_path" >&2
         exit 1
         ;;
       *)
@@ -143,12 +132,6 @@ while IFS= read -r changed_path; do
     esac
   fi
 done <<<"$changed_paths"
-
-# A range containing both holds must retain the V1040.7 writer/consumer refusal.
-if [[ "$hold_account_uniqueness" == true ]]; then
-  echo "refusing hosted deployment: Account V1040.4 retained activation is held pending an enforced writer fence through the diagnostic and Helm handoff: $account_uniqueness_migration" >&2
-  exit 1
-fi
 
 printf 'deployed_base_sha=%s\n' "$base_sha"
 printf 'namespace_uid=%s\n' "$namespace_uid"
