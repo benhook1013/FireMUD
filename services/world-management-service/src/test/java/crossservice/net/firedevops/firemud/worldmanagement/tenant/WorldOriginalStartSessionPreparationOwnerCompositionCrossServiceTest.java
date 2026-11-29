@@ -3520,7 +3520,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                       currentTarget,
                       secondBinding.worldRegionResolver(),
                       runtimeReferenceClient,
-                      secondBinding);
+                      secondBinding.binding());
               var regionProof = regionProofs.first();
               var secondRegionProof = regionProofs.second();
               assertThat(regionProof.operationalRegionId())
@@ -3918,16 +3918,19 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .build();
   }
 
-  private static CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding
-      controlledSecondBinding(
-          CanonicalInitialPlayerLocationRequest firstRequest,
-          CanonicalPlayableTarget currentTarget,
-          PreseededActorAssignmentExpectedTarget assignmentTarget,
-          CanonicalInitialPlayerLocationClient actualInitialLocationClient,
-          WorldCanonicalInstanceLifecycleClient actualLifecycleClient,
-          CanonicalPreseededActorRuntimeReferenceClient actualEntityReferenceClient,
-          WorldCanonicalInstanceLifecycleEvidence firstLifecycleEvidence,
-          CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion firstResolvedRegion) {
+  private record ControlledSecondBinding(
+      CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding binding,
+      CanonicalInitialPlayerLocationRegionResolver worldRegionResolver) {}
+
+  private static ControlledSecondBinding controlledSecondBinding(
+      CanonicalInitialPlayerLocationRequest firstRequest,
+      CanonicalPlayableTarget currentTarget,
+      PreseededActorAssignmentExpectedTarget assignmentTarget,
+      CanonicalInitialPlayerLocationClient actualInitialLocationClient,
+      WorldCanonicalInstanceLifecycleClient actualLifecycleClient,
+      CanonicalPreseededActorRuntimeReferenceClient actualEntityReferenceClient,
+      WorldCanonicalInstanceLifecycleEvidence firstLifecycleEvidence,
+      CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion firstResolvedRegion) {
     UUID placementOperationId = UUID.randomUUID();
     UUID assignmentId = UUID.randomUUID();
     UUID characterId = UUID.randomUUID();
@@ -4067,8 +4070,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             })
         .when(entityReferenceClient)
         .read(Mockito.any(ReadPreseededActorRuntimeReferenceRequest.class));
-    return new CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding(
-        secondRequest, currentTarget, secondWorldRegionResolver, entityReferenceClient);
+    return new ControlledSecondBinding(
+        new CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding(
+            secondRequest, currentTarget, entityReferenceClient),
+        secondWorldRegionResolver);
   }
 
   private static AssignPreseededActorRequest toWire(PreseededActorAssignmentRequest request) {
