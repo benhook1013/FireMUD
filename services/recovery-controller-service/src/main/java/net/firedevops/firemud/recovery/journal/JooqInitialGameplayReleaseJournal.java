@@ -1191,7 +1191,8 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
     }
   }
 
-  private void requireIndependentTransaction(String operation) {
+  @Override
+  public void requireIndependentTransaction(String operation) {
     // A journal bound to a caller's transaction can release only a savepoint.
     // These entry points report a new operation, authorization, dispatch custody, or a phase after
     // commit.

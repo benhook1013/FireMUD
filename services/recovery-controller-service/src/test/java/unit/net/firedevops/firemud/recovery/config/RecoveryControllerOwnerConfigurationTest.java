@@ -24,7 +24,8 @@ import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEffectPort;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEvidenceProvider;
 import net.firedevops.firemud.recovery.service.OwnerBoundaryUnavailableException;
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.migration.JavaMigration;
+import org.flywaydb.core.api.MigrationVersion;
+import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -77,6 +78,7 @@ class RecoveryControllerOwnerConfigurationTest {
   private ApplicationContextRunner defaults() {
     return new ApplicationContextRunner()
         .withConfiguration(AutoConfigurations.of(RecoveryControllerOwnerConfiguration.class))
+        .withPropertyValues("spring.flyway.enabled=false")
         .withBean(DSLContext.class, () -> DSL.using(SQLDialect.POSTGRES))
         .withBean(InitialGameplayReleaseTupleCodec.class, InitialGameplayReleaseTupleCodec::new);
   }
@@ -139,9 +141,41 @@ class RecoveryControllerOwnerConfigurationTest {
                   context.getBean(DSLContext.class).configuration().connectionProvider();
           var proxy = (TransactionAwareDataSourceProxy) provider.dataSource();
           assertThat(proxy.getTargetDataSource()).isSameAs(datasource);
-          assertThat(flyway.getConfiguration().getIgnoreMigrationPatterns()).isEmpty();
-          assertThat(flyway.getConfiguration().isSkipDefaultCallbacks()).isTrue();
-          assertThat(flyway.getConfiguration().getCallbackLocations()).isEmpty();
+          var migration = flyway.getConfiguration();
+          assertThat(migration.getDefaultSchema()).isEqualTo("recovery_control");
+          assertThat(migration.getSchemas()).containsExactly("recovery_control");
+          assertThat(migration.getTable()).isEqualTo("flyway_schema_history_recovery_control");
+          assertThat(migration.getTarget()).isEqualTo(MigrationVersion.LATEST);
+          assertThat(migration.isValidateOnMigrate()).isTrue();
+          assertThat(migration.getIgnoreMigrationPatterns()).isEmpty();
+          assertThat(migration.isSkipExecutingMigrations()).isFalse();
+          assertThat(migration.getDryRunOutput()).isNull();
+          assertThat(migration.isCreateSchemas()).isTrue();
+          assertThat(migration.isBaselineOnMigrate()).isFalse();
+          assertThat(migration.isExecuteInTransaction()).isTrue();
+          assertThat(migration.isMixed()).isFalse();
+          assertThat(migration.isGroup()).isFalse();
+          assertThat(migration.getInitSql()).isNullOrEmpty();
+          assertThat(migration.isPlaceholderReplacement()).isFalse();
+          assertThat(migration.getEncoding()).isEqualTo(java.nio.charset.StandardCharsets.UTF_8);
+          assertThat(migration.isSkipDefaultResolvers()).isFalse();
+          assertThat(migration.getResolvers()).isEmpty();
+          assertThat(migration.getSqlMigrationPrefix()).isEqualTo("V");
+          assertThat(migration.getRepeatableSqlMigrationPrefix()).isEqualTo("R");
+          assertThat(migration.getSqlMigrationSeparator()).isEqualTo("__");
+          assertThat(migration.getSqlMigrationSuffixes()).containsExactly(".sql");
+          assertThat(migration.getLockRetryCount()).isNotNegative();
+          assertThat(migration.getConnectRetries()).isNotNegative();
+          assertThat(migration.isSkipDefaultCallbacks()).isTrue();
+          assertThat(migration.getCallbackLocations()).isEmpty();
+          assertThat(migration.getCallbacks())
+              .singleElement()
+              .isInstanceOf(RecoveryTransactionalMigrationCallback.class);
+          assertThat(
+                  flyway
+                      .getConfigurationExtension(PostgreSQLConfigurationExtension.class)
+                      .isTransactionalLock())
+              .isFalse();
           assertThat(context.getBean(RecoveryJournalHealthIndicator.class).health().getStatus())
               .isEqualTo(Status.DOWN);
         });
@@ -186,98 +220,17 @@ class RecoveryControllerOwnerConfigurationTest {
   }
 
   @Test
-  void effectiveMixedModeCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.mixed(true),
-        "Recovery Flyway must not use mixed migration mode");
-  }
-
-  @Test
-  void effectiveNonTransactionalModeCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.executeInTransaction(false),
-        "Recovery Flyway must execute each migration in a transaction");
-  }
-
-  @Test
-  void effectiveInitSqlCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.initSql("SET lock_timeout = 0"),
-        "Recovery Flyway init SQL must be empty");
-  }
-
-  @Test
-  void effectiveBaselineOnMigrateCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.baselineOnMigrate(true),
-        "Recovery Flyway must not baseline on migrate");
-  }
-
-  @Test
-  void effectiveDisabledDefaultResolversCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.skipDefaultResolvers(true),
-        "Recovery Flyway requires the default migration resolvers");
-  }
-
-  @Test
-  void effectiveIgnorePatternCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.ignoreMigrationPatterns("*:future"),
-        "Recovery Flyway must validate the complete migration history");
-  }
-
-  @Test
-  void effectiveCallbackDiscoveryCustomizersAreRejectedBeforeMigration() {
-    String diagnostic = "Recovery Flyway requires only the transactional migration callback";
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.skipDefaultCallbacks(false), diagnostic);
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.callbackLocations("classpath:db/callbacks"), diagnostic);
-  }
-
-  @Test
-  void effectivePlaceholderCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.placeholderReplacement(true),
-        "Recovery Flyway must not replace migration placeholders");
-  }
-
-  @Test
-  void effectiveCreateSchemasCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.createSchemas(false),
-        "Recovery Flyway must create its dedicated schema");
-  }
-
-  @Test
-  void effectiveAlternateNamingCustomizersAreRejectedBeforeMigration() {
-    String diagnostic = "Recovery Flyway requires the default SQL migration naming";
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.sqlMigrationPrefix("X"), diagnostic);
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.sqlMigrationSeparator("_"), diagnostic);
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.repeatableSqlMigrationPrefix("Q"), diagnostic);
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.sqlMigrationSuffixes(".ddl"), diagnostic);
-  }
-
-  @Test
-  void effectiveJavaMigrationCustomizerIsRejectedBeforeMigration() {
-    assertEffectiveFlywayOverrideRejected(
-        configuration -> configuration.javaMigrations(mock(JavaMigration.class)),
-        "Recovery Flyway must not use Java migrations");
-  }
-
-  private void assertEffectiveFlywayOverrideRejected(
-      FlywayConfigurationCustomizer customizer, String expectedMessage) {
+  void rejectsExternalFlywayCustomizerBeforeItCanRun() {
+    var customizer = mock(FlywayConfigurationCustomizer.class);
     AtomicInteger migrationCalls = new AtomicInteger();
     databaseWiringRunner(customizer, migrationCalls)
         .run(context -> {
           assertThat(context).hasFailed();
-          assertThat(context.getStartupFailure()).hasStackTraceContaining(expectedMessage);
+          assertThat(context.getStartupFailure())
+              .hasStackTraceContaining(
+                  "Recovery Flyway does not accept external configuration beans");
         });
+    verifyNoInteractions(customizer);
     assertThat(migrationCalls).hasValue(0);
   }
 

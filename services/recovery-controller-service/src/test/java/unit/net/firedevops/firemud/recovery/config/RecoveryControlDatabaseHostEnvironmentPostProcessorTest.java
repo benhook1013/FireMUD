@@ -438,14 +438,10 @@ class RecoveryControlDatabaseHostEnvironmentPostProcessorTest {
   }
 
   @Test
-  void requiresCanonicalMigrationHistoryWhenFlywayActivationIsUnset() {
-    var environment =
-        endpointFixture().withProperty("spring.flyway.placeholder-replacement", "false");
-    assertThatThrownBy(
-            () -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessageStartingWith("spring.flyway.table must name the dedicated recovery")
-        .hasNoCause();
+  void acceptsTheFixedMigrationDefaultsWhenFlywayPropertiesAreUnset() {
+    var environment = endpointFixture();
+    assertThatCode(() -> postProcessor.postProcessEnvironment(environment, new SpringApplication()))
+        .doesNotThrowAnyException();
   }
 
   @ParameterizedTest

@@ -13,6 +13,7 @@ import net.firedevops.firemud.recovery.service.DeniedInitialGameplayReleaseEvide
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseController;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEffectPort;
 import net.firedevops.firemud.recovery.service.InitialGameplayReleaseEvidenceProvider;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -83,6 +84,7 @@ class RecoveryControllerPackagedWiringTest {
       assertThat(context.getBeansOfType(InitialGameplayReleaseController.class)).hasSize(1);
       assertThat(context.getBeansOfType(DatabaseAutoConfiguration.class)).isEmpty();
       assertThat(context.getBeansOfType(DataSource.class)).hasSize(1);
+      assertThat(context.getBeansOfType(Flyway.class)).isEmpty();
       var dataSource = context.getBean(HikariDataSource.class);
       assertThat(dataSource.getPassword()).isEqualTo(password);
       assertThat(dataSource.getJdbcUrl())
