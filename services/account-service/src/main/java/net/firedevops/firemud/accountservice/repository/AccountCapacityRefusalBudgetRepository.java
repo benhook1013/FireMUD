@@ -65,7 +65,7 @@ public final class AccountCapacityRefusalBudgetRepository {
         dsl.fetchOne(
             "SELECT slot FROM account_capacity_origin_refusal_slots WHERE tenant_uuid = ? ORDER BY slot DESC LIMIT 1",
             tenantId);
-    // V1040.6 backfills immutable contiguous slots and fresh refusals append lastSlot + 1.
+    // Each retained refusal consumes one immutable slot in the tenant's contiguous sequence.
     // The indexed highest slot is therefore the retained refusal count without scanning origins.
     Long highestSlot = lastSlot == null ? Long.valueOf(0L) : lastSlot.get("slot", Long.class);
     if (highestSlot == null || highestSlot < 0 || highestSlot > maximumRefusals)

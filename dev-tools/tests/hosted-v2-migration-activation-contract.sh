@@ -235,81 +235,23 @@ account_v25_sha="$(git -C "$repo" rev-parse HEAD)"
 assert_activation true push "$supported_v2_sha" "$account_v25_sha"
 
 git -C "$repo" switch -qc account-capacity-origin "$account_v25_sha"
-capacity_migration_dir="$repo/services/account-service/src/main/resources/db/migration"
-for migration in \
-  V1040.1__account_capacity_origin_decisions.sql \
-  V1040.2__bound_capacity_origin_refusals.sql \
-  V1040.3__validate_only_inserted_refusal_budgets.sql; do
-  printf '%s\n' '-- retained capacity origin migration fixture' >"$capacity_migration_dir/$migration"
-done
+capacity_migration="$repo/services/account-service/src/main/resources/db/migration/V1040.1__account_capacity_origin_decisions.sql"
+hold_capacity='Account capacity origin must pass the pre-v1 reset safety gate before activation'
+printf '%s\n' '-- initial capacity origin migration fixture' >"$capacity_migration"
 git -C "$repo" add .
-git -C "$repo" commit -qm "Account capacity origin prefix"
+git -C "$repo" commit -qm "Initial Account capacity origin migration"
 capacity_prefix_sha="$(git -C "$repo" rev-parse HEAD)"
 namespace_for_head "$account_v25_sha"
-assert_activation true push "$account_v25_sha" "$capacity_prefix_sha"
+assert_rejected --reason "$hold_capacity" push "$account_v25_sha" "$capacity_prefix_sha"
+assert_rejected --reason "$hold_capacity" repository_dispatch "" "$capacity_prefix_sha"
 
-printf '%s\n' '-- capacity origin uniqueness migration fixture' \
-  >"$capacity_migration_dir/V1040.4__unique_capacity_origin_attempt.sql"
+printf '%s\n' '-- folded capacity origin fixture' >"$capacity_migration"
 git -C "$repo" add .
-git -C "$repo" commit -qm "Account capacity origin uniqueness migration"
-capacity_uniqueness_sha="$(git -C "$repo" rev-parse HEAD)"
-
-for migration in \
-  V1040.5__arbitrate_origin_identity_before_refusal_budget.sql \
-  V1040.6__index_retained_capacity_refusal_slots.sql; do
-  printf '%s\n' '-- capacity origin migration fixture' >"$capacity_migration_dir/$migration"
-done
-git -C "$repo" add .
-git -C "$repo" commit -qm "Account capacity origin migration series"
-capacity_origin_sha="$(git -C "$repo" rev-parse HEAD)"
-hold_uniqueness='Account V1040.4 retained activation is held pending an enforced writer fence through the diagnostic and Helm handoff'
+git -C "$repo" commit -qm "Fold Account capacity origin baseline"
+capacity_fold_sha="$(git -C "$repo" rev-parse HEAD)"
 namespace_for_head "$capacity_prefix_sha"
-for target in "$capacity_uniqueness_sha" "$capacity_origin_sha"; do
-  assert_rejected --reason "$hold_uniqueness" push "$capacity_prefix_sha" "$target"
-  assert_rejected --reason "$hold_uniqueness" repository_dispatch "" "$target"
-done
-namespace_for_head "$account_v25_sha"
-assert_rejected --reason "$hold_uniqueness" push "$capacity_uniqueness_sha" "$capacity_origin_sha"
-
-namespace_for_head "$capacity_uniqueness_sha"
-assert_activation true push "$capacity_uniqueness_sha" "$capacity_origin_sha"
-assert_activation true repository_dispatch "" "$capacity_origin_sha"
-push_with_older_before_sha="$(cd "$repo" && bash "$detector" push "$account_v25_sha" "$capacity_origin_sha" dev)"
-grep -Fxq "deployed_base_sha=$capacity_uniqueness_sha" <<<"$push_with_older_before_sha" || {
-  echo "push before-SHA replaced the deployed annotation as the migration comparison base" >&2
-  exit 1
-}
-grep -Fxq 'activation=true' <<<"$push_with_older_before_sha" || {
-  echo "push before-SHA incorrectly changed the retained migration activation decision" >&2
-  exit 1
-}
-
-namespace_for_head "$capacity_origin_sha"
-assert_rejected workflow_dispatch "" "$capacity_origin_sha"
-assert_rejected push "$account_v25_sha" "$capacity_origin_sha"
-printf '%s\n' '-- held exact expired-denial migration' >"$capacity_migration_dir/V1040.7__retain_expired_original_capacity_denials.sql"
-git -C "$repo" add .
-git -C "$repo" commit -qm "Account expired-denial migration"
-capacity_expired_sha="$(git -C "$repo" rev-parse HEAD)"
-hold_expired='Account V1040.7 retained activation is held pending an approved writer and consumer boundary'
-for deployed in "$capacity_origin_sha" "$capacity_prefix_sha"; do
-  namespace_for_head "$deployed"
-  assert_rejected --reason "$hold_expired" push "$deployed" "$capacity_expired_sha"
-  assert_rejected --reason "$hold_expired" repository_dispatch "" "$capacity_expired_sha"
-done
-
-git -C "$repo" switch -qc unsupported-capacity-origin "$capacity_origin_sha"
-namespace_for_head "$capacity_origin_sha"
-printf '%s\n' '-- unsupported later capacity migration' >"$capacity_migration_dir/V1040.7__unqualified.sql"
-git -C "$repo" add .
-git -C "$repo" commit -qm "Unsupported later capacity origin migration"
-assert_rejected push "$capacity_origin_sha" "$(git -C "$repo" rev-parse HEAD)"
-
-git -C "$repo" switch -qc edited-capacity-origin "$capacity_origin_sha"
-printf '%s\n' '-- retained migration changed' >>"$capacity_migration_dir/V1040.4__unique_capacity_origin_attempt.sql"
-git -C "$repo" add .
-git -C "$repo" commit -qm "Edit retained capacity uniqueness migration"
-assert_rejected push "$capacity_origin_sha" "$(git -C "$repo" rev-parse HEAD)"
+assert_rejected --reason "$hold_capacity" push "$account_v25_sha" "$capacity_fold_sha"
+assert_rejected --reason "$hold_capacity" repository_dispatch "" "$capacity_fold_sha"
 
 git -C "$repo" switch -q account-v25
 namespace_for_head "$account_v25_sha"
