@@ -29,6 +29,19 @@ INTENT_FIELDS = {
 }
 
 
+def unique_object(pairs):
+    result = {}
+    for field, value in pairs:
+        if field in result:
+            raise ValueError(f"Duplicate JSON field: {field}")
+        result[field] = value
+    return result
+
+
+def load_evidence(path):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
 def validate_intent(intent):
     if not isinstance(intent, dict) or set(intent) != INTENT_FIELDS:
         raise ValueError
@@ -89,9 +102,9 @@ def validate_bootstrap_payload(intent, account_id, result):
 
 
 def read_verified_receipt(intent_path, result_path):
-    intent = json.loads(intent_path.read_text(encoding="utf-8"))
+    intent = load_evidence(intent_path)
     validate_intent(intent)
-    receipt = json.loads(result_path.read_text(encoding="utf-8"))
+    receipt = load_evidence(result_path)
     if not isinstance(receipt, dict) or set(receipt) != {"schema", "intent", "accountUuid", "gameSession"}:
         raise ValueError
     validate_intent(receipt["intent"])
@@ -146,7 +159,7 @@ def main():
         raise SystemExit(verify_receipt(sys.argv[2:]))
     evidence_dir, account_id_file, pod_log = map(Path, sys.argv[1:])
     try:
-        intent = json.loads((evidence_dir / "intent.json").read_text(encoding="utf-8"))
+        intent = load_evidence(evidence_dir / "intent.json")
         validate_intent(intent)
         account_id = account_id_file.read_text(encoding="utf-8")
         lines = [
@@ -155,7 +168,7 @@ def main():
             if line.startswith(RESULT_PREFIX)
         ]
         (encoded_result,) = lines
-        result = json.loads(encoded_result)
+        result = json.loads(encoded_result, object_pairs_hook=unique_object)
         session = validate_bootstrap_payload(intent, account_id, result)
     except (OSError, KeyError, TypeError, ValueError):
         raise SystemExit("Cannot verify the exact successful dev-demo bootstrap result") from None

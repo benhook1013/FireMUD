@@ -1096,7 +1096,7 @@ ordered = (
     "Verify dev-demo namespace-manager kubeconfig",
     "Check Hosted identity requester credentials",
     "Require Hosted identity requester credentials",
-    "Reset dev-demo namespace for clean deploy",
+    "Hold automatic dev-demo namespace reset",
     "Ensure dev-demo namespace exists",
     "Record exact dev-demo runtime target",
     "Bind scoped runtime and certificate roles",
@@ -1320,7 +1320,6 @@ if "Remove hosted identity requester kubeconfig" in deploy_by_name:
 expected_deploy_kubeconfigs = {
     "Verify cluster access": "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig",
     "Classify trusted V2 migration activation": "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig",
-    "Reset dev-demo namespace for clean deploy": "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig",
     "Ensure dev-demo namespace exists": "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig",
     "Record exact dev-demo runtime target": "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig",
     "Bind scoped runtime and certificate roles": "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig",
@@ -1354,7 +1353,7 @@ classifier = deploy_by_name[classifier_name]
 if classifier.get("run", "").count("detect-hosted-v2-migration-activation.sh") != 1:
     raise SystemExit("dev-demo must derive migration activation from the trusted event range")
 expected_classified_paths = {
-    "Reset dev-demo namespace for clean deploy":
+    "Hold automatic dev-demo namespace reset":
         " && steps.v2-migration-mode.outputs.activation == 'false'",
     "Ensure dev-demo namespace exists": "",
     "Record exact dev-demo runtime target": "",
@@ -1397,7 +1396,7 @@ if retain_deployment["env"]["KUBECONFIG"] != (
 ):
     raise SystemExit("retained deployment intent must use the scoped namespace manager")
 if not (
-    deploy_names.index("Reset dev-demo namespace for clean deploy")
+    deploy_names.index("Hold automatic dev-demo namespace reset")
     < deploy_names.index(prepare_namespace["name"])
     < deploy_names.index("Bind scoped runtime and certificate roles")
     < deploy_names.index(retain_deployment["name"])
@@ -1489,12 +1488,23 @@ if "firemud.dev/requested-dev-demo-head-sha=${head_sha}" not in annotator:
     raise SystemExit("pre-Helm namespace preparation lacks requested-head evidence")
 if "firemud.dev/last-dev-demo-head-sha=${head_sha}" in annotator:
     raise SystemExit("pre-Helm namespace preparation falsely records deployed-head evidence")
-clean_reset = deploy_by_name["Reset dev-demo namespace for clean deploy"]
-if ("steps.v2-migration-mode.outputs.activation == 'false'" not in clean_reset["if"] or
-        clean_reset["env"].get("EXPECTED_NAMESPACE_UID") != "${{ steps.v2-migration-mode.outputs.namespace_uid }}" or
-        clean_reset["env"].get("EXPECTED_DEPLOYED_HEAD") != "${{ steps.v2-migration-mode.outputs.deployed_base_sha }}" or
-        '"$EXPECTED_NAMESPACE_UID" "$EXPECTED_DEPLOYED_HEAD"' not in clean_reset["run"]):
-    raise SystemExit("automatic dev-demo reset must carry the classified UID and deployed head")
+clean_reset = deploy_by_name["Hold automatic dev-demo namespace reset"]
+if any(key in clean_reset for key in ("continue-on-error", "env", "uses")):
+    raise SystemExit("automatic dev-demo reset hold must fail and needs no mutation credentials")
+with tempfile.TemporaryDirectory() as directory:
+    environment_file = Path(directory) / "environment"
+    held = subprocess.run(
+        ["bash", "-e", "-c", clean_reset["run"]],
+        env={**os.environ, "GITHUB_ENV": str(environment_file), "PATH": ""},
+        capture_output=True, text=True, executable="/bin/bash",
+    )
+    if (
+        held.returncode != 1
+        or environment_file.read_text(encoding="utf-8") != "DEV_DEMO_STAGE=reset-safety\n"
+        or "durable external-action receipt custody and writer fencing" not in held.stderr
+        or "command not found" in held.stderr
+    ):
+        raise SystemExit("automatic dev-demo reset must stop without mutating the namespace")
 deployed_head_step = deploy_by_name["Record exact deployed dev-demo head"]
 deployed_head_env = deployed_head_step.get("env", {})
 for variable, output in {
@@ -1850,6 +1860,7 @@ with tempfile.TemporaryDirectory() as directory:
         marker + json.dumps({**result, "accountUuid": "different-account"}),
         marker + json.dumps({**result, "gameSession": {**session, "gameTemplateId": 2}}),
         "\n".join([marker + json.dumps(result)] * 2),
+        marker + json.dumps(result).replace('"ownerAccountId": 5', '"ownerAccountId": 4, "ownerAccountId": 5'),
     ):
         log.write_text(contents, encoding="utf-8")
         if subprocess.run(command, capture_output=True).returncode == 0 or receipt.exists():
@@ -1874,6 +1885,15 @@ with tempfile.TemporaryDirectory() as directory:
     verified = subprocess.run(verify_command, capture_output=True, text=True)
     if verified.returncode != 0 or verified.stdout != "bootstrap receipt verified\n":
         raise SystemExit("dev-demo offline receipt verification must accept the exact synthetic receipt")
+    for path in (evidence / "intent.json", receipt):
+        original = path.read_text(encoding="utf-8")
+        duplicate_revision = original.replace('"helmRevision": "7"', '"helmRevision": "6", "helmRevision": "7"')
+        if duplicate_revision == original:
+            raise SystemExit("dev-demo duplicate field fixture did not inject its duplicate")
+        path.write_text(duplicate_revision, encoding="utf-8")
+        if subprocess.run(verify_command, capture_output=True).returncode == 0:
+            raise SystemExit("dev-demo receipt verification accepted duplicate revision fields")
+        path.write_text(original, encoding="utf-8")
     hold = f"123:2:{intent['deployedBaseSha']}:{intent['headSha']}:{request_id}"
     snapshot = evidence / "namespace.json"
     snapshot.write_text(json.dumps({
@@ -2112,6 +2132,7 @@ if failure_summary["env"] != {
     "DEPLOY_OUTCOME": "${{ steps." + deploy_by_name["Deploy dev-demo release"]["id"] + ".outcome }}",
     "RECORD_OUTCOME": "${{ steps." + deployed_head_step["id"] + ".outcome }}",
     "BOOTSTRAP_OUTCOME": "${{ steps." + bootstrap_step["id"] + ".outcome }}",
+    "BOOTSTRAP_POD_CLEANUP_OUTCOME": "${{ steps." + cleanup_pod["id"] + ".outcome }}",
     "BOOTSTRAP_RESULT_READY": "${{ steps." + bootstrap_step["id"] + ".outputs.result_ready }}",
     "BOOTSTRAP_RETENTION_OUTCOME": "${{ steps." + deploy_by_name["Retain successful dev-demo bootstrap result"]["id"] + ".outcome }}",
     "BOOTSTRAP_NAMESPACE_RETENTION_OUTCOME": "${{ steps." + preserve_result["id"] + ".outcome }}",
@@ -2140,6 +2161,7 @@ with tempfile.TemporaryDirectory() as directory:
         ("success", "success", "cancelled", "", "skipped", "skipped", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
         ("success", "success", "success", "true", "failure", "skipped", "bootstrap", "obtain owner readback of the original bootstrap"),
         ("success", "success", "success", "true", "namespace", "skipped", "bootstrap", "exact verified receipt was retained on the held dev Namespace"),
+        ("success", "success", "success", "true", "success", "pod-cleanup-failure", "bootstrap", "before clearing the hold"),
         ("success", "success", "success", "true", "success", "success", "smoke", "before repeating readiness or smoke"),
         ("success", "success", "success", "true", "success", "failure", "bootstrap", "Verify the exact dev namespace UID and retained result"),
         ("success", "success", "failure", "true", "success", "skipped", "bootstrap", "original smoke bootstrap result was retained"),
@@ -2160,9 +2182,10 @@ with tempfile.TemporaryDirectory() as directory:
                 "RECORD_OUTCOME": recorded,
                 "BOOTSTRAP_OUTCOME": bootstrap,
                 "BOOTSTRAP_RESULT_READY": ready,
+                "BOOTSTRAP_POD_CLEANUP_OUTCOME": "failure" if hold_clear == "pod-cleanup-failure" else "skipped",
                 "BOOTSTRAP_RETENTION_OUTCOME": "failure" if retention == "namespace" else retention,
                 "BOOTSTRAP_NAMESPACE_RETENTION_OUTCOME": "success" if retention == "namespace" else "skipped",
-                "BOOTSTRAP_HOLD_CLEAR_OUTCOME": hold_clear,
+                "BOOTSTRAP_HOLD_CLEAR_OUTCOME": "skipped" if hold_clear == "pod-cleanup-failure" else hold_clear,
             },
             check=True,
         )
@@ -2170,7 +2193,7 @@ with tempfile.TemporaryDirectory() as directory:
         guide = "/blob/" + "b" * 40 + "/design/architecture/"
         unconfirmed_recording = deployed == "success" and recorded != "success"
         expected_stage = "record-deployed-head" if unconfirmed_recording else stage
-        if ready == "true" and bootstrap == "failure":
+        if hold_clear == "pod-cleanup-failure" or (ready == "true" and bootstrap == "failure"):
             expected_stage = "bootstrap-cleanup"
             if "Bootstrap cleanup failed after producing the result" not in evidence:
                 raise SystemExit("dev-demo summary omitted the independent cleanup failure")

@@ -3734,6 +3734,7 @@ function runtimeTitle(base, head, merge) {
 function runtimeRun(id, title) {
   return {
     id,
+    run_attempt: 1,
     event: "pull_request",
     head_sha: headSha,
     display_title: title,
@@ -3789,6 +3790,7 @@ const workflowRunQueries = [];
 const jobQueries = [];
 let repositoryDispatchQueryCount = 0;
 let onRepositoryDispatchQuery = null;
+let absentCommitRef = null;
 const github = {
   request: async (route, {run_id, attempt_number}) => {
     if (route !== "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}") throw new Error("unexpected exact run lookup");
@@ -3830,6 +3832,7 @@ const github = {
       },
       getCommit: async ({ ref }) => {
         requestedCommitRefs.push(ref);
+        if (ref === absentCommitRef) throw Object.assign(new Error("fixture commit absent"), {status: 404});
         return {
           data: {
             sha: ref,
@@ -4004,6 +4007,8 @@ async function checkPartialPaginationRetry() {
     conclusion: null,
   };
   const fresh = { ...stale, status: "completed", conclusion: "success" };
+  const priorRuns = availableRuns;
+  availableRuns = [fresh];
   let attempts = 0;
   const jobsBefore = jobQueries.length;
   github.paginate.iterator = (method, input) => {
@@ -4024,6 +4029,7 @@ async function checkPartialPaginationRetry() {
     }
   } finally {
     github.paginate.iterator = originalIterator;
+    availableRuns = priorRuns;
   }
 }
 async function checkIdentityQuotaFailures() {
@@ -4402,7 +4408,8 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
     // malformed event data grants head-only success: exact current parents
     // and the typed refresh source are still mandatory.
     const originalEventSha = context.sha;
-    for (const missingEventSha of [undefined, "", "not-a-sha"]) {
+    absentCommitRef = "9".repeat(40);
+    for (const missingEventSha of [undefined, "", "not-a-sha", absentCommitRef]) {
       context.sha = missingEventSha;
       availableRuns = [dispatchRun(506, liveBaseSha, headSha, currentMergeSha)];
       const jobStart = jobQueries.length;

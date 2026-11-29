@@ -700,7 +700,13 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                       .fetchSingle(
                           "SELECT clock_timestamp() >= reconcile_deadline FROM account_tenant_capacity_reservations")
                       .get(0, Boolean.class)));
-      var now = new java.util.concurrent.atomic.AtomicReference<>(Instant.now());
+      var observed =
+          f.context
+              .dsl
+              .fetchSingle("SELECT clock_timestamp()")
+              .get(0, java.time.OffsetDateTime.class)
+              .toInstant();
+      var now = new java.util.concurrent.atomic.AtomicReference<>(observed);
       var recoveryClock =
           new java.time.Clock() {
             @Override

@@ -82,7 +82,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
   }
 
   // Current producer definition; the contract test reports fingerprint upkeep.
-  const canonicalRuntimeWorkflowSha256 = "f849765d835a558bb3eb2602e4fff88d6db76633f73226a9437f6bd44f04cd26";
+  const canonicalRuntimeWorkflowSha256 = "c561ba1dd58d4e95b564915700c615fc591e5ff357c53c66f747215ca45504f3";
   // The fail-red definition remains eligible only for native PR-event proof.
   const canonicalLegacyRuntimeWorkflowSha256 = "db0acb4e51630b729eb92362ea3e748f3f96b06d8ef5ca466a718ded67725804";
   // Include held-admission proof, authenticated cleanup, and their executed inputs.
@@ -1051,9 +1051,14 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       // independently verified current tuple's trusted refresh.
       const validEventTuple = /^[0-9a-f]{40}$/.test(eventBaseSha ?? "") &&
         /^[0-9a-f]{40}$/.test(eventMergeSha ?? "");
-      const mergeCommit = !requireCurrent && validEventTuple
-        ? await immutableCommit(eventMergeSha, "event test-merge lookup")
-        : null;
+      let mergeCommit = null;
+      if (!requireCurrent && validEventTuple) {
+        try {
+          mergeCommit = await immutableCommit(eventMergeSha, "event test-merge lookup");
+        } catch (error) {
+          if ((error?.status ?? error?.response?.status) !== 404) throw error;
+        }
+      }
       const parents = mergeCommit?.parents ?? [];
       if (
         !requireCurrent &&
@@ -1231,11 +1236,19 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
       `base-${currentIdentity.baseSha} head-${currentIdentity.headSha} ` +
       `merge-${currentIdentity.mergeSha} mode-required`;
-    let matching = await findMatchingRuntimeImagesRun(
-      currentIdentity.sourceEvent,
-      expectedDisplayTitle,
-      currentIdentity
-    );
+    let matching;
+    try {
+      matching = await findMatchingRuntimeImagesRun(
+        currentIdentity.sourceEvent,
+        expectedDisplayTitle,
+        currentIdentity
+      );
+    } catch (error) {
+      if (!isTransientGitHubFailure(error)) throw error;
+      core.warning(`Exact runtime producer inventory temporarily unavailable: ${error.message ?? String(error)}`);
+      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+      continue;
+    }
     let sameTupleCancellationDeadline = null;
     if (
       currentIdentity.sourceEvent === "pull_request" &&
@@ -2084,8 +2097,9 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       let fullSmokeStep = null;
       let canonicalProducerVerified = false;
       const typedRuntimeProof = matching.event === "repository_dispatch";
-      if (typedRuntimeProof && matching.run_attempt != null && !positiveInteger(matching.run_attempt)) {
-        core.setFailed("Typed runtime smoke producer lacks an exact attempt.");
+      if (matching.run_attempt != null && !positiveInteger(matching.run_attempt)) {
+        core.setFailed(typedRuntimeProof ? "Typed runtime smoke producer lacks an exact attempt." :
+          "Native runtime smoke producer lacks an exact attempt.");
         return;
       }
       async function failNonTerminalSnapshot(reason) {
@@ -2099,7 +2113,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           `step=${fullSmokeStep?.status ?? "missing"}/${fullSmokeStep?.conclusion ?? "unknown"}`
         );
       }
-      if (typedRuntimeProof && (matching.run_attempt == null || matching.head_sha == null)) {
+      if (matching.run_attempt == null || matching.head_sha == null) {
         // Retrying the jobs lookup cannot fill a sparse run-list row.
         const snapshotKey = `typed-list-identity:${matching.id}:${matching.run_attempt ?? "missing"}:${identityKey(currentIdentity)}`;
         if (incompleteRefreshKey !== snapshotKey) {
@@ -2107,7 +2121,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           incompleteRefreshObservedAt = Date.now();
         }
         if (Date.now() - incompleteRefreshObservedAt >= completedSnapshotTimeoutMs) {
-          await failNonTerminalSnapshot("without the typed run-list attempt or head SHA");
+          await failNonTerminalSnapshot(`without the ${typedRuntimeProof ? "typed" : "native"} run-list attempt or head SHA`);
           return;
         }
         await new Promise((resolve) => setTimeout(resolve, snapshotSleepMs));
@@ -2129,14 +2143,12 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           jobs = await withTransientGitHubRetry(
             "runtime-images job lookup",
             () => github.paginate(
-              typedRuntimeProof
-                ? "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs"
-                : github.rest.actions.listJobsForWorkflowRun,
+              "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
               {
                 owner,
                 repo,
                 run_id: matching.id,
-                ...(typedRuntimeProof ? {attempt_number: matching.run_attempt} : {}),
+                attempt_number: matching.run_attempt,
                 per_page: 100,
               }
             )
@@ -2491,6 +2503,10 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           continue smokeGatePolling;
         }
         if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+      } else if (!await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
+        if (Date.now() - started >= timeoutMs) break smokeGatePolling;
+        await new Promise((resolve) => setTimeout(resolve, sleepMs));
+        continue smokeGatePolling;
       }
       return;
     }

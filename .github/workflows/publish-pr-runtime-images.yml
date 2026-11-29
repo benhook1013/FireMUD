@@ -13,8 +13,8 @@ permissions: {}
 
 jobs:
   reconcile-failed-pr-runtime:
-    name: Reconcile Failed Original PR Runtime
-    if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && (((github.event.workflow_run.path == '.github/workflows/runtime-images.yml' || startsWith(github.event.workflow_run.path, '.github/workflows/runtime-images.yml@')) && contains(fromJSON('["failure","cancelled","timed_out"]'), github.event.workflow_run.conclusion)) || ((github.event.workflow_run.path == '.github/workflows/ci.yml' || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@')) && contains(fromJSON('["success","cancelled"]'), github.event.workflow_run.conclusion))) && github.event.workflow_run.head_repository.full_name == github.repository }}
+    name: Reconcile Failed PR Runtime
+    if: ${{ github.event_name == 'workflow_run' && (((github.event.workflow_run.path == '.github/workflows/runtime-images.yml' || startsWith(github.event.workflow_run.path, '.github/workflows/runtime-images.yml@')) && ((github.event.workflow_run.event == 'pull_request' && contains(fromJSON('["failure","cancelled","timed_out"]'), github.event.workflow_run.conclusion)) || (github.event.workflow_run.event == 'repository_dispatch' && github.event.workflow_run.conclusion == 'failure'))) || ((github.event.workflow_run.path == '.github/workflows/ci.yml' || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@')) && github.event.workflow_run.event == 'pull_request' && contains(fromJSON('["success","cancelled"]'), github.event.workflow_run.conclusion))) && github.event.workflow_run.head_repository.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
@@ -58,7 +58,9 @@ jobs:
             const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
             const validationTitle = /^CI — Validation pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40})$/;
             const validationWake = validationTitle.exec(callback?.display_title || "");
-            if (context.eventName !== "workflow_run" || event?.event !== "pull_request" ||
+            const typedWake = callback?.event === "repository_dispatch";
+            if (context.eventName !== "workflow_run" || !(event?.event === "pull_request" ||
+                typedWake && event.conclusion === "failure") ||
                 event.status !== "completed" ||
                 !(["failure", "cancelled", "timed_out"].includes(event.conclusion) || validationWake && event.conclusion === "success") ||
                 event.repository?.full_name !== repository || event.head_repository?.full_name !== repository ||
@@ -187,7 +189,18 @@ jobs:
             };
             let ciWorkflow = null;
             let wakeCurrent = async () => true;
-            if (validationWake) {
+            if (typedWake) {
+              if (!trusted(callback) || callback.head_branch !== context.payload.repository?.default_branch ||
+                  !sha(callback.head_sha)) return;
+              const comparison = titlePattern.exec(callback.display_title || "");
+              if (!comparison) return;
+              const runs = await inventory("runtime-images.yml", {event: "pull_request", head_sha: comparison[3]});
+              event = runs.filter(run => run.display_title === callback.display_title)
+                .sort((left, right) => right.id - left.id)[0];
+              if (!trusted(event) || event.event !== "pull_request" || event.status !== "completed" ||
+                  !["failure", "cancelled", "timed_out"].includes(event.conclusion) ||
+                  event.head_sha !== comparison[3] || event.id >= callback.id) return;
+            } else if (validationWake) {
               const [, wakeNumber, wakeBase, wakeHead] = validationWake;
               if (!["cancelled", "success"].includes(callback.conclusion) || callback.head_sha !== wakeHead ||
                   typeof callback.head_branch !== "string" || !callback.head_branch ||
@@ -522,6 +535,18 @@ jobs:
               return trusted(current) && ["id", "workflow_id", "run_attempt", "event", "path", "display_title",
                 "head_branch", "head_sha", "created_at"].every(field => current[field] === run[field]);
             };
+            if (typedWake) {
+              wakeCurrent = async () => {
+                const {data: current} = await github.rest.actions.getWorkflowRun(
+                  prePostOptions({...context.repo, run_id: callback.id})
+                );
+                return trusted(current) && ["id", "workflow_id", "run_attempt", "event", "path", "display_title",
+                  "head_branch", "head_sha", "created_at", "status", "conclusion"].every(field => current[field] === callback[field]) &&
+                  await provesCurrentTypedReceiver(current, prePostDeadline, "Pre-dispatch") &&
+                  await provesOrdinaryRuntimeOutcome(current, prePostOptions);
+              };
+              if (!await wakeCurrent()) return;
+            }
             const newerRefresh = async (
               createdSince = event.created_at,
               deadline = prePostDeadline,

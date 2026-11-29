@@ -97,6 +97,8 @@ class AccountTenantCapacityClientMtlsTest {
         " \t ",
         "account.internal",
         "dns:///account.internal",
+        "dns:///account.internal/extra:7443",
+        "dns:///account.internal:7443?alternate=1",
         "account.internal:0",
         "account.internal:65536"
       })
@@ -132,11 +134,16 @@ class AccountTenantCapacityClientMtlsTest {
                 "wrong", "spiffe://firemud/ns/prod/sa/world-management-service", true));
   }
 
-  @Test
-  void explicitAccountEndpointIsPreserved() throws Exception {
+  @ParameterizedTest
+  @CsvSource({
+    "account.internal:7443, account.internal:7443",
+    "dns:///account.internal:7443, dns:///account.internal:7443",
+    "[::1]:7443, dns:///[::1]:7443"
+  })
+  void channelFactoryReceivesValidatedAccountEndpoint(String configured, String target)
+      throws Exception {
     var endpoints = new ServiceEndpointsProperties();
-    String target = "account.internal:7443";
-    endpoints.setAccountService(target);
+    endpoints.setAccountService(configured);
     var factory = mock(GrpcChannelFactory.class);
     when(factory.buildChannelWithoutRetries(eq(target), anyInt(), any(), anyBoolean()))
         .thenReturn(mock(ManagedChannel.class));
@@ -361,13 +368,10 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void quotaRefusalExposesAReceiptOnlyWhenTheAuthenticatedAccountSuppliesOne(boolean retained)
-      throws Exception {
+  void quotaRefusalRequiresTheAuthenticatedAccountReceipt(boolean retained) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
-    UUID decisionId = retained ? UUID.randomUUID() : null;
-    var response =
-        TenantCapacityAdmissionGrpcCodec.toRefusal(
-            request, TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED, decisionId);
+    UUID decisionId = UUID.randomUUID();
+    var response = denialResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED, decisionId, retained);
     Server server =
         startServer(
             "account",
@@ -383,17 +387,34 @@ class AccountTenantCapacityClientMtlsTest {
             });
     try (var client = client(server)) {
       client.init();
-      assertThatThrownBy(() -> client.commit(request, deadline()))
-          .isInstanceOfSatisfying(
-              AccountTenantCapacityClient.CapacityRefusedException.class,
-              refusal -> {
-                assertThat(refusal.code())
-                    .isEqualTo(TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED);
-                assertThat(refusal.durableDenialId()).isEqualTo(decisionId);
-              });
+      if (retained) {
+        assertThatThrownBy(() -> client.commit(request, deadline()))
+            .isInstanceOfSatisfying(
+                AccountTenantCapacityClient.CapacityRefusedException.class,
+                refusal -> {
+                  assertThat(refusal.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+                  assertThat(refusal.durableDenialId()).isEqualTo(decisionId);
+                });
+      } else {
+        assertThatThrownBy(() -> client.commit(request, deadline()))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNKNOWN));
+      }
     } finally {
       stop(server);
     }
+  }
+
+  private static CommitTenantCapacityAdmissionResponse denialResponse(
+      TenantCapacityAdmission.Request request, Failure code, UUID decisionId, boolean retained) {
+    var response = TenantCapacityAdmissionGrpcCodec.toRefusal(request, code, decisionId);
+    return retained
+        ? response
+        : response.toBuilder()
+            .setRefusal(0, response.getRefusal(0).toBuilder().clearDurableDenialId())
+            .build();
   }
 
   @Test
@@ -495,7 +516,11 @@ class AccountTenantCapacityClientMtlsTest {
                   return;
                 }
                 observer.onNext(
-                    TenantCapacityAdmissionGrpcCodec.toRefusal(denialRequest, code, denialId));
+                    denialResponse(
+                        denialRequest,
+                        code,
+                        denialId == null ? UUID.randomUUID() : denialId,
+                        denialId != null));
                 observer.onCompleted();
               }
             });
