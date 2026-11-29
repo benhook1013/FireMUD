@@ -198,13 +198,8 @@ jobs:
                   if (artifacts?.total_count === 0 && Array.isArray(artifacts.artifacts) && artifacts.artifacts.length === 0) {
                     const missingPlayDisposition = producer.name === "PR Full-Stack Smoke (runtime-required=true)" &&
                       (playMarker?.status !== "completed" || playMarker.conclusion !== "skipped");
-                    const uploads = (Array.isArray(producer.steps) ? producer.steps : [])
-                      .filter(step => step?.name === "Upload preview image artifact");
-                    const [upload] = uploads;
-                    if (missingPlayDisposition || (uploads.length === 1 &&
-                        upload.status === "completed" && upload.conclusion === "success" &&
-                        positiveInteger(upload.number))) {
-                      waitError = missingPlayDisposition ? missingPlayEvidence : missingArtifactEvidence;
+                    if (missingPlayDisposition) {
+                      waitError = missingPlayEvidence;
                       await new Promise(resolve => setTimeout(resolve, Math.min(2000, remainingTime(waitError))));
                       continue;
                     }
@@ -213,9 +208,18 @@ jobs:
                       ...context.repo, run_id: sourceId, name: legacyName, per_page: 100,
                     }));
                     remainingTime(sourceWaitError());
-                    if (legacy.total_count === 1 && legacy.artifacts.length === 1 &&
-                        legacy.artifacts[0].name === legacyName && legacy.artifacts[0].workflow_run?.id === sourceId) {
+                    if (legacy?.total_count === 1 && Array.isArray(legacy.artifacts) && legacy.artifacts.length === 1 &&
+                        legacy.artifacts[0]?.name === legacyName && legacy.artifacts[0].workflow_run?.id === sourceId) {
                       throw new Error("The outgoing runtime producer used a merge-only archive. Start a fresh build for the exact current PR tuple with the updated producer definition.");
+                    }
+                    const uploads = (Array.isArray(producer.steps) ? producer.steps : [])
+                      .filter(step => step?.name === "Upload preview image artifact");
+                    const [upload] = uploads;
+                    if (uploads.length === 1 && upload.status === "completed" &&
+                        upload.conclusion === "success" && positiveInteger(upload.number)) {
+                      waitError = missingArtifactEvidence;
+                      await new Promise(resolve => setTimeout(resolve, Math.min(2000, remainingTime(waitError))));
+                      continue;
                     }
                   }
                   throw new Error(

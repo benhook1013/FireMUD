@@ -424,7 +424,31 @@ module.exports = async function admitPrRuntimeRefresh({
         completeEvents.push(event);
       }
 
-      const activeRuns = mergeRunObservations(exactRuns.filter(run => activeStatuses.has(run.status)));
+      const candidates = mergeRunObservations(exactRuns.filter(run => activeStatuses.has(run.status)));
+      const activeRuns = candidates.filter(run => run.event !== 'repository_dispatch');
+      const dispatched = candidates.filter(run => run.event === 'repository_dispatch');
+      if (candidates.length === 1) {
+        // With no competing candidate, the final reread binds the dispatch.
+        activeRuns.push(...dispatched);
+      } else if (dispatched.length > 0) {
+        // A dispatch title omits the base ref. Verify it before letting it
+        // displace a native producer whose base is already known.
+        try {
+          const claim = await latestClaim();
+          if (claim) {
+            for (const run of dispatched) {
+              if (Date.parse(run.created_at) < Date.parse(claim.date)) continue;
+              const proven = await receiverClaimJobs(run, claim).catch(() => {
+                core.warning('An active dispatch receiver could not be verified.');
+                return false;
+              });
+              if (proven) activeRuns.push(run);
+            }
+          }
+        } catch {
+          core.warning('The dispatch could not be bound to this base; checking the independent native producer.');
+        }
+      }
       activeRuns.sort(rankRuns);
       if (activeRuns.length === 0) return null;
       // An older active producer only matters if no newer completed run supersedes it.

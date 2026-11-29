@@ -1562,6 +1562,22 @@ jobs:
                     "repository_dispatch", replacementTitle, finalReplacementIdentity, selection
                   );
                   if (!replacement) {
+                    try {
+                      const cancellationChange = await nativeCancellationChange(matching);
+                      if (cancellationChange) {
+                        if (await retryExactSelection(
+                          `${cancellationChange} before reporting a missing replacement; retry exact selection.`,
+                          { requirePendingPrimary: false }
+                        )) continue smokeGatePolling;
+                        break smokeGatePolling;
+                      }
+                    } catch (error) {
+                      if (isTransientOptionalGitHubError(error) && await retryExactSelection(
+                        "Native cancellation evidence is unavailable before reporting a missing replacement; retry exact selection.",
+                        { requirePendingPrimary: false }
+                      )) continue smokeGatePolling;
+                      throw error;
+                    }
                     core.setFailed(
                       `Cancelled runtime-images run ${matching.id} has no exact repository_dispatch replacement ` +
                       `after ${cancelledReplacementTimeoutMs / 60000} minutes`
@@ -1625,15 +1641,15 @@ jobs:
                   core.info("Trusted refresh proof is unavailable; retain the native wait.");
                 }
               }
-              async function nativeCancellationChange() {
+              async function nativeCancellationChange(native) {
                 const ordered = await findMatchingRuntimeImagesRun(
                   "pull_request", expectedDisplayTitle, eventIdentity, {allowCompletedFallback: false}
                 );
-                if (ordered?.id !== cancelledNative.id || ordered.run_attempt !== cancelledNative.run_attempt ||
+                if (ordered?.id !== native.id || ordered.run_attempt !== native.run_attempt ||
                     ordered.status !== "completed" || ordered.conclusion !== "cancelled") {
                   return "Native runtime ordering changed";
                 }
-                return await currentTerminalRuntimeAttempt(cancelledNative) ? null : "Native cancellation changed";
+                return await currentTerminalRuntimeAttempt(native) ? null : "Native cancellation changed";
               }
               async function confirmCanonicalPlayAcceptance() {
                 const pendingOrder = [selection.pendingPrimary, selection.pendingRefresh].filter(Boolean);
@@ -1756,7 +1772,7 @@ jobs:
                     }
                   }
                   try {
-                    const cancellationChange = cancelledNative && await nativeCancellationChange();
+                    const cancellationChange = cancelledNative && await nativeCancellationChange(cancelledNative);
                     if (cancellationChange || !await currentTerminalRuntimeAttempt(matching)) {
                       const reason = cancellationChange
                         ? `${cancellationChange} before reporting replacement failure`
@@ -2056,7 +2072,7 @@ jobs:
                 if (cancelledNative) {
                   let cancellationChange;
                   try {
-                    cancellationChange = await nativeCancellationChange();
+                    cancellationChange = await nativeCancellationChange(cancelledNative);
                   } catch (error) {
                     if (canResumeAfterOptionalGitHubError(error, selection.pendingPrimary) && await retryExactSelection(
                       "Native cancellation evidence is unavailable; retry exact selection.",

@@ -520,6 +520,21 @@ test('a newer completed dispatch displaces an active PR producer only with the e
   }
 });
 
+test('a newer active dispatch from another base cannot hide a native producer', async () => {
+  const f = admissionFixture();
+  const native = f.makePullRequestRun({id: 299,
+    created_at: new Date(Date.now() - 70 * 60 * 1000).toISOString()});
+  const newer = f.makeRun({id: 300,
+    created_at: new Date(Date.now() - 60000).toISOString()});
+  f.runs.push(native, newer);
+  f.admission.input.base_ref = 'another-base-ref';
+  proveFixtureDispatchBase(f, newer);
+  f.admission.input.base_ref = 'develop';
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
+  assert.deepEqual(f.state.producerReads, [native.id, native.id]);
+  assert.deepEqual(f.sent, []);
+});
+
 test('retained unrelated completed runs do not exhaust active-producer lookup', async () => {
   const f = admissionFixture();
   f.runs.push(...Array.from({length: 301}, (_, index) => f.makePullRequestRun({

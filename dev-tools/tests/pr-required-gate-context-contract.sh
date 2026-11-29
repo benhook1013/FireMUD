@@ -538,6 +538,8 @@ def actions_scalar_text(value):
         return ""
     if type(value) is bool:
         return "true" if value else "false"
+    if type(value) is int and abs(value) > 2**53 - 1:
+        raise ValueError("Actions integer formatting exceeds the supported precision")
     return str(value)
 
 
@@ -685,6 +687,14 @@ else:
 
 
 assert literal_format("metadata-{0}", 123) == "metadata-123"
+assert literal_format("{0}", 2**53 - 1) == str(2**53 - 1)
+for value in (2**53, -(2**53)):
+    try:
+        literal_format("{0}", value)
+    except ValueError as error:
+        assert "precision" in str(error)
+    else:
+        raise AssertionError("Actions formatting accepted an integer outside the supported precision")
 for forbidden in ("{name}", "{0.attr}", "{0[0]}", "{0:04}", "{0!r}", "{{0}}", "{1}"):
     try:
         literal_format(forbidden, 123)
@@ -1268,6 +1278,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   let nativeAttempt = 1;
   const failedCancellationReplacement = ["cancelled-replacement-stable-failure", "cancelled-replacement-native-rerun"]
     .includes(selectionCase);
+  const missingReplacementNativeRerun = selectionCase === "cancelled-missing-replacement-native-rerun";
+  let missingReplacementSearchesAtDeadline = 0;
   let failedReplacementListed = false;
   let nativeRerunDuringComparison = false;
   const terminalRefresh = selectionCase.startsWith("retarget-refresh-failure-");
@@ -1289,7 +1301,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     head_sha: head, display_title: title});
   const refreshSource = (id, attempt = 1) => ({...cancelledSource(id),
     event: "repository_dispatch", head_branch: "develop", head_sha: defaultSha,
-    run_attempt: attempt, conclusion: "success", created_at: `2026-09-01T00:0${id === 46 ? 9 : 8}:00Z`,
+    run_attempt: attempt, conclusion: "success",
+    created_at: selectionCase.endsWith("-claim") ? "2026-09-01T00:03:00Z" : `2026-09-01T00:0${id === 46 ? 9 : 8}:00Z`,
   });
   const cancellationJobs = runId => {
     if (selectionCase === "cancelled-empty-inventory") return [];
@@ -1332,7 +1345,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     }, getTag: async ({tag_sha}) => {
       assert.equal(tag_sha, exactClaimSha);
       return {data: {sha: tag_sha, tag: tagForBaseRef("develop"), object: {type: "commit", sha: defaultSha},
-        tagger: {name: "FireMUD Runtime Refresh", email: "runtime-refresh@firemud.dev", date: "2026-09-01T00:04:00Z"},
+        tagger: {name: "FireMUD Runtime Refresh", email: "runtime-refresh@firemud.dev", date: "2026-09-01T00:03:00Z"},
         message: JSON.stringify({pr_number: "42", base_ref: "develop", base_sha: base, head_sha: head, merge_sha: merge,
           generation: "1", witness_sha256: "7".repeat(64), owner_revision: defaultSha}) + "\n"}};
     } },
@@ -1351,15 +1364,15 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
           return {data: {id: run_id, run_attempt: refreshAttempt, status: "completed",
             conclusion: refreshAttempt === 1 ? "failure" : "success"}};
         }
-        if (failedCancellationReplacement) {
-          if (run_id === 44) return {data: {...refreshSource(44), conclusion: "failure"}};
-          if (nativeRerunDuringComparison) {
-            if (nativeAttempt === 1) {
-              nativeAttempt = 2;
-              return {data: {id: run_id, run_attempt: 2, status: "queued", conclusion: null}};
-            }
-            return {data: {id: run_id, run_attempt: 2, status: "completed", conclusion: "success"}};
+        if (failedCancellationReplacement && run_id === 44) {
+          return {data: {...refreshSource(44), conclusion: "failure"}};
+        }
+        if (nativeRerunDuringComparison) {
+          if (nativeAttempt === 1) {
+            nativeAttempt = 2;
+            return {data: {id: run_id, run_attempt: 2, status: "queued", conclusion: null}};
           }
+          return {data: {id: run_id, run_attempt: 2, status: "completed", conclusion: "success"}};
         }
         if (nativeFailureRerun && nativeAttempt === 1) {
           nativeAttempt = 2;
@@ -1382,7 +1395,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   }, paginate: async (method, input) => {
     assert.equal(input.attempt_number, terminalRefresh ? refreshAttempt : nativeAttempt);
     exactJobInventoriesRead.push([input.run_id, input.attempt_number]);
-    if (!cancelledReads.has(input.run_id) || (failedCancellationReplacement && input.attempt_number === 2)) {
+    if (!cancelledReads.has(input.run_id) || (nativeRerunDuringComparison && input.attempt_number === 2)) {
       const producer = { id: input.run_id + 100, run_id: input.run_id, name: "PR Full-Stack Smoke", status: "completed", conclusion: "success",
         steps: [{ name: "Run credential-free full-stack smoke", status: "completed", conclusion: "success" }] };
       if (!selectionCase.startsWith("retarget-") || ![44, 46].includes(input.run_id) ||
@@ -1408,6 +1421,13 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       if (selectionCase === "cancelled-replacement-visible-during-final-comparison") {
         if (elapsedMinutes >= 5) replacementMissingAtDeadline = true;
         yield {data: replacementVisibleAfterComparison ? [replacement] : []};
+        return;
+      }
+      if (missingReplacementNativeRerun) {
+        if (elapsedMinutes >= 5 && ++missingReplacementSearchesAtDeadline === 2) {
+          nativeRerunDuringComparison = true;
+        }
+        yield {data: []};
         return;
       }
       if (failedCancellationReplacement) {
@@ -1460,7 +1480,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       event: "pull_request", head_sha: head, display_title: title, created_at: createdAt,
       pull_requests: [{number: 42, head: {sha: head}}], status, conclusion});
     const active = makeRun(42, "2026-09-01T00:00:00Z", complete ? "completed" : "in_progress", complete ? outcome : null);
-    if (failedCancellationReplacement && nativeAttempt === 2) {
+    if (nativeRerunDuringComparison && nativeAttempt === 2) {
       yield {data: [{...active, run_attempt: 2, conclusion: "success"}]};
       return;
     }
@@ -1607,11 +1627,15 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.match(newerFailure.failures[0], /did not complete successfully/,
     "newer exact failure must remain authoritative over older success");
   for (const kind of ["cancelled-executed", "cancelled-partial-inventory", "cancelled-empty-inventory",
-    "cancelled-unknown-outcome", "cancelled-changed-attempt"]) {
+    "cancelled-unknown-outcome"]) {
     const unsafeCancellation = await scenario("success", 0, kind);
     assert.equal(unsafeCancellation.failures.length, 1, `${kind} cannot be excluded to reveal older success`);
     assert.ok(unsafeCancellation.minutes <= 5.25, `${kind} remains bounded while replacement is absent`);
   }
+  const staleCancellation = await scenario("success", 0, "cancelled-changed-attempt");
+  assert.match(staleCancellation.failures[0], /Timed out waiting for the exact/);
+  assert.equal(staleCancellation.minutes, 90,
+    "a stale cancellation must reselect within the overall gate deadline until the run inventory catches up");
   const olderSuccess = await scenario("success", 0, "cancelled-older-success");
   assert.deepEqual(olderSuccess.failures, [], "only a complete no-step cancellation may be excluded from authority");
   const outgoing = await scenario("success", 0, "cancelled-outgoing-proven");
@@ -1631,6 +1655,11 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.ok(visibleDuringFinalComparison.replacementSearchMinutes.filter(minute => minute === 5).length >= 2);
   assert(visibleDuringFinalComparison.latestRunsRead.includes(44));
   assert(visibleDuringFinalComparison.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 1));
+  const missingReplacementNativeRerun = await scenario("cancelled", 0, "cancelled-missing-replacement-native-rerun");
+  assert.deepEqual(missingReplacementNativeRerun.failures, [],
+    "a native rerun appearing at the final empty replacement lookup must reselect");
+  assert.deepEqual(missingReplacementNativeRerun.replacementSearchMinutes.slice(-2), [5, 5]);
+  assert(missingReplacementNativeRerun.exactJobInventoriesRead.some(([run, attempt]) => run === 42 && attempt === 2));
   const unavailableComparison = await scenario("cancelled", 0, "cancelled-live-tuple-unavailable");
   assert.equal(unavailableComparison.failures.length, 1);
   assert.match(unavailableComparison.failures[0], /cancelled/i);

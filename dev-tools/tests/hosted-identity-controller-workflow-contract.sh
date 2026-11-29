@@ -1773,6 +1773,7 @@ janitor_python_step = next(step for step in janitor_steps if step.get("id") == "
 assert janitor_python_step["uses"] == "./.github/actions/setup-python"
 assert janitor_python_step["with"] == {"requirements": "yaml"}
 assert janitor_steps.index(janitor_python_step) < janitor_steps.index(janitor_verify_step)
+assert not any(step.get("uses") == "./.github/actions/setup-helm" for step in janitor_steps)
 assert janitor_requester_step["id"] == "requester-kubeconfig"
 assert janitor_simple_prune_step["if"] == (
     "${{ failure() && steps.cluster-access.outcome == 'success' "
@@ -7053,11 +7054,15 @@ case "$resource" in
         mergeable_state_json="${TEST_PR_MERGEABLE_STATE}"
         ;;
     esac
+    base_ref="${TEST_PR_BASE_REF-develop}"
+    if [[ "${TEST_PR_IMAGE_BASE_SCENARIO:-}" == retargeted* && "$pr_call_count" -gt 1 ]]; then
+      base_ref=main
+    fi
     jq -nc \
       --arg state "${TEST_PR_STATE:-open}" \
       --arg head "${TEST_PR_HEAD_SHA:-cccccccccccccccccccccccccccccccccccccccc}" \
       --arg repository "${TEST_PR_HEAD_REPOSITORY:-example/FireMUD}" \
-      --arg base_ref "${TEST_PR_BASE_REF-develop}" \
+      --arg base_ref "$base_ref" \
       --arg invalid_base_ref "${TEST_PR_INVALID_BASE_REF:-}" \
       --arg base_sha "${TEST_PR_BASE_SHA:-dddddddddddddddddddddddddddddddddddddddd}" \
       --arg merge "${TEST_PR_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}" \
@@ -7083,15 +7088,17 @@ case "$resource" in
       base_calls=$((base_calls + 1))
       printf '%s' "$base_calls" >"$base_call_file"
       if (( base_calls > 1 )); then
-        if [[ "$TEST_PR_IMAGE_BASE_SCENARIO" == advanced ]]; then
-          live_base='dddddddddddddddddddddddddddddddddddddddd'
-        else
-          exit 1
-        fi
+        case "$TEST_PR_IMAGE_BASE_SCENARIO" in
+          advanced|retargeted|retargeted-wrong-ref) live_base='dddddddddddddddddddddddddddddddddddddddd' ;;
+          *) exit 1 ;;
+        esac
       fi
     fi
-    jq -cn --arg ref "refs/heads/${resource#repos/example/FireMUD/git/ref/heads/}" --arg sha "$live_base" '
-      {ref:$ref,object:{sha:$sha}}'
+    returned_ref="refs/heads/${resource#repos/example/FireMUD/git/ref/heads/}"
+    if [[ "${TEST_PR_IMAGE_BASE_SCENARIO:-}" == retargeted-wrong-ref && "$returned_ref" == refs/heads/main ]]; then
+      returned_ref=refs/heads/develop
+    fi
+    jq -cn --arg ref "$returned_ref" --arg sha "$live_base" '{ref:$ref,object:{sha:$sha}}'
     ;;
   repos/example/FireMUD/commits/cccccccccccccccccccccccccccccccccccccccc)
     if [[ "${FAKE_STALE_MERGE_PARENTS:-false}" == true ]]; then
@@ -7492,18 +7499,21 @@ retry_source_run_json="$(jq -c --arg nonce "$retry_nonce" '
   . + {event:"repository_dispatch",head_branch:"develop",
     display_title:("Preview retry " + $nonce + " pr-900-base-" + ("b" * 40) + "-head-" + .head_sha + "-merge-" + .head_sha)}
 ' <<<"$valid_workflow_run_json")"
-for retry_image_case in advanced unreadable; do
+for retry_image_case in advanced retargeted retargeted-wrong-ref unreadable; do
   retry_image_status=0
-  retry_image_message='Ignoring retry render whose base advanced during image resolution.'
-  if [[ "$retry_image_case" == unreadable ]]; then
-    retry_image_status=1
-    retry_image_message='refusing to select base images'
-  fi
+  case "$retry_image_case" in
+    advanced) retry_image_message='Ignoring retry render whose base advanced during image resolution.' ;;
+    retargeted) retry_image_message='Ignoring retry render whose PR was retargeted during image resolution.' ;;
+    *)
+      retry_image_status=1
+      retry_image_message='refusing to select base images'
+      ;;
+  esac
   TEST_PR_IMAGE_BASE_SCENARIO="$retry_image_case" FAKE_FIXTURE_WORKFLOW_RUN_JSON="$retry_source_run_json" \
     FAKE_METADATA_EVENT=repository_dispatch FAKE_METADATA_ACTION=deploy FAKE_METADATA_RETRY_NONCE="$retry_nonce" \
     run_deploy_target_fixture "retry-image-$retry_image_case" "$retry_image_status" "$retry_image_message"
   retry_image_output="$TEMP_DIR/deploy-target-retry-image-$retry_image_case.output"
-  if [[ "$retry_image_case" == advanced ]]; then
+  if [[ "$retry_image_status" -eq 0 ]]; then
     grep -Fxq "stale_comparison_retry_nonce=$retry_nonce" "$retry_image_output"
     grep -Fxq 'action=none' "$retry_image_output"
   else

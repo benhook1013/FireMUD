@@ -975,7 +975,10 @@ for (const publishable of ["false", "", undefined]) {
   assert.equal(delayedArtifact.output.artifact_id, "71");
   await assert.rejects(resolve({missingAttempt: true}), /artifact is unavailable within the bounded publication wait/);
   const earlierProducer = [{...producer(source), steps: [playMarker]}];
-  await assert.rejects(resolve({missingAttempt: true, legacyArchive: true, jobs: earlierProducer}),
+  const earlierSuccessfulUpload = [{...producer(source), steps: [playMarker,
+    {name: "Upload preview image artifact", status: "completed", conclusion: "success", number: 12},
+  ]}];
+  await assert.rejects(resolve({missingAttempt: true, legacyArchive: true, jobs: earlierSuccessfulUpload}),
     /Start a fresh build for the exact current PR tuple/);
   await assert.rejects(resolve({missingAttempt: true, jobs: earlierProducer}), /Re-run all jobs/);
   assert.ok(publisherWorkflow.includes("artifact_name: ${{ steps.resolve.outputs.artifact_name }}"));

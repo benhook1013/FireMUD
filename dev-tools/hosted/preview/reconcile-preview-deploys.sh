@@ -258,6 +258,8 @@ prepare_preview_dispatch() {
         return 1
       fi
       if [[ "$available_slots" -le 0 ]]; then
+        # Persist a verified terminal outcome before deferring ordinary repair.
+        settle_retained_preview_retry "$namespace" "$pr_number" || dispatch_outcome_failed=true
         echo "Skipping ordinary PR #${pr_number}: preview capacity is still full after refresh."
         return 1
       fi
@@ -437,9 +439,12 @@ prepare_preview_dispatch() {
     if (( settlement_status != 0 )); then
       if (( settlement_status == 2 )); then
         echo "Terminal receiver lookup for PR #${pr_number} did not complete." >&2
-        dispatch_outcome_failed=true
       fi
-      echo "Retained proof-retry send-start for PR #${pr_number} has no guarded rejection; leaving it charged without positive terminal receiver evidence."
+      if (( settlement_status > 1 )); then
+        dispatch_outcome_failed=true
+      else
+        echo "Retained proof-retry send-start for PR #${pr_number} has no guarded rejection; leaving it charged without positive terminal receiver evidence."
+      fi
       return 1
     fi
     holder="$(read_preview_retry_holder)" || return 1
@@ -1071,32 +1076,38 @@ settle_terminal_preview_retry() {
   current="$(preview_retry_entry "$holder" "$namespace")" || return 1
   jq -en --argjson current "$current" --argjson row "$row" '$current == $row' >/dev/null || return 1
   replacement="$(jq -c 'del(.stageVersion,.phase,.predecessor,.holderUid,.holderResourceVersion,.namespaceResourceVersion)' <<<"$row")" || return 1
-  write_preview_retry_entry "$holder" "$namespace" "$replacement" true >/dev/null || return 1
+  if ! write_preview_retry_entry "$holder" "$namespace" "$replacement" true >/dev/null; then
+    echo "Unable to confirm terminal proof-retry settlement for PR #${pr_number}; leaving its budget charged." >&2
+    return 3
+  fi
   printf '%s\n' "$replacement"
 }
 
-settle_aligned_preview_retry() {
-  local namespace="$1" pr_number="$2" base="$3" head="$4" merge="$5" image="$6" uid="$7"
-  local holder row phase proof_status predecessor settlement_status=0
+settle_retained_preview_retry() {
+  local namespace="$1" pr_number="$2"
+  local holder row phase settlement_status=0
   if ! holder="$(read_preview_retry_holder)" ||
     ! row="$(preview_retry_entry "$holder" "$namespace")"; then
-    echo "Unable to check retained proof-retry settlement for aligned PR #${pr_number}." >&2
+    echo "Unable to check retained proof-retry settlement for PR #${pr_number}." >&2
     return 1
   fi
   phase="$(jq -r '.phase // empty' <<<"$row")" || return 1
   if [[ "$phase" == SEND_STARTED ]]; then
     settle_terminal_preview_retry "$namespace" "$pr_number" "$row" >/dev/null || settlement_status=$?
     if (( settlement_status != 0 )); then
-      echo "Retained proof-retry send-start for aligned PR #${pr_number} remains charged." >&2
+      echo "Retained proof-retry send-start for PR #${pr_number} remains charged." >&2
       if (( settlement_status == 2 )); then
-        echo "Terminal receiver lookup for aligned PR #${pr_number} did not complete." >&2
+        echo "Terminal receiver lookup for PR #${pr_number} did not complete." >&2
+      fi
+      if (( settlement_status > 1 )); then
         dispatch_outcome_failed=true
       fi
     fi
-  elif [[ "$phase" == RESERVED ]] &&
+  elif [[ "$phase" == RESERVED && $# -eq 7 ]]; then
+    local base="$3" head="$4" merge="$5" image="$6" uid="$7" proof_status predecessor
     jq -e --arg uid "$uid" --arg base "$base" --arg head "$head" --arg merge "$merge" --arg image "$image" '
       .namespaceUid == $uid and [.base,.head,.merge,.image] == [$base,$head,$merge,$image]
-    ' <<<"$row" >/dev/null; then
+    ' <<<"$row" >/dev/null || return 0
     if ! proof_status="$(bash ./dev-tools/hosted/preview/check-preview-proof-retry.sh \
       "$namespace" "$uid" "$base" "$head" "$merge" "$image")"; then
       echo "Unable to verify live proof for the reserved retry for PR #${pr_number}; leaving its budget charged." >&2
@@ -1600,6 +1611,7 @@ dispatch_candidates() {
       continue
     fi
     if [[ "$available_slots" -le 0 ]]; then
+      settle_retained_preview_retry "$namespace" "$pr_number" || dispatch_outcome_failed=true
       echo "Skipping ordinary PR #${pr_number}: preview capacity is still full after refresh."
       continue
     fi
@@ -1647,7 +1659,7 @@ dispatch_candidates() {
     "${proof_image_tag}" == "${image_tag}" &&
     -n "${namespace_uid}" &&
     "${proof_namespace_uid}" == "${namespace_uid}" ]]; then
-    settle_aligned_preview_retry "$namespace" "$pr_number" "$base_sha" "$head_sha" \
+    settle_retained_preview_retry "$namespace" "$pr_number" "$base_sha" "$head_sha" \
       "$merge_sha" "$image_tag" "$namespace_uid" || {
       dispatch_outcome_failed=true
       continue

@@ -285,8 +285,12 @@ if [[ "$1" == get && "$2" == namespace && "$3" == pr-901 &&
     -f "${FAKE_TRUSTED_CONSUMER_COMPLETED_MARKER:-}" ]]; then
     proof_complete=true
   fi
-  if [[ "${FAKE_PR_901_PROOF_COMPLETES_ON_FRESH_REFRESH:-false}" == true && "$count" -gt 2 ]]; then
-    proof_complete=true
+  if [[ "${FAKE_PR_901_PROOF_COMPLETES_ON_FRESH_REFRESH:-false}" == true ]]; then
+    if (( count > 2 )); then
+      proof_complete=true
+      snapshot_resource_version=rv-new-proof
+    fi
+    printf 'proof snapshot %s: %s %s\n' "$count" "$proof_complete" "$snapshot_resource_version" >> "$FAKE_NAMESPACE_SNAPSHOT_LOG"
   fi
   if [[ "${FAKE_PR_901_PROOF_REMOVED_ON_FRESH_REFRESH:-false}" == true ]]; then
     if [[ "$count" == 2 ]]; then
@@ -1718,7 +1722,12 @@ run_proof_retry_contract() (
   seed_reserved_holder_with_old_namespace_version
   FAKE_PR_901_PROOF_COMPLETE=false FAKE_PR_901_PROOF_COMPLETES_ON_FRESH_REFRESH=true \
     fixture_reconcile >"$case_output"
+  grep -Fqx 'proof snapshot 2: false rv-901' "$FAKE_NAMESPACE_SNAPSHOT_LOG"
+  grep -Fqx 'proof snapshot 3: true rv-new-proof' "$FAKE_NAMESPACE_SNAPSHOT_LOG"
   grep -Fq 'Released proof-retry reservation' "$case_output"
+  jq -se 'length == 2 and
+    (.[0][2].value | fromjson | .phase == "RESERVED" and .namespaceResourceVersion == "rv-new-proof")
+    and .[1][2].op == "remove"' "$FAKE_RETRY_PATCH_LOG" >/dev/null
   test ! -e "$FAKE_DISPATCH_LOG"
   jq -e '.data["pr-901"] == null' "$FAKE_RETRY_HOLDER" >/dev/null
   test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 2
@@ -2253,6 +2262,45 @@ run_proof_retry_contract() (
       sourceRunId:5255,sourceRunAttempt:1,prNumber:901,baseSha:$base,headSha:$head,mergeSha:$merge,imageTag:$base,
       proofRetryNamespaceUid:"uid-pr-901",proofRetryNonce:$nonce}
   ')"
+  # Keep the verified rendered outcome before the artifact expires even when
+  # the absent ordinary preview cannot be allocated a replacement.
+  reset_case
+  seed_staged_holder
+  FAKE_PR_901_NAMESPACE_ABSENT=true FAKE_PR_901_PRIORITY=false FAKE_NAMESPACE_COUNT_SEQUENCE=2 \
+    FAKE_PREVIEW_DISPATCH_JOBS_JSON="$rendered_jobs" FAKE_PREVIEW_DISPATCH_LATEST_JSON="$source_latest" \
+    FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$source_inventory" FAKE_TRUSTED_CONSUMER_LATEST_JSON="$consumer" \
+    FAKE_TRUSTED_CONSUMER_JOBS_JSON="$consumer_jobs" FAKE_RETRY_RENDER_RECEIPT="$receipt" \
+    FAKE_RETRY_TERMINAL_CONSUMER="$(jq -c '[{total_count:1,workflow_runs:[.]}]' <<<"$consumer")" \
+    fixture_reconcile >"$case_output" 2>&1
+  grep -Fq 'preview capacity is still full after refresh' "$case_output" || {
+    cat "$case_output" >&2
+    exit 1
+  }
+  test ! -e "$FAKE_DISPATCH_LOG"
+  jq -se --arg nonce "$old_nonce" 'length == 1 and .[0][0].value == "uid-holder" and .[0][1].value == "1" and
+    (.[0][2].value | fromjson | .count == 2 and .nonce == $nonce and (has("phase") | not))' \
+    "$FAKE_RETRY_PATCH_LOG" >/dev/null
+
+  local proof_complete
+  for proof_complete in true false; do
+    reset_case
+    seed_staged_holder
+    holder_before="$(<"$FAKE_RETRY_HOLDER")"
+    if FAKE_PR_901_PROOF_COMPLETE="$proof_complete" FAKE_RETRY_PATCH_CASE=denied \
+      FAKE_PREVIEW_DISPATCH_JOBS_JSON="$rendered_jobs" FAKE_PREVIEW_DISPATCH_LATEST_JSON="$source_latest" \
+      FAKE_RECENT_PREVIEW_DISPATCH_RUNS_JSON="$source_inventory" FAKE_TRUSTED_CONSUMER_LATEST_JSON="$consumer" \
+      FAKE_TRUSTED_CONSUMER_JOBS_JSON="$consumer_jobs" FAKE_RETRY_RENDER_RECEIPT="$receipt" \
+      FAKE_RETRY_TERMINAL_CONSUMER="$(jq -c '[{total_count:1,workflow_runs:[.]}]' <<<"$consumer")" \
+      fixture_reconcile >"$case_output" 2>&1; then
+      echo "Unconfirmed terminal settlement did not fail the reconcile" >&2
+      exit 1
+    fi
+    grep -Fq 'Unable to confirm terminal proof-retry settlement for PR #901' "$case_output"
+    test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
+    test ! -e "$FAKE_DISPATCH_LOG"
+    test "$(wc -l <"$FAKE_RETRY_PATCH_LOG")" -eq 1
+  done
+
   local artifact_name receipt_body artifact_json
   artifact_name="preview-render-pr-901-${head}"
   for receipt_case in exact legacy ambiguous short unavailable; do
@@ -2313,7 +2361,7 @@ run_proof_retry_contract() (
     fixture_reconcile >"$case_output" 2>&1
   test -e "$FAKE_FINAL_CONSUMER_READ_MARKER"
   test -e "$FAKE_SOURCE_RERAN_MARKER"
-  grep -Fq 'send-start for aligned PR #901 remains charged' "$case_output"
+  grep -Fq 'send-start for PR #901 remains charged' "$case_output"
   test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
   test ! -e "$FAKE_RETRY_PATCH_LOG"
   test ! -e "$FAKE_DISPATCH_LOG"
@@ -2328,7 +2376,7 @@ run_proof_retry_contract() (
     FAKE_RETRY_RENDER_RECEIPT="$receipt" FAKE_CONSUMER_RERUN_DURING_FINAL_SOURCE_READ=true \
     fixture_reconcile >"$case_output" 2>&1
   test -e "$FAKE_CONSUMER_RERAN_MARKER"
-  grep -Fq 'send-start for aligned PR #901 remains charged' "$case_output"
+  grep -Fq 'send-start for PR #901 remains charged' "$case_output"
   test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
   test ! -e "$FAKE_RETRY_PATCH_LOG"
   test ! -e "$FAKE_DISPATCH_LOG"
@@ -6400,6 +6448,7 @@ else
   test "$?" -eq 1
 fi
 python3 - "$ROOT_DIR/.github/workflows/preview.yml" "$trusted_workflow" "$reconciler_workflow" <<'PY'
+import re
 import sys
 from pathlib import Path
 
@@ -6418,7 +6467,7 @@ assert trusted["jobs"]["destroy-runtime"]["timeout-minutes"] == 60
 assert reconciler["jobs"]["reconcile-previews"]["timeout-minutes"] == 60
 reconciler_steps = reconciler["jobs"]["reconcile-previews"]["steps"]
 checkout = reconciler_steps[0]
-assert checkout["uses"].startswith("actions/checkout@")
+assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
 assert checkout["with"] == {
     "ref": "${{ github.event.repository.default_branch }}",
     "persist-credentials": False,

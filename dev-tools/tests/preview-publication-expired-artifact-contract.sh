@@ -28,6 +28,11 @@ fetch_alternate_run_metadata() {
         {total_count:1,artifacts:[{id:4,name:$name,expired:$expired,
           workflow_run:{id:$run},digest:("sha256:"+("a"*64))}]}'
       ;;
+    mismatched)
+      jq -cn --arg name "$expected_artifact_name" --argjson run "$((run + 1))" '
+        {total_count:1,artifacts:[{id:4,name:$name,expired:false,
+          workflow_run:{id:$run},digest:("sha256:"+("a"*64))}]}'
+      ;;
   esac
 }
 
@@ -60,3 +65,9 @@ incomplete_status=0
 read_exact_run_artifact 30 "$run" "$expected_artifact_name" true >"$tmp/incomplete" || incomplete_status=$?
 test "$incomplete_status" -eq 2
 [[ ! -s "$tmp/incomplete" ]]
+
+artifact_state=mismatched
+mismatched_status=0
+read_exact_run_artifact 30 "$run" "$expected_artifact_name" >"$tmp/mismatched" || mismatched_status=$?
+test "$mismatched_status" -eq 1
+[[ ! -s "$tmp/mismatched" ]]

@@ -453,25 +453,31 @@ jobs:
             fi
           fi
           reject_obsolete_retry_after_image_resolution() {
-            local fresh_pr fresh_head fresh_ref
+            local fresh_pr fresh_head fresh_base_ref fresh_ref
             fresh_pr="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")" || return 1
-            jq -es --arg pr "$PR_NUMBER" --arg repo "$GITHUB_REPOSITORY" \
-              --arg ref "$base_ref" '
-                length == 1 and (.[0] | (.number | type == "number" and tostring == $pr)
-                  and .state == "open" and .head.repo.full_name == $repo and .base.repo.full_name == $repo
-                  and .base.ref == $ref)
-              ' <<<"$fresh_pr" >/dev/null || return 1
+            fresh_base_ref="$(jq -ers --arg pr "$PR_NUMBER" --arg repo "$GITHUB_REPOSITORY" '
+              select(length == 1) | .[0]
+              | select((.number | type == "number" and tostring == $pr) and .state == "open"
+                and .head.repo.full_name == $repo and .base.repo.full_name == $repo)
+              | .base.ref | select(type == "string" and test("^[A-Za-z0-9._/-]+$"))
+            ' <<<"$fresh_pr")" || return 1
+            git check-ref-format "refs/heads/$fresh_base_ref" || return 1
             fresh_head="$(normalize_sha "$(jq -r '.head.sha // empty' <<<"$fresh_pr")")" || return 1
             if [[ "$fresh_head" != "$EXPECTED_HEAD_SHA" ]]; then
               record_retry_rejection stale_head_retry_nonce
               emit_no_action "Ignoring retry render whose head advanced during image resolution."
             fi
-            fresh_ref="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${base_ref}")" || return 1
-            if jq -es --arg ref "refs/heads/$base_ref" --arg base "$ARTIFACT_BASE_SHA" '
+            fresh_ref="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${fresh_base_ref}")" || return 1
+            if jq -es --arg ref "refs/heads/$fresh_base_ref" --arg base "$ARTIFACT_BASE_SHA" \
+              --arg previous_ref "refs/heads/$base_ref" '
               length == 1 and (.[0] | .ref == $ref and
-                (.object.sha | type == "string" and test("^[0-9a-fA-F]{40}$") and ascii_downcase != $base))
+                (.object.sha | type == "string" and test("^[0-9a-fA-F]{40}$"))
+                and ($ref != $previous_ref or (.object.sha | ascii_downcase) != $base))
             ' <<<"$fresh_ref" >/dev/null; then
               record_retry_rejection stale_comparison_retry_nonce
+              if [[ "$fresh_base_ref" != "$base_ref" ]]; then
+                emit_no_action "Ignoring retry render whose PR was retargeted during image resolution."
+              fi
               emit_no_action "Ignoring retry render whose base advanced during image resolution."
             fi
             return 1

@@ -527,6 +527,10 @@ PY_RECEIPT
         printf '%s' '{"total_count":0,"artifacts":[]}'
         ;;
       *actions/runs/105/attempts/2/jobs?per_page=100)
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_jobs_pending ]]; then
+          printf '%s' '{"total_count":0,"jobs":[]}'
+          exit
+        fi
         printf '%s' '{"total_count":1,"jobs":[{"run_id":105,"run_attempt":2,"name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"success","steps":[{"name":"Publish fixed PR image tags","status":"completed","conclusion":"success"}]}]}'
         ;;
       *actions/artifacts/495/zip)
@@ -1194,6 +1198,19 @@ for publisher_fixture in publisher_bound_native_failure publisher_bound_historic
   grep -Fxq "Trusted PR image publisher 102 completed with failure for pr-merge-${merge_sha}." <<<"$publisher_output"
   if grep -Fq 'Timed out waiting' <<<"$publisher_output"; then exit 1; fi
 done
+
+# A successful historic publisher with empty jobs remains pending despite
+# a failed attempt-bound publisher for the same producer.
+publisher_status=0
+publisher_output="$(
+  GH_FIXTURE=publisher_bound_historic_jobs_pending \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+    timeout 20s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+)" || publisher_status=$?
+test "$publisher_status" -eq 1
+grep -Fq 'Timed out waiting for trusted PR image publisher' <<<"$publisher_output"
+if grep -Fq 'publisher 102 completed with failure' <<<"$publisher_output"; then exit 1; fi
 
 # An independently verified historical-title receipt can still prove the current attempt.
 for publisher_fixture in publisher_bound_historic_late publisher_bound_historic_transient; do

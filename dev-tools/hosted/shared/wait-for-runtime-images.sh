@@ -785,7 +785,10 @@ use_completed_duplicate_publication() {
             (.steps | type == "array") and
             ([.steps[] | select(.name == "Publish fixed PR image tags")] as $steps |
               ($steps | length) == 1 and $steps[0].status == "completed" and $steps[0].conclusion == "success")))
-      ' <<<"$jobs" >/dev/null || continue
+      ' <<<"$jobs" >/dev/null || {
+        unavailable=true
+        continue
+      }
       publisher_artifact="$(read_exact_run_artifact "$candidate_deadline" "$publisher_id" "pr-runtime-publication-${publisher_id}-attempt-${attempt}")" || {
         if [[ "$?" == 2 ]]; then unavailable=true; fi
         continue

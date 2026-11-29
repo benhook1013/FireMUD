@@ -650,6 +650,7 @@ CANDIDATE_VERIFIER
       FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
       SMOKE_IMAGE_TAG=contract-smoke-tag FIREMUD_SMOKE_SOURCE_ROOT="$source_root" \
       FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" SMOKE_TEST_WORKFLOW_STOP=true \
+      SMOKE_TEST_CHECK_STOP_CONFIG=true \
       SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$TEST_OWNERSHIP_DIR/stop-smoke-stack.sh"
   )
   [[ -e "$TEST_OWNERSHIP_DIR/$retained_run_id.down" && ! -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
