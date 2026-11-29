@@ -25,6 +25,10 @@ tasks.named<ProcessResources>("processResources") {
             recoveryMigrationSource.listFiles().orEmpty()
                 .filter { it.isFile && it.extension == "sql" }
                 .associateBy { it.name }
+        val baseline = "V1__initial_gameplay_release_journal.sql"
+        check(baseline in jooqInputs) {
+            "Recovery migrations must include $baseline under src/main/resources/$recoveryMigrationLocation"
+        }
         val versionedMigrationName = Regex("""V[1-9][0-9]*__[a-z0-9]+(?:_[a-z0-9]+)*\.sql""")
         val invalidMigrationNames = jooqInputs.keys.filterNot(versionedMigrationName::matches)
         check(invalidMigrationNames.isEmpty()) {

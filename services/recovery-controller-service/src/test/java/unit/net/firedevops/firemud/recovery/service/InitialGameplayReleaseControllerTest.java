@@ -126,27 +126,22 @@ class InitialGameplayReleaseControllerTest {
     var operationId = UUID.randomUUID();
     var lock = MaintenanceLockCredential.issue(UUID.randomUUID());
     var now = Instant.parse("2026-11-18T12:00:00Z");
-    var evidenceDigest = "d".repeat(64);
     when(journal.find(operationId)).thenReturn(Optional.of(operation));
     when(operation.scope()).thenReturn(scope);
     when(operation.maintenanceLockIdentity()).thenReturn(lock.identity());
     when(provider.read(scope)).thenReturn(EvidenceResolution.available(evidence));
-    when(codec.digest(scope)).thenReturn(DIGEST);
-    when(codec.digest(evidence)).thenReturn(evidenceDigest);
-    when(journal.bindVerifiedEvidence(scope, DIGEST, evidence, evidenceDigest, now))
-        .thenReturn(ready);
+    when(journal.bindVerifiedEvidence(scope, evidence, now)).thenReturn(ready);
     var controller =
         new InitialGameplayReleaseController(
             journal, codec, provider, port, Clock.fixed(now, ZoneOffset.UTC));
 
     assertThat(controller.refreshReadiness(operationId, lock)).isSameAs(ready);
-    var order = inOrder(journal, provider, evidence, codec);
+    var order = inOrder(journal, provider);
     order.verify(journal).find(operationId);
+    order.verify(journal).requireIndependentTransaction("readiness evidence binding");
     order.verify(provider).read(scope);
-    order.verify(evidence).validateFor(scope);
-    order.verify(codec).requireBoundedEvidence(evidence);
-    order.verify(codec).digest(evidence);
-    order.verify(journal).bindVerifiedEvidence(scope, DIGEST, evidence, evidenceDigest, now);
+    order.verify(journal).bindVerifiedEvidence(scope, evidence, now);
+    verifyNoInteractions(codec);
     verifyNoInteractions(port);
   }
 
@@ -243,7 +238,7 @@ class InitialGameplayReleaseControllerTest {
     assertThatThrownBy(() -> controller.refreshReadiness(scope.operationId(), lock))
         .isInstanceOf(OwnerBoundaryUnavailableException.class)
         .hasMessage("INITIAL_GAMEPLAY_RELEASE_EVIDENCE_UNAVAILABLE");
-    verify(journal, never()).bindVerifiedEvidence(any(), any(), any(), any(), any());
+    verify(journal, never()).bindVerifiedEvidence(any(), any(), any());
   }
 
   @Test
@@ -423,10 +418,15 @@ class InitialGameplayReleaseControllerTest {
     verifyNoMoreInteractions(journal, port);
   }
 
-  @ParameterizedTest(name = "preparation conflicts while releasing: {0}")
-  @ValueSource(booleans = {false, true})
-  void newlyDispatchedHandoffRefreshesHeldPreparationAfterUnavailableReadback(
-      boolean preparationConflicts) {
+  private enum HandoffReadbackRace {
+    PREPARATION_REFRESHES,
+    PREPARATION_CONFLICTS,
+    HANDOFF_FINALIZES
+  }
+
+  @ParameterizedTest
+  @EnumSource(HandoffReadbackRace.class)
+  void newlyDispatchedHandoffRechecksPhaseAfterUnavailableReadback(HandoffReadbackRace scenario) {
     var journal = mock(InitialGameplayReleaseJournal.class);
     var port = mock(InitialGameplayReleaseEffectPort.class);
     var codec = mock(InitialGameplayReleaseTupleCodec.class);
@@ -475,13 +475,22 @@ class InitialGameplayReleaseControllerTest {
               null);
         });
     when(port.apply(eq(handoffEffect), any(), eq(1))).thenReturn(EffectApplyResult.applied());
+    var finalized = mock(Operation.class);
+    if (scenario == HandoffReadbackRace.HANDOFF_FINALIZES) {
+      when(finalized.phase()).thenReturn(Phase.FINALIZED);
+    }
     when(port.readback(eq(handoffEffect), any(), eq(1)))
-        .thenReturn(EffectReadbackResolution.unavailable());
+        .thenAnswer(invocation -> {
+          if (scenario == HandoffReadbackRace.HANDOFF_FINALIZES) {
+            when(journal.find(operationId)).thenReturn(Optional.of(finalized));
+          }
+          return EffectReadbackResolution.unavailable();
+        });
     when(journal.findHeldPreparationForRefresh(operationId)).thenReturn(Optional.of(preparation));
     var observedPreparation = EffectReadbackResolution.available(readback);
     when(port.readback(preparationEffect, preparationAttempt, 1)).thenReturn(observedPreparation);
     var conflict = new InitialGameplayReleaseConflictException("preparation readback conflict");
-    if (preparationConflicts) {
+    if (scenario == HandoffReadbackRace.PREPARATION_CONFLICTS) {
       when(journal.recordEffectReadback(preparation, readback, now)).thenThrow(conflict);
     } else {
       when(journal.recordEffectReadback(preparation, readback, now)).thenReturn(refreshed);
@@ -494,7 +503,13 @@ class InitialGameplayReleaseControllerTest {
             port,
             Clock.fixed(now, ZoneOffset.UTC));
 
-    if (preparationConflicts) {
+    if (scenario == HandoffReadbackRace.HANDOFF_FINALIZES) {
+      assertThat(controller.reconcileNextEffect(operationId)).isSameAs(finalized);
+      verify(journal, never()).findHeldPreparationForRefresh(operationId);
+      verify(port, never()).readback(eq(preparationEffect), any(), anyInt());
+      return;
+    }
+    if (scenario == HandoffReadbackRace.PREPARATION_CONFLICTS) {
       assertThatThrownBy(() -> controller.reconcileNextEffect(operationId)).isSameAs(conflict);
     } else {
       assertThat(controller.reconcileNextEffect(operationId)).isSameAs(refreshed);
@@ -915,6 +930,7 @@ class InitialGameplayReleaseControllerTest {
         .isSameAs(authorized);
     var order = inOrder(journal, provider, ownerEvidence, codec);
     order.verify(journal).findTransition(tuple);
+    order.verify(journal).requireIndependentTransaction("public transition");
     order.verify(provider).read(scope);
     order.verify(ownerEvidence).validateFor(scope);
     order.verify(codec).requireBoundedEvidence(ownerEvidence);

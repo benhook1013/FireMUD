@@ -33,6 +33,7 @@ import org.springframework.boot.flyway.autoconfigure.FlywayDataSource;
 import org.springframework.boot.flyway.autoconfigure.FlywayMigrationInitializer;
 import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.core.Ordered;
 import org.springframework.core.env.ConfigurableEnvironment;
 
@@ -123,6 +124,7 @@ public class RecoveryControllerOwnerConfiguration {
   }
 
   @Bean
+  @Lazy(false)
   @ConditionalOnBooleanProperty(name = "spring.flyway.enabled", matchIfMissing = true)
   FlywayMigrationInitializer flywayInitializer(
       Flyway flyway, RecoveryJournalHealthIndicator journalHealth) {

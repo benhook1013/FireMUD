@@ -51,7 +51,7 @@ class RecoveryJournalHealthIndicatorTest {
     var gate = new RecoveryJournalHealthIndicator();
     var flyway = mock(Flyway.class);
     var strategy = new RecoveryControllerOwnerConfiguration().recoveryFlywayMigrationStrategy(gate);
-    var migration = new MigrateResult();
+    var migration = new MigrateResult("13.13.0", "fixture", "recovery_control", "PostgreSQL");
     migration.setMigrationsExecuted(newMigrations);
     when(flyway.migrate()).thenReturn(migration);
     when(flyway.validateWithResult())

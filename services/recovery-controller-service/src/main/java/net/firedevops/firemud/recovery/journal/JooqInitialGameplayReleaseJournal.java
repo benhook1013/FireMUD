@@ -15,7 +15,6 @@ import static net.firedevops.firemud.recovery.model.InitialGameplayReleaseModel.
 import static net.firedevops.firemud.recovery.model.InitialGameplayReleaseModel.Scope;
 import static net.firedevops.firemud.recovery.model.InitialGameplayReleaseModel.TransitionVerb;
 import static net.firedevops.firemud.recovery.model.InitialGameplayReleaseModel.TypedEffect;
-import static net.firedevops.firemud.recovery.model.InitialGameplayReleaseModel.requiredDigest;
 
 import java.text.Normalizer;
 import java.time.Instant;
@@ -41,7 +40,7 @@ import org.jooq.conf.StatementType;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.springframework.dao.DuplicateKeyException;
-import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -194,24 +193,15 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
 
   @Override
   public Operation bindVerifiedEvidence(
-      Scope scope,
-      String scopeDigest,
-      InitialGameplayReleaseEvidence evidence,
-      String evidenceDigest,
-      Instant now) {
+      Scope scope, InitialGameplayReleaseEvidence evidence, Instant now) {
     Objects.requireNonNull(scope, "scope must not be null");
-    requiredDigest(scopeDigest, "scopeDigest");
     Objects.requireNonNull(evidence, "evidence must not be null");
-    requiredDigest(evidenceDigest, "evidenceDigest");
     Objects.requireNonNull(now, "now must not be null");
     requireIndependentTransaction("readiness evidence binding");
     evidence.validateFor(scope);
     tupleCodec.requireBoundedEvidence(evidence);
-    if (!scopeDigest.equals(tupleCodec.digest(scope))
-        || !evidenceDigest.equals(tupleCodec.digest(evidence))) {
-      throw new InitialGameplayReleaseConflictException(
-          "IDEMPOTENCY_CONFLICT: evidence tuple digest changed");
-    }
+    String scopeDigest = tupleCodec.digest(scope);
+    String evidenceDigest = tupleCodec.digest(evidence);
     try {
       return dsl.transactionResult(configuration -> {
         DSLContext tx = DSL.using(configuration);
@@ -1188,7 +1178,7 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
       return dsl.transactionResult(transaction);
     } catch (DataAccessException
         | org.springframework.dao.DataAccessException
-        | CannotCreateTransactionException failure) {
+        | TransactionException failure) {
       // Redact storage failures raised before the transaction starts or after rollback.
       throw new IllegalStateException(failureMessage);
     }
@@ -1674,22 +1664,23 @@ public final class JooqInitialGameplayReleaseJournal implements InitialGameplayR
   }
 
   private static void retainOwnerRejection(DSLContext tx, OutboxEntry current, Instant observedAt) {
+    OffsetDateTime observation = toOffsetDateTime(observedAt.truncatedTo(ChronoUnit.MICROS));
     int retained =
         tx.execute(
             """
             INSERT INTO recovery_control.initial_gameplay_release_attempt_rejection
                 (outbox_id, attempt_id, attempt_ordinal, preparation_refresh_after)
-            SELECT outbox_id, last_attempt_id, attempt_count,
-                   GREATEST(last_dispatched_at, CAST(? AS timestamptz))
+            SELECT outbox_id, last_attempt_id, attempt_count, CAST(? AS timestamptz)
             FROM recovery_control.initial_gameplay_release_outbox
             WHERE outbox_id = ? AND last_attempt_id = ? AND attempt_count = ?
-              AND last_dispatched_at IS NOT NULL
+              AND last_dispatched_at <= CAST(? AS timestamptz)
             ON CONFLICT (outbox_id, attempt_id) DO NOTHING
             """,
-            toOffsetDateTime(observedAt.truncatedTo(ChronoUnit.MICROS)),
+            observation,
             current.outboxId(),
             current.lastAttemptId(),
-            current.attemptCount());
+            current.attemptCount(),
+            observation);
     if (retained != 1
         && (retained != 0
             || !hasRetainedOwnerRejection(

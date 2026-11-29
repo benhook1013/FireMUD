@@ -72,6 +72,8 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
         throw new SafeOverrideException(
             "spring.autoconfigure.exclude must retain the recovery datasource and enabled Flyway");
       }
+      requireEmptyPoolSql(binder, "spring.datasource.hikari.connection-init-sql");
+      requireEmptyPoolSql(binder, "spring.datasource.hikari.connection-test-query");
       if (flywayEnabled) {
         requireMigrationExecution(binder);
       }
@@ -90,11 +92,12 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
       String user = environment.getProperty("FIREMUD_RECOVERY_CONTROL_DB_USER");
       requireMatchingOverride(binder, "spring.datasource.username", user);
       requireMatchingOverride(binder, "spring.datasource.hikari.username", user);
-      String password = databasePassword(environment);
+      databasePassword(environment);
       var literalBinder =
           new Binder(ConfigurationPropertySources.get(environment), PlaceholdersResolver.NONE);
-      requireMatchingOverride(literalBinder, "spring.datasource.password", password);
-      requireMatchingOverride(literalBinder, "spring.datasource.hikari.password", password);
+      // Use the dedicated credential alone, outside Boot's placeholder-aware pool binding.
+      requireAbsent(literalBinder, "spring.datasource.password");
+      requireAbsent(literalBinder, "spring.datasource.hikari.password");
       requireMatchingOverride(
           binder, "spring.datasource.type", "com.zaxxer.hikari.HikariDataSource");
       requireAbsent(binder, "spring.datasource.jndi-name");
@@ -212,19 +215,6 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
           "spring.flyway.sql-migration-suffixes must contain only .sql");
     }
     requireAbsent(binder, "spring.flyway.dry-run-output");
-    String connectionInitSql =
-        binder.bind("spring.datasource.hikari.connection-init-sql", String.class).orElse(null);
-    if (connectionInitSql != null && !connectionInitSql.trim().isEmpty()) {
-      throw new SafeOverrideException(
-          "spring.datasource.hikari.connection-init-sql must be empty for the recovery migrations");
-    }
-    String connectionTestQuery =
-        binder.bind("spring.datasource.hikari.connection-test-query", String.class).orElse(null);
-    // Hikari trims the query and uses JDBC connection validation when it is empty.
-    if (connectionTestQuery != null && !connectionTestQuery.trim().isEmpty()) {
-      throw new SafeOverrideException(
-          "spring.datasource.hikari.connection-test-query must be empty for the recovery migrations");
-    }
     var initSqls = binder.bind("spring.flyway.init-sqls", Bindable.listOf(String.class));
     if (initSqls.isBound() && !initSqls.get().isEmpty()) {
       throw new SafeOverrideException(
@@ -283,6 +273,13 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
     if (!List.of(MIGRATION_LOCATION).equals(locations)) {
       throw new SafeOverrideException(
           "spring.flyway.locations must contain only classpath:db/recovery-control-migration");
+    }
+  }
+
+  private static void requireEmptyPoolSql(Binder binder, String property) {
+    // Hikari trims these values and uses JDBC connection validation when the query is empty.
+    if (!binder.bind(property, String.class).orElse("").trim().isEmpty()) {
+      throw new SafeOverrideException(property + " must be empty for the recovery datasource");
     }
   }
 
