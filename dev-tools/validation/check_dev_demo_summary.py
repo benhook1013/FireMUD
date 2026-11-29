@@ -140,9 +140,35 @@ python3 ./dev-tools/hosted/dev-demo/write-bootstrap-result.py \
   echo "bootstrap_pod_uid=$pod_uid"
   echo "result_ready=true"
 } >> "$GITHUB_OUTPUT" """
-BOOTSTRAP_REQUIRED_RESOURCE_CLEANUP = """if ! cleanup_bootstrap_script; then
-  status=1
-fi"""
+BOOTSTRAP_COMPLETED_POD_VERIFICATION = """verify_completed_bootstrap_pod() {
+  kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=10s get pod dev-demo-bootstrap -o json |
+    jq -e --arg namespace "$PREVIEW_NAMESPACE" --arg uid "$pod_uid" --arg request "$BOOTSTRAP_REQUEST_ID" '
+      .kind == "Pod" and .metadata.name == "dev-demo-bootstrap" and .metadata.namespace == $namespace
+      and .metadata.uid == $uid and .metadata.deletionTimestamp == null
+      and .metadata.annotations["firemud.dev/bootstrap-request-id"] == $request
+      and .status.phase == "Succeeded"' >/dev/null
+}"""
+BOOTSTRAP_REQUIRED_RESOURCE_CLEANUP = """cleanup_bootstrap_resources() {
+  local status=$?
+  set +e
+  cleanup_bootstrap_port_forward
+  if ! cleanup_bootstrap_script; then
+    status=1
+  fi
+  rm -f -- "$BOOTSTRAP_POD_LOG" "$BOOTSTRAP_SCRIPT"
+  if ! cleanup_bootstrap_account_id_file; then
+    status=1
+  fi
+  if ! cleanup_bootstrap_temp_dir; then
+    status=1
+  fi
+  if ! cleanup_bootstrap_secret; then
+    status=1
+  fi
+  trap - EXIT INT TERM
+  exit "${status}"
+}
+trap cleanup_bootstrap_resources EXIT"""
 BOOTSTRAP_MANIFEST_HEREDOC_OPENER = (
     'pod_json="$(cat <<EOF | kubectl -n "${PREVIEW_NAMESPACE}" --request-timeout=20s '
     "create -f - -o json\n"
@@ -904,6 +930,7 @@ def _validate_bootstrap_manifest(bootstrap_manifest: str) -> None:
     )
     if (
         result_capture not in normalized_lines
+        or normalize_nonempty_lines(BOOTSTRAP_COMPLETED_POD_VERIFICATION) not in normalized_lines
         or log_read not in normalized
         or "for attempt in 1 2 3; do if ! verify_completed_bootstrap_pod; then" not in normalized
     ):

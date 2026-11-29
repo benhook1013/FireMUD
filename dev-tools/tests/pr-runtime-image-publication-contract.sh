@@ -972,7 +972,10 @@ async function runReconcile({
             throw Object.assign(new Error("fixture initial runtime discovery unavailable"), {status: 503});
           }
           let runs = [];
-          if (workflowId === "ci.yml") runs = ciRuns;
+          if (workflowId === "ci.yml") {
+            assert.equal(requestedHead, head, "native CI inventory must be scoped to the exact PR head");
+            runs = ciRuns;
+          }
           if (workflowId === "runtime-images.yml" && event === "pull_request" && created === undefined &&
               sourceCallback.event === "repository_dispatch") runs = [sourceRun];
           if (workflowId === "runtime-images.yml" && event === "pull_request" && created !== undefined) {

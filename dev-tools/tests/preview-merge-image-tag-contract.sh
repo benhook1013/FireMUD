@@ -311,6 +311,9 @@ case "${GH_FIXTURE:-}" in
               original='{"id":102,"workflow_id":502,"run_attempt":1,"event":"workflow_run","status":"completed","conclusion":"success","created_at":"2026-09-21T00:01:00Z"}'
               jq --arg title "$publisher_title"                 --arg stale_title "Publish PR Runtime Images $source_title"                 --arg fixture "$GH_FIXTURE" '
                   {workflow_runs: [. + {display_title: $title}]}
+                  | if $fixture == "retained_proof_replacement_both_publishers_failed" then
+                      .workflow_runs[0].conclusion = "failure"
+                    else . end
                   | if $fixture == "receipt_after_failed_requalification_older_failure" then
                       .workflow_runs += [{id: 100, workflow_id: 502, run_attempt: 1, event: "workflow_run",
                         status: "completed", conclusion: "failure", display_title: $stale_title,
@@ -413,6 +416,10 @@ publisher_jobs = next(i for i, call in enumerate(calls)
 assert len(current_reads) >= 2, "retained receipt requires exact source checks before and after proof"
 assert current_reads[0] < publisher_jobs < current_reads[-1], \
     "exact current-source rechecks must bracket retained publisher receipt proof"
+assert all(any(i > current_reads[-1] and (
+    f"/actions/workflows/publish-pr-runtime-images.yml/runs?event={event}" in call
+) for i, call in enumerate(calls)) for event in ("workflow_run", "repository_dispatch")), \
+    "final publisher selection must follow the exact current-source read"
 PY_RETAINED_RECEIPT_ORDER
       if grep -Fq '/actions/runs/100/attempts/' "$TEMP_DIR/waiter-$fixture.calls"; then
         echo 'an older failed publisher took part in retained current proof' >&2
@@ -472,7 +479,7 @@ unset SECONDS
 SECONDS=0
 sleep() { SECONDS=$((SECONDS + $1)); }
 EOF
-for fixture in distinct_replacement replacement_wrong_attempt retained_proof_replacement retained_proof_replacement_resolver_expiry; do
+for fixture in distinct_replacement replacement_wrong_attempt retained_proof_replacement retained_proof_replacement_resolver_expiry retained_proof_replacement_both_publishers_failed; do
   result=0
   GH_FIXTURE="$fixture" WAITER_STATE="$TEMP_DIR/waiter-$fixture.state" \
     WAITER_CALLS="$TEMP_DIR/waiter-$fixture.calls" BASH_ENV="$TEMP_DIR/proof-rejection-clock.sh" \
@@ -482,7 +489,9 @@ for fixture in distinct_replacement replacement_wrong_attempt retained_proof_rep
   test -f "$TEMP_DIR/publication-$fixture.out"
   test -f "$TEMP_DIR/publication-$fixture.err"
   test -f "$TEMP_DIR/waiter-$fixture.calls"
-  if [[ "$fixture" == retained_proof_replacement* ]]; then
+  if [[ "$fixture" == retained_proof_replacement_both_publishers_failed ]]; then
+    grep -Fq 'A distinct later exact typed runtime producer succeeded' "$TEMP_DIR/publication-$fixture.err"
+  elif [[ "$fixture" == retained_proof_replacement* ]]; then
     grep -Fq 'legacy publication artifact has expired' "$TEMP_DIR/publication-$fixture.err"
     grep -Fq '/actions/runs/103/attempts/1/jobs?' "$TEMP_DIR/waiter-$fixture.calls"
   else

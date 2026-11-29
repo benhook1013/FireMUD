@@ -724,7 +724,7 @@ jobs:
               /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) &&
               Number.isFinite(Date.parse(value));
 
-            const readInventory = async (createdSince, events = runtimeRunEvents, deadline = fanoutDeadline, phase = "Runtime fan-out", validateVisibilityRun = null) => {
+            const readInventory = async (createdSince, events = runtimeRunEvents, deadline = fanoutDeadline, phase = "Runtime fan-out", validateVisibilityRun = null, headSha = null) => {
               const inventory = [];
               let complete = true;
               let incompleteReason = null;
@@ -734,6 +734,7 @@ jobs:
                 for (let page = 1; page <= 10; page += 1) {
                   const response = await github.rest.actions.listWorkflowRuns(withRequestDeadline({
                     ...context.repo, workflow_id: "runtime-images.yml", event,
+                    ...(headSha ? {head_sha: headSha} : {}),
                     created: `${createdSince}..*`, per_page: runtimeRunPageSize, page,
                   }, deadline, phase));
                   const payload = response?.data;
@@ -1793,11 +1794,20 @@ jobs:
                   // Native PR work may already have held the tuple's concurrency
                   // group when the separate typed admission request was sent.
                   const nativeSince = new Date(Date.parse(visibilitySince) - runtimeRunLookbackMilliseconds).toISOString();
-                  const native = await readInventory(nativeSince, ["pull_request"], visibilityDeadline, phase, () => {});
-                  if (!native.complete) throw new Error("Native runtime producer visibility is incomplete; no retry issued");
+                  const nativeByHead = new Map();
                   const options = request => withRequestDeadline(request, visibilityDeadline, phase);
                   for (let index = pendingVisibility.length - 1; index >= 0; index--) {
                     const {tuple} = pendingVisibility[index];
+                    if (!nativeByHead.has(tuple.headSha)) {
+                      nativeByHead.set(tuple.headSha, await readInventory(
+                        nativeSince, ["pull_request"], visibilityDeadline, phase, () => {}, tuple.headSha
+                      ));
+                    }
+                    const native = nativeByHead.get(tuple.headSha);
+                    if (!native.complete) {
+                      core.warning(`Native runtime inventory is incomplete for PR #${tuple.prNumber}; continuing typed visibility observation.`);
+                      continue;
+                    }
                     const title = exactRuntimeProducerTitle(tuple);
                     const newest = native.runs.filter(run => run.display_title === title && validTimestamp(run.created_at))
                       .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at));

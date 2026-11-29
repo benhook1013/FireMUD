@@ -729,7 +729,7 @@ async function runDispatcher({
   tuples, inventories = {}, apiFailure = null, sourceTuples = [], callback = {},
   branchHeads = {}, branchErrors = {}, pullOverrides = {}, mergeParents = {}, mergeReadFailures = {}, ciEvidence = {},
   hideDispatchVisibility = false, admissionFails = false, filesByPr = {}, postFailurePr = null, previewFailurePr = null,
-  visibilityResponse = null, observedNativeProducer = null, filesFailurePr = null, postFailureVisible = false, postFailureStatus = null,
+  visibilityResponse = null, nativeVisibilityOverflow = false, observedNativeProducer = null, filesFailurePr = null, postFailureVisible = false, postFailureStatus = null,
   fanoutCutoffAfterInventory = false, fanoutCutoffAfterPreviewPr = null, expireAfterFirstApiRequest = false,
   pullGetFailures = {}, lateProducer = null, runtimeWorkflowLookupFailures = [],
   pullListResponse = null, apiRequestMillis = 0, runtimeRunOverrides = {}, runtimeAttemptJobs = {}, runtimeNativeAttempts = {},
@@ -831,6 +831,7 @@ async function runDispatcher({
     const baseRefHash = require("node:crypto").createHash("sha256").update(tuple.baseRef).digest("hex");
     return `tags/firemud-runtime-refresh-intent/v1/pr-${tuple.prNumber}/${tuple.mergeSha}/${baseRefHash}/g1`;
   };
+  const claimTagFor = tuple => require("node:crypto").createHash("sha1").update(claimRefFor(tuple)).digest("hex");
   const github = {
     rest: {
       git: {
@@ -839,8 +840,9 @@ async function runDispatcher({
           const {ref} = request;
           refRequests.push(ref);
           if (ref.startsWith("tags/firemud-runtime-refresh-intent/")) {
-            assert(allTuples.some(tuple => claimRefFor(tuple) === ref), "claim read must use an exact fixture comparison");
-            return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: sha("9")}}};
+            const matchingTuple = allTuples.find(tuple => claimRefFor(tuple) === ref);
+            assert(matchingTuple, "claim read must use an exact fixture comparison");
+            return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: claimTagFor(matchingTuple)}}};
           }
           const branchError = typeof branchErrors[ref] === "function" ? branchErrors[ref](refRequests.length) : branchErrors[ref];
           if (branchError) throw Object.assign(new Error("fixture branch lookup failed"), { status: branchError });
@@ -988,10 +990,11 @@ async function runDispatcher({
             const producer = inventoriedRuntimeRuns().find(run => run?.id === request.run_id);
             assert(producer, "native job listing must address an inventoried producer");
             assert.equal(request.attempt_number, producer.run_attempt, "native jobs must be read from the selected attempt");
-            const claimJobs = runtimeClaimJobs[producer.id] ?? (producer.event === "repository_dispatch" ? [{
+            const producerTuple = allTuples.find(tuple => titleFor(tuple) === producer.display_title);
+            const claimJobs = runtimeClaimJobs[producer.id] ?? (producer.event === "repository_dispatch" && producerTuple ? [{
               id: producer.id + 1000000, run_id: producer.id, run_attempt: producer.run_attempt,
               name: "Derive Runtime Image Metadata", head_sha: producer.head_sha, status: "completed", conclusion: "success",
-              steps: [{name: `Runtime refresh claim generation 1 attempt ${producer.run_attempt} tag ${sha("9")}`, status: "completed", conclusion: "success"}],
+              steps: [{name: `Runtime refresh claim generation 1 attempt ${producer.run_attempt} tag ${claimTagFor(producerTuple)}`, status: "completed", conclusion: "success"}],
             }] : []);
             const proof = runtimeAttemptJobs[request.run_id] ?? {total_count: 0, jobs: []};
             return {data: {total_count: proof.total_count + claimJobs.length, jobs: [...proof.jobs, ...claimJobs]}};
@@ -1022,6 +1025,9 @@ async function runDispatcher({
             const response = visibilityResponse(request, postedRuns);
             if (response) return {data: response};
           }
+          if (nativeVisibilityOverflow && request.event === "pull_request" && request.head_sha) {
+            return {data: {total_count: 1000, workflow_runs: []}};
+          }
           if (apiFailure === request.event || (typeof apiFailure === "function" && apiFailure(request, inventoryCalls.length))) {
             throw new Error("fixture API unavailable");
           }
@@ -1041,15 +1047,16 @@ async function runDispatcher({
             ...(request.event === "repository_dispatch" ? postedRuns : [])];
           const createdMatch = /^(.+)\.\.\*$/.exec(request.created ?? "");
           const createdFloor = createdMatch ? Date.parse(createdMatch[1]) : Number.NaN;
+          const headFilteredRuns = request.head_sha === undefined ? runs : runs.filter(run => run.head_sha === request.head_sha);
           const filteredRuns = Number.isFinite(createdFloor)
-            ? runs.filter((run) => {
+            ? headFilteredRuns.filter((run) => {
               const runCreatedAt = run?.created_at;
               const validTimestamp = typeof runCreatedAt === "string"
                 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(runCreatedAt)
                 && Number.isFinite(Date.parse(runCreatedAt));
               return !validTimestamp || Date.parse(runCreatedAt) >= createdFloor;
             })
-            : runs;
+            : headFilteredRuns;
           const filteredTotalCount = Array.isArray(inventory)
             ? filteredRuns.length
             : refinement
@@ -2152,6 +2159,17 @@ async function runDispatcher({
   assert(nativeProgress.infos.some(message => message.includes("typed admission remains separate and unconfirmed")));
   assert(!nativeProgress.infos.some(message => message.includes("became visible after")),
     "native activity is neither typed visibility nor attribution to the POST");
+  let typedPolls = 0;
+  const typedAfterOverflow = await runDispatcher({tuples: [tuple], nativeVisibilityOverflow: true,
+    visibilityResponse: (_request, posted) => {
+      if (++typedPolls === 1) return {total_count: 0, workflow_runs: []};
+      return {total_count: posted.length, workflow_runs: posted};
+    },
+  });
+  assert.deepEqual(numbers(typedAfterOverflow), ["101"]);
+  assert.deepEqual(typedAfterOverflow.errors, [], "native-only overflow cannot end typed observation");
+  assert(typedAfterOverflow.inventoryCalls.some(request => request.event === "pull_request" && request.head_sha === tuple.headSha));
+  assert.equal(typedPolls, 2);
   for (const override of [
     {run_attempt: 2}, {status: "completed", conclusion: "failure"},
     {pull_requests: [{number: Number(tuple.prNumber), head: {sha: tuple.headSha},

@@ -250,7 +250,7 @@ git -C "$repo" add .
 git -C "$repo" commit -qm "Fold Account capacity origin baseline"
 capacity_fold_sha="$(git -C "$repo" rev-parse HEAD)"
 namespace_for_head "$capacity_prefix_sha"
-assert_rejected --reason "$hold_capacity" push "$account_v25_sha" "$capacity_fold_sha"
+assert_rejected --reason "$hold_capacity" push "$capacity_prefix_sha" "$capacity_fold_sha"
 assert_rejected --reason "$hold_capacity" repository_dispatch "" "$capacity_fold_sha"
 
 git -C "$repo" switch -q account-v25

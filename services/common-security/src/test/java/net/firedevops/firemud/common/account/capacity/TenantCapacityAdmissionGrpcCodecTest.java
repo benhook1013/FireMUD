@@ -181,6 +181,7 @@ class TenantCapacityAdmissionGrpcCodecTest {
             .setRefusal(
                 0,
                 quota.getRefusal(0).toBuilder()
+                    .clearDurableDenialId()
                     .setCode(
                         0,
                         net.firedevops.firemud.account.v1.TenantCapacityAdmissionRefusal.Code
@@ -197,14 +198,17 @@ class TenantCapacityAdmissionGrpcCodecTest {
         TenantCapacityAdmissionGrpcCodec.toRefusal(request, Failure.TENANT_BILLING_BLOCKED);
     assertThat(TenantCapacityAdmissionGrpcCodec.readRefusal(request, billing))
         .contains(Failure.TENANT_BILLING_BLOCKED);
+    var denialId = UUID.randomUUID();
     assertThatThrownBy(() ->
-            TenantCapacityAdmissionGrpcCodec.toRefusal(request, Failure.CAPACITY_QUOTA_EXCEEDED))
+            TenantCapacityAdmissionGrpcCodec.toRefusal(
+                request, Failure.CAPACITY_QUOTA_EXCEEDED, denialId))
         .isInstanceOf(IllegalArgumentException.class);
     var quota =
         billing.toBuilder()
             .setRefusal(
                 0,
                 billing.getRefusal(0).toBuilder()
+                    .addDurableDenialId(denialId.toString())
                     .setCode(
                         0,
                         net.firedevops.firemud.account.v1.TenantCapacityAdmissionRefusal.Code

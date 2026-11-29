@@ -7,6 +7,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -232,7 +233,7 @@ public final class AccountTenantCapacityClient
       String endpoint = target;
       if (resolverTarget) {
         URI resolver = URI.create(target);
-        String path = resolver.getRawPath();
+        String path = resolver.getPath();
         if (path == null
             || path.length() <= 1
             || path.indexOf('/', 1) >= 0
@@ -252,9 +253,12 @@ public final class AccountTenantCapacityClient
           && port > 0
           && port <= 65535) {
         // The shared address builder splits bare targets on colons. Use its resolver path for IPv6.
-        return !resolverTarget && address.getHost().startsWith("[") ? "dns:///" + endpoint : target;
+        if (!resolverTarget && address.getHost().startsWith("[")) {
+          return new URI("dns", "", "/" + endpoint, null).toASCIIString();
+        }
+        return target;
       }
-    } catch (IllegalArgumentException ignored) {
+    } catch (IllegalArgumentException | URISyntaxException ignored) {
       // Treat a malformed address as an absent explicit target.
     }
     return null;

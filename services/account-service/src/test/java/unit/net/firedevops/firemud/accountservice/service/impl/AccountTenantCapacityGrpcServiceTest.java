@@ -258,7 +258,7 @@ class AccountTenantCapacityGrpcServiceTest {
 
   @ParameterizedTest
   @EnumSource(RetainedEvidence.class)
-  void retainedDenialReadUsesOnlyTheImmutableSelect(RetainedEvidence evidence) throws Exception {
+  void retainedOutcomeReadUsesOnlyExactReadOnlyQueries(RetainedEvidence evidence) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var decisionId = UUID.randomUUID();
     var expectedCode =
@@ -282,6 +282,8 @@ class AccountTenantCapacityGrpcServiceTest {
             })
         .when(dsl)
         .connection(any(ConnectionRunnable.class));
+    boolean accepted =
+        evidence == RetainedEvidence.ACCEPTED || evidence == RetainedEvidence.MATCHING_RESERVATION;
     Record row = evidence == RetainedEvidence.ABSENT ? null : mock(Record.class);
     if (row != null) {
       when(row.get("admission_attempt_id", UUID.class))
@@ -300,17 +302,12 @@ class AccountTenantCapacityGrpcServiceTest {
                   ? new byte[] {0}
                   : CapacityAdmissionDigest.preimage(request));
       when(row.get("decision_id", UUID.class)).thenReturn(decisionId);
-      when(row.get("decision", String.class))
-          .thenReturn(
-              evidence == RetainedEvidence.ACCEPTED
-                      || evidence == RetainedEvidence.MATCHING_RESERVATION
-                  ? "ACCEPTED"
-                  : "NO_ACCEPT");
+      when(row.get("decision", String.class)).thenReturn(accepted ? "ACCEPTED" : "NO_ACCEPT");
+      when(row.get("evaluation_identity", String.class))
+          .thenReturn(accepted ? request.evidence().evaluationIdentity() : null);
       when(row.get("refusal_code", String.class))
           .thenReturn(
-              evidence == RetainedEvidence.ACCEPTED
-                      || evidence == RetainedEvidence.MATCHING_RESERVATION
-                      || evidence == RetainedEvidence.GENERIC_NO_ACCEPT
+              accepted || evidence == RetainedEvidence.GENERIC_NO_ACCEPT
                   ? null
                   : expectedCode.name());
     }
@@ -471,8 +468,7 @@ class AccountTenantCapacityGrpcServiceTest {
       if (evidence == RetainedEvidence.EXACT_QUOTA_DENIAL
           || evidence == RetainedEvidence.EXACT_EXPIRY_DENIAL
           || evidence == RetainedEvidence.GENERIC_NO_ACCEPT
-          || evidence == RetainedEvidence.ACCEPTED
-          || evidence == RetainedEvidence.MATCHING_RESERVATION) {
+          || accepted) {
         verify(dsl)
             .fetchOne(
                 "SELECT * FROM account_tenant_capacity_reservations WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",

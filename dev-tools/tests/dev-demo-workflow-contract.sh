@@ -1934,7 +1934,7 @@ kubectl() {
       printf '%s\n' 'secret-create' >>"$CALLS" ;;
     '-n dev --request-timeout=20s create -f - -o json')
       input="$(cat)"
-      [[ "$input" == *"firemud.dev/bootstrap-request-id: \"$BOOTSTRAP_REQUEST_ID\""* ]]
+      [[ "$input" == *"firemud.dev/bootstrap-request-id: \"$BOOTSTRAP_REQUEST_ID\""* ]] || return 2
       printf '%s\n' 'pod-create' >>"$CALLS"
       cat "$POD_SNAPSHOT" ;;
     '-n dev wait --for=jsonpath={.status.phase}=Succeeded pod/dev-demo-bootstrap --timeout=120s')
