@@ -8,17 +8,6 @@ spring:
     # Extended query mode keeps protected journal values in protocol-level bind parameters.
     url: jdbc:postgresql://${FIREMUD_RECOVERY_CONTROL_DB_HOST}:${FIREMUD_RECOVERY_CONTROL_DB_PORT:5432}/firemud_recovery_control?logServerErrorDetail=false&preferQueryMode=extended&options=-c%20lock_timeout%3D10s&socketTimeout=30
     username: ${FIREMUD_RECOVERY_CONTROL_DB_USER}
-  flyway:
-    enabled: true
-    schemas: recovery_control
-    defaultSchema: recovery_control
-    table: flyway_schema_history_recovery_control
-    locations: classpath:db/recovery-control-migration
-    placeholder-replacement: false
-    ignore-migration-patterns: []
-    skip-default-callbacks: true
-    placeholders:
-      serviceSchema: recovery_control
   ssl:
     bundle:
       pem:

@@ -83,6 +83,7 @@ public final class InitialGameplayReleaseController {
     }
     Operation operation = requireOperation(operationId);
     requireLock(operation, maintenanceLock);
+    journal.requireIndependentTransaction("readiness evidence binding");
     EvidenceResolution resolution = evidenceProvider.read(operation.scope());
     if (resolution.status() != ResolutionStatus.AVAILABLE) {
       throw unavailable("INITIAL_GAMEPLAY_RELEASE_EVIDENCE_" + resolution.status().name());
@@ -283,6 +284,7 @@ public final class InitialGameplayReleaseController {
     if (prior.isPresent()) {
       return prior.orElseThrow();
     }
+    journal.requireIndependentTransaction("public transition");
     try {
       verifyFreshEvidence(
           operation, tuple.evidenceDigest(), evidenceProvider.read(operation.scope()));

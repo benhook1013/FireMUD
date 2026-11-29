@@ -1,5 +1,9 @@
 package net.firedevops.firemud.recovery.config;
 
+import static net.firedevops.firemud.recovery.config.RecoveryControllerOwnerConfiguration.JOURNAL_SCHEMA;
+import static net.firedevops.firemud.recovery.config.RecoveryControllerOwnerConfiguration.MIGRATION_HISTORY_TABLE;
+import static net.firedevops.firemud.recovery.config.RecoveryControllerOwnerConfiguration.MIGRATION_LOCATION;
+
 import java.net.URI;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -161,7 +165,7 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
           "spring.flyway.validate-on-migrate must be enabled for the recovery migrations");
     }
     if (!Boolean.FALSE.equals(
-        binder.bind("spring.flyway.placeholder-replacement", Boolean.class).orElse(null))) {
+        binder.bind("spring.flyway.placeholder-replacement", Boolean.class).orElse(false))) {
       throw new SafeOverrideException(
           "spring.flyway.placeholder-replacement must be disabled for the recovery migrations");
     }
@@ -251,8 +255,8 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
       throw new SafeOverrideException(
           "spring.flyway.ignore-migration-patterns must be empty for complete recovery migration validation");
     }
-    if (!"flyway_schema_history_recovery_control"
-        .equals(binder.bind("spring.flyway.table", String.class).orElse(null))) {
+    if (!MIGRATION_HISTORY_TABLE.equals(
+        binder.bind("spring.flyway.table", String.class).orElse(MIGRATION_HISTORY_TABLE))) {
       throw new SafeOverrideException(
           "spring.flyway.table must name the dedicated recovery migration history");
     }
@@ -260,18 +264,23 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
       throw new SafeOverrideException(
           "spring.flyway.tablespace is unsupported for the recovery migration history");
     }
-    String defaultSchema = binder.bind("spring.flyway.default-schema", String.class).orElse(null);
-    if (!"recovery_control".equals(defaultSchema)) {
+    String defaultSchema =
+        binder.bind("spring.flyway.default-schema", String.class).orElse(JOURNAL_SCHEMA);
+    if (!JOURNAL_SCHEMA.equals(defaultSchema)) {
       throw new SafeOverrideException("spring.flyway.default-schema must be recovery_control");
     }
     List<String> schemas =
-        binder.bind("spring.flyway.schemas", Bindable.listOf(String.class)).orElse(List.of());
-    if (!List.of("recovery_control").equals(schemas)) {
+        binder
+            .bind("spring.flyway.schemas", Bindable.listOf(String.class))
+            .orElse(List.of(JOURNAL_SCHEMA));
+    if (!List.of(JOURNAL_SCHEMA).equals(schemas)) {
       throw new SafeOverrideException("spring.flyway.schemas must contain only recovery_control");
     }
     List<String> locations =
-        binder.bind("spring.flyway.locations", Bindable.listOf(String.class)).orElse(List.of());
-    if (!List.of("classpath:db/recovery-control-migration").equals(locations)) {
+        binder
+            .bind("spring.flyway.locations", Bindable.listOf(String.class))
+            .orElse(List.of(MIGRATION_LOCATION));
+    if (!List.of(MIGRATION_LOCATION).equals(locations)) {
       throw new SafeOverrideException(
           "spring.flyway.locations must contain only classpath:db/recovery-control-migration");
     }

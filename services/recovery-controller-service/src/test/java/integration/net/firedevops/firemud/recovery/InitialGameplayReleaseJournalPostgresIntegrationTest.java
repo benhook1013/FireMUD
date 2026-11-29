@@ -614,21 +614,21 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   }
 
   @ParameterizedTest
-  @CsvSource({
-    "locations, Recovery Flyway locations must contain only classpath:db/recovery-control-migration",
-    "group, Recovery Flyway must commit each migration separately",
-    "mixed, Recovery Flyway must not use mixed migration mode",
-    "no-transaction, Recovery Flyway must execute each migration in a transaction",
-    "datasource, Recovery Flyway must use the journal datasource",
-    "validate, Recovery Flyway must validate migrations before applying them",
-    "skip, Recovery Flyway must execute migrations before recording them",
-    "lock, Recovery Flyway lock retries must be finite",
-    "retry-interval, Invalid number for connectRetriesInterval (must be 0 or greater)",
-    "callbacks, Recovery Flyway requires only the transactional migration callback"
-  })
+  @ValueSource(
+      strings = {
+        "locations",
+        "group",
+        "mixed",
+        "no-transaction",
+        "datasource",
+        "validate",
+        "skip",
+        "lock",
+        "retry-interval",
+        "callbacks"
+      })
   @ResourceLock("packaged-recovery-control-fixture-database")
-  void packagedFlywayRejectsDriftFromCustomizerBeforeMigration(String option, String diagnostic)
-      throws Exception {
+  void packagedFlywayRejectsExternalCustomizerBeforeMigration(String option) throws Exception {
     String database = "firemud_recovery_control";
     String fixtureUrl = POSTGRES.getJdbcUrl();
     String packagedUrl = fixtureUrl.substring(0, fixtureUrl.lastIndexOf('/') + 1) + database;
@@ -647,8 +647,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
       boolean alreadyMigrated = "mixed".equals(option) || "no-transaction".equals(option);
       if (alreadyMigrated) {
         journalFlyway(packagedUrl).migrate();
-        FIXTURE_MIGRATION_STRATEGY_CALLS.set(0);
       }
+      FIXTURE_MIGRATION_STRATEGY_CALLS.set(0);
       assertThatThrownBy(
               () -> {
                 String[] overrides =
@@ -663,10 +663,8 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
                   throw new AssertionError("Effective Flyway drift must refuse startup");
                 }
               })
-          .hasStackTraceContaining(diagnostic);
-      if (alreadyMigrated) {
-        assertThat(FIXTURE_MIGRATION_STRATEGY_CALLS.get()).isZero();
-      }
+          .hasStackTraceContaining("Recovery Flyway does not accept external configuration beans");
+      assertThat(FIXTURE_MIGRATION_STRATEGY_CALLS.get()).isZero();
       try (var connection =
               DriverManager.getConnection(
                   packagedUrl, POSTGRES.getUsername(), POSTGRES.getPassword());
@@ -4063,6 +4061,73 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
     verifyNoInteractions(port, evidenceProvider);
     assertThat(journal.findNextEffect(operationId)).contains(dispatched);
     assertThat(storedOutbox(operationId, effectId)).isEqualTo(retained);
+  }
+
+  @Test
+  void readinessRefusesCallerOwnedJooqTransactionBeforeOwnerRead() {
+    Scope scope = scope();
+    var lock = MaintenanceLockCredential.issue(UUID.randomUUID());
+    Operation created = journal.create(scope, lock.identity());
+    var port = mock(InitialGameplayReleaseEffectPort.class);
+    var evidenceProvider = mock(InitialGameplayReleaseEvidenceProvider.class);
+
+    dsl.transaction(configuration -> {
+      var transactionBoundJournal =
+          new JooqInitialGameplayReleaseJournal(DSL.using(configuration), tupleCodec);
+      var controller =
+          new InitialGameplayReleaseController(
+              transactionBoundJournal, tupleCodec, evidenceProvider, port);
+      assertThatThrownBy(() -> controller.refreshReadiness(scope.operationId(), lock))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining("readiness evidence binding requires its own transaction");
+    });
+
+    verifyNoInteractions(port, evidenceProvider);
+    assertThat(journal.find(scope.operationId())).contains(created);
+  }
+
+  @Test
+  void continuationRefusesFreshOwnerReadAndAllowsExactReplayInCallerOwnedJooqTransaction() {
+    Instant base = Instant.parse("2026-09-01T00:00:00Z");
+    Scope scope = scope();
+    var lock = MaintenanceLockCredential.issue(UUID.randomUUID());
+    journal.create(scope, lock.identity());
+    var evidence = evidence(scope);
+    Operation ready =
+        journal.bindVerifiedEvidence(
+            scope, tupleCodec.digest(scope), evidence, tupleCodec.digest(evidence), base);
+    var port = mock(InitialGameplayReleaseEffectPort.class);
+    var evidenceProvider = mock(InitialGameplayReleaseEvidenceProvider.class);
+    var command =
+        new ContinueRecovery(scope.operationId(), Phase.READY_TO_REOPEN, lock, scope.evidenceRef());
+
+    dsl.transaction(configuration -> {
+      var transactionBoundJournal =
+          new JooqInitialGameplayReleaseJournal(DSL.using(configuration), tupleCodec);
+      var controller =
+          new InitialGameplayReleaseController(
+              transactionBoundJournal, tupleCodec, evidenceProvider, port);
+      assertThatThrownBy(() -> controller.continueRecovery(command))
+          .isInstanceOf(InitialGameplayReleaseConflictException.class)
+          .hasMessageContaining("public transition requires its own transaction");
+    });
+
+    var tuple = transitionTuple(ready, TransitionVerb.CONTINUE_RECOVERY);
+    assertThat(journal.find(scope.operationId())).contains(ready);
+    assertThat(journal.findTransition(tuple)).isEmpty();
+    var continued = journal.transition(tuple, base.plusSeconds(1));
+
+    dsl.transaction(configuration -> {
+      var transactionBoundJournal =
+          new JooqInitialGameplayReleaseJournal(DSL.using(configuration), tupleCodec);
+      var controller =
+          new InitialGameplayReleaseController(
+              transactionBoundJournal, tupleCodec, evidenceProvider, port);
+      assertThat(controller.continueRecovery(command)).isEqualTo(continued);
+    });
+
+    verifyNoInteractions(port, evidenceProvider);
+    assertThat(journal.findTransition(tuple)).contains(continued);
   }
 
   @Test

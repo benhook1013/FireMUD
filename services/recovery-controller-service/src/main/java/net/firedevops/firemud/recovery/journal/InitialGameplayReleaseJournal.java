@@ -24,6 +24,11 @@ public interface InitialGameplayReleaseJournal {
 
   Optional<Operation> find(UUID operationId);
 
+  /**
+   * Requires the journal to be able to commit independently before requesting fresh owner proof.
+   */
+  void requireIndependentTransaction(String operation);
+
   Operation bindVerifiedEvidence(
       Scope scope,
       String scopeDigest,
