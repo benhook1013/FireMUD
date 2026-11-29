@@ -274,13 +274,21 @@ retire_merged_preview_retry_entries() {
     pr_number="${namespace#pr-}"
     # A closed, unmerged pull request can reopen with the same tuple. Only
     # positive, same-repository merge evidence permits automatic retirement.
-    pr="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/pulls/$pr_number")" || continue
+    if ! pr="$(timeout 10s gh api "repos/${GITHUB_REPOSITORY}/pulls/$pr_number")"; then
+      echo "Unable to read PR #${pr_number} for preview proof-retry retirement; keeping its row." >&2
+      retirement_failed=true
+      continue
+    fi
     jq -es --arg number "$pr_number" --arg repo "$GITHUB_REPOSITORY" '
       select(length == 1) | .[0]
       | (.number | tostring) == $number and .state == "closed" and .merged == true
       and .head.repo.full_name == $repo and .base.repo.full_name == $repo
     ' <<<"$pr" >/dev/null || continue
-    runtime="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)" || continue
+    if ! runtime="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)"; then
+      echo "Unable to read Namespace ${namespace} for preview proof-retry retirement; keeping its row." >&2
+      retirement_failed=true
+      continue
+    fi
     [[ -z "$runtime" ]] || continue
     if [[ "$phase" == SEND_STARTED ]] && ! "$verify_terminal" "$pr_number" "$old_row"; then
       echo "Keeping preview proof-retry send-start for merged PR #${pr_number}: terminal receiver evidence could not be verified." >&2
@@ -293,7 +301,11 @@ retire_merged_preview_retry_entries() {
     # Retirement needs an absence observation after the fresh holder and row
     # comparison for both reservation phases. A RESERVED row can be reclaimed
     # only while this exact canonical row remains unchanged under the holder CAS.
-    runtime="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)" || continue
+    if ! runtime="$(kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s)"; then
+      echo "Unable to reconfirm Namespace ${namespace} for preview proof-retry retirement; keeping its row." >&2
+      retirement_failed=true
+      continue
+    fi
     [[ -z "$runtime" ]] || continue
     if ! holder="$(write_preview_retry_entry "$holder" "$namespace" null)"; then
       echo "Unable to confirm retirement of the preview proof-retry row for merged PR #${pr_number}; continuing the bounded sweep." >&2

@@ -102,6 +102,12 @@ snapshot=$(holder 0 | jq -c --argjson bytes "$filler_bytes" --arg rec "$old_reco
 test "$(jq -r '[.data[] | utf8bytelength] | add' <<<"$snapshot")" = 1048575
 write_preview_retry_entry "$snapshot" "$ns" "$larger_record" > boundary
 test "$(wc -l <calls)" = 3
+jq -e --arg ns "$ns" --argjson record "$larger_record" '
+  (.data[$ns] | fromjson) == $record
+' boundary >/dev/null
+jq -se --arg ns "$ns" --argjson record "$larger_record" '
+  last[2] | .op == "add" and .path == ("/data/" + $ns) and (.value | fromjson) == $record
+' calls >/dev/null
 snapshot=$(holder 0 | jq -c --argjson bytes "$filler_bytes" --arg rec "$old_record" \
   '.data["pr-789"]=("a"*$bytes) | .data["pr-123"]=$rec | .binaryData={one:"YQ=="}')
 test "$(jq -r '([.data[] | utf8bytelength] | add) + 1' <<<"$snapshot")" = 1048576

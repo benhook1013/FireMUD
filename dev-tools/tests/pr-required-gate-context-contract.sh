@@ -547,6 +547,8 @@ def selector_equal(left, right):
     if type(left) is type(right):
         if isinstance(left, str):
             return left.casefold() == right.casefold()
+        if type(left) is int:
+            return float(left) == float(right)
         return left == right
     if type(left) not in (str, bool, int, float, type(None)) or \
             type(right) not in (str, bool, int, float, type(None)):
@@ -555,8 +557,8 @@ def selector_equal(left, right):
     def to_number(value):
         if value is None:
             return 0
-        if type(value) in (bool, int):
-            return int(value)
+        if type(value) in (bool, int, float):
+            return float(value)
         if type(value) is str:
             number = value.strip()
             if not number:
@@ -600,6 +602,8 @@ for expression, expected in (
     ("'Develop' == 'develop'", True),
     ("'Develop' != 'develop'", False),
     ("12 == '12'", True),
+    ("9007199254740993 != '9007199254740993'", False),
+    ("9007199254740993 == 9007199254740992", True),
     ("12 != ' 1.2e1 '", False),
     ("False == 0", True),
     ("None == 0", True),
@@ -1053,8 +1057,6 @@ for path in classifier_paths:
     }
 Path(sys.argv[2] + ".classifiers.json").write_text(json.dumps(classifier_definitions))
 producer_job = producer["jobs"]["pr-local-smoke"]
-if producer["jobs"]["image-meta"]["outputs"].get("canonical_play_transition") != "${{ steps.meta.outputs.canonical_play_transition }}":
-    raise SystemExit("Typed-refresh PLAY marker authority must come from verified image metadata")
 cancelled_inventory = re.search(
     r"const preExecutionCancelledJobNames = new Set\(\[([\s\S]*?)\]\);", script
 )
@@ -1093,7 +1095,7 @@ for clause in (
     "always()", "github.event_name == 'pull_request'", "github.repository == 'benhook1013/FireMUD'",
     "contains(github.event.pull_request.labels.*.name, 'canonical-play-transition')", "needs.image-meta.outputs.runtime_smoke_required == 'true'",
     "github.event_name == 'repository_dispatch'", "github.event.action == 'pr-runtime-base-refresh'",
-    "needs.image-meta.outputs.canonical_play_transition == 'true'",
+    "steps.verify-runtime-refresh-claim.outputs.canonical_play_transition == 'true'",
     "steps.runtime-smoke.outcome == 'failure'", "steps.runtime-cleanup.outcome == 'success'",
     "steps.runtime-smoke.outputs.known_play_failure == 'direct-backend-play-entitlement-unavailable-after-login'",
 ):
@@ -1126,7 +1128,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const exactJobInventoriesRead = [];
   const start = now;
   const movedBase = "f".repeat(40), movedMerge = "e".repeat(40);
-  const baseMoved = () => selectionCase === "cancelled-live-tuple-moves" && now - start >= 4 * 60 * 1000;
+  let movedDuringLookup = false;
+  const baseMoved = () => movedDuringLookup ||
+    (selectionCase === "cancelled-live-tuple-moves" && now - start >= 4 * 60 * 1000);
   const firstLiveComparisonMinute = {
     "cancelled-live-tuple-unavailable": 7,
     "cancelled-replacement-visible-on-first-comparison": 8,
@@ -1194,6 +1198,13 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       replacementSearchMinutes.push(elapsedMinutes);
       const replacement = {...cancelledSource(44), event: "repository_dispatch",
         status: "completed", conclusion: "success", created_at: "2026-09-01T00:08:00Z"};
+      if (selectionCase === "cancelled-base-moves-during-empty-lookup") {
+        const alreadyMoved = movedDuringLookup;
+        if (elapsedMinutes >= 5) movedDuringLookup = true;
+        const movedTitle = title.replace(`base-${base}`, `base-${movedBase}`).replace(`merge-${merge}`, `merge-${movedMerge}`);
+        yield {data: alreadyMoved ? [{...replacement, display_title: movedTitle}] : []};
+        return;
+      }
       yield {data: firstLiveComparisonMinute > 0 && elapsedMinutes >= 8 ? [replacement] : []};
       return;
     }
@@ -1203,6 +1214,13 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       event: "pull_request", head_sha: head, display_title: title, created_at: createdAt,
       pull_requests: [{number: 42, head: {sha: head}}], status, conclusion});
     const active = makeRun(42, "2026-09-01T00:00:00Z", complete ? "completed" : "in_progress", complete ? outcome : null);
+    if (selectionCase === "retarget-same-sha") {
+      active.pull_requests[0].base = {ref: "develop", sha: base};
+      const oldRef = makeRun(43, "2026-09-01T00:00:01Z", "completed", "failure");
+      oldRef.pull_requests[0].base = {ref: "main", sha: base};
+      yield {data: [oldRef, active]};
+      return;
+    }
     const cancelled = makeRun(43, "2026-09-01T00:00:00Z", "completed", "cancelled");
     if (selectionCase === "duplicate" || selectionCase === "cancelled-higher-id") {
       yield { data: selectionCase === "duplicate" ? [
@@ -1246,11 +1264,20 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const core = { info: () => {}, warning: () => {}, setFailed: message => failures.push(message) };
   const clock = { now: () => now, parse: Date.parse };
   const sleep = (callback, duration) => { now += duration; queueMicrotask(callback); };
-  await execute(github, context, core, clock, sleep);
+  const event = selectionCase === "retarget-same-sha"
+    ? {...context, payload: {...context.payload, changes: {base: {ref: {from: "main"}}}}}
+    : context;
+  await execute(github, event, core, clock, sleep);
   return { failures, minutes: (now - start) / 60000, runLookups, replacementSearchMinutes,
     latestRunsRead, exactJobInventoriesRead };
 }
 (async () => {
+  const retarget = await scenario("success", 0, "retarget-same-sha");
+  assert.deepEqual(retarget.failures, [], "native producer must match the new base ref even when its commit stayed fixed");
+  assert(retarget.latestRunsRead.includes(42) && !retarget.latestRunsRead.includes(43));
+  const midLookup = await scenario("cancelled", 0, "cancelled-base-moves-during-empty-lookup");
+  assert.deepEqual(midLookup.failures, [], "a base change during the final empty search gets its own bounded window");
+  assert(midLookup.latestRunsRead.includes(44));
   const success = await scenario("success", 30);
   assert.deepEqual(success.failures, [], "exact producer success after 25 minutes must be admitted");
   assert.equal(success.minutes, 30);
@@ -1361,7 +1388,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   let now = 1000, snapshots = 0, reads = 0, currentRunReads = 0, refreshInventoryReads = 0;
   const baseMovesDuringOrdering = kind === "pending-native-dual-base-moves-during-ordering";
   const liveFallback = kind.startsWith("trusted-current-base") || kind === "optional-final-acceptance-transient" ||
-    baseMovesDuringOrdering;
+    baseMovesDuringOrdering || kind === "direct-refresh-newer-fails";
   const h0 = kind.startsWith("optional-final-read-");
   const cancelledPrimary = kind === "optional-final-read-cancelled-primary";
   const missingCancellation = kind === "optional-final-read-cancellation-disappears";
@@ -1688,7 +1715,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
       yield {data: [source]};
       return;
     }
-    if (kind === "pending-native-refresh-newer-fails" && input.event === "repository_dispatch") {
+    if (["pending-native-refresh-newer-fails", "direct-refresh-newer-fails"].includes(kind) && input.event === "repository_dispatch") {
       refreshInventoryReads += 1;
       yield {data: refreshInventoryReads === 1 ? [source] : [{...dispatchPrimary, conclusion: "failure"}, source]};
       return;
@@ -1769,6 +1796,8 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     "read refresh ordering once for selection and once for the pending fallback fence");
   assert.deepEqual(cancelledWithPendingRefresh.fallbackReadOrder.slice(-4), [43, 43, 44, 42],
     "recheck the pending refresh after the native cancellation and before the selected attempt's final read");
+  const directRefresh = await scenario("direct-refresh-newer-fails", "repository_dispatch");
+  assert.match(directRefresh.failures[0], /Runtime images run 44 did not complete successfully/);
   const transientRefreshPull = await scenario("optional-final-read-pr-identity", "repository_dispatch");
   assert.equal(transientRefreshPull.failedFinalPullReads, 4, "bounded PR validation retry must finish before returning to native selection");
   assert(transientRefreshPull.info.some(line => line.includes("Found runtime-images run 43 with status=completed")));
@@ -1872,8 +1901,8 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   assert(finalCurrentBaseRetry.warnings.some(line => line.includes("Selected successful attempt is unavailable after final ordering")),
     "inject after the live identity read for the current-base acceptance lookup: " +
       JSON.stringify(finalCurrentBaseRetry.warnings));
-  assert.equal(finalCurrentBaseRetry.primaryInventoryReads, 3,
-    "select the older proof, recheck pending ordering, then reselect the pending exact producer");
+  assert.equal(finalCurrentBaseRetry.primaryInventoryReads, 4,
+    "select the older proof, recheck pending ordering, then reselect and recheck the now-direct refresh");
   assert(finalCurrentBaseRetry.info.some(line => line.includes("Found runtime-images run 44 with status=completed")));
   assert.deepEqual(finalCurrentBaseRetry.failures, [],
     "the pending exact producer may pass after the final transient read recovers");
@@ -4964,7 +4993,7 @@ const markerValues = {
   "github.event_name": "pull_request", "github.repository": repositoryName,
   "github.event.action": "pr-runtime-base-refresh",
   "github.event.pull_request.labels.*.name": ["canonical-play-transition"],
-  "needs.image-meta.outputs.canonical_play_transition": "false",
+  "steps.verify-runtime-refresh-claim.outputs.canonical_play_transition": "false",
   "needs.image-meta.outputs.runtime_smoke_required": "true",
   "steps.runtime-smoke.outcome": "failure", "steps.runtime-smoke.outputs.known_play_failure": "direct-backend-play-entitlement-unavailable-after-login",
   "steps.runtime-cleanup.outcome": "success",
@@ -5035,11 +5064,11 @@ function markerAccepted(overrides = {}) {
   }
   assert.equal(markerAccepted(), true);
   const refreshMarker = {"github.event_name": "repository_dispatch",
-    "github.event.pull_request.labels.*.name": [], "needs.image-meta.outputs.canonical_play_transition": "true"};
+    "github.event.pull_request.labels.*.name": [], "steps.verify-runtime-refresh-claim.outputs.canonical_play_transition": "true"};
   assert.equal(markerAccepted(refreshMarker), true);
   for (const overrides of [
-    {"github.event.action": "other"}, {"needs.image-meta.outputs.canonical_play_transition": "false"},
-    {"needs.image-meta.outputs.canonical_play_transition": ""}, {"steps.runtime-cleanup.outcome": "failure"},
+    {"github.event.action": "other"}, {"steps.verify-runtime-refresh-claim.outputs.canonical_play_transition": "false"},
+    {"steps.verify-runtime-refresh-claim.outputs.canonical_play_transition": ""}, {"steps.runtime-cleanup.outcome": "failure"},
     {"steps.runtime-smoke.outputs.known_play_failure": ""}, {"steps.runtime-smoke.outcome": "success"},
     {"needs.image-meta.outputs.runtime_smoke_required": "false"}, {"github.repository": "attacker/FireMUD"},
   ]) assert.equal(markerAccepted({...refreshMarker, ...overrides}), false);

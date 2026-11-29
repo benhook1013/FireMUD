@@ -89,6 +89,17 @@ jobs:
               core.info('No successful Preview Plan for the exact source attempt; no dispatch.');
               return;
             }
+            // GitHub can carry a successful job forward on a failed-job rerun.
+            if (attempt > 1) {
+              const [start, jobStart, jobEnd, end] =
+                [run.run_started_at, plan.started_at, plan.completed_at, run.updated_at].map(Date.parse);
+              const earliest = jobStart % 1000 === 0 ? Math.floor(start / 1000) * 1000 : start;
+              if (![start, jobStart, jobEnd, end].every(Number.isFinite) ||
+                  !(earliest <= jobStart && jobStart <= jobEnd && jobEnd <= end)) {
+                core.info('Preview Plan did not execute in this attempt. Use Re-run all jobs so a fresh plan proves this render.');
+                return;
+              }
+            }
             const recordedTuple = kind => {
               const prefix = `Preview ${kind} tuple `;
               const steps = plan.steps.filter(step => typeof step?.name === 'string' && step.name.startsWith(prefix));

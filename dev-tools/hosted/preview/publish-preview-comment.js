@@ -296,7 +296,8 @@ async function publishPreviewComment({
   const verifyPublicationSourceAttempt = async () => {
     let currentAttemptVerified = false;
     try {
-      currentAttemptVerified = await verifyCurrentSourceAttempt(github, context);
+      currentAttemptVerified = await readLiveFence(core, "source attempt lookup",
+        () => verifyCurrentSourceAttempt(github, context));
     } catch {
       core.info(`Unable to verify the current source attempt for ${staleDescription} on PR #${prNumber}.`);
       return false;

@@ -628,7 +628,7 @@ jobs:
             }
 
             // Current producer definition; the contract test reports fingerprint upkeep.
-            const canonicalRuntimeWorkflowSha256 = "e964feba92c31ad146cd98c0f3effb6c4ca4b0aa101ec4594b683fce9299c258";
+            const canonicalRuntimeWorkflowSha256 = "c3117366b4217c9203e8c3c5e167f227c329de1529e37e21915a65353eda3f23";
             // The previous archive format does not change this definition's independently valid smoke proof.
             const canonicalMergeOnlyArtifactRuntimeWorkflowSha256 = "004af984d2aa7ab023758cbc38c6c20f92976b8f07040c9a4965bda6616d5dd5";
             const outgoingTrustedRefreshRuntimeWorkflowSha256 = new Set([
@@ -643,7 +643,7 @@ jobs:
             const canonicalLegacyRuntimeWorkflowSha256 = "db0acb4e51630b729eb92362ea3e748f3f96b06d8ef5ca466a718ded67725804";
             // Include held-admission proof, authenticated cleanup, and their executed inputs.
             const canonicalPlayClassifierSha256 = {
-              "dev-tools/verify-smoke-images.sh": "ce7a611e03e971a2b2f1b4097a3027758c626074e0b54a4a3ef3671b48666cc3",
+              "dev-tools/verify-smoke-images.sh": "99e8fb43ba43596d8ac298fbfd35533383d462dcddc83b0affafffe8c434e8cc",
               "dev-tools/smoke/smoke_common.py": "a1e36948b500ac796295560cb8c22321ebe47eab78be9e1f4d58837053547534",
               "services/game-session-service/websocket-login-look-smoke.sh": "0a6fbc66f7bf16aaf065bf1228d5190be340ce25543112e39482b9325ad9a90b",
               "dev-tools/smoke/demo-smoke-defaults.sh": "8c9aae1abf005b47af3f313e0d635a666c74776733bcf5278a2e11ac9c8a18fb",
@@ -1089,11 +1089,16 @@ jobs:
                       }
                       if (sourceEvent === "pull_request") {
                         const pullRequests = run.pull_requests ?? [];
+                        const isBaseRetarget = context.payload.changes?.base?.ref != null;
+                        // Equal base commits can belong to different branches.
+                        // A retarget requires positive native ref attribution.
                         if (
-                          pullRequests.length > 0 &&
+                          (pullRequests.length > 0 || isBaseRetarget) &&
                           !pullRequests.some((pullRequest) =>
                             String(pullRequest.number) === prNumber &&
-                            pullRequest.head?.sha === identity.headSha
+                            pullRequest.head?.sha === identity.headSha &&
+                            (pullRequest.base?.ref === identity.baseRef ||
+                              (!isBaseRetarget && pullRequest.base?.ref == null))
                           )
                         ) {
                           continue;
@@ -1355,8 +1360,17 @@ jobs:
                 );
                 if (!replacement) {
                   if (replacementIdentity && Date.now() - cancelledWait.observedAt >= cancelledReplacementTimeoutMs) {
-                    if (await isCurrentPullRequestObsolete("Stopping obsolete cancelled-run smoke gate for")) {
-                      return;
+                    const finalReplacementIdentity = await resolveCurrentIdentity(
+                      "Rechecking the PR before timing out the cancelled replacement", true
+                    );
+                    if (finalReplacementIdentity?.obsolete) return;
+                    if (!finalReplacementIdentity || identityKey(finalReplacementIdentity) !== cancelledWait.identity) {
+                      if (finalReplacementIdentity) {
+                        cancelledWait.identity = identityKey(finalReplacementIdentity);
+                        cancelledWait.observedAt = Date.now();
+                      }
+                      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                      continue;
                     }
                     core.setFailed(
                       `Cancelled runtime-images run ${matching.id} has no exact repository_dispatch replacement ` +
@@ -1446,7 +1460,7 @@ jobs:
                       return "retry";
                     }
                   }
-                  if (matching.event === "repository_dispatch" && (cancelledNative || selection.pendingPrimary?.event === "pull_request") &&
+                  if (matching.event === "repository_dispatch" &&
                       !pendingOrder.some(run => run.event === "repository_dispatch")) {
                     const ordered = await findMatchingRuntimeImagesRun("repository_dispatch", selectedDisplayTitle,
                       selectedIdentity, {allowCompletedFallback: false, fallbackFence: matching});
@@ -1839,8 +1853,7 @@ jobs:
                   }
                 }
                 const pendingTypedRefresh = pendingOrderingFences.some(run => run.event === "repository_dispatch");
-                if ((selection.pendingPrimary?.event === "pull_request" || cancelledNative) && !pendingTypedRefresh &&
-                    matching.event === "repository_dispatch") {
+                if (matching.event === "repository_dispatch" && !pendingTypedRefresh) {
                   // The selected refresh may have been the newest visible one
                   // when checked. A later refresh can fail during proof reads.
                   let freshRefresh;

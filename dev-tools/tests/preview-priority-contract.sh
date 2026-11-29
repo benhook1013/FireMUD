@@ -751,6 +751,7 @@ if [[ "$1" == api && "$resource" == 'repos/example/FireMUD/actions/workflows/357
     exit 1
   fi
   printf '%s\n' "$*" >> "$FAKE_RECENT_HANDOFF_LOOKUP_LOG"
+  [[ "${FAKE_RECENT_TRUSTED_CONSUMER_READ_FAIL:-false}" != true ]] || exit 1
   if [[ -v FAKE_RECENT_TRUSTED_CONSUMER_RUNS_JSON ]]; then
     printf '%s' "$FAKE_RECENT_TRUSTED_CONSUMER_RUNS_JSON"
   else
@@ -929,7 +930,8 @@ case "$resource" in
       jq -cn \
         --arg sha "${FAKE_PRUNE_BASE_REF_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}" \
         --arg ref "refs/heads/${resource#*/git/ref/heads/}" \
-        '{ref:$ref,object:{sha:$sha}}'
+        --arg ref_override "${FAKE_RETURNED_BASE_REF_JSON:-}" \
+        '{ref:(if $ref_override == "" then $ref else ($ref_override | fromjson) end),object:{sha:$sha}}'
     fi
     ;;
   */pulls/900/files\?per_page=100)
@@ -1626,6 +1628,15 @@ run_proof_retry_contract() (
   holder_before="$(<"$FAKE_RETRY_HOLDER")"
   FAKE_PR_901_HEAD_AFTER_HOLDER_READ="$(printf '%040d' 8)" fixture_reconcile >"$case_output" 2>&1
   grep -Fq 'preview comparison could not be reconfirmed before charging a proof retry' "$case_output"
+  test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
+  test ! -e "$FAKE_DISPATCH_LOG"
+
+  reset_case
+  seed_staged_holder RESERVED
+  holder_before="$(<"$FAKE_RETRY_HOLDER")"
+  FAKE_PR_901_HEAD_AFTER_HOLDER_READ="$(printf '%040d' 8)" fixture_reconcile >"$case_output" 2>&1
+  grep -Fq 'preview comparison could not be reconfirmed before resuming its reserved proof retry' "$case_output"
   test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
   test ! -e "$FAKE_RETRY_PATCH_LOG"
   test ! -e "$FAKE_DISPATCH_LOG"
@@ -2621,13 +2632,22 @@ run_retry_retirement_cursor_contract() (
     esac
   }
 
-  retire_merged_preview_retry_entries
+  if retire_merged_preview_retry_entries >"$TEMP_DIR/retire-incomplete.log" 2>&1; then
+    echo 'Retirement reported success despite an unavailable PR read' >&2
+    exit 1
+  fi
+  grep -Fq 'Unable to read PR #101 for preview proof-retry retirement' "$TEMP_DIR/retire-incomplete.log"
   [[ "$(wc -l <"$audit")" == 12 && "$(tail -1 "$audit")" == 112 ]]
   false_repo=true  # exercise lost cursor-patch response with exact readback
   retire_merged_preview_retry_entries
   [[ "$(wc -l <"$audit")" == 24 && "$(tail -1 "$audit")" == 124 ]]
   false_repo=false
-  retire_merged_preview_retry_entries
+  if retire_merged_preview_retry_entries >"$TEMP_DIR/retire-partial-progress.log" 2>&1; then
+    echo 'Retirement reported success after partial progress and an unavailable PR read' >&2
+    exit 1
+  fi
+  grep -Fq 'Retired the proof-retry record for merged PR #130' "$TEMP_DIR/retire-partial-progress.log"
+  grep -Fq 'Unable to read PR #101 for preview proof-retry retirement' "$TEMP_DIR/retire-partial-progress.log"
   [[ "$(wc -l <"$audit")" == 36 && "$(tail -1 "$audit")" == 106 ]]
   jq -e '
     .metadata.annotations.untouched=="must remain"
@@ -2720,6 +2740,9 @@ run_reserved_retry_retirement_contract() (
         ;;
       get\ namespace\ pr-*\ --ignore-not-found\ -o\ json\ --request-timeout=10s)
         printf '%s\n' "$3" >>"$namespace_log"
+        case "$mode:$(wc -l <"$namespace_log")" in
+          initial-namespace-error:1|final-namespace-error:2) return 1 ;;
+        esac
         ;;
       '-n firemud-system patch configmap firemud-preview-proof-retries --type=json --patch '*)
         local patch="${8}"
@@ -2750,6 +2773,17 @@ run_reserved_retry_retirement_contract() (
     .[0][0]=={op:"test",path:"/metadata/uid",value:"c23-holder"}
     and .[0][1]=={op:"test",path:"/metadata/resourceVersion",value:"1"}
     and .[0][2]=={op:"remove",path:"/data/pr-131"}' "$patch_log" >/dev/null
+
+  for mode in initial-namespace-error final-namespace-error; do
+    seed_row pr-131 RESERVED
+    if retire_merged_preview_retry_entries >"$TEMP_DIR/retire-namespace-error.log" 2>&1; then
+      echo 'Retirement reported success despite an unavailable Namespace read' >&2
+      exit 1
+    fi
+    grep -Eq 'Unable to (read|reconfirm) Namespace pr-131 for preview proof-retry retirement' "$TEMP_DIR/retire-namespace-error.log"
+    test ! -s "$patch_log"
+    jq -e '.data | has("pr-131")' "$holder_file" >/dev/null
+  done
 
   seed_row pr-135 RESERVED
   mode=lost-response
@@ -2815,9 +2849,11 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
   for mergeable_state in clean draft conflict; do
     : >"$TEMP_DIR/render.output"
     status=0
+    planned_base="$previous_base"
+    if [[ "$mergeable_state" == conflict ]]; then planned_base="$FAKE_TARGET_BASE_SHA"; fi
     FAKE_TARGET_HEAD="$current_head" FAKE_TARGET_BASE_SHA="$previous_base" \
       FAKE_TARGET_MERGEABILITY_SEQUENCE="$mergeable_state" \
-      PR_NUMBER=900 BASE_SHA="$previous_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$previous_merge" \
+      PR_NUMBER=900 BASE_SHA="$planned_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$previous_merge" \
       PROOF_RETRY_NONCE=01234567-0123-4123-8123-0123456789ab GITHUB_OUTPUT="$TEMP_DIR/render.output" \
       bash "$render_step" >"$TEMP_DIR/render.log" 2>&1 || status=$?
     if [[ "$mergeable_state" == conflict ]]; then
@@ -2830,7 +2866,7 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
     fi
   done
 
-  for checkout_case in changed-comparison unchanged-conflict unavailable-comparison closed closed-wrong-number closed-malformed-number closed-unavailable; do
+  for checkout_case in changed-comparison unchanged-conflict unavailable-comparison closed closed-wrong-number closed-malformed-number closed-unavailable retargeted unchanged-ref retargeted-wrong-ref retargeted-malformed-ref; do
     reset_case
     : >"$TEMP_DIR/render.output"
     status=0
@@ -2840,6 +2876,8 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
     pr_state=open
     pr_number_json=900
     base_ref_status=''
+    live_base_ref=develop
+    returned_base_ref_json=''
     merge_sha_json='"cccccccccccccccccccccccccccccccccccccccc"'
     if [[ "$checkout_case" == closed* ]]; then
       pr_state=closed
@@ -2854,21 +2892,59 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
       unavailable-comparison|closed-unavailable) query_fail=true ;;
       closed-wrong-number) pr_number_json=901 ;;
       closed-malformed-number) pr_number_json='"900"' ;;
+      retargeted*|unchanged-ref)
+        planned_base="$FAKE_TARGET_BASE_SHA"
+        planned_merge="$current_merge"
+        merge_sha_json=null
+        if [[ "$checkout_case" != unchanged-ref ]]; then live_base_ref=main; fi
+        case "$checkout_case" in
+          retargeted-wrong-ref) returned_base_ref_json='"refs/heads/develop"' ;;
+          retargeted-malformed-ref) returned_base_ref_json=7 ;;
+        esac
+        ;;
     esac
     CHECKOUT_OUTCOME=failure FAKE_TARGET_HEAD="$current_head" FAKE_TARGET_STATE="$pr_state" \
       FAKE_TARGET_PR_NUMBER_JSON="$pr_number_json" FAKE_TARGET_MERGE_SHA_JSON="$merge_sha_json" \
       FAKE_PRUNE_BASE_REF_STATUS="$base_ref_status" FAKE_TARGET_RAW_QUERY_FAIL="$query_fail" FAKE_TARGET_MERGEABILITY_SEQUENCE=conflict \
-      PR_NUMBER=900 BASE_SHA="$planned_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$planned_merge" \
+      FAKE_TARGET_BASE_REF="$live_base_ref" FAKE_RETURNED_BASE_REF_JSON="$returned_base_ref_json" \
+      PR_NUMBER=900 BASE_SHA="$planned_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$planned_merge" PLANNED_BASE_REF=develop \
       PROOF_RETRY_NONCE=01234567-0123-4123-8123-0123456789ab GITHUB_OUTPUT="$TEMP_DIR/render.output" \
       bash "$render_step" >"$TEMP_DIR/render.log" 2>&1 || status=$?
-    if [[ "$checkout_case" == changed-comparison || "$checkout_case" == closed ]]; then
+    if [[ "$checkout_case" == changed-comparison || "$checkout_case" == closed || "$checkout_case" == retargeted ]]; then
       if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/render.log" >&2; exit 1; fi
       test "$(<"$TEMP_DIR/render.output")" = 'no_handoff=true'
       if [[ "$checkout_case" == closed ]]; then
         grep -Fq "The retry's exact PR is closed" "$TEMP_DIR/render.log"
       else
-        grep -Fq 'planned head or base is obsolete after checkout failed' "$TEMP_DIR/render.log"
+        grep -Fq "The retry's planned head or base is obsolete" "$TEMP_DIR/render.log"
       fi
+    else
+      test "$status" -eq 1
+      test ! -s "$TEMP_DIR/render.output"
+    fi
+  done
+
+  for checkout_case in moved-base same-comparison wrong-ref opaque-read; do
+    reset_case
+    : >"$TEMP_DIR/render.output"
+    status=0
+    planned_base="$previous_base"
+    ref_override=''
+    query_fail=false
+    case "$checkout_case" in
+      same-comparison) planned_base="$FAKE_TARGET_BASE_SHA" ;;
+      wrong-ref) ref_override='"refs/heads/main"' ;;
+      opaque-read) query_fail=true ;;
+    esac
+    CHECKOUT_OUTCOME=success FAKE_TARGET_HEAD="$current_head" FAKE_TARGET_MERGE_SHA_JSON=null \
+      FAKE_RETURNED_BASE_REF_JSON="$ref_override" FAKE_TARGET_RAW_QUERY_FAIL="$query_fail" \
+      PR_NUMBER=900 BASE_SHA="$planned_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$previous_merge" PLANNED_BASE_REF=develop \
+      PROOF_RETRY_NONCE=01234567-0123-4123-8123-0123456789ab GITHUB_OUTPUT="$TEMP_DIR/render.output" \
+      bash "$render_step" >"$TEMP_DIR/render.log" 2>&1 || status=$?
+    if [[ "$checkout_case" == moved-base ]]; then
+      if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/render.log" >&2; exit 1; fi
+      test "$(<"$TEMP_DIR/render.output")" = 'no_handoff=true'
+      grep -Fq "The retry's planned head or base is obsolete" "$TEMP_DIR/render.log"
     else
       test "$status" -eq 1
       test ! -s "$TEMP_DIR/render.output"
@@ -4746,25 +4822,37 @@ for native_completed_case in head merge; do
 done
 unset FAKE_RECENT_PREVIEW_MERGE_RUNS_JSON
 
-reset_case
-recent_source_updated_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-make_recent_dispatch_source_evidence "$recent_source_updated_at" render
-reconciler_recent_dispatch_handoff_output="$TEMP_DIR/reconciler-recent-dispatch-handoff.out"
-(
-  cd "$ROOT_DIR"
-  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
-    FAKE_PR_901_HEAD=head-901 \
-    FAKE_PR_901_REQUESTED_HEAD=head-901 \
-    FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[]}]' \
-    PREVIEW_MAX_ACTIVE=2 \
-    bash "$RECONCILER_RUN"
-) > "$reconciler_recent_dispatch_handoff_output"
-grep -Fqx \
-  'Deferring proof retry for PR #901: exact successful preview source run 5255 is within the 600-second trusted-consumer handoff window.' \
-  "$reconciler_recent_dispatch_handoff_output"
-test ! -e "$FAKE_ANNOTATE_LOG"
-test ! -e "$FAKE_DISPATCH_LOG"
+for consumer_inventory_case in empty unavailable; do
+  reset_case
+  recent_source_updated_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  make_recent_dispatch_source_evidence "$recent_source_updated_at" render
+  reconciler_recent_dispatch_handoff_output="$TEMP_DIR/reconciler-recent-dispatch-handoff-$consumer_inventory_case.out"
+  status=0
+  (
+    cd "$ROOT_DIR"
+    FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+      FAKE_PR_901_HEAD=head-901 \
+      FAKE_PR_901_REQUESTED_HEAD=head-901 \
+      FAKE_PR_901_PROOF_COMPLETE=false \
+      FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[]}]' \
+      FAKE_RECENT_TRUSTED_CONSUMER_READ_FAIL="$([[ "$consumer_inventory_case" == unavailable ]] && echo true || echo false)" \
+      PREVIEW_MAX_ACTIVE=2 \
+      bash "$RECONCILER_RUN"
+  ) > "$reconciler_recent_dispatch_handoff_output" 2>&1 || status=$?
+  if [[ "$consumer_inventory_case" == unavailable ]]; then
+    test "$status" -ne 0
+    grep -Fq 'Unable to recheck trusted consumers after recent source completion' "$reconciler_recent_dispatch_handoff_output"
+    grep -Fq 'preview handoff inventory read failed' "$reconciler_recent_dispatch_handoff_output"
+  else
+    test "$status" -eq 0
+    grep -Fqx \
+      'Deferring proof retry for PR #901: exact successful preview source run 5255 is within the 600-second trusted-consumer handoff window.' \
+      "$reconciler_recent_dispatch_handoff_output"
+  fi
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
+  test ! -e "$FAKE_ANNOTATE_LOG"
+  test ! -e "$FAKE_DISPATCH_LOG"
+done
 
 # A completed manual dispatch keeps its unknown tuple in the run title. Defer
 # only when its trusted Plan tuple and artifact upload prove this exact tuple.
@@ -4857,7 +4945,7 @@ for partition in complete broken; do
     grep -Fq 'exact successful preview source run 5255 is within the 600-second trusted-consumer handoff window' "$partition_output"
   else
     [[ "$partition_status" != 0 ]]
-    grep -Fq 'completed preview-source inventory read failed' "$partition_output"
+    grep -Fq 'preview handoff inventory read failed' "$partition_output"
   fi
   test ! -e "$FAKE_ANNOTATE_LOG"
   test ! -e "$FAKE_DISPATCH_LOG"
@@ -4919,7 +5007,7 @@ if (
   echo "incomplete handoff inventory made the reconcile job successful" >&2
   exit 1
 fi
-grep -Fq 'completed preview-source inventory read failed.' "$reconciler_inventory_failed_output"
+grep -Fq 'preview handoff inventory read failed.' "$reconciler_inventory_failed_output"
 test ! -e "$FAKE_ANNOTATE_LOG"
 test ! -e "$FAKE_DISPATCH_LOG"
 

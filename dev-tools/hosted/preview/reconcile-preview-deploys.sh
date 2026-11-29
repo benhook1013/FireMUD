@@ -397,6 +397,11 @@ prepare_preview_dispatch() {
         dispatch_outcome_failed=true
       return 2
     fi
+    if ! current_preview_dispatch_priority \
+      "$pr_number" "$base_sha" "$head_sha" "$merge_sha" "$image_tag" "$pr_base_ref" >/dev/null; then
+      echo "Skipping PR #${pr_number}: preview comparison could not be reconfirmed before resuming its reserved proof retry."
+      return 2
+    fi
     start_reserved_proof_retry "$holder" "$namespace" "$pr_number"
     return $?
   elif [[ "$phase" == SEND_STARTED ]]; then
@@ -1324,7 +1329,7 @@ evaluate_recent_source_handoff() {
       -f event=workflow_run -f per_page=100 \
       -f "created=>=${consumer_created_after}")"; then
       echo "Unable to recheck trusted consumers after recent source completion; retry budget unchanged." >&2
-      return 2
+      return 4
     fi
     if ! jq -e --argjson workflow_id "$consumer_workflow_id" 'type == "object"
       and (.total_count | type == "number" and . >= 0 and . == floor)
@@ -1790,7 +1795,7 @@ dispatch_candidates() {
       continue
       ;;
     4)
-      echo "Skipping proof retry for PR #${pr_number}: completed preview-source inventory read failed." >&2
+      echo "Skipping proof retry for PR #${pr_number}: preview handoff inventory read failed." >&2
       dispatch_outcome_failed=true
       continue
       ;;

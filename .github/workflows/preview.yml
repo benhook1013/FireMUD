@@ -640,6 +640,7 @@ jobs:
           IMAGE_TAG: ${{ needs.preview-plan.outputs.image_tag }}
           BASE_SHA: ${{ needs.preview-plan.outputs.base_sha }}
           HEAD_SHA: ${{ needs.preview-plan.outputs.head_sha }}
+          PLANNED_BASE_REF: ${{ needs.preview-plan.outputs.base_ref }}
           PLANNED_MERGE_SHA: ${{ needs.preview-plan.outputs.merge_sha }}
           CHECKOUT_OUTCOME: ${{ steps.checkout-preview-merge.outcome }}
           PROOF_RETRY_NAMESPACE_UID: ${{ needs.preview-plan.outputs.proof_retry_namespace_uid }}
@@ -681,12 +682,12 @@ jobs:
               current_base_json="$(GH_TOKEN="$retry_read_token" timeout 20s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${current_base_ref}")" || exit 1
               current_base="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_base_json")" || exit 1
               current_head="$(jq -er '.head.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_pr")" || exit 1
-              if [[ "${CHECKOUT_OUTCOME:-success}" == failure ]] &&
-                { [[ "${current_base,,}" != "$BASE_SHA" ]] || [[ "${current_head,,}" != "$HEAD_SHA" ]]; } &&
+              if { [[ "${current_base,,}" != "$BASE_SHA" || "${current_head,,}" != "$HEAD_SHA" ]] ||
+                  [[ "${PLANNED_BASE_REF:-}" =~ ^[A-Za-z0-9._/-]+$ && "$current_base_ref" != "$PLANNED_BASE_REF" ]]; } &&
                 jq -e '.state == "open"' <<<"$current_pr" >/dev/null &&
                 jq -es --arg ref "refs/heads/$current_base_ref" 'length == 1 and .[0].ref == $ref' \
                   <<<"$current_base_json" >/dev/null; then
-                echo "The retry's planned head or base is obsolete after checkout failed; no artifact was created."
+                echo "The retry's planned head or base is obsolete; no artifact was created."
                 echo 'no_handoff=true' >> "$GITHUB_OUTPUT"
                 exit 0
               fi

@@ -2341,7 +2341,7 @@ assert apply_run.count(revalidate_target) == 1, apply_run.count(revalidate_targe
 source_binding_helper = (
     "bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh"
 )
-assert trusted_source.count(source_binding_helper) == 13
+assert trusted_source.count(source_binding_helper) == 12
 assert create_step["run"].index(source_binding_helper) < create_step["run"].index("kubectl create namespace")
 assert '"before recreating the preview namespace" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in create_step["run"]
 assert trusted_source.count('pull_request_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"') == 1
@@ -2362,14 +2362,10 @@ dry_run_position = apply_run.index(dry_run)
 final_eligible_binding = apply_run.index(source_binding_helper + " --deploy-eligibility")
 actual_apply_position = apply_run.index(actual_apply)
 first_source_binding = apply_run.index(source_binding_helper)
-second_source_binding = apply_run.index(
-    source_binding_helper, first_source_binding + 1
-)
 assert (
     validation_position
     < first_source_binding
     < dry_run_position
-    < second_source_binding
     < final_eligible_binding
     < apply_run.index('"immediately before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"')
     < actual_apply_position
@@ -2390,8 +2386,7 @@ actual_apply_line = next(index for index, line in enumerate(apply_lines) if actu
 assert apply_lines[dry_run_line - 2] == revalidate_target + " \\"
 assert apply_lines[dry_run_line - 1] == '"$PR_NUMBER" "$EXPECTED_HEAD_SHA"'
 assert actual_apply_line == dry_run_line + 1
-assert apply_run.count(source_binding_helper) == 3
-assert '"before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in apply_run
+assert apply_run.count(source_binding_helper) == 2
 assert apply_run.splitlines()[-2].strip() == (
     '"immediately before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"'
 )
@@ -4038,6 +4033,7 @@ for preview_retry_case in obsolete matching unreadable; do
     matching)
       test "$retry_status" -eq 0
       grep -Fxq "proof_retry_nonce=$preview_plan_retry_nonce" "$preview_retry_output"
+      grep -Fxq 'proof_retry_namespace_uid=uid-pr-901' "$preview_retry_output"
       grep -Fxq 'action=deploy' "$preview_retry_output"
       test -z "$(sed -n '/^obsolete_retry_nonce=/p' "$preview_retry_output")"
       ;;
@@ -5667,8 +5663,7 @@ if [[ "$1" == api && "$2" == repos/example/FireMUD/actions/runs/77 ]]; then
     attempt="$(<"$TEST_SOURCE_ATTEMPT_FILE")"
   fi
   printf 'source-attempt-%s\n' "$attempt" >>"${TEST_APPLY_LOG:?}"
-  if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-post-dry-run-attempt && $(<"${TEST_GH_COUNT:?}") == 3 ]] ||
-    [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-attempt && $(<"${TEST_GH_COUNT:?}") == 5 ]]; then
+  if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-attempt && $(<"${TEST_GH_COUNT:?}") == 3 ]]; then
     : >"${TEST_BASE_ADVANCED_MARKER:?}"
   fi
   jq -nc --argjson attempt "$attempt" \
@@ -5708,8 +5703,7 @@ count=$((count + 1))
 printf '%s\n' "$count" >"$TEST_GH_COUNT"
 printf 'gh-%s\n' "$count" >>"${TEST_APPLY_LOG:?}"
 if [[ "${TEST_APPLY_SCENARIO:?}" == source-reran-before-apply && $count -ge 3 ]] ||
-  [[ "$TEST_APPLY_SCENARIO" == source-reran-during-source-comparison && $count -ge 4 ]] ||
-  [[ "$TEST_APPLY_SCENARIO" == source-reran-during-final-eligibility && $count -ge 5 ]]; then
+  [[ "$TEST_APPLY_SCENARIO" == source-reran-during-final-eligibility && $count -eq 4 ]]; then
   printf '2\n' >"${TEST_SOURCE_ATTEMPT_FILE:?}"
 fi
 
@@ -5721,11 +5715,11 @@ repository_name=example/FireMUD
 base_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
 merge_sha="${TEST_EXPECTED_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}"
 case "${TEST_APPLY_SCENARIO:?}" in
-  success|source-reran|source-reran-before-apply|source-reran-during-source-comparison|source-reran-during-final-eligibility|base-advanced-during-final-comparison|base-advanced-during-post-dry-run-attempt|base-advanced-during-final-attempt)
+  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison|base-advanced-during-final-attempt)
     ;;
-  stacked-eligible|stacked-label-removed)
+  stacked-eligible|stacked-label-removed|source-reran-during-final-eligibility)
     base_ref=feature/preview
-    if [[ "$TEST_APPLY_SCENARIO" == stacked-eligible ]] || (( count < 6 )); then
+    if [[ "$TEST_APPLY_SCENARIO" != stacked-label-removed ]] || (( count < 4 )); then
       labels='[{"name":"preview:priority"}]'
     fi
     ;;
@@ -5765,6 +5759,17 @@ jq -nc \
   --arg merge "$merge_sha" \
   '{state:$state,head:{sha:$head,repo:{full_name:$repository}},base:{ref:$base_ref,sha:$base,repo:{full_name:"example/FireMUD"}},merge_commit_sha:$merge,mergeable:true,mergeable_state:"clean",user:{login:"trusted-user"},labels:$labels}'
 SH
+cat >"$apply_stub_dir/python3" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${TEST_APPLY_SCENARIO:-}" == source-reran-during-final-eligibility &&
+  "${1##*/}" == preview-eligibility.py && $(<"${TEST_GH_COUNT:?}") == 4 ]]; then
+  "${TEST_APPLY_PYTHON3:?}" "$@"
+  printf '%s\n' final-eligibility-passed >>"${TEST_APPLY_LOG:?}"
+else
+  exec "${TEST_APPLY_PYTHON3:?}" "$@"
+fi
+SH
 cat >"$apply_stub_dir/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -5786,20 +5791,27 @@ if [[ "$1" == apply && "$2" == --server-side ]]; then
   exit 0
 fi
 if [[ "$1" == annotate ]]; then
-  [[ $# -eq 8 ]]
+  [[ $# -eq 13 ]]
   [[ "$2" == namespace && "$3" == pr-42 ]]
   [[ "$4" == "firemud.dev/last-preview-base-sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ]]
   [[ "$5" == "firemud.dev/last-preview-head-sha=${TEST_EXPECTED_HEAD:?}" ]]
   [[ "$6" == "firemud.dev/last-preview-merge-sha=cccccccccccccccccccccccccccccccccccccccc" ]]
   [[ "$7" == "firemud.dev/last-preview-image-tag=pr-merge-cccccccccccccccccccccccccccccccccccccccc" ]]
-  [[ "$8" == --overwrite ]]
+  [[ "${8}" == "firemud.dev/proof-preview-base-sha-" ]]
+  [[ "${9}" == "firemud.dev/proof-preview-head-sha-" ]]
+  [[ "${10}" == "firemud.dev/proof-preview-merge-sha-" ]]
+  [[ "${11}" == "firemud.dev/proof-preview-image-tag-" ]]
+  [[ "${12}" == "firemud.dev/proof-preview-namespace-uid-" ]]
+  [[ "${13}" == --overwrite ]]
   printf 'deployed-tuple\n' >>"${TEST_APPLY_LOG:?}"
   exit 0
 fi
 printf 'unexpected fake kubectl invocation: %s\n' "$*" >&2
 exit 2
 SH
-chmod +x "$apply_stub_dir/gh" "$apply_stub_dir/kubectl"
+chmod +x "$apply_stub_dir/gh" "$apply_stub_dir/kubectl" "$apply_stub_dir/python3"
+TEST_APPLY_PYTHON3="$(command -v python3)"
+export TEST_APPLY_PYTHON3
 
 run_apply_fixture() {
   local scenario="$1"
@@ -5894,27 +5906,21 @@ run_apply_fixture source-reran \
 run_apply_fixture base-advanced-during-final-comparison \
   "gh-1 gh-2 dry-run gh-3" \
   "Preview source binding changed"
-run_apply_fixture base-advanced-during-post-dry-run-attempt \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4" \
-  "Preview source binding changed"
 run_apply_fixture source-reran-before-apply \
   "gh-1 gh-2 dry-run gh-3 source-attempt-2" \
   "Preview source attempt changed"
-run_apply_fixture source-reran-during-source-comparison \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-2" \
-  "Preview source attempt changed"
 run_apply_fixture source-reran-during-final-eligibility \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 gh-5 source-attempt-2" \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 final-eligibility-passed source-attempt-2" \
   "Preview source attempt changed"
 run_apply_fixture base-advanced-during-final-attempt \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 gh-5 source-attempt-1 gh-6" \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4" \
   "Preview source binding changed"
 run_apply_fixture success \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 gh-5 source-attempt-1 gh-6 source-attempt-1 apply deployed-tuple"
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 apply deployed-tuple"
 run_apply_fixture stacked-eligible \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 gh-5 source-attempt-1 gh-6 source-attempt-1 apply deployed-tuple"
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 apply deployed-tuple"
 run_apply_fixture stacked-label-removed \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 gh-5 source-attempt-1 gh-6" \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4" \
   "target is not preview-eligible (reason=unsupported-base-branch)"
 
 # The old source attempt was current before DELETE. The mocked wait completion

@@ -152,6 +152,8 @@ for branch in ("develop", "main"):
         for dependency in promotion["needs"]:
             assert not admitted_branch_job(promotion["if"], event, branch,
                                            dependencies=promotion["needs"], results={dependency: "failure"})
+        assert not admitted_branch_job(promotion["if"], event, branch,
+                                       dependencies=promotion["needs"], results={"smoke-full": "skipped"})
 
 assert jobs["build-runtime-images"]["strategy"]["matrix"]["service"] == (
     "${{ fromJSON(needs.select-protected-runtime-digests.outputs.missing_services) }}"
@@ -196,7 +198,7 @@ override = (root / "docker/docker-compose.smoke-images.override.yml").read_text(
 ref_variables = set(re.findall(r"\$\{(SMOKE_IMAGE_REF_[A-Z_]+):-", override))
 assert len(ref_variables) == 11
 wrapper = (root / "dev-tools/verify-smoke-images.sh").read_text()
-local_guard = re.search(r'(?ms)^if \[\[ "\$\{SMOKE_IMAGE_LOCAL_ONLY:-false\}" == "true" \]\]; then\n.*?^fi$', wrapper).group()
+local_guard = re.search(r'(?ms)^if \[\[ "\$\{SMOKE_IMAGE_LOCAL_ONLY:-false\}" == "true" \]\]; then\n.*?^fi(?=\n\nSMOKE_MINIO_LOCAL_ONLY=)', wrapper).group()
 expected = {variable: "" for variable in ref_variables}
 for inherited in ({}, {variable: "ghcr.io/example/stale@sha256:" + "a" * 64 for variable in ref_variables}):
     result = subprocess.run(
@@ -609,9 +611,10 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
       return {data: {...lastRead(), run_started_at: "2026-10-15T12:00:00Z",
         updated_at: "2026-10-15T12:05:00Z", ...attemptOverride}};
     },
-    listWorkflowRunArtifacts: async ({run_id, name, per_page}) => {
+    listWorkflowRunArtifacts: async ({run_id, name, per_page, request}) => {
       assert.equal(run_id, 4242);
       assert.equal(per_page, 100);
+      assert.ok(request.signal instanceof AbortSignal);
       const legacyName = `pr-runtime-images-pr-merge-${sha("c")}`;
       if (name === legacyName) {
         assert.ok(missingAttempt);
@@ -1174,7 +1177,6 @@ try:
     assert f"base_ref={request['base']['ref']}\n" in output
     assert f"image_tag=pr-merge-{merge['sha']}\n" in output
     assert f"base_image=ghcr.io/benhook1013/firemud-base:{merge['sha']}\n" in output
-    assert "canonical_play_transition=false\n" in output
     assert "runtime_refresh_claim=1\n" in output
     assert "runtime_refresh_claim_attempt=1\n" in output
     assert f"runtime_refresh_claim_tag={claim_sha}\n" in output
@@ -1281,16 +1283,6 @@ try:
     assert "runtime_refresh_claim=" not in Path(env["GITHUB_OUTPUT"]).read_text()
     labeled_request = json.loads(json.dumps(request))
     labeled_request["labels"] = [{"name": "canonical-play-transition"}]
-    assert admit(labeled_request, merge, branch, claim_request).returncode == 0
-    assert "canonical_play_transition=true\n" in Path(env["GITHUB_OUTPUT"]).read_text()
-    # Event labels are a separate marker path; only typed-refresh admission may
-    # export verified live-label authority through this metadata output.
-    assert admit(labeled_request, merge, branch, event_name="pull_request").returncode == 0
-    assert "canonical_play_transition=false\n" in Path(env["GITHUB_OUTPUT"]).read_text()
-    for labels in (None, [], [{"name": "other"}], "canonical-play-transition"):
-        unlabeled_request = {**request, "labels": labels}
-        assert admit(unlabeled_request, merge, branch, claim_request).returncode == 0
-        assert "canonical_play_transition=false\n" in Path(env["GITHUB_OUTPUT"]).read_text()
     assert admit(labeled_request, merge, branch, {"EVENT_ACTION": "other"}).returncode != 0
     assert branch["object"]["sha"] not in dict(line.split("=", 1) for line in output.splitlines())["base_image"]
     literal_marker = fixture / "must-not-execute"
@@ -1338,7 +1330,6 @@ try:
             overrides["GITHUB_REF"] = "refs/heads/feature/untrusted"
         rejected = admit(mutated_request, mutated_merge, mutated_branch, overrides)
         assert rejected.returncode != 0, f"runtime metadata admitted {mutation}"
-        assert "canonical_play_transition=true\n" not in Path(env["GITHUB_OUTPUT"]).read_text()
 finally:
     for path, original in zip(paths, originals):
         path.write_text(original)

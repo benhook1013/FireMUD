@@ -335,16 +335,6 @@ jobs:
               return Number(comment.id) < Number(oldest.id) ? comment : oldest;
             }, null);
 
-            // Check attempt continuity before looking for newer eligible producers.
-            for (const run of Object.values(workflowRuns)) {
-              if (!run?.id) continue;
-              const current = await readAttempt(run.id);
-              if (!attemptMatches(current, run) ||
-                  current.status !== run.nativeStatus || current.conclusion !== run.nativeConclusion) {
-                core.info("A selected producer attempt changed while static analysis was being summarized.");
-                return;
-              }
-            }
             if (passing) {
               const latest = await selectWorkflowRuns();
               const latestChecks = resolveStatuses(latest);
@@ -371,6 +361,17 @@ jobs:
               if (!matches) core.info("The pull-request base or head changed while static analysis was being summarized.");
               return matches;
             };
+            // Reread the selected attempts after both producer inventories.
+            for (const run of Object.values(workflowRuns)) {
+              if (!run?.id) continue;
+              const current = await readAttempt(run.id);
+              if (!attemptMatches(current, run) ||
+                  current.status !== run.nativeStatus || current.conclusion !== run.nativeConclusion) {
+                core.info("A selected producer attempt changed while static analysis was being summarized.");
+                return;
+              }
+            }
+
             if (!(await comparisonIsCurrent())) return;
 
             const gateResults = checks.slice(0, gateChecks.length);

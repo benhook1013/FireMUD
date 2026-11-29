@@ -444,7 +444,7 @@ test("publishes a failure only when the current successful render and final comp
     base: { sha: BASE_SHA },
     merge_commit_sha: MERGE_SHA,
   };
-  for (const result of ["current", "changed", "unavailable", "base-advanced", "changed-during-final-fence"]) {
+  for (const result of ["current", "changed", "unavailable", "base-advanced", "changed-during-final-fence", "transient-final-lookup"]) {
     for (const comments of [
       [],
       [
@@ -469,7 +469,10 @@ test("publishes a failure only when the current successful render and final comp
           observedAtGuard.push(Object.fromEntries(
             Object.entries(observed).map(([name, requests]) => [name, requests.length]),
           ));
-          if (result === "unavailable") throw new Error("run read unavailable");
+          if (result === "unavailable") throw Object.assign(new Error("run read unavailable"), {status: 404});
+          if (result === "transient-final-lookup" && observed.runs.length === 2) {
+            throw Object.assign(new Error("temporary run read failure"), {status: 503});
+          }
           if (result === "base-advanced") liveBaseShas[2] = "c".repeat(40);
           return {
             id: 77,
@@ -485,17 +488,20 @@ test("publishes a failure only when the current successful render and final comp
       assert.deepEqual(observedAtGuard[0], {
         get: 2, runs: 1, refs: 2, commits: 2, paginate: 1, deleted: 0, updates: 0, creates: 0,
       });
-      const finalAttemptRecheck = result === "current" || result === "changed-during-final-fence";
-      assert.equal(observedAtGuard.length, finalAttemptRecheck ? 2 : 1);
+      const transient = result === "transient-final-lookup";
+      const finalAttemptRecheck = transient || result === "current" || result === "changed-during-final-fence";
+      const expectedAttempts = transient ? 3 : finalAttemptRecheck ? 2 : 1;
+      assert.equal(observedAtGuard.length, expectedAttempts);
       if (finalAttemptRecheck) {
         assert.deepEqual(observedAtGuard[1], {
           get: 3, runs: 2, refs: 3, commits: 3, paginate: 1, deleted: 0, updates: 0, creates: 0,
         });
       }
-      assert.deepEqual(calls.runs, Array.from({length: finalAttemptRecheck ? 2 : 1},
+      if (transient) assert.deepEqual(observedAtGuard[2], {...observedAtGuard[1], runs: 3});
+      assert.deepEqual(calls.runs, Array.from({length: expectedAttempts},
         () => ({ ...context.repo, run_id: 77 })));
       assert.equal(calls.get.length, result === "base-advanced" || finalAttemptRecheck ? 3 : 2);
-      const currentAttempt = result === "current";
+      const currentAttempt = transient || result === "current";
       assert.equal(calls.updates.length, currentAttempt && comments.length ? 1 : 0);
       if (currentAttempt && comments.length) {
         assert.equal(calls.updates[0].comment_id, "201");

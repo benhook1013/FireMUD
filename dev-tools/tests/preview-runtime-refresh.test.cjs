@@ -194,9 +194,10 @@ function failFinalIdentityRead(f) {
 function completeOwnerReceiptAttempt(f, kind = 'unsent') {
   const run = f.makeRun({id: 600, workflow_id: 43, path: '.github/workflows/admit-pr-runtime-refresh.yml',
     status: 'completed', conclusion: 'success'});
+  const receipt = f.outputs.get(`${kind}_claim`);
   const job = {id: 2, run_id: run.id, head_sha: run.head_sha, name: 'Admit Exact Runtime Tuple',
     status: 'completed', conclusion: 'success',
-    steps: [{name: `Runtime refresh ${kind} claim ${f.outputs.get(`${kind}_claim`)}`,
+    steps: receipt === undefined ? [] : [{name: `Runtime refresh ${kind} claim ${receipt}`,
       status: 'completed', conclusion: 'success'}]};
   f.admissionRuns.set(run.id, run);
   f.receiverJobs.set(`${run.id}:${run.run_attempt}`, [job]);
@@ -369,7 +370,7 @@ test('an exact native active producer appearing during live identity validation 
     return readPull(...args);
   };
   assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
-  assert.deepEqual(f.state.producerReads, [producer.id]);
+  assert.deepEqual(f.state.producerReads, [producer.id, producer.id]);
   assert.equal(identityReads, 4);
   assert.deepEqual(f.sent, []);
   assert.equal(f.claimTags.size, 0);
@@ -392,8 +393,23 @@ test('a producer changing status between inventory queries is merged and reread'
   assert.equal(transitioned, true);
   assert.ok(f.state.lookups.some(call => call.status === 'queued' && call.runIds.includes(run.id)));
   assert.ok(f.state.lookups.some(call => call.status === 'in_progress' && call.runIds.includes(run.id)));
-  assert.deepEqual(f.state.producerReads, [run.id], 'the selected attempt is reread before suppressing dispatch');
+  assert.deepEqual(f.state.producerReads, [run.id, run.id], 'the selected attempt is reread before suppressing dispatch');
   assert.deepEqual(f.sent, []);
+});
+
+test('a direct producer finishing during the last completed-run query cannot suppress repair', async () => {
+  const f = admissionFixture();
+  const producer = f.makePullRequestRun({id: 220});
+  f.runs.push(producer);
+  f.state.afterInventory = ({event, status}) => {
+    if (event === 'repository_dispatch' && status === 'completed' &&
+        f.state.producerReads.includes(producer.id)) {
+      Object.assign(producer, {status: 'completed', conclusion: 'failure'});
+    }
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.deepEqual(f.state.producerReads, [producer.id, producer.id]);
+  assert.equal(f.sent.length, 1);
 });
 
 test('admission leaves too little remaining job time unclaimed', async () => {
@@ -680,6 +696,33 @@ test('a confirmed primary limit waits for an exact reset or holds without a rece
   }
 });
 
+test('an elapsed primary limit reset retries within the deadline and still honors Retry-After', async t => {
+  for (const retryAfter of [undefined, '7']) {
+    await t.test(retryAfter ?? 'no Retry-After', async () => {
+      const f = admissionFixture();
+      const pull = f.admission.github.rest.pulls.get;
+      const sleep = f.admission.sleep;
+      let limited = false;
+      f.admission.github.rest.pulls.get = async input => {
+        if (f.claimRefs.size && !limited) {
+          limited = true;
+          const headers = {'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(f.state.now / 1000) - 1)};
+          if (retryAfter) headers['retry-after'] = retryAfter;
+          throw Object.assign(new Error('primary limit'), {status: 403, response: {headers}});
+        }
+        return pull(input);
+      };
+      f.admission.sleep = async delay => {
+        f.state.now += delay;
+        return sleep(delay);
+      };
+      assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+      assert.equal(f.sent.length, 1);
+      assert.equal(f.state.waits[0], retryAfter ? 7000 : 0);
+    });
+  }
+});
+
 test('an ordinary admission permission refusal does not retry or send', async () => {
   const f = admissionFixture();
   const read = f.admission.github.rest.pulls.get;
@@ -816,7 +859,7 @@ test('admission suppresses only when the selected active producer still proves t
   f.runs.push(f.makePullRequestRun());
   f.state.refreshProducer = run => ({...run, status: 'in_progress'});
   assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
-  assert.deepEqual(f.state.producerReads, [300]);
+  assert.deepEqual(f.state.producerReads, [300, 300]);
   assert.deepEqual(f.sent, []);
 });
 
@@ -884,7 +927,7 @@ test('only a same-repository exact native producer can suppress the repair', asy
   const matched = admissionFixture();
   matched.runs.push(matched.makePullRequestRun());
   assert.equal(await admitRuntimeRefresh(matched.admission), 'already-active');
-  assert.deepEqual(matched.state.producerReads, [300]);
+  assert.deepEqual(matched.state.producerReads, [300, 300]);
   assert.deepEqual(matched.sent, []);
 
   const foreign = admissionFixture();
@@ -1383,16 +1426,23 @@ test('terminal receiver search subdivides a crowded creation interval', async ()
   const now = Math.floor(Date.now() / 1000) * 1000;
   const run = f.makeRun({id: 100, created_at: new Date(now - 120000).toISOString(),
     status: 'completed', conclusion: 'failure'});
-  f.runs.push(run);
   proveFixtureDispatchBase(f, run);
   f.runs.push(...Array.from({length: 301}, (_, index) => f.makeRun({
     id: index + 1000, status: 'completed', conclusion: 'success',
     created_at: new Date(now - 100000 + index * 250).toISOString(),
     display_title: 'Unrelated protected-branch build',
-  })));
+  })), run);
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-unconfirmed');
   assert.deepEqual(f.sent.map(({client_payload}) => client_payload.runtime_refresh_claim), ['2']);
-  assert.ok(f.state.lookups.filter(call => call.status === 'completed').length > 1);
+  const observations = f.state.lookups.filter(({event, status}) => event === 'repository_dispatch' && status === 'completed');
+  const originalRange = observations[0].created;
+  assert.ok(observations.filter(call => call.created === originalRange).every(call => !call.runIds.includes(run.id)));
+  const qualifyingQuery = observations.find(call => call.runIds.includes(run.id));
+  assert.ok(qualifyingQuery);
+  const [originalStart, originalEnd] = originalRange.split('..').map(Date.parse);
+  const [qualifyingStart, qualifyingEnd] = qualifyingQuery.created.split('..').map(Date.parse);
+  assert.ok(qualifyingStart >= originalStart && qualifyingEnd <= originalEnd &&
+    qualifyingEnd - qualifyingStart < originalEnd - originalStart);
 });
 
 test('attempt-scoped receiver accepts a sibling job without a redundant attempt field', async () => {
@@ -1601,6 +1651,19 @@ test('exact expiry recorded after a failed download permits one replacement befo
       assert.equal(f.sent.length, proof === 'exact' ? 1 : 0);
     });
   }
+});
+
+test('an expiry after a proven pre-login refusal permits one replacement', async () => {
+  const f = expiredPublicationFixture();
+  const [validation, login, write] = failedPublisherSteps(f);
+  validation.conclusion = 'success';
+  const download = {name: 'Download successful PR image artifacts', status: 'completed', conclusion: 'success'};
+  const fence = {name: 'Fence current source attempt before registry login', status: 'completed', conclusion: 'failure'};
+  Object.assign(f.fixed, {conclusion: 'failure', steps: [download, validation, fence, login, write]});
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(f.sent.length, 1);
+  assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
+  assert.equal(f.sent.length, 1);
 });
 
 function diagnosticPublicationFixture(attempt = 1) {
@@ -1910,18 +1973,19 @@ test('runtime jobs refuse superseded claims before checking out candidate code',
   assert.equal(guard.if, "${{ github.event_name == 'repository_dispatch' }}");
   assert.deepEqual(guard.env, {VERIFIED_CLAIM_TAG: '${{ needs.image-meta.outputs.runtime_refresh_claim_tag }}'});
 
-  const verify = new AsyncFunction('github', 'context', 'require', 'process', guard.with.script);
+  const verify = new AsyncFunction('github', 'context', 'require', 'process', 'core', guard.with.script);
   const payload = {pr_number: '7', merge_sha: A, base_ref: 'develop', base_sha: B, head_sha: C,
     runtime_refresh_claim: '2'};
   const base = createHash('sha256').update(payload.base_ref).digest('hex');
   const prefix = `tags/firemud-runtime-refresh-intent/v1/pr-7/${A}/${base}/`;
   const ref = (generation, sha) => ({ref: `refs/${prefix}g${generation}`, object: {type: 'tag', sha}});
   const current = {status: 200, headers: {}, data: [ref(2, D), ref(1, E)]};
-  async function exercise(response, verifiedTag = D, changed = '') {
+  async function exercise(response, verifiedTag = D, changed = '', labels = []) {
     const reads = [];
+    const outputs = [];
     const repository = {full_name: 'example/FireMUD'};
     const github = {rest: {
-      pulls: {get: async () => ({data: {number: 7, state: 'open', merge_commit_sha: A,
+      pulls: {get: async () => ({data: {number: 7, state: 'open', merge_commit_sha: A, labels,
         head: {repo: repository, sha: changed === 'head' ? D : C}, base: {repo: repository, ref: 'develop'}}})},
       git: {
         listMatchingRefs: async request => {
@@ -1933,7 +1997,10 @@ test('runtime jobs refuse superseded claims before checking out candidate code',
       },
     }};
     await verify(github, {repo: {owner: 'example', repo: 'FireMUD'}, payload: {client_payload: payload}},
-      require, {env: {VERIFIED_CLAIM_TAG: verifiedTag}});
+      require, {env: {VERIFIED_CLAIM_TAG: verifiedTag}},
+      {setOutput: (key, value) => outputs.push([key, value])});
+    assert.deepEqual(outputs, [['canonical_play_transition',
+      Array.isArray(labels) && labels.some(label => label?.name === 'canonical-play-transition')]]);
     assert.equal(reads.length, 1);
     const [{owner, repo, ref: requestedRef, request}] = reads;
     assert.deepEqual({owner, repo, requestedRef}, {owner: 'example', repo: 'FireMUD', requestedRef: prefix});
@@ -1942,6 +2009,8 @@ test('runtime jobs refuse superseded claims before checking out candidate code',
   }
 
   await exercise(current);
+  await exercise(current, D, '', [{name: 'canonical-play-transition'}]);
+  await exercise(current, D, '', null);
   await assert.rejects(exercise({...current, data: [...current.data, ref(3, C)]}), /superseded/);
   await assert.rejects(exercise({...current, headers: {link: 'a next page'}}), /inventory is incomplete/);
   await assert.rejects(exercise({...current, data: [ref(2, D)]}), /inventory is incomplete/);
@@ -1959,11 +2028,13 @@ function fixture() {
   return {
     run: {id: 99, run_attempt: 2, display_title: `PR preview 7 base-${D} head-${C} merge-${E}`, path: '.github/workflows/preview.yml', event: 'pull_request', status: 'completed', conclusion: 'success',
       repository: {full_name: 'example/FireMUD'}, head_repository: {full_name: 'example/FireMUD'},
-      head_sha: C, pull_requests: [{number: 7, head: {sha: C}, base: {sha: D}}]},
+      head_sha: C, run_started_at: '2026-11-29T01:01:00Z', updated_at: '2026-11-29T01:03:00Z',
+      pull_requests: [{number: 7, head: {sha: C}, base: {sha: D}}]},
     pr: {number: 7, state: 'open', head: {sha: C, repo: {full_name: 'example/FireMUD'}},
       base: {ref: 'develop', repo: {full_name: 'example/FireMUD'}},
       merge_commit_sha: A, mergeable: true, mergeable_state: 'clean', labels: [], user: {login: 'developer'}},
     jobs: [{name: 'Preview Plan', run_id: 99, run_attempt: 2, head_sha: C, workflow_name: 'PR Preview Environment', status: 'completed', conclusion: 'success',
+      started_at: '2026-11-29T01:01:01Z', completed_at: '2026-11-29T01:01:02Z',
       steps: [tupleStep('event', D, E), tupleStep('resolved', D, E)]}],
     recordedMerge: {sha: E, parents: [{sha: D}, {sha: C}]},
     base: {object: {sha: B}}, merge: {sha: A, parents: [{sha: B}, {sha: C}]},
@@ -2124,6 +2195,12 @@ for (const [name, mutate] of Object.entries({
   missingRecordedParent: f => f.recordedMerge.parents.pop(),
   wrongRun: f => f.run.id = 100,
   wrongAttempt: f => f.run.run_attempt = 3,
+  carriedPlan: f => {
+    f.jobs[0].started_at = '2026-11-29T00:59:30Z';
+    f.jobs[0].completed_at = '2026-11-29T00:59:40Z';
+  },
+  missingPlanExecution: f => delete f.jobs[0].started_at,
+  planOutsideSourceWindow: f => f.jobs[0].completed_at = '2026-11-29T01:03:01Z',
   wrongJobAttempt: f => f.jobs[0].run_attempt = 3,
   nullJobAttempt: f => f.jobs[0].run_attempt = null,
   duplicatePlan: f => f.jobs.push(f.jobs[0]),

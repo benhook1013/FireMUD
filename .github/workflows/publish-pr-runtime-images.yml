@@ -202,9 +202,10 @@ jobs:
                       continue;
                     }
                     const legacyName = `pr-runtime-images-pr-merge-${title[4]}`;
-                    const { data: legacy } = await github.rest.actions.listWorkflowRunArtifacts({
+                    const { data: legacy } = await github.rest.actions.listWorkflowRunArtifacts(sourceReadOptions({
                       ...context.repo, run_id: sourceId, name: legacyName, per_page: 100,
-                    });
+                    }));
+                    remainingTime(sourceWaitError());
                     if (legacy.total_count === 1 && legacy.artifacts.length === 1 &&
                         legacy.artifacts[0].name === legacyName && legacy.artifacts[0].workflow_run?.id === sourceId) {
                       throw new Error("The outgoing runtime producer used a merge-only archive. Start a fresh build for the exact current PR tuple with the updated producer definition.");

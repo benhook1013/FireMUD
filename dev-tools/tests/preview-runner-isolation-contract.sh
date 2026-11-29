@@ -442,14 +442,15 @@ if refresh_needs != "preview-plan" and refresh_needs != ["preview-plan"]:
     raise AssertionError("preview runtime base refresh must consume the trusted preview plan")
 if checkouts(refresh_job):
     raise AssertionError("preview runtime base refresh must not check out PR-controlled source")
-refresh_if = str(refresh_job.get("if", ""))
+refresh_if = str(refresh_job.get("if", "")).strip()
+refresh_terms = {term.strip() for term in refresh_if.removeprefix("$" + "{{").removesuffix("}}").split("&&")}
 for required in (
-    "eligible == 'true'",
-    "base_refresh_required == 'true'",
-    "action == 'deploy'",
-    "image_tag != needs.preview-plan.outputs.base_sha",
+    "needs.preview-plan.outputs.eligible == 'true'",
+    "needs.preview-plan.outputs.base_refresh_required == 'true'",
+    "needs.preview-plan.outputs.action == 'deploy'",
+    "needs.preview-plan.outputs.image_tag != needs.preview-plan.outputs.base_sha",
 ):
-    if required not in refresh_if:
+    if required not in refresh_terms:
         raise AssertionError(f"preview runtime base refresh lost its {required} gate")
 refresh_scripts = [
     step.get("with", {}).get("script", "")
@@ -631,10 +632,9 @@ render_step = next(
 assert render_step["env"]["PLANNED_MERGE_SHA"] == "${{ needs.preview-plan.outputs.merge_sha }}"
 assert render_step["env"]["BASE_SHA"] == "${{ needs.preview-plan.outputs.base_sha }}"
 assert render_step["env"]["HEAD_SHA"] == "${{ needs.preview-plan.outputs.head_sha }}"
-render_guard, marker, _ = render_step["run"].partition('values="$RUNNER_TEMP/preview-values.yaml"')
-assert marker, "preview merge comparison must run before reading candidate values"
 merge_sha, base_sha, head_sha, moved_sha = (digit * 40 for digit in "abcf")
-fixture_git = r'''
+candidate_values = "candidate/k8s/helm/firemud/values-hosted-shared.example.yaml"
+fixture_readers = r'''
 git() {
     case "$*" in
         "-C candidate rev-parse --verify HEAD^{commit}") printf '%s\n' "$CANDIDATE" ;;
@@ -642,20 +642,42 @@ git() {
         *) return 2 ;;
     esac
 }
+python3() {
+    [[ "$1" == ./dev-tools/hosted/preview/render-preview-values.py && "$2" == "$CANDIDATE_VALUES" ]] || return 2
+    printf '%s\n' "$2" >> "$CANDIDATE_READ_LOG"
+    exit 0
+}
+helm() {
+    printf 'Helm reached before the values reader: %s\n' "$*" >> "$CANDIDATE_READ_LOG"
+    exit 0
+}
 '''
-for candidate, parents, expected in (
-    (merge_sha, f"{base_sha} {head_sha}", 0),
-    (moved_sha, f"{base_sha} {head_sha}", 1),
-    (merge_sha, f"{head_sha} {base_sha}", 1),
-):
-    result = subprocess.run(
-        ["bash", "-c", fixture_git + render_guard], capture_output=True, text=True,
-        env={"CANDIDATE": candidate, "PARENTS": parents, "PLANNED_MERGE_SHA": merge_sha,
-             "BASE_SHA": base_sha, "HEAD_SHA": head_sha, "PROOF_RETRY_NONCE": ""}, timeout=5,
-    )
-    assert result.returncode == expected, (candidate, parents, result.stderr)
-    if expected:
-        assert "Stale preview merge ref" in result.stderr, result.stderr
+# Run the actual step with inert reader stubs. For an exact checkout, stop
+# at the first candidate-data read without opening or rendering chart inputs.
+with tempfile.TemporaryDirectory() as temporary:
+    read_log = Path(temporary) / "candidate-reads"
+    for candidate, parents, expected in (
+        (merge_sha, f"{base_sha} {head_sha}", 0),
+        (moved_sha, f"{base_sha} {head_sha}", 1),
+        (merge_sha, f"{head_sha} {base_sha}", 1),
+    ):
+        read_log.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", fixture_readers + render_step["run"]],
+            cwd=temporary, capture_output=True, text=True, timeout=5,
+            env={"CANDIDATE": candidate, "PARENTS": parents, "PLANNED_MERGE_SHA": merge_sha,
+                 "BASE_SHA": base_sha, "HEAD_SHA": head_sha, "PROOF_RETRY_NONCE": "",
+                 "RUNNER_TEMP": temporary, "PR_NUMBER": "123", "NAMESPACE": "pr-123",
+                 "RELEASE_NAME": "pr-123", "HOSTNAME": "pr-123.preview.example",
+                 "IMAGE_TAG": base_sha, "CANDIDATE_READ_LOG": str(read_log),
+                 "CANDIDATE_VALUES": candidate_values},
+        )
+        assert result.returncode == expected, (candidate, parents, result.stderr)
+        reads = read_log.read_text(encoding="utf-8").splitlines()
+        assert reads == ([] if expected else [candidate_values]), (candidate, parents, reads)
+        if expected:
+            assert "Stale preview merge ref" in result.stderr, result.stderr
+
 def check_candidate_execution(job):
     for step in job.get("steps", []):
         if re.match(r"(?:\./)?candidate/", step.get("uses", "")):

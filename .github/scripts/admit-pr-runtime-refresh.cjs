@@ -75,8 +75,8 @@ module.exports = async function admitPrRuntimeRefresh({
       const retryAfter = delay !== null && Number.isSafeInteger(observedAt + delay)
         ? observedAt + delay : null;
       const retryAt = primaryLimit
-        ? remaining.length === 1 && resetAt !== null && resetAt >= observedAt
-          ? Math.max(resetAt, retryAfter ?? 0)
+        ? remaining.length === 1 && resetAt !== null && resetAt > 0
+          ? Math.max(observedAt, resetAt, retryAfter ?? 0)
           : Infinity
         : retryAfter ?? (retryAfterHeader.length === 0 && (secondaryLimit || status === 429)
           ? observedAt + 60_000 : Infinity);
@@ -428,18 +428,19 @@ module.exports = async function admitPrRuntimeRefresh({
         observed.event === newestExact.event && observed.head_sha === newestExact.head_sha &&
         Date.parse(observed.created_at) === Date.parse(newestExact.created_at);
       if (!sameActiveAttempt(latest)) return false;
-      if (latest.event !== 'repository_dispatch') return true;
+      if (latest.event === 'repository_dispatch') {
+        // Dispatch titles omit the base ref. Bind the receiver to the exact claim.
+        const claim = await latestClaim();
+        if (claim === null || Date.parse(latest.created_at) < Date.parse(claim.date) ||
+            !await receiverClaimJobs(latest, claim)) return false;
+      }
+      if (!await noCompletedSuccessor(newestExact)) return false;
 
-      // Native dispatch titles carry SHAs, not base refs. Only the validated
-      // exact-base claim and its attempt-bound metadata can identify this receiver.
-      const claim = await latestClaim();
-      if (claim === null || Date.parse(latest.created_at) < Date.parse(claim.date) ||
-          !await receiverClaimJobs(latest, claim)) return false;
-      // The attempt can finish or change while its claim/marker is read.
-      const afterClaim = dataOf(await github.rest.actions.getWorkflowRun({
+      // The attempt can finish during either completed-run inventory read.
+      const finalAttempt = dataOf(await github.rest.actions.getWorkflowRun({
         ...contextRepo, run_id: newestExact.id,
       }));
-      return sameActiveAttempt(afterClaim);
+      return sameActiveAttempt(finalAttempt);
     } catch {
       core.warning('The exact active runtime producer could not be reread; preserving the required refresh fallback.');
       return false;
@@ -929,6 +930,7 @@ module.exports = async function admitPrRuntimeRefresh({
       if (fixed.conclusion !== 'failure') return false;
       const validation = exactStep(fixed, 'Validate exact PR source and artifact before registry login');
       const download = exactStep(fixed, 'Download successful PR image artifacts');
+      const fence = exactStep(fixed, 'Fence current source attempt before registry login');
       const login = exactStep(fixed, 'Login to GHCR');
       const write = exactStep(fixed, 'Publish fixed PR image tags');
       const expiryPrefix = 'Exact runtime artifact expired after download failure';
@@ -939,7 +941,12 @@ module.exports = async function admitPrRuntimeRefresh({
         expiryMark.name === `${expiryPrefix} source-${run.id}-${run.run_attempt} artifact-${artifact.id} ${artifact.digest}` &&
         neverStarted(validation) && fixed.steps.indexOf(download) < fixed.steps.indexOf(expiryMark) &&
         fixed.steps.indexOf(expiryMark) < fixed.steps.indexOf(validation);
-      if ((!stepCompletedWith(validation, 'failure') && !expiredDuringDownload) ||
+      const refusedBeforeLogin = stepCompletedWith(download, 'success') &&
+        stepCompletedWith(validation, 'success') && stepCompletedWith(fence, 'failure') &&
+        fixed.steps.indexOf(download) < fixed.steps.indexOf(validation) &&
+        fixed.steps.indexOf(validation) < fixed.steps.indexOf(fence) &&
+        fixed.steps.indexOf(fence) < fixed.steps.indexOf(login);
+      if ((!stepCompletedWith(validation, 'failure') && !expiredDuringDownload && !refusedBeforeLogin) ||
           !neverStarted(login) || !neverStarted(write) ||
           fixed.steps.indexOf(validation) >= fixed.steps.indexOf(login) ||
           fixed.steps.indexOf(login) >= fixed.steps.indexOf(write) || fixed.steps.some(step =>
@@ -958,8 +965,7 @@ module.exports = async function admitPrRuntimeRefresh({
   }
   // A producer may have appeared while the PR comparison was resolving.
   const currentProducer = await readNewestExact();
-  if (currentProducer && isExactActiveRun(currentProducer) && await selectedProducerIsActive(currentProducer) &&
-      await noCompletedSuccessor(currentProducer)) {
+  if (currentProducer && isExactActiveRun(currentProducer) && await selectedProducerIsActive(currentProducer)) {
     core.info('The unique newest exact runtime producer is already active; no dispatch.');
     return 'already-active';
   }

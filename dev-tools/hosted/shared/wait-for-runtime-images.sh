@@ -865,6 +865,7 @@ verify_branch_publication() {
 find_earlier_branch_publication() {
   local selected_id="$1" selected_state="$2" inventory="$3"
   local candidates candidate state candidate_id status conclusion skipped_attempt candidate_attempt proof_status=0 index
+  local refreshed_inventory
   local -a bypassed_ids=() bypassed_states=() bypassed_attempts=()
   # Only an authoritatively skipped exact current attempt may be bypassed.
   # Keep failures and unavailable or ambiguous proof as barriers to fallback.
@@ -886,6 +887,11 @@ find_earlier_branch_publication() {
     candidate_attempt="$(verify_branch_publication "$candidate_id" "$candidate" success true)" || proof_status=$?
     if (( proof_status == 2 )); then return 2; fi
     if (( proof_status == 0 )); then
+      refreshed_inventory="$(fetch_workflow_runs \
+        "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
+        "confirming branch promotion ordering" "$((deadline - SECONDS))")" || return 2
+      [[ "$(read_run_state <<<"$refreshed_inventory")" == "$selected_state" &&
+         "$(read_run_state "$selected_id" branch-alternates <<<"$refreshed_inventory")" == "$candidates" ]] || return 2
       for index in "${!bypassed_ids[@]}"; do
         confirm_branch_publication_attempt "${bypassed_ids[index]}" "${bypassed_states[index]}" "${bypassed_attempts[index]}" || return 2
       done
@@ -942,6 +948,18 @@ refresh_publisher_inventory() {
   done
   (( SECONDS < deadline )) || return 1
   printf '[%s]\n' "$combined"
+}
+
+publisher_producer_coverage_unchanged() {
+  local deadline="$1" source_id="$2" source_state="$3" alternates="$4"
+  local inventory selected successful active
+  inventory="$(fetch_workflow_runs \
+    "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
+    "confirming producer coverage before terminal publisher failure" "$((deadline - SECONDS))")" &&
+    selected="$(read_run_state "$source_id" selected <<<"$inventory")" &&
+    successful="$(read_run_state "$source_id" alternates <<<"$inventory")" &&
+    active="$(read_run_state "$source_id" active-alternates <<<"$inventory")" &&
+    [[ "$selected" == "$source_state" && "$successful" == "$alternates" && "$active" == "missing" ]]
 }
 
 wait_for_pr_publisher() {
@@ -1042,6 +1060,21 @@ wait_for_pr_publisher() {
     if (( source_refresh_remaining > 0 )) && refreshed_source_payload="$(fetch_workflow_runs \
       "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
       "refreshing alternate runtime-image sources while waiting for publication" "$source_refresh_remaining")"; then
+      if refreshed_alternates="$(read_run_state "${source_run_id}" alternates <<<"${refreshed_source_payload}")"; then
+        if active_replacement="$(read_run_state "${source_run_id}" active-alternates <<<"${refreshed_source_payload}")"; then
+          source_refresh_unavailable=false
+        fi
+        if [[ "${refreshed_alternates}" == "missing" ]]; then
+          alternate_sources=""
+        else
+          new_alternates="$(grep -Fvx -f <(printf '%s\n' "$alternate_sources") <<<"$refreshed_alternates" || true)"
+          alternate_sources="${refreshed_alternates}"
+          if [[ -n "$new_alternates" ]] &&
+            find_completed_alternate_publication "$new_alternates" "$publisher_deadline"; then
+            return 0
+          fi
+        fi
+      fi
       selected_source="$(read_run_state "$source_run_id" selected <<<"$refreshed_source_payload")" || selected_source=""
       if [[ "$selected_source" == found$'\t'* ]]; then
         IFS=$'\t' read -r _ selected_id selected_status selected_conclusion _ selected_event selected_created_at selected_attempt <<<"$selected_source"
@@ -1069,21 +1102,6 @@ wait_for_pr_publisher() {
               fi
               ;;
           esac
-        fi
-      fi
-      if refreshed_alternates="$(read_run_state "${source_run_id}" alternates <<<"${refreshed_source_payload}")"; then
-        if active_replacement="$(read_run_state "${source_run_id}" active-alternates <<<"${refreshed_source_payload}")"; then
-          source_refresh_unavailable=false
-        fi
-        if [[ "${refreshed_alternates}" == "missing" ]]; then
-          alternate_sources=""
-        else
-          new_alternates="$(grep -Fvx -f <(printf '%s\n' "$alternate_sources") <<<"$refreshed_alternates" || true)"
-          alternate_sources="${refreshed_alternates}"
-          if [[ -n "$new_alternates" ]] &&
-            find_completed_alternate_publication "$new_alternates" "$publisher_deadline"; then
-            return 0
-          fi
         fi
       fi
     fi
@@ -1136,15 +1154,7 @@ wait_for_pr_publisher() {
         sleep "$sleep_seconds"
         continue
       fi
-      local final_source_payload final_selected final_alternates final_active
-      if ! final_source_payload="$(fetch_workflow_runs \
-        "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-        "confirming producer coverage before terminal publisher failure" "$((publisher_deadline - SECONDS))")" ||
-        ! final_selected="$(read_run_state "$source_run_id" selected <<<"$final_source_payload")" ||
-        ! final_alternates="$(read_run_state "$source_run_id" alternates <<<"$final_source_payload")" ||
-        ! final_active="$(read_run_state "$source_run_id" active-alternates <<<"$final_source_payload")" ||
-        [[ "$final_selected" != "$source_state" || "$final_alternates" != "$refreshed_alternates" ||
-           "$final_active" != "missing" ]]; then
+      if ! publisher_producer_coverage_unchanged "$publisher_deadline" "$source_run_id" "$source_state" "$refreshed_alternates"; then
         sleep "$sleep_seconds"
         continue
       fi
@@ -1203,6 +1213,17 @@ wait_for_pr_publisher() {
               [.[] | .workflow_runs[] | select(.id == $publisher.id)] |
                 length == 1 and .[0].run_attempt == $publisher.run_attempt
             ' <<<"$fresh_payload" >/dev/null; }; then
+          sleep "$sleep_seconds"
+          continue
+        fi
+        # Producer freshness is the final bounded observation. A later publisher
+        # can still appear after its inventory read. Separate API reads cannot
+        # establish a simultaneous snapshot.
+        if ! publisher_producer_coverage_unchanged "$publisher_deadline" "$source_run_id" "$source_state" "$refreshed_alternates" ||
+          ! latest_source="$(fetch_alternate_run_metadata "$publisher_deadline" \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${source_run_id}")" ||
+          ! latest_source_state="$(jq -c '{workflow_runs:[.]}' <<<"$latest_source" | read_run_state)" ||
+          [[ "$latest_source_state" != "$source_state" ]]; then
           sleep "$sleep_seconds"
           continue
         fi

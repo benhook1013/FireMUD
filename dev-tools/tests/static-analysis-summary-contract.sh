@@ -608,7 +608,7 @@ async function assertFinalProducerRead() {
   const originalPaginate = github.paginate;
   const originalRequest = github.request;
   const originalGetRun = github.rest.actions.getWorkflowRun;
-  for (const change of ["codeql-attempt", "license-outcome", "superseding-codeql", "stable",
+  for (const change of ["codeql-attempt", "license-outcome", "superseding-codeql", "stable", "codeql-rerun-during-license",
     "pending-to-failure", "stable-pending"]) {
     const licensePending = ["pending-to-failure", "stable-pending"].includes(change);
     currentHeadSha = headSha; currentBaseSha = baseSha;
@@ -622,7 +622,7 @@ async function assertFinalProducerRead() {
       if (licensePending && input.workflow_id === "license-scan.yml") {
         return rememberWorkflowRuns(selected.map(row => ({...row, status: "in_progress", conclusion: null})));
       }
-      if (change !== "superseding-codeql" || input.workflow_id !== "codeql.yml" || !directReads.includes(300)) {
+      if (change !== "superseding-codeql" || input.workflow_id !== "codeql.yml" || licenseJobReads === 0) {
         return selected;
       }
       return rememberWorkflowRuns([...selected, {...selected[0], id: 999, created_at: "2026-09-24T00:00:00Z",
@@ -637,10 +637,12 @@ async function assertFinalProducerRead() {
     };
     github.rest.actions.getWorkflowRun = async (input) => {
       const result = await originalGetRun(input);
-      if (licenseJobReads !== 1) throw new Error("direct read must precede the final producer selections");
       const {run_id: id} = input;
       directReads.push(id);
       if (change === "codeql-attempt" && id === 200) return {data: {...result.data, run_attempt: 2}};
+      if (change === "codeql-rerun-during-license" && id === 200 && licenseJobReads === 2) {
+        return {data: {...result.data, run_attempt: 2}};
+      }
       if (change === "license-outcome" && id === 300) {
         return {data: {...result.data, status: "in_progress", conclusion: null}};
       }
@@ -665,12 +667,16 @@ async function assertFinalProducerRead() {
         throw new Error("a stable selection must recheck both attempts and publish its current headline");
       }
     } else {
-      const changedId = change === "codeql-attempt" ? 200 : 300;
-      if (!directReads.includes(changedId) || mutationsChanged(before)) {
+      const changedId = change.startsWith("codeql-") ? 200 : 300;
+      const superseded = change === "superseding-codeql";
+      if ((!superseded && !directReads.includes(changedId)) || mutationsChanged(before)) {
         throw new Error("changed producer attempt or outcome must preserve the existing summary");
       }
-      if (change === "superseding-codeql" && !jobRequests.some(({run_id}) => run_id === 999)) {
-        throw new Error("a newer CodeQL run was not checked after the final License attempt read");
+      if (superseded && !jobRequests.some(({run_id}) => run_id === 999)) {
+        throw new Error("a newer CodeQL run was not checked in the final inventory");
+      }
+      if (change === "codeql-rerun-during-license" && licenseJobReads !== 2) {
+        throw new Error("the final License inventory must precede the direct CodeQL attempt read");
       }
     }
   }

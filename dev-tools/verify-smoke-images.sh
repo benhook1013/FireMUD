@@ -60,8 +60,10 @@ fi
 
 if [[ "${SMOKE_IMAGE_LOCAL_ONLY:-false}" == "true" ]]; then
   export SMOKE_IMAGE_PULL_POLICY=never
+fi
+if [[ "${SMOKE_IMAGE_LOCAL_ONLY:-false}" == "true" || -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
   # An empty process entry takes precedence over Compose's inherited .env values
-  # and selects the local-tag fallback in the smoke image override.
+  # and selects the requested tag when no exact digest set is active.
   export SMOKE_IMAGE_REF_ACCOUNT_SERVICE='' SMOKE_IMAGE_REF_AUTOMATION_SCRIPTING_SERVICE='' \
     SMOKE_IMAGE_REF_ENTITY_MANAGEMENT_SERVICE='' SMOKE_IMAGE_REF_GAME_DESIGN_SERVICE='' \
     SMOKE_IMAGE_REF_GAME_LOGIC_SERVICE='' SMOKE_IMAGE_REF_GAME_SESSION_SERVICE='' \
@@ -226,6 +228,7 @@ compose_up_with_retry() {
     if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
       verify_pinned_runtime_images || return 1
     fi
+    COMPOSE_START_ATTEMPTED=true
     if docker compose "${COMPOSE_FILES[@]}" "${COMPOSE_UP_ARGS[@]}"; then
       return 0
     fi
@@ -327,7 +330,6 @@ case "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" in
 esac
 
 docker compose "${COMPOSE_FILES[@]}" down -v --remove-orphans
-COMPOSE_START_ATTEMPTED=true
 compose_up_with_retry
 
 if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then

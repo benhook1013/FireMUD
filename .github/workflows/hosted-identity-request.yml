@@ -1259,9 +1259,6 @@ jobs:
           bash ./dev-tools/hosted/preview/revalidate-preview-deploy.sh \
             "$PR_NUMBER" "$EXPECTED_HEAD_SHA"
           kubectl apply --dry-run=server --server-side --field-manager=trusted-hosted-preview -n "$RUNTIME_NAMESPACE" -f "$ARTIFACT_PATH"
-          bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh \
-            "$PR_NUMBER" "$EXPECTED_HEAD_SHA" "$EXPECTED_BASE_SHA" "$EXPECTED_MERGE_SHA" \
-            "before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"
           # Enforce eligibility on the final PR observation used for source binding.
           bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh --deploy-eligibility \
             "$PR_NUMBER" "$EXPECTED_HEAD_SHA" "$EXPECTED_BASE_SHA" "$EXPECTED_MERGE_SHA" \
@@ -1302,6 +1299,11 @@ jobs:
             "firemud.dev/last-preview-head-sha=${HEAD_SHA}" \
             "firemud.dev/last-preview-merge-sha=${MERGE_SHA}" \
             "firemud.dev/last-preview-image-tag=${IMAGE_TAG}" \
+            "firemud.dev/proof-preview-base-sha-" \
+            "firemud.dev/proof-preview-head-sha-" \
+            "firemud.dev/proof-preview-merge-sha-" \
+            "firemud.dev/proof-preview-image-tag-" \
+            "firemud.dev/proof-preview-namespace-uid-" \
             --overwrite >/dev/null
 
       - name: Record exact deployed runtime Namespace UID

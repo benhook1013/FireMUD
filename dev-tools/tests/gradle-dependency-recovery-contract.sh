@@ -516,6 +516,7 @@ write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exi
 run_case account-service 0
 assert_call_count 2
 assert_rate_limit_delay
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
 assert_output_contains "refreshed-compile-classpath"
 
 for mutation in auth wrong-module compile-started unrelated-guava-artifact; do

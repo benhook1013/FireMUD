@@ -150,6 +150,9 @@ docker() {
             [[ "$protected_options_match" == true && $# -eq 3 &&
               "$2" == -v && "$3" == --remove-orphans ]] || return 96
           fi
+          if [[ "${SMOKE_TEST_CHECK_STOP_CONFIG:-false}" == true ]]; then
+            command docker compose "${compose_options[@]}" config --quiet || return $?
+          fi
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.down"
           if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" && "${SMOKE_TEST_CLEANUP_FAIL:-false}" == true ]]; then
             return 92
@@ -195,6 +198,12 @@ docker() {
           return $?
         fi
         if [[ "$operation" == config && ( $# -eq 1 || ( $# -eq 3 && "$2" == --format && "$3" == json ) ) ]]; then
+          if [[ "${SMOKE_TEST_ASSERT_TAG_ONLY:-false}" == true && $# -eq 1 ]]; then
+            command docker compose "${compose_options[@]}" config --format json |
+              jq -e --arg image "ghcr.io/benhook1013/account-service:$SMOKE_IMAGE_TAG" \
+                '.services["account-service"].image == $image'
+            return $?
+          fi
           command docker compose "${compose_options[@]}" "$@"
           return $?
         fi
@@ -364,7 +373,8 @@ PY_STOP
     GITHUB_ACTIONS=true GITHUB_RUN_ID="$retained_run_id" GITHUB_RUN_ATTEMPT=1 \
       GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$retained_run_id-1" \
       FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
-      FIREMUD_SMOKE_RUNTIME_DIGESTS='' SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$stop_step"
+      SMOKE_IMAGE_TAG=contract-smoke-tag FIREMUD_SMOKE_RUNTIME_DIGESTS='' \
+      SMOKE_TEST_CHECK_STOP_CONFIG=true SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$stop_step"
   )
   [[ -e "$TEST_OWNERSHIP_DIR/$retained_run_id.down" && ! -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
   local retained_cert_root
@@ -564,6 +574,10 @@ PY_EXPORT
       [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.up" ]]
       if [[ "$drift" == teardown ]]; then
         [[ -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.down" ]]
+        if grep -Fq 'Capturing bounded run-owned smoke logs' "$ERR_FILE"; then
+          echo 'Smoke logs captured before Compose startup was attempted' >&2
+          exit 1
+        fi
       fi
     fi
   done
@@ -596,6 +610,7 @@ fi
 
 cat >"$ROOT_ENV_FILE" <<'EOF'
 FIREMUD_AUTH_JWT_SECRET=contract-override-jwt-secret
+SMOKE_IMAGE_REF_ACCOUNT_SERVICE=example.invalid/account-service:older
 EOF
 
 if [[ "$DIAGNOSTICS_ONLY" == true ]]; then
@@ -613,6 +628,7 @@ FIREMUD_SMOKE_TEST_MODE=1 \
 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
 SMOKE_IMAGE_TAG=contract-smoke-tag \
 SMOKE_COMPOSE_CONFIG_ONLY=true \
+SMOKE_TEST_ASSERT_TAG_ONLY=true \
 bash "$ROOT_DIR/dev-tools/verify-smoke-images.sh" >"$OUT_FILE" 2>"$ERR_FILE"
 
 if grep -q 'variable is not set' "$ERR_FILE"; then

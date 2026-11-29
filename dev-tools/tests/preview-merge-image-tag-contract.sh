@@ -188,9 +188,9 @@ case "${GH_FIXTURE:-}" in
       *) echo "Unexpected API request in $GH_FIXTURE fixture" >&2; exit 2 ;;
     esac
     ;;
-  branch_ninth_promotion|branch_intermediate_rerun)
-    promoted_id=201
-    [[ "$GH_FIXTURE" != branch_intermediate_rerun ]] || promoted_id=207
+  branch_ninth_promotion|branch_intermediate_rerun|branch_newer_during_fallback)
+    promoted_id=207
+    [[ "$GH_FIXTURE" != branch_ninth_promotion ]] || promoted_id=201
     branch_run() {
       local run_id="$1"
       printf '{"id":%s,"run_attempt":%s,"status":"%s","conclusion":%s,"event":"workflow_run","html_url":"https://example.test/runtime/%s","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2026-09-21T00:00:%02dZ","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' \
@@ -198,10 +198,17 @@ case "${GH_FIXTURE:-}" in
     }
     case "$*" in
       *actions/workflows/runtime-images.yml/runs?*)
-        printf '[{"total_count":%s,"workflow_runs":[' "$((210 - promoted_id))"
-        for ((id = promoted_id; id <= 209; id++)); do
+        newest=209
+        if [[ "$GH_FIXTURE" == branch_newer_during_fallback && -e "$GH_FIXTURE_STATE.promotion-read" ]]; then
+          newest=210
+          touch "$GH_FIXTURE_STATE.newer-observed"
+        fi
+        printf '[{"total_count":%s,"workflow_runs":[' "$((newest - promoted_id + 1))"
+        for ((id = promoted_id; id <= newest; id++)); do
           if (( id != promoted_id )); then printf ','; fi
-          branch_run "$id" 1 completed '"success"'
+          if (( id == 210 )); then branch_run "$id" 1 queued null
+          else branch_run "$id" 1 completed '"success"'
+          fi
         done
         printf ']}]'
         ;;
@@ -358,7 +365,8 @@ PY_RECEIPT
       publisher="$(jq -c --arg run "$title_run" --arg attempt "$title_attempt" '
         .display_title += (" source-run-" + $run + " attempt-" + $attempt)
       ' <<<"$publisher")"
-      [[ "$GH_FIXTURE" != *failure && "$GH_FIXTURE" != *_late_failed && "$GH_FIXTURE" != publisher_bound_historic_* ]] || publisher="$(jq -c '.conclusion="failure"' <<<"$publisher")"
+      [[ "$GH_FIXTURE" != *failure && "$GH_FIXTURE" != *_late_failed && "$GH_FIXTURE" != publisher_bound_historic_* &&
+        "$GH_FIXTURE" != publisher_bound_producer_after_publishers_rerun ]] || publisher="$(jq -c '.conclusion="failure"' <<<"$publisher")"
     fi
     if [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
       older_peer="$(jq -c '.id=105' <<<"$source")"
@@ -559,7 +567,10 @@ PY_RECEIPT
         receipt_zip
         ;;
       *actions/runs/101)
-        if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun* ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_producer_after_publishers_rerun && -e "$GH_FIXTURE_STATE.after-publishers" ]]; then
+          : >"$GH_FIXTURE_STATE.rerun-observed"
+          jq -c '.run_attempt += 1 | .status="in_progress" | .conclusion=null' <<<"$source"
+        elif [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun* ]]; then
           : >"$GH_FIXTURE_STATE.detail"
           if [[ "$GH_FIXTURE" == source_failure_with_alternate_rerun_post_check ]]; then
             jq -c '.run_attempt=2 | .conclusion="failure"' <<<"$source"
@@ -624,7 +635,8 @@ PY_RECEIPT
           printf '[{"total_count":1,"workflow_runs":[%s]}]' "$publisher"
         elif [[ "$GH_FIXTURE" == publisher_bound_historic_* ]]; then
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$historical_publisher" "$publisher"
-        elif [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* || "$GH_FIXTURE" == publisher_bound_late_source_* ]]; then
+        elif [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* || "$GH_FIXTURE" == publisher_bound_late_source_* ||
+             "$GH_FIXTURE" == publisher_bound_producer_after_publishers_* ]]; then
           if [[ -e "$GH_FIXTURE_STATE.initial" ]]; then
             : >"$GH_FIXTURE_STATE.refresh"
           else
@@ -681,6 +693,10 @@ PY_RECEIPT
         if [[ "$GH_FIXTURE" == publisher_bound_historic_slow ]]; then
           : >"$GH_FIXTURE_STATE.other-discovered"
         fi
+        if [[ ( "$GH_FIXTURE" == publisher_bound_producer_after_publishers_* ||
+                 "$GH_FIXTURE" == publisher_bound_late_source_* ) && -e "$GH_FIXTURE_STATE.refresh" ]]; then
+          : >"$GH_FIXTURE_STATE.after-publishers"
+        fi
         if [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* && -e "$GH_FIXTURE_STATE.final-source" ]]; then
           jq -c '[{total_count:1,workflow_runs:[. | .id=104 | .event="repository_dispatch"
             | .status="queued" | .conclusion=null | .display_title="Publish PR Runtime Images source-run-101 attempt-2"]}]' <<<"$publisher"
@@ -695,13 +711,14 @@ PY_RECEIPT
         fi
         ;;
       *actions/workflows/runtime-images.yml/runs?*)
-        if [[ "$GH_FIXTURE" == publisher_bound_late_source_* || "$GH_FIXTURE" == publisher_bound_native_failure_late_* ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* ]]; then
           reads=0
           [[ ! -e "$GH_FIXTURE_STATE.producers" ]] || read -r reads <"$GH_FIXTURE_STATE.producers"
           printf '%s\n' "$((reads + 1))" >"$GH_FIXTURE_STATE.producers"
           if (( reads >= 2 )); then : >"$GH_FIXTURE_STATE.final-source"; fi
         fi
-        if [[ "$GH_FIXTURE" == publisher_bound_late_source_* && -e "$GH_FIXTURE_STATE.final-source" ]]; then
+        if [[ ( "$GH_FIXTURE" == publisher_bound_late_source_* && -e "$GH_FIXTURE_STATE.after-publishers" ) ||
+              ( "$GH_FIXTURE" == publisher_bound_producer_after_publishers_missing && -e "$GH_FIXTURE_STATE.after-publishers" ) ]]; then
           alternate="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:02:00Z"' <<<"$source")"
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alternate"
         elif [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
@@ -1130,8 +1147,32 @@ for publisher_fixture in publisher_bound_late_source_failure publisher_bound_lat
       timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
   )" || publisher_status=$?
   test "$publisher_status" -eq 1
+  test -e "$TEMP_DIR/$publisher_fixture.after-publishers"
   grep -Fq 'Another exact runtime-images producer is still active' <<<"$publisher_output"
   if grep -Eq '^Trusted PR image publisher 102 completed with failure|^No trusted PR image publisher appeared' <<<"$publisher_output"; then exit 1; fi
+done
+
+# Publisher inventory is observed before the final producer cutoff, so an
+# attempt change or replacement during that inventory keeps the wait open.
+for publisher_fixture in publisher_bound_producer_after_publishers_missing publisher_bound_producer_after_publishers_rerun; do
+  publisher_status=0
+  publisher_output="$(
+    GH_FIXTURE="$publisher_fixture" GH_FIXTURE_STATE="$TEMP_DIR/$publisher_fixture" GH_FIXTURE_CLOCK_STEP=4 \
+      HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+      HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+      timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+  )" || publisher_status=$?
+  test "$publisher_status" -eq 1
+  if [[ "$publisher_fixture" == *_rerun ]]; then
+    test -e "$TEMP_DIR/$publisher_fixture.rerun-observed"
+  else
+    grep -Fq 'Another exact runtime-images producer is still active' <<<"$publisher_output"
+  fi
+  grep -Fq 'Timed out waiting for trusted PR image publisher' <<<"$publisher_output"
+  if grep -Eq '^Trusted PR image publisher 102 completed with failure for [^ ]+\.$|^No trusted PR image publisher appeared' <<<"$publisher_output"; then
+    printf 'Unexpected terminal publisher result in %s:\n%s\n' "$publisher_fixture" "$publisher_output" >&2
+    exit 1
+  fi
 done
 
 # An exact publisher on the other route can queue before either early exit.
@@ -1268,6 +1309,7 @@ inventory = json.dumps([
     {"total_count": len(runs), "workflow_runs": runs[100:]},
 ])
 mock_reads = """
+fetch_workflow_runs() { printf '%s' "$inventory"; }
 verify_branch_publication() {
   [[ "$3/$1" == success/1 || "$3/$1" == skipped/* && "$1" != 1 ]] || return 1
   printf '%s\n' 1
@@ -1279,7 +1321,7 @@ confirm_branch_publication_attempt() {
 }
 """
 harness = (
-    'wait_mode=branch; head_sha="$1"; image_tag="$1"; base_sha=""; merge_sha=""; stale_id="$2"; deadline=$((SECONDS + 10))\n'
+    'wait_mode=branch; head_sha="$1"; image_tag="$1"; base_sha=""; merge_sha=""; stale_id="$2"; GITHUB_REPOSITORY="example/firemud"; deadline=$((SECONDS + 10))\n'
     + function("read_run_state", "fetch_publisher_runs")
     + function("find_earlier_branch_publication", "verify_branch_candidate")
     + mock_reads
@@ -1301,6 +1343,19 @@ PY_BRANCH_PAGES
 GH_FIXTURE=branch_paginated HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
   timeout 15s bash "$WAITER" "$head_sha" >"$TEMP_DIR/branch-paginated.out"
 grep -Fq 'Matching runtime-images workflow 103 succeeded' "$TEMP_DIR/branch-paginated.out"
+
+# New matching branch work can appear after reading the older promotion.
+branch_state="$TEMP_DIR/branch-newer-during-fallback-state"
+branch_newer_status=0
+branch_newer_output="$(
+  GH_FIXTURE=branch_newer_during_fallback GH_FIXTURE_STATE="$branch_state" GH_FIXTURE_CLOCK_STEP=4 \
+    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    timeout 20s bash "$WAITER" "$head_sha" 2>&1
+)" || branch_newer_status=$?
+test "$branch_newer_status" = 1
+test -e "$branch_state.newer-observed"
+grep -Fq 'Waiting for runtime-images workflow 210' <<<"$branch_newer_output"
+if grep -Fq 'has verified promotion' <<<"$branch_newer_output"; then exit 1; fi
 
 # An intermediate skip can be bypassed only while its exact attempt remains
 # current, including after the older candidate's successful jobs were read.

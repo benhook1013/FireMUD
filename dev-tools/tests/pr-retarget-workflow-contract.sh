@@ -1859,7 +1859,10 @@ if [[ "$*" == *"publish-pr-runtime-images.yml"* ]]; then
   }
   if [[ -n "${CONTRACT_PUBLISHER_PAYLOAD:-}" ]]; then
     if [[ -n "${CONTRACT_LATE_PUBLISHER_MARKER:-}" ]]; then
-      if [[ "$*" == *created=2026-07-24T00:05:00Z..* ]]; then
+      if [[ "$*" == *'event=workflow_run&'* ]]; then
+        printf '%s\n' '[{"total_count":0,"workflow_runs":[]}]'
+        exit 0
+      elif [[ "$*" == *created=2026-07-24T00:05:00Z..* ]]; then
         : >"$CONTRACT_LATE_PUBLISHER_MARKER"
         printf '%s\n' '[{"total_count":0,"workflow_runs":[]}]'
         exit 0
