@@ -7445,8 +7445,10 @@ for retry_eligibility_case in priority removed malformed superseded; do
     FAKE_METADATA_IMAGE_TAG="pr-merge-cccccccccccccccccccccccccccccccccccccccc" \
     run_deploy_target_fixture "retry-eligibility-$retry_eligibility_case" 0 "$expected_message"
   retry_eligibility_output="$TEMP_DIR/deploy-target-retry-eligibility-$retry_eligibility_case.output"
-  if [[ "$retry_base_unavailable" == true ]]; then
-    ! grep -Fq '/git/ref/heads/' "${retry_eligibility_output%.output}.gh.log"
+  if [[ "$retry_base_unavailable" == true ]] &&
+    grep -Fq '/git/ref/heads/' "${retry_eligibility_output%.output}.gh.log"; then
+    echo "Ineligible retry performed a deployment-only ref lookup" >&2
+    exit 1
   fi
   if [[ "$retry_eligibility_case" == removed ]]; then
     grep -Fxq 'action=none' "$retry_eligibility_output"
