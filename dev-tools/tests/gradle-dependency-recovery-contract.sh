@@ -523,12 +523,13 @@ assert_rate_limit_delay
 assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
 assert_output_contains "refreshed-compile-classpath"
 
-for mutation in auth wrong-module compile-started unrelated-guava-artifact; do
+for mutation in auth wrong-module unterminated-configuration compile-started unrelated-guava-artifact; do
   new_case "compile-classpath-429-$mutation"
   write_compile_classpath_429_cause
   case "$mutation" in
     auth) sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
     wrong-module) sed -i 's/:account-service:compileClasspath/:common-platform-core:compileClasspath/' "$CASE_DIR/cause.log" ;;
+    unterminated-configuration) sed -i "s/:account-service:compileClasspath'\./:account-service:compileClasspathX./" "$CASE_DIR/cause.log" ;;
     compile-started) sed -i '1i > Task :account-service:compileJava FAILED' "$CASE_DIR/cause.log" ;;
     unrelated-guava-artifact) sed -i 's/guava-33.6.0-jre.jar/guava-33.6.0-unrelated.jar/g' "$CASE_DIR/cause.log" ;;
   esac

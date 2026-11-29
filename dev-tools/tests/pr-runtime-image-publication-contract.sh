@@ -261,12 +261,25 @@ base = {
 
 def evaluate(event, expression_source=group):
     def expression(match):
-        code = match.group(1).replace("&&", " and ").replace("||", " or ")
-        code = re.sub(r"\bnull\b", "None", code)
+        parts = re.split(r"('(?:''|[^'])*')", match.group(1))
+        for index, part in enumerate(parts):
+            if index % 2:
+                parts[index] = repr(part[1:-1].replace("''", "'"))
+                continue
+            part = part.replace("&&", " and ").replace("||", " or ")
+            parts[index] = re.sub(r"\bnull\b", "None", part)
+        code = "".join(parts)
         # Only the checked-in expression is code; event values remain data.
         return str(eval(code, {"__builtins__": {}}, {
             "github": Context(event), "format": lambda template, *args: template.format(*args)}))
     return re.sub(r"\$\{\{(.*?)\}\}", expression, expression_source)
+
+quoted_null = "${{ 'null' == 'None' && 'wrong' || 'preserved' }}"
+assert evaluate({}, quoted_null) == "preserved", "quoted null text must not be rewritten as expression null"
+quoted_escape = "${{ 'left it''s right' == 'left it''s right' && 'preserved' || 'wrong' }}"
+assert evaluate({}, quoted_escape) == "preserved", (
+    "Actions doubled-quote escapes must remain inside their string literal"
+)
 
 run_name = yaml.load(source, Loader=yaml.BaseLoader)["run-name"]
 callback_event = dict(base, event_name="workflow_run", event={"workflow_run": {
@@ -2174,12 +2187,12 @@ PY_DIGEST
   exit 0
 fi
 if [[ "${1:-}" == buildx && "${2:-}" == imagetools && "${3:-}" == create ]]; then
-  printf '%s\n' "$*" >> "$RUNTIME_REGISTRY_MARKER"
   [[ $# -eq 7 && "$4" == --prefer-index=false && "$5" == --tag && "$7" == *@sha256:* ]] || exit 2
   if [[ -f "$RUNTIME_HEAD_MOVED_MARKER" && ( "$6" == *:develop || "$6" == *:latest ) ]]; then
     echo "runtime fixture refused a mutable alias write after observed branch movement" >&2
     exit 99
   fi
+  printf '%s\n' "$*" >> "$RUNTIME_REGISTRY_MARKER"
   exit 0
 fi
 echo "unexpected runtime docker command: $*" >&2
@@ -2475,11 +2488,34 @@ if run_runtime source-digest-mismatch; then
 fi
 [[ ! -e "$fixture_dir/runtime-registry-marker" ]]
 
-if run_runtime target-digest-mismatch; then
+if run_runtime target-digest-mismatch 2>"$fixture_dir/runtime-target-digest-error"; then
   echo "runtime publisher accepted a stored digest mismatch after the alias write" >&2
   exit 1
 fi
-[[ $(wc -l < "$fixture_dir/runtime-registry-marker") -eq 1 ]]
+fixed_account_digest="$(jq -er '."account-service"' "$fixture_dir/fixed-digests.json")"
+expected_mismatch="Promoted runtime tag ${expected_account}:${head_sha} does not match candidate digest ${candidate_digest} (got ${fixed_account_digest})."
+if ! grep -Fxq "$expected_mismatch" "$fixture_dir/runtime-target-digest-error"; then
+  echo "runtime post-write mismatch diagnostic did not match: $expected_mismatch" >&2
+  cat "$fixture_dir/runtime-target-digest-error" >&2
+  exit 1
+fi
+expected_fixed_write="buildx imagetools create --prefer-index=false --tag ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}"
+if [[ "$(<"$fixture_dir/runtime-registry-marker")" != "$expected_fixed_write" ]]; then
+  echo "runtime fixture did not record the exact validated fixed-tag write: $expected_fixed_write" >&2
+  cat "$fixture_dir/runtime-registry-marker" >&2
+  exit 1
+fi
+fixed_target="${expected_account}:${head_sha}"
+if ! grep -Fxq "benhook1013/account-service/manifests/${head_sha}" "$fixture_dir/runtime-manifest-log"; then
+  echo "runtime publisher did not preflight the fixed target: $fixed_target" >&2
+  cat "$fixture_dir/runtime-manifest-log" >&2
+  exit 1
+fi
+if [[ "$(tail -n 1 "$fixture_dir/runtime-inspect-log")" != "$fixed_target" ]]; then
+  echo "runtime publisher did not reread the exact fixed target after writing: $fixed_target" >&2
+  cat "$fixture_dir/runtime-inspect-log" >&2
+  exit 1
+fi
 
 rm -f "$fixture_dir/runtime-registry-marker"
 inspect_status=0

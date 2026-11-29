@@ -84,7 +84,7 @@ docker() {
     compose\ *)
       shift
       local -a compose_options=()
-      while [[ "${1:-}" == -f ]]; do
+      while [[ "${1:-}" == -f || "${1:-}" == --project-directory ]]; do
         [[ $# -ge 3 ]] || return 97
         compose_options+=("$1" "$2")
         shift 2
@@ -127,12 +127,15 @@ docker() {
               | if $drift == "image" then .services.gateway.image = "example.invalid/gateway:older"
                 elif $drift == "build" then .services.gateway.build = {context:"."}
                 else . end
-            '
+            ' | tee "$config_marker.json"
             return
           fi
           if [[ "$operation" == up ]]; then
-            [[ "$protected_options_match" == true && $# -eq 3 && "$2" == -d && "$3" == --remove-orphans &&
+            [[ ${#compose_options[@]} -eq 4 && "${compose_options[0]}" == --project-directory &&
+              "${compose_options[1]}" == "$compose_root" && "${compose_options[2]}" == -f &&
+              $# -eq 3 && "$2" == -d && "$3" == --remove-orphans &&
               -f "$config_marker" && "$(<"$config_marker")" == "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" ]] || return 94
+            cmp -s "$config_marker.json" "${compose_options[3]}" || return 94
             printf '%s\n' up >>"$startup_marker"
           fi
         fi
@@ -552,7 +555,9 @@ import yaml
 workflow = yaml.safe_load(Path(sys.argv[1]).read_text())
 steps = {step.get("name"): step for job in workflow["jobs"].values() for step in job["steps"]}
 Path(sys.argv[2]).write_text(steps["Install the trusted digest-aware smoke override"]["run"])
-Path(sys.argv[3]).write_text(steps["🧪 Run Canonical Image Smoke Proof"]["run"])
+smoke_step = steps["🧪 Run Canonical Image Smoke Proof"]
+assert smoke_step["env"]["FIREMUD_SMOKE_RUNTIME_DIGESTS"] == "${{ inputs.runtime_digests }}"
+Path(sys.argv[3]).write_text(smoke_step["run"])
 print(steps["Export exact runtime image references"]["run"])
 PY_EXPORT
   local workflow_sha
@@ -581,6 +586,13 @@ PY_EXPORT
   [[ -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-config.docker-config-json" ]]
   [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-config.up" ]]
   [[ ! -e "$TEST_OWNERSHIP_DIR/disallowed-compose-operations" ]]
+
+  local invalid_digest_map
+  invalid_digest_map="$(jq -c '.postgres = ."world-management-service" | del(."world-management-service")' <<<"$digest_map")"
+  FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$invalid_digest_map" \
+    run_diagnostic_smoke_case digest-wrong-service false 0 false 1
+  grep -Fxq 'Protected smoke requires exactly the canonical runtime image services' "$ERR_FILE"
+  [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-wrong-service.up" ]]
 
   local drift
   local retained_run_id="$TEST_RUN_ID-digest-pinned"

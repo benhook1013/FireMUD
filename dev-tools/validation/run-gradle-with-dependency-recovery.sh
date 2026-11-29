@@ -499,6 +499,10 @@ classify_failure_body() {
         sub(/[.]$/, "", configuration_name)
         quote = sprintf("%c", 39)
         if (substr(configuration_name, 1, 1) == quote) {
+          if (length(configuration_name) < 3 || substr(configuration_name, length(configuration_name)) != quote) {
+            invalid++
+            next
+          }
           configuration_name = substr(configuration_name, 2, length(configuration_name) - 2)
         }
         resolved_configuration = configuration_name

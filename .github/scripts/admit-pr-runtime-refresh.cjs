@@ -377,8 +377,8 @@ module.exports = async function admitPrRuntimeRefresh({
     return [...merged.values()];
   };
   const rankRuns = (left, right) => Date.parse(right.created_at) - Date.parse(left.created_at);
-  const collectCompletedSuccessors = async (createdSince, runs) => {
-    for (const event of inventoryEvents) {
+  const collectCompletedSuccessors = async (createdSince, runs, events = inventoryEvents) => {
+    for (const event of events) {
       const completed = [];
       await collectInventory(event, 'completed', createdSince, completed);
       if (event === 'repository_dispatch' && completed.length > 0) {
@@ -398,21 +398,30 @@ module.exports = async function admitPrRuntimeRefresh({
   };
   const readNewestExact = async () => {
     const exactRuns = [];
+    const completeEvents = [];
     try {
       for (const event of inventoryEvents) {
-        if (!await collectInventory(event, undefined, undefined, exactRuns)) {
-          // Retained completed history must not exhaust the active-work budget.
-          for (const status of activeStatuses) {
-            await collectInventory(event, status, undefined, exactRuns);
+        const eventRuns = [];
+        try {
+          if (!await collectInventory(event, undefined, undefined, eventRuns)) {
+            // Retained completed history must not exhaust the active-work budget.
+            for (const status of activeStatuses) {
+              await collectInventory(event, status, undefined, eventRuns);
+            }
           }
+        } catch {
+          core.warning('Runtime active-run inventory was incomplete or ambiguous; checking the independent producer route.');
+          continue;
         }
+        exactRuns.push(...eventRuns);
+        completeEvents.push(event);
       }
 
       const activeRuns = mergeRunObservations(exactRuns.filter(run => activeStatuses.has(run.status)));
       activeRuns.sort(rankRuns);
       if (activeRuns.length === 0) return null;
       // An older active producer only matters if no newer completed run supersedes it.
-      await collectCompletedSuccessors(secondsUtc(Date.parse(activeRuns[0].created_at)), activeRuns);
+      await collectCompletedSuccessors(secondsUtc(Date.parse(activeRuns[0].created_at)), activeRuns, completeEvents);
       const mergedRuns = mergeRunObservations(activeRuns);
       mergedRuns.sort(rankRuns);
       if (mergedRuns.length > 1 && Date.parse(mergedRuns[0].created_at) === Date.parse(mergedRuns[1].created_at)) {

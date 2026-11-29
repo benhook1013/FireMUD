@@ -99,7 +99,7 @@ function admissionFixture() {
         if (admissionRuns.has(run_id)) return {data: {...admissionRuns.get(run_id)}};
         state.producerReads.push(run_id);
         const run = runs.find(run => run.id === run_id);
-        return {data: state.refreshProducer ? state.refreshProducer(run) : run};
+        return {data: structuredClone(state.refreshProducer ? state.refreshProducer(run) : run)};
       },
       getWorkflowRunAttempt: async ({owner, repo, run_id, attempt_number}) => {
         assert.equal(owner, 'example');
@@ -2439,8 +2439,7 @@ test('admission retains the refresh fallback when active inventory exceeds its b
   assert.equal(f.sent.length, 1);
   assert.ok(f.warnings.some(warning => warning.includes('inventory was incomplete')));
 });
-test('duplicate unrelated run ID across the 101-row page boundary keeps fallback available', async () => {
-  const f = admissionFixture();
+function duplicateProducerInventory(f) {
   const originalListRuns = f.admission.github.rest.actions.listWorkflowRuns;
   const firstPage = Array.from({length: 100}, (_, index) => f.makePullRequestRun({
     id: 900 + index, display_title: 'unrelated runtime work', status: 'queued', conclusion: null,
@@ -2455,6 +2454,11 @@ test('duplicate unrelated run ID across the 101-row page boundary keeps fallback
     }
     return originalListRuns(query);
   };
+}
+
+test('duplicate unrelated run ID across the 101-row page boundary keeps fallback available', async () => {
+  const f = admissionFixture();
+  duplicateProducerInventory(f);
 
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.state.lookups[0].runIds.length + f.state.lookups[1].runIds.length, 101);
@@ -2462,11 +2466,15 @@ test('duplicate unrelated run ID across the 101-row page boundary keeps fallback
   assert.equal(f.sent.length, 1);
   assert.ok(f.warnings.some(warning => warning.includes('inventory was incomplete')));
 });
-test('a separate complete exact active inventory still suppresses dispatch', async () => {
+test('a proven exact dispatch producer survives the inconsistent native inventory', async () => {
   const f = admissionFixture();
-  f.runs.push(f.makePullRequestRun({status: 'queued'}));
+  duplicateProducerInventory(f);
+  const trustedReceiver = producer(f);
+  f.runs.push(trustedReceiver);
+  proveFixtureDispatchBase(f, trustedReceiver);
   assert.equal(await admitRuntimeRefresh(f.admission), 'already-active');
   assert.equal(f.sent.length, 0);
+  assert.ok(f.warnings.some(warning => warning.includes('inventory was incomplete')));
 });
 test('qualified trusted default workflow path suppresses exact dispatch', async () => {
   const f = admissionFixture(); const r = producer(f);

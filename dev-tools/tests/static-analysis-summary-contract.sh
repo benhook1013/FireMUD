@@ -18,6 +18,15 @@ assert "concurrency" not in workflow, "unvalidated callbacks must not share a wo
 resolver = workflow["jobs"]["resolve-summary-target"]
 publisher = workflow["jobs"]["publish-summary"]
 assert resolver["permissions"] == {}, "resolver must not receive write authority"
+expected_publisher_permissions = {
+    "contents": "read",
+    "actions": "read",
+    "pull-requests": "write",
+}
+effective_publisher_permissions = publisher.get("permissions", workflow.get("permissions"))
+assert effective_publisher_permissions == expected_publisher_permissions, (
+    "publisher must retain only the exact permissions required to read producer evidence and update PR summaries"
+)
 assert resolver["if"] == "${{ github.event.workflow_run.event == 'pull_request' }}"
 assert publisher["needs"] == ["resolve-summary-target"]
 assert publisher["if"] == "${{ needs.resolve-summary-target.outputs.pull-number != '' }}"
@@ -853,6 +862,7 @@ async function assertExactBaseRef() {
   const originalPaginate = github.paginate;
   const originalActions = github.rest.actions;
   const originalRequest = github.request;
+  const originalExistingBody = existingBody;
   currentBaseRef = "main";
   try {
     const pendingStart = calls.updated.length;
@@ -930,6 +940,7 @@ async function assertExactBaseRef() {
     }
   } finally {
     currentBaseRef = "develop";
+    existingBody = originalExistingBody;
     github.paginate = originalPaginate;
     github.rest.actions = originalActions;
     github.request = originalRequest;

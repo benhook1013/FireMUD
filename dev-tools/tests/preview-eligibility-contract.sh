@@ -358,20 +358,36 @@ extract_workflow_step_run "Resolve preview target metadata" "$target_metadata_ru
 extract_workflow_step_run "Resolve preview eligibility" "$eligibility_run"
 
 run_workflow_eligibility() {
-  local labels_json="$1"
+  local metadata_output="$1"
   local output="$2"
-  local base_ref="${3:-develop}"
+  local state base_ref author labels_json
+  state="$(sed -n 's/^state=//p' "$metadata_output")"
+  base_ref="$(sed -n 's/^base_ref=//p' "$metadata_output")"
+  author="$(sed -n 's/^author=//p' "$metadata_output")"
+  labels_json="$(sed -n 's/^labels_json=//p' "$metadata_output")"
   (
     cd "$ROOT_DIR"
     DERIVED_ACTION=deploy \
-      TARGET_STATE=open \
+      TARGET_STATE="$state" \
       TARGET_BASE_REF="$base_ref" \
-      TARGET_AUTHOR=human \
+      TARGET_AUTHOR="$author" \
       TARGET_LABELS_JSON="$labels_json" \
       GITHUB_OUTPUT="$output" \
       bash "$eligibility_run"
   )
 }
+
+python3 - "$PREVIEW_WORKFLOW" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+
+workflow = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
+steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+eligibility = [step for step in steps if step.get("name") == "Resolve preview eligibility"]
+if len(eligibility) != 1 or eligibility[0].get("env", {}).get("TARGET_BASE_REF") != "${{ steps.target-metadata.outputs.base_ref }}":
+    raise SystemExit("preview eligibility must consume the base ref resolved from the live PR tuple")
+PY
 
 event_metadata_output="$TEMP_DIR/event-metadata.out"
 (
@@ -385,7 +401,7 @@ event_labels_json="$(sed -n 's/^labels_json=//p' "$event_metadata_output")"
 test "$event_labels_json" = '[{"name":"preview:priority"},{"name":"quote\"slash\\label"}]'
 
 event_eligibility_output="$TEMP_DIR/event-eligibility.out"
-run_workflow_eligibility "$event_labels_json" "$event_eligibility_output"
+run_workflow_eligibility "$event_metadata_output" "$event_eligibility_output"
 grep -qx 'eligible=true' "$event_eligibility_output"
 grep -qx 'reason=eligible' "$event_eligibility_output"
 grep -qx 'priority=true' "$event_eligibility_output"
@@ -402,7 +418,7 @@ malformed_event_labels_json="$(sed -n 's/^labels_json=//p' "$malformed_event_met
 test "$malformed_event_labels_json" = '{}'
 malformed_event_eligibility_output="$TEMP_DIR/malformed-event-eligibility.out"
 run_workflow_eligibility \
-  "$malformed_event_labels_json" \
+  "$malformed_event_metadata_output" \
   "$malformed_event_eligibility_output"
 grep -qx 'eligible=false' "$malformed_event_eligibility_output"
 grep -qx 'reason=malformed-label-metadata' "$malformed_event_eligibility_output"
@@ -505,8 +521,7 @@ for live_base_ref in develop feature/stack; do
     DERIVED_BASE_REF="$live_base_ref" PR_BASE_REF="$PR_BASE_REF" \
     GITHUB_OUTPUT="$retarget_metadata" PATH="$TEMP_DIR/bin:$PATH" bash "$target_metadata_run"
   grep -Fxq "base_ref=$live_base_ref" "$retarget_metadata"
-  run_workflow_eligibility "$(sed -n 's/^labels_json=//p' "$retarget_metadata")" \
-    "$retarget_eligibility" "$live_base_ref"
+  run_workflow_eligibility "$retarget_metadata" "$retarget_eligibility"
   if [[ "$live_base_ref" == develop ]]; then
     grep -Fxq 'eligible=true' "$retarget_eligibility"
   else

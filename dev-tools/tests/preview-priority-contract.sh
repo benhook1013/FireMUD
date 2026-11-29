@@ -6037,8 +6037,11 @@ for job_name, job in jobs.items():
             key = (job_name, step.get("name"))
             assert key not in actual_revalidations, key
             actual_revalidations[key] = calls
+# Preparation checks eligibility on the exact source comparison in the
+# hosted workflow contract rather than repeating it with this helper.
 assert {job_name for job_name, _ in actual_revalidations} == set(expected_gates) - {
-    "publish-preparation-failure"
+    "prepare-runtime",
+    "publish-preparation-failure",
 }
 for (job_name, step_name), calls in actual_revalidations.items():
     expected_calls = (

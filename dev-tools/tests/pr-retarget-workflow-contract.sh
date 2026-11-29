@@ -580,9 +580,18 @@ def callback_group(branch, source_id, source_attempt, source_event="pull_request
     folded_values = {key: value.casefold() if isinstance(value, str) else value for key, value in values.items()}
 
     def evaluate(match):
-        expression = re.sub(r"github(?:\.[a-z_][a-z_0-9]*)+",
-                            lambda variable: repr(folded_values.get(variable.group(), "")), match.group(1).casefold())
-        expression = expression.replace("&&", " and ").replace("||", " or ").replace("null", "None")
+        expression = re.sub(
+            r"('(?:''|[^'])*'|\"(?:\\.|[^\"\\])*\")|"
+            r"(github(?:\.[a-z_][a-z_0-9]*)+)|\bnull\b",
+            lambda token: token.group(1)
+            if token.group(1) is not None
+            else repr(folded_values.get(token.group(2).casefold(), ""))
+            if token.group(2) is not None
+            else "None",
+            match.group(1),
+            flags=re.IGNORECASE,
+        )
+        expression = expression.replace("&&", " and ").replace("||", " or ")
         return str(eval(expression, {"__builtins__": {}, "format": lambda pattern, *args: pattern.format(*args)}))
 
     return re.sub(r"\$\{\{(.*?)\}\}", evaluate, selector).casefold()
@@ -598,6 +607,14 @@ assert callback_group("main", 7101, 1, "push", selector=case_only) == callback_g
 assert callback_group("main", 7101, 1, "push", selector=distinct) != callback_group(
     "main", 7101, 1, "push", conclusion="failure", selector=distinct
 ), "distinct keys must remain independently schedulable"
+quoted_path = "${{ 'github.event.workflow_run.conclusion' == 'success' && 'wrong' || 'right' }}"
+assert callback_group("main", 7101, 1, selector=quoted_path) == "right", (
+    "quoted callback strings must not be substituted as context paths"
+)
+quoted_null = "${{ 'null' == 'None' && 'wrong' || 'right' }}"
+assert callback_group("main", 7101, 1, selector=quoted_null) == "right", (
+    "quoted callback strings must not be rewritten as expression null"
+)
 
 for branch in ("main", "develop", "feature/parent"):
     substantive = callback_group(branch, 7001, 1)

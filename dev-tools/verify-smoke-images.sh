@@ -201,35 +201,57 @@ upsert_env_var() {
   mv "$tmp" "$file"
 }
 
-verify_pinned_runtime_images() {
-  docker compose "${COMPOSE_FILES[@]}" config --format json |
-    python3 -c '
+verify_pinned_runtime_images() (
+  # shellcheck source=dev-tools/hosted/shared/protected-runtime-image-registry.sh
+  source "$SMOKE_TOOLS_ROOT/dev-tools/hosted/shared/protected-runtime-image-registry.sh"
+  python3 -c '
 import json
 import os
+import re
 import sys
 
-digests = json.loads(os.environ["FIREMUD_SMOKE_RUNTIME_DIGESTS"])
-if not isinstance(digests, dict) or len(digests) != 11:
-    raise SystemExit("Protected smoke requires all 11 qualified runtime image digests")
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate digest-map key")
+        result[key] = value
+    return result
+
+try:
+    digests = json.loads(os.environ["FIREMUD_SMOKE_RUNTIME_DIGESTS"], object_pairs_hook=unique_object)
+except ValueError:
+    raise SystemExit("Protected smoke requires a valid digest map with unique service names") from None
+if not isinstance(digests, dict) or digests.keys() != set(sys.argv[1:]):
+    raise SystemExit("Protected smoke requires exactly the canonical runtime image services")
 
 services = json.load(sys.stdin)["services"]
 for service, digest in digests.items():
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise SystemExit(f"Protected smoke requires an exact digest for {service}")
     compose_name = "gateway" if service == "spring-cloud-gateway" else service
     rendered = services.get(compose_name, {})
     if rendered.get("image") != f"ghcr.io/benhook1013/{service}@{digest}" or rendered.get("build") is not None:
         raise SystemExit(f"Effective smoke Compose does not select the fixed digest without a build for {service}")
-'
+' "${services[@]}" <"$COMPOSE_CONFIG_FILE"
+)
+
+render_pinned_runtime_config() {
+  docker compose "${COMPOSE_FILES[@]}" config --format json >"$COMPOSE_CONFIG_FILE" &&
+    verify_pinned_runtime_images
 }
 
 compose_up_with_retry() {
   local attempt=1
   local max_attempts="$SMOKE_COMPOSE_UP_ATTEMPTS"
+  local -a startup_files=("${COMPOSE_FILES[@]}")
   while true; do
     if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
-      verify_pinned_runtime_images || return 1
+      render_pinned_runtime_config || return 1
+      startup_files=(--project-directory "$DOCKER_DIR" -f "$COMPOSE_CONFIG_FILE")
     fi
     COMPOSE_START_ATTEMPTED=true
-    if docker compose "${COMPOSE_FILES[@]}" "${COMPOSE_UP_ARGS[@]}"; then
+    if docker compose "${startup_files[@]}" "${COMPOSE_UP_ARGS[@]}"; then
       return 0
     fi
     if (( attempt >= max_attempts )); then
@@ -289,7 +311,8 @@ if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
     echo "Protected digest qualification cannot use local-only smoke images." >&2
     exit 1
   fi
-  verify_pinned_runtime_images
+  COMPOSE_CONFIG_FILE="$(mktemp)"
+  render_pinned_runtime_config
 elif [[ "$SMOKE_MINIO_LOCAL_ONLY" == "true" ]]; then
   COMPOSE_CONFIG_FILE="$(mktemp)"
   FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT=/tmp/firemud-compose-grpc-mtls-config-only \

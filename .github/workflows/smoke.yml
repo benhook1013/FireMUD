@@ -645,7 +645,7 @@ jobs:
             const canonicalLegacyRuntimeWorkflowSha256 = "db0acb4e51630b729eb92362ea3e748f3f96b06d8ef5ca466a718ded67725804";
             // Include held-admission proof, authenticated cleanup, and their executed inputs.
             const canonicalPlayClassifierSha256 = {
-              "dev-tools/verify-smoke-images.sh": "99e8fb43ba43596d8ac298fbfd35533383d462dcddc83b0affafffe8c434e8cc",
+              "dev-tools/verify-smoke-images.sh": "b58379185437c44022b362d72c88527bf9dffae37b567a202aff1e8698864499",
               "dev-tools/smoke/smoke_common.py": "a1e36948b500ac796295560cb8c22321ebe47eab78be9e1f4d58837053547534",
               "services/game-session-service/websocket-login-look-smoke.sh": "0a6fbc66f7bf16aaf065bf1228d5190be340ce25543112e39482b9325ad9a90b",
               "dev-tools/smoke/demo-smoke-defaults.sh": "8c9aae1abf005b47af3f313e0d635a666c74776733bcf5278a2e11ac9c8a18fb",
@@ -812,7 +812,53 @@ jobs:
                 [`${workflowPath}@${defaultBranch}`, `${workflowPath}@refs/heads/${defaultBranch}`].includes(source.path);
             }
 
-            async function verifyCanonicalSmokeProducer(run, candidate, identity) {
+            async function verifyRuntimeRefreshClaim(source, jobs, identity) {
+              if (source.event !== "repository_dispatch") return false;
+              const metadataJobs = jobs.filter(job => job.name === "Derive Runtime Image Metadata");
+              const [metadata] = metadataJobs;
+              if (metadataJobs.length !== 1 || !positiveInteger(metadata.id) ||
+                  metadata.run_id !== source.id || metadata.head_sha !== source.head_sha ||
+                  !canonicalJobMatchesAttempt(source, metadata) ||
+                  metadata.status !== "completed" || metadata.conclusion !== "success" ||
+                  !Array.isArray(metadata.steps) ||
+                  metadata.steps.some(step => typeof step?.name !== "string")) return false;
+              const markers = metadata.steps.filter(step => step.name.startsWith("Runtime refresh claim generation"));
+              const [marker] = markers;
+              if (markers.length !== 1 || marker.status !== "completed" || marker.conclusion !== "success") return false;
+              const claim = /^Runtime refresh claim generation ([1-9][0-9]*) attempt ([1-9][0-9]*) tag ([0-9a-f]{40})$/.exec(marker.name);
+              if (claim?.[0] !== marker.name || !positiveInteger(Number(claim[1])) ||
+                  claim[2] !== String(source.run_attempt)) return false;
+              const [, generation, , tagSha] = claim;
+              const baseRefHash = require("node:crypto").createHash("sha256").update(identity.baseRef).digest("hex");
+              const tagName = `firemud-runtime-refresh-intent/v1/pr-${prNumber}/${identity.mergeSha}/${baseRefHash}/g${generation}`;
+              const {data: ref} = await withTransientGitHubRetry("runtime refresh claim ref lookup", () =>
+                github.rest.git.getRef({owner, repo, ref: `tags/${tagName}`}));
+              if (ref?.ref !== `refs/tags/${tagName}` || ref.object?.type !== "tag" ||
+                  ref.object.sha !== tagSha) return false;
+              const {data: tag} = await withTransientGitHubRetry("runtime refresh claim tag lookup", () =>
+                github.rest.git.getTag({owner, repo, tag_sha: tagSha}));
+              const tagDate = Date.parse(tag?.tagger?.date);
+              if (tag?.sha !== tagSha || tag.tag !== tagName || tag.object?.type !== "commit" ||
+                  tag.tagger?.name !== "FireMUD Runtime Refresh" ||
+                  tag.tagger.email !== "runtime-refresh@firemud.dev" || !Number.isFinite(tagDate) ||
+                  new Date(tagDate).toISOString().replace(/\.\d{3}Z$/, "Z") !== tag.tagger.date ||
+                  typeof tag.message !== "string") return false;
+              const annotation = JSON.parse(tag.message);
+              const {witness_sha256: witnessDigest, owner_revision: ownerRevision} = annotation;
+              if (typeof witnessDigest !== "string" || witnessDigest.length !== 64 ||
+                  !/^[0-9a-f]{64}$/.test(witnessDigest) ||
+                  (Object.hasOwn(annotation, "owner_revision") &&
+                    (typeof ownerRevision !== "string" || ownerRevision.length !== 40 || !/^[0-9a-f]{40}$/.test(ownerRevision))) ||
+                  tag.object.sha !== (ownerRevision ?? identity.mergeSha)) return false;
+              const expected = {
+                pr_number: prNumber, base_ref: identity.baseRef, base_sha: identity.baseSha,
+                head_sha: identity.headSha, merge_sha: identity.mergeSha, generation,
+                witness_sha256: witnessDigest, owner_revision: ownerRevision,
+              };
+              return tag.message === `${JSON.stringify(expected)}\n`;
+            }
+
+            async function verifyCanonicalSmokeProducer(run, candidate, identity, requireRefreshClaim = false) {
               if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt)) return false;
               const { data: source } = await withTransientGitHubRetry(
                 "exact runtime workflow attempt lookup",
@@ -883,6 +929,14 @@ jobs:
                 const smoke = (job.steps ?? []).filter(step => step.name === "Run credential-free full-stack smoke");
                 if (definitionHash !== canonicalLegacyRuntimeWorkflowSha256 || smoke.length !== 1 ||
                     smoke[0].status !== "completed" || smoke[0].conclusion !== "success") return false;
+              }
+              if (requireRefreshClaim) {
+                try {
+                  if (!await verifyRuntimeRefreshClaim(source, jobs, identity)) return false;
+                } catch {
+                  core.info("Exact trusted refresh claim proof is unavailable; retain the native wait.");
+                  return false;
+                }
               }
               const { data: latest } = await withTransientGitHubRetry(
                 "current runtime attempt lookup",
@@ -1057,7 +1111,7 @@ jobs:
               return `${identity.sourceEvent}:${identity.baseRef}@${identity.baseSha}...${identity.headSha}#${identity.mergeSha}`;
             }
 
-            async function verifyCompletedCanonicalRuntime(run, identity) {
+            async function verifyCompletedCanonicalRuntime(run, identity, requireRefreshClaim = false) {
               if (run?.status !== "completed" || run.conclusion !== "success" ||
                   !positiveInteger(run.run_attempt)) return false;
               const jobs = await withTransientGitHubRetry("canonical runtime attempt jobs lookup", () =>
@@ -1070,7 +1124,7 @@ jobs:
                 step.name === "Run credential-free full-stack smoke");
               return producers.length === 1 && smoke.length <= 1 &&
                 (smoke.length === 0 || smoke[0].status !== "completed" || smoke[0].conclusion === "success") &&
-                await verifyCanonicalSmokeProducer(run, producers[0], identity);
+                await verifyCanonicalSmokeProducer(run, producers[0], identity, requireRefreshClaim);
             }
 
             function isRetryPrimary(selection, run) {
@@ -1414,29 +1468,35 @@ jobs:
                 }
                 const replacementTitle = replacementIdentity
                   ? runtimeDisplayTitle(replacementIdentity) : "";
-                const replacement = replacementIdentity && await findMatchingRuntimeImagesRun(
+                let replacement = replacementIdentity && await findMatchingRuntimeImagesRun(
                   "repository_dispatch", replacementTitle, replacementIdentity, selection
                 );
-                if (!replacement) {
-                  if (replacementIdentity && Date.now() - cancelledWait.observedAt >= cancelledReplacementTimeoutMs) {
-                    const finalReplacementIdentity = await resolveCurrentIdentity(
-                      "Rechecking the PR before timing out the cancelled replacement", true
-                    );
-                    if (finalReplacementIdentity?.obsolete) return;
-                    if (!finalReplacementIdentity || identityKey(finalReplacementIdentity) !== cancelledWait.identity) {
-                      if (finalReplacementIdentity) {
-                        cancelledWait.identity = identityKey(finalReplacementIdentity);
-                        cancelledWait.observedAt = Date.now();
-                      }
-                      await new Promise((resolve) => setTimeout(resolve, sleepMs));
-                      continue;
+                if (!replacement && replacementIdentity &&
+                    Date.now() - cancelledWait.observedAt >= cancelledReplacementTimeoutMs) {
+                  const finalReplacementIdentity = await resolveCurrentIdentity(
+                    "Rechecking the PR before timing out the cancelled replacement", true
+                  );
+                  if (finalReplacementIdentity?.obsolete) return;
+                  if (!finalReplacementIdentity || identityKey(finalReplacementIdentity) !== cancelledWait.identity) {
+                    if (finalReplacementIdentity) {
+                      cancelledWait.identity = identityKey(finalReplacementIdentity);
+                      cancelledWait.observedAt = Date.now();
                     }
+                    await new Promise((resolve) => setTimeout(resolve, sleepMs));
+                    continue;
+                  }
+                  replacement = await findMatchingRuntimeImagesRun(
+                    "repository_dispatch", replacementTitle, finalReplacementIdentity, selection
+                  );
+                  if (!replacement) {
                     core.setFailed(
                       `Cancelled runtime-images run ${matching.id} has no exact repository_dispatch replacement ` +
                       `after ${cancelledReplacementTimeoutMs / 60000} minutes`
                     );
                     return;
                   }
+                }
+                if (!replacement) {
                   core.info(
                     `Exact pull_request runtime-images run ${matching.id} was cancelled; waiting for an exact repository_dispatch replacement.`
                   );
@@ -1476,7 +1536,7 @@ jobs:
                   core.warning("Trusted refresh inventory is unavailable; retain the native wait.");
                 }
                 try {
-                  if (replacement && await verifyCompletedCanonicalRuntime(replacement, replacementIdentity)) {
+                  if (replacement && await verifyCompletedCanonicalRuntime(replacement, replacementIdentity, true)) {
                     core.info("A completed verified exact trusted refresh supersedes the pending native wait.");
                     selection.pendingPrimary = matching;
                     selection.pendingRefresh = refreshSelection.pendingPrimary;

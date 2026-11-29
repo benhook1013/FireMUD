@@ -466,6 +466,8 @@ def translate_actions(body, values):
     for token in tokenize.generate_tokens(io.StringIO(translated.strip()).readline):
         if token.type in (tokenize.NEWLINE, tokenize.NL):
             continue
+        if token.type == tokenize.COMMENT:
+            raise ValueError("Actions expressions do not allow comments")
         if token.type == tokenize.STRING and previous == tokenize.STRING:
             raise ValueError("Actions expression does not allow adjacent string literals")
         previous = token.type
@@ -694,7 +696,7 @@ for forbidden in ("{name}", "{0.attr}", "{0[0]}", "{0:04}", "{0!r}", "{{0}}", "{
 
 for expression in ("true || unsupported()", "false && unsupported()",
                    SUBSTANTIVE + " and true", "false or true", "True", "None", "not false",
-                   "0xffffffff != '-1'", "1_000 == 1000"):
+                   "0xffffffff != '-1'", "1_000 == 1000", "true # 0"):
     try:
         evaluate(expression, "edited", None)
     except ValueError:
@@ -704,6 +706,7 @@ for expression in ("true || unsupported()", "false && unsupported()",
 assert evaluate("github.event.changes.base.ref == null", "edited", None)
 assert not evaluate("'null' == 'None'", "edited", None)
 assert evaluate("'it''s' == 'IT''S'", "edited", None)
+assert evaluate("'head#0' == 'HEAD#0'", "edited", None)
 try:
     evaluate("true && 'run' 'me'", "edited", None)
 except ValueError:
@@ -917,6 +920,26 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
                 raise SystemExit(f"{workflow} {gate_name} must enforce failure for {action}")
         if not pr_only and not evaluate(condition, None, None, event="push"):
             raise SystemExit(f"{workflow} {gate_name} must enforce failure on push")
+    if workflow == "ci.yml":
+        step = result_steps[0]
+        successful_results = {name: "success" for name, binding in step["env"].items()
+                              if binding.endswith(".result }}")}
+        validation_inputs = dict.fromkeys((
+            "DOCS_CHANGED", "FRONTEND_CHANGED", "PYTHON_CHANGED", "DESIGN_DOCS_CHANGED",
+            "VALIDATION_PYTHON_CHANGED", "POSTGRES_RUNTIME_PROOF_CHANGED", "OTHER_MODULES_AFFECTED",
+            "ACCOUNT_MODULE_AFFECTED", "GAME_SESSION_MODULE_AFFECTED", "WORLD_MODULE_AFFECTED",
+        ), "true")
+        validation_inputs["LIGHTWEIGHT_ONLY"] = "false"
+        for changes in ("success", "failure"):
+            outcome = subprocess.run(["bash", "-e", "-c", step["run"]], check=False, capture_output=True,
+                                     env={**os.environ, **successful_results, **validation_inputs,
+                                          "CHANGES_RESULT": changes}, text=True)
+            if changes == "success" and outcome.returncode != 0:
+                raise SystemExit(f"Validation enforcement rejected successful dependencies: {outcome.stderr}")
+            if changes == "failure" and (
+                outcome.returncode != 1 or "Change detection did not succeed: failure" not in outcome.stderr
+            ):
+                raise SystemExit("Validation enforcement did not fail for failed change detection")
     if workflow == "codeql.yml":
         detector_condition = data["jobs"]["changes"].get("if", "")
         for action, base_ref in (("edited", retarget_change), ("opened", None), ("synchronize", None), ("reopened", None)):
@@ -1227,6 +1250,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   let movedDuringLookup = false;
   let refreshFailureSelected = false;
   let refreshAttempt = 1;
+  let replacementMissingAtDeadline = false;
+  let replacementVisibleAfterComparison = false;
   const terminalRefresh = selectionCase.startsWith("retarget-refresh-failure-");
   const baseMoved = () => movedDuringLookup ||
     (["cancelled-live-tuple-moves", "cancelled-first-live-tuple-moved"].includes(selectionCase) && now - start >= 4 * 60 * 1000);
@@ -1270,6 +1295,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     git: { getRef: async ({ref}) => {
       assert.equal(ref, "heads/develop");
       if (baseUnavailable()) return {data: {object: null}};
+      if (replacementMissingAtDeadline) replacementVisibleAfterComparison = true;
       if (refreshFailureSelected && selectionCase === "retarget-refresh-failure-rerun") refreshAttempt = 2;
       return {data: {object: {sha: baseMoved() ? movedBase : base}}};
     } },
@@ -1314,6 +1340,11 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       replacementSearchMinutes.push(elapsedMinutes);
       const replacement = {...cancelledSource(44), event: "repository_dispatch",
         status: "completed", conclusion: "success", created_at: "2026-09-01T00:08:00Z"};
+      if (selectionCase === "cancelled-replacement-visible-during-final-comparison") {
+        if (elapsedMinutes >= 5) replacementMissingAtDeadline = true;
+        yield {data: replacementVisibleAfterComparison ? [replacement] : []};
+        return;
+      }
       if (terminalRefresh) {
         refreshFailureSelected = true;
         const ref = selectionCase.endsWith("-old-ref") ? "main" : "develop";
@@ -1494,6 +1525,13 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.equal(cancelled.failures.length, 1);
   assert.match(cancelled.failures[0], /cancelled/i);
   assert.ok(cancelled.minutes <= 5.25, "cancelled source without an exact replacement remains bounded");
+  const visibleDuringFinalComparison = await scenario("cancelled", 0, "cancelled-replacement-visible-during-final-comparison");
+  assert.deepEqual(visibleDuringFinalComparison.failures, [],
+    "a replacement appearing at the final live comparison qualifies through the ordinary proof checks");
+  assert.equal(visibleDuringFinalComparison.minutes, 5);
+  assert.ok(visibleDuringFinalComparison.replacementSearchMinutes.filter(minute => minute === 5).length >= 2);
+  assert(visibleDuringFinalComparison.latestRunsRead.includes(44));
+  assert(visibleDuringFinalComparison.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 1));
   const unavailableComparison = await scenario("cancelled", 0, "cancelled-live-tuple-unavailable");
   assert.equal(unavailableComparison.failures.length, 1);
   assert.match(unavailableComparison.failures[0], /cancelled/i);
@@ -1565,6 +1603,9 @@ const execute = new Function("github", "context", "core", "Date", "setTimeout", 
 const head = "a".repeat(40), base = "b".repeat(40), merge = "c".repeat(40), defaultSha = "d".repeat(40);
 const repository = "example/firemud";
 const title = `Build Runtime Images secure-pr-artifact pr-42 base-${base} head-${head} merge-${merge} mode-required`;
+const claimSha = "9".repeat(40);
+const claimBaseRefHash = require("node:crypto").createHash("sha256").update("develop").digest("hex");
+const claimTagName = `firemud-runtime-refresh-intent/v1/pr-42/${merge}/${claimBaseRefHash}/g1`;
 async function scenario(kind, event = "pull_request", captureLookupFailure = false, {
   finalComparisonUnavailable = false,
 } = {}) {
@@ -1625,6 +1666,11 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     check_run_url: `https://api.github.com/repos/${repository}/check-runs/100`,
     name: "PR Full-Stack Smoke (runtime-required=true)", status: "completed", conclusion: "success",
     steps: [{name: "Known canonical transition PLAY failure with successful authenticated cleanup", status: "completed", conclusion: "skipped"}]};
+  const claimReads = [];
+  const metadata = {...job, id: 110, name: "Derive Runtime Image Metadata", steps: kind.endsWith("-missing-marker") ? [] : [{
+    name: `Runtime refresh claim generation 1 attempt ${kind.endsWith("-stale-marker") ? 2 : 1} tag ${claimSha}`,
+    status: "completed", conclusion: "success",
+  }]};
   if (kind === "marker-missing") job.steps = [];
   if (kind === "duplicate-legacy-missing-step") job.steps = [];
   if (kind === "duplicate-legacy-successful-step") {
@@ -1687,7 +1733,29 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
       }
       return {data: {state: "open", head: {sha: head}, base: {ref: kind === "stale-final" && reads > 3 ? "other" : "develop", sha: tupleAdvanced() ? nextBase : base}, merge_commit_sha: tupleAdvanced() ? nextMerge : merge}};
     }},
-    git: {getRef: async () => ({data: {object: {sha: tupleAdvanced() ? nextBase : base}}})},
+    git: {
+      getRef: async ({ref}) => {
+        if (ref.startsWith("tags/")) {
+          claimReads.push(ref);
+          return {data: {ref: `refs/tags/${claimTagName}`, object: {type: "tag", sha: claimSha}}};
+        }
+        return {data: {object: {sha: tupleAdvanced() ? nextBase : base}}};
+      },
+      getTag: async ({tag_sha}) => {
+        claimReads.push(tag_sha);
+        const ownerRevision = kind.endsWith("-merge-target") ? undefined : defaultSha;
+        const message = JSON.stringify({
+          pr_number: "42", base_ref: kind.endsWith("-wrong-base-ref") ? "main" : "develop",
+          base_sha: base, head_sha: head, merge_sha: merge, generation: "1",
+          witness_sha256: "8".repeat(64), owner_revision: ownerRevision,
+        });
+        return {data: {
+          sha: claimSha, tag: claimTagName, object: {type: "commit", sha: ownerRevision ?? merge},
+          tagger: {name: "FireMUD Runtime Refresh", email: "runtime-refresh@firemud.dev", date: "2026-09-01T00:00:00Z"},
+          message: message + "\n",
+        }};
+      },
+    },
     repos: {
       getCommit: async ({ref}) => ({data: {sha: ref, parents: [{sha: kind === "bad-parents" ? defaultSha : ref === nextMerge ? nextBase : base}, {sha: head}]}}),
       getContent: async ({ref, path}) => {
@@ -1862,7 +1930,9 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
       "failed-job": {conclusion: "failure"}, "pending-job": {status: "in_progress", conclusion: null},
     };
     snapshots += 1;
-    return ["duplicate-jobs", "duplicate-attempt-jobs"].includes(kind) ? [job, {...job, id: 101}] : [{...job, ...(mutations[kind] || {})}];
+    if (["duplicate-jobs", "duplicate-attempt-jobs"].includes(kind)) return [job, {...job, id: 101}];
+    const producer = {...job, ...(mutations[kind] || {})};
+    return event === "repository_dispatch" ? [producer, metadata] : [producer];
   }};
   github.paginate.iterator = async function* (method, input) {
     assert.equal(method, listRuns);
@@ -1953,7 +2023,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     yield {data: kind.startsWith("duplicate-") && !["duplicate-jobs", "duplicate-attempt-jobs"].includes(kind)
       ? [{...source, id: 43, created_at: "2026-09-01T00:00:01Z", status: "in_progress", conclusion: null}, source] : [source]};
   };
-  const clock = {now: () => now, parse: Date.parse};
+  const clock = class extends Date { static now() { return now; } };
   const modules = name => {
     if (name !== "node:crypto" || !kind.startsWith("duplicate-legacy-")) return require(name);
     return {createHash: algorithm => ({
@@ -1974,7 +2044,7 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   // The consumer can catch unavailable history; wrong fixture requests must
   // still fail the test even if that exception is absorbed in a proof lookup.
   for (const [, requested, returned] of nativeCancellationRequests) assert.equal(requested, returned);
-  return {failures, refs, snapshots, info, warnings, evidenceOrder, refreshInventoryReads, alternativeJobsReads, primaryInventoryReads,
+  return {failures, refs, snapshots, info, warnings, evidenceOrder, claimReads, refreshInventoryReads, alternativeJobsReads, primaryInventoryReads,
     completedPrimaryJobReads, acceptanceLookupAttempts, failedFinalPullReads, rerunStartedDuringFinalTupleRead, lookupFailure,
     fallbackReadOrder, movedNativeFailureObserved, nativeCancellationRequests};
 }
@@ -2008,7 +2078,23 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   assert(transientRefreshPull.info.some(line => line.includes("Found runtime-images run 43 with status=completed")));
   assert.deepEqual(transientRefreshPull.failures, []);
   assert.deepEqual((await scenario("legacy-positive")).failures, []);
-  assert.deepEqual((await scenario("pending-native-refresh", "repository_dispatch")).failures, [], "trusted successful refresh releases queued native wait");
+  for (const kind of ["pending-native-refresh", "pending-native-refresh-merge-target"]) {
+    const result = await scenario(kind, "repository_dispatch");
+    assert.deepEqual(result.failures, [], `${kind} releases the queued native wait with exact claim proof`);
+    assert.deepEqual(result.claimReads, [`tags/${claimTagName}`, claimSha], kind);
+  }
+  for (const kind of ["pending-native-refresh-wrong-base-ref", "pending-native-refresh-stale-marker",
+    "pending-native-refresh-missing-marker"]) {
+    const result = await scenario(kind, "repository_dispatch");
+    assert.match(result.failures[0], /Timed out waiting for the exact runtime-images/, kind);
+    assert(result.info.some(line => line.startsWith("Found runtime-images run 43 with status=queued")), kind);
+    assert(!result.info.some(line => line.includes("supersedes the pending native wait")), kind);
+    if (kind.endsWith("-wrong-base-ref")) {
+      assert.deepEqual(result.claimReads.slice(0, 2), [`tags/${claimTagName}`, claimSha], kind);
+    } else {
+      assert.deepEqual(result.claimReads, [], kind);
+    }
+  }
   const latePendingFailure = await scenario("pending-native-fails-after-final-order", "repository_dispatch");
   assert(latePendingFailure.warnings.some(line => line.includes("Pending runtime attempt changed before fallback proof")));
   assert.equal(latePendingFailure.failures.length, 1, "late native failure cannot inherit older refresh proof");
