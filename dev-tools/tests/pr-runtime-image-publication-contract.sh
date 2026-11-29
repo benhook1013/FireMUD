@@ -111,6 +111,7 @@ if not download < validate < login < publish:
 login_index = next(i for i, step in enumerate(publisher_steps) if step.get("name") == "Login to GHCR")
 source_fence = publisher_steps[login_index - 1]
 if (source_fence.get("name") != "Confirm current source attempt before registry login" or "if" in source_fence
+        or source_fence.get("continue-on-error", "false") != "false"
         or publisher_steps[login_index - 2].get("name") != "Load fixed-tag images"):
     raise SystemExit("the final source check must be unconditional and immediately before registry login, after image load")
 Path(sys.argv[11]).write_text(source_fence["run"], encoding="utf-8")
@@ -972,6 +973,8 @@ async function runReconcile({
           }
           let runs = [];
           if (workflowId === "ci.yml") runs = ciRuns;
+          if (workflowId === "runtime-images.yml" && event === "pull_request" && created === undefined &&
+              sourceCallback.event === "repository_dispatch") runs = [sourceRun];
           if (workflowId === "runtime-images.yml" && event === "pull_request" && created !== undefined) {
             assert.equal(requestedHead, head);
             assert(visibleRun, "the native reuse observation shares the post-request window");
@@ -1278,6 +1281,20 @@ async function runReconcile({
   const failedJob = {id: 122, name: "PR Full-Stack Smoke (runtime-required=true)", run_id: legacyFailedPlay.id,
     run_attempt: legacyFailedPlay.run_attempt, head_sha: legacyFailedPlay.head_sha, workflow_name: "Build Runtime Images",
     status: "completed", conclusion: "failure", started_at: "2026-01-06T00:00:01Z", completed_at: "2026-01-06T00:02:00Z", steps: [marker]};
+  const exactClaimJob = {id: 123, name: "Derive Runtime Image Metadata", run_id: legacyFailedPlay.id,
+    run_attempt: legacyFailedPlay.run_attempt, head_sha: legacyFailedPlay.head_sha, status: "completed", conclusion: "success",
+    steps: [{name: `Runtime refresh claim generation 1 attempt 1 tag ${"b".repeat(40)}`,
+      status: "completed", conclusion: "success"}]};
+  for (const [job, claimJob, posts] of [
+    [failedJob, exactClaimJob, 1],
+    [failedJob, {...exactClaimJob, steps: []}, 0],
+    [{...failedJob, steps: [{...marker, conclusion: "success"}]}, exactClaimJob, 0],
+  ]) {
+    const result = await runReconcile({sourceCallback: legacyFailedPlay, preflightRefreshRuns: [legacyFailedPlay],
+      refreshAttemptJobs: {[legacyFailedPlay.id]: {total_count: 2, jobs: [job, claimJob]}}});
+    assert.equal(result.failure, null);
+    assert.equal(result.postAttempts, posts, "typed failure callback requires exact claim and ordinary native failure");
+  }
   for (const [job, expectedPosts] of [
     [failedJob, 1],
     [{...failedJob, steps: [{...marker, started_at: null, completed_at: null}]}, 1],

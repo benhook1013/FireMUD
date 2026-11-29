@@ -912,7 +912,18 @@ def _validate_bootstrap_manifest(bootstrap_manifest: str) -> None:
         )
     if normalize_nonempty_lines(BOOTSTRAP_REQUIRED_RESOURCE_CLEANUP) not in normalized_lines:
         raise AssertionError("dev-demo bootstrap must report unconfirmed resource cleanup")
-    if re.search(r"\bdelete\s+(?:--[^\s]+\s+)*(?:pod(?:/|\s)|pods(?:/|\s))", normalized):
+    delete_commands = re.finditer(
+        r"(?m)^[ \t]*(?:(?:if|then|elif|do|command|!)[ \t]+)*kubectl[ \t]+"
+        r"(?:[^\n]*?[ \t]+)?delete(?=[ \t])([^\n]*)",
+        bootstrap_manifest.replace("\\\n", " "),
+    )
+    if any(
+        token in ("po", "pod", "pods", "--raw")
+        or token.startswith(("po/", "pod/", "pods/", "--raw="))
+        for command in delete_commands
+        if "delete" in shlex.split(command[0], comments=True)
+        for token in shlex.split(command[1], comments=True)
+    ):
         raise AssertionError("dev-demo bootstrap must keep the original Pod until result retention")
 
     player_bootstrap_requests = list(

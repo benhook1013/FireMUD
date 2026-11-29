@@ -1028,6 +1028,9 @@ class AccountTenantCapacityOwnerTest {
               assertThat(failure.code()).isEqualTo(Failure.TENANT_BILLING_BLOCKED);
               assertThat(failure.durableDenialId()).isNull();
             });
+    verify(f.issuances)
+        .readCurrentCommittedCandidateByJti(CapacityAdmissionTestFixture.DELEGATION_JTI);
+    verify(f.scopes).findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 

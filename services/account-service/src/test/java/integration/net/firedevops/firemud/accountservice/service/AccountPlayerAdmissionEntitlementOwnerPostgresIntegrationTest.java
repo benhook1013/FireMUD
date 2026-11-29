@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service;
 
+import static integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture.transactionalIssuanceOwner;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -50,6 +51,7 @@ import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepos
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayCredentialRequestBinding;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateExpiredException;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationPendingIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
@@ -618,6 +620,47 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isOne();
   }
 
+  @Test
+  void delegationExpiryDuringQualificationCommitsExactDenialAndSlot() {
+    Fixture f = fixture(true, true);
+    var request = capacityRequest(f);
+    var original = capacityRows(f.dsl);
+    f.onCapacitySourceRead.set(candidate -> {
+      assertThat(databaseNow(f.dsl)).isBefore(request.evidence().expiresAt());
+      awaitDatabaseExpiry(
+          DSL.using(f.dataSource, SQLDialect.POSTGRES), request.evidence().expiresAt());
+      var tokenExpiry = Instant.ofEpochSecond(candidate.identity().expiresAtEpochSecond());
+      f.clock.setInstant(
+          tokenExpiry.isAfter(request.evidence().expiresAt())
+              ? tokenExpiry
+              : request.evidence().expiresAt());
+      throw new CommittedCandidateExpiredException(candidate);
+    });
+
+    // Enter the five-second transaction while the evaluation is still current.
+    awaitDatabaseExpiry(f.dsl, request.evidence().expiresAt().minusSeconds(4));
+    f.clock.setInstant(databaseNow(f.dsl));
+    assertThat(f.clock.instant()).isBefore(request.evidence().expiresAt());
+    var decisionId = new AtomicReference<UUID>();
+    assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            error -> {
+              assertThat(error.code())
+                  .withFailMessage(
+                      "Unexpected refusal %s at %s", error.code(), error.getStackTrace()[0])
+                  .isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
+              assertThat(error.durableDenialId()).isNotNull();
+              decisionId.set(error.durableDenialId());
+            });
+    assertThat(f.onCapacitySourceRead).hasValue(null);
+    assertThat(f.capacityOwner.readRetainedAdmissionDenial(request, PEER).durableDenialId())
+        .isEqualTo(decisionId.get());
+    assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isOne();
+    assertThat(capacityRows(f.dsl).get("usage")).isEqualTo(original.get("usage"));
+    assertThat(capacityRows(f.dsl).get("reservations")).isEmpty();
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void deferredEvaluationExpiryRollsBackAccountReservationOrRearm(boolean rearm) {
@@ -678,7 +721,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     var recoveryExpiry = claimExpiry;
     var original = capacityRows(f.dsl);
     var beforeCommitReached = new AtomicBoolean();
-    f.onCapacitySourceRead.set(() ->
+    f.onCapacitySourceRead.set(candidate ->
         TransactionSynchronizationManager.registerSynchronization(
             new TransactionSynchronization() {
               @Override
@@ -1035,7 +1078,8 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     private final AccountPlayerAdmissionEntitlementOwner owner;
     private final AccountTenantCapacityOwner capacityOwner;
     private final AccountRepository capacityAccounts;
-    private final AtomicReference<Runnable> onCapacitySourceRead = new AtomicReference<>();
+    private final AtomicReference<java.util.function.Consumer<CommittedCandidateVerificationData>>
+        onCapacitySourceRead = new AtomicReference<>();
 
     private Fixture(DriverManagerDataSource dataSource, boolean join, boolean initializeCapacity) {
       this.dataSource = dataSource;
@@ -1227,14 +1271,21 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             dsl.connection(connection ->
                 assertThat(connection.getTransactionIsolation())
                     .isEqualTo(Connection.TRANSACTION_SERIALIZABLE));
-            Runnable onRead = onCapacitySourceRead.getAndSet(null);
-            if (onRead != null) onRead.run();
+            var onRead = onCapacitySourceRead.getAndSet(null);
+            if (onRead != null) onRead.accept(candidate);
             return Optional.of(candidate);
           });
       capacityAccounts = spy(new AccountRepository(dsl));
       capacityOwner =
           new AccountTenantCapacityOwner(
-              dsl, capacityAccounts, snapshots, issuances, scopes, transactions, clock, NAMESPACE);
+              dsl,
+              capacityAccounts,
+              snapshots,
+              transactionalIssuanceOwner(issuances, transactions),
+              scopes,
+              transactions,
+              clock,
+              NAMESPACE);
       var targets = mock(CanonicalGameplayAdmissionDecisionReadClient.class);
       controlledTarget(targets);
       owner =

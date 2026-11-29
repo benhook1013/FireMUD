@@ -222,17 +222,12 @@ jobs:
           echo "::error title=Missing Hosted identity requester credentials::Dev-demo deploy requires TRUSTED_HOSTED_IDENTITY_REQUESTER_KUBECONFIG when hosted-controller mode is enabled." >&2
           exit 1
 
-      - name: Reset dev-demo namespace for clean deploy
+      - name: Hold automatic dev-demo namespace reset
         if: ${{ steps.cluster-access.outputs.available == 'true' && steps.v2-migration-mode.outcome == 'success' && steps.v2-migration-mode.outputs.activation == 'false' }}
-        env:
-          KUBECONFIG: ${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig
-          EXPECTED_NAMESPACE_UID: ${{ steps.v2-migration-mode.outputs.namespace_uid }}
-          EXPECTED_DEPLOYED_HEAD: ${{ steps.v2-migration-mode.outputs.deployed_base_sha }}
         run: |
-          bash ./dev-tools/hosted/shared/delete-hosted-namespace.sh \
-            "${{ needs.dev-demo-plan.outputs.namespace }}" \
-            "${{ needs.dev-demo-plan.outputs.release_name }}" \
-            "$EXPECTED_NAMESPACE_UID" "$EXPECTED_DEPLOYED_HEAD"
+          echo "DEV_DEMO_STAGE=reset-safety" >> "$GITHUB_ENV"
+          echo "::error title=Dev-demo reset held::Automatic namespace reset requires durable external-action receipt custody and writer fencing under ADR 0185. Preserve the existing dev namespace and route recovery to the deployment and affected application owners." >&2
+          exit 1
 
       - name: Ensure dev-demo namespace exists
         id: prepare-namespace
@@ -1342,6 +1337,7 @@ jobs:
           DEPLOY_OUTCOME: ${{ steps.deploy-release.outcome }}
           RECORD_OUTCOME: ${{ steps.record-deployed-head.outcome }}
           BOOTSTRAP_OUTCOME: ${{ steps.bootstrap-smoke.outcome }}
+          BOOTSTRAP_POD_CLEANUP_OUTCOME: ${{ steps.cleanup-bootstrap-pod.outcome }}
           BOOTSTRAP_RESULT_READY: ${{ steps.bootstrap-smoke.outputs.result_ready }}
           BOOTSTRAP_RETENTION_OUTCOME: ${{ steps.retain-bootstrap-result.outcome }}
           BOOTSTRAP_NAMESPACE_RETENTION_OUTCOME: ${{ steps.preserve-bootstrap-result.outcome }}
@@ -1350,7 +1346,8 @@ jobs:
           failure_stage="${DEV_DEMO_STAGE:-unknown}"
           if [[ "$DEPLOY_OUTCOME" == success && "$RECORD_OUTCOME" != success ]]; then
             failure_stage=record-deployed-head
-          elif [[ "$BOOTSTRAP_RESULT_READY" == true && "$BOOTSTRAP_OUTCOME" == failure ]]; then
+          elif [[ "$BOOTSTRAP_POD_CLEANUP_OUTCOME" == failure ||
+                  ( "$BOOTSTRAP_RESULT_READY" == true && "$BOOTSTRAP_OUTCOME" == failure ) ]]; then
             failure_stage=bootstrap-cleanup
           elif [[ "$BOOTSTRAP_RESULT_READY" == true && "$BOOTSTRAP_RETENTION_OUTCOME" != success ]]; then
             failure_stage=retain-bootstrap-result
@@ -1378,7 +1375,7 @@ jobs:
                 echo "The target was recorded, but this attempt could not verify completion of the original smoke bootstrap. Use the [verification procedure]($guide) to inspect the existing release and refer bootstrap recovery to the affected owners."
               fi
               if [[ "$failure_stage" == bootstrap-cleanup ]]; then
-                echo "Bootstrap cleanup failed after producing the result. Verify cleanup of the temporary bootstrap resources before proceeding."
+                echo "Bootstrap cleanup failed after producing the result. Verify cleanup of the temporary bootstrap resources before clearing the hold."
               elif [[ "$failure_stage" == clear-bootstrap-hold ]]; then
                 echo "The bootstrap result was retained, but clearing the hold could not be confirmed. Verify the exact dev namespace UID and retained result before clearing the hold through owner recovery."
               fi

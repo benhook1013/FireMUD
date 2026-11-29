@@ -105,7 +105,7 @@ class TenantCapacityAdmissionGrpcCodecTest {
         .isEqualTo(result(creatingRequest));
     var exactRefusal =
         TenantCapacityAdmissionGrpcCodec.toRefusal(
-            creatingRequest, Failure.CAPACITY_QUOTA_EXCEEDED);
+            creatingRequest, Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
     var mixed = commitment.toBuilder().addRefusal(exactRefusal.getRefusal(0)).build();
     assertThatThrownBy(
             () -> TenantCapacityAdmissionGrpcCodec.requireResponse(creatingRequest, mixed))
@@ -115,10 +115,22 @@ class TenantCapacityAdmissionGrpcCodecTest {
     for (var code : List.of(Failure.TENANT_BILLING_BLOCKED, Failure.CAPACITY_QUOTA_EXCEEDED)) {
       Request request =
           CapacityAdmissionTestFixture.playerRequest(code == Failure.CAPACITY_QUOTA_EXCEEDED);
-      var response = TenantCapacityAdmissionGrpcCodec.toRefusal(request, code);
+      UUID decisionId = code.supportsDurableDenial() ? UUID.randomUUID() : null;
+      var response = TenantCapacityAdmissionGrpcCodec.toRefusal(request, code, decisionId);
       assertThat(TenantCapacityAdmissionGrpcCodec.readRefusal(request, response)).contains(code);
       assertThat(TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response))
-          .contains(new Refusal(code, null));
+          .contains(new Refusal(code, decisionId));
+      if (decisionId != null) {
+        assertThatThrownBy(() -> TenantCapacityAdmissionGrpcCodec.toRefusal(request, code))
+            .isInstanceOf(IllegalArgumentException.class);
+        var withoutReceipt =
+            response.toBuilder()
+                .setRefusal(0, response.getRefusal(0).toBuilder().clearDurableDenialId())
+                .build();
+        assertThatThrownBy(
+                () -> TenantCapacityAdmissionGrpcCodec.readRefusal(request, withoutReceipt))
+            .isInstanceOf(IllegalArgumentException.class);
+      }
       assertThatThrownBy(() -> TenantCapacityAdmissionGrpcCodec.requireResponse(request, response))
           .isInstanceOf(IllegalArgumentException.class);
       for (var malformed :
@@ -162,7 +174,8 @@ class TenantCapacityAdmissionGrpcCodecTest {
             TenantCapacityAdmissionGrpcCodec.toRefusal(request, Failure.TENANT_BILLING_BLOCKED))
         .isInstanceOf(IllegalArgumentException.class);
     var quota =
-        TenantCapacityAdmissionGrpcCodec.toRefusal(request, Failure.CAPACITY_QUOTA_EXCEEDED);
+        TenantCapacityAdmissionGrpcCodec.toRefusal(
+            request, Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
     var billing =
         quota.toBuilder()
             .setRefusal(
@@ -289,7 +302,9 @@ class TenantCapacityAdmissionGrpcCodecTest {
               .withDigest();
       assertThatThrownBy(() -> TenantCapacityAdmissionGrpcCodec.toRefusal(request, code))
           .isInstanceOf(IllegalArgumentException.class);
-      var originalRefusal = TenantCapacityAdmissionGrpcCodec.toRefusal(original, code);
+      var originalRefusal =
+          TenantCapacityAdmissionGrpcCodec.toRefusal(
+              original, code, code.supportsDurableDenial() ? UUID.randomUUID() : null);
       var wire =
           originalRefusal.toBuilder()
               .setRefusal(

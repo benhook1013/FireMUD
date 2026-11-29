@@ -570,7 +570,7 @@ for path in classifier_paths:
     if classifiers[path] != expected:
         raise SystemExit(
             f"Smoke Gate PLAY classifier fingerprint is stale: after reviewing {path}, update "
-            f"canonicalPlayClassifierSha256 in smoke.yml to {expected} for that path and rerun this contract."
+            f"canonicalPlayClassifierSha256 in .github/scripts/track-runtime-smoke.cjs to {expected} for that path and rerun this contract."
         )
     classifier_definitions[path] = {
         "type": "file", "path": path, "encoding": "base64",
@@ -665,6 +665,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
   const start = now;
   const failures = [];
   let typedCurrentChecks = 0;
+  let nativeCurrentChecks = 0;
+  let primaryInventoryReads = 0;
   const typedJobAttempts = [];
   const listRuns = async () => {}, listJobs = async () => {};
   const cancelledSource = runId => ({id: runId, workflow_id: 7, run_attempt: 1, event: "pull_request",
@@ -789,6 +791,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
         if (run_id === 42 && originalRerunComplete()) {
           return {data: currentPullRun(42, 2, "completed", "success")};
         }
+        if (selectionCase === "native-rerun-after-job-read") {
+          nativeCurrentChecks++;
+          return {data: currentPullRun(run_id, 2, nativeCurrentChecks === 1 ? "in_progress" : "completed",
+            nativeCurrentChecks === 1 ? null : outcome)};
+        }
+        if (!isPreExecutionCancelledRun(run_id)) return {data: currentPullRun(run_id, 1, "completed", outcome)};
         return {data: {...cancelledSource(run_id),
           run_attempt: selectionCase === "cancelled-changed-attempt" ? 2 : 1}};
       } },
@@ -809,14 +817,18 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
       assert.equal(input.attempt_number, 1);
       return {data: cancelledSource(input.run_id)};
   }, paginate: async (method, input) => {
-    if (method === listJobs) {
-      if (input.run_id === 44) return [smokeJob(44,
-        selectionCase === "recoverable-replacement-rerun" && typedCurrentChecks > 0 ? 2 : 1, typedSmokeConclusion)];
+    assert.equal(method, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs");
+    if (input.run_id === failedTyped.id && selectionCase.startsWith("recoverable-")) {
+      assert.equal(input.attempt_number, failedTyped.run_attempt);
+      return cancellationJobs(input.run_id);
+    }
+    if (input.run_id !== 44) {
       if (isPreExecutionCancelledRun(input.run_id)) return cancellationJobs(input.run_id);
       const runConclusion = selectionCase === "newer-failure-over-success" && input.run_id === 43 ? "failure" : outcome;
-      return [smokeJob(input.run_id, originalRerunComplete() && input.run_id === 42 ? 2 : 1, runConclusion)];
+      const expectedAttempt = originalRerunComplete() && input.run_id === 42 || nativeCurrentChecks > 0 ? 2 : 1;
+      assert.equal(input.attempt_number, expectedAttempt);
+      return [smokeJob(input.run_id, expectedAttempt, runConclusion)];
     }
-    assert.equal(method, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs");
     if (input.run_id === 44) {
       assert.ok([1, ...(selectionCase === "recoverable-replacement-rerun" ? [2] : [])].includes(input.attempt_number));
       typedJobAttempts.push(input.attempt_number);
@@ -847,6 +859,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
       return;
     }
     assert.equal(input.head_sha, head);
+    if (selectionCase === "transient-primary-inventory" && ++primaryInventoryReads <= 4) {
+      throw Object.assign(new Error("fixture transient primary inventory"), {code: "ECONNRESET"});
+    }
     const complete = now - start >= completedAtMinutes * 60 * 1000;
     const makeRun = (id, createdAt, status, conclusion) => ({id, workflow_id: 7, run_attempt: 1,
       event: "pull_request", head_sha: head, display_title: title, created_at: createdAt,
@@ -856,6 +871,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
         path: ".github/workflows/runtime-images.yml"} : {})});
     const active = makeRun(42, "2026-09-01T00:00:00Z", complete ? "completed" : "in_progress", complete ? outcome : null);
     const cancelled = makeRun(43, "2026-09-01T00:00:00Z", "completed", "cancelled");
+    if (selectionCase === "native-rerun-after-job-read") {
+      yield {data: [{...active, run_attempt: nativeCurrentChecks > 0 ? 2 : 1}]};
+      return;
+    }
     if (selectionCase === "recoverable-original-rerun" || selectionCase === "recoverable-replacement-rerun") {
       const originalPassing = selectionCase === "recoverable-original-rerun" && complete;
       yield {data: [{...cancelled, id: 42, run_attempt: originalPassing ? 2 : 1,
@@ -917,6 +936,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
   const success = await scenario("success", 30);
   assert.deepEqual(success.failures, [], "exact producer success after 25 minutes must be admitted");
   assert.equal(success.minutes, 30);
+  const transientInventory = await scenario("success", 0, "transient-primary-inventory");
+  assert.deepEqual(transientInventory.failures, []);
+  assert(transientInventory.minutes > 0.5, "an exhausted transport retry returns to bounded polling");
+  const nativeRerun = await scenario("success", 0, "native-rerun-after-job-read");
+  assert.deepEqual(nativeRerun.failures, []);
+  assert.equal(nativeRerun.minutes, 0.5, "superseded attempt proof must wait for a new exact selection");
   const failed = await scenario("failure", 30);
   assert.equal(failed.failures.length, 1);
   assert.match(failed.failures[0], /did not complete successfully/);
@@ -1199,7 +1224,6 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
     }
     return {data: {...source, ...(sourceMutations[kind] || {})}};
   }, paginate: async (method, input) => {
-    if (method === listJobs) { snapshots += 1; return kind === "duplicate-jobs" ? [job, {...job, id: 101}] : [job]; }
     assert.equal(method, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs");
     if (event === "repository_dispatch" && input.run_id === cancelledOriginal.id) return [];
     assert.equal(input.run_id, 42); assert.equal(input.attempt_number, 1);
@@ -6496,6 +6520,9 @@ async function dispatch(kind) {
     display_title: title, name: "Build Runtime Images", path: ".github/workflows/runtime-images.yml",
     repository: {full_name: repository}, head_repository: {full_name: repository}, head_branch: "develop",
     head_sha: "d".repeat(40), created_at: new Date(start).toISOString(), status: "queued", conclusion: null};
+  const completedRefresh = {...refresh, status: "completed", conclusion: "success",
+    run_started_at: refresh.created_at, updated_at: new Date(start + 10_000).toISOString()};
+  const earlierGainsClaim = ["earlier-gains-claim", "earlier-completes-with-claim"].includes(kind);
   const native = {...refresh, id: 109, event: "pull_request", head_branch: "feature", head_sha: head};
   const noise = Array.from({length: 101}, (_, i) => ({...refresh, id: 1000 + i, display_title: "unrelated"}));
   const github = {rest: {
@@ -6503,7 +6530,11 @@ async function dispatch(kind) {
       getWorkflow: async () => ({data: {id: 7, path: ".github/workflows/runtime-images.yml", name: "Build Runtime Images"}}),
       getWorkflowRun: async ({run_id}) => {
         assert.equal(run_id, refresh.id);
-        return {data: refresh};
+        return {data: posts && kind === "earlier-completes-with-claim" ? completedRefresh : refresh};
+      },
+      getWorkflowRunAttempt: async ({run_id, attempt_number}) => {
+        assert.deepEqual([run_id, attempt_number], [refresh.id, 1]);
+        return {data: completedRefresh};
       },
       listJobsForWorkflowRunAttempt: async ({run_id, attempt_number, per_page, page}) => {
         assert.deepEqual([run_id, attempt_number, per_page, page], [refresh.id, 1, 100, 1]);
@@ -6511,12 +6542,21 @@ async function dispatch(kind) {
         const marker = {name: `Runtime refresh claim generation 1 attempt ${claimAttempt} tag ${claimTag}`,
           status: "completed", conclusion: "success"};
         if (!posts) preflightJobReads++;
-        const steps = !posts && kind === "earlier-gains-claim" ? [] : [marker];
-        return {data: {total_count: 1, jobs: [{
+        const steps = !posts && earlierGainsClaim ? [] : [marker];
+        const jobs = [{
           id: 301, name: "Derive Runtime Image Metadata", run_id, run_attempt: attempt_number,
           head_sha: refresh.head_sha, status: "completed", conclusion: "success",
           steps,
-        }]}};
+        }];
+        if (posts && kind === "earlier-completes-with-claim") jobs.push({
+          ...jobs[0], id: 302, workflow_name: refresh.name, name: "PR Full-Stack Smoke (runtime-required=true)",
+          started_at: refresh.created_at, completed_at: completedRefresh.updated_at,
+          steps: ["Known canonical transition PLAY failure with successful authenticated cleanup",
+            "Run credential-free full-stack smoke", "Stop smoke stack",
+            "Require successful runtime smoke and authenticated cleanup"]
+            .map((name, index) => ({name, status: "completed", conclusion: index === 0 ? "skipped" : "success"})),
+        });
+        return {data: {total_count: jobs.length, jobs}};
       },
       listWorkflowRuns: async ({page, event}) => {
         events.push(event);
@@ -6525,13 +6565,13 @@ async function dispatch(kind) {
             : {total_count: 0, workflow_runs: []}};
         }
         if (!posts && kind !== "preflight-drift") {
-          return {data: ["existing-typed", "earlier-gains-claim"].includes(kind) ? {total_count: 1, workflow_runs: [refresh]}
+          return {data: (kind === "existing-typed" || earlierGainsClaim) ? {total_count: 1, workflow_runs: [refresh]}
             : {total_count: 0, workflow_runs: []}};
         }
         if (posts) observations++;
         pages.push(page);
         if (kind === "native-only") return {data: {total_count: 0, workflow_runs: []}};
-        if (["wrong-claim-attempt", "wrong-claim-ref", "earlier-gains-claim"].includes(kind)) {
+        if ((["wrong-claim-attempt", "wrong-claim-ref"].includes(kind) || earlierGainsClaim)) {
           return {data: {total_count: 1, workflow_runs: [refresh]}};
         }
         const drift = kind === "preflight-drift" || kind === "persistent-drift" || observations <= 2;
@@ -6608,6 +6648,11 @@ async function dispatch(kind) {
   assert.deepEqual(boundEarlier.failures, []);
   assert(boundEarlier.infos.some(message => /^Existing exact typed runtime producer 110\/1 is active/.test(message)),
     "same-base claim readback recognizes existing active work without attributing it to this POST");
+  const completedEarlier = await dispatch("earlier-completes-with-claim");
+  assert.equal(completedEarlier.posts, 1);
+  assert.deepEqual(completedEarlier.failures, []);
+  assert(completedEarlier.infos.some(message => message.includes("producer 110/1 is reusable")),
+    "same earlier attempt remains reusable after a proven completion");
   for (const kind of ["native-only", "wrong-claim-attempt", "wrong-claim-ref"]) {
     const result = await dispatch(kind);
     assert.equal(result.posts, 1, "unqualified producers cannot suppress or cause a repeat POST");

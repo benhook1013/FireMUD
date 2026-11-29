@@ -827,6 +827,9 @@ run_compose_case 0
 assert_call_count 2
 assert_call 1 "${compose_expected[@]}"
 assert_call 2 "${compose_expected[@]}"
+[[ "$(wc -l < "$CASE_DIR/locked-calls")" -eq 2 ]] || fail "runtime rate-limit retry did not retain locked execution"
+assert_call_in_log locked-calls 1 "${compose_expected[@]}"
+assert_call_in_log locked-calls 2 "${compose_expected[@]}"
 assert_rate_limit_delay
 assert_output_contains "recovered-runtime-jooq-rate-limit"
 

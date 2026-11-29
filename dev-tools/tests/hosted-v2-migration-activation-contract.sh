@@ -91,7 +91,7 @@ assert_rejected() {
         ;;
       'get namespace dev --ignore-not-found -o name')
         case "${RESET_DELETE_OUTCOME:-success}" in
-          lost-response-original|lost-response-replacement) printf '%s\n' 'namespace/dev' ;;
+          lost-response-active|lost-response-replacement) printf '%s\n' 'namespace/dev' ;;
           lost-response-unavailable) return 1 ;;
         esac ;;
       'delete --raw /api/v1/namespaces/dev -f -')
