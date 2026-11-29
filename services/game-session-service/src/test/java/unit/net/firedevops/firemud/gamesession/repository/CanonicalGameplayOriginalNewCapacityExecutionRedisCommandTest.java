@@ -23,6 +23,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
@@ -205,18 +207,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     fixture.completeScriptLoad(() -> {});
     fixture.completeEvaluation();
     when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
-    var close = new CompletableFuture<Void>();
-    var closeAttempted = new java.util.concurrent.CountDownLatch(1);
-    var contextRef = new AtomicReference<io.grpc.Context.CancellableContext>();
-    when(fixture.connection.closeAsync())
-        .thenAnswer(ignored -> {
-          closeAttempted.countDown();
-          contextRef.get().cancel(new TimeoutException("controlled close-phase expiry"));
-          return close;
-        });
+    var waitingForClose = new CountDownLatch(1);
+    var close =
+        new CompletableFuture<Void>() {
+          @Override
+          public Void get(long timeout, TimeUnit unit)
+              throws InterruptedException, ExecutionException, TimeoutException {
+            waitingForClose.countDown();
+            return super.get(timeout, unit);
+          }
+        };
+    when(fixture.connection.closeAsync()).thenReturn(close);
     var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
     try (var context = io.grpc.Context.current().withDeadlineAfter(5, TimeUnit.SECONDS, timer)) {
-      contextRef.set(context);
       var caller =
           CompletableFuture.runAsync(() -> {
             var previous = context.attach();
@@ -235,12 +238,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
             }
           });
       try {
-        org.awaitility.Awaitility.await()
-            .atMost(2, TimeUnit.SECONDS)
-            .untilAsserted(() -> assertThat(fixture.evaluationSubmissions).hasValue(1));
-        assertThat(closeAttempted.await(2, TimeUnit.SECONDS))
-            .as("the owner attempted asynchronous connection close before refusing")
-            .isTrue();
+        assertThat(waitingForClose.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(fixture.evaluationSubmissions).hasValue(1);
+        assertThat(close).isNotDone();
+        assertThat(caller).isNotDone();
+        context.cancel(new TimeoutException("controlled close-phase expiry"));
         caller.get(2, TimeUnit.SECONDS);
         assertThat(close).isNotDone();
         verify(fixture.connection, never()).close();

@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.sql.DataSource;
@@ -238,15 +239,34 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       long explicitDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       Consumer<T> disposeAbandoned) {
+    Objects.requireNonNull(disposeAbandoned);
     return run(
         clock,
         explicitDeadline,
         operation,
         Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
         false,
-        Objects.requireNonNull(disposeAbandoned),
+        new OwnedResult<>((budget, value) -> disposeAbandoned.accept(value), true),
         null);
   }
+
+  static <T extends StatefulConnection<?, ?>> T runOwnedRedisConnection(
+      Clock clock, Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
+    return run(
+        clock,
+        Long.MAX_VALUE,
+        operation,
+        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        false,
+        new OwnedResult<>(
+            CanonicalGameplayOriginalNewCapacityExecutionBudget::closeAbandonedRedisConnection,
+            false),
+        null);
+  }
+
+  private record OwnedResult<T>(
+      BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
+      boolean awaitPhysicalRelease) {}
 
   private static <T> T run(
       Clock clock,
@@ -254,7 +274,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads,
       boolean background,
-      Consumer<T> disposeAbandoned,
+      OwnedResult<T> ownedResult,
       Runnable onPhysicalRelease) {
     return run(
         clock,
@@ -262,7 +282,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         operation,
         cancellationThreads,
         background,
-        disposeAbandoned,
+        ownedResult,
         onPhysicalRelease,
         null);
   }
@@ -273,7 +293,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads,
       boolean background,
-      Consumer<T> disposeAbandoned,
+      OwnedResult<T> ownedResult,
       Runnable onPhysicalRelease,
       Deadline enclosingDeadline) {
     return run(
@@ -282,7 +302,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         operation,
         cancellationThreads,
         background,
-        disposeAbandoned,
+        ownedResult,
         onPhysicalRelease,
         enclosingDeadline,
         null);
@@ -294,7 +314,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads,
       boolean background,
-      Consumer<T> disposeAbandoned,
+      OwnedResult<T> ownedResult,
       Runnable onPhysicalRelease,
       Deadline enclosingDeadline,
       Runnable onLogicalFinish) {
@@ -323,7 +343,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       throw refusal;
     }
     budget.onPhysicalRelease = onPhysicalRelease;
-    var resultClaimed = disposeAbandoned == null ? null : new CompletableFuture<Boolean>();
+    var resultClaimed = ownedResult == null ? null : new CompletableFuture<Boolean>();
     Context.CancellationListener listener = ignored -> budget.cancel();
     budget.caller.addListener(listener, Runnable::run);
     try {
@@ -353,7 +373,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 if (resultClaimed != null) {
                   try {
                     budget.publishResult(value, failure);
-                    if (!resultClaimed.join() && value != null) disposeAbandoned.accept(value);
+                    if (!resultClaimed.join() && value != null) {
+                      ownedResult.disposeAbandoned().accept(budget, value);
+                    }
                   } finally {
                     budget.workerFinished();
                   }
@@ -380,16 +402,18 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       T value = (T) budget.result.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
       budget.check();
       if (resultClaimed != null) {
-        // Claim the private heap result first; that allows its worker to finish. Do not let
-        // a subsequent SQL phase race this operation's physical release for the same permit.
         resultClaimed.complete(true);
+        // A claimed connection transfers directly to the caller. An abandoned one must be
+        // retired by the worker before that worker can release the operation permit.
+        if (!ownedResult.awaitPhysicalRelease()) return value;
+        // Do not let the next SQL phase race the physical release of a claimed heap result.
         boolean exposed = false;
         try {
           budget.physicallyReleased.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
           budget.check();
           exposed = true;
         } finally {
-          if (!exposed && value != null) Objects.requireNonNull(disposeAbandoned).accept(value);
+          if (!exposed && value != null) ownedResult.disposeAbandoned().accept(budget, value);
         }
       }
       return value;
@@ -526,6 +550,14 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     } catch (java.util.concurrent.TimeoutException | BudgetUnavailable expired) {
       if (!closeAttempt.isDone()) recordRedisCloseRetained("timeout");
       throw unavailable();
+    }
+  }
+
+  void closeAbandonedRedisConnection(StatefulConnection<?, ?> connection) {
+    try {
+      awaitAsyncClose(startRedisClose(connection));
+    } catch (BudgetUnavailable ignored) {
+      // The budget retains disposal custody. Preserve the original failure.
     }
   }
 

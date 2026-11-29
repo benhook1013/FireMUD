@@ -20,9 +20,12 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution;
 import org.awaitility.Awaitility;
@@ -73,16 +76,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
     when(redis.connect(ByteArrayCodec.INSTANCE))
         .thenAnswer(invocation -> {
           entered.countDown();
-          // Model an OS/DNS/TLS connect that cannot be interrupted. The owner must still
-          // return.
-          for (; ; ) {
-            try {
-              release.await();
-              break;
-            } catch (InterruptedException interrupted) {
-              /* The controlled connect remains pending. */
-            }
-          }
+          // The blocking API would exit early on interruption while the underlying connect
+          // could still run. It must stay owned until physical completion.
+          release.await();
           return late;
         });
     var owner = owner(dsl, redis, tags);
@@ -131,19 +127,29 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
     long completedBefore = connectors.getCompletedTaskCount();
     RedisClient redis = mock();
     var owner = owner(mock(), redis, mock());
-    try {
-      for (int index = 0; index < maximum; index++)
-        connectors.execute(() -> {
+    Runnable holdConnector =
+        () -> {
           entered.countDown();
-          for (; ; ) {
-            try {
-              release.await();
-              break;
-            } catch (InterruptedException interrupted) {
-              /* Model an unrelated connector worker that ignores cancellation. */
-            }
+          try {
+            release.await();
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
           }
-        });
+        };
+    try {
+      for (int index = 0; index < maximum; index++) {
+        Awaitility.await()
+            .atMost(2, TimeUnit.SECONDS)
+            .until(() -> {
+              try {
+                connectors.execute(holdConnector);
+                return true;
+              } catch (RejectedExecutionException unavailable) {
+                // The zero-queue executor may still be crossing into its idle handoff.
+                return false;
+              }
+            });
+      }
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(connectors.getActiveCount()).isEqualTo(maximum);
       assertThat(connectors.getQueue()).isEmpty();
@@ -171,7 +177,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
   }
 
   @Test
-  void interruptedBackgroundConnectorsLeaveTwoWorkersForForeground() throws Exception {
+  void abandonedBackgroundConnectorsLeaveTwoWorkersForForeground() throws Exception {
     RedisClient redis = mock();
     int backgroundMaximum =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
@@ -202,14 +208,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
           if (index < backgroundMaximum) {
             var late = lateConnections.get(index);
             entered.countDown();
-            for (; ; ) {
-              try {
-                release.await();
-                break;
-              } catch (InterruptedException interrupted) {
-                /* Model a blocking connector that ignores cancellation interruption. */
-              }
-            }
+            release.await();
             return late;
           }
           foregroundEntered.countDown();
@@ -297,13 +296,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
           .connect(ByteArrayCodec.INSTANCE);
       Awaitility.await()
           .atMost(2, TimeUnit.SECONDS)
-          .untilAsserted(
-              () -> assertThat(connectors.getActiveCount()).isEqualTo(backgroundMaximum));
+          .untilAsserted(() -> {
+            assertThat(connectors.getActiveCount()).isEqualTo(backgroundMaximum);
+            assertThat(operationPermits.availablePermits())
+                .isEqualTo(operationMaximum - backgroundMaximum);
+            assertThat(backgroundPermits.availablePermits()).isZero();
+          });
       assertThat(connectors.getQueue()).isEmpty();
       assertThat(connectors.getTaskCount()).isEqualTo(completedBefore + backgroundMaximum + 2);
-      assertThat(operationPermits.availablePermits())
-          .isEqualTo(operationMaximum - backgroundMaximum);
-      assertThat(backgroundPermits.availablePermits()).isZero();
       lateConnections.forEach(org.mockito.Mockito::verifyNoInteractions);
     } finally {
       start.countDown();
@@ -384,6 +384,52 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
     assertThat(owner(dsl, redis, tags).connectForRead()).isSameAs(connection);
     connection.closeAsync();
     verifyNoInteractions(dsl, tags);
+  }
+
+  @Test
+  void standaloneConnectionIsClosedIfDeadlineExpiresAfterConnectorHandoff() throws Exception {
+    RedisClient redis = mock();
+    DSLContext dsl = mock();
+    CanonicalGameplayTenantGameplayTagRepository tags = mock();
+    StatefulRedisConnection<byte[], byte[]> connection = mock();
+    Clock clock = mock();
+    var handoffWorker = new AtomicReference<Thread>();
+    var remainingClockReads = new AtomicInteger();
+    when(clock.millis())
+        .thenAnswer(invocation ->
+            Thread.currentThread() == handoffWorker.get()
+                    && remainingClockReads.decrementAndGet() <= 0
+                ? 5_000L
+                : 0L);
+    when(redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(connection);
+    when(connection.isOpen()).thenReturn(true);
+    when(connection.getOptions())
+        .thenAnswer(invocation -> {
+          // The connector's last local check passes. The outer worker's next check expires.
+          remainingClockReads.set(2);
+          handoffWorker.set(Thread.currentThread());
+          return ClientOptions.builder().autoReconnect(false).build();
+        });
+    var pendingClose = new CompletableFuture<Void>();
+    when(connection.closeAsync()).thenReturn(pendingClose);
+    var owner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            dsl, redis, RedisScriptCatalog.fromContributions(List.of()), clock, tags);
+    Semaphore permits =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    try {
+      assertThatThrownBy(owner::connectForRead).isInstanceOf(IllegalStateException.class);
+      verify(connection, timeout(2000)).closeAsync();
+      assertThat(permits.availablePermits())
+          .isEqualTo(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1);
+      verifyNoInteractions(dsl, tags);
+    } finally {
+      pendingClose.complete(null);
+    }
   }
 
   @Test
