@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2030,SC2031 # Repository identity overrides are deliberately confined to helper-fixture subshells.
-set -euo pipefail
+set -Eeuo pipefail
 report_contract_failure() {
   printf 'Preview priority contract failed at line %s (exit %s)\n' "$2" "$1" >&2
 }
@@ -884,7 +884,11 @@ if [[ "$*" == *"repos/example/FireMUD/dispatches"* ]]; then
     *) dispatch_reason='Test Status' ;;
   esac
   if [[ "$has_include" == true ]]; then
-    printf 'HTTP/2.0 %s %s\r\n' "$dispatch_status" "$dispatch_reason"
+    if [[ "${FAKE_DISPATCH_OMIT_REASON:-false}" == true ]]; then
+      printf 'HTTP/2.0 %s\r\n' "$dispatch_status"
+    else
+      printf 'HTTP/2.0 %s %s\r\n' "$dispatch_status" "$dispatch_reason"
+    fi
     if [[ -n "${FAKE_DISPATCH_RETRY_AFTER:-}" ]]; then
       printf 'Retry-After: %s\r\n' "$FAKE_DISPATCH_RETRY_AFTER"
     fi
@@ -921,7 +925,8 @@ case "$resource" in
     else
       jq -cn \
         --arg sha "${FAKE_PRUNE_BASE_REF_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}" \
-        '{object:{sha:$sha}}'
+        --arg ref "refs/heads/${resource#*/git/ref/heads/}" \
+        '{ref:$ref,object:{sha:$sha}}'
     fi
     ;;
   */pulls/901/files\?per_page=100)
@@ -1019,7 +1024,7 @@ case "$resource" in
         --arg merge_sha cccccccccccccccccccccccccccccccccccccccc \
         --argjson mergeable "$mergeable_json" \
         --arg mergeable_state "$mergeable_state" \
-        '{state: $state, head: {sha: $head, repo: {full_name: $repository}}, base: {ref: $base, sha: $base_sha, repo: {full_name: "example/FireMUD"}}, merge_commit_sha: $merge_sha, mergeable: $mergeable, mergeable_state: $mergeable_state, user: {login: $author}, labels: $labels}'
+        '{number:900, state: $state, head: {sha: $head, repo: {full_name: $repository}}, base: {ref: $base, sha: $base_sha, repo: {full_name: "example/FireMUD"}}, merge_commit_sha: $merge_sha, mergeable: $mergeable, mergeable_state: $mergeable_state, user: {login: $author}, labels: $labels}'
       exit 0
     fi
     if [[ "${FAKE_TARGET_JQ_QUERY_FAIL:-false}" == true ]]; then
@@ -1587,7 +1592,7 @@ run_proof_retry_contract() (
     local labels="$adversarial_labels_base64"
     [[ "${FAKE_FIXTURE_INITIAL_PRIORITY:-false}" != true ]] || labels="$priority_labels_base64"
     FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${labels}\n" \
-      FAKE_PR_901_HEAD=head-901 FAKE_PR_901_REQUESTED_HEAD=head-901 \
+      FAKE_PR_901_HEAD=head-901 FAKE_PR_901_REQUESTED_HEAD="${FAKE_FIXTURE_REQUESTED_HEAD-head-901}" \
       FAKE_PR_901_PROOF_COMPLETE="${FAKE_PR_901_PROOF_COMPLETE:-false}" DEFAULT_BRANCH=develop PREVIEW_MAX_ACTIVE=2 \
       bash "$retry_reconciler"
   )
@@ -1597,7 +1602,7 @@ run_proof_retry_contract() (
   }
 
   reset_case
-  fixture_reconcile >"$case_output"
+  FAKE_DISPATCH_OMIT_REASON=true fixture_reconcile >"$case_output"
   grep -Fq 'Recorded proof retry 1/3 for PR #901' "$case_output"
   assert_retry_count 1
   test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
@@ -1722,6 +1727,17 @@ run_proof_retry_contract() (
   test ! -e "$FAKE_DISPATCH_LOG"
 
   reset_case
+  seed_retry_holder 2 "$base" example/another
+  if FAKE_PR_901_PROOF_COMPLETE=true FAKE_FIXTURE_REQUESTED_HEAD='' fixture_reconcile >"$case_output" 2>&1; then
+    echo 'invalid retained record permitted aligned preview repair' >&2
+    exit 1
+  fi
+  grep -Fq 'Unable to check retained proof-retry settlement' "$case_output"
+  test ! -e "$FAKE_ANNOTATE_LOG"
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
+  test ! -e "$FAKE_DISPATCH_LOG"
+
+  reset_case
   seed_retry_holder 1
   FAKE_RETRY_RUNTIME_CHANGE_BEFORE_SEND=true fixture_reconcile >"$case_output" 2>&1
   grep -Fq 'Namespace fence changed before proof retry dispatch' "$case_output"
@@ -1783,11 +1799,13 @@ run_proof_retry_contract() (
 
   reset_case
   seed_reserved_holder_with_old_namespace_version
-  holder_before="$(<"$FAKE_RETRY_HOLDER")"
   FAKE_PR_901_NAMESPACE_UID=uid-replacement fixture_reconcile >"$case_output"
-  test "$(<"$FAKE_RETRY_HOLDER")" = "$holder_before"
-  test ! -e "$FAKE_RETRY_PATCH_LOG"
-  test ! -e "$FAKE_DISPATCH_LOG"
+  assert_retry_count 1
+  test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+  jq -se --arg old_nonce "$nonce" 'length == 3 and .[0][2].op == "remove"
+    and (.[1][2].value | fromjson | .phase == "RESERVED"
+      and .namespaceUid == "uid-replacement" and .nonce != $old_nonce and .predecessor == null)
+    and (.[2][2].value | fromjson | .phase == "SEND_STARTED")' "$FAKE_RETRY_PATCH_LOG" >/dev/null
 
   reset_case
   seed_reserved_holder_with_old_namespace_version
@@ -2315,7 +2333,7 @@ run_proof_retry_contract() (
 
   reset_case
   seed_retry_holder 2
-  if FAKE_DISPATCH_HTTP_STATUS=429 FAKE_DISPATCH_RETRY_AFTER=30 fixture_reconcile >"$case_output" 2>&1; then
+  if FAKE_DISPATCH_HTTP_STATUS=429 FAKE_DISPATCH_OMIT_REASON=true FAKE_DISPATCH_RETRY_AFTER=30 fixture_reconcile >"$case_output" 2>&1; then
     echo 'rate-limited rejection was reported successful' >&2
     exit 1
   fi
@@ -2794,6 +2812,35 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
     else
       if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/render.log" >&2; exit 1; fi
       grep -Fxq 'no_handoff=true' "$TEMP_DIR/render.output"
+    fi
+  done
+
+  for checkout_case in changed-comparison unchanged-conflict unavailable-comparison; do
+    reset_case
+    : >"$TEMP_DIR/render.output"
+    status=0
+    planned_base="$previous_base"
+    planned_merge="$previous_merge"
+    query_fail=false
+    case "$checkout_case" in
+      unchanged-conflict)
+        planned_base="$FAKE_TARGET_BASE_SHA"
+        planned_merge="$current_merge"
+        ;;
+      unavailable-comparison) query_fail=true ;;
+    esac
+    CHECKOUT_OUTCOME=failure FAKE_TARGET_HEAD="$current_head" \
+      FAKE_TARGET_RAW_QUERY_FAIL="$query_fail" FAKE_TARGET_MERGEABILITY_SEQUENCE=conflict \
+      PR_NUMBER=900 BASE_SHA="$planned_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$planned_merge" \
+      PROOF_RETRY_NONCE=01234567-0123-4123-8123-0123456789ab GITHUB_OUTPUT="$TEMP_DIR/render.output" \
+      bash "$render_step" >"$TEMP_DIR/render.log" 2>&1 || status=$?
+    if [[ "$checkout_case" == changed-comparison ]]; then
+      if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/render.log" >&2; exit 1; fi
+      test "$(<"$TEMP_DIR/render.output")" = 'no_handoff=true'
+      grep -Fq 'planned head or base is obsolete after checkout failed' "$TEMP_DIR/render.log"
+    else
+      test "$status" -eq 1
+      test ! -s "$TEMP_DIR/render.output"
     fi
   done
 )
@@ -4452,6 +4499,7 @@ for tuple_case in current qualified native_merge_associated native_merge_qualifi
     reconcile_status=$?
   fi
   if [[ "$tuple_case" == current || "$tuple_case" == qualified || "$tuple_case" == native_merge_* || "$tuple_case" == old_event_current_plan || "$tuple_case" == job_attempt_missing ]]; then
+    test "$reconcile_status" -eq 0
     grep -Fqx \
       "Skipping proof retry for PR #901: preview source or trusted consumer run 5254 for ${preview_base_sha}/${preview_head_sha}/${preview_merge_sha} is already queued or in progress." \
       "$reconciler_pull_request_output"
@@ -4470,6 +4518,7 @@ for tuple_case in current qualified native_merge_associated native_merge_qualifi
     test ! -e "$FAKE_RETRY_PATCH_LOG"
     test ! -e "$FAKE_DISPATCH_LOG"
   elif [[ "$tuple_case" == completed_success ]]; then
+    test "$reconcile_status" -eq 0
     grep -Fqx \
       "Deferring proof retry for PR #901: successful exact preview source run 5254 may still be handing off to the trusted consumer." \
       "$reconciler_pull_request_output"
@@ -5926,8 +5975,12 @@ grep -q 'HOSTED_IDENTITY_REQUESTER_KUBECONFIG' "$janitor_workflow"
 # shellcheck disable=SC2016 # Assert the explicit hosted-controller retirement branch.
 grep -Fq -- '--retire-terminal-identities' "$janitor_workflow"
 # Ordinary runtime cleanup callers must not opt into retained-identity retirement.
-test "$(grep -Fc -- '--retire-terminal-identities' "$ROOT_DIR/.github/workflows/preview.yml")" -eq 0
-test "$(grep -Fc -- '--retire-terminal-identities' "$trusted_workflow")" -eq 0
+if grep -Fq -- '--retire-terminal-identities' "$ROOT_DIR/.github/workflows/preview.yml" "$trusted_workflow"; then
+  echo 'Ordinary preview cleanup opted into retained-identity retirement' >&2
+  exit 1
+else
+  test "$?" -eq 1
+fi
 python3 - "$ROOT_DIR/.github/workflows/preview.yml" "$trusted_workflow" "$reconciler_workflow" <<'PY'
 import sys
 from pathlib import Path

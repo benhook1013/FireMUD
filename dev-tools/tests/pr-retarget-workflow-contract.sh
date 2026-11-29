@@ -3210,6 +3210,7 @@ let currentBaseSha = baseSha;
 let liveBaseSha = baseSha;
 let currentMergeSha = mergeSha;
 let currentPullRequestState = "open";
+let eventMergeMissing = false;
 let eventMergeParents = [{ sha: baseSha }, { sha: headSha }];
 let currentMergeParents = [{ sha: baseSha }, { sha: headSha }];
 let availableRuns = [];
@@ -3302,6 +3303,9 @@ const github = {
     repos: {
       getCommit: async ({ ref }) => {
         requestedCommitRefs.push(ref);
+        if (eventMergeMissing && ref === mergeSha) {
+          throw Object.assign(new Error("event commit is no longer available"), {status: 404});
+        }
         return {
           data: {
             sha: ref,
@@ -3841,8 +3845,9 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
     // malformed event data grants head-only success: exact current parents
     // and the typed refresh source are still mandatory.
     const originalEventSha = context.sha;
-    for (const missingEventSha of [undefined, "", "not-a-sha"]) {
+    for (const missingEventSha of [undefined, "", "not-a-sha", mergeSha]) {
       context.sha = missingEventSha;
+      eventMergeMissing = missingEventSha === mergeSha;
       availableRuns = [dispatchRun(506, liveBaseSha, headSha, currentMergeSha)];
       const jobStart = jobQueries.length;
       await check("success", false);
@@ -3856,6 +3861,7 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
       }
       currentMergeParents = [{ sha: liveBaseSha }, { sha: headSha }];
     }
+    eventMergeMissing = false;
     context.sha = originalEventSha;
   })
   .then(() => {

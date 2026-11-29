@@ -133,6 +133,9 @@ for branch in ("develop", "main"):
                                        results={"pin-protected-runtime-digests": "failure"})
         assert not admitted_branch_job(guard, "workflow_run", branch, cancelled=True)
     promotion = jobs["publish-runtime-images"]
+    for event in ("pull_request", "repository_dispatch"):
+        assert not admitted_branch_job(promotion["if"], event, branch,
+                                       dependencies=promotion["needs"])
     for event in ("workflow_run", "workflow_dispatch"):
         assert admitted_branch_job(promotion["if"], event, branch,
                                    dependencies=promotion["needs"])
@@ -849,20 +852,23 @@ for (const publishable of ["false", "", undefined]) {
   assert.ok(uploadStepSource.includes("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"));
   assert.equal(uploadStepSource.includes("overwrite: true"), false);
   const uploadName = uploadStepSource.match(/^          name: (.+)$/m)[1];
-  const uploaded = run_attempt => ({run_id: source.id, name: uploadName
+  const uploaded = (run_attempt, id) => ({id, run_id: source.id, name: uploadName
     .replace("${{ needs.image-meta.outputs.image_tag }}", `pr-merge-${sha("c")}`)
     .replace("${{ github.run_attempt }}", String(run_attempt))});
-  // Model the pinned action's run-scoped exact-name match, not an attempt-aware API.
+  // The pinned action selects the immutable ID within the producer run.
   for (const {output} of [direct, callback, await resolve({runs: [prSource], context: prCallback})]) {
     const select = artifacts => artifacts.filter(artifact => artifact.run_id === JSON.parse(output.source).id &&
-      artifact.name === output.artifact_name);
-    const old = uploaded(1), exact = uploaded(2);
+      String(artifact.id) === output.artifact_id);
+    const old = uploaded(1, 70), exact = uploaded(2, 71);
     const legacy = {...old, name: `pr-runtime-images-pr-merge-${sha("c")}`};
     assert.equal(old.name, `${legacy.name}-attempt-1`);
     assert.equal(exact.name, `${legacy.name}-attempt-2`);
     assert.deepEqual(select([old]), [], "attempt 1 alone must not satisfy attempt 2");
     assert.deepEqual(select([legacy]), [], "merge-name-only archive must not satisfy attempt 2");
+    assert.deepEqual(select([{...exact, id: 72}]), [], "a matching name cannot substitute for the pinned ID");
+    assert.deepEqual(select([{...exact, run_id: source.id + 1}]), [], "the ID must be scoped to its producer run");
     assert.deepEqual(select([old, exact]), [exact]);
+    assert.equal(exact.name, output.artifact_name, "the pinned artifact name must match its provenance");
   }
   fs.writeFileSync(process.argv[6], JSON.stringify({inputs, output: direct.output}));
   for (const suffix of ["refs/heads/develop", "refs/pull/42/merge", sha("b")]) {

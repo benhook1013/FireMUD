@@ -68,6 +68,7 @@ fetch_workflow_runs() {
     (( remaining_seconds > 0 )) || return 1
     bound=(timeout --signal=KILL "$remaining_seconds")
   fi
+  # shellcheck disable=SC2016 # jq bindings are evaluated by jq.
   if ! "${bound[@]}" jq -se --arg kind "$inventory_kind" '
       length == 1 and (.[0] |
         type == "array" and length > 0 and
@@ -348,9 +349,17 @@ all_candidates = all_statuses or selectors[-1:] == ["all"]
 if all_candidates:
     selectors.pop()
 poll_exact = selectors == ["poll-exact"]
-polling = poll_exact or selectors == ["poll"]
+poll_terminal = selectors == ["poll-terminal"]
+polling = poll_exact or poll_terminal or selectors == ["poll"]
 if poll_exact:
     matching_runs = [(run, exact) for run, exact in matching_runs if exact]
+if poll_terminal and any(
+    exact and run.get("status") == "completed" and run.get("conclusion") != "success"
+    for run, exact in matching_runs
+):
+    # Unproved historical success cannot mask a current-attempt failure.
+    matching_runs = [(run, exact) for run, exact in matching_runs
+                     if exact or run.get("status") != "completed"]
 if selectors and not polling:
     event, historic_title, attempt_title = selectors
     matching_runs = [
@@ -947,7 +956,7 @@ wait_for_pr_publisher() {
     done
     publisher_payload="[${publisher_payload}]"
     publisher_state=""
-    if publisher_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll <<<"$publisher_payload")"; then
+    if publisher_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-terminal <<<"$publisher_payload")"; then
       IFS=$'\t' read -r state run_id run_status run_conclusion run_url <<<"${publisher_state}"
     fi
     # An inventory refresh can consume the rest of the deadline. Give
@@ -1055,13 +1064,25 @@ wait_for_pr_publisher() {
       fi
       local fresh_payload fresh_state
       if ! fresh_payload="$(refresh_publisher_inventory "$publisher_deadline" "$source_created_at")" ||
-        ! fresh_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll \
+        ! fresh_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-terminal \
           <<<"$fresh_payload")"; then
         coverage_unavailable=true
         sleep "$sleep_seconds"
         continue
       fi
       if [[ "$fresh_state" != "$publisher_state" ]]; then
+        sleep "$sleep_seconds"
+        continue
+      fi
+      local final_source_payload final_selected final_alternates final_active
+      if ! final_source_payload="$(fetch_workflow_runs \
+        "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
+        "confirming producer coverage before terminal publisher failure" "$((publisher_deadline - SECONDS))")" ||
+        ! final_selected="$(read_run_state "$source_run_id" selected <<<"$final_source_payload")" ||
+        ! final_alternates="$(read_run_state "$source_run_id" alternates <<<"$final_source_payload")" ||
+        ! final_active="$(read_run_state "$source_run_id" active-alternates <<<"$final_source_payload")" ||
+        [[ "$final_selected" != "$source_state" || "$final_alternates" != "$refreshed_alternates" ||
+           "$final_active" != "missing" ]]; then
         sleep "$sleep_seconds"
         continue
       fi

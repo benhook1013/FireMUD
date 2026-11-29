@@ -291,8 +291,10 @@ prepare_preview_dispatch() {
   phase="$(jq -r '.phase // empty' <<<"$prior")" || return 1
   if [[ "$phase" == RESERVED ]] && {
     [[ -z "$snapshot" ]] ||
-      jq -e --arg base "$base_sha" --arg head "$head_sha" --arg merge "$merge_sha" '
-        [.base,.head,.merge] != [$base,$head,$merge]
+      jq -e --arg base "$base_sha" --arg head "$head_sha" --arg merge "$merge_sha" \
+        --arg image "$image_tag" --arg uid "$namespace_uid" '
+        [.base,.head,.merge,.image] != [$base,$head,$merge,$image]
+        or (.namespaceUid != "" and .namespaceUid != $uid)
       ' <<<"$prior" >/dev/null
   }; then
     # The exact holder CAS excludes a concurrent transition to SEND_STARTED.
@@ -593,7 +595,7 @@ refresh_available_slots() {
   if ! live_namespaces="$(kubectl get namespaces -l firemud.dev/preview=true -o name)"; then
     return 1
   fi
-  live_count="$(printf '%s\n' "$live_namespaces" | sed '/^$/d' | wc -l)"
+  live_count="$(printf '%s\n' "$live_namespaces" | sed '/^$/d' | wc -l)" || return 1
   available_slots=$((max_active - live_count))
 }
 dispatch_sent=false
@@ -1584,7 +1586,10 @@ dispatch_candidates() {
     -n "${namespace_uid}" &&
     "${proof_namespace_uid}" == "${namespace_uid}" ]]; then
     settle_aligned_preview_retry "$namespace" "$pr_number" "$base_sha" "$head_sha" \
-      "$merge_sha" "$image_tag" "$namespace_uid" || dispatch_outcome_failed=true
+      "$merge_sha" "$image_tag" "$namespace_uid" || {
+      dispatch_outcome_failed=true
+      continue
+    }
     if [[ "${requested_base_sha}" != "${base_sha}" ||
       "${requested_head_sha}" != "${head_sha}" ||
       "${requested_merge_sha}" != "${merge_sha}" ||
@@ -1848,8 +1853,8 @@ dispatch_candidates() {
   else
     dispatch_exit=$?
   fi
-  dispatch_status_line_count="$(grep -cE '^HTTP/[0-9.]+ [0-9]{3} ' <<<"${dispatch_response}" || true)"
-  dispatch_http_status="$(awk '/^HTTP\/[0-9.]+ [0-9][0-9][0-9] / { print $2; exit }' <<<"${dispatch_response}")"
+  dispatch_status_line_count="$(grep -cE '^HTTP/[0-9.]+ [0-9]{3}([[:blank:]]|[[:space:]]*$)' <<<"${dispatch_response}" || true)"
+  dispatch_http_status="$(awk '/^HTTP\/[0-9.]+ [0-9][0-9][0-9]([[:blank:]]|[[:space:]]*$)/ { sub(/\r$/, "", $2); print $2; exit }' <<<"${dispatch_response}")"
   dispatch_retry_after="$(awk 'BEGIN { IGNORECASE=1 } { sub(/\r$/, "") } tolower($0) ~ /^retry-after:[[:space:]]*/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' <<<"${dispatch_response}")"
   dispatch_rate_remaining="$(awk 'BEGIN { IGNORECASE=1 } { sub(/\r$/, "") } tolower($0) ~ /^x-ratelimit-remaining:[[:space:]]*/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' <<<"${dispatch_response}")"
   dispatch_rate_reset="$(awk 'BEGIN { IGNORECASE=1 } { sub(/\r$/, "") } tolower($0) ~ /^x-ratelimit-reset:[[:space:]]*/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' <<<"${dispatch_response}")"

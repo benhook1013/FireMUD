@@ -629,8 +629,8 @@ test('a confirmed primary limit waits for an exact reset or holds without a rece
       const pull = f.admission.github.rest.pulls.get;
       const createRef = f.admission.github.rest.git.createRef;
       const sleep = f.admission.sleep;
-      const reset = Math.ceil((f.state.now + 227_000) / 1000);
-      f.state.afterClaim = () => { f.state.now += 205_000; };
+      const reset = Math.ceil((f.state.now + 222_000) / 1000);
+      f.state.afterClaim = () => { f.state.now += 200_000; };
       f.admission.github.rest.pulls.get = async input => {
         if (!f.claimRefs.size) return pull(input);
         const headers = {'X-RateLimit-Remaining': '0'};
@@ -679,6 +679,29 @@ test('an unchanged final PR response cannot mask a base advance before send', as
   assert.deepEqual(f.sent, []);
 });
 
+test('a headerless secondary limit waits one minute before rechecking the claimed tuple', async () => {
+  const f = admissionFixture();
+  const read = f.admission.github.rest.pulls.get;
+  const wait = f.admission.sleep;
+  let limited = false;
+  f.admission.github.rest.pulls.get = async request => {
+    if (f.claimRefs.size > 0 && !limited) {
+      limited = true;
+      throw Object.assign(new Error('You have exceeded a secondary rate limit.'), {
+        status: 403, response: {headers: {'x-ratelimit-remaining': '30'}},
+      });
+    }
+    return read(request);
+  };
+  f.admission.sleep = async delay => {
+    f.state.now += delay;
+    await wait(delay);
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(f.state.waits[0], 60_000);
+  assert.equal(f.sent.length, 1);
+});
+
 test('a final throttle that outlasts the receipt window keeps the exact claim held', async () => {
   const f = admissionFixture();
   const read = f.admission.github.rest.pulls.get;
@@ -686,7 +709,7 @@ test('a final throttle that outlasts the receipt window keeps the exact claim he
   let limitedReads = 0;
   f.state.afterClaim = () => {
     claimed = true;
-    f.state.now += 200_000;
+    f.state.now += 199_000;
   };
   f.admission.github.rest.pulls.get = async request => {
     if (claimed) {
@@ -709,7 +732,7 @@ test('a final throttle can leave time for a no-send receipt after the send cutof
   const wait = f.admission.sleep;
   const write = f.admission.github.rest.git.createRef;
   let retryAt;
-  f.state.afterClaim = () => { f.state.now += 205_000; };
+  f.state.afterClaim = () => { f.state.now += 200_000; };
   f.admission.github.rest.pulls.get = async request => {
     if (f.claimRefs.size > 0) {
       retryAt = f.state.now + 22_000;
@@ -1576,9 +1599,11 @@ test('a successful producer stays held when expiry or the pre-write publisher ou
     'available archive': f => {f.artifact.expired = false;},
     'different source attempt': f => {f.attempt.run_attempt = 1;},
     'wrong artifact identifier': f => {f.marker.name = f.marker.name.replace('artifact-9001', 'artifact-9002');},
-    'possibly partial publication': f => {Object.assign(f.fixed, {conclusion: 'failure', steps: [
-      {name: 'Publish fixed PR image tags', status: 'completed', conclusion: 'failure', started_at: f.publisher.created_at},
-    ]});},
+    'possibly partial publication': f => {
+      const steps = failedPublisherSteps(f);
+      steps[2].conclusion = 'failure';
+      Object.assign(f.fixed, {conclusion: 'failure', steps});
+    },
     'contradictory skipped publication': f => {f.fixed.steps.push({name: 'Publish fixed PR image tags',
       status: 'completed', conclusion: 'success', started_at: f.publisher.created_at});},
     'incomplete skipped tag timestamps': f => {
@@ -1613,9 +1638,11 @@ test('a successful producer stays held when expiry or the pre-write publisher ou
 test('preview-only wake holds a successful receiver with a live artifact or possible publication', async t => {
   for (const [name, change] of Object.entries({
     'available archive': f => {f.artifact.expired = false;},
-    'possible prior write': f => {Object.assign(f.fixed, {conclusion: 'failure', steps: [
-      {name: 'Publish fixed PR image tags', status: 'completed', conclusion: 'failure', started_at: f.publisher.created_at},
-    ]});},
+    'possible prior write': f => {
+      const steps = failedPublisherSteps(f);
+      steps[2].conclusion = 'failure';
+      Object.assign(f.fixed, {conclusion: 'failure', steps});
+    },
     'successful publisher': f => {f.publisher.conclusion = 'success';},
   })) {
     await t.test(name, async () => {

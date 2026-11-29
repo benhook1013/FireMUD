@@ -815,9 +815,11 @@ jobs:
         uses: ./.github/actions/setup-gh
 
       - name: Set up kubectl
+        id: setup-deployment-kubectl
         uses: ./.github/actions/setup-kubectl
 
       - name: Write trusted namespace-manager kubeconfig
+        id: write-deployment-kubeconfig
         uses: ./.github/actions/write-kubeconfig
         with:
           content: ${{ secrets.TRUSTED_HOSTED_PREVIEW_NAMESPACE_MANAGER_KUBECONFIG }}
@@ -1254,7 +1256,8 @@ jobs:
           bash ./dev-tools/hosted/preview/revalidate-preview-deploy.sh \
             "$PR_NUMBER" "$EXPECTED_HEAD_SHA"
           bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh \
-            --run-attempt "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" "immediately before applying the preview runtime"
+            "$PR_NUMBER" "$EXPECTED_HEAD_SHA" "$EXPECTED_BASE_SHA" "$EXPECTED_MERGE_SHA" \
+            "immediately before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"
           kubectl apply --server-side --field-manager=trusted-hosted-preview -n "$RUNTIME_NAMESPACE" -f "$ARTIFACT_PATH"
 
       - name: Record exact deployed preview tuple
@@ -1360,8 +1363,28 @@ jobs:
           }
           echo "uid=$runtime_uid" >> "$GITHUB_OUTPUT"
 
+      - name: Recheck proof retry after deployment setup failure
+        id: recheck-deployment-failure
+        if: ${{ !cancelled() && failure() && needs.validate-target.outputs.proof_retry_namespace_uid != '' && steps.recheck-proof-retry.outcome != 'success' && steps.setup-deployment-kubectl.outcome == 'success' && steps.write-deployment-kubeconfig.outcome == 'success' }}
+        env:
+          KUBECONFIG: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
+          RUNTIME_NAMESPACE: ${{ needs.validate-target.outputs.namespace }}
+          RETRY_NAMESPACE_UID: ${{ needs.validate-target.outputs.proof_retry_namespace_uid }}
+          BASE_SHA: ${{ needs.validate-target.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.validate-target.outputs.head_sha }}
+          MERGE_SHA: ${{ needs.validate-target.outputs.merge_sha }}
+          IMAGE_TAG: ${{ needs.validate-target.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          [[ -s "$KUBECONFIG" ]] || exit 1
+          result="$(bash ./dev-tools/hosted/preview/check-preview-proof-retry.sh \
+            "$RUNTIME_NAMESPACE" "$RETRY_NAMESPACE_UID" "$BASE_SHA" "$HEAD_SHA" "$MERGE_SHA" "$IMAGE_TAG")"
+          if [[ "$result" == proof-missing ]]; then
+            echo 'proceed=true' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish trusted preview deployment failure
-        if: ${{ !cancelled() && failure() && (needs.validate-target.outputs.proof_retry_namespace_uid == '' || (steps.recheck-proof-retry.outcome == 'success' && steps.recheck-proof-retry.outputs.proceed == 'true')) && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
+        if: ${{ !cancelled() && failure() && (needs.validate-target.outputs.proof_retry_namespace_uid == '' || steps.recheck-proof-retry.outputs.proceed == 'true' || steps.recheck-deployment-failure.outputs.proceed == 'true') && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           SOURCE_RUN_ID: ${{ needs.validate-target.outputs.render_run_id }}

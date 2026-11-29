@@ -339,6 +339,9 @@ PY_RECEIPT
       publisher="$(jq -c '.event="repository_dispatch" | .display_title="Publish PR Runtime Images source-run-101"' <<<"$publisher")"
     fi
     if [[ "$GH_FIXTURE" == publisher_bound_* ]]; then
+      if [[ "$GH_FIXTURE" == publisher_bound_historic_failure ]]; then
+        historical_publisher="$(jq -c '.id=105' <<<"$publisher")"
+      fi
       case "$GH_FIXTURE" in
         publisher_bound_explicit_*) publisher="$(jq -c '.event="repository_dispatch" | .display_title="Publish PR Runtime Images"' <<<"$publisher")" ;;
       esac
@@ -476,6 +479,10 @@ PY_RECEIPT
         printf '%s' '{"total_count":0,"artifacts":[]}'
         ;;
       *actions/runs/105)
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_failure ]]; then
+          printf '%s' "$historical_publisher"
+          exit
+        fi
         printf '%s' "$older_peer"
         ;;
       *actions/runs/103/artifacts?*)
@@ -588,7 +595,9 @@ PY_RECEIPT
         '
         ;;
       *actions/workflows/publish-pr-runtime-images.yml/runs?*event=workflow_run*)
-        if [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_failure ]]; then
+          printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$historical_publisher" "$publisher"
+        elif [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* || "$GH_FIXTURE" == publisher_bound_late_source_* ]]; then
           if [[ -e "$GH_FIXTURE_STATE.initial" ]]; then
             : >"$GH_FIXTURE_STATE.refresh"
           else
@@ -656,7 +665,10 @@ PY_RECEIPT
         fi
         ;;
       *actions/workflows/runtime-images.yml/runs?*)
-        if [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_late_source_* && -e "$GH_FIXTURE_STATE.refresh" ]]; then
+          alternate="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:02:00Z"' <<<"$source")"
+          printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alternate"
+        elif [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$older_peer"
         elif [[ "$GH_FIXTURE" == source_inventory_* ]]; then
           failed_source="$(jq -c '.conclusion="failure"' <<<"$source")"
@@ -1025,15 +1037,32 @@ GH_FIXTURE=publisher_failure_same_tuple GH_FIXTURE_STATE="$TEMP_DIR/publisher-fa
   timeout 40s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/publisher-failure-same-tuple.out" 2>&1
 grep -Fq 'Trusted PR image publisher 102 succeeded' "$TEMP_DIR/publisher-failure-same-tuple.out"
 
-publisher_status=0
-publisher_output="$(
-  GH_FIXTURE=publisher_bound_native_failure HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 \
-    HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-    timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
-)" || publisher_status=$?
-test "$publisher_status" -eq 1
-grep -Fxq "Trusted PR image publisher 102 completed with failure for pr-merge-${merge_sha}." <<<"$publisher_output"
-if grep -Fq 'Timed out waiting' <<<"$publisher_output"; then exit 1; fi
+for publisher_fixture in publisher_bound_native_failure publisher_bound_historic_failure; do
+  publisher_status=0
+  publisher_output="$(
+    GH_FIXTURE="$publisher_fixture" HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 \
+      HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+      timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+  )" || publisher_status=$?
+  test "$publisher_status" -eq 1
+  grep -Fxq "Trusted PR image publisher 102 completed with failure for pr-merge-${merge_sha}." <<<"$publisher_output"
+  if grep -Fq 'Timed out waiting' <<<"$publisher_output"; then exit 1; fi
+done
+
+# A producer queued during the last publisher inventory read keeps both failure
+# and absence provisional, even with unchanged run detail for the original source.
+for publisher_fixture in publisher_bound_late_source_failure publisher_bound_late_source_missing; do
+  publisher_status=0
+  publisher_output="$(
+    GH_FIXTURE="$publisher_fixture" GH_FIXTURE_STATE="$TEMP_DIR/$publisher_fixture" GH_FIXTURE_CLOCK_STEP=4 \
+      HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+      HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+      timeout 25s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" 2>&1
+  )" || publisher_status=$?
+  test "$publisher_status" -eq 1
+  grep -Fq 'Another exact runtime-images producer is still active' <<<"$publisher_output"
+  if grep -Eq '^Trusted PR image publisher 102 completed with failure|^No trusted PR image publisher appeared' <<<"$publisher_output"; then exit 1; fi
+done
 
 # An exact publisher on the other route can queue before either early exit.
 for publisher_fixture in publisher_bound_native_failure_late_failed publisher_bound_native_failure_late_missing; do

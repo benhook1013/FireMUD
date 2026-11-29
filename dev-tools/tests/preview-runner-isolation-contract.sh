@@ -102,15 +102,16 @@ else:
 # Exercise the reconciler's actual active-run filter, not a duplicate predicate.
 reconciler_source = reconciler_script_path.read_text(encoding="utf-8")
 active_filter_match = re.search(
-    r'--arg retry_run_suffix [^\n]+\n\s*"\$preview_native_pr_binding_jq"\'\n(.*?)\' <<<"\$\{active_preview_runs_json\}"',
+    r'--arg retry_run_suffix [^\n]+\n\s*"\$preview_native_pr_binding_jq\$preview_manual_dispatch_title_jq"\'\n(.*?)\' <<<"\$\{active_preview_runs_json\}"',
     reconciler_source, re.S,
 )
 if active_filter_match is None:
     raise AssertionError("missing active preview filter in checked-in reconciler")
 active_filter = active_filter_match.group(1)
 native_pr_binding = re.search(r"readonly preview_native_pr_binding_jq='(.*?)'", reconciler_source, re.S)
-if native_pr_binding is None:
-    raise AssertionError("missing native PR binding in checked-in reconciler")
+manual_dispatch_title = re.search(r"readonly preview_manual_dispatch_title_jq='(.*?)'", reconciler_source, re.S)
+if native_pr_binding is None or manual_dispatch_title is None:
+    raise AssertionError("missing active preview filter definitions in checked-in reconciler")
 
 
 def active_ids(row: dict[str, Any]) -> str:
@@ -123,7 +124,7 @@ def active_ids(row: dict[str, Any]) -> str:
         "--arg", "head_sha", "a" * 40, "--arg", "merge_sha", "c" * 40,
         "--arg", "run_name", "Preview dispatch pr-7-base-b-head-a-merge-c",
         "--arg", "retry_run_suffix", "pr-7-base-b-head-a-merge-c",
-        native_pr_binding.group(1) + "(" + active_filter + ") | [.id, .exact] | @tsv",
+        native_pr_binding.group(1) + manual_dispatch_title.group(1) + "(" + active_filter + ") | [.id, .exact] | @tsv",
     ], input=json.dumps([row]), text=True).strip()
 expected_association = {"number": 7, "head": {"sha": "a" * 40}}
 active_run = {

@@ -4821,6 +4821,10 @@ const playOrderingSource = script.slice(script.indexOf("async function confirmCa
 const playOrderingEnd = playOrderingSource.search(/\n\s*if \(matching\) \{\n\s*core.info\(/);
 assert.ok(playOrderingEnd > 0);
 const playOrderingFence = playOrderingSource.slice(0, playOrderingEnd);
+const timeoutCheck = script.indexOf('if (await isCurrentPullRequestObsolete("Stopping obsolete timed-out smoke gate for"))');
+const timeoutStart = script.lastIndexOf("try {", timeoutCheck);
+assert.ok(timeoutCheck > 0 && timeoutStart > 0);
+const timeoutBranch = script.slice(timeoutStart);
 
 async function verifyFinalPlayFence(conclusion, event, change) {
   const matching = {...source, event, conclusion, created_at: "2026-09-01T00:00:01Z"};
@@ -4868,6 +4872,11 @@ async function verifyFinalPlayFence(conclusion, event, change) {
         ${playOrderingFence}
         ${branch}
       }
+      if (Date.now() >= started + timeoutMs) {
+        const {baseSha: eventBaseSha, headSha, mergeSha: eventMergeSha} = currentIdentity;
+        const prNumber = 42, identityDiagnostic = "controlled expiry";
+        ${timeoutBranch}
+      }
     })();
   `);
   await execute({
@@ -4907,7 +4916,12 @@ async function verifyFinalPlayFence(conclusion, event, change) {
   }, {now: () => now});
   const accepted = ["stable", "stable-fallback"].includes(change);
   const withdrawn = ["withdrawn", "late-withdrawn"].includes(change);
-  assert.deepEqual(failed, withdrawn ? ["Canonical PLAY transition exception label is absent."] : []);
+  if (change === "deadline" || change === "deadline-during-attempt") {
+    assert.equal(failed.length, 1);
+    assert.match(failed[0], /^Timed out waiting for the exact runtime-images\/full-smoke run/);
+  } else {
+    assert.deepEqual(failed, withdrawn ? ["Canonical PLAY transition exception label is absent."] : []);
+  }
   assert.deepEqual(outputs, accepted ? [["known_play_exception", "true"]] : []);
   if (fallback) {
     assert.deepEqual(order.slice(0, 3), ["proof", "native-order", "native-attempt"]);
@@ -4982,6 +4996,11 @@ function markerAccepted(overrides = {}) {
     delete data.jobs[0].run_attempt;
   };
   assert.equal(await verify(retainedJobWindow, "repository_dispatch", false), true);
+  assert.equal(await verify(retainedJobWindow, "repository_dispatch"), true);
+  assert.equal(await verify(data => {
+    retainedJobWindow(data);
+    data.jobs[0].completed_at = "2026-09-01T00:03:00Z";
+  }, "repository_dispatch"), false);
   assert.equal(await verify(data => {
     retainedJobWindow(data);
     data.jobs[0].started_at = "2026-09-01T00:00:00Z";

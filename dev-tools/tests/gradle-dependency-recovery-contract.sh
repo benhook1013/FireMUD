@@ -214,6 +214,13 @@ assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2
 assert_output_contains "Connection reset"
 assert_output_contains "refresh-complete"
 
+new_case netty-reset-conflicting-cache-task
+sed '/^- Task /s/:load-testing:compileJava/:account-service:compileJava/' \
+  "$TEMP_DIR/netty-reset/gradlew" > "$CASE_DIR/gradlew"
+chmod +x "$CASE_DIR/gradlew"
+run_case load-testing 1
+assert_no_retry
+
 # Preserve the c515-style pinned missing-artifact recovery path without
 # claiming the miss is stale: a passing refreshed full check is still required.
 new_case absent-pinned-artifact

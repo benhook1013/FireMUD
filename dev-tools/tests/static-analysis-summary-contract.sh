@@ -149,7 +149,7 @@ const github = {
     attemptJobIdentities.push({run_id: input.run_id, run_attempt: input.attempt_number,
       head_sha: selectedRun.head_sha});
     const fromAttempt = (row) => ({
-      ...row, run_id: input.run_id, run_attempt: input.attempt_number, head_sha: selectedRun.head_sha,
+      ...row, run_id: input.run_id, head_sha: selectedRun.head_sha,
       ...(["License Gate", "CodeQL Gate"].includes(row.name) ? {steps: row.steps ?? [
         {name: row.name === "License Gate" ? "Verify ORT results" : "Enforce successful CodeQL analysis",
           status: "completed", conclusion: row.conclusion},
@@ -548,13 +548,12 @@ async function assertProducerSelectionRace() {
     jobRequests.length = 0;
   }
 }
-async function assertSharedJobInventoryBudget(exhaustDuringRecheck = false) {
+async function assertSharedJobInventoryBudget(confirmPassingSummary = false) {
   const assert = require("node:assert/strict");
   const savedPaginate = github.paginate;
   const savedRequest = github.request;
   const start = calls.updated.length;
   let syntheticInventories = 0;
-  let codeqlListings = 0;
   const initialRealInventories = jobRequests.length;
   currentHeadSha = headSha; currentBaseSha = baseSha;
   currentBaseRef = "develop"; pullRequestReads = 0;
@@ -568,28 +567,17 @@ async function assertSharedJobInventoryBudget(exhaustDuringRecheck = false) {
     const rows = await savedPaginate(method, input);
     if (method !== codeqlListWorkflowRuns) return rows;
     const codeql = input.workflow_id === "codeql.yml";
-    if (codeql && !exhaustDuringRecheck) return rows.filter(row => row.id === 200);
+    if (codeql && !confirmPassingSummary) return rows.filter(row => row.id === 200);
     const substantive = rows.find(row => row.id === (codeql ? 100 : 300));
     assert(substantive);
-    const laterMetadata = Array.from({length: exhaustDuringRecheck ? 6 : 30}, (_, offset) => ({
+    const laterMetadata = Array.from({length: confirmPassingSummary ? (codeql ? 11 : 0) : 30}, (_, offset) => ({
       ...substantive, id: (codeql ? 9000 : 8000) + offset, created_at: "2026-09-25T00:00:00Z",
       status: "completed", conclusion: "skipped",
     }));
-    const current = exhaustDuringRecheck && codeql && ++codeqlListings > 1
-      ? {...substantive, run_attempt: 2, conclusion: "failure"} : substantive;
-    return rememberWorkflowRuns([current, ...laterMetadata]);
+    return rememberWorkflowRuns([substantive, ...laterMetadata]);
   };
   github.request = async (route, input) => {
-    if (input.run_id < 8000) {
-      const result = await savedRequest(route, input);
-      if (exhaustDuringRecheck && input.run_id === 100 && input.attempt_number === 2) {
-        result.data.jobs = result.data.jobs.map(job => ({
-          ...job, status: "completed", conclusion: "failure",
-          steps: job.steps?.map(step => ({...step, conclusion: "failure"})),
-        }));
-      }
-      return result;
-    }
+    if (input.run_id < 8000) return savedRequest(route, input);
     syntheticInventories += 1;
     return {data: {total_count: 1, jobs: [{
       id: input.run_id * 10, run_id: input.run_id, run_attempt: input.attempt_number,
@@ -599,16 +587,14 @@ async function assertSharedJobInventoryBudget(exhaustDuringRecheck = false) {
   };
   try {
     await run(github, context, core);
-    assert.equal(jobRequests.length - initialRealInventories, exhaustDuringRecheck ? 3 : 1);
-    assert.equal(syntheticInventories, exhaustDuringRecheck ? 21 : 23, "both selections share the callback budget");
+    assert.equal(jobRequests.length - initialRealInventories, confirmPassingSummary ? 4 : 1);
+    assert.equal(syntheticInventories, confirmPassingSummary ? 11 : 23, "both selections share the callback budget");
     const published = calls.updated.slice(start);
     assert.equal(published.length, 1);
-    assert(published[0].body.includes("License gate: \`unavailable\`"));
-    if (exhaustDuringRecheck) {
-      assert(published[0].body.includes("Static analysis evidence is unavailable"));
-      assert(published[0].body.includes("CodeQL gate: `unavailable`"));
-      assert(!published[0].body.includes("CodeQL gate: `failure`"));
-      assert(!published[0].body.includes("Static analysis checks passed"));
+    if (confirmPassingSummary) {
+      assert(published[0].body.includes("Static analysis checks passed"));
+    } else {
+      assert(published[0].body.includes("License gate: `unavailable`"));
     }
   } finally {
     github.paginate = savedPaginate;

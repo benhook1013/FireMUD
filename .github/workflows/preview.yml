@@ -600,6 +600,8 @@ jobs:
           persist-credentials: false
 
       - name: Check out exact PR merge ref for untrusted render
+        id: checkout-preview-merge
+        continue-on-error: ${{ needs.preview-plan.outputs.proof_retry_nonce != '' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: refs/pull/${{ needs.preview-plan.outputs.pr_number }}/merge
@@ -632,6 +634,7 @@ jobs:
           BASE_SHA: ${{ needs.preview-plan.outputs.base_sha }}
           HEAD_SHA: ${{ needs.preview-plan.outputs.head_sha }}
           PLANNED_MERGE_SHA: ${{ needs.preview-plan.outputs.merge_sha }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout-preview-merge.outcome }}
           PROOF_RETRY_NAMESPACE_UID: ${{ needs.preview-plan.outputs.proof_retry_namespace_uid }}
           PROOF_RETRY_NONCE: ${{ needs.preview-plan.outputs.proof_retry_nonce }}
         run: |
@@ -639,13 +642,17 @@ jobs:
           umask 077
           retry_read_token="${GH_TOKEN:-}"
           unset GH_TOKEN
-          if ! MERGE_SHA="$(git -C candidate rev-parse --verify 'HEAD^{commit}')"; then
-            echo "::error title=Invalid preview merge ref::The checked-out pull request merge ref is not a commit." >&2
-            exit 1
-          fi
-          if ! merge_parents="$(git -C candidate rev-list --parents -n 1 "$MERGE_SHA")"; then
-            echo "::error title=Invalid preview merge ref::Unable to read the checked-out merge commit parents." >&2
-            exit 1
+          MERGE_SHA=''
+          merge_parents=''
+          if [[ "${CHECKOUT_OUTCOME:-success}" == success ]]; then
+            if ! MERGE_SHA="$(git -C candidate rev-parse --verify 'HEAD^{commit}')"; then
+              echo "::error title=Invalid preview merge ref::The checked-out pull request merge ref is not a commit." >&2
+              exit 1
+            fi
+            if ! merge_parents="$(git -C candidate rev-list --parents -n 1 "$MERGE_SHA")"; then
+              echo "::error title=Invalid preview merge ref::Unable to read the checked-out merge commit parents." >&2
+              exit 1
+            fi
           fi
           expected_merge_parents="$MERGE_SHA $BASE_SHA $HEAD_SHA"
           if [[ "$MERGE_SHA" != "$PLANNED_MERGE_SHA" || "$merge_parents" != "$expected_merge_parents" ]]; then
@@ -658,6 +665,18 @@ jobs:
               current_base_json="$(GH_TOKEN="$retry_read_token" timeout 20s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${current_base_ref}")" || exit 1
               current_base="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_base_json")" || exit 1
               current_head="$(jq -er '.head.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_pr")" || exit 1
+              if [[ "${CHECKOUT_OUTCOME:-success}" == failure ]] &&
+                { [[ "${current_base,,}" != "$BASE_SHA" ]] || [[ "${current_head,,}" != "$HEAD_SHA" ]]; } &&
+                jq -es --arg repo "$GITHUB_REPOSITORY" --arg pr "$PR_NUMBER" '
+                  length == 1 and (.[0] | .state == "open" and (.number | type == "number" and tostring == $pr)
+                    and .base.repo.full_name == $repo and .head.repo.full_name == $repo)
+                ' <<<"$current_pr" >/dev/null &&
+                jq -es --arg ref "refs/heads/$current_base_ref" 'length == 1 and .[0].ref == $ref' \
+                  <<<"$current_base_json" >/dev/null; then
+                echo "The retry's planned head or base is obsolete after checkout failed; no artifact was created."
+                echo 'no_handoff=true' >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               current_merge="$(jq -er '.merge_commit_sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_pr")" || exit 1
               current_base="${current_base,,}"
               current_head="${current_head,,}"

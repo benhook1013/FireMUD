@@ -488,6 +488,11 @@ test("publishes a failure only when the current successful render and final comp
       assert.equal(calls.get.length, result === "base-advanced" || result === "current" ? 3 : 2);
       const currentAttempt = result === "current";
       assert.equal(calls.updates.length, currentAttempt && comments.length ? 1 : 0);
+      if (currentAttempt && comments.length) {
+        assert.equal(calls.updates[0].comment_id, "201");
+        assert.equal(calls.updates[0].body,
+          "<!-- firemud-preview-summary -->\n### Preview Summary\n\ngenerated preview summary\n");
+      }
       assert.equal(calls.creates.length, currentAttempt && !comments.length ? 1 : 0);
       assert.deepEqual(calls.deleted, currentAttempt && comments.length ? ["202"] : []);
     }

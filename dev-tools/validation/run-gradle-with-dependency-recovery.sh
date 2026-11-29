@@ -393,6 +393,9 @@ classify_failure_body() {
         module = line
         sub(/^.* of task `/, "", module)
         sub(/:compileJava`.*$/, "", module)
+        task_reference = "`" module ":compileJava`"
+        if (cache_task != "" && cache_task != task_reference) invalid++
+        cache_task = task_reference
         if (compile_classpath_module != "" && compile_classpath_module != module) invalid++
         compile_classpath_module = module
         expected_compile_configuration = module ":compileClasspath"

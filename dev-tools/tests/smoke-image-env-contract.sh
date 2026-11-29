@@ -138,6 +138,10 @@ docker() {
         if [[ "$operation" == up ]]; then
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
         elif [[ "$operation" == down ]]; then
+          if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+            [[ "$protected_options_match" == true && $# -eq 3 &&
+              "$2" == -v && "$3" == --remove-orphans ]] || return 96
+          fi
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.down"
           if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" && "${SMOKE_TEST_CLEANUP_FAIL:-false}" == true ]]; then
             return 92
@@ -455,7 +459,6 @@ run_protected_digest_regressions() (
   local source_root="$TEST_OWNERSHIP_DIR/source-checkout"
   mkdir -p "$source_root/docker" "$source_root/dev-tools"
   ln -s "$ROOT_DIR/.env.sample" "$source_root/.env.sample"
-  ln -s "$ROOT_DIR/dev-tools/smoke" "$source_root/dev-tools/smoke"
   ln -s "$ROOT_DIR/dev-tools/certs" "$source_root/dev-tools/certs"
   ln -s "$ROOT_DIR/services" "$source_root/services"
   local compose_file

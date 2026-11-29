@@ -50,10 +50,10 @@ source = Path(sys.argv[1]).read_text(encoding="utf-8")
 comparison = source.index('merge_commit_json="$(gh api')
 attempt_fence = source.index('require_current_run_attempt "$6" "$7"')
 comparison_after_attempt = source.index(
-    'bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh', attempt_fence
+    'bash "${BASH_SOURCE[0]}"', attempt_fence
 )
-assert comparison < attempt_fence < comparison_after_attempt
-assert 'timeout 15s bash "${BASH_SOURCE[0]}"' not in source
+final_attempt_fence = source.index('require_current_run_attempt "$6" "$7"', comparison_after_attempt)
+assert comparison < attempt_fence < comparison_after_attempt < final_attempt_fence
 PY_SOURCE_FENCE
 python3 - "$preview_reconciler" "$janitor" <<'PY'
 import sys
@@ -417,7 +417,7 @@ assert controller_job["cache-mode"] == "read"
 assert "needs.image-meta.outputs.controller_smoke_required == 'true'" in (
     controller_job["if"]
 )
-assert controller_job["permissions"] == {"contents": "read"}
+assert controller_job["permissions"] == {"contents": "read", "pull-requests": "read"}
 assert controller_job["env"]["BASE_IMAGE"] == "${{ needs.image-meta.outputs.base_image }}"
 assert controller_job["env"]["CONTROLLER_IMAGE"] == (
     "firemud-hosted-identity-controller-local:"
@@ -2358,7 +2358,7 @@ assert (
     < dry_run_position
     < second_source_binding
     < second_revalidation
-    < apply_run.index('--run-attempt "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"')
+    < apply_run.index('"immediately before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"')
     < actual_apply_position
 )
 apply_lines = []
@@ -2382,7 +2382,7 @@ assert actual_apply_line == dry_run_line + 3
 assert apply_run.count(source_binding_helper) == 3
 assert '"before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in apply_run
 assert apply_run.splitlines()[-2].strip() == (
-    '--run-attempt "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" "immediately before applying the preview runtime"'
+    '"immediately before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"'
 )
 for fence_name in (
     "Revalidate exact PR source binding before privileged mutations",
@@ -2415,8 +2415,8 @@ deploy_failure = next(
 assert deploy_failure["if"] == (
     "${{ !cancelled() && failure() && "
     "(needs.validate-target.outputs.proof_retry_namespace_uid == '' || "
-    "(steps.recheck-proof-retry.outcome == 'success' && "
-    "steps.recheck-proof-retry.outputs.proceed == 'true')) && "
+    "steps.recheck-proof-retry.outputs.proceed == 'true' || "
+    "steps.recheck-deployment-failure.outputs.proceed == 'true') && "
     "(steps.allocate-capacity.outputs.allocation_status != 'unavailable' || "
     "steps.publish-capacity-unavailable.outcome == 'failure') }}"
 ), deploy_failure["if"]
@@ -5657,7 +5657,7 @@ if [[ "$1" == api && "$2" == repos/example/FireMUD/actions/runs/77 ]]; then
   fi
   printf 'source-attempt-%s\n' "$attempt" >>"${TEST_APPLY_LOG:?}"
   if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-post-dry-run-attempt && $(<"${TEST_GH_COUNT:?}") == 3 ]] ||
-    [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-attempt && $(<"${TEST_GH_COUNT:?}") == 5 ]]; then
+    [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-attempt && $(<"${TEST_GH_COUNT:?}") == 6 ]]; then
     : >"${TEST_BASE_ADVANCED_MARKER:?}"
   fi
   jq -nc --argjson attempt "$attempt" \
@@ -5697,6 +5697,7 @@ count=$((count + 1))
 printf '%s\n' "$count" >"$TEST_GH_COUNT"
 printf 'gh-%s\n' "$count" >>"${TEST_APPLY_LOG:?}"
 if [[ "${TEST_APPLY_SCENARIO:?}" == source-reran-before-apply && $count -ge 3 ]] ||
+  [[ "$TEST_APPLY_SCENARIO" == source-reran-during-source-comparison && $count -ge 4 ]] ||
   [[ "$TEST_APPLY_SCENARIO" == source-reran-during-final-eligibility && $count -ge 5 ]]; then
   printf '2\n' >"${TEST_SOURCE_ATTEMPT_FILE:?}"
 fi
@@ -5707,7 +5708,7 @@ repository_name=example/FireMUD
 base_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
 merge_sha="${TEST_EXPECTED_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}"
 case "${TEST_APPLY_SCENARIO:?}" in
-  success|source-reran|source-reran-before-apply|source-reran-during-final-eligibility|base-advanced-during-final-comparison|base-advanced-during-post-dry-run-attempt|base-advanced-during-final-attempt)
+  success|source-reran|source-reran-before-apply|source-reran-during-source-comparison|source-reran-during-final-eligibility|base-advanced-during-final-comparison|base-advanced-during-post-dry-run-attempt|base-advanced-during-final-attempt)
     ;;
   closed-first)
     state=closed
@@ -5821,7 +5822,7 @@ run_apply_fixture() {
   status=$?
   set -e
 
-  if [[ "$scenario" == success || "$scenario" == base-advanced-during-final-attempt ]]; then
+  if [[ "$scenario" == success ]]; then
     [[ "$status" -eq 0 ]]
     (
       cd "$ROOT_DIR"
@@ -5878,15 +5879,17 @@ run_apply_fixture base-advanced-during-post-dry-run-attempt \
 run_apply_fixture source-reran-before-apply \
   "gh-1 gh-2 dry-run gh-3 source-attempt-2" \
   "Preview source attempt changed"
-run_apply_fixture source-reran-during-final-eligibility \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 source-attempt-2" \
+run_apply_fixture source-reran-during-source-comparison \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-2" \
   "Preview source attempt changed"
-# The final run-attempt read does not provide a fresh comparison. A base move
-# during that read can race the cluster apply after the last PR comparison.
+run_apply_fixture source-reran-during-final-eligibility \
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 gh-5 gh-6 source-attempt-2" \
+  "Preview source attempt changed"
 run_apply_fixture base-advanced-during-final-attempt \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 source-attempt-1 apply deployed-tuple"
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 gh-5 gh-6 source-attempt-1 gh-7" \
+  "Preview source binding changed"
 run_apply_fixture success \
-  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 gh-5 source-attempt-1 apply deployed-tuple"
+  "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 source-attempt-1 gh-5 gh-6 source-attempt-1 gh-7 source-attempt-1 apply deployed-tuple"
 
 # The old source attempt was current before DELETE. The mocked wait completion
 # advances GitHub's native attempt while the PR tuple stays identical.
@@ -5944,6 +5947,22 @@ set -e
 grep -Fq \
   "validated artifact before stage test." \
   "$stage_error"
+
+(
+  cd "$TEMP_DIR"
+  env \
+    PATH="$apply_stub_dir:$PATH" \
+    GITHUB_REPOSITORY=example/FireMUD \
+    TEST_APPLY_SCENARIO=success \
+    TEST_EXPECTED_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    TEST_GH_COUNT="$TEMP_DIR/source-binding-outside-repo.gh-count" \
+    TEST_APPLY_LOG="$TEMP_DIR/source-binding-outside-repo.log" \
+    bash "$ROOT_DIR/dev-tools/hosted/preview/revalidate-preview-source-binding.sh" \
+      42 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccccccccccccccccccccccccccccccccccccc \
+      "from a different working directory" 77 1
+)
+test "$(paste -sd ' ' "$TEMP_DIR/source-binding-outside-repo.log")" = 'gh-1 source-attempt-1 gh-2 source-attempt-1'
 
 mixed_case_head=AaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa
 source_preview_log="$TEMP_DIR/source-preview-head.log"

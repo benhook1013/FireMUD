@@ -23,6 +23,7 @@ module.exports = async function admitPrRuntimeRefresh({
   const admissionJobTimeoutMs = 4 * 60 * 1000;
   const minimumClaimBudgetMs = 70 * 1000;
   const ownerReceiptReserveMs = 20 * 1000;
+  const nativeReceiptStepReserveMs = 5 * 1000;
   const identityRequestTimeoutMs = 5000;
   const claimWriteTimeoutMs = 10_000;
   const dispatchTimeoutMs = 15_000;
@@ -62,8 +63,11 @@ module.exports = async function admitPrRuntimeRefresh({
       };
       const remaining = header('x-ratelimit-remaining');
       const primaryLimit = remaining.includes('0');
+      const retryAfterHeader = header('retry-after');
       const delay = seconds('retry-after');
-      if (!primaryLimit && delay === null && status !== 429 && header('retry-after').length === 0) throw error;
+      const message = error?.response?.data?.message ?? error?.message;
+      const secondaryLimit = typeof message === 'string' && /\bsecondary rate limit\b/i.test(message);
+      if (!primaryLimit && !secondaryLimit && status !== 429 && retryAfterHeader.length === 0) throw error;
       const observedAt = now();
       const resetAt = seconds('x-ratelimit-reset');
       const retryAfter = delay !== null && Number.isSafeInteger(observedAt + delay)
@@ -72,7 +76,8 @@ module.exports = async function admitPrRuntimeRefresh({
         ? remaining.length === 1 && resetAt !== null && resetAt >= observedAt
           ? Math.max(resetAt, retryAfter ?? 0)
           : Infinity
-        : retryAfter ?? Infinity;
+        : retryAfter ?? (retryAfterHeader.length === 0 && (secondaryLimit || status === 429)
+          ? observedAt + 60_000 : Infinity);
       return {error: new IdentityThrottle(error, retryAt)};
     }
     if ([408, 500, 502, 503, 504].includes(status)) return {error};
@@ -593,7 +598,7 @@ module.exports = async function admitPrRuntimeRefresh({
     const ref = `${ownerReceiptRefPrefix(kind, claim.tag_sha)}${context.runId}/${admissionAttempt}`;
     try {
       const locator = await github.rest.git.createRef({...contextRepo, ref, sha: claim.tag_sha,
-        ...boundedRequest(claim.jobDeadline, claimWriteTimeoutMs)});
+        ...boundedRequest(claim.jobDeadline - nativeReceiptStepReserveMs, claimWriteTimeoutMs)});
       if (locator?.status !== 201 || locator.data?.ref !== ref ||
           locator.data.object?.type !== 'tag' || locator.data.object.sha !== claim.tag_sha) {
         fail(`${description} locator creation is unproven.`);
@@ -1048,12 +1053,13 @@ module.exports = async function admitPrRuntimeRefresh({
     core.warning('Runtime refresh tuple could not be rechecked after claiming; no dispatch.');
     if (!isTrustedReceiptOwner()) return 'claim-held';
     if (error instanceof IdentityThrottle) {
-      if (Math.max(now(), error.retryAt) + claimWriteTimeoutMs >= claim.jobDeadline) {
+      const receiptWriteCutoff = claim.jobDeadline - nativeReceiptStepReserveMs - claimWriteTimeoutMs;
+      if (Math.max(now(), error.retryAt) >= receiptWriteCutoff) {
         core.warning('Provider throttle outlasts the bounded receipt window; keeping the claim held.');
         return 'claim-held';
       }
       if (error.retryAt > now()) await sleep(error.retryAt - now());
-      if (now() < error.retryAt || now() + claimWriteTimeoutMs >= claim.jobDeadline) return 'claim-held';
+      if (now() < error.retryAt || now() >= receiptWriteCutoff) return 'claim-held';
     }
     return await recordOwnerReceipt(claim, preSendUnavailable) ? 'pre-send-unavailable' : 'claim-held';
   }

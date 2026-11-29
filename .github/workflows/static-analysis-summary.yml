@@ -161,6 +161,9 @@ jobs:
               ...context.repo, run_id: runId,
             })).data;
 
+            // Terminal metadata-only proof is pinned to a run and attempt.
+            // The second selection still reads fresh candidates and substantive jobs.
+            const terminalMetadata = new Set();
             let remainingJobInventories = 24;
             let jobInventoryExhausted = false;
             const workflowRunFor = async (workflowId, workflowName, gateName, changeJob, enforcementName) => {
@@ -188,6 +191,8 @@ jobs:
                     !Number.isSafeInteger(candidate.run_attempt) || candidate.run_attempt <= 0) {
                   throw new Error("Static summary candidate identity is unavailable.");
                 }
+                const metadataKey = `${candidate.id}/${candidate.run_attempt}/${candidate.conclusion}`;
+                if (candidate.status === "completed" && terminalMetadata.has(metadataKey)) continue;
                 if (remainingJobInventories === 0) {
                   jobInventoryExhausted = true;
                   core.info("Static analysis job inventory budget exhausted. Current evidence is unavailable.");
@@ -224,7 +229,10 @@ jobs:
                   job.conclusion === "skipped" &&
                   (job.name === metadataName || String(job.name || "").includes("'" + metadataName + "'")));
                 const gate = data.jobs.find(job => job.name === gateName);
-                if (historicalMetadata && !gate && candidate.conclusion === "skipped") continue;
+                if (historicalMetadata && !gate && completedWith(candidate, "skipped")) {
+                  terminalMetadata.add(metadataKey);
+                  continue;
+                }
                 const steps = Array.isArray(gate?.steps) ? gate.steps : [];
                 const uniqueStep = (matching) => matching.length === 1 ? matching[0] : undefined;
                 const enforcement = uniqueStep(steps.filter(step => step?.name === enforcementName));
@@ -235,12 +243,18 @@ jobs:
                     completedWith(enforcement, "skipped")) {
                   // The detector still proves metadata-only when gate setup failed.
                   if (completedWith(preservation, "success", "failure") ||
-                      completedWith(data.jobs.find(job => job.name === changeJob), "skipped")) continue;
+                      completedWith(data.jobs.find(job => job.name === changeJob), "skipped")) {
+                    terminalMetadata.add(metadataKey);
+                    continue;
+                  }
                   // Historical License attempts can expose only the deferral guard.
                   const deferral = uniqueStep(steps.filter(step => step?.name ===
                     "Report dependency-deferred required gate"));
                   if (!isCodeQL && candidate.conclusion === "success" && !preservationSteps.length &&
-                      completedWith(deferral, "success")) continue;
+                      completedWith(deferral, "success")) {
+                    terminalMetadata.add(metadataKey);
+                    continue;
+                  }
                 }
                 if (completedWith(gate, "success") &&
                     (!completedWith(enforcement, "success") ||

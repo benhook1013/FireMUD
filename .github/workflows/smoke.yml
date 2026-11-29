@@ -643,7 +643,7 @@ jobs:
             const canonicalLegacyRuntimeWorkflowSha256 = "db0acb4e51630b729eb92362ea3e748f3f96b06d8ef5ca466a718ded67725804";
             // Include held-admission proof, authenticated cleanup, and their executed inputs.
             const canonicalPlayClassifierSha256 = {
-              "dev-tools/verify-smoke-images.sh": "f569343bd089e19556320542ffa6d80b1b8ed6e535a679beec8aeaf5a026fbee",
+              "dev-tools/verify-smoke-images.sh": "ce7a611e03e971a2b2f1b4097a3027758c626074e0b54a4a3ef3671b48666cc3",
               "dev-tools/smoke/smoke_common.py": "a1e36948b500ac796295560cb8c22321ebe47eab78be9e1f4d58837053547534",
               "services/game-session-service/websocket-login-look-smoke.sh": "0a6fbc66f7bf16aaf065bf1228d5190be340ce25543112e39482b9325ad9a90b",
               "dev-tools/smoke/demo-smoke-defaults.sh": "8c9aae1abf005b47af3f313e0d635a666c74776733bcf5278a2e11ac9c8a18fb",
@@ -921,7 +921,7 @@ jobs:
               const job = producers[0];
               if (
                 !positiveInteger(job.id) || job.id !== candidate.id ||
-                job.run_id !== source.id || job.run_attempt !== source.run_attempt ||
+                job.run_id !== source.id || !canonicalJobMatchesAttempt(source, job) ||
                 job.head_sha !== source.head_sha || job.status !== "completed" || job.conclusion !== source.conclusion ||
                 job.check_run_url !== `https://api.github.com/repos/${repositoryName}/check-runs/${job.id}`
               ) return false;
@@ -1186,9 +1186,14 @@ jobs:
                 // independently verified current tuple's trusted refresh.
                 const validEventTuple = !requireLiveBase && /^[0-9a-f]{40}$/.test(eventBaseSha ?? "") &&
                   /^[0-9a-f]{40}$/.test(eventMergeSha ?? "");
-                const mergeCommit = validEventTuple
-                  ? await immutableCommit(eventMergeSha, "event test-merge lookup")
-                  : null;
+                let mergeCommit = null;
+                if (validEventTuple) {
+                  try {
+                    mergeCommit = await immutableCommit(eventMergeSha, "event test-merge lookup");
+                  } catch (error) {
+                    if ((error?.status ?? error?.response?.status) !== 404) throw error;
+                  }
+                }
                 const parents = mergeCommit?.parents ?? [];
                 if (
                   mergeCommit?.sha === eventMergeSha &&

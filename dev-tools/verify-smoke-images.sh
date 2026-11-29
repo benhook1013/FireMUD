@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Protected digest qualification uses the trusted workflow's entrypoint with
 # the source commit's Compose files, local fixtures and transport probes.
-ROOT_DIR="${FIREMUD_SMOKE_SOURCE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SMOKE_TOOLS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="${FIREMUD_SMOKE_SOURCE_ROOT:-$SMOKE_TOOLS_ROOT}"
 DOCKER_DIR="$ROOT_DIR/docker"
 ROOT_ENV_FILE="$ROOT_DIR/.env"
 ROOT_ENV_SAMPLE="$ROOT_DIR/.env.sample"
@@ -18,14 +19,14 @@ COMPOSE_CONFIG_FILE=""
 TCP_SMOKE_SCRIPT="$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"
 WS_SMOKE_SCRIPT="$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"
 HEALTH_CHECK_SCRIPT="$ROOT_DIR/dev-tools/verify-compose-health.sh"
-HELD_ADMISSION_QUALIFICATION_SCRIPT="$ROOT_DIR/dev-tools/smoke/held-admission-qualification.sh"
+HELD_ADMISSION_QUALIFICATION_SCRIPT="$SMOKE_TOOLS_ROOT/dev-tools/smoke/held-admission-qualification.sh"
 ENSURE_CERTS_SCRIPT="$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh"
 COMPOSE_UP_ARGS=(up -d --remove-orphans)
 SMOKE_COMPOSE_UP_ATTEMPTS="${SMOKE_COMPOSE_UP_ATTEMPTS:-3}"
 SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS="${SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS:-5}"
 COMPOSE_START_ATTEMPTED=false
 # shellcheck disable=SC1091 # The repository root is resolved at runtime.
-source "$ROOT_DIR/dev-tools/smoke/run-owned-compose.sh"
+source "$SMOKE_TOOLS_ROOT/dev-tools/smoke/run-owned-compose.sh"
 # shellcheck source=dev-tools/smoke/held-admission-qualification.sh
 source "$HELD_ADMISSION_QUALIFICATION_SCRIPT"
 export FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=false
