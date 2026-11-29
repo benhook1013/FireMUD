@@ -278,7 +278,8 @@ public final class RecoveryControlDatabaseHostEnvironmentPostProcessor
 
   private static void requireEmptyPoolSql(Binder binder, String property) {
     // Hikari trims these values and uses JDBC connection validation when the query is empty.
-    if (!binder.bind(property, String.class).orElse("").trim().isEmpty()) {
+    String sql = binder.bind(property, String.class).orElse(null);
+    if (sql != null && !sql.trim().isEmpty()) {
       throw new SafeOverrideException(property + " must be empty for the recovery datasource");
     }
   }
