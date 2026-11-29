@@ -360,11 +360,12 @@ extract_workflow_step_run "Resolve preview eligibility" "$eligibility_run"
 run_workflow_eligibility() {
   local labels_json="$1"
   local output="$2"
+  local base_ref="${3:-develop}"
   (
     cd "$ROOT_DIR"
     DERIVED_ACTION=deploy \
       TARGET_STATE=open \
-      TARGET_BASE_REF=develop \
+      TARGET_BASE_REF="$base_ref" \
       TARGET_AUTHOR=human \
       TARGET_LABELS_JSON="$labels_json" \
       GITHUB_OUTPUT="$output" \
@@ -375,12 +376,8 @@ run_workflow_eligibility() {
 event_metadata_output="$TEMP_DIR/event-metadata.out"
 (
   cd "$ROOT_DIR"
-  EVENT_NAME=pull_request \
-    EVENT_ACTION=synchronize \
-    PR_USER_LOGIN=human \
-    PR_BASE_REF=develop \
-    PR_LABELS_JSON='[{"name":"preview:priority","color":"ffffff"},{"name":"quote\"slash\\label"}]' \
-    DERIVED_PR_NUMBER=900 \
+  TARGET_METADATA_JSON='{"state":"open","author":"human","labels":[{"name":"preview:priority"},{"name":"quote\"slash\\label"}]}' \
+    DERIVED_BASE_REF=develop \
     GITHUB_OUTPUT="$event_metadata_output" \
     bash "$target_metadata_run"
 )
@@ -396,12 +393,8 @@ grep -qx 'priority=true' "$event_eligibility_output"
 malformed_event_metadata_output="$TEMP_DIR/malformed-event-metadata.out"
 (
   cd "$ROOT_DIR"
-  EVENT_NAME=pull_request \
-    EVENT_ACTION=synchronize \
-    PR_USER_LOGIN=human \
-    PR_BASE_REF=develop \
-    PR_LABELS_JSON='{}' \
-    DERIVED_PR_NUMBER=900 \
+  TARGET_METADATA_JSON='{"state":"open","author":"human","labels":{}}' \
+    DERIVED_BASE_REF=develop \
     GITHUB_OUTPUT="$malformed_event_metadata_output" \
     bash "$target_metadata_run"
 )
@@ -501,31 +494,25 @@ grep -Fxq \
 grep -Fxq 'api repos/example/FireMUD/pulls/42' "$TEMP_DIR/reopened-gh.log"
 test "$(wc -l <"$TEMP_DIR/reopened-gh.log")" -eq 1
 
-dispatch_metadata_output="$TEMP_DIR/dispatch-metadata.out"
-(
-  cd "$ROOT_DIR"
-  FAKE_GH_LOG="$TEMP_DIR/gh.log" \
-    FAKE_PULL_REQUEST_JSON='{"state":"open","base":{"ref":"develop"},"user":{"login":"human"},"labels":[{"name":"preview:priority","color":"ffffff"},{"name":"custom:label"}]}' \
-    EVENT_NAME=repository_dispatch \
-    EVENT_ACTION='' \
-    PR_USER_LOGIN='' \
-    PR_BASE_REF='' \
-    PR_LABELS_JSON='' \
-    DERIVED_PR_NUMBER=900 \
-    GITHUB_REPOSITORY=example/FireMUD \
-    GITHUB_OUTPUT="$dispatch_metadata_output" \
-    PATH="$TEMP_DIR/bin:$PATH" \
-    bash "$target_metadata_run"
-)
-grep -qx 'api repos/example/FireMUD/pulls/900' "$TEMP_DIR/gh.log"
-test "$(wc -l < "$TEMP_DIR/gh.log")" -eq 1
-dispatch_labels_json="$(sed -n 's/^labels_json=//p' "$dispatch_metadata_output")"
-test "$dispatch_labels_json" = '[{"name":"preview:priority"},{"name":"custom:label"}]'
-dispatch_eligibility_output="$TEMP_DIR/dispatch-eligibility.out"
-run_workflow_eligibility "$dispatch_labels_json" "$dispatch_eligibility_output"
-grep -qx 'eligible=true' "$dispatch_eligibility_output"
-grep -qx 'reason=eligible' "$dispatch_eligibility_output"
-grep -qx 'priority=true' "$dispatch_eligibility_output"
+# The event's base may be the other branch after a queued retarget. Use only
+# the live base and labels captured by the tuple resolver.
+for live_base_ref in develop feature/stack; do
+  retarget_metadata="$TEMP_DIR/retarget-${live_base_ref##*/}.out"
+  retarget_eligibility="$TEMP_DIR/retarget-${live_base_ref##*/}.eligibility"
+  PR_BASE_REF=feature/stack
+  if [[ "$live_base_ref" == feature/stack ]]; then PR_BASE_REF=develop; fi
+  TARGET_METADATA_JSON='{"state":"open","author":"human","labels":[]}' \
+    DERIVED_BASE_REF="$live_base_ref" PR_BASE_REF="$PR_BASE_REF" \
+    GITHUB_OUTPUT="$retarget_metadata" PATH="$TEMP_DIR/bin:$PATH" bash "$target_metadata_run"
+  grep -Fxq "base_ref=$live_base_ref" "$retarget_metadata"
+  run_workflow_eligibility "$(sed -n 's/^labels_json=//p' "$retarget_metadata")" \
+    "$retarget_eligibility" "$live_base_ref"
+  if [[ "$live_base_ref" == develop ]]; then
+    grep -Fxq 'eligible=true' "$retarget_eligibility"
+  else
+    grep -Fxq 'reason=unsupported-base-branch' "$retarget_eligibility"
+  fi
+done
 
 deploy_open="$(python3 "$SCRIPT" --operation deploy --state open --base-ref develop --author benhook1013 --labels-json '[]')"
 grep -q '^eligible=true$' <<<"$deploy_open"

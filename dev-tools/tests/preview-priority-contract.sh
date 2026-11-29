@@ -665,6 +665,7 @@ if [[ "$1" == api && "$resource" == 'repos/example/FireMUD/actions/workflows/173
       exit 1
     fi
   elif [[ "$*" == *"event=repository_dispatch"* ]]; then
+    [[ "${FAKE_COMPLETED_DISPATCH_LOOKUP_ERROR:-false}" != true ]] || exit 1
     if [[ "$*" != *"branch=develop"* || "$*" == *"head_sha="* ]]; then
       echo "recent repository_dispatch inventory did not use the trusted default-branch filter: $*" >&2
       exit 1
@@ -764,6 +765,10 @@ if [[ "$1" == api && "$resource" == 'repos/example/FireMUD/actions/workflows/357
   exit 0
 fi
 if [[ "$1" == api && ("$resource" == */actions/workflows/173511323/runs\?branch=* || "$resource" == */actions/workflows/173511323/runs\?event=pull_request\&status=* || "$resource" == */actions/workflows/173511323/runs\?event=pull_request_target\&status=* || "$resource" == */actions/workflows/357129350/runs\?event=workflow_run\&status=*) ]]; then
+  if [[ " $* " != *" --paginate "* || " $* " != *" --slurp "* ]]; then
+    echo "active preview inventory requires all pages as a slurped array" >&2
+    exit 1
+  fi
   active_query_status="${resource##*&status=}"
   active_query_status="${active_query_status%%&*}"
   if [[ "$resource" == */actions/workflows/173511323/runs\?branch=* ]]; then
@@ -1711,7 +1716,7 @@ run_proof_retry_contract() (
   jq -e '.data["pr-901"] == null' "$FAKE_RETRY_HOLDER" >/dev/null
   test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 2
 
-  for ambiguous_status in 404 408 409; do
+  for ambiguous_status in 403 404 408 409; do
     reset_case
     seed_retry_holder 2
     if FAKE_DISPATCH_HTTP_STATUS="$ambiguous_status" fixture_reconcile >"$case_output" 2>&1; then
@@ -2408,16 +2413,20 @@ run_proof_retry_contract() (
     fi
   done
 
-  reset_case
-  seed_retry_holder 2
-  if FAKE_DISPATCH_HTTP_STATUS=404 FAKE_DISPATCH_GITHUB_REQUEST_ID=true \
-    FAKE_DISPATCH_ERROR_MESSAGE='Not Found' fixture_reconcile >"$case_output" 2>&1; then
-    echo 'confirmed 404 rejection was reported successful' >&2
-    exit 1
-  fi
-  grep -Fq 'GitHub confirmed preview dispatch rejection for PR #901 (HTTP 404)' "$case_output"
-  assert_retry_count 2
-  test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+  for denial_status in 403 404; do
+    reset_case
+    seed_retry_holder 2
+    local denial_message='Not Found'
+    if [[ "$denial_status" == 403 ]]; then denial_message='Resource not accessible by integration'; fi
+    if FAKE_DISPATCH_HTTP_STATUS="$denial_status" FAKE_DISPATCH_GITHUB_REQUEST_ID=true \
+      FAKE_DISPATCH_ERROR_MESSAGE="$denial_message" fixture_reconcile >"$case_output" 2>&1; then
+      echo "confirmed $denial_status rejection was reported successful" >&2
+      exit 1
+    fi
+    grep -Fq "GitHub confirmed preview dispatch rejection for PR #901 (HTTP $denial_status)" "$case_output"
+    assert_retry_count 2
+    test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+  done
 
   reset_case
   if FAKE_DISPATCH_HTTP_STATUS=422 fixture_reconcile >"$case_output" 2>&1; then
@@ -2571,6 +2580,19 @@ run_proof_retry_contract() (
       test ! -e "$FAKE_RETRY_PATCH_LOG"
     fi
   done
+
+  reset_case
+  seed_staged_holder
+  still_owned="$(<"$FAKE_RETRY_HOLDER")"
+  if DEFAULT_BRANCH=develop FAKE_NAMESPACE_ROWS='' FAKE_PR_901_NAMESPACE_ABSENT=true \
+    FAKE_RETRY_MERGE_STATE=merged FAKE_COMPLETED_DISPATCH_LOOKUP_ERROR=true \
+    bash "$PRUNER" --apply --retire-proof-retries >"$case_output" 2>&1; then
+    echo 'retirement sweep treated a failed terminal provider lookup as complete' >&2
+    exit 1
+  fi
+  grep -Fq 'Terminal receiver lookup for merged PR #901 did not complete.' "$case_output"
+  test "$(<"$FAKE_RETRY_HOLDER")" = "$still_owned"
+  test ! -e "$FAKE_RETRY_PATCH_LOG"
 
   # Verify an exact terminal receiver only on the merged/absent path. A
   # Namespace that reappears while verifying the receipt blocks the row CAS.
@@ -2922,11 +2944,8 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
   for mergeable_state in clean draft conflict; do
     : >"$TEMP_DIR/render.output"
     status=0
-    planned_base="$previous_base"
-    if [[ "$mergeable_state" == conflict ]]; then planned_base="$FAKE_TARGET_BASE_SHA"; fi
-    FAKE_TARGET_HEAD="$current_head" FAKE_TARGET_BASE_SHA="$previous_base" \
-      FAKE_TARGET_MERGEABILITY_SEQUENCE="$mergeable_state" \
-      PR_NUMBER=900 BASE_SHA="$planned_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$previous_merge" \
+    FAKE_TARGET_HEAD="$current_head" FAKE_TARGET_MERGEABILITY_SEQUENCE="$mergeable_state" \
+      PR_NUMBER=900 BASE_SHA="$FAKE_TARGET_BASE_SHA" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$previous_merge" \
       PROOF_RETRY_NONCE=01234567-0123-4123-8123-0123456789ab GITHUB_OUTPUT="$TEMP_DIR/render.output" \
       bash "$render_step" >"$TEMP_DIR/render.log" 2>&1 || status=$?
     if [[ "$mergeable_state" == conflict ]]; then
@@ -2936,6 +2955,7 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
     else
       if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/render.log" >&2; exit 1; fi
       grep -Fxq 'no_handoff=true' "$TEMP_DIR/render.output"
+      grep -Fq "The exact retry tuple is stale after a fresh same-repository PR comparison" "$TEMP_DIR/render.log"
     fi
   done
 
@@ -5898,7 +5918,10 @@ assert triggers["pull_request_target"] == {"types": ["closed"]}
 jobs = workflow["jobs"]
 expected_gates = {
     "prepare-runtime": "needs.validate-target.outputs.action == 'deploy'",
-    "publish-preparation-failure": "needs.validate-target.outputs.action == 'deploy'",
+    "publish-preparation-failure": (
+        "${{ !cancelled() && needs.validate-target.outputs.action == 'deploy' "
+        "&& needs.prepare-runtime.result == 'failure' }}"
+    ),
     "deploy-runtime": "needs.validate-target.outputs.action == 'deploy'",
     "verify-runtime": "needs.validate-target.outputs.action == 'deploy'",
     "publish-preview-proof": "needs.validate-target.outputs.action == 'deploy'",
@@ -5908,7 +5931,10 @@ expected_gates = {
 assert set(jobs) == {"validate-target", *expected_gates}, jobs.keys()
 for job_name, required_gate in expected_gates.items():
     condition = jobs[job_name].get("if", "")
-    assert required_gate in condition, (job_name, condition)
+    if job_name == "publish-preparation-failure":
+        assert condition == required_gate, (job_name, condition)
+    else:
+        assert required_gate in condition, (job_name, condition)
 
 lifecycle_concurrency = {
     "group": "preview-allocation-lifecycle",

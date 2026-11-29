@@ -304,6 +304,20 @@ jobs:
       actions: read
       contents: read
       packages: write
+    env:
+      CURRENT_REPOSITORY: ${{ github.repository }}
+      SOURCE_RUN_ID: ${{ fromJSON(needs.source.outputs.source).id }}
+      SOURCE_RUN_ATTEMPT: ${{ fromJSON(needs.source.outputs.source).run_attempt }}
+      SOURCE_RUN_URL: ${{ fromJSON(needs.source.outputs.source).html_url }}
+      SOURCE_RUN_TITLE: ${{ fromJSON(needs.source.outputs.source).display_title }}
+      SOURCE_RUN_EVENT: ${{ fromJSON(needs.source.outputs.source).event }}
+      SOURCE_RUN_CONCLUSION: ${{ fromJSON(needs.source.outputs.source).conclusion }}
+      SOURCE_HEAD_BRANCH: ${{ fromJSON(needs.source.outputs.source).head_branch }}
+      SOURCE_HEAD_SHA: ${{ fromJSON(needs.source.outputs.source).head_sha }}
+      SOURCE_HEAD_REPOSITORY: ${{ fromJSON(needs.source.outputs.source).head_repository.full_name }}
+      SOURCE_RUN_REPOSITORY: ${{ fromJSON(needs.source.outputs.source).repository.full_name }}
+      SOURCE_WORKFLOW_ID: ${{ fromJSON(needs.source.outputs.source).workflow_id }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -349,22 +363,9 @@ jobs:
 
       - name: Validate exact PR source and artifact before registry login
         env:
-          CURRENT_REPOSITORY: ${{ github.repository }}
-          SOURCE_RUN_ID: ${{ fromJSON(needs.source.outputs.source).id }}
-          SOURCE_RUN_ATTEMPT: ${{ fromJSON(needs.source.outputs.source).run_attempt }}
-          SOURCE_RUN_URL: ${{ fromJSON(needs.source.outputs.source).html_url }}
-          SOURCE_RUN_TITLE: ${{ fromJSON(needs.source.outputs.source).display_title }}
-          SOURCE_RUN_EVENT: ${{ fromJSON(needs.source.outputs.source).event }}
-          SOURCE_RUN_CONCLUSION: ${{ fromJSON(needs.source.outputs.source).conclusion }}
-          SOURCE_HEAD_BRANCH: ${{ fromJSON(needs.source.outputs.source).head_branch }}
-          SOURCE_HEAD_SHA: ${{ fromJSON(needs.source.outputs.source).head_sha }}
-          SOURCE_HEAD_REPOSITORY: ${{ fromJSON(needs.source.outputs.source).head_repository.full_name }}
-          SOURCE_RUN_REPOSITORY: ${{ fromJSON(needs.source.outputs.source).repository.full_name }}
-          SOURCE_WORKFLOW_ID: ${{ fromJSON(needs.source.outputs.source).workflow_id }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
+          cat > "$RUNNER_TEMP/pr-runtime-validation.py" <<'PY'
           import json
           import os
           import re
@@ -440,12 +441,16 @@ jobs:
               return value
 
           def gh_json(endpoint):
-              result = subprocess.run(
-                  ["gh", "api", endpoint],
-                  check=False,
-                  capture_output=True,
-                  text=True,
-              )
+              try:
+                  result = subprocess.run(
+                      ["gh", "api", endpoint],
+                      check=False,
+                      capture_output=True,
+                      text=True,
+                      timeout=15,
+                  )
+              except subprocess.TimeoutExpired:
+                  fail(f"GitHub API lookup timed out for {endpoint}")
               if result.returncode != 0:
                   fail(f"GitHub API lookup failed for {endpoint}: {result.stderr.strip()}")
               try:
@@ -496,34 +501,38 @@ jobs:
           if not workflow_id_text.isdigit() or int(workflow_id_text) <= 0:
               fail("source workflow id is not a positive integer")
 
-          source_run = gh_json(f"repos/{repository}/actions/runs/{source_run_id}")
-          if source_run.get("id") != source_run_id:
-              fail("source workflow run API id does not match the event")
-          if type(source_run.get("run_attempt")) is not int or source_run["run_attempt"] != source_run_attempt:
-              fail("current workflow run attempt differs from the pinned source attempt")
-          if source_run.get("workflow_id") != int(workflow_id_text):
-              fail("source workflow identity changed between event and API")
-          if source_run.get("name") not in {"Build Runtime Images", source_title}:
-              fail("source workflow API name is neither its owning name nor exact run title")
-          if not is_trusted_workflow_path(source_run.get("path")):
-              fail("source workflow API path is not the trusted runtime-images workflow")
-          if source_run.get("event") != source_event:
-              fail("source workflow API event differs from the event")
-          if source_run.get("status") != "completed" or source_run.get("conclusion") != "success":
-              fail("source workflow API run is not a completed success")
-          if source_run.get("display_title") != source_title:
-              fail("source workflow API title differs from the event")
-          source_head_sha = required_environment("SOURCE_HEAD_SHA")
-          if not re.fullmatch(SHA_PATTERN, source_head_sha):
-              fail("source workflow head SHA is not a lowercase 40-character commit SHA")
-          if source_run.get("head_sha") != source_head_sha:
-              fail("source workflow API head SHA differs from the event")
-          if source_run.get("head_branch") != required_environment("SOURCE_HEAD_BRANCH"):
-              fail("source workflow API branch differs from the event")
-          if (source_run.get("repository") or {}).get("full_name") != repository:
-              fail("source workflow API repository is not the current repository")
-          if (source_run.get("head_repository") or {}).get("full_name") != repository:
-              fail("source workflow API head repository is not the current repository")
+          def verify_source_run():
+              source_run = gh_json(f"repos/{repository}/actions/runs/{source_run_id}")
+              if source_run.get("id") != source_run_id:
+                  fail("source workflow run API id does not match the event")
+              if type(source_run.get("run_attempt")) is not int or source_run["run_attempt"] != source_run_attempt:
+                  fail("current workflow run attempt differs from the pinned source attempt")
+              if source_run.get("workflow_id") != int(workflow_id_text):
+                  fail("source workflow identity changed between event and API")
+              if source_run.get("name") not in {"Build Runtime Images", source_title}:
+                  fail("source workflow API name is neither its owning name nor exact run title")
+              if not is_trusted_workflow_path(source_run.get("path")):
+                  fail("source workflow API path is not the trusted runtime-images workflow")
+              if source_run.get("event") != source_event:
+                  fail("source workflow API event differs from the event")
+              if source_run.get("status") != "completed" or source_run.get("conclusion") != "success":
+                  fail("source workflow API run is not a completed success")
+              if source_run.get("display_title") != source_title:
+                  fail("source workflow API title differs from the event")
+              if not re.fullmatch(SHA_PATTERN, source_head_sha):
+                  fail("source workflow head SHA is not a lowercase 40-character commit SHA")
+              if source_run.get("head_sha") != source_head_sha:
+                  fail("source workflow API head SHA differs from the event")
+              if source_run.get("head_branch") != required_environment("SOURCE_HEAD_BRANCH"):
+                  fail("source workflow API branch differs from the event")
+              if (source_run.get("repository") or {}).get("full_name") != repository:
+                  fail("source workflow API repository is not the current repository")
+              if (source_run.get("head_repository") or {}).get("full_name") != repository:
+                  fail("source workflow API head repository is not the current repository")
+
+          fence_only = sys.argv[1:] == ["--fence"]
+          if not fence_only:
+              verify_source_run()
 
           source_head_branch = required_environment("SOURCE_HEAD_BRANCH")
           if source_event == "pull_request":
@@ -576,6 +585,16 @@ jobs:
               fail("current base branch ref SHA differs from source metadata")
           if pull_request.get("merge_commit_sha") != merge_sha:
               fail("current pull request merge SHA differs from source metadata")
+
+          if fence_only:
+              if base_ref != required_environment("PR_BASE_BRANCH") or \
+                  (pull_request.get("head") or {}).get("ref") != required_environment("PR_HEAD_BRANCH") or \
+                  current_base_ref.get("ref") != "refs/heads/" + base_ref:
+                  fail("current pull request branch identity differs from the validated comparison")
+              # The validated merge OID already binds ordered parents. The live
+              # comparison and the latest source attempt are separate observations.
+              verify_source_run()
+              raise SystemExit(0)
 
           merge_commit = gh_json(f"repos/{repository}/commits/{merge_sha}")
           if merge_commit.get("sha") != merge_sha:
@@ -642,6 +661,7 @@ jobs:
               env_file.write(f"IMAGE_TAG={image_tag}\n")
               env_file.write(f"PR_RUNTIME_ARTIFACT_DIR={artifact_dir}\n")
               env_file.write(f"PR_NUMBER={pr_number}\n")
+              env_file.write(f"PR_BASE_BRANCH={base_ref}\n")
               env_file.write(f"PR_HEAD_BRANCH={pull_request['head']['ref']}\n")
               env_file.write(f"SOURCE_RUN_HEAD_SHA={source_head_sha}\n")
               env_file.write(f"BASE_SHA={base_sha}\n")
@@ -652,6 +672,7 @@ jobs:
               f"merge {merge_sha}, artifact {expected_artifact_name}; registry remains untouched."
           )
           PY
+          python3 "$RUNNER_TEMP/pr-runtime-validation.py"
 
       - name: Summarize trusted publication source
         env:
@@ -887,10 +908,8 @@ jobs:
             while true; do
               # Preflight, verification of earlier tags, and retry backoff
               # can all outlive the producer attempt. Fence each actual write.
-              if ! gh api "repos/${CURRENT_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}" |
-                jq -e --argjson id "$SOURCE_RUN_ID" --argjson attempt "$SOURCE_RUN_ATTEMPT" \
-                  '.id == $id and .run_attempt == $attempt and .status == "completed" and .conclusion == "success"' >/dev/null; then
-                echo "The pinned source attempt is no longer a verified current success before pushing $image; stopping publication." >&2
+              if ! python3 "$RUNNER_TEMP/pr-runtime-validation.py" --fence; then
+                echo "The pinned source attempt or exact current PR comparison could not be verified before pushing $image; stopping publication." >&2
                 report_partial_publication "$service"
                 exit 1
               fi
@@ -934,10 +953,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          if ! gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}" |
-            jq -e --argjson id "$SOURCE_RUN_ID" --argjson attempt "$SOURCE_RUN_ATTEMPT" \
-              '.id == $id and .run_attempt == $attempt and .status == "completed" and .conclusion == "success"' >/dev/null; then
-            echo "The pinned source attempt is no longer a verified current success; withholding the publication receipt." >&2
+          if ! python3 "$RUNNER_TEMP/pr-runtime-validation.py" --fence; then
+            echo "The pinned source attempt or exact current PR comparison could not be verified; withholding the publication receipt." >&2
             {
               echo "### Fixed tags verified before the publication receipt was withheld"
               while IFS= read -r service || [[ -n "$service" ]]; do

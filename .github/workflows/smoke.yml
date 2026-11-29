@@ -892,10 +892,11 @@ jobs:
                 latest.status === "completed" && latest.conclusion === "success";
             }
 
-            async function currentCanonicalPlayAttempt(run) {
-              if (Date.now() - started >= timeoutMs) return false;
+            async function currentTerminalRuntimeAttempt(run) {
+              if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1 ||
+                  Date.now() - started >= timeoutMs) return false;
               const { data: latest } = await withTransientGitHubRetry(
-                "canonical PLAY attempt after final comparison",
+                "terminal runtime attempt after final comparison",
                 () => github.rest.actions.getWorkflowRun({ owner, repo, run_id: run.id })
               );
               return Date.now() - started < timeoutMs && latest.id === run.id &&
@@ -1136,8 +1137,17 @@ jobs:
                       if (!Number.isFinite(createdAt) || !positiveInteger(run.id)) {
                         throw new Error("matching runtime-images run has invalid native chronology");
                       }
-                      if (sourceEvent === "repository_dispatch" && isBaseRetarget &&
-                          (!Number.isFinite(retargetObservedAt) || createdAt <= retargetObservedAt)) continue;
+                      if (sourceEvent === "repository_dispatch" && isBaseRetarget) {
+                        if (!Number.isFinite(retargetObservedAt) || createdAt <= retargetObservedAt) continue;
+                        if (run.status === "completed" && run.conclusion !== "success") {
+                          // Chronology does not bind a failed refresh to a same-commit retarget.
+                          const associations = Array.isArray(run.pull_requests)
+                            ? run.pull_requests.filter(pr => String(pr?.number) === prNumber) : [];
+                          const [association] = associations;
+                          if (associations.length !== 1 || association.base?.ref !== identity.baseRef ||
+                              association.base?.sha !== identity.baseSha || association.head?.sha !== identity.headSha) continue;
+                        }
+                      }
                       matchingRuns.push({ run, createdAt });
                     }
                   }
@@ -1528,12 +1538,12 @@ jobs:
                   };
                   const beforeAttempt = await compare();
                   if (beforeAttempt !== "current") return beforeAttempt;
-                  if (!await currentCanonicalPlayAttempt(matching)) return "retry";
+                  if (!await currentTerminalRuntimeAttempt(matching)) return "retry";
                   const afterAttempt = await compare();
                   if (Date.now() - started >= timeoutMs) return "retry";
                   if (afterAttempt !== "current") return afterAttempt;
                   // The selected attempt is the last awaited observation after comparison and label checks.
-                  return await currentCanonicalPlayAttempt(matching) ? "current" : "retry";
+                  return await currentTerminalRuntimeAttempt(matching) ? "current" : "retry";
                 } catch (error) {
                   if (error instanceof TerminalGitHubRequestError) throw error;
                   if (!isTransientOptionalGitHubError(error)) throw error;
@@ -1597,6 +1607,22 @@ jobs:
                       if (currentIdentity.sourceEvent === "repository_dispatch") currentIdentity = failedComparison;
                       await new Promise((resolve) => setTimeout(resolve, sleepMs));
                       continue;
+                    }
+                    try {
+                      if (!await currentTerminalRuntimeAttempt(matching)) {
+                        if (await retryExactSelection(
+                          "Failed runtime refresh attempt changed before acceptance; retry exact selection.",
+                          { requirePendingPrimary: false }
+                        )) continue smokeGatePolling;
+                        break smokeGatePolling;
+                      }
+                    } catch (error) {
+                      if (canResumeAfterOptionalGitHubError(error, selection.pendingPrimary ?? cancelledNative) &&
+                          await retryExactSelection(
+                            "Failed runtime refresh attempt is unavailable before acceptance; retry exact selection.",
+                            { requirePendingPrimary: false }
+                          )) continue smokeGatePolling;
+                      throw error;
                     }
                   }
                   core.setFailed(

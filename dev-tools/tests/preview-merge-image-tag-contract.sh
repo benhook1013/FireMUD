@@ -1214,6 +1214,7 @@ cat >"$TEMP_DIR/timeout" <<'EOF_TIMEOUT'
 set -euo pipefail
 if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_cached_stall && "$*" == *'/actions/runs/107' ]]; then
   if (( $2 > 30 )); then
+    : >"$GH_FIXTURE_STATE.over-budget"
     echo 'cached proof consumed the fresh producer discovery budget' >&2
     exit 1
   fi
@@ -1224,6 +1225,7 @@ if [[ "${GH_FIXTURE:-}" == publisher_replacement_handoff_budget* && "$*" == *'/a
   cutoff=36
   [[ "$GH_FIXTURE" != *_discovered ]] || cutoff=53
   if (( $2 > cutoff )); then
+    : >"$GH_FIXTURE_STATE.over-budget"
     echo 'direct proof consumed the replacement budget' >&2
     exit 1
   fi
@@ -1265,6 +1267,7 @@ GH_FIXTURE=publisher_replacement_handoff_cached_stall GH_FIXTURE_STATE="$TEMP_DI
   HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
   timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/cached-alternate.out" 2>&1
 test -f "$TEMP_DIR/cached-alternate.cached-bounded"
+test ! -e "$TEMP_DIR/cached-alternate.over-budget"
 grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/cached-alternate.out"
 
 # The alternate publisher reruns after the original failed handoff observation.
@@ -1287,6 +1290,7 @@ for publisher_fixture in publisher_replacement_handoff_budget publisher_replacem
     HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
     timeout 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/$publisher_fixture.out" 2>&1
   test -f "$TEMP_DIR/$publisher_fixture.direct-bounded"
+  test ! -e "$TEMP_DIR/$publisher_fixture.over-budget"
   grep -Fq 'Trusted PR image publisher 104 succeeded' "$TEMP_DIR/$publisher_fixture.out"
 done
 

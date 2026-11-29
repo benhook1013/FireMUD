@@ -873,7 +873,7 @@ resolve_preview_retry_receipt_artifact() {
   local run_id="$1" attempt="$2" pr_number="$3" head="$4" artifacts
   local legacy_name="preview-render-pr-${pr_number}-${head}"
   artifacts="$(preview_retry_gh_api --paginate --slurp \
-    "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?per_page=100")" || return 1
+    "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?per_page=100")" || return 2
   jq -er --arg exact "${legacy_name}-attempt-${attempt}" --arg legacy "$legacy_name" '
     select(type == "array" and length > 0)
     | .[0].total_count as $count
@@ -890,7 +890,7 @@ resolve_preview_retry_receipt_artifact() {
        else [$artifacts[] | select(.name == $legacy)] end)
     | select(length == 1) | .[0]
     | select(.expired == false) | .id | select(type == "number" and . > 0 and . == floor)
-  ' <<<"$artifacts"
+  ' <<<"$artifacts" || return 1
 }
 
 validate_preview_retry_receipt_artifact() (
@@ -899,7 +899,7 @@ validate_preview_retry_receipt_artifact() (
   receipt_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/preview-retry-receipt.XXXXXX")" || return 1
   trap 'rm -rf -- "$receipt_dir"' EXIT
   preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
-    >"$receipt_dir/artifact.zip" || return 1
+    >"$receipt_dir/artifact.zip" || return 2
   python3 - "$receipt_dir" <<'PYCODE' || return 1
 import shutil
 import sys
@@ -915,13 +915,13 @@ with ZipFile(directory / "artifact.zip") as archive:
         shutil.copyfileobj(source, output)
 PYCODE
   python3 ./dev-tools/hosted/preview/validate-preview-artifact.py retry-receipt \
-    "$receipt_dir/preview-metadata.json" "$GITHUB_REPOSITORY" "$@"
+    "$receipt_dir/preview-metadata.json" "$GITHUB_REPOSITORY" "$@" || return 1
 )
 
 current_terminal_preview_consumer() {
   local consumer_id="$1" consumer_attempt="$2" consumer_title="$3" consumer_head="$4" consumer_status="$5"
   local consumer_latest
-  consumer_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${consumer_id}")" || return 1
+  consumer_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${consumer_id}")" || return 2
   jq -e --argjson id "$consumer_id" --argjson attempt "$consumer_attempt" --arg title "$consumer_title" \
     --arg head "$consumer_head" --argjson status "$consumer_status" '
     .id == $id and .run_attempt == $attempt and .display_title == $title and .head_sha == $head
@@ -936,11 +936,13 @@ verify_terminal_preview_retry() {
   local source_status=0 consumer_status=0
   local consumer_inventory consumer_title consumer_matches consumer_id consumer_attempt consumer_head
   local source_latest
+  # 0 proves a terminal receiver, 1 holds without proof, and 2 signals an
+  # incomplete provider lookup to the bounded retirement sweep.
   if [[ ! "${DEFAULT_BRANCH:-}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
     echo "Terminal preview receiver lookup requires a valid repository default branch." >&2
     return 1
   fi
-  load_preview_workflow_identities || return 1
+  load_preview_workflow_identities || return 2
   nonce="$(jq -er '.nonce | select(type == "string" and length > 0)' <<<"$row")" || return 1
   base="$(jq -er '.base' <<<"$row")" || return 1
   head="$(jq -er '.head' <<<"$row")" || return 1
@@ -951,7 +953,7 @@ verify_terminal_preview_retry() {
   tuple_step="Preview resolved tuple pr-${pr_number} base-${base} head-${head} merge-${merge}"
   inventory="$(completed_preview_inventory repository_dispatch "branch=${DEFAULT_BRANCH}")" || {
     echo "Unable to establish completed preview receiver inventory for PR #${pr_number}; reservation stays charged." >&2
-    return 1
+    return 2
   }
   if ! matches="$(jq -ce --arg title "$title" --arg repo "$GITHUB_REPOSITORY" --arg branch "$DEFAULT_BRANCH" \
     --arg workflow "$preview_workflow_name" --argjson workflow_id "$preview_workflow_id" '
@@ -971,23 +973,28 @@ verify_terminal_preview_retry() {
   attempt="$(jq -er '.run_attempt' <<<"$matches")" || return 1
   run_head="$(jq -er '.head_sha' <<<"$matches")" || return 1
   automatic_preview_has_tuple "$run_id" "$attempt" "$run_head" "$tuple_step" "$pr_number" repository_dispatch "$nonce" || source_status=$?
+  [[ "$source_status" != 6 ]] || return 2
   if [[ "$source_status" == 2 || "$source_status" == 0 || "$source_status" == 1 ]]; then
     echo "Exact preview receiver ${run_id}/${attempt} is not positively terminal; reservation stays charged." >&2
     return 1
   fi
   if [[ "$source_status" == 3 ]]; then
-    local source_created artifact_id
+    local source_created artifact_id artifact_status=0
     source_created="$(jq -er '.created_at | select(type == "string" and test("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"))' <<<"$matches")" || return 1
-    if ! artifact_id="$(resolve_preview_retry_receipt_artifact "$run_id" "$attempt" "$pr_number" "$head")" ||
-      ! validate_preview_retry_receipt_artifact "$artifact_id" "$run_id" "$attempt" "$pr_number" \
-        "$base" "$head" "$merge" "$image" "$uid" "$nonce"; then
+    if artifact_id="$(resolve_preview_retry_receipt_artifact "$run_id" "$attempt" "$pr_number" "$head")"; then
+      validate_preview_retry_receipt_artifact "$artifact_id" "$run_id" "$attempt" "$pr_number" \
+        "$base" "$head" "$merge" "$image" "$uid" "$nonce" || artifact_status=$?
+    else
+      artifact_status=$?
+    fi
+    if (( artifact_status != 0 )); then
       echo "Exact preview receiver artifact does not prove the retained retry tuple for PR #${pr_number}; reservation stays charged." >&2
-      return 1
+      return "$artifact_status"
     fi
     consumer_title="${title} source-run-${run_id}-attempt-${attempt}"
-    if ! consumer_inventory="$(completed_preview_inventory workflow_run "branch=${DEFAULT_BRANCH}" \
-      "$consumer_workflow_id" "$source_created")" ||
-      ! consumer_matches="$(jq -ce --arg title "$consumer_title" --arg repo "$GITHUB_REPOSITORY" --arg branch "$DEFAULT_BRANCH" \
+    consumer_inventory="$(completed_preview_inventory workflow_run "branch=${DEFAULT_BRANCH}" \
+      "$consumer_workflow_id" "$source_created")" || return 2
+    if ! consumer_matches="$(jq -ce --arg title "$consumer_title" --arg repo "$GITHUB_REPOSITORY" --arg branch "$DEFAULT_BRANCH" \
         --argjson workflow_id "$consumer_workflow_id" --arg earliest "$source_created" '
           [.workflow_runs[] | select(.workflow_id == $workflow_id and .event == "workflow_run"
             and .status == "completed" and .display_title == $title
@@ -1009,6 +1016,7 @@ verify_terminal_preview_retry() {
     trusted_consumer_has_tuple "$consumer_id" "$consumer_attempt" "$consumer_head" \
       "Trusted preview deploy tuple pr-${pr_number} base-${base} head-${head} merge-${merge}" "$consumer_title" "$nonce" ||
       consumer_status=$?
+    [[ "$consumer_status" != 6 ]] || return 2
     if [[ "$consumer_status" != 3 && "$consumer_status" != 4 ]]; then
       if [[ "$consumer_status" == 2 ]]; then
         echo "Exact trusted consumer ${consumer_id}/${consumer_attempt} is indeterminate; reservation stays charged." >&2
@@ -1023,10 +1031,10 @@ verify_terminal_preview_retry() {
   fi
 
   if [[ "$source_status" == 3 ]]; then
-    current_terminal_preview_consumer "$consumer_id" "$consumer_attempt" "$consumer_title" "$consumer_head" "$consumer_status" || return 1
+    current_terminal_preview_consumer "$consumer_id" "$consumer_attempt" "$consumer_title" "$consumer_head" "$consumer_status" || return $?
   fi
   # A new source attempt can start while the trusted consumer is being checked.
-  source_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 1
+  source_latest="$(preview_retry_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}")" || return 2
   jq -e --argjson id "$run_id" --argjson attempt "$attempt" --arg title "$title" \
     --argjson workflow_id "$preview_workflow_id" --arg repo "$GITHUB_REPOSITORY" \
     --arg branch "$DEFAULT_BRANCH" --arg head "$run_head" '
@@ -1039,7 +1047,7 @@ verify_terminal_preview_retry() {
     ' <<<"$source_latest" >/dev/null || return 1
   # A new consumer attempt can start during the final source read.
   if [[ "$source_status" == 3 ]]; then
-    current_terminal_preview_consumer "$consumer_id" "$consumer_attempt" "$consumer_title" "$consumer_head" "$consumer_status" || return 1
+    current_terminal_preview_consumer "$consumer_id" "$consumer_attempt" "$consumer_title" "$consumer_head" "$consumer_status" || return $?
   fi
 }
 
@@ -1918,20 +1926,24 @@ dispatch_candidates() {
         "${dispatch_rate_limit_body}" == true ) ]]; then
     rate_limited_dispatch=true
   fi
-  github_not_found=false
-  if [[ "${dispatch_http_status}" == 404 ]] &&
+  github_endpoint_denied=false
+  if [[ "${dispatch_http_status}" == 404 ||
+    ( "${dispatch_http_status}" == 403 && "$rate_limited_dispatch" == false ) ]] &&
     awk '{ sub(/\r$/, "") } NR == 1 { next } /^$/ { exit }
       tolower($0) ~ /^x-github-request-id:[[:blank:]]+[a-f0-9:]+[[:blank:]]*$/ { ids++ }
       END { exit (ids != 1) }' <<<"${dispatch_response}" &&
-    jq -e 'type == "object" and .message == "Not Found"' <<<"${dispatch_error_body}" >/dev/null 2>&1; then
-    github_not_found=true
+    jq -e --arg status "${dispatch_http_status}" 'type == "object" and
+      (($status == "404" and .message == "Not Found") or
+       ($status == "403" and .message == "Resource not accessible by integration"))' \
+      <<<"${dispatch_error_body}" >/dev/null 2>&1; then
+    github_endpoint_denied=true
   fi
   if [[ "${dispatch_exit}" -eq 0 && "${dispatch_status_line_count}" -eq 1 &&
     "${dispatch_http_status}" == 204 ]]; then
     dispatch_sent=true
     break
   elif [[ "${dispatch_exit}" -ne 0 && "${dispatch_status_line_count}" -eq 1 &&
-    ( "${dispatch_http_status}" == 422 || "$github_not_found" == true || "$rate_limited_dispatch" == true ) ]]; then
+    ( "${dispatch_http_status}" == 422 || "$github_endpoint_denied" == true || "$rate_limited_dispatch" == true ) ]]; then
     dispatch_outcome_failed=true
     echo "GitHub confirmed preview dispatch rejection for PR #${pr_number} (HTTP ${dispatch_http_status})."
     if ! compensate_rejected_proof_retry "$namespace" "$pr_number" SEND_STARTED; then

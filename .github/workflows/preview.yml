@@ -373,9 +373,14 @@ jobs:
             echo "::error title=Invalid preview domain::Derived preview hostname exceeds 253 characters." >&2
             exit 1
           fi
+          target_metadata="$(jq -c '{
+            state, author: .user.login,
+            labels: (.labels | if type == "array" then [.[] | {name: .name}] else . end)
+          }' <<<"$PULL_REQUEST_JSON")"
           {
             echo "action=${ACTION}"
             echo "pr_number=${PR_NUMBER}"
+            echo "target_metadata_json=${target_metadata}"
             echo "namespace=pr-${PR_NUMBER}"
             echo "release_name=pr-${PR_NUMBER}"
             echo "hostname=${PREVIEW_HOSTNAME}"
@@ -397,33 +402,16 @@ jobs:
         id: target-metadata
         if: ${{ steps.derive.outputs.obsolete_retry_nonce == '' }}
         env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          PR_USER_LOGIN: ${{ github.event.pull_request.user.login }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels) }}
-          DERIVED_PR_NUMBER: ${{ steps.derive.outputs.pr_number }}
+          TARGET_METADATA_JSON: ${{ steps.derive.outputs.target_metadata_json }}
+          DERIVED_BASE_REF: ${{ steps.derive.outputs.base_ref }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == pull_request ]]; then
-            PR_AUTHOR="$PR_USER_LOGIN"
-            BASE_REF="$PR_BASE_REF"
-            LABELS_JSON="$(jq -c 'if type == "array" then [.[] | {name: .name}] else . end' <<<"$PR_LABELS_JSON")"
-            PR_STATE=open
-          else
-            PULL_REQUEST_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${DERIVED_PR_NUMBER}")"
-            PR_AUTHOR="$(jq -r '.user.login' <<<"$PULL_REQUEST_JSON")"
-            BASE_REF="$(jq -r '.base.ref' <<<"$PULL_REQUEST_JSON")"
-            PR_STATE="$(jq -r '.state' <<<"$PULL_REQUEST_JSON")"
-            LABELS_JSON="$(jq -c '.labels | if type == "array" then [.[] | {name: .name}] else . end' <<<"$PULL_REQUEST_JSON")"
-          fi
-          {
-            echo "author=${PR_AUTHOR}"
-            echo "base_ref=${BASE_REF}"
-            echo "state=${PR_STATE}"
-            echo "labels_json=${LABELS_JSON}"
-          } >> "$GITHUB_OUTPUT"
+          jq -r --arg base_ref "$DERIVED_BASE_REF" '
+            "author=\(.author // "")",
+            "base_ref=\($base_ref)",
+            "state=\(.state // "")",
+            "labels_json=\(.labels | tojson)"
+          ' <<<"$TARGET_METADATA_JSON" >> "$GITHUB_OUTPUT"
 
       - name: Resolve preview eligibility
         id: eligibility

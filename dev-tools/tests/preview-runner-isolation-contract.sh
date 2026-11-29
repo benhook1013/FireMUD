@@ -692,54 +692,39 @@ with tempfile.TemporaryDirectory() as temporary:
             assert "Stale preview merge ref" in result.stderr, result.stderr
 
 def check_candidate_execution(job):
+    allowed_readers = {
+        """if ! MERGE_SHA="$(git -C candidate rev-parse --verify 'HEAD^{commit}')"; then""",
+        'if ! merge_parents="$(git -C candidate rev-list --parents -n 1 "$MERGE_SHA")"; then',
+        " ".join((
+            "python3 ./dev-tools/hosted/preview/render-preview-values.py",
+            "candidate/k8s/helm/firemud/values-hosted-shared.example.yaml",
+            '"$values" "$PR_NUMBER" "$NAMESPACE" "$RELEASE_NAME" "$HOSTNAME" "$IMAGE_TAG" 32000',
+        )),
+        'helm template "$RELEASE_NAME" candidate/k8s/helm/firemud -f "$values" --namespace "$NAMESPACE" > "$rendered"',
+    }
     for step in job.get("steps", []):
         if re.match(r"(?:\./)?candidate/", step.get("uses", "")):
             raise AssertionError("preview render uses a candidate local action")
-        script = step.get("run", "").replace("\\\n", "")
-        if re.search(
-            r"""\b(?:bash|sh|python3)(?:\s+(?:-[A-Za-z0-9]+|--[A-Za-z0-9_-]+))*(?:\s+--)?\s+['"]?(?:\./)?candidate/""",
-            script,
-        ) or re.search(
-            r"""(?:^|[;&|()]|\b(?:then|do|else)\s)\s*['"]?(?:\./)?candidate/""",
-            script,
-            flags=re.MULTILINE,
-        ) or re.search(
-            r"""(?:^|[;&|()]|\b(?:then|do|else)\s)\s*(?:source|\.)\s+(?:--\s+)?['"]?(?:\./)?candidate/""",
-            script,
-            flags=re.MULTILINE,
-        ):
-            raise AssertionError("preview render executes a candidate tool")
+        script = re.sub(r"\\\n[ \t]*", " ", step.get("run", ""))
+        for command in script.splitlines():
+            if re.search(r"(?<![\w-])candidate(?![\w-])", command) and " ".join(command.split()) not in allowed_readers:
+                raise AssertionError("preview render reads candidate data outside an approved entry point")
 
 check_candidate_execution(preview_jobs["preview-render"])
-check_candidate_execution({"steps": [{"run": "helm template example ./candidate/k8s/helm/firemud"}]})
-try:
-    check_candidate_execution({"steps": [{"run": "if false; then ./candidate/inert-fixture.sh; fi"}]})
-except AssertionError:
-    pass
-else:
-    raise AssertionError("conditional candidate execution escaped isolation checking")
-for interpreter in ("bash", "sh", "python3"):
+for command in (
+    "if false; then ./candidate/inert-fixture.sh; fi",
+    "bash -e './candidate/inert-fixture.sh'",
+    "source './candidate/inert-fixture.sh'",
+    "node './candidate/inert-fixture.js'",
+    "cd 'candidate' && true",
+):
     try:
-        check_candidate_execution({"steps": [{"run": f"{interpreter} './candidate/inert-fixture.sh'"}]})
+        check_candidate_execution({"steps": [{"run": "true"}, {"run": command}]})
     except AssertionError:
         pass
     else:
-        raise AssertionError(f"quoted candidate operand for {interpreter} escaped isolation checking")
-for command in ("bash -e", "sh -eu", "python3 -I", "bash --", "python3 -I --"):
-    try:
-        check_candidate_execution({"steps": [{"run": f"{command} './candidate/inert-fixture.sh'"}]})
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError(f"candidate operand after options for {command} escaped isolation checking")
-for command in ("source './candidate/inert-fixture.sh'", 'if false; then . "./candidate/inert-fixture.sh"; fi'):
-    try:
-        check_candidate_execution({"steps": [{"run": command}]})
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("candidate shell sourcing escaped isolation checking")
-check_candidate_execution({"steps": [{"run": "if false; then ./chart-data/inert-fixture.sh; fi"}]})
+        raise AssertionError(f"candidate command escaped isolation checking: {command}")
+check_candidate_execution({"steps": [{"run": "echo ./chart-data/inert-fixture.sh"}]})
 for job_name, job in preview_jobs.items():
     for checkout in checkouts(job):
         if checkout.get("with", {}).get("persist-credentials") is not False:

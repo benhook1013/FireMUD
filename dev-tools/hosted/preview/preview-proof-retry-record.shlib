@@ -241,7 +241,7 @@ write_preview_retry_retirement_cursor() {
 }
 
 retire_merged_preview_retry_entries() {
-  local verify_terminal="${1:-}" holder initial holder_uid entries cursor after last namespace pr_number pr runtime row old_row phase
+  local verify_terminal="${1:-}" terminal_status holder initial holder_uid entries cursor after last namespace pr_number pr runtime row old_row phase
   local retirement_failed=false
   [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
   holder="$(read_preview_retry_holder)" || return 1
@@ -290,9 +290,17 @@ retire_merged_preview_retry_entries() {
       continue
     fi
     [[ -z "$runtime" ]] || continue
-    if [[ "$phase" == SEND_STARTED ]] && ! "$verify_terminal" "$pr_number" "$old_row"; then
-      echo "Keeping preview proof-retry send-start for merged PR #${pr_number}: terminal receiver evidence could not be verified." >&2
-      continue
+    if [[ "$phase" == SEND_STARTED ]]; then
+      terminal_status=0
+      "$verify_terminal" "$pr_number" "$old_row" || terminal_status=$?
+      if (( terminal_status != 0 )); then
+        echo "Keeping preview proof-retry send-start for merged PR #${pr_number}: terminal receiver evidence could not be verified." >&2
+        if (( terminal_status == 2 )); then
+          echo "Terminal receiver lookup for merged PR #${pr_number} did not complete." >&2
+          retirement_failed=true
+        fi
+        continue
+      fi
     fi
     holder="$(read_preview_retry_holder)" || return 1
     jq -e --arg uid "$holder_uid" '.metadata.uid == $uid' <<<"$holder" >/dev/null || return 1

@@ -561,17 +561,22 @@ write_compile_classpath_pom_429_cause() {
 LOG
 }
 
-new_case compile-classpath-pom-429
-write_compile_classpath_pom_429_cause
-# shellcheck disable=SC2016
-write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
-run_case hosted-environment-identity-controller 0
-assert_call_count 2
-assert_call 2 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :hosted-environment-identity-controller:check -PfullCheck --profile --info --console=plain"
-assert_rate_limit_delay
-assert_output_contains "with cached dependency metadata"
+for requester in direct transitive; do
+  new_case "compile-classpath-pom-429-$requester"
+  write_compile_classpath_pom_429_cause
+  if [[ "$requester" == transitive ]]; then
+    sed -i '/^         project /s/$/ > org.springframework.boot:spring-boot-dependencies:4.1.1/' "$CASE_DIR/cause.log"
+  fi
+  # shellcheck disable=SC2016
+  write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
+  run_case hosted-environment-identity-controller 0
+  assert_call_count 2
+  assert_call 2 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :hosted-environment-identity-controller:check -PfullCheck --profile --info --console=plain"
+  assert_rate_limit_delay
+  assert_output_contains "with cached dependency metadata"
+done
 
-for mutation in auth wrong-project wrong-coordinate wrong-origin wrong-pom missing-get mixed-cause missing-coordinate compile-started task-started; do
+for mutation in auth wrong-project wrong-coordinate wrong-origin wrong-pom missing-get malformed-path mixed-cause missing-coordinate compile-started task-started; do
   new_case "compile-classpath-pom-429-$mutation"
   write_compile_classpath_pom_429_cause
   case "$mutation" in
@@ -581,6 +586,7 @@ for mutation in auth wrong-project wrong-coordinate wrong-origin wrong-pom missi
     wrong-origin) sed -i 's/repo.maven.apache.org/repository.invalid/g' "$CASE_DIR/cause.log" ;;
     wrong-pom) sed -i '/Could not GET/s/client-7.9.0.pom/client-7.8.0.pom/' "$CASE_DIR/cause.log" ;;
     missing-get) sed -i '/Could not GET/d' "$CASE_DIR/cause.log" ;;
+    malformed-path) sed -i '/^         project /s/$/ > not-a-coordinate/' "$CASE_DIR/cause.log" ;;
     mixed-cause) sed -i '/^[*] Try:/i > A second unrelated failure.' "$CASE_DIR/cause.log" ;;
     missing-coordinate) sed -i '/^[*] Try:/i > Could not find org.example:missing-lib:1.2.3.' "$CASE_DIR/cause.log" ;;
     compile-started) sed -i '1i > Task :hosted-environment-identity-controller:compileJava FAILED' "$CASE_DIR/cause.log" ;;

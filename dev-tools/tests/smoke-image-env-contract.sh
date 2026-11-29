@@ -14,6 +14,11 @@ case "$#:${1:-}" in
     ;;
 esac
 
+if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+  echo "The smoke image environment contract requires Python 3 with PyYAML to load the workflow steps." >&2
+  exit 1
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT_ENV_FILE="$ROOT_DIR/.env"
 DOCKER_ENV_FILE="$ROOT_DIR/docker/.env"
@@ -240,6 +245,9 @@ bash() {
   fi
   case "${1##*/}" in
     verify-smoke-images.sh)
+      if [[ -n "${SMOKE_TEST_ENTRYPOINT_LOG:-}" ]]; then
+        printf '%s\t%s\n' "$1" "${FIREMUD_SMOKE_SOURCE_ROOT:-}" >"$SMOKE_TEST_ENTRYPOINT_LOG"
+      fi
       command /bin/bash "$@"
       ;;
     ensure-dev-certs.sh)
@@ -533,8 +541,9 @@ TAG_ONLY_OVERRIDE
 
   local export_references="$TEST_OWNERSHIP_DIR/export-runtime-refs.sh"
   local install_override="$TEST_OWNERSHIP_DIR/install-trusted-override.sh"
+  local workflow_smoke="$TEST_OWNERSHIP_DIR/workflow-smoke.sh"
   local exported_refs="$TEST_OWNERSHIP_DIR/runtime-refs.env"
-  python3 - "$ROOT_DIR/.github/workflows/smoke-full.yml" "$install_override" <<'PY_EXPORT' >"$export_references"
+  python3 - "$ROOT_DIR/.github/workflows/smoke-full.yml" "$install_override" "$workflow_smoke" <<'PY_EXPORT' >"$export_references"
 import sys
 from pathlib import Path
 
@@ -543,6 +552,7 @@ import yaml
 workflow = yaml.safe_load(Path(sys.argv[1]).read_text())
 steps = {step.get("name"): step for job in workflow["jobs"].values() for step in job["steps"]}
 Path(sys.argv[2]).write_text(steps["Install the trusted digest-aware smoke override"]["run"])
+Path(sys.argv[3]).write_text(steps["🧪 Run Canonical Image Smoke Proof"]["run"])
 print(steps["Export exact runtime image references"]["run"])
 PY_EXPORT
   local workflow_sha
@@ -573,9 +583,27 @@ PY_EXPORT
   [[ ! -e "$TEST_OWNERSHIP_DIR/disallowed-compose-operations" ]]
 
   local drift
-  FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
-    run_diagnostic_smoke_case digest-pinned false 0 false 0 keep
   local retained_run_id="$TEST_RUN_ID-digest-pinned"
+  local entrypoint_log="$TEST_OWNERSHIP_DIR/protected-entrypoint.log"
+  cat >"$source_root/dev-tools/verify-smoke-images.sh" <<'CANDIDATE_VERIFIER'
+echo "protected smoke unexpectedly selected the source's verifier" >&2
+exit 89
+CANDIDATE_VERIFIER
+  (
+    cd "$source_root"
+    unset FIREMUD_SMOKE_SOURCE_ROOT
+    GITHUB_WORKSPACE="$source_root" \
+      GITHUB_ACTIONS=true GITHUB_RUN_ID="$retained_run_id" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$retained_run_id-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      SMOKE_IMAGE_TAG=contract-smoke-tag FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
+      SMOKE_TEST_DIAGNOSTICS_MODE=true SMOKE_TEST_ENTRYPOINT_LOG="$entrypoint_log" \
+      bash "$workflow_smoke"
+  ) >"$OUT_FILE" 2>"$ERR_FILE" || {
+    cat "$OUT_FILE" "$ERR_FILE" >&2
+    return 1
+  }
+  grep -Fxq "$(printf '%s\t%s' '.trusted-runtime-workflow/dev-tools/verify-smoke-images.sh' "$source_root")" "$entrypoint_log"
   [[ -s "$TEST_OWNERSHIP_DIR/$retained_run_id.up" && -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
   [[ ! -e "$source_root/.env" && ! -e "$source_root/docker/.env" ]]
   (

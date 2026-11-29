@@ -767,11 +767,12 @@ test('an unchanged final PR response cannot mask a base advance before send', as
   }
 });
 
-test('preview-only admission applies current priority after the final base read', async () => {
+test('preview-only admission applies current priority after the pre-eligibility base read', async () => {
   const f = admissionFixture();
   f.admission.input.base_ref = 'feature/stack';
   f.admission.input.preview_only = true;
   const getRef = f.admission.github.rest.git.getRef;
+  // This read precedes the current PR eligibility snapshot. The last read fences the live base SHA.
   let claimedBaseReads = 0;
   f.admission.github.rest.git.getRef = async request => {
     const result = await getRef(request);
@@ -781,6 +782,7 @@ test('preview-only admission applies current priority after the final base read'
     return result;
   };
   assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
+  assert.equal(claimedBaseReads, 2);
   assert.equal(f.sent.length, 0);
 });
 
@@ -819,7 +821,7 @@ test('a final throttle that outlasts the receipt window keeps the exact claim he
   f.admission.github.rest.pulls.get = async request => {
     if (claimed) {
       limitedReads++;
-      throw Object.assign(new Error('rate limited'), {status: 429, response: {headers: {'retry-after': '30'}}});
+      throw Object.assign(new Error('rate limited'), {status: 429, response: {headers: {'retry-after': '35'}}});
     }
     return read(request);
   };
@@ -831,32 +833,47 @@ test('a final throttle that outlasts the receipt window keeps the exact claim he
   assert.equal(f.outputs.has('pre-send-unavailable_claim'), false);
 });
 
-test('a final throttle can leave time for a no-send receipt after the send cutoff', async () => {
-  const f = admissionFixture();
-  const read = f.admission.github.rest.pulls.get;
-  const wait = f.admission.sleep;
-  const write = f.admission.github.rest.git.createRef;
-  let retryAt;
-  f.state.afterClaim = () => { f.state.now += 200_000; };
-  f.admission.github.rest.pulls.get = async request => {
-    if (f.claimRefs.size > 0) {
-      retryAt = f.state.now + 22_000;
-      throw Object.assign(new Error('rate limited'), {status: 403, response: {headers: {'retry-after': '22'}}});
-    }
-    return read(request);
-  };
-  f.admission.sleep = async delay => {
-    f.state.now += delay;
-    await wait(delay);
-  };
-  f.admission.github.rest.git.createRef = async request => {
-    if (retryAt !== undefined) assert.ok(f.state.now >= retryAt, 'receipt write must honor Retry-After');
-    return write(request);
-  };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'pre-send-unavailable');
-  assert.deepEqual(f.state.waits, [22_000]);
-  assert.deepEqual(f.sent, []);
-  assert.ok(f.outputs.get('pre-send-unavailable_claim'));
+test('a final throttle can leave less than a full locator timeout for a no-send receipt', async t => {
+  for (const loseLocatorResponse of [false, true]) {
+    await t.test(loseLocatorResponse ? 'unacknowledged locator' : 'acknowledged locator', async () => {
+      const f = admissionFixture();
+      const read = f.admission.github.rest.pulls.get;
+      const wait = f.admission.sleep;
+      const write = f.admission.github.rest.git.createRef;
+      let retryAt;
+      let receiptWrites = 0;
+      f.state.loseLocatorResponse = loseLocatorResponse;
+      f.state.afterClaim = () => { f.state.now += 200_000; };
+      f.admission.github.rest.pulls.get = async request => {
+        if (f.claimRefs.size > 0) {
+          retryAt = f.state.now + 26_000;
+          throw Object.assign(new Error('rate limited'), {
+            status: 403, response: {headers: {'retry-after': '26'}},
+          });
+        }
+        return read(request);
+      };
+      f.admission.sleep = async delay => {
+        f.state.now += delay;
+        await wait(delay);
+      };
+      f.admission.github.rest.git.createRef = async options => {
+        if (retryAt !== undefined) {
+          receiptWrites++;
+          assert.equal(f.state.now, retryAt, 'receipt write must honor Retry-After');
+          assert.equal(options.request.retries, 0);
+          assert.ok(options.request.signal instanceof AbortSignal);
+        }
+        return write(options);
+      };
+      assert.equal(await admitRuntimeRefresh(f.admission),
+        loseLocatorResponse ? 'claim-held' : 'pre-send-unavailable');
+      assert.deepEqual(f.state.waits, [26_000]);
+      assert.deepEqual(f.sent, []);
+      assert.equal(receiptWrites, 1);
+      assert.equal(f.outputs.has('pre-send-unavailable_claim'), !loseLocatorResponse);
+    });
+  }
 });
 
 test('admission bounds waiting for merge computation and aborts immediately on definitive drift', async () => {
@@ -2014,10 +2031,13 @@ test('runtime jobs refuse superseded claims before checking out candidate code',
   for (const job of ['pr-local-smoke', 'pr-controller-smoke']) {
     const steps = runtime.jobs[job].steps;
     const index = steps.findIndex(step => step.name === guardName);
-    assert.ok(index >= 0 && index < steps.findIndex(step => step.name === 'Checkout PR merge'));
+    const checkoutIndex = steps.findIndex(step => step.name === 'Checkout PR merge');
+    assert.ok(index >= 0 && index < checkoutIndex);
+    assert.equal(steps[checkoutIndex].if, undefined, 'checkout requires the implicit success condition');
     assert.deepEqual(steps[index], guard);
     assert.equal(runtime.jobs[job].permissions['pull-requests'], 'read');
   }
+  assert.equal(guard['continue-on-error'], undefined);
   assert.equal(guard.if, "${{ github.event_name == 'repository_dispatch' }}");
   assert.deepEqual(guard.env, {VERIFIED_CLAIM_TAG: '${{ needs.image-meta.outputs.runtime_refresh_claim_tag }}'});
 

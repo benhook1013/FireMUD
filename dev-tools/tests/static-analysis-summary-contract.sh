@@ -495,6 +495,21 @@ async function assertAssociationSelection() {
       throw new Error("unrelated associations must not hide or redirect canonical PR publication");
     }
   }
+  reset();
+  source.pull_requests = [{number: 99}, {number: 42}];
+  const paginate = github.paginate;
+  github.paginate = async (method, input) => {
+    const rows = await paginate(method, input);
+    return method === commentsList ? [] : rows;
+  };
+  try {
+    await run(github, context, core);
+  } finally {
+    github.paginate = paginate;
+  }
+  assert.deepEqual(calls.created.map(({issue_number}) => issue_number), [42],
+    "the initial summary must be posted to the PR named by the callback");
+  assert.equal(calls.updated.length, 0);
   for (const associations of [[{number: 42}, {number: 42}], [{number: 99}], null]) {
     reset(); source.pull_requests = associations;
     await run(github, context, core);
@@ -612,6 +627,8 @@ async function assertSharedJobInventoryBudget(metadataCount = null) {
       assert(published[0].body.includes("Static analysis checks passed"));
     } else {
       assert(published[0].body.includes("License gate: `unavailable`"));
+      assert(published[0].body.includes("Static analysis evidence is unavailable"));
+      assert(!published[0].body.includes("Static analysis checks passed"));
     }
   } finally {
     github.paginate = savedPaginate;
@@ -884,22 +901,32 @@ async function assertExactBaseRef() {
 
     github.rest.actions = originalActions;
     const exactPaginate = github.paginate;
+    const exactRequest = github.request;
     currentBaseRef = "main";
+    github.request = async (route, input) => {
+      const {data} = await exactRequest(route, input);
+      return {data: {...data, jobs: data.jobs.map(job => job.name === "License Gate"
+        ? {...job, conclusion: "failure"} : job)}};
+    };
     for (const pull_requests of [[], [{number: 42}], [association("main"), association("develop")]]) {
       github.paginate = async (method, input) => {
         const rows = await exactPaginate(method, input);
-        return method === codeqlListWorkflowRuns
-          ? rows.map(row => row.id === 270 ? {...row, pull_requests} : row) : rows;
+        if (method !== codeqlListWorkflowRuns) return rows;
+        return rememberWorkflowRuns(rows.map(row =>
+          row.id === 270 ? {...row, pull_requests} :
+          row.id === 300 ? {...row, conclusion: "failure"} : row));
       };
-      const before = mutationCounts();
-      let refused = false;
-      try { await run(github, context, core); } catch (error) {
-        if (!error.message.includes("base ref is unavailable")) throw error;
-        refused = true;
+      const start = calls.updated.length;
+      const jobs = jobRequests.length;
+      await run(github, context, core);
+      const reads = jobRequests.slice(jobs);
+      if (reads.some(({run_id}) => run_id === 200 || run_id === 270) ||
+          !reads.some(({run_id}) => run_id === 300) ||
+          !calls.updated.slice(start).some(({body}) => body.includes("CodeQL gate: `unavailable`") &&
+            body.includes("License gate: `failure`") && body.includes("checks failed"))) {
+        throw new Error("unattributed CodeQL must not hide a verified License failure or reuse older CodeQL proof");
       }
-      if (!refused || mutationsChanged(before)) {
-        throw new Error("a newer candidate with no exact ref must prevent falling back to an older pass");
-      }
+      existingBody = "";
     }
   } finally {
     currentBaseRef = "develop";
@@ -1344,13 +1371,18 @@ run(github, context, core).then(async () => {
   if (!staleAttemptRefused || mutationsChanged(staleAttemptWrites)) {
     throw new Error("an older ambiguous snapshot must not overwrite a newer summary");
   }
-  const writesBefore = mutationCounts();
-  github.request = async () => ({ data: { total_count: 101, jobs: [] } });
-  let refused = false;
-  try { await run(github, context, core); } catch (error) {
-    refused = error.message.includes("jobs are incomplete");
-  } finally { github.request = savedRequest; }
-  if (!refused || mutationsChanged(writesBefore)) throw new Error("incomplete candidate jobs must not mutate comments");
+  for (const total_count of [101, 2]) {
+    const writesBefore = mutationCounts();
+    github.request = async (route, input) => {
+      const {data} = await savedRequest(route, input);
+      return {data: {total_count, jobs: total_count === 2 ? data.jobs.slice(0, 1) : []}};
+    };
+    let refused = false;
+    try { await run(github, context, core); } catch (error) {
+      refused = error.message.includes("jobs are incomplete");
+    } finally { github.request = savedRequest; }
+    if (!refused || mutationsChanged(writesBefore)) throw new Error("incomplete candidate jobs must not mutate comments");
+  }
   console.log("static analysis summary behavioral contract passed");
 }).catch((error) => {
   console.error(error.stack || error);

@@ -185,7 +185,10 @@ jobs:
                 // Retargeting can preserve both SHAs in the title. A newer
                 // candidate without a ref cannot safely yield to older proof.
                 const candidateBaseRef = associatedBaseRef(candidate);
-                if (!candidateBaseRef) throw new Error("Static summary candidate base ref is unavailable.");
+                if (!candidateBaseRef) {
+                  core.info("Static summary candidate base ref is unavailable.");
+                  return {status: "unavailable", jobs: []};
+                }
                 if (candidateBaseRef !== baseRef) continue;
                 if (!Number.isSafeInteger(candidate.id) || candidate.id <= 0 ||
                     !Number.isSafeInteger(candidate.run_attempt) || candidate.run_attempt <= 0) {

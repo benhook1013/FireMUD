@@ -443,7 +443,7 @@ def translate_actions(body, values):
     tokens = re.compile(
         r"""(?P<single>'(?:''|[^'])*')|(?P<double>"(?:\\.|[^"\\])*")|"""
         + r"(?P<context>(?<![\w.])(?:" + "|".join(map(re.escape, values)) + r")(?![\w.]))"
-        + r"|(?P<operator>&&|\|\|)|(?P<keyword>\b(?:null|true|false)\b)"
+        + r"|(?P<operator>&&|\|\|)|(?P<keyword>\b(?:null|true|false)\b)|(?P<identifier>[A-Za-z_][A-Za-z0-9_]*)"
     )
     translations = {"&&": " and ", "||": " or ", "null": "None", "true": "True", "false": "False"}
 
@@ -455,6 +455,10 @@ def translate_actions(body, values):
             raise ValueError("Actions expression string literals must be single-quoted")
         if token.lastgroup == "context":
             return values[value]
+        if token.lastgroup == "identifier":
+            if value == "format":
+                return value
+            raise ValueError(f"Unsupported Actions expression token: {value}")
         return translations[value]
 
     translated = tokens.sub(translate, body)
@@ -688,13 +692,15 @@ for forbidden in ("{name}", "{0.attr}", "{0[0]}", "{0:04}", "{0!r}", "{{0}}", "{
         raise AssertionError(f"Accepted unsupported concurrency format: {forbidden}")
 
 
-for expression in ("true || unsupported()", "false && unsupported()"):
+for expression in ("true || unsupported()", "false && unsupported()",
+                   SUBSTANTIVE + " and true", "false or true", "True", "None", "not false",
+                   "0xffffffff != '-1'", "1_000 == 1000"):
     try:
         evaluate(expression, "edited", None)
     except ValueError:
         pass
     else:
-        raise AssertionError(f"Unsupported short-circuited branch was accepted: {expression}")
+        raise AssertionError(f"Unsupported Actions expression was accepted: {expression}")
 assert evaluate("github.event.changes.base.ref == null", "edited", None)
 assert not evaluate("'null' == 'None'", "edited", None)
 assert evaluate("'it''s' == 'IT''S'", "edited", None)
@@ -1219,6 +1225,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const start = now;
   const movedBase = "f".repeat(40), movedMerge = "e".repeat(40);
   let movedDuringLookup = false;
+  let refreshFailureSelected = false;
+  let refreshAttempt = 1;
+  const terminalRefresh = selectionCase.startsWith("retarget-refresh-failure-");
   const baseMoved = () => movedDuringLookup ||
     (["cancelled-live-tuple-moves", "cancelled-first-live-tuple-moved"].includes(selectionCase) && now - start >= 4 * 60 * 1000);
   const firstLiveComparisonMinute = {
@@ -1261,6 +1270,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     git: { getRef: async ({ref}) => {
       assert.equal(ref, "heads/develop");
       if (baseUnavailable()) return {data: {object: null}};
+      if (refreshFailureSelected && selectionCase === "retarget-refresh-failure-rerun") refreshAttempt = 2;
       return {data: {object: {sha: baseMoved() ? movedBase : base}}};
     } },
     actions: { listWorkflowRuns: listRuns, listJobsForWorkflowRun: listJobs,
@@ -1274,6 +1284,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
         if (selectionCase === "sole-final-attempt-after-deadline" && runLookups === 2) {
           now += 60 * 1000;
         }
+        if (terminalRefresh && run_id === 44) {
+          return {data: {id: run_id, run_attempt: refreshAttempt, status: "completed",
+            conclusion: refreshAttempt === 1 ? "failure" : "success"}};
+        }
         return {data: {id: run_id, run_attempt: selectionCase === "cancelled-changed-attempt" ? 2 : 1,
           status: "completed", conclusion: cancelledReads.has(run_id) ? "cancelled" : "success"}};
       } },
@@ -1283,7 +1297,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     cancelledReads.add(input.run_id);
     return {data: cancelledSource(input.run_id)};
   }, paginate: async (method, input) => {
-    assert.equal(input.attempt_number, 1);
+    assert.equal(input.attempt_number, terminalRefresh ? refreshAttempt : 1);
     exactJobInventoriesRead.push([input.run_id, input.attempt_number]);
     if (!cancelledReads.has(input.run_id)) {
       return [{ id: input.run_id + 100, run_id: input.run_id, name: "PR Full-Stack Smoke", status: "completed", conclusion: "success",
@@ -1300,6 +1314,15 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       replacementSearchMinutes.push(elapsedMinutes);
       const replacement = {...cancelledSource(44), event: "repository_dispatch",
         status: "completed", conclusion: "success", created_at: "2026-09-01T00:08:00Z"};
+      if (terminalRefresh) {
+        refreshFailureSelected = true;
+        const ref = selectionCase.endsWith("-old-ref") ? "main" : "develop";
+        const pull_requests = selectionCase.endsWith("-unattributed") ? [] :
+          [{number: 42, head: {sha: head}, base: {ref, sha: base}}];
+        yield {data: [{...replacement, run_attempt: refreshAttempt, pull_requests,
+          conclusion: refreshAttempt === 1 ? "failure" : "success"}]};
+        return;
+      }
       if (["retarget-no-native-ref", "retarget-no-event-merge"].includes(selectionCase)) {
         const previous = {...replacement, id: 49, created_at: "2026-09-01T00:01:00Z"};
         yield {data: [previous, replacement]};
@@ -1411,6 +1434,18 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     assert(refresh.latestRunsRead.includes(44) && !refresh.latestRunsRead.includes(42) &&
       !refresh.latestRunsRead.includes(49), "do not use a missing-ref native attempt or a refresh from before the retarget");
   }
+  for (const suffix of ["old-ref", "unattributed"]) {
+    const result = await scenario("success", 0, `retarget-refresh-failure-${suffix}`);
+    assert.match(result.failures[0], /Timed out waiting for the exact/);
+    assert(!result.latestRunsRead.includes(44), "a same-SHA retarget cannot attribute another ref's failure");
+  }
+  const boundFailure = await scenario("success", 0, "retarget-refresh-failure-current-ref");
+  assert.match(boundFailure.failures[0], /Runtime images run 44 did not complete successfully: run=failure/);
+  assert(boundFailure.latestRunsRead.includes(44), "the attributed failure must still be the latest attempt");
+  const failedThenRerun = await scenario("success", 0, "retarget-refresh-failure-rerun");
+  assert.deepEqual(failedThenRerun.failures, []);
+  assert(failedThenRerun.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 2),
+    "a rerun during the failure comparison must reselect and qualify attempt 2");
   const midLookup = await scenario("cancelled", 0, "cancelled-base-moves-during-empty-lookup");
   assert.deepEqual(midLookup.failures, [], "a base change during the final empty search gets its own bounded window");
   assert(midLookup.latestRunsRead.includes(44));
@@ -1681,6 +1716,9 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
           return {data: movedNativeCancellation
             ? {...exactPrimary, run_attempt: 2, status: "queued", conclusion: null}
             : cancelledOriginal};
+        }
+        if (runId === 44 && kind === "direct-refresh-newer-fails") {
+          return {data: {...dispatchPrimary, conclusion: "failure"}};
         }
         if (runId === 44 && cancelledWithReplacement) {
           if (missingCancellation) {
@@ -5039,17 +5077,18 @@ async function failedLegacyProof(stage, error, event = "pull_request") {
   const execute = new Function("matching", "repositoryName", "github", "owner", "repo",
     "canonicalSmokeJobName", "currentIdentity", "selectedIdentity", "withTransientGitHubRetry", "verifyKnownPlayFailure",
     "isCurrentPullRequestObsolete", "TerminalGitHubRequestError", "core", "resolveCurrentIdentity", "identityKey",
+    "currentTerminalRuntimeAttempt",
     `return (async () => { smokeGatePolling: while (true) { ${legacyFailedBranch} break; } })();`);
   await execute({...source, conclusion: "failure", event}, repositoryName, github, "benhook1013", "FireMUD", canonicalSmokeJobName,
     identity, identity, (_label, call) => call(), async () => {throw error;}, async () => false,
-    TerminalGitHubRequestError, core, async () => identity, value => JSON.stringify(value));
+    TerminalGitHubRequestError, core, async () => identity, value => JSON.stringify(value), async () => true);
   assert.deepEqual(failures, ["Runtime images run 99 did not complete successfully: run=failure"]);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /^Canonical PLAY transition exception proof is unavailable:/);
   assert.deepEqual(outputs, []);
 }
 
-const finalPlayFence = script.slice(script.indexOf("async function currentCanonicalPlayAttempt("),
+const finalPlayFence = script.slice(script.indexOf("async function currentTerminalRuntimeAttempt("),
   script.indexOf("// Canonical-transition diagnostic acceptance"));
 const playOrderingSource = script.slice(script.indexOf("async function confirmCanonicalPlayAcceptance("));
 const playOrderingEnd = playOrderingSource.search(/\n\s*if \(matching\) \{\n\s*core.info\(/);
@@ -5064,6 +5103,7 @@ async function verifyFinalPlayFence(conclusion, event, change) {
   const matching = {...source, event, conclusion, created_at: "2026-09-01T00:00:01Z"};
   const latest = {...matching};
   const order = [], outputs = [], failed = [];
+  const jobReads = [];
   const fallback = change === "stable-fallback" || change === "base-during-initial-attempt" || change.startsWith("ordering-");
   const cancelledNative = fallback ? {...source, id: 98, event: "pull_request", conclusion: "cancelled",
     created_at: "2026-09-01T00:00:02Z"} : null;
@@ -5074,7 +5114,10 @@ async function verifyFinalPlayFence(conclusion, event, change) {
     setOutput: (...output) => {order.push("accept"); outputs.push(output);},
   };
   const github = {
-    paginate: async () => [candidate],
+    paginate: async (route, input) => {
+      jobReads.push([route, input.run_id, input.attempt_number]);
+      return [candidate];
+    },
     rest: {actions: {getWorkflowRun: async ({run_id}) => {
       if (run_id === cancelledNative?.id) {
         order.push("native-attempt");
@@ -5151,6 +5194,10 @@ async function verifyFinalPlayFence(conclusion, event, change) {
       return change !== "deadline" && change !== "deadline-during-attempt";
     },
   }, {now: () => now});
+  assert.deepEqual(jobReads, conclusion === "failure" ? [[
+    "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
+    matching.id, matching.run_attempt,
+  ]] : [], "the legacy PLAY branch must read jobs from the selected attempt");
   const accepted = ["stable", "stable-fallback"].includes(change);
   const withdrawn = ["withdrawn", "late-withdrawn"].includes(change);
   if (change === "deadline" || change === "deadline-during-attempt") {

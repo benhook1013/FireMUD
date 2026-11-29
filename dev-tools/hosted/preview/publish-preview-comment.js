@@ -274,8 +274,9 @@ async function publishPreviewComment({
   const summaryText = summaryExecutor("bash", args, { encoding: "utf8" });
   const preparationDiagnostic = markerPolicy === "preparation-diagnostic";
   const marker = preparationDiagnostic ? PREPARATION_DIAGNOSTIC_MARKER : PREVIEW_SUMMARY_MARKER;
+  const diagnosticStage = failureStage === "deploy-runtime" ? "deployment" : "preparation";
   const bodyLines = preparationDiagnostic
-    ? [marker, "### Preview preparation failed", "", "The cluster could not verify the current preview proof.", "", summaryText.trimEnd()]
+    ? [marker, `### Preview ${diagnosticStage} failed`, "", "The cluster could not verify the current preview proof.", "", summaryText.trimEnd()]
     : [marker, LEGACY_SUMMARY_PREFIX, "", summaryText.trimEnd()];
   if (includeDemoCredentials) {
     bodyLines.push(`- Demo login username: ${process.env.DEMO_SMOKE_USERNAME}`);

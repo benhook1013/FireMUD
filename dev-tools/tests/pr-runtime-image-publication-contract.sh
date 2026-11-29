@@ -435,7 +435,7 @@ runtime_require_contains 'Refusing to overwrite fixed runtime tag'
 
 fixture_dir="$(mktemp -d)"
 trap 'rm -rf -- "$fixture_dir"' EXIT
-validation_script="$fixture_dir/publisher-validation.py"
+validation_script="$fixture_dir/pr-runtime-validation.py"
 publisher_script="$fixture_dir/publisher.sh"
 runtime_script="$fixture_dir/runtime.sh"
 resolver_script="$fixture_dir/resolver.js"
@@ -475,6 +475,7 @@ download, validate, login, publish = map(step_names.index, (
 assert download < validate < login < publish, "source/artifact validation must precede registry login and publication"
 download_step, = (step for step in publisher_steps if step["name"] == "Download successful PR image artifacts")
 assert download_step["id"] == "download-runtime-source" and "continue-on-error" not in download_step
+assert download_step["uses"] == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
 expiry_step, = (step for step in publisher_steps if step.get("id") == "recheck-download-expiry")
 expiry_marker, = (step for step in publisher_steps if step["name"].startswith("Exact runtime artifact expired after download failure "))
 assert expiry_step["if"] == (
@@ -513,7 +514,9 @@ assert step_names[fence - 1:fence + 2:2] == ["Load fixed-tag images", "Login to 
 validation_path.with_name("attempt-fence.sh").write_text(publisher_steps[fence]["run"])
 if "github.event.workflow_run.head_repository.full_name == github.repository" not in workflow:
     raise SystemExit("publisher must reject fork-owned source runs")
-match = re.search(r"(?ms)^python3 - <<'PY'\n(?P<script>.*?)^PY$", publisher_steps[validate]["run"])
+match = re.search(r"""(?ms)^cat > "\$RUNNER_TEMP/pr-runtime-validation\.py" <<'PY'
+(?P<script>.*?)^PY$""",
+                  publisher_steps[validate]["run"])
 if match is None:
     raise SystemExit("publisher validation script was not found")
 validation_path.write_text(match.group("script"), encoding="utf-8")
@@ -993,6 +996,11 @@ fi
 case "${2:-}" in
   repos/benhook1013/FireMUD/actions/runs/4242) cat "$FIXTURE_DIR/source-run.json" ;;
   repos/benhook1013/FireMUD/pulls/42)
+    if [[ "${PUBLISH_PR_CLOSED:-}" == true ]] &&
+       [[ -s "$FIXTURE_DIR/push-attempt-log" || -s "$FIXTURE_DIR/verified-services" ]]; then
+      jq '.state = "closed"' "$FIXTURE_DIR/pull-request.json"
+      exit 0
+    fi
     if [[ -n "${PULL_REQUEST_SEQUENCE_DIR:-}" ]]; then
       count_file="$PULL_REQUEST_SEQUENCE_DIR/count"
       count=0
@@ -1884,14 +1892,22 @@ if [[ -e "$fixture_dir/registry-marker" ]]; then
   exit 1
 fi
 
+publication_custody_env=(
+  "CURRENT_REPOSITORY=$repository" "SOURCE_RUN_ID=$source_run_id" "SOURCE_RUN_ATTEMPT=$source_run_attempt"
+  "SOURCE_RUN_TITLE=$source_title" SOURCE_RUN_EVENT=pull_request SOURCE_RUN_CONCLUSION=success
+  SOURCE_HEAD_BRANCH=feature/ci "SOURCE_HEAD_SHA=$head_sha" "SOURCE_HEAD_REPOSITORY=$repository"
+  "SOURCE_RUN_REPOSITORY=$repository" "SOURCE_WORKFLOW_ID=$workflow_id"
+  PR_BASE_BRANCH=develop PR_HEAD_BRANCH=feature/ci "RUNNER_TEMP=$fixture_dir"
+)
+
 run_publication_fixture() {
   local advance_during_publication="$1"
   cp "$fixture_dir/exact-source-run.json" "$fixture_dir/source-run.json"
   rm -f "$fixture_dir/registry-marker" "$fixture_dir/pull-state" "$fixture_dir/summary" \
     "$fixture_dir/advance-marker" "$fixture_dir/push-attempt-log"
-  ADVANCE_DURING_PUBLICATION="$advance_during_publication" PUBLISH_TARGET_MODE=later-existing \
+  env "${publication_custody_env[@]}" ADVANCE_DURING_PUBLICATION="$advance_during_publication" PUBLISH_TARGET_MODE=later-existing \
     PR_RUNTIME_ARTIFACT_DIR="$artifact_dir" IMAGE_TAG="pr-merge-$merge_sha" \
-    FIXTURE_DIR="$fixture_dir" CURRENT_REPOSITORY="$repository" SOURCE_RUN_ID="$source_run_id" SOURCE_RUN_ATTEMPT="$source_run_attempt" \
+    FIXTURE_DIR="$fixture_dir" \
     GHCR_USERNAME='test-user' GHCR_TOKEN='test-token' GITHUB_STEP_SUMMARY="$fixture_dir/summary" \
     PULL_STATE="$fixture_dir/pull-state" REGISTRY_MARKER="$fixture_dir/registry-marker" \
     PUSH_ATTEMPT_LOG="$fixture_dir/push-attempt-log" PATH="$fake_bin:$PATH" bash "$publisher_script"
@@ -1902,7 +1918,7 @@ for publication_stage in preflight between-tags retry; do
     echo "publisher accepted an attempt superseded during $publication_stage" >&2
     exit 1
   fi
-  grep -Fq 'The pinned source attempt is no longer a verified current success before pushing' "$fixture_dir/attempt-error"
+  grep -Fq 'The pinned source attempt or exact current PR comparison could not be verified before pushing' "$fixture_dir/attempt-error"
   test -e "$fixture_dir/advance-marker"
   case "$publication_stage" in
     preflight)
@@ -1921,6 +1937,17 @@ for publication_stage in preflight between-tags retry; do
       ;;
   esac
 done
+
+if PUBLISH_PR_CLOSED=true run_publication_fixture unchanged 2>"$fixture_dir/comparison-error"; then
+  echo "publisher continued after the current PR closed between tags" >&2
+  exit 1
+fi
+grep -Fq 'source pull request is not the current open pull request' "$fixture_dir/comparison-error"
+test "$(wc -l < "$fixture_dir/push-attempt-log")" -eq 1
+grep -Fxq 'ghcr.io/benhook1013/account-service' "$fixture_dir/push-attempt-log"
+sed '/Fixed tags not verified available at stop:/,$d' "$fixture_dir/summary" |
+  grep -Fx -- "- \`ghcr.io/benhook1013/account-service:pr-merge-$merge_sha\`" >/dev/null
+
 
 if run_publication_fixture unchanged; then
   echo "publisher accepted a failed push in the later-existing-service fixture" >&2
@@ -1963,13 +1990,13 @@ for post_push_failure in manifest-lookup verification-pull; do
   esac
 done
 
-for receipt_case in unchanged final-verification; do
+for receipt_case in unchanged final-verification comparison-closed; do
   cp "$fixture_dir/exact-source-run.json" "$fixture_dir/source-run.json"
   rm -f "$fixture_dir/registry-marker" "$fixture_dir/advance-marker" "$fixture_dir/verified-services" \
     "$fixture_dir/exact-pr-runtime-publication.json" "$fixture_dir/summary"
   receipt_env=(
     "PATH=$fake_bin:$PATH" "FIXTURE_DIR=$fixture_dir" "GITHUB_REPOSITORY=$repository"
-    "SOURCE_RUN_ID=$source_run_id" "SOURCE_RUN_ATTEMPT=$source_run_attempt"
+    "${publication_custody_env[@]}"
     "PR_RUNTIME_ARTIFACT_DIR=$artifact_dir" "IMAGE_TAG=pr-merge-$merge_sha"
     "GITHUB_STEP_SUMMARY=$fixture_dir/summary" "RUNNER_TEMP=$fixture_dir"
   )
@@ -1979,7 +2006,9 @@ for receipt_case in unchanged final-verification; do
   diff -u "$artifact_dir/pr-runtime-services.txt" "$fixture_dir/verified-services"
   test ! -e "$fixture_dir/registry-marker"
   receipt_status=0
-  env "${receipt_env[@]}" PR_NUMBER="$pr_number" BASE_SHA="$base_sha" HEAD_SHA="$head_sha" MERGE_SHA="$merge_sha" \
+  closed=false
+  [[ "$receipt_case" != comparison-closed ]] || closed=true
+  env "${receipt_env[@]}" PUBLISH_PR_CLOSED="$closed" PR_NUMBER="$pr_number" BASE_SHA="$base_sha" HEAD_SHA="$head_sha" MERGE_SHA="$merge_sha" \
     SOURCE_WORKFLOW_ID="$workflow_id" SOURCE_ARTIFACT_ID=900 SOURCE_ARTIFACT_DIGEST="sha256:$(printf '%064d' 1)" \
     GITHUB_WORKFLOW_REF="$repository/.github/workflows/publish-pr-runtime-images.yml@refs/heads/develop" \
     GITHUB_RUN_ID=800 GITHUB_RUN_ATTEMPT=1 bash "$fixture_dir/publication-receipt.sh" \
@@ -1992,7 +2021,11 @@ for receipt_case in unchanged final-verification; do
       "$fixture_dir/exact-pr-runtime-publication.json" >/dev/null
   else
     [[ "$receipt_status" == 1 ]]
-    test -e "$fixture_dir/advance-marker"
+    if [[ "$receipt_case" == final-verification ]]; then
+      test -e "$fixture_dir/advance-marker"
+    else
+      grep -Fq 'source pull request is not the current open pull request' "$fixture_dir/receipt-error"
+    fi
     test ! -e "$fixture_dir/exact-pr-runtime-publication.json"
     grep -Fq 'withholding the publication receipt' "$fixture_dir/receipt-error"
     while IFS= read -r service; do

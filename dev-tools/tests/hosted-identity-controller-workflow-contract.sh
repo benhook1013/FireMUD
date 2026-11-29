@@ -1270,21 +1270,12 @@ exit 99
     assert not any(call.startswith("push ") for call in calls)
 
 def install_pinned_publisher_source(fixture_root):
-    fake_gh = fixture_root / "gh"
-    fake_gh.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-[[ "$#" == 2 && "$1" == api && "$2" == repos/example/FireMUD/actions/runs/42 ]]
-printf '%s\\n' '{"id":42,"run_attempt":2,"status":"completed","conclusion":"success"}'
-""",
+    (fixture_root / "pr-runtime-validation.py").write_text(
+        "import sys\nassert sys.argv[1:] == ['--fence']\n",
         encoding="utf-8",
     )
-    fake_gh.chmod(0o755)
-    return {
-        "CURRENT_REPOSITORY": "example/FireMUD",
-        "SOURCE_RUN_ID": "42",
-        "SOURCE_RUN_ATTEMPT": "2",
-    }
+    return {"RUNNER_TEMP": str(fixture_root)}
+
 
 with tempfile.TemporaryDirectory() as partial_publish_fixture_dir:
     fixture_root = Path(partial_publish_fixture_dir)
@@ -2365,7 +2356,7 @@ assert apply_run.count(revalidate_target) == 1, apply_run.count(revalidate_targe
 source_binding_helper = (
     "bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh"
 )
-assert trusted_source.count(source_binding_helper) == 11
+assert trusted_source.count(source_binding_helper) == 10
 assert create_step["run"].index(source_binding_helper) < create_step["run"].index("kubectl create namespace")
 assert '"before recreating the preview namespace" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in create_step["run"]
 assert trusted_source.count('pull_request_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"') == 1
@@ -2418,6 +2409,7 @@ for fence_name in (
     "Enforce priority-aware preview capacity",
     "Revalidate exact PR target before clean runtime redeploy",
     "Create and annotate exact preview runtime namespace",
+    "Revalidate open PR before Active request",
     "Apply validated PR runtime artifact",
 ):
     fence = deploy_by_name[fence_name]
@@ -2446,7 +2438,8 @@ assert deploy_failure["if"] == (
     "(needs.validate-target.outputs.proof_retry_namespace_uid == '' || "
     "steps.recheck-proof-retry.outputs.proceed == 'true' || "
     "steps.recheck-deployment-failure.outputs.proceed == 'true' || "
-    "(steps.setup-deployment-kubectl.outcome == 'failure' || "
+    "(steps.setup-deployment-gh.outcome == 'failure' || "
+    "steps.setup-deployment-kubectl.outcome == 'failure' || "
     "steps.write-deployment-kubeconfig.outcome == 'failure')) && "
     "(steps.allocate-capacity.outputs.allocation_status != 'unavailable' || "
     "steps.publish-capacity-unavailable.outcome == 'failure') }}"
@@ -2456,6 +2449,7 @@ assert deploy_failure["env"] == {
     "PREVIEW_PROOF_UNKNOWN": (
         "${{ needs.validate-target.outputs.proof_retry_namespace_uid != '' && "
         "(steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || "
+        "steps.setup-deployment-gh.outcome == 'failure' || "
         "steps.setup-deployment-kubectl.outcome == 'failure' || "
         "steps.write-deployment-kubeconfig.outcome == 'failure') }}"
     ),
@@ -2532,6 +2526,12 @@ base_image_wait_index = next(
     for index, step in enumerate(prepare_steps)
     if step.get("name") == "Wait for immutable base runtime images"
 )
+prepare_source_binding = prepare_by_name["Revalidate exact PR source binding before image wait"]
+assert prepare_source_binding["env"]["SOURCE_RUN_ID"] == "${{ needs.validate-target.outputs.render_run_id }}"
+assert prepare_source_binding["env"]["SOURCE_RUN_ATTEMPT"] == "${{ needs.validate-target.outputs.render_run_attempt }}"
+assert '--deploy-eligibility' in prepare_source_binding["run"]
+assert '--run-attempt "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"' in prepare_source_binding["run"]
+assert prepare_steps.index(prepare_source_binding) < min(image_wait_index, base_image_wait_index)
 assert prepare_migration_gate_index < image_wait_index
 assert prepare_migration_gate_index < base_image_wait_index
 assert "Wait for tested PR merge runtime images" in prepare_by_name
@@ -4175,9 +4175,11 @@ grep -Fxq "image_tag=${preview_derive_base_lower}" "$preview_derive_default_outp
 
 preview_derive_pending_json="{\"head\":{\"sha\":\"$preview_derive_head_upper\",\"repo\":{\"full_name\":\"example/FireMUD\"}},\"base\":{\"ref\":\"develop\",\"sha\":\"$preview_derive_base_upper\",\"repo\":{\"full_name\":\"example/FireMUD\"}},\"mergeable\":null,\"mergeable_state\":\"unknown\"}"
 preview_derive_pending_output="$TEMP_DIR/preview-derive-pending.output"
+preview_derive_ready_target="$(jq -c '. + {state:"open",user:{login:"current-author"},
+  labels:[{name:"preview:priority",id:1}]}' <<<"$preview_derive_pr_json")"
 PREVIEW_MERGE_RETRY_DELAY_SECONDS=0 \
 PREVIEW_DERIVE_PR_JSON_1="$preview_derive_pending_json" \
-PREVIEW_DERIVE_PR_JSON_2="$preview_derive_pr_json" \
+PREVIEW_DERIVE_PR_JSON_2="$preview_derive_ready_target" \
 run_preview_derive_dispatch \
   901 \
   "$preview_derive_head_lower" \
@@ -4187,6 +4189,10 @@ run_preview_derive_dispatch \
   "$preview_derive_pending_output" \
   "$TEMP_DIR/preview-derive-pending.error"
 grep -Fxq "merge_sha=${preview_derive_merge_lower}" "$preview_derive_pending_output"
+grep -Fxq 'base_ref=develop' "$preview_derive_pending_output"
+sed -n 's/^target_metadata_json=//p' "$preview_derive_pending_output" | jq -e '
+  . == {state:"open",author:"current-author",labels:[{name:"preview:priority"}]}
+' >/dev/null
 test "$(<"${preview_derive_pending_output}.calls")" -eq 3
 
 preview_derive_conflict_json="{\"head\":{\"sha\":\"$preview_derive_head_upper\",\"repo\":{\"full_name\":\"example/FireMUD\"}},\"base\":{\"ref\":\"develop\",\"sha\":\"$preview_derive_base_upper\",\"repo\":{\"full_name\":\"example/FireMUD\"}},\"mergeable\":false,\"mergeable_state\":\"dirty\"}"
@@ -6959,7 +6965,8 @@ case "$resource" in
       --arg state "${TEST_PR_STATE:-open}" \
       --arg head "${TEST_PR_HEAD_SHA:-cccccccccccccccccccccccccccccccccccccccc}" \
       --arg repository "${TEST_PR_HEAD_REPOSITORY:-example/FireMUD}" \
-      --arg base_ref "${TEST_PR_BASE_REF:-develop}" \
+      --arg base_ref "${TEST_PR_BASE_REF-develop}" \
+      --arg invalid_base_ref "${TEST_PR_INVALID_BASE_REF:-}" \
       --arg base_sha "${TEST_PR_BASE_SHA:-dddddddddddddddddddddddddddddddddddddddd}" \
       --arg merge "${TEST_PR_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}" \
       --argjson mergeable "${TEST_PR_MERGEABLE:-true}" \
@@ -6967,15 +6974,32 @@ case "$resource" in
       --argjson labels "${TEST_PR_LABELS_JSON:-[]}" \
       --argjson changed_files "$changed_file_count" \
       --argjson number "${TEST_PR_NUMBER:-900}" \
-      '{number:$number,state:$state,changed_files:$changed_files,head:{sha:$head,repo:{full_name:$repository}},base:{ref:$base_ref,sha:$base_sha,repo:{full_name:"example/FireMUD"}},merge_commit_sha:(if $merge == "null" then null else $merge end),mergeable:$mergeable,mergeable_state:$mergeable_state,labels:$labels,user:{login:"human"}}'
+      '{number:$number,state:$state,changed_files:$changed_files,head:{sha:$head,repo:{full_name:$repository}},base:{ref:$base_ref,sha:$base_sha,repo:{full_name:"example/FireMUD"}},merge_commit_sha:(if $merge == "null" then null else $merge end),mergeable:$mergeable,mergeable_state:$mergeable_state,labels:$labels,user:{login:"human"}}
+        | if $invalid_base_ref == "missing" then del(.base.ref)
+          elif $invalid_base_ref == "number" then .base.ref = 12 else . end'
     ;;
   repos/example/FireMUD/git/ref/heads/*)
     if [[ "${TEST_PR_BASE_REF_UNAVAILABLE:-false}" == true ]]; then
       printf '%s\n' "$*" >>"${SOURCE_GH_LOG:?}"
       exit 1
     fi
-    jq -cn --arg ref "refs/heads/${resource#repos/example/FireMUD/git/ref/heads/}" '
-      {ref:$ref,object:{sha:("b" * 40)}}'
+    live_base='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    if [[ -n "${TEST_PR_IMAGE_BASE_SCENARIO:-}" ]]; then
+      base_call_file="${FAKE_PR_JSON_CALL_COUNT}.base"
+      base_calls=0
+      if [[ -f "$base_call_file" ]]; then base_calls="$(<"$base_call_file")"; fi
+      base_calls=$((base_calls + 1))
+      printf '%s' "$base_calls" >"$base_call_file"
+      if (( base_calls > 1 )); then
+        if [[ "$TEST_PR_IMAGE_BASE_SCENARIO" == advanced ]]; then
+          live_base='dddddddddddddddddddddddddddddddddddddddd'
+        else
+          exit 1
+        fi
+      fi
+    fi
+    jq -cn --arg ref "refs/heads/${resource#repos/example/FireMUD/git/ref/heads/}" --arg sha "$live_base" '
+      {ref:$ref,object:{sha:$sha}}'
     ;;
   repos/example/FireMUD/commits/cccccccccccccccccccccccccccccccccccccccc)
     if [[ "${FAKE_STALE_MERGE_PARENTS:-false}" == true ]]; then
@@ -7374,6 +7398,24 @@ retry_source_run_json="$(jq -c --arg nonce "$retry_nonce" '
   . + {event:"repository_dispatch",head_branch:"develop",
     display_title:("Preview retry " + $nonce + " pr-900-base-" + ("b" * 40) + "-head-" + .head_sha + "-merge-" + .head_sha)}
 ' <<<"$valid_workflow_run_json")"
+for retry_image_case in advanced unreadable; do
+  retry_image_status=0
+  retry_image_message='Ignoring retry render whose base advanced during image resolution.'
+  if [[ "$retry_image_case" == unreadable ]]; then
+    retry_image_status=1
+    retry_image_message='refusing to select base images'
+  fi
+  TEST_PR_IMAGE_BASE_SCENARIO="$retry_image_case" FAKE_FIXTURE_WORKFLOW_RUN_JSON="$retry_source_run_json" \
+    FAKE_METADATA_EVENT=repository_dispatch FAKE_METADATA_ACTION=deploy FAKE_METADATA_RETRY_NONCE="$retry_nonce" \
+    run_deploy_target_fixture "retry-image-$retry_image_case" "$retry_image_status" "$retry_image_message"
+  retry_image_output="$TEMP_DIR/deploy-target-retry-image-$retry_image_case.output"
+  if [[ "$retry_image_case" == advanced ]]; then
+    grep -Fxq "stale_comparison_retry_nonce=$retry_nonce" "$retry_image_output"
+    grep -Fxq 'action=none' "$retry_image_output"
+  else
+    test ! -s "$retry_image_output"
+  fi
+done
 FAKE_FIXTURE_WORKFLOW_RUN_JSON="$retry_source_run_json" FAKE_METADATA_EVENT=repository_dispatch \
   FAKE_METADATA_ACTION=deploy FAKE_METADATA_RETRY_NONCE="$retry_nonce" TEST_PR_HEAD_SHA="$distinct_source_sha" \
   run_deploy_target_fixture retry-stale-head 0 'Ignoring stale lifecycle event for an earlier PR head.'
@@ -7412,7 +7454,7 @@ for closed_retry_case in exact wrong-number missing-number superseded; do
   fi
 done
 
-for retry_eligibility_case in priority removed malformed superseded; do
+for retry_eligibility_case in priority removed malformed superseded missing number invalid newline; do
   case "$retry_eligibility_case" in
     priority)
       retry_labels='[{"name":"preview:priority"}]'
@@ -7421,6 +7463,10 @@ for retry_eligibility_case in priority removed malformed superseded; do
     malformed)
       retry_labels='{}'
       expected_message='Refusing hosted preview lifecycle action: PR label metadata is missing or malformed.'
+      ;;
+    missing|number|invalid|newline)
+      retry_labels='[]'
+      expected_message='Ignoring lifecycle event with an invalid current base ref.'
       ;;
     *)
       retry_labels='[]'
@@ -7433,11 +7479,14 @@ for retry_eligibility_case in priority removed malformed superseded; do
   fi
   retry_base_ref=feature/stack
   retry_base_unavailable=false
-  if [[ "$retry_eligibility_case" == removed || "$retry_eligibility_case" == superseded ]]; then
-    retry_base_ref=feature+parent
-    retry_base_unavailable=true
-  fi
+  case "$retry_eligibility_case" in
+    removed|superseded) retry_base_ref=feature+parent; retry_base_unavailable=true ;;
+    invalid) retry_base_ref=feature..parent; retry_base_unavailable=true ;;
+    newline) retry_base_ref=$'feature+parent\n'; retry_base_unavailable=true ;;
+    missing|number) retry_base_unavailable=true ;;
+  esac
   TEST_PR_BASE_REF="$retry_base_ref" TEST_PR_BASE_REF_UNAVAILABLE="$retry_base_unavailable" \
+    TEST_PR_INVALID_BASE_REF="$retry_eligibility_case" \
     FAKE_FIXTURE_PR_LABELS_JSON="$retry_labels" \
     FAKE_FIXTURE_WORKFLOW_RUN_JSON="$retry_source_run_json" \
     FAKE_FIXTURE_REFRESHED_WORKFLOW_RUN_JSON="$refreshed_retry_source" \
@@ -7579,7 +7628,7 @@ run_target_without_pull_request_metadata \
   '{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}'
 
 # An old completion callback must never validate artifacts from a newer retry attempt.
-retry_workflow_run='{"conclusion":"success","run_attempt":2,"display_title":"Preview retry 12345678-1234-4234-8234-123456789abc pr-900-base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-head-cccccccccccccccccccccccccccccccccccccccc-merge-dddddddddddddddddddddddddddddddddddddddd","head_sha":"cccccccccccccccccccccccccccccccccccccccc","head_branch":"develop","path":".github/workflows/preview.yml@refs/heads/develop","event":"repository_dispatch","repository":{"full_name":"example/FireMUD"}}'
+retry_workflow_run='{"id":42,"status":"completed","conclusion":"success","run_attempt":2,"display_title":"Preview retry 12345678-1234-4234-8234-123456789abc pr-900-base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-head-cccccccccccccccccccccccccccccccccccccccc-merge-dddddddddddddddddddddddddddddddddddddddd","head_sha":"cccccccccccccccccccccccccccccccccccccccc","head_branch":"develop","path":".github/workflows/preview.yml@refs/heads/develop","event":"repository_dispatch","repository":{"full_name":"example/FireMUD"}}'
 run_target_without_pull_request_metadata retry-stale-callback "$retry_workflow_run" 1
 run_target_without_pull_request_metadata retry-malformed-callback "$retry_workflow_run" 02
 run_target_without_pull_request_metadata retry-exact-callback "$retry_workflow_run" 2 2

@@ -187,6 +187,11 @@ classify_failure_body() {
           pom_chain_disabled = 1
           return
         }
+        # The requester can be the module itself or a dependency path rooted there.
+        if (pom_download_step == 2 && index(line, pom_chain[2]) == 1 &&
+            substr(line, length(pom_chain[2]) + 1) ~ /^( > [[:alnum:]_.-]+:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*)+$/) {
+          line = pom_chain[2]
+        }
         if (line != pom_chain[pom_download_step]) {
           pom_mismatch = 1
           pom_download_step = 0

@@ -616,11 +616,12 @@ module.exports = async function admitPrRuntimeRefresh({
   const isTrustedReceiptOwner = () => isTrustedAdmission() &&
     isPositiveInteger(context.runId) && isCanonicalId(admissionAttempt);
 
+  const receiptWriteDeadline = claim => claim.jobDeadline - nativeReceiptStepReserveMs;
   const recordOwnerReceipt = async (claim, {kind, description}) => {
     const ref = `${ownerReceiptRefPrefix(kind, claim.tag_sha)}${context.runId}/${admissionAttempt}`;
     try {
       const locator = await github.rest.git.createRef({...contextRepo, ref, sha: claim.tag_sha,
-        ...boundedRequest(claim.jobDeadline - nativeReceiptStepReserveMs, claimWriteTimeoutMs)});
+        ...boundedRequest(receiptWriteDeadline(claim), claimWriteTimeoutMs)});
       if (locator?.status !== 201 || locator.data?.ref !== ref ||
           locator.data.object?.type !== 'tag' || locator.data.object.sha !== claim.tag_sha) {
         fail(`${description} locator creation is unproven.`);
@@ -1105,7 +1106,7 @@ module.exports = async function admitPrRuntimeRefresh({
     core.warning('Runtime refresh tuple could not be rechecked after claiming; no dispatch.');
     if (!isTrustedReceiptOwner()) return 'claim-held';
     if (error instanceof IdentityThrottle) {
-      const receiptWriteCutoff = claim.jobDeadline - nativeReceiptStepReserveMs - claimWriteTimeoutMs;
+      const receiptWriteCutoff = receiptWriteDeadline(claim);
       if (Math.max(now(), error.retryAt) >= receiptWriteCutoff) {
         core.warning('Provider throttle outlasts the bounded receipt window; keeping the claim held.');
         return 'claim-held';

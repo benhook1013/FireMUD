@@ -543,7 +543,7 @@ test("reports unknown proof without replacing a verified preview comment", async
       mode: "failure",
       markerPolicy: "preparation-diagnostic",
       statePolicy: "expected-open",
-      failureStage: "prepare-runtime",
+      failureStage: comments.length === 1 ? "prepare-runtime" : "deploy-runtime",
       requireCurrentSourceAttempt: true,
       environment: {SOURCE_RUN_ID: "77", SOURCE_RUN_ATTEMPT: "1"},
       workflowRun: async () => ({id: 77, run_attempt: 1, repository: {full_name: "example/firemud"},
@@ -557,6 +557,7 @@ test("reports unknown proof without replacing a verified preview comment", async
     if (hasDiagnostic) assert.equal(result.calls.updates[0].comment_id, "202");
     const written = hasDiagnostic ? result.calls.updates : result.calls.creates;
     assert.match(written[0].body, /^<!-- firemud-preview-preparation-diagnostic -->\n/);
+    assert.match(written[0].body, hasDiagnostic ? /### Preview deployment failed/ : /### Preview preparation failed/);
     assert.match(written[0].body, /The cluster could not verify the current preview proof/);
   }
 });
