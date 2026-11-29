@@ -755,6 +755,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
           : []};
     });
   };
+  let failedTypedJobReads = 0;
   const github = { rest: {
     pulls: { get: async () => ({ data: { state: "open", head: { sha: head }, base: { ref: "develop", sha: base }, merge_commit_sha: merge } }) },
     repos: {
@@ -775,7 +776,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
         assert.equal(input.attempt_number, failedTyped.run_attempt);
         const job = smokeJob(failedTyped.id, failedTyped.run_attempt, failedTyped.conclusion, true);
         const marker = job.steps.find(step => step.name.startsWith("Known canonical transition"));
-        if (selectionCase === "recoverable-ambiguous-failure") marker.conclusion = null;
+        failedTypedJobReads++;
+        if (selectionCase === "recoverable-ambiguous-failure" ||
+            selectionCase === "recoverable-converging-failure" && failedTypedJobReads === 1) marker.conclusion = null;
         if (selectionCase === "recoverable-mixed-marker-time") delete marker.completed_at;
         return {data: {total_count: 2, jobs: [job, claimJobFor(failedTyped)]}};
       },
@@ -845,7 +848,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
     assert.equal(method, listRuns);
     assert.equal(input.workflow_id, "runtime-images.yml");
     if (input.event === "repository_dispatch") {
-      if (["recoverable-failed-typed", "recoverable-ambiguous-failure"].includes(selectionCase) || rerunFailure) {
+      if (["recoverable-failed-typed", "recoverable-ambiguous-failure", "recoverable-converging-failure"].includes(selectionCase) || rerunFailure) {
         yield {data: now - start >= 6 * 60 * 1000 ? [refreshSource(1), failedTyped] : [failedTyped]};
         return;
       }
@@ -987,6 +990,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single", t
   assert.deepEqual(delayedAfterTypedFailure.failures, []);
   assert.equal(delayedAfterTypedFailure.minutes, 6, "an authenticated ordinary typed failure waits beyond snapshot convergence for its replacement");
   assert.deepEqual(delayedAfterTypedFailure.typedJobAttempts, [1, 1], "the newer run still needs exact terminal smoke proof");
+  const convergingFailure = await scenario("cancelled", 0, "recoverable-converging-failure");
+  assert.deepEqual(convergingFailure.failures, [], "a sparse failure marker can converge and authorize replacement discovery");
+  assert.equal(convergingFailure.minutes, 6.25, "one sparse marker observation adds one snapshot interval");
   const failedTypedRerun = await scenario("cancelled", 0, "recoverable-failed-typed-rerun");
   assert.deepEqual(failedTypedRerun.failures, []);
   assert.equal(failedTypedRerun.minutes, 6, "a failed exact rerun may report a distinct creation time");
@@ -1152,13 +1158,14 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
   const github = {rest: {
     pulls: {get: async () => {
       reads += 1;
-      const afterFinalGet = finalGetDrift && qualifiedAttemptReads >= 2;
+      const afterFinalGet = finalGetDrift && qualifiedAttemptReads >=
+        (kind === "ordinary-final-get-cutoff-base-drift" ? 4 : 2);
       if (afterFinalGet) postAttemptIdentityReads++;
       if (kind === "ordinary-final-comparison-deadline" && qualifiedAttemptReads === 3) {
         now += 90 * 60 * 1000;
       }
       const moved = kind === "ordinary-final-base-drift" && qualifiedAttemptReads > 0 ||
-        kind === "ordinary-final-get-base-drift" && afterFinalGet;
+        ["ordinary-final-get-base-drift", "ordinary-final-get-cutoff-base-drift"].includes(kind) && afterFinalGet;
       observedBaseMove ||= moved;
       observedAttemptMove ||= kind === "ordinary-final-attempt-drift" && qualifiedAttemptReads >= 2 ||
         kind === "ordinary-final-attempt-after-last-comparison" && qualifiedAttemptReads >= 3;
@@ -1462,6 +1469,10 @@ async function scenario(kind, event = "pull_request", listedConclusion = null) {
   assert.equal(finalGetBase.failures.length, 1);
   assert.match(finalGetBase.failures[0], /^Timed out waiting for the exact runtime-images/,
     "base movement between source observations cannot accept the old typed proof");
+  const finalCutoffBase = await scenario("ordinary-final-get-cutoff-base-drift", "repository_dispatch");
+  assert(finalCutoffBase.observedBaseMove && finalCutoffBase.postAttemptIdentityReads > 0);
+  assert.match(finalCutoffBase.failures[0], /^Timed out waiting for the exact runtime-images/,
+    "base movement during the last attempt observation blocks the old typed proof");
   const finalGetRef = await scenario("ordinary-final-get-ref-drift", "repository_dispatch");
   assert(finalGetRef.observedBaseMove && finalGetRef.postAttemptIdentityReads > 0);
   assert.equal(finalGetRef.failures.length, 1);
@@ -4295,6 +4306,24 @@ const transientTransportCodes = [...transientCodeList[1].matchAll(/"([^"]+)"/g)]
 const isTransientGitHubFailure = new Function("TerminalGitHubRequestError", "retryableStatuses", "transientTransportCodes",
   `${script.slice(retryHelpersStart, retryHelpersEnd)}; return isTransientGitHubFailure;`)(
     TerminalGitHubRequestError, new Set([408, 425, 429]), new Set(transientTransportCodes));
+async function retryWithProviderDelay(status, headers, deadline) {
+  const end = script.indexOf("// Current producer definition", retryHelpersEnd);
+  const sleeps = [];
+  let now = 0, calls = 0;
+  const execute = new Function("TerminalGitHubRequestError", "retryableStatuses", "Date", "setTimeout",
+    "core", "started", "timeoutMs", `${script.slice(retryHelpersStart, end)}; return withTransientGitHubRetry;`);
+  const retry = execute(TerminalGitHubRequestError, new Set([408, 425, 429]), {now: () => now},
+    (resolve, milliseconds) => {sleeps.push(milliseconds); now += milliseconds; resolve();},
+    {warning() {}}, 0, 90000);
+  const error = Object.assign(new Error("provider refused the request"), {status, response: {headers}});
+  try {
+    await retry("fixture", async () => {if (++calls === 1) throw error;}, deadline);
+    return {calls, sleeps, rejected: false};
+  } catch (rejected) {
+    assert.ok(rejected === error || rejected.cause === error);
+    return {calls, sleeps, rejected: true};
+  }
+}
 async function finalAttemptCheck(latest, error = null, onLookup = () => {},
   selected = {id: 99, run_attempt: 2, conclusion: "success"}) {
   const start = script.indexOf("async function readLatestCanonicalAttempt(");
@@ -4504,7 +4533,7 @@ async function selectedProducerFinalFence(event, moved = false, superseded = fal
   assert.equal(proofs, superseded ? 2 : 1);
   assert.equal(sleeps, superseded || rerunDuringIdentity || duringFinal === "rerun" ? 1 : 0);
   const fenceCount = typed && (duringFinal === null || duringFinal === "label") && !moved && !rerunDuringIdentity
-    ? 3 : !(typed && moved) && !rerunDuringIdentity ? 2 : 1;
+    ? (duringFinal === null ? 4 : 3) : !(typed && moved) && !rerunDuringIdentity ? 2 : 1;
   assert.deepEqual(required, Array((proofs - (superseded ? 1 : 0)) * fenceCount).fill(event === "repository_dispatch"));
   assert.deepEqual(failures, duringFinal === "label"
     ? ["Canonical PLAY transition exception label is absent or no longer eligible."] : []);
@@ -4557,7 +4586,7 @@ async function recoveredFinalFence(disposition, change = null) {
     }, resolve => resolve(), 0, () => {resumedPolling = true;}, {now: () => now}, 0, 1000);
   const reachedSecondAttempt = [null, "rerun-at-final-attempt"].includes(change);
   assert.equal(finalAttempts, 1 + Number(reachedSecondAttempt) + Number(change === null));
-  assert.equal(postAttemptFences, change === null ? 2 : 1);
+  assert.equal(postAttemptFences, change === null ? 3 : 1);
   assert.deepEqual(failures, disposition === "verified" && change === "label"
     ? ["Canonical PLAY transition exception label is absent or no longer eligible."] : []);
   assert.deepEqual(outputs, disposition === "verified" && change === null ? [["known_play_exception", "true"]] : []);
@@ -4970,27 +4999,28 @@ async function sameTupleCancellation(replacementStatus, proofSequence = [], spar
       if (now < (options.transientReplacementUntil ?? 0)) {
         throw Object.assign(new Error("temporary replacement discovery failure"), {status: 503});
       }
+      const listed = structuredClone(replacement);
       if (options.olderReplacementUntil !== undefined) {
-        replacement.id = now < options.olderReplacementUntil ? 97 : 99;
+        listed.id = now < options.olderReplacementUntil ? 97 : 99;
       }
       if (now < (options.visibleAt ?? 0)) return null;
       if (options.hiddenAfter !== undefined && now >= options.hiddenAfter) return null;
       if (options.completeAt !== undefined) {
-        replacement.status = now < options.completeAt ? "in_progress" : "completed";
-        replacement.conclusion = replacement.status === "completed" ? "success" : null;
+        listed.status = now < options.completeAt ? "in_progress" : "completed";
+        listed.conclusion = listed.status === "completed" ? "success" : null;
       }
       if (options.listedAttempts) {
-        replacement.run_attempt = options.listedAttempts[Math.min(listedReplacements++, options.listedAttempts.length - 1)];
+        listed.run_attempt = options.listedAttempts[Math.min(listedReplacements++, options.listedAttempts.length - 1)];
       }
       if (options.listedConclusions) {
-        replacement.conclusion = options.listedConclusions[Math.min(listedReplacements++, options.listedConclusions.length - 1)];
+        listed.conclusion = options.listedConclusions[Math.min(listedReplacements++, options.listedConclusions.length - 1)];
       }
       if (options.cancelledUntil !== undefined) {
-        replacement.conclusion = now < options.cancelledUntil ? options.unusableConclusion ?? "cancelled" : "success";
-        replacement.id = now < options.cancelledUntil ? 99 : 100;
-        if (options.invalidCancelledSource) replacement.head_repository = {full_name: "other/repo"};
+        listed.conclusion = now < options.cancelledUntil ? options.unusableConclusion ?? "cancelled" : "success";
+        listed.id = now < options.cancelledUntil ? 99 : 100;
+        if (options.invalidCancelledSource) listed.head_repository = {full_name: "other/repo"};
       }
-      return replacement;
+      return listed;
     },
     "3390", "test identity", 50,
     {payload: {repository: {default_branch: "develop"}, pull_request: {head: {ref: "feature", repo: {full_name: repositoryName}}}}},
@@ -5001,7 +5031,7 @@ async function sameTupleCancellation(replacementStatus, proofSequence = [], spar
     },
     async (run, selected) => {
       proofReads++;
-      assert.equal(run, replacement);
+      assert.equal(run.event, replacement.event);
       assert.ok(Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0);
       assert.ok(["success", "failure"].includes(run.conclusion));
       assert.deepEqual(selected, sameIdentity);
@@ -5119,6 +5149,17 @@ function markerAccepted(overrides = {}) {
   }
   const currentAttempt = {id: 99, run_attempt: 2, status: "completed", conclusion: "success"};
   assert.equal(await finalAttemptCheck(currentAttempt), true);
+  for (const status of [403, 429]) {
+    const rateHeaders = {"retry-after": "60", "x-ratelimit-remaining": "49"};
+    assert.deepEqual(await retryWithProviderDelay(status, rateHeaders, 61000),
+      {calls: 2, sleeps: [60000], rejected: false});
+    assert.deepEqual(await retryWithProviderDelay(status, rateHeaders, 60000),
+      {calls: 1, sleeps: [], rejected: true});
+    assert.deepEqual(await retryWithProviderDelay(status, {"retry-after": "91"}, Infinity),
+      {calls: 1, sleeps: [], rejected: true});
+  }
+  assert.deepEqual(await retryWithProviderDelay(403, {"retry-after": "0"}, 61000),
+    {calls: 1, sleeps: [], rejected: true});
   assert.equal(await finalAttemptCheck(null, Object.assign(new Error("temporary"), {status: 502})), false);
   assert.equal(await finalAttemptCheck(null, Object.assign(new Error("network"), {code: "ECONNRESET"})), false);
   const denied = new TerminalGitHubRequestError("denied");

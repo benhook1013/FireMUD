@@ -293,6 +293,11 @@ class AccountTenantCapacityGrpcServiceTest {
       when(row.get("decision_id", UUID.class)).thenReturn(decisionId);
       when(row.get("decision", String.class))
           .thenReturn(evidence == RetainedEvidence.ACCEPTED ? "ACCEPTED" : "NO_ACCEPT");
+      when(row.get("evaluation_identity", String.class))
+          .thenReturn(
+              evidence == RetainedEvidence.ACCEPTED
+                  ? request.evidence().evaluationIdentity()
+                  : null);
       when(row.get("refusal_code", String.class))
           .thenReturn(
               evidence == RetainedEvidence.ACCEPTED

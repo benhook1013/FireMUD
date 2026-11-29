@@ -347,15 +347,29 @@ refresh_if = str(refresh_job.get("if", ""))
 for required in ("base_refresh_required == 'true'", "action == 'deploy'"):
     if required not in refresh_if:
         raise AssertionError(f"preview runtime base refresh lost its {required} gate")
-refresh_scripts = [
-    step.get("with", {}).get("script", "")
+dispatchers = [
+    step
     for step in refresh_job.get("steps", [])
     if isinstance(step, dict)
     and isinstance(step.get("uses"), str)
     and re.fullmatch(r"actions/github-script@[0-9a-f]{40}", step["uses"])
 ]
-if len(refresh_scripts) != 1:
+if len(dispatchers) != 1:
     raise AssertionError("preview runtime base refresh must use exactly one pinned GitHub dispatcher")
+dispatcher = dispatchers[0]
+expected_plan_env = {
+    "BASE_REFRESH_REQUIRED": "base_refresh_required",
+    "PR_NUMBER": "pr_number",
+    "BASE_REF": "base_ref",
+    "BASE_SHA": "base_sha",
+    "HEAD_SHA": "head_sha",
+    "MERGE_SHA": "merge_sha",
+    "IMAGE_TAG": "image_tag",
+}
+for variable, output in expected_plan_env.items():
+    expected = "${{ needs.preview-plan.outputs." + output + " }}"
+    if dispatcher.get("env", {}).get(variable) != expected:
+        raise AssertionError(f"{variable} must come from the exact preview plan output {output}")
 subprocess.run(
     ["node", "-e", r"""
 const assert = require("node:assert/strict");
@@ -398,7 +412,7 @@ run(github, context, core, processFixture).then(() => assert.deepEqual(dispatche
   },
 }])).catch(error => {console.error(error); process.exitCode = 1;});
 """],
-    input=refresh_scripts[0], text=True, check=True,
+    input=dispatcher.get("with", {}).get("script", ""), text=True, check=True,
 )
 
 # Keep the permission boundary regression-tested independently of the live

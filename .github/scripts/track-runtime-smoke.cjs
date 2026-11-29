@@ -60,13 +60,19 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         const quotaExhausted = status === 403 &&
           String(headers["x-ratelimit-remaining"]) === "0" &&
           /^[0-9]+$/.test(reset) && Number.isSafeInteger(resetSeconds) && resetSeconds > 0;
-        const delayMs = quotaExhausted
-          ? Math.max(1000, resetSeconds * 1000 - Date.now() + 1000)
-          : retryDelayMs;
+        const retryAfter = String(headers["retry-after"] ?? "");
+        const retryAfterSeconds = Number(retryAfter);
+        const rateLimited = (status === 403 || status === 429) &&
+          /^[0-9]+$/.test(retryAfter) && Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0;
+        const delayMs = Math.max(
+          rateLimited ? retryAfterSeconds * 1000 : 0,
+          quotaExhausted ? resetSeconds * 1000 - Date.now() + 1000 : 0,
+          retryDelayMs
+        );
         const remainingMs = Math.min(started + timeoutMs, deadline) - Date.now();
-        const retryable = quotaExhausted || status == null || isRetryableGitHubStatus(status);
+        const retryable = rateLimited || quotaExhausted || status == null || isRetryableGitHubStatus(status);
         if (!retryable || attempt === maxAttempts || delayMs >= remainingMs) {
-          if (status === 403) {
+          if (status === 403 || rateLimited) {
             throw new TerminalGitHubRequestError(`${label}: ${error.message ?? "GitHub refused the request"}`, { cause: error });
           }
           throw error;
@@ -82,7 +88,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
   }
 
   // Current producer definition; the contract test reports fingerprint upkeep.
-  const canonicalRuntimeWorkflowSha256 = "c561ba1dd58d4e95b564915700c615fc591e5ff357c53c66f747215ca45504f3";
+  const canonicalRuntimeWorkflowSha256 = "e97d41d70c61ae3e5a459efcd608821b89df1596bc8eabfc5d9760f6dfc597b9";
   // The fail-red definition remains eligible only for native PR-event proof.
   const canonicalLegacyRuntimeWorkflowSha256 = "db0acb4e51630b729eb92362ea3e748f3f96b06d8ef5ca466a718ded67725804";
   // Include held-admission proof, authenticated cleanup, and their executed inputs.
@@ -812,17 +818,29 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       () => github.rest.actions.listJobsForWorkflowRunAttempt({
         owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100, page: 1,
       }));
-    if (!Array.isArray(data?.jobs) || data.jobs.length > 100 || data.total_count !== data.jobs.length) return false;
+    if (!Array.isArray(data?.jobs) || data.jobs.length > 100 ||
+        !Number.isSafeInteger(data.total_count) || data.total_count > 100 ||
+        data.total_count < data.jobs.length) return false;
     const producers = data.jobs.filter(job => job?.name === canonicalSmokeJobName);
+    if (producers.length === 0) return "snapshot-pending";
     const job = producers[0];
-    if (producers.length !== 1 || !positiveInteger(job.id) || job.run_id !== run.id ||
-        (Object.hasOwn(job, "run_attempt") && job.run_attempt !== run.run_attempt) ||
-        job.head_sha !== run.head_sha ||
-        ![workflow.name, run.display_title].includes(job.workflow_name) ||
-        job.status !== "completed" || job.conclusion !== "failure" || !Array.isArray(job.steps)) return false;
-    const markers = job.steps.filter(step =>
+    if (producers.length !== 1 || (job.id != null && !positiveInteger(job.id)) ||
+        (job.run_id != null && job.run_id !== run.id) ||
+        (job.run_attempt != null && job.run_attempt !== run.run_attempt) ||
+        (job.head_sha != null && job.head_sha !== run.head_sha) ||
+        (job.workflow_name != null && ![workflow.name, run.display_title].includes(job.workflow_name)) ||
+        (job.status != null && job.status !== "completed") ||
+        (job.conclusion != null && job.conclusion !== "failure") ||
+        (job.steps != null && !Array.isArray(job.steps))) return false;
+    const markers = (job.steps ?? []).filter(step =>
       step?.name === "Known canonical transition PLAY failure with successful authenticated cleanup");
-    if (markers.length !== 1 || markers[0].status !== "completed" || markers[0].conclusion !== "skipped") return false;
+    const marker = markers[0];
+    if (markers.length > 1 || (marker?.status != null && marker.status !== "completed") ||
+        (marker?.conclusion != null && marker.conclusion !== "skipped")) return false;
+    if (data.total_count !== data.jobs.length ||
+        (Object.hasOwn(job, "run_attempt") && job.run_attempt == null) ||
+        [job.id, job.run_id, job.head_sha, job.workflow_name, job.status, job.conclusion,
+          marker?.status, marker?.conclusion].some(value => value == null)) return "snapshot-pending";
     const timestamp = value => {
       const match = typeof value === "string" && /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
       const time = match ? Date.parse(value) : NaN;
@@ -832,10 +850,11 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     };
     const [created, attemptCreated, start, jobStart, jobEnd, end] =
       [run.created_at, attempt.created_at, attempt.run_started_at, job.started_at, job.completed_at, attempt.updated_at].map(timestamp);
+    if ([run.created_at, attempt.created_at, attempt.run_started_at, job.started_at,
+        job.completed_at, attempt.updated_at].some(value => value == null)) return "snapshot-pending";
     if (![created, attemptCreated, start, jobStart, jobEnd, end].every(Number.isFinite) ||
         attemptCreated < created || attemptCreated > start + 1000 || attemptCreated > end || start < created || end < start ||
         jobStart < Math.floor(start / 1000) * 1000 || jobEnd < jobStart || jobEnd > Math.floor(end / 1000) * 1000 + 999) return false;
-    const marker = markers[0];
     const hasMarkerStart = Object.hasOwn(marker, "started_at");
     if (hasMarkerStart !== Object.hasOwn(marker, "completed_at")) return false;
     if (hasMarkerStart && (marker.started_at !== null || marker.completed_at !== null)) {
@@ -843,7 +862,9 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       if (!Number.isFinite(markerStart) || !Number.isFinite(markerEnd) ||
           markerStart < jobStart || markerEnd < markerStart || markerEnd > jobEnd) return false;
     }
-    if (!await verifyTypedBaseClaim(attempt, identity, data.jobs)) return false;
+    const claim = await verifyTypedBaseClaim(attempt, identity, data.jobs);
+    if (claim == null) return "snapshot-pending";
+    if (claim !== true) return false;
     const {data: latest} = await withTransientGitHubRetry("current failed typed attempt lookup",
       () => github.rest.actions.getWorkflowRun({owner, repo, run_id: run.id}));
     return matchesSelected(latest) && latest.created_at === run.created_at;
@@ -879,7 +900,9 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     if (replacement.run_attempt == null || replacement.conclusion == null) {
       return {status: "snapshot-pending", run: proofRun};
     }
-    if (await provesOrdinaryTypedFailure(replacement, identity)) return "replaceable-failure";
+    const failedProof = await provesOrdinaryTypedFailure(replacement, identity);
+    if (failedProof === "snapshot-pending") return {status: failedProof, run: proofRun};
+    if (failedProof === true) return "replaceable-failure";
     const jobs = await withTransientGitHubRetry("canonical transition refresh jobs lookup", () =>
       github.paginate("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs", {
         owner, repo, run_id: replacement.id, attempt_number: replacement.run_attempt, per_page: 100,
@@ -1396,7 +1419,20 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           continue smokeGatePolling;
         }
       }
-      if (cancelledOrTimedOut || ordinaryTypedFailure) {
+      if (ordinaryTypedFailure === "snapshot-pending") {
+        const snapshotKey = `same-tuple-replacement:${identityKey(currentIdentity)}:${replacement.id}:${replacement.run_attempt}`;
+        if (incompleteRefreshKey !== snapshotKey) {
+          incompleteRefreshKey = snapshotKey;
+          incompleteRefreshObservedAt = Date.now();
+        }
+        if (Date.now() - incompleteRefreshObservedAt >= completedSnapshotTimeoutMs) {
+          core.setFailed("Terminal typed failure did not expose complete smoke-job proof within the snapshot convergence allowance.");
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, snapshotSleepMs));
+        continue smokeGatePolling;
+      }
+      if (cancelledOrTimedOut || ordinaryTypedFailure === true) {
         if (cancelledOrTimedOut && !isReplaceableTypedProducer(replacement, currentIdentity)) {
           core.setFailed("Cancelled or timed-out typed runtime producer has an invalid source identity.");
           return;
@@ -1607,11 +1643,29 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         }
         continue smokeGatePolling;
       }
+      const finalEligibleIdentity = await resolveCurrentIdentity("Confirming typed cancelled-run replacement comparison", true);
+      if (finalEligibleIdentity?.obsolete) return;
+      if (!finalEligibleIdentity ||
+          identityKey({...finalEligibleIdentity, sourceEvent: currentIdentity.sourceEvent}) !== identityKey(currentIdentity)) {
+        if (finalEligibleIdentity) {
+          cancelledRecoveryMoved = true;
+          requireCurrentIdentity = true;
+          currentIdentity = finalEligibleIdentity;
+        }
+        continue smokeGatePolling;
+      }
+      if (Date.now() >= sameTupleCancellationDeadline) {
+        core.setFailed(
+          `Cancelled runtime-images run ${cancelledRunId} has no freshly proven exact replacement ` +
+          `after ${cancellationDiscoveryMs / 60000} minutes`
+        );
+        return;
+      }
       if (replacementProof === "ordinary") {
         core.info(`Exact repository_dispatch replacement ${replacement.id}/${replacement.run_attempt} passed full-stack smoke and authenticated cleanup.`);
         return;
       }
-      if (!eligibleIdentity.canonicalPlayEligible) {
+      if (!finalEligibleIdentity.canonicalPlayEligible) {
         core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
         return;
       }
@@ -1654,7 +1708,20 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           continue smokeGatePolling;
         }
       }
-      if (cancelledOrTimedOut || ordinaryTypedFailure) {
+      if (ordinaryTypedFailure === "snapshot-pending") {
+        const snapshotKey = `direct:${identityKey(currentIdentity)}:${matching.id}:${matching.run_attempt}`;
+        if (incompleteRefreshKey !== snapshotKey) {
+          incompleteRefreshKey = snapshotKey;
+          incompleteRefreshObservedAt = Date.now();
+        }
+        if (Date.now() - incompleteRefreshObservedAt >= completedSnapshotTimeoutMs) {
+          core.setFailed("Terminal typed failure did not expose complete smoke-job proof within the snapshot convergence allowance.");
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, snapshotSleepMs));
+        continue smokeGatePolling;
+      }
+      if (cancelledOrTimedOut || ordinaryTypedFailure === true) {
         if (cancelledOrTimedOut && !isReplaceableTypedProducer(matching, currentIdentity)) {
           core.setFailed("Cancelled or timed-out typed runtime producer has an invalid source identity.");
           return;
@@ -1855,6 +1922,16 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
                   await new Promise((resolve) => setTimeout(resolve, sleepMs));
                   continue smokeGatePolling;
                 }
+                const finalComparison = await resolveCurrentIdentity("Accepting exact passing typed smoke recovery", true);
+                if (finalComparison?.obsolete) return;
+                if (!finalComparison || identityKey({...finalComparison, sourceEvent: currentIdentity.sourceEvent}) !==
+                    identityKey(currentIdentity)) {
+                  if (finalComparison) {
+                    requireCurrentIdentity = true;
+                    currentIdentity = finalComparison;
+                  }
+                  continue smokeGatePolling;
+                }
                 if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                 return;
               }
@@ -1904,9 +1981,11 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
             }
             // Observe the typed comparison before and after the final attempt
             // lookup. Native proof retains its immutable event comparison.
-            for (let pass = 0; pass < (needsLiveTuple ? 2 : 1); pass++) {
+            for (let pass = 0; pass < (needsLiveTuple ? 3 : 1); pass++) {
               if (Date.now() - started >= timeoutMs) break smokeGatePolling;
-              if ((pass > 0 || !needsLiveTuple) && !await isCurrentCanonicalAttempt(selectedProofRun)) {
+              if ((pass > 0 || !needsLiveTuple) &&
+                  !await isCurrentCanonicalAttempt(selectedProofRun, started + timeoutMs)) {
+                if (Date.now() - started >= timeoutMs) break smokeGatePolling;
                 await new Promise((resolve) => setTimeout(resolve, sleepMs));
                 continue smokeGatePolling;
               }
@@ -1928,11 +2007,6 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
                 core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
                 return;
               }
-            }
-            if (needsLiveTuple && !await isCurrentCanonicalAttempt(selectedProofRun, started + timeoutMs)) {
-              if (Date.now() - started >= timeoutMs) break smokeGatePolling;
-              await new Promise((resolve) => setTimeout(resolve, sleepMs));
-              continue smokeGatePolling;
             }
             if (Date.now() - started >= timeoutMs) break smokeGatePolling;
             core.setOutput("known_play_exception", "true");
@@ -2083,6 +2157,13 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           await new Promise((resolve) => setTimeout(resolve, sleepMs));
           continue smokeGatePolling;
         }
+        freshIdentity = await resolveCurrentIdentity("Fencing moved cancelled-run recovery acceptance", true);
+        if (freshIdentity?.obsolete) return;
+        if (!freshIdentity || identityKey(freshIdentity) !== identityKey(currentIdentity)) {
+          if (freshIdentity) currentIdentity = freshIdentity;
+          continue smokeGatePolling;
+        }
+        if (Date.now() - started >= timeoutMs) break smokeGatePolling;
         if (proof === "ordinary") return;
         if (!freshIdentity.canonicalPlayEligible) {
           core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
@@ -2385,9 +2466,11 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
             await new Promise((resolve) => setTimeout(resolve, sleepMs));
             continue smokeGatePolling;
           }
-          for (let pass = 0; pass < (needsLiveTuple ? 2 : 1); pass++) {
+          for (let pass = 0; pass < (needsLiveTuple ? 3 : 1); pass++) {
             if (Date.now() - started >= timeoutMs) break smokeGatePolling;
-            if ((pass > 0 || !needsLiveTuple) && !await isCurrentCanonicalAttempt(matching)) {
+            if ((pass > 0 || !needsLiveTuple) &&
+                !await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
+              if (Date.now() - started >= timeoutMs) break smokeGatePolling;
               await new Promise((resolve) => setTimeout(resolve, sleepMs));
               continue smokeGatePolling;
             }
@@ -2409,11 +2492,6 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
               core.setFailed("Canonical PLAY transition exception label is absent or no longer eligible.");
               return;
             }
-          }
-          if (needsLiveTuple && !await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
-            if (Date.now() - started >= timeoutMs) break smokeGatePolling;
-            await new Promise((resolve) => setTimeout(resolve, sleepMs));
-            continue smokeGatePolling;
           }
           if (Date.now() - started >= timeoutMs) break smokeGatePolling;
           core.setOutput("known_play_exception", "true");
@@ -2500,6 +2578,13 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         if (!await isCurrentCanonicalAttempt(matching, started + timeoutMs)) {
           if (Date.now() - started >= timeoutMs) break smokeGatePolling;
           await new Promise((resolve) => setTimeout(resolve, sleepMs));
+          continue smokeGatePolling;
+        }
+        const finalComparison = await fenceCompletedRuntimeIdentity(
+          "Stopping stale smoke gate after the final source attempt");
+        if (finalComparison?.obsolete) return;
+        if (!finalComparison || identityKey(finalComparison) !== identityKey(currentIdentity)) {
+          currentIdentity = finalComparison;
           continue smokeGatePolling;
         }
         if (Date.now() - started >= timeoutMs) break smokeGatePolling;

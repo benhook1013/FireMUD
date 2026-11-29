@@ -806,6 +806,10 @@ wait_for_pr_publisher() {
       check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
         "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
       if (( source_status > 1 )); then return "${source_status}"; fi
+      if (( source_status == 0 )) && queue_later_typed_source \
+        "${source_run_id}" "${source_created_at}" "${source_workflow_id}" "${publisher_deadline}"; then
+        return 75
+      fi
       sleep "${sleep_seconds}"
       continue
     fi
@@ -866,6 +870,14 @@ wait_for_pr_publisher() {
         sleep "${sleep_seconds}"
         continue
       fi
+      local source_status=0 artifact_id artifact_digest
+      check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
+        "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
+      case "${source_status}" in
+        0) ;;
+        1) sleep "${sleep_seconds}"; continue ;;
+        *) return "${source_status}" ;;
+      esac
       local refreshed_publisher_state
       if ! refreshed_publisher_state="$(select_pr_publisher "${source_run_id}" "${source_run_attempt}" \
         "${source_created_at}" "${source_event}" "${publisher_deadline}")"; then
@@ -877,14 +889,6 @@ wait_for_pr_publisher() {
         printf 'Trusted PR image publisher selection changed for %s; selecting fresh proof.\n' "${image_tag}"
         continue
       fi
-      local source_status=0 artifact_id artifact_digest
-      check_current_source "${publisher_deadline}" "${source_run_id}" "${source_run_attempt}" \
-        "${source_created_at}" "${source_event}" "${source_workflow_id}" || source_status=$?
-      case "${source_status}" in
-        0) ;;
-        1) sleep "${sleep_seconds}"; continue ;;
-        *) return "${source_status}" ;;
-      esac
       (( SECONDS < publisher_deadline )) || break
       IFS=$'\t' read -r artifact_id artifact_digest <<<"${artifact_evidence}"
       printf 'Trusted PR image publisher %s succeeded for %s using source artifact %s (%s).\n' \

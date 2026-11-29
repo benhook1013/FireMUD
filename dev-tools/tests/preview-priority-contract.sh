@@ -215,12 +215,20 @@ if [[ "$1" == get && "$2" == namespace &&
     runtime_uid=""
   fi
   if [[ "$3" == dev ]]; then
+    runtime_version=rv-dev
+    runtime_annotations='{}'
+    if [[ "${FAKE_DEV_DELETE_VERSION_CONFLICT:-false}" == true && -e "$FAKE_RUNTIME_DELETE_UID_LOG" ]]; then
+      runtime_version=rv-dev-held
+      runtime_annotations='{"firemud.dev/pending-dev-demo-bootstrap":"owned-attempt"}'
+    fi
     jq -cn \
       --arg name "$runtime_name" \
       --arg uid "$runtime_uid" \
+      --arg version "$runtime_version" \
+      --argjson annotations "$runtime_annotations" \
       --arg dev_demo "${FAKE_RUNTIME_DEV_DEMO_LABEL:-true}" \
       --arg environment_class "${FAKE_RUNTIME_ENVIRONMENT_CLASS:-dev-demo-cluster}" \
-      '{metadata:{name:$name,uid:$uid,resourceVersion:"rv-dev",labels:{"firemud.dev/dev-demo":$dev_demo,"firemud.dev/environment-class":$environment_class}}}'
+      '{metadata:{name:$name,uid:$uid,resourceVersion:$version,annotations:$annotations,labels:{"firemud.dev/dev-demo":$dev_demo,"firemud.dev/environment-class":$environment_class}}}'
   else
     jq -cn \
       --arg name "$runtime_name" \
@@ -266,6 +274,10 @@ if [[ "$1" == delete && "$2" == --raw && "$4" == -f && "$5" == - ]]; then
     exit 1
   fi
   printf '%s\n' "$delete_uid" >> "$FAKE_RUNTIME_DELETE_UID_LOG"
+  if [[ "$3" == /api/v1/namespaces/dev && "${FAKE_DEV_DELETE_VERSION_CONFLICT:-false}" == true ]]; then
+    echo "Conflict: Namespace resourceVersion changed" >&2
+    exit 1
+  fi
   if [[ "${FAKE_RUNTIME_NAMESPACE_ABSENT_ON_DELETE:-false}" == true ]]; then
     : > "$FAKE_RUNTIME_NAMESPACE_DELETED_MARKER"
     exit 1
@@ -1017,6 +1029,7 @@ reset_case() {
   export FAKE_RUNTIME_NAMESPACE_ABSENT_ON_DELETE=false
   export FAKE_RUNTIME_DELETE_CURRENT_UID=''
   export FAKE_RUNTIME_DELETE_ERROR=false
+  export FAKE_DEV_DELETE_VERSION_CONFLICT=false
   export FAKE_RUNTIME_WAIT_ERROR=false
   export FAKE_RUNTIME_RECHECK_ERROR=false
   export FAKE_RUNTIME_RECHECK_IDENTITY=''
@@ -2195,6 +2208,19 @@ grep -qx 'uid-pr-101' "$FAKE_RUNTIME_DELETE_UID_LOG"
 test ! -e "$FAKE_HELM_LOG"
 if grep -q '^wait ' "$FAKE_RUNTIME_KUBECTL_LOG"; then
   echo "hosted deletion continued after a namespace delete failure" >&2
+  exit 1
+fi
+
+reset_case
+export FAKE_DEV_DELETE_VERSION_CONFLICT=true
+if bash "$DELETE_HOSTED_NAMESPACE" dev dev; then
+  echo "dev-demo deletion accepted an unchanged UID after a resource-version conflict" >&2
+  exit 1
+fi
+grep -qx 'uid-dev' "$FAKE_RUNTIME_DELETE_UID_LOG"
+test "$(grep -c '^delete ' "$FAKE_RUNTIME_KUBECTL_LOG")" -eq 1
+if grep -q '^wait ' "$FAKE_RUNTIME_KUBECTL_LOG"; then
+  echo "dev-demo deletion waited despite the new bootstrap hold" >&2
   exit 1
 fi
 
