@@ -101,8 +101,9 @@ jobs:
             const expiryReadOptions = (options, deadlineError = "publication expiry proof exceeded its bounded deadline") =>
               ({...options, request: {signal: AbortSignal.timeout(remainingTime(deadlineError))}});
             const missingPlayEvidence = "Exact runtime attempt PLAY exception step evidence is unavailable within the bounded wait.";
-            let waitingForPlayEvidence = false;
-            const sourceWaitError = () => waitingForPlayEvidence ? missingPlayEvidence : missingSourceSuccess;
+            const missingArtifactEvidence = "Exact runtime attempt artifact is unavailable within the bounded publication wait.";
+            let waitError = missingSourceSuccess;
+            const sourceWaitError = () => waitError;
             const sourceReadOptions = options => expiryReadOptions(options, sourceWaitError());
             const timestamp = value => {
               const match = typeof value === "string" &&
@@ -195,12 +196,16 @@ jobs:
                     typeof artifact.expired !== "boolean" || artifact.workflow_run?.id !== sourceId ||
                     typeof artifact.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(artifact.digest)) {
                   if (artifacts?.total_count === 0 && Array.isArray(artifacts.artifacts) && artifacts.artifacts.length === 0) {
-                    if (producer.name === "PR Full-Stack Smoke (runtime-required=true)" &&
-                        (playMarker?.status !== "completed" || playMarker.conclusion !== "skipped")) {
-                      waitingForPlayEvidence = true;
-                      const remaining = deadline - Date.now();
-                      if (remaining <= 0) throw new Error(missingPlayEvidence);
-                      await new Promise(resolve => setTimeout(resolve, Math.min(2000, remaining)));
+                    const missingPlayDisposition = producer.name === "PR Full-Stack Smoke (runtime-required=true)" &&
+                      (playMarker?.status !== "completed" || playMarker.conclusion !== "skipped");
+                    const uploads = (Array.isArray(producer.steps) ? producer.steps : [])
+                      .filter(step => step?.name === "Upload preview image artifact");
+                    const [upload] = uploads;
+                    if (missingPlayDisposition || (uploads.length === 1 &&
+                        upload.status === "completed" && upload.conclusion === "success" &&
+                        positiveInteger(upload.number))) {
+                      waitError = missingPlayDisposition ? missingPlayEvidence : missingArtifactEvidence;
+                      await new Promise(resolve => setTimeout(resolve, Math.min(2000, remainingTime(waitError))));
                       continue;
                     }
                     const legacyName = `pr-runtime-images-pr-merge-${title[4]}`;

@@ -523,6 +523,10 @@ handoff_steps = runtime_definition["jobs"]["dispatch-pr-runtime-publication"]["s
 dispatch_script, = (step["with"]["script"] for step in handoff_steps
                     if step["name"] == "Dispatch exact runtime publication source")
 Path(sys.argv[7]).write_text(dispatch_script, encoding="utf-8")
+callback = next(step["with"]["script"] for step in runtime_definition["jobs"]["dispatch-pr-base-refreshes"]["steps"]
+                if "script" in step.get("with", {}))
+validation_path.with_name("refresh-dispatch-loop.js").write_text(
+    callback[callback.index("const dispatchFailures = [];"):], encoding="utf-8")
 producer_steps = {step["name"]: step for step in runtime_definition["jobs"]["pr-local-smoke"]["steps"]}
 export_script = producer_steps["Export fixed-tag preview image artifact"]["run"]
 assert 'SOURCE_RUN_ID="${{ github.run_id }}"' in export_script
@@ -568,6 +572,25 @@ const dispatch = new AsyncFunction("github", "context", "process", fs.readFileSy
 const smokeScope = new AsyncFunction("github", "context", "core", fs.readFileSync(process.argv[7], "utf8"));
 const refreshSelector = new AsyncFunction("github", "context", "core", `${fs.readFileSync(process.argv[8], "utf8")}\nreturn hasRuntimeChange;`);
 const sha = character => character.repeat(40);
+
+async function checkDispatchFailureIsolation() {
+  const loop = new AsyncFunction("github", "context", "core", "refreshTargets", "hasRuntimeChange",
+    "isPreviewEligible", fs.readFileSync(path.join(path.dirname(process.argv[2]), "refresh-dispatch-loop.js"), "utf8"));
+  const sent = [], failures = [];
+  const targets = [7, 8].map(prNumber => ({
+    pullRequest: {number: prNumber},
+    tuple: {prNumber, baseRef: "develop", baseSha: sha("b"), headSha: sha("a"), mergeSha: sha("c")},
+  }));
+  await loop({rest: {repos: {createDispatchEvent: async event => {
+    sent.push([event.event_type, event.client_payload.pr_number]);
+    if (sent.length === 1) throw new Error("fixture dispatch unavailable");
+  }}}}, {repo: {owner: "example", repo: "FireMUD"}}, {
+    info() {}, warning() {}, setFailed: message => failures.push(message),
+  }, targets, async () => true, () => true);
+  assert.deepEqual(sent, [["pr-runtime-base-refresh-request", 7], ["preview-deploy", 7],
+    ["pr-runtime-base-refresh-request", 8], ["preview-deploy", 8]]);
+  assert.deepEqual(failures, ["pr-runtime-base-refresh-request for PR #7: fixture dispatch unavailable"]);
+}
 const title = `Build Runtime Images secure-pr-artifact pr-42 base-${sha("b")} head-${sha("a")} merge-${sha("c")} mode-required`;
 const repository = { full_name: "benhook1013/FireMUD", default_branch: "develop" };
 const source = { id: 4242, run_attempt: 2, workflow_id: 777, path: ".github/workflows/runtime-images.yml", name: title, display_title: title, event: "repository_dispatch", repository, head_repository: repository, head_branch: "develop", head_sha: sha("b"), status: "completed", conclusion: "success" };
@@ -615,7 +638,7 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
           : {total_count: 0, artifacts: []}};
       }
       assert.equal(name, `${legacyName}-attempt-${lastRead().run_attempt}`);
-      if (missingAttempt) return {data: {total_count: 0, artifacts: []}};
+      if (missingAttempt === true || reads <= missingAttempt) return {data: {total_count: 0, artifacts: []}};
       return {data: {total_count: 1, artifacts: [{id: 71, name, expired: false,
         workflow_run: {id: run_id, head_sha: lastRead().head_sha},
         created_at: "2026-10-15T12:02:30Z", digest, ...artifactOverride}]}};
@@ -823,8 +846,15 @@ for (const publishable of ["false", "", undefined]) {
     return [{...producer(run), steps: []}];
   }}), /PLAY exception step evidence is unavailable within the bounded wait/);
   assert.equal(sparseReads, 2, "the missing exact-step reread is bounded");
-  await assert.rejects(resolve({missingAttempt: true, legacyArchive: true}), /Start a fresh build for the exact current PR tuple/);
-  await assert.rejects(resolve({missingAttempt: true}), /Re-run all jobs/);
+  await checkDispatchFailureIsolation();
+  const delayedArtifact = await resolve({missingAttempt: 1});
+  assert.equal(delayedArtifact.reads, 2);
+  assert.equal(delayedArtifact.output.artifact_id, "71");
+  await assert.rejects(resolve({missingAttempt: true}), /artifact is unavailable within the bounded publication wait/);
+  const earlierProducer = [{...producer(source), steps: [playMarker]}];
+  await assert.rejects(resolve({missingAttempt: true, legacyArchive: true, jobs: earlierProducer}),
+    /Start a fresh build for the exact current PR tuple/);
+  await assert.rejects(resolve({missingAttempt: true, jobs: earlierProducer}), /Re-run all jobs/);
   assert.ok(publisherWorkflow.includes("artifact_name: ${{ steps.resolve.outputs.artifact_name }}"));
   const uploadStepSource = runtimeWorkflow.split("      - name: Upload preview image artifact\n")[1]
     .split("      - name: Summarize secure PR runtime artifact\n")[0];

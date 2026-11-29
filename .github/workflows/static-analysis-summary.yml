@@ -280,7 +280,7 @@ jobs:
               const evidence = job ?? run;
               if (!job && !isGate && run?.status === "completed") {
                 // Failed runs and partial reruns cannot prove a missing language was skipped.
-                return terminalFailure.has(run.conclusion) || run.run_attempt > 1 ? "unavailable" : "skipped";
+                return run.conclusion === "success" && run.run_attempt === 1 ? "skipped" : "unavailable";
               }
               const result = evidence?.status === "completed"
                 ? evidence.conclusion ?? "pending"

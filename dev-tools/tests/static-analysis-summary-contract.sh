@@ -354,8 +354,11 @@ async function assertCompletionOrders() {
           currentBaseSha = nextBase;
           currentBaseRef = nextRef;
           // callback() deliberately retains the original base in its source title.
+          const before = updates;
           await callback(first);
-          if (creates !== 1 || comments.length !== 1 || !comments[0].body.includes("CodeQL gate: `failure`")) {
+          if (creates !== 1 || updates !== before + 1 || comments.length !== 1 ||
+              !comments[0].body.includes("CodeQL gate: `failure`") ||
+              !comments[0].body.includes(`Source: base ${nextRef}@${nextBase}, head ${headSha}`)) {
             throw new Error("older-base wakeup must summarize current-base failure after advancement or retargeting");
           }
           const writes = updates;
@@ -1155,10 +1158,11 @@ run(github, context, core).then(async () => {
     throw new Error("a terminal workflow failure with a raw skipped gate name must remain visible");
   }
   github.paginate = savedPaginate;
+  let partialAttempt = 2, partialConclusion = "success";
   github.request = async (route, input) => {
     if (input.run_id !== 200) return savedRequest(route, input);
-    if (input.attempt_number !== 2) throw new Error("partial rerun must read attempt 2");
-    const job = (id, name) => ({id, name, run_id: 200, run_attempt: 2, head_sha: currentHeadSha,
+    if (input.attempt_number !== partialAttempt) throw new Error("wrong attempt for missing language proof");
+    const job = (id, name) => ({id, name, run_id: 200, run_attempt: partialAttempt, head_sha: currentHeadSha,
       status: "completed", conclusion: "success",
       steps: name === "CodeQL Gate" ? [
         {name: "Enforce successful CodeQL analysis", status: "completed", conclusion: "success"},
@@ -1169,7 +1173,7 @@ run(github, context, core).then(async () => {
   github.paginate = async (method, input) => {
     const rows = await savedPaginate(method, input);
     return method === codeqlListWorkflowRuns && input.workflow_id === "codeql.yml"
-      ? rememberWorkflowRuns(rows.map(row => row.id === 200 ? {...row, run_attempt: 2, conclusion: "success"} : row))
+      ? rememberWorkflowRuns(rows.map(row => row.id === 200 ? {...row, run_attempt: partialAttempt, conclusion: partialConclusion} : row))
       : rows;
   };
   const partialStart = calls.updated.length;
@@ -1177,6 +1181,15 @@ run(github, context, core).then(async () => {
   if (!calls.updated.slice(partialStart).some(row => row.body.includes("CodeQL analysis (java): \`unavailable\`") &&
       row.body.includes("CodeQL analysis (javascript-typescript): \`success\`"))) {
     throw new Error("a partial rerun cannot report an unobserved language as skipped");
+  }
+  partialAttempt = 1;
+  partialConclusion = "stale";
+  const staleLanguageStart = calls.updated.length;
+  await run(github, context, core);
+  if (!calls.updated.slice(staleLanguageStart).some(row =>
+      row.body.includes("CodeQL analysis (java): `unavailable`") &&
+      row.body.includes("CodeQL analysis (javascript-typescript): `success`"))) {
+    throw new Error("a stale first attempt cannot report an unobserved language as skipped");
   }
   github.paginate = savedPaginate;
   github.request = async (route, input) => {

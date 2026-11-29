@@ -83,6 +83,7 @@ repair_requested_tuple() {
   local requested_merge_sha="$9"
   local requested_image_tag="${10}"
   local expected_namespace_uid="${11}"
+  local expected_base_ref="${12}"
   local fresh_namespace_json
   local fresh_namespace_tuple
   local fresh_last_base_sha
@@ -153,6 +154,11 @@ repair_requested_tuple() {
     "${fresh_requested_merge_sha}" != "${requested_merge_sha}" ||
     "${fresh_requested_image_tag}" != "${requested_image_tag}" ]]; then
     echo "Skipping preview repair for PR #${pr_number}: requested preview tuple changed during annotation repair check."
+    return "$repair_skip"
+  fi
+  if ! current_preview_dispatch_priority "$pr_number" "$base_sha" "$head_sha" "$merge_sha" \
+    "$image_tag" "$expected_base_ref" >/dev/null; then
+    echo "Skipping preview repair for PR #${pr_number}: live comparison could not be reconfirmed before annotation repair." >&2
     return "$repair_skip"
   fi
   if ! kubectl annotate namespace "${namespace}" \
@@ -869,8 +875,16 @@ resolve_preview_retry_receipt_artifact() {
   artifacts="$(preview_retry_gh_api --paginate --slurp \
     "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?per_page=100")" || return 1
   jq -er --arg exact "${legacy_name}-attempt-${attempt}" --arg legacy "$legacy_name" '
-    select(type == "array" and length > 0 and all(.[]; (.artifacts | type) == "array"))
+    select(type == "array" and length > 0)
+    | .[0].total_count as $count
+    | select($count | type == "number" and . >= 0 and . == floor)
+    | select(all(.[]; type == "object" and .total_count == $count
+        and (.artifacts | type == "array" and length <= 100)))
     | [.[].artifacts[]] as $artifacts
+    | select(($artifacts | length) == $count
+        and all($artifacts[]; type == "object" and (.id | type == "number" and . > 0 and . == floor)
+          and (.name | type == "string"))
+        and ([$artifacts[].id] | unique | length) == $count)
     | [$artifacts[] | select(.name == $exact)] as $attempt_artifacts
     | (if ($attempt_artifacts | length) > 0 then $attempt_artifacts
        else [$artifacts[] | select(.name == $legacy)] end)
@@ -1618,7 +1632,8 @@ dispatch_candidates() {
       repair_status="$repair_success"
       if repair_requested_tuple \
         "$namespace" "$pr_number" "$base_sha" "$head_sha" "$merge_sha" "$image_tag" \
-        "$requested_base_sha" "$requested_head_sha" "$requested_merge_sha" "$requested_image_tag" "$namespace_uid"; then
+        "$requested_base_sha" "$requested_head_sha" "$requested_merge_sha" "$requested_image_tag" \
+        "$namespace_uid" "$pr_base_ref"; then
         repair_status="$repair_success"
       else
         repair_status=$?
@@ -1903,12 +1918,20 @@ dispatch_candidates() {
         "${dispatch_rate_limit_body}" == true ) ]]; then
     rate_limited_dispatch=true
   fi
+  github_not_found=false
+  if [[ "${dispatch_http_status}" == 404 ]] &&
+    awk '{ sub(/\r$/, "") } NR == 1 { next } /^$/ { exit }
+      tolower($0) ~ /^x-github-request-id:[[:blank:]]+[a-f0-9:]+[[:blank:]]*$/ { ids++ }
+      END { exit (ids != 1) }' <<<"${dispatch_response}" &&
+    jq -e 'type == "object" and .message == "Not Found"' <<<"${dispatch_error_body}" >/dev/null 2>&1; then
+    github_not_found=true
+  fi
   if [[ "${dispatch_exit}" -eq 0 && "${dispatch_status_line_count}" -eq 1 &&
     "${dispatch_http_status}" == 204 ]]; then
     dispatch_sent=true
     break
   elif [[ "${dispatch_exit}" -ne 0 && "${dispatch_status_line_count}" -eq 1 &&
-    ( "${dispatch_http_status}" == 422 || "$rate_limited_dispatch" == true ) ]]; then
+    ( "${dispatch_http_status}" == 422 || "$github_not_found" == true || "$rate_limited_dispatch" == true ) ]]; then
     dispatch_outcome_failed=true
     echo "GitHub confirmed preview dispatch rejection for PR #${pr_number} (HTTP ${dispatch_http_status})."
     if ! compensate_rejected_proof_retry "$namespace" "$pr_number" SEND_STARTED; then

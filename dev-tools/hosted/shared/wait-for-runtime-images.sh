@@ -945,7 +945,19 @@ find_earlier_branch_publication() {
   while IFS= read -r candidate; do
     (( SECONDS < deadline )) || return 2
     IFS=$'\t' read -r state candidate_id status conclusion _ <<<"$candidate"
-    [[ "$state" == "found" && "$status" == "completed" && "$conclusion" == "success" ]] || return 2
+    [[ "$state" == "found" && "$status" == "completed" ]] || return 2
+    if [[ "$conclusion" != "success" ]]; then
+      local older_run
+      older_run="$(fetch_alternate_run_metadata "$deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${candidate_id}")" || return 2
+      [[ "$(jq -c '{workflow_runs:[.]}' <<<"$older_run" | read_run_state)" == "$candidate" ]] ||
+        return 2
+      jq -e --arg repo "$GITHUB_REPOSITORY" '
+        .repository.full_name == $repo and .head_repository.full_name == $repo and
+        (.run_attempt | type == "number" and floor == . and . > 0)
+      ' <<<"$older_run" >/dev/null || return 2
+      (( SECONDS < deadline )) || return 2
+      return 1
+    fi
     proof_status=0
     candidate_attempt="$(verify_branch_publication "$candidate_id" "$candidate" success true)" || proof_status=$?
     if (( proof_status == 2 )); then return 2; fi

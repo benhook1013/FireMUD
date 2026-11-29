@@ -201,10 +201,12 @@ for required in (
     if required not in publish_text:
         raise SystemExit(f"canonical promotion is missing: {required}")
 promotion_guard = str(publish.get("if", "")).strip()
-promotion_guard = re.sub(
-    r"\(needs\.image-meta\.outputs\.head_branch == 'main' \|\| needs\.image-meta\.outputs\.head_branch == 'develop'\)",
-    "protected_branch", promotion_guard,
-)
+branch = "needs.image-meta.outputs.head_branch"
+for first, second in (("main", "develop"), ("develop", "main")):
+    promotion_guard = promotion_guard.replace(
+        f"({branch} == '{first}' || {branch} == '{second}')", "protected_branch"
+    )
+
 def without_grouping(term):
     term = term.strip()
     while term.startswith("(") and term.endswith(")"):

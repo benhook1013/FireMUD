@@ -322,7 +322,7 @@ case "${GH_FIXTURE:-}" in
       fi
     fi
     receipt_zip() {
-      python3 - "${1:-$publisher_id}" "$recorded_attempt" "${2:-101}" <<'PY_RECEIPT'
+      python3 - "${1:-$publisher_id}" "${3:-$recorded_attempt}" "${2:-101}" <<'PY_RECEIPT'
 import json
 import os
 import sys
@@ -589,6 +589,26 @@ PY_RECEIPT
         fi
         printf '%s' '{"total_count":1,"jobs":[{"run_id":104,"run_attempt":2,"name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"success","steps":[{"name":"Publish fixed PR image tags","status":"completed","conclusion":"success"}]}]}'
         ;;
+      *actions/runs/102|*actions/runs/102/attempts/2/jobs?per_page=100|*actions/runs/102/artifacts?*|*actions/artifacts/496/zip)
+        if [[ "$GH_FIXTURE" == publisher_exact_retry ]]; then
+          case "$*" in
+            *actions/runs/102/attempts/2/jobs?per_page=100)
+              printf '%s' '{"total_count":1,"jobs":[{"run_id":102,"run_attempt":2,"name":"Publish Fixed PR Merge Image Tags","status":"completed","conclusion":"success","steps":[{"name":"Publish fixed PR image tags","status":"completed","conclusion":"success"}]}]}'
+              ;;
+            *actions/runs/102/artifacts?*)
+              receipt_sha="$(receipt_zip 102 101 1 | sha256sum | cut -d' ' -f1)"
+              jq -cn --arg dig "sha256:$receipt_sha" \
+                '{total_count:1,artifacts:[{name:"pr-runtime-publication-102-attempt-2",id:496,expired:false,workflow_run:{id:102},digest:$dig}]}'
+              ;;
+            *actions/artifacts/496/zip)
+              : >"$GH_FIXTURE_STATE.old-receipt"
+              receipt_zip 102 101 1
+              ;;
+            *) jq -c '.id=102' <<<"$publisher" ;;
+          esac
+          exit
+        fi
+        ;;&
       *actions/runs/"$publisher_id"/artifacts?*)
         receipt_sha="$(receipt_zip | sha256sum | cut -d' ' -f1)"
         jq -cn --arg name "pr-runtime-publication-${publisher_id}-attempt-2" --arg dig "sha256:$receipt_sha" \
@@ -717,9 +737,12 @@ PY_RECEIPT
           ( ! -e "$GH_FIXTURE_STATE" || "$*" == *created=2024-09-21T00:00:00Z* ) ]]; then
           touch "$GH_FIXTURE_STATE"
           printf '[{"total_count":1,"workflow_runs":[%s]}]' "$unbound_failed_publisher"
-        elif [[ "$GH_FIXTURE" == publisher_exact_retry && ! -e "$GH_FIXTURE_STATE" ]]; then
-          touch "$GH_FIXTURE_STATE"
-          jq -c '[{total_count:1,workflow_runs:[. | .id=102 | .conclusion="failure"]}]' <<<"$publisher"
+        elif [[ "$GH_FIXTURE" == publisher_exact_retry ]]; then
+          if [[ -e "$GH_FIXTURE_STATE.old-receipt" ]]; then
+            jq -c '[{total_count:2,workflow_runs:[., (. | .id=102)]}]' <<<"$publisher"
+          else
+            jq -c '[{total_count:1,workflow_runs:[. | .id=102]}]' <<<"$publisher"
+          fi
         elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_budget && "$*" == *created=2024-09-21T00:00:00Z* ]]; then
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$publisher" "$alt_publisher"
         elif [[ "$GH_FIXTURE" == publisher_replacement_handoff_final_publisher ]]; then
@@ -1354,7 +1377,9 @@ GH_FIXTURE=publisher_exact_retry GH_FIXTURE_STATE="$TEMP_DIR/publisher-exact-ret
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
   HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
   timeout 20s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/publisher-exact-retry.out" 2>&1
+test -e "$TEMP_DIR/publisher-exact-retry.state.old-receipt"
 grep -Fq 'Trusted PR image publisher 103 succeeded' "$TEMP_DIR/publisher-exact-retry.out"
+if grep -Fq 'Trusted PR image publisher 102 succeeded' "$TEMP_DIR/publisher-exact-retry.out"; then exit 1; fi
 
 for publisher_fixture in publisher_expired_producer publisher_missing_producer; do
   GH_FIXTURE="$publisher_fixture" HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=12 \
@@ -1469,7 +1494,7 @@ inventory = json.dumps([
     {"total_count": len(runs), "workflow_runs": runs[100:]},
 ])
 mock_reads = """
-fetch_workflow_runs() { printf '%s' "$inventory"; }
+fetch_runtime_producers() { printf '%s' "$inventory"; }
 verify_branch_publication() {
   [[ "$3/$1" == success/1 || "$3/$1" == skipped/* && "$1" != 1 ]] || return 1
   printf '%s\n' 1

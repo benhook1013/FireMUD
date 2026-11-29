@@ -207,7 +207,7 @@ module.exports = async function admitPrRuntimeRefresh({
         return false;
       }
     }
-    return previewOnly ? true : baseMatches(deadline);
+    return baseMatches(deadline);
   };
 
   const currentIdentity = async (deadline, requireNoTransitionLabel = false) => {

@@ -630,7 +630,7 @@ jobs:
             }
 
             // Current producer definition; the contract test reports fingerprint upkeep.
-            const canonicalRuntimeWorkflowSha256 = "beed919b461dae0817968607e949967dabb121aa0cf1216d626c2a079eb63ff3";
+            const canonicalRuntimeWorkflowSha256 = "eb0af07f51947dd4f390b4e599ea8cdafeb0a700d162f000747152489c49e0f3";
             // The previous archive format does not change this definition's independently valid smoke proof.
             const canonicalMergeOnlyArtifactRuntimeWorkflowSha256 = "004af984d2aa7ab023758cbc38c6c20f92976b8f07040c9a4965bda6616d5dd5";
             const outgoingTrustedRefreshRuntimeWorkflowSha256 = new Set([
@@ -781,7 +781,9 @@ jobs:
               const canonicalMergeTargetRuntimeWorkflowSha256 = "ad7ae1a525621952060f824752e96491c3d5b5973b29bcac7ad83c45f03ec45a";
               const canonicalPreviousClaimReadRuntimeWorkflowSha256 = "064d6a9ea063be682e1eb5f93dcea04ae96ae766bc6a6d760286bb9044689a1e";
               const canonicalPreviousPublicationRuntimeWorkflowSha256 = "740c1b49a3917cdfcc6db2aaed0a4290b9ba44350f708c091e675303e36154cf";
+              const canonicalPreviousDispatchRuntimeWorkflowSha256 = "beed919b461dae0817968607e949967dabb121aa0cf1216d626c2a079eb63ff3";
               return definitionHash === canonicalRuntimeWorkflowSha256 ||
+                definitionHash === canonicalPreviousDispatchRuntimeWorkflowSha256 ||
                 definitionHash === canonicalMergeTargetRuntimeWorkflowSha256 ||
                 definitionHash === canonicalPreviousClaimReadRuntimeWorkflowSha256 ||
                 definitionHash === canonicalPreviousPublicationRuntimeWorkflowSha256 ||
@@ -874,7 +876,11 @@ jobs:
               if (isSuccessfulRuntimeWorkflowDefinition(definitionHash, source.event)) {
                 if (markers.length !== 1 || markers[0].status !== "completed" ||
                     markers[0].conclusion !== "skipped") return false;
-              } else if (definitionHash !== canonicalLegacyRuntimeWorkflowSha256) return false;
+              } else {
+                const smoke = (job.steps ?? []).filter(step => step.name === "Run credential-free full-stack smoke");
+                if (definitionHash !== canonicalLegacyRuntimeWorkflowSha256 || smoke.length !== 1 ||
+                    smoke[0].status !== "completed" || smoke[0].conclusion !== "success") return false;
+              }
               const { data: latest } = await withTransientGitHubRetry(
                 "current runtime attempt lookup",
                 () => github.rest.actions.getWorkflowRun({ owner, repo, run_id: source.id })
@@ -1376,7 +1382,11 @@ jobs:
                 matching.conclusion === "cancelled"
               ) {
                 if (cancelledWait?.runId !== matching.id || cancelledWait.attempt !== matching.run_attempt) {
-                  cancelledWait = {runId: matching.id, attempt: matching.run_attempt, identity: null, observedAt: Date.now()};
+                  cancelledWait = {
+                    runId: matching.id, attempt: matching.run_attempt,
+                    identity: identityKey({...currentIdentity, sourceEvent: "repository_dispatch"}),
+                    observedAt: Date.now(),
+                  };
                 }
                 const replacementIdentity = await resolveCurrentIdentity(
                   "Selecting a trusted replacement for the cancelled event run", true
@@ -1384,7 +1394,7 @@ jobs:
                 if (replacementIdentity?.obsolete) return;
                 if (replacementIdentity) {
                   const replacementKey = identityKey(replacementIdentity);
-                  if (cancelledWait.identity !== null && cancelledWait.identity !== replacementKey) {
+                  if (cancelledWait.identity !== replacementKey) {
                     cancelledWait.observedAt = Date.now();
                   }
                   cancelledWait.identity = replacementKey;
@@ -1519,9 +1529,8 @@ jobs:
                   const afterAttempt = await compare();
                   if (Date.now() - started >= timeoutMs) return "retry";
                   if (afterAttempt !== "current") return afterAttempt;
-                  if (!await currentCanonicalPlayAttempt(matching)) return "retry";
-                  const finalPlayComparison = await compare();
-                  return Date.now() - started >= timeoutMs ? "retry" : finalPlayComparison;
+                  // The selected attempt is the last awaited observation after comparison and label checks.
+                  return await currentCanonicalPlayAttempt(matching) ? "current" : "retry";
                 } catch (error) {
                   if (error instanceof TerminalGitHubRequestError) throw error;
                   if (!isTransientOptionalGitHubError(error)) throw error;

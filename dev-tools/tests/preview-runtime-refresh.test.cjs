@@ -8,7 +8,10 @@ const admitRuntimeRefresh = require('../../.github/scripts/admit-pr-runtime-refr
 const workflow = JSON.parse(execFileSync('python3', ['-c',
   'import yaml,json,sys; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))',
   path.join(root, '.github/workflows/preview-runtime-refresh.yml')], {encoding: 'utf8'}));
-const script = workflow.jobs.refresh.steps[1].with.script;
+const refreshSteps = workflow.jobs.refresh.steps;
+const reconciliationStep = refreshSteps.find(step =>
+  step.name === 'Validate GitHub provenance and dispatch current runtime tuple');
+const script = reconciliationStep.with.script;
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const E = 'e'.repeat(40);
 const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40), D = 'd'.repeat(40);
@@ -745,18 +748,23 @@ test('an ordinary admission permission refusal does not retry or send', async ()
   assert.deepEqual(f.sent, []);
 });
 
-test('an unchanged final PR response cannot mask a base advance before send', async () => {
-  const f = admissionFixture();
-  const read = f.admission.github.rest.pulls.get;
-  let readsAfterClaim = 0;
-  f.admission.github.rest.pulls.get = async request => {
-    const result = await read(request);
-    if (f.claimRefs.size > 0 && ++readsAfterClaim === 2) f.state.base = D;
-    return result;
-  };
-  assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
-  assert.equal(readsAfterClaim, 2);
-  assert.deepEqual(f.sent, []);
+test('an unchanged final PR response cannot mask a base advance before send', async t => {
+  for (const previewOnly of [false, true]) {
+    await t.test(previewOnly ? 'preview-only' : 'ordinary', async () => {
+      const f = admissionFixture();
+      if (previewOnly) f.admission.input.preview_only = true;
+      const read = f.admission.github.rest.pulls.get;
+      let readsAfterClaim = 0;
+      f.admission.github.rest.pulls.get = async request => {
+        const result = await read(request);
+        if (f.claimRefs.size > 0 && ++readsAfterClaim === 2) f.state.base = D;
+        return result;
+      };
+      assert.equal(await admitRuntimeRefresh(f.admission), 'obsolete');
+      assert.equal(readsAfterClaim, 2);
+      assert.deepEqual(f.sent, []);
+    });
+  }
 });
 
 test('preview-only admission applies current priority after the final base read', async () => {
@@ -1579,7 +1587,8 @@ function expiredPublicationFixture(previewOnly = false) {
     assert.ok(request.request.signal instanceof AbortSignal);
     assert.equal(request.request.retries, 0);
     const createdSince = request.created.slice(0, -3);
-    const runs = publicationRuns.filter(run => Date.parse(run.created_at) >= Date.parse(createdSince));
+    const runs = publicationRuns.filter(run => (!request.event || run.event === request.event) &&
+      Date.parse(run.created_at) >= Date.parse(createdSince));
     const offset = (request.page - 1) * request.per_page;
     const page = runs.slice(offset, offset + request.per_page);
     (f.state.publisherCensus ??= []).push({createdSince, ids: page.map(run => run.id)});
@@ -1807,6 +1816,10 @@ test('a successful producer stays held when expiry or the pre-write publisher ou
     },
     'publisher rerun': f => {f.state.currentPublisher = {run_attempt: 2};},
     'second publisher': f => {f.publicationRuns.push({...f.publisher, id: 303});},
+    'matching completion callback alongside typed publisher': f => {
+      f.publicationRuns.push({...f.publisher, id: 303, event: 'workflow_run',
+        display_title: `Publish PR Runtime Images ${f.receiver.display_title} source-run-300 attempt-2`});
+    },
     'source-ID-only publisher': f => {f.publisher.display_title = 'Publish PR Runtime Images source-run-300';},
   })) {
     await t.test(name, async () => {
@@ -2276,10 +2289,17 @@ test('observer checks out only trusted policy and has no artifact or candidate e
   assert.deepEqual(workflow.permissions, {});
   assert.deepEqual(workflow.jobs.refresh.permissions,
     {actions: 'read', contents: 'write', 'pull-requests': 'read'});
-  assert.equal(workflow.jobs.refresh.steps.length, 2);
+  assert.deepEqual(refreshSteps.map(step => step.name), [
+    'Check out trusted default branch image policy',
+    'Set up canonical Python',
+    'Set up canonical GitHub CLI',
+    'Validate GitHub provenance and dispatch current runtime tuple',
+  ]);
+  assert.deepEqual(refreshSteps.slice(1, 3).map(step => step.uses),
+    ['./.github/actions/setup-python', './.github/actions/setup-gh']);
   assert.deepEqual(workflow.jobs.refresh.steps[0].with,
     {ref: '${{ github.event.repository.default_branch }}', 'persist-credentials': false});
-  assert.match(workflow.jobs.refresh.steps[1].uses, /^actions\/github-script@[0-9a-f]{40}$/);
+  assert.match(reconciliationStep.uses, /^actions\/github-script@[0-9a-f]{40}$/);
   assert.doesNotMatch(script, /downloadArtifact|downloadWorkflowRunArtifact|spawn\(/);
 });
 

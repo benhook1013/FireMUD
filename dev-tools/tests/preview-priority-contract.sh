@@ -690,7 +690,7 @@ if [[ "$1" == api && "$resource" == 'repos/example/FireMUD/actions/runs/5255/art
   if [[ -v FAKE_RETRY_ARTIFACTS_JSON ]]; then
     printf '%s\n' "$FAKE_RETRY_ARTIFACTS_JSON"
   else
-    printf '%s\n' '[{"artifacts":[{"id":4401,"name":"preview-render-pr-901-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-attempt-1","expired":false}]}]'
+    printf '%s\n' '[{"total_count":1,"artifacts":[{"id":4401,"name":"preview-render-pr-901-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-attempt-1","expired":false}]}]'
   fi
   exit 0
 fi
@@ -907,6 +907,9 @@ if [[ "$*" == *"repos/example/FireMUD/dispatches"* ]]; then
     if [[ -n "${FAKE_DISPATCH_RATE_RESET:-}" ]]; then
       printf 'X-RateLimit-Reset: %s\r\n' "$FAKE_DISPATCH_RATE_RESET"
     fi
+    if [[ "${FAKE_DISPATCH_GITHUB_REQUEST_ID:-false}" == true ]]; then
+      printf 'X-GitHub-Request-Id: ABCD:1234:5678:90AB:CDEF\r\n'
+    fi
     printf '\r\n'
   fi
   if [[ "$dispatch_status" != 204 ]]; then
@@ -1067,6 +1070,10 @@ case "$resource" in
       exit 0
     fi
     live_head="${FAKE_PR_901_HEAD:-head-901}"
+    if [[ -n "${FAKE_PR_901_HEAD_AFTER_REPAIR_SNAPSHOT:-}" &&
+      -f "$FAKE_NAMESPACE_SNAPSHOT_CALLS" && "$(<"$FAKE_NAMESPACE_SNAPSHOT_CALLS")" -ge 2 ]]; then
+      live_head="$FAKE_PR_901_HEAD_AFTER_REPAIR_SNAPSHOT"
+    fi
     if [[ -n "${FAKE_PR_901_HEAD_AFTER_HOLDER_READ:-}" && -e "$FAKE_RETRY_HOLDER_READ_MARKER" ]]; then
       live_head="$FAKE_PR_901_HEAD_AFTER_HOLDER_READ"
     fi
@@ -1696,7 +1703,7 @@ run_proof_retry_contract() (
   jq -e '.data["pr-901"] == null' "$FAKE_RETRY_HOLDER" >/dev/null
   test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 2
 
-  for ambiguous_status in 408 409; do
+  for ambiguous_status in 404 408 409; do
     reset_case
     seed_retry_holder 2
     if FAKE_DISPATCH_HTTP_STATUS="$ambiguous_status" fixture_reconcile >"$case_output" 2>&1; then
@@ -2216,28 +2223,32 @@ run_proof_retry_contract() (
   ')"
   local artifact_name receipt_body artifact_json
   artifact_name="preview-render-pr-901-${head}"
-  for receipt_case in exact legacy ambiguous unavailable; do
+  for receipt_case in exact legacy ambiguous short unavailable; do
     reset_case
     seed_staged_holder
     receipt_body="$receipt"
     case "$receipt_case" in
       exact)
         artifact_json="$(jq -nc --arg name "$artifact_name" '
-          [{artifacts:[{id:4401,name:($name + "-attempt-1"),expired:false},
+          [{total_count:2,artifacts:[{id:4401,name:($name + "-attempt-1"),expired:false},
                         {id:4402,name:($name + "-attempt-2"),expired:false}]}]')"
         ;;
       legacy)
         artifact_json="$(jq -nc --arg name "$artifact_name" '
-          [{artifacts:[{id:4401,name:$name,expired:false}]}]')"
+          [{total_count:1,artifacts:[{id:4401,name:$name,expired:false}]}]')"
         ;;
       ambiguous)
         artifact_json="$(jq -nc --arg name "$artifact_name" '
-          [{artifacts:[{id:4401,name:($name + "-attempt-1"),expired:false}]},
-           {artifacts:[{id:4402,name:($name + "-attempt-1"),expired:false},
-                        {id:4401,name:$name,expired:false}]}]')"
+          [{total_count:3,artifacts:[{id:4401,name:($name + "-attempt-1"),expired:false}]},
+           {total_count:3,artifacts:[{id:4402,name:($name + "-attempt-1"),expired:false},
+                        {id:4403,name:$name,expired:false}]}]')"
+        ;;
+      short)
+        artifact_json="$(jq -nc --arg name "$artifact_name" '
+          [{total_count:2,artifacts:[{id:4401,name:($name + "-attempt-1"),expired:false}]}]')"
         ;;
       unavailable)
-        artifact_json='[{"artifacts":[]}]'
+        artifact_json='[{"total_count":0,"artifacts":[]}]'
         receipt_body=unavailable
         ;;
     esac
@@ -2249,7 +2260,7 @@ run_proof_retry_contract() (
       fixture_reconcile >"$case_output" 2>&1
     grep -Fq 'already aligned' "$case_output"
     test ! -e "$FAKE_DISPATCH_LOG"
-    if [[ "$receipt_case" == ambiguous || "$receipt_case" == unavailable ]]; then
+    if [[ "$receipt_case" == ambiguous || "$receipt_case" == short || "$receipt_case" == unavailable ]]; then
       grep -Fq 'receiver artifact does not prove the retained retry tuple' "$case_output"
       test ! -e "$FAKE_RETRY_PATCH_LOG"
     else
@@ -2388,6 +2399,17 @@ run_proof_retry_contract() (
       test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 2
     fi
   done
+
+  reset_case
+  seed_retry_holder 2
+  if FAKE_DISPATCH_HTTP_STATUS=404 FAKE_DISPATCH_GITHUB_REQUEST_ID=true \
+    FAKE_DISPATCH_ERROR_MESSAGE='Not Found' fixture_reconcile >"$case_output" 2>&1; then
+    echo 'confirmed 404 rejection was reported successful' >&2
+    exit 1
+  fi
+  grep -Fq 'GitHub confirmed preview dispatch rejection for PR #901 (HTTP 404)' "$case_output"
+  assert_retry_count 2
+  test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
 
   reset_case
   if FAKE_DISPATCH_HTTP_STATUS=422 fixture_reconcile >"$case_output" 2>&1; then
@@ -3249,14 +3271,8 @@ bash "$ROOT_DIR/dev-tools/hosted/preview/publish-preview-reclaimed.sh" \
   101 900 head-101 image-101 pr-101.preview.firedevops.net \
   'previous preview result' reclaimed
 test "$(sed -n '1p' "$FAKE_COMMENT_METHOD_LOG")" = PATCH
-grep -qx 'DELETE 100' "$FAKE_COMMENT_METHOD_LOG"
-grep -qx 'DELETE 300' "$FAKE_COMMENT_METHOD_LOG"
-grep -qx 'DELETE 400' "$FAKE_COMMENT_METHOD_LOG"
+test "$(sed -n 's/^DELETE //p' "$FAKE_COMMENT_METHOD_LOG" | sort -n)" = $'100\n300\n400'
 grep -qx '200' "$FAKE_COMMENT_TARGET_LOG"
-if grep -q 'DELETE 200' "$FAKE_COMMENT_METHOD_LOG"; then
-  echo "canonical latest preview comment was deleted" >&2
-  exit 1
-fi
 
 reset_case
 export FAKE_COMMENT_BODY="$TEMP_DIR/comment-body"
@@ -5705,6 +5721,19 @@ grep -q 'Unable to recheck namespace pr-901 before annotation repair' \
 test ! -e "$FAKE_ANNOTATE_LOG"
 test ! -e "$FAKE_DISPATCH_LOG"
 test "$(<"$FAKE_NAMESPACE_SNAPSHOT_CALLS")" -eq 2
+
+reset_case
+reconciler_stale_repair_comparison_output="$TEMP_DIR/reconciler-stale-repair-comparison.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 FAKE_PR_901_REQUESTED_HEAD=dddddddddddddddddddddddddddddddddddddddd \
+    FAKE_PR_901_HEAD_AFTER_REPAIR_SNAPSHOT="$(printf '%040d' 8)" \
+    PREVIEW_MAX_ACTIVE=2 bash "$RECONCILER_RUN"
+) >"$reconciler_stale_repair_comparison_output" 2>&1
+grep -Fq 'live comparison could not be reconfirmed before annotation repair' "$reconciler_stale_repair_comparison_output"
+test ! -e "$FAKE_ANNOTATE_LOG"
+test ! -e "$FAKE_DISPATCH_LOG"
 
 reset_case
 reconciler_changed_requested_output="$TEMP_DIR/reconciler-changed-requested.out"

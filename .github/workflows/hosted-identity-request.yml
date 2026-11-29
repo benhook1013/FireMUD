@@ -834,6 +834,7 @@ jobs:
       issues: write # Publish the required deploy failure state.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: deploy-checkout
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -1410,9 +1411,10 @@ jobs:
           fi
 
       - name: Publish trusted preview deployment failure
-        if: ${{ !cancelled() && failure() && (needs.validate-target.outputs.proof_retry_namespace_uid == '' || steps.recheck-proof-retry.outputs.proceed == 'true' || steps.recheck-deployment-failure.outputs.proceed == 'true') && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
+        if: ${{ !cancelled() && failure() && steps.deploy-checkout.outcome == 'success' && (needs.validate-target.outputs.proof_retry_namespace_uid == '' || steps.recheck-proof-retry.outputs.proceed == 'true' || steps.recheck-deployment-failure.outputs.proceed == 'true' || (steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure')) && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
+          PREVIEW_PROOF_UNKNOWN: ${{ needs.validate-target.outputs.proof_retry_namespace_uid != '' && (steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure') }}
           SOURCE_RUN_ID: ${{ needs.validate-target.outputs.render_run_id }}
           SOURCE_RUN_ATTEMPT: ${{ needs.validate-target.outputs.render_run_attempt }}
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}
@@ -1432,7 +1434,7 @@ jobs:
               context,
               core,
               mode: "failure",
-              markerPolicy: "replace",
+              markerPolicy: process.env.PREVIEW_PROOF_UNKNOWN === "true" ? "preparation-diagnostic" : "replace",
               statePolicy: "expected-open",
               telnetPort: "unavailable",
               failureStage: "deploy-runtime",

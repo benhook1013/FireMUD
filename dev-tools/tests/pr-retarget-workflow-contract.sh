@@ -747,6 +747,7 @@ const tupleFor = (number, headLetter, mergeLetter, base = baseSha) => ({
 async function runDispatcher({
   tuples, sourceTuples = [], callback = {},
   branchHeads = {}, branchErrors = {}, pullOverrides = {}, mergeParents = {}, ciEvidence = {},
+  failFirstDispatch = false,
 }) {
   const dispatches = [];
   const errors = [];
@@ -828,7 +829,12 @@ async function runDispatcher({
           return { data: { sha: ref, parents: (mergeParents[ref] ?? [tuple.baseSha, tuple.headSha])
             .map((parent) => ({ sha: parent })) } };
         },
-        createDispatchEvent: async (request) => { dispatches.push(request); },
+        createDispatchEvent: async (request) => {
+          dispatches.push(request);
+          if (failFirstDispatch && dispatches.length === 1) {
+            throw Object.assign(new Error("fixture dispatch unavailable"), { status: 503 });
+          }
+        },
       },
       actions: {
         getWorkflow: async () => ({ data: {
@@ -880,7 +886,11 @@ async function runDispatcher({
   const reconcile = await runDispatcher({ tuples: [child], sourceTuples: [source], callback: prCallback });
   assert.deepEqual(runtimeDispatches(reconcile).map((item) => item.client_payload.pr_number).sort(),
     [source.prNumber, child.prNumber].sort(), "parent PR CI completion must refresh its own exact tuple and dependent feature-base child");
-  assert.equal(previewDispatches(reconcile).length, 1, "ordinary feature child has runtime proof without preview eligibility");
+  assert.deepEqual(previewDispatches(reconcile).map((item) => item.client_payload), [{
+    pr_number: source.prNumber, base_ref: source.baseRef, base_sha: source.baseSha,
+    head_sha: source.headSha, merge_sha: source.mergeSha,
+    action: "deploy", preview_domain: "preview.firedevops.net",
+  }], "ordinary feature child has runtime proof without preview eligibility");
   for (const candidate of [source, child]) {
     const payload = runtimeDispatches(reconcile).find((item) => item.client_payload.pr_number === candidate.prNumber).client_payload;
     assert.deepEqual(payload, {
@@ -890,6 +900,14 @@ async function runDispatcher({
   }
   assert.deepEqual(reconcile.ciJobRequests, [{ owner: "owner", repo: "repo", run_id: 7001, attempt_number: 1, per_page: 100 }],
     "PR callbacks require exact current native CI attempt jobs");
+  const failedDispatch = await runDispatcher({
+    tuples: [child], sourceTuples: [source], callback: prCallback, failFirstDispatch: true,
+  });
+  assert.deepEqual(failedDispatch.dispatches, reconcile.dispatches,
+    "an unavailable dispatch must still attempt each independent exact request");
+  assert.equal(failedDispatch.errors.length, 1);
+  assert.match(failedDispatch.errors[0], /pr-runtime-base-refresh-request for PR #\d+: fixture dispatch unavailable/);
+
   for (const branch of ["main", "develop", "feature/parent"]) {
     const branchSource = { ...source, headRef: branch, baseRef: branch === "develop" ? "main" : "develop" };
     const dependent = { ...child, baseRef: branch };
@@ -1087,14 +1105,6 @@ assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'currentBaseRe
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'parents.length !== 2'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'parents[0] !== baseSha'
 assert_job_excludes runtime-images.yml dispatch-pr-base-refreshes '.base.sha'
-assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'event_type: "pr-runtime-base-refresh-request"'
-assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'pr_number: tuple.prNumber'
-assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'base_sha: tuple.baseSha'
-assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'head_sha: tuple.headSha'
-assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'merge_sha: tuple.mergeSha'
-assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'event_type: "preview-deploy"'
-assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'action: "deploy"'
-assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'preview_domain: "preview.firedevops.net"'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes '".github/actions/load-workflow-tool-versions/"'
 assert_job_excludes runtime-images.yml dispatch-pr-base-refreshes 'packages: write'
 assert_job_excludes runtime-images.yml dispatch-pr-base-refreshes 'environment:'
@@ -2297,8 +2307,8 @@ BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
   CONTRACT_STALLED_LOOKUP_MARKER="$contract_fixture_dir/direct-before-alternate.lookup" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-success-sources.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/direct-and-alt-publishers.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 20s \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=20 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  run_pr_waiter 40s \
     >"$contract_fixture_dir/direct-before-alternate.output"
 require_contains "$contract_fixture_dir/direct-before-alternate.output" 'Trusted PR image publisher 201 succeeded'
 [[ ! -e "$contract_fixture_dir/direct-before-alternate.lookup" ]] || {

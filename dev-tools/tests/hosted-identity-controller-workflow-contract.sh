@@ -1744,7 +1744,7 @@ assert janitor_simple_prune_step["if"] == (
 assert set(janitor_simple_prune_step["env"]) == {"KUBECONFIG", "GH_TOKEN", "DEFAULT_BRANCH"}
 assert janitor_simple_prune_step["env"]["KUBECONFIG"] == janitor_runtime_path_expression
 assert janitor_simple_prune_step["run"].strip() == (
-    "bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh --apply"
+    "bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh --apply --retire-proof-retries"
 )
 assert janitor_steps.index(janitor_prune_step) < janitor_steps.index(
     janitor_simple_prune_step
@@ -2440,15 +2440,22 @@ deploy_failure = next(
     if step.get("name") == "Publish trusted preview deployment failure"
 )
 assert deploy_failure["if"] == (
-    "${{ !cancelled() && failure() && "
+    "${{ !cancelled() && failure() && steps.deploy-checkout.outcome == 'success' && "
     "(needs.validate-target.outputs.proof_retry_namespace_uid == '' || "
     "steps.recheck-proof-retry.outputs.proceed == 'true' || "
-    "steps.recheck-deployment-failure.outputs.proceed == 'true') && "
+    "steps.recheck-deployment-failure.outputs.proceed == 'true' || "
+    "(steps.setup-deployment-kubectl.outcome == 'failure' || "
+    "steps.write-deployment-kubeconfig.outcome == 'failure')) && "
     "(steps.allocate-capacity.outputs.allocation_status != 'unavailable' || "
     "steps.publish-capacity-unavailable.outcome == 'failure') }}"
 ), deploy_failure["if"]
 assert_immutable_action_pin(deploy_failure, "actions/github-script")
 assert deploy_failure["env"] == {
+    "PREVIEW_PROOF_UNKNOWN": (
+        "${{ needs.validate-target.outputs.proof_retry_namespace_uid != '' && "
+        "(steps.setup-deployment-kubectl.outcome == 'failure' || "
+        "steps.write-deployment-kubeconfig.outcome == 'failure') }}"
+    ),
     "SOURCE_RUN_ID": "${{ needs.validate-target.outputs.render_run_id }}",
     "SOURCE_RUN_ATTEMPT": "${{ needs.validate-target.outputs.render_run_attempt }}",
     "PREVIEW_PR_NUMBER": "${{ needs.validate-target.outputs.pr_number }}",
@@ -2462,7 +2469,7 @@ assert deploy_failure["env"] == {
 deploy_failure_script = deploy_failure["with"]["script"]
 for fragment in (
     'mode: "failure"',
-    'markerPolicy: "replace"',
+    'markerPolicy: process.env.PREVIEW_PROOF_UNKNOWN === "true" ? "preparation-diagnostic" : "replace"',
     'statePolicy: "expected-open"',
     'telnetPort: "unavailable"',
     'failureStage: "deploy-runtime"',
@@ -5701,7 +5708,7 @@ if [[ "$1" == api && "$2" == repos/example/FireMUD/actions/runs/77 ]]; then
     attempt="$(<"$TEST_SOURCE_ATTEMPT_FILE")"
   fi
   printf 'source-attempt-%s\n' "$attempt" >>"${TEST_APPLY_LOG:?}"
-  if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-final-attempt && $(<"${TEST_GH_COUNT:?}") == 3 ]]; then
+  if [[ "$TEST_APPLY_SCENARIO" == base-advanced-during-first-attempt && $(<"${TEST_GH_COUNT:?}") == 3 ]]; then
     : >"${TEST_BASE_ADVANCED_MARKER:?}"
   fi
   jq -nc --argjson attempt "$attempt" \
@@ -5753,7 +5760,7 @@ repository_name=example/FireMUD
 base_sha="${TEST_EXPECTED_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
 merge_sha="${TEST_EXPECTED_MERGE_SHA:-cccccccccccccccccccccccccccccccccccccccc}"
 case "${TEST_APPLY_SCENARIO:?}" in
-  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison|base-advanced-during-final-attempt)
+  success|source-reran|source-reran-before-apply|base-advanced-during-final-comparison|base-advanced-during-first-attempt)
     ;;
   stacked-eligible|stacked-label-removed|source-reran-during-final-eligibility)
     base_ref=feature/preview
@@ -5950,7 +5957,7 @@ run_apply_fixture source-reran-before-apply \
 run_apply_fixture source-reran-during-final-eligibility \
   "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4 final-eligibility-passed source-attempt-2" \
   "Preview source attempt changed"
-run_apply_fixture base-advanced-during-final-attempt \
+run_apply_fixture base-advanced-during-first-attempt \
   "gh-1 gh-2 dry-run gh-3 source-attempt-1 gh-4" \
   "Preview source binding changed"
 run_apply_fixture success \
@@ -7224,7 +7231,14 @@ grep -Fxq 'api repos/example/FireMUD/actions/artifacts/402/zip' \
 FAKE_FIXTURE_REFRESHED_WORKFLOW_RUN_JSON="$second_attempt_run_json" \
   run_deploy_target_fixture reran-after-artifact-pin 0 \
     'Ignoring render whose source attempt is no longer a current completed success.'
-test "$(grep -Fxc 'api repos/example/FireMUD/actions/runs/42' "$TEMP_DIR/deploy-target-reran-after-artifact-pin.gh.log")" = 2
+attempt_log="$TEMP_DIR/deploy-target-reran-after-artifact-pin.gh.log"
+mapfile -t attempt_reads < <(grep -Fnx 'api repos/example/FireMUD/actions/runs/42' "$attempt_log" | cut -d: -f1)
+artifact_list="$(grep -Fn 'repos/example/FireMUD/actions/runs/42/artifacts' "$attempt_log" | cut -d: -f1)"
+artifact_download="$(grep -Fnx 'api repos/example/FireMUD/actions/artifacts/401/zip' "$attempt_log" | cut -d: -f1)"
+test "${#attempt_reads[@]}" = 2
+test "${attempt_reads[0]}" -lt "$artifact_list"
+test "$artifact_list" -lt "$artifact_download"
+test "$artifact_download" -lt "${attempt_reads[1]}"
 grep -Fxq 'action=none' "$TEMP_DIR/deploy-target-reran-after-artifact-pin.output"
 FAKE_FIXTURE_WORKFLOW_RUN_JSON="$second_attempt_run_json" \
 FAKE_FIXTURE_ARTIFACTS_JSON="$both_attempt_artifacts" \

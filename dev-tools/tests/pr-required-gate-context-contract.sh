@@ -880,6 +880,10 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
         if not pr_only and not evaluate(condition, None, None, event="push"):
             raise SystemExit(f"{workflow} {gate_name} must enforce failure on push")
     if workflow == "codeql.yml":
+        detector_condition = data["jobs"]["changes"].get("if", "")
+        for action, base_ref in (("edited", retarget_change), ("opened", None), ("synchronize", None), ("reopened", None)):
+            if not detector_condition or not evaluate(detector_condition, action, base_ref):
+                raise SystemExit(f"CodeQL detector must run for {action} (base change={base_ref})")
         step = result_steps[0]
         if step["env"].get("SHOULD_RUN") != "${{ needs.changes.outputs.should_run }}" or \
            step["env"].get("ANALYZE_RESULT") != "${{ needs.analyze.result }}":
@@ -1184,9 +1188,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const movedBase = "f".repeat(40), movedMerge = "e".repeat(40);
   let movedDuringLookup = false;
   const baseMoved = () => movedDuringLookup ||
-    (selectionCase === "cancelled-live-tuple-moves" && now - start >= 4 * 60 * 1000);
+    (["cancelled-live-tuple-moves", "cancelled-first-live-tuple-moved"].includes(selectionCase) && now - start >= 4 * 60 * 1000);
   const firstLiveComparisonMinute = {
     "cancelled-live-tuple-unavailable": 7,
+    "cancelled-first-live-tuple-moved": 7,
     "cancelled-replacement-visible-on-first-comparison": 8,
   }[selectionCase] ?? 0;
   const baseUnavailable = () => now - start < firstLiveComparisonMinute * 60 * 1000;
@@ -1428,6 +1433,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   assert.equal(unavailableComparison.replacementSearchMinutes[0], 7);
   assert.equal(unavailableComparison.minutes, 7,
     "a first verified comparison permits the absence decision without restarting the clock");
+  const firstMoved = await scenario("cancelled", 0, "cancelled-first-live-tuple-moved");
+  assert.match(firstMoved.failures[0], /cancelled/i);
+  assert.equal(firstMoved.replacementSearchMinutes[0], 7);
+  assert.equal(firstMoved.minutes, 12, "a first verified different comparison starts its own wait");
   const visibleOnFirstComparison = await scenario("cancelled", 0, "cancelled-replacement-visible-on-first-comparison");
   assert.equal(visibleOnFirstComparison.minutes, 8);
   assert.equal(visibleOnFirstComparison.replacementSearchMinutes[0], 8);
@@ -1549,6 +1558,10 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
     name: "PR Full-Stack Smoke (runtime-required=true)", status: "completed", conclusion: "success",
     steps: [{name: "Known canonical transition PLAY failure with successful authenticated cleanup", status: "completed", conclusion: "skipped"}]};
   if (kind === "marker-missing") job.steps = [];
+  if (kind === "duplicate-legacy-missing-step") job.steps = [];
+  if (kind === "duplicate-legacy-successful-step") {
+    job.steps.push({name: "Run credential-free full-stack smoke", status: "completed", conclusion: "success"});
+  }
   if (kind === "marker-success") job.steps[0].conclusion = "success";
   if (kind.startsWith("legacy")) job.name = "PR Full-Stack Smoke";
   if (kind === "not-required") job.name = "PR Full-Stack Smoke (runtime-required=false)";
@@ -1868,9 +1881,19 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
       ? [{...source, id: 43, created_at: "2026-09-01T00:00:01Z", status: "in_progress", conclusion: null}, source] : [source]};
   };
   const clock = {now: () => now, parse: Date.parse};
+  const modules = name => {
+    if (name !== "node:crypto" || !kind.startsWith("duplicate-legacy-")) return require(name);
+    return {createHash: algorithm => ({
+      update: bytes => {
+        assert.equal(algorithm, "sha256");
+        assert.deepEqual(bytes, definition);
+        return {digest: () => script.match(/const canonicalLegacyRuntimeWorkflowSha256 = "([0-9a-f]{64})"/)[1]};
+      },
+    })};
+  };
   try {
     await execute(github, context, {info: message => info.push(message), warning: message => warnings.push(message), setFailed: message => failures.push(message)},
-      clock, (callback, duration) => {now += duration; queueMicrotask(callback);}, require);
+      clock, (callback, duration) => {now += duration; queueMicrotask(callback);}, modules);
   } catch (error) {
     if (!captureLookupFailure) throw error;
     lookupFailure = error;
@@ -2042,6 +2065,10 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   for (const kind of ["duplicate-missing-step", "duplicate-nonterminal-step"]) {
     assert.deepEqual((await scenario(kind)).failures, [], `${kind} preserves canonical fallback`);
   }
+  assert.equal((await scenario("duplicate-legacy-missing-step")).failures.length, 1,
+    "an older legacy fingerprint cannot supply fallback without completed successful smoke-step proof");
+  assert.deepEqual((await scenario("duplicate-legacy-successful-step")).failures, [],
+    "an older legacy fingerprint with affirmative smoke-step proof may qualify");
   const precedingGreen = await scenario("duplicate-preceding-green");
   assert(precedingGreen.info.some(line => line.includes("verified completed exact runtime producer precedes the pending duplicate")),
     "a verified green as the latest completed attempt may satisfy a pending duplicate");
@@ -4982,7 +5009,7 @@ async function verifyFinalPlayFence(conclusion, event, change) {
   const matching = {...source, event, conclusion, created_at: "2026-09-01T00:00:01Z"};
   const latest = {...matching};
   const order = [], outputs = [], failed = [];
-  const fallback = change === "stable-fallback" || change === "base-during-final-attempt" || change.startsWith("ordering-");
+  const fallback = change === "stable-fallback" || change === "base-during-initial-attempt" || change.startsWith("ordering-");
   const cancelledNative = fallback ? {...source, id: 98, event: "pull_request", conclusion: "cancelled",
     created_at: "2026-09-01T00:00:02Z"} : null;
   let now = 0;
@@ -5046,8 +5073,8 @@ async function verifyFinalPlayFence(conclusion, event, change) {
       if (change === "nonterminal") Object.assign(latest, {status: "in_progress", conclusion: null});
       if (change === "conclusion") latest.conclusion = "cancelled";
       if (change === "deadline") now = 10_000;
-      const baseMoved = change === "base-during-final-attempt" &&
-        order.filter(value => value === "attempt").length === 2;
+      const baseMoved = change === "base-during-initial-attempt" &&
+        order.includes("attempt");
       const fresh = baseMoved ? {...identity, baseSha: "e".repeat(40), mergeSha: "d".repeat(40)} : identity;
       return {...fresh, canonicalPlayEligible: change !== "withdrawn" &&
         !(change === "late-withdrawn" && order.filter(value => value === "comparison").length === 2)};
@@ -5083,12 +5110,12 @@ async function verifyFinalPlayFence(conclusion, event, change) {
     if (change === "ordering-rerun") assert.deepEqual(order.slice(3), ["retry"]);
     if (change === "ordering-new-refresh") assert.deepEqual(order.slice(3), ["refresh-order", "retry"]);
   }
-  if (accepted || ["attempt-during-final-comparison", "final-attempt-transient", "base-during-final-attempt"].includes(change)) {
-    const expected = ["comparison", "attempt", "comparison", "attempt"];
-    if (accepted || change === "base-during-final-attempt") expected.push("comparison");
+  if (accepted || ["attempt-during-final-comparison", "final-attempt-transient", "base-during-initial-attempt"].includes(change)) {
+    const expected = ["comparison", "attempt", "comparison"];
+    if (change !== "base-during-initial-attempt") expected.push("attempt");
     assert.deepEqual(order.filter(item => ["comparison", "attempt"].includes(item)), expected);
   }
-  if (["attempt-during-final-comparison", "final-attempt-transient", "base-during-final-attempt"].includes(change)) {
+  if (["attempt-during-final-comparison", "final-attempt-transient", "base-during-initial-attempt"].includes(change)) {
     assert.equal(order.at(-1), "retry");
   }
   if (change === "late-withdrawn") {
@@ -5140,7 +5167,7 @@ function markerAccepted(overrides = {}) {
     for (const conclusion of ["success", "failure"]) {
       const changes = ["stable", "attempt", "attempt-during-final-comparison", "final-attempt-transient",
         "nonterminal", "conclusion", "deadline", "deadline-during-attempt", "withdrawn", "late-withdrawn"];
-      if (event === "repository_dispatch") changes.push("stable-fallback", "base-during-final-attempt", "ordering-rerun", "ordering-new-refresh");
+      if (event === "repository_dispatch") changes.push("stable-fallback", "base-during-initial-attempt", "ordering-rerun", "ordering-new-refresh");
       for (const change of changes) {
         await verifyFinalPlayFence(conclusion, event, change);
       }

@@ -953,23 +953,31 @@ jobs:
                 }
               }
             }
-            for (const resolved of refreshTargets) {
-              const {tuple, pullRequest} = resolved;
+            const dispatchFailures = [];
+            const dispatch = async (eventType, payload) => {
+              try {
+                await github.rest.repos.createDispatchEvent({
+                  ...context.repo, event_type: eventType, client_payload: payload,
+                });
+              } catch (error) {
+                const failure = `${eventType} for PR #${payload.pr_number}: ${error.message}`;
+                dispatchFailures.push(failure);
+                core.warning(failure);
+              }
+            };
+            for (const {tuple, pullRequest} of refreshTargets) {
+              const target = {
+                pr_number: tuple.prNumber,
+                base_ref: tuple.baseRef,
+                base_sha: tuple.baseSha,
+                head_sha: tuple.headSha,
+                merge_sha: tuple.mergeSha,
+              };
               if (await hasRuntimeChange(pullRequest)) {
                 // The admission workflow serializes this tuple and alone can
                 // prove the producer or claim belongs to its exact base ref.
                 core.info(`Requesting serialized PR runtime refresh admission for #${tuple.prNumber} (${tuple.baseRef} / ${tuple.mergeSha}).`);
-                await github.rest.repos.createDispatchEvent({
-                  ...context.repo,
-                  event_type: "pr-runtime-base-refresh-request",
-                  client_payload: {
-                    pr_number: tuple.prNumber,
-                    base_ref: tuple.baseRef,
-                    base_sha: tuple.baseSha,
-                    head_sha: tuple.headSha,
-                    merge_sha: tuple.mergeSha,
-                  },
-                });
+                await dispatch("pr-runtime-base-refresh-request", target);
               } else {
                 core.info(`Skipping PR runtime image refresh for #${tuple.prNumber}: no runtime-changing files.`);
               }
@@ -978,20 +986,11 @@ jobs:
                 continue;
               }
               core.info(`Dispatching preview deploy reconciliation for #${tuple.prNumber} (${tuple.baseSha} / ${tuple.headSha} / ${tuple.mergeSha}).`);
-              await github.rest.repos.createDispatchEvent({
-                ...context.repo,
-                event_type: "preview-deploy",
-                client_payload: {
-                  action: "deploy",
-                  pr_number: tuple.prNumber,
-                  base_ref: tuple.baseRef,
-                  base_sha: tuple.baseSha,
-                  head_sha: tuple.headSha,
-                  merge_sha: tuple.mergeSha,
-                  preview_domain: "preview.firedevops.net",
-                },
+              await dispatch("preview-deploy", {
+                ...target, action: "deploy", preview_domain: "preview.firedevops.net",
               });
             }
+            if (dispatchFailures.length) core.setFailed(dispatchFailures.join("\n"));
 
   build-base-image:
     name: Build Runtime Base Image
