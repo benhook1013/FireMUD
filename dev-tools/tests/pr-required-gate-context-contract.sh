@@ -3348,7 +3348,7 @@ assert len(checkouts) == 1 and checkouts[0]["with"] == {"ref": "${{ github.sha }
 hardening, source_head = job["steps"][:2]
 assert hardening["name"] == "Harden runner" and "if" not in hardening
 assert source_head["id"] == "source-head"
-assert source_head["if"] == "${{ github.event.workflow_run.conclusion == 'cancelled' }}"
+assert "if" not in source_head
 assert source_head["continue-on-error"] == "true"
 assert source_head["uses"].startswith("actions/github-script@")
 Path(sys.argv[2]).write_text(source_head["with"]["script"])
@@ -3396,6 +3396,8 @@ const context = {
   },
 };
 
+let skipped = 0;
+let canonical = 0;
 async function check(mutate, reads, obsolete) {
   const input = structuredClone(context);
   const pull = {...structuredClone(association), state: "open"};
@@ -3410,11 +3412,24 @@ async function check(mutate, reads, obsolete) {
   await checkSourceHead(input, github, {notice() {}, setOutput: (...output) => outputs.push(output)});
   assert.deepEqual(requests, reads ? [{owner: "example", repo: "firemud", pull_number: 123}] : []);
   assert.deepEqual(outputs, obsolete ? [["obsolete", "true"]] : []);
+  if (obsolete) skipped++;
+  else canonical++;
 }
 
 (async () => {
-  await check(() => {}, true, true);
+  for (const conclusion of ["cancelled", "success", "failure"]) {
+    await check(source => {source.conclusion = conclusion;}, true, true);
+    await check(source => {
+      source.conclusion = conclusion;
+      source.pull_requests[0].head.sha = oldHead;
+    }, true, true);
+  }
   await check((_, pull) => {pull.head.sha = oldHead;}, true, false);
+  await check((_, pull) => {pull.head.sha = oldHead; pull.base.ref = "main";}, true, false);
+  await check((_, pull) => {pull.head.sha = oldHead; pull.base.sha = newHead;}, true, false);
+  await check((_, pull) => {pull.state = "closed"; pull.head.sha = oldHead;}, true, true);
+  await check((_, pull) => {pull.state = "closed"; pull.head.repo.id = 9;}, true, false);
+  await check((_, pull) => {pull.state = "unknown";}, true, false);
   await check((_, pull) => {pull.head.sha = oldHead.toUpperCase();}, true, false);
   await check((_, pull) => {pull.head.ref = "another";}, true, false);
   await check((_, pull) => {pull.head.repo.id = 9;}, true, false);
@@ -3427,15 +3442,16 @@ async function check(mutate, reads, obsolete) {
   for (const mutate of [
     source => {source.pull_requests.push({...association, number: 124});},
     source => {delete source.pull_requests[0].head.sha;},
-    source => {source.pull_requests[0].head.sha = oldHead;},
     source => {source.pull_requests[0].head.repo.id = 9;},
     source => {source.head_repository = {id: 9};},
     source => {source.display_title = source.display_title.replace("pr-123", "pr-124");},
     source => {source.display_title = source.display_title.replace(oldHead, newHead);},
     source => {source.head_branch = "another";},
-    source => {source.conclusion = "success";},
-    source => {source.conclusion = "failure";},
+    source => {source.conclusion = null;},
+    source => {source.status = "queued";},
+    source => {source.path = ".github/workflows/unrelated.yml";},
   ]) await check(mutate, false, false);
+  console.log(`Required gate live-head check: ${skipped} one-read skips, ${canonical} canonical fallbacks.`);
 })().catch(error => {console.error(error); process.exitCode = 1;});
 NODE
 
