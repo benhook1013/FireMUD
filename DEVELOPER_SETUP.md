@@ -161,7 +161,7 @@ Install and authenticate the GitHub CLI so you can manage pull requests locally 
 gh auth login
 ```
 
-Use `GitHub.com` as the host and choose HTTPS with browser login or a personal access token. Once authenticated, commands like `gh pr list`, `gh pr view`, and `gh pr edit --body-file <file>` work from this repository and can be safely invoked by AI assistants as part of an explicit task; agents follow [PR lifecycle](design/developer-workflows/pr-lifecycle.md) for status reads and body edits.
+Use `GitHub.com` as the host and choose HTTPS with browser login or a personal access token. Once authenticated, commands like `gh pr list`, `gh pr view`, and `gh pr edit --body-file <file>` work from this repository and can be safely invoked by AI assistants as part of an explicit task.
 
 ## Building Docker Images
 

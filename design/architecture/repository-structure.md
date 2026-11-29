@@ -74,7 +74,7 @@ root
 - `.agents/` – Repository agent skills under `.agents/skills/`.
 - `.claude/` – Claude Code skills link (`.claude/skills` points to `.agents/skills/`).
 - `.codex/` – Project-scoped Codex settings.
-- `.github/` – GitHub Actions workflows, issue templates, and the pull request template.
+- `.github/` – GitHub Actions workflows, composite actions and scripts, and issue and pull request templates.
 - `buildSrc/` – Shared Gradle convention plugins and build logic applied across modules.
 - `charts/` – Umbrella Helm chart for deploying all services together.
 - `config/` – Checkstyle, ESLint, git hooks, Hadolint, lychee link checker, Markdownlint, OpenAPI generator, protobuf (Buf), Redis, release automation, security scans, SpotBugs, and TypeScript configs.
