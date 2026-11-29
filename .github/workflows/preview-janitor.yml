@@ -47,6 +47,10 @@ jobs:
           path: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
           export-to-github-env: 'false'
 
+      - name: Set up canonical Python
+        id: canonical-python
+        uses: ./.github/actions/setup-python
+
       - name: Verify preview cluster access
         id: cluster-access
         env:
@@ -113,7 +117,7 @@ jobs:
           esac
 
       - name: Prune stale preview namespaces without certificate tooling
-        if: ${{ failure() && steps.cluster-access.outcome == 'success' && steps.certificate-identity.outcome == 'failure' }}
+        if: ${{ failure() && steps.cluster-access.outcome == 'success' && steps.canonical-python.outcome == 'success' && steps.certificate-identity.outcome == 'failure' }}
         env:
           KUBECONFIG: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
           GH_TOKEN: ${{ github.token }}

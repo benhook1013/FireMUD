@@ -1734,8 +1734,12 @@ janitor_simple_prune_step = next(
     step for step in janitor_steps if step.get("name") == "Prune stale preview namespaces without certificate tooling"
 )
 assert janitor_verify_step["id"] == "cluster-access"
+janitor_python_step = next(step for step in janitor_steps if step.get("id") == "canonical-python")
+assert janitor_python_step["uses"] == "./.github/actions/setup-python"
+assert janitor_steps.index(janitor_python_step) < janitor_steps.index(janitor_verify_step)
 assert janitor_simple_prune_step["if"] == (
-    "${{ failure() && steps.cluster-access.outcome == 'success' && steps.certificate-identity.outcome == 'failure' }}"
+    "${{ failure() && steps.cluster-access.outcome == 'success' "
+    "&& steps.canonical-python.outcome == 'success' && steps.certificate-identity.outcome == 'failure' }}"
 )
 assert set(janitor_simple_prune_step["env"]) == {"KUBECONFIG", "GH_TOKEN", "DEFAULT_BRANCH"}
 assert janitor_simple_prune_step["env"]["KUBECONFIG"] == janitor_runtime_path_expression
