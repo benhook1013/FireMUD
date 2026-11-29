@@ -1165,7 +1165,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             Math.max(1, (int) Math.ceil((double) remainingNanos / TimeUnit.SECONDS.toNanos(1)));
         var clockQuery = session.dsl.resultQuery("SELECT clock_timestamp()");
         clockQuery.queryTimeout(queryTimeoutSeconds);
-        postgresTime = clockQuery.fetchOne(0, OffsetDateTime.class).toInstant();
+        postgresTime =
+            Objects.requireNonNull(
+                    clockQuery.fetchOne(0, OffsetDateTime.class), "PostgreSQL clock returned no time")
+                .toInstant();
         remainingNanos = clockWaitDeadline - System.nanoTime();
         if (remainingNanos <= 0) {
           throw new AssertionError(

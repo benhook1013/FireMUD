@@ -27,6 +27,8 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.PlayerContext;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -139,6 +141,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
         assertThat(finalized.authTokenHash()).isEqualTo(hash(fixture.compactJwt));
         assertThat(finalized.authTokenIssuedAt()).isEqualTo(NOW_SECONDS);
         assertThat(finalized.authTokenExpiresAt()).isEqualTo(NOW_SECONDS + 240L);
+        assertThat(finalized.capacityExecutionDigest()).isEqualTo(executionDigest);
         assertThat(finalized.tokenGeneration()).isEqualTo("1");
         assertThat(finalized.issuanceFence()).isEqualTo(TOKEN_FENCE);
         assertThat(finalized.canonicalSessionDurationMillis()).isEqualTo(SESSION_DURATION_MILLIS);
@@ -365,11 +368,10 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
         .hasMessage("Original NEW bound credential is invalid");
   }
 
-  private static net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution
-      execution(Fixture fixture) {
+  private static OriginalNewCapacityExecution execution(Fixture fixture) {
     var request = fixture.capacityRequest;
     var reservation =
-        new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Result(
+        new TenantCapacityAdmission.Result(
             request.identity(),
             request.admissionAttemptId(),
             request.capacityRearmFence(),
@@ -377,16 +379,14 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
             UUID.fromString("99999999-9999-4999-8999-999999999999"),
             1,
             request.evidence().expiresAt(),
-            net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State.RESERVED,
+            TenantCapacityAdmission.State.RESERVED,
             request.evidence().snapshotIdentity(),
             request.evidence().evaluationIdentity());
-    return new net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution(
+    return new OriginalNewCapacityExecution(
         request,
         reservation,
         fixture.candidate.bindingDecisionId(),
-        "sha256:"
-            + net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution.sha256(
-                fixture.candidate.canonicalBytes()),
+        "sha256:" + OriginalNewCapacityExecution.sha256(fixture.candidate.canonicalBytes()),
         "controlled-owner",
         1);
   }
