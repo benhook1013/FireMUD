@@ -22,29 +22,29 @@ import sys
 import tempfile
 from pathlib import Path
 
-workflow_path = Path(sys.argv[1])
-source = workflow_path.read_text()
-group = re.search(r"^  group: (runtime-images-.*)$", source, re.MULTILINE).group(1)
-workflow_concurrency = re.search(r"^concurrency:\n((?:^  .+\n)+)", source, re.MULTILINE).group(1)
-assert re.search(r"^  queue: max$", workflow_concurrency, re.MULTILINE)
-cancel = re.search(r"^  cancel-in-progress: (.*)$", workflow_concurrency, re.MULTILINE).group(1)
-assert cancel == "false"
-promotion = re.search(r"^  publish-runtime-images:\n((?:^    .*\n|^\n)+)", source, re.MULTILINE).group(1)
-assert re.search(
-    r"^    concurrency:\n"
-    r"(?:      # [^\n]*\n)*"
-    r"      group: runtime-image-promotion-protected-branches\n"
-    r"      cancel-in-progress: false\n"
-    r"      queue: max$", promotion, re.MULTILINE
-)
-assert re.search(r'if \[\[ "\$fixed" != true \]\]; then\n\s+assert_current_branch_head\n\s+fi\n\s+docker buildx imagetools create', promotion)
-assert re.search(r'if \[\[ "\$existing_digest" != "\$source_digest" \]\]; then\n\s+assert_current_branch_head\n\s+docker buildx imagetools create', promotion)
-
-# Exercise each complete parsed job guard rather than matching one branch clause.
 import yaml
 
-jobs = yaml.load(source, Loader=yaml.BaseLoader)["jobs"]
+workflow_path = Path(sys.argv[1])
+source = workflow_path.read_text()
+workflow = yaml.load(source, Loader=yaml.BaseLoader)
+jobs = workflow["jobs"]
+concurrency = workflow["concurrency"]
+group = concurrency["group"]
+assert group.startswith("runtime-images-")
+assert concurrency["cancel-in-progress"] == "false"
+assert concurrency["queue"] == "max"
+promotion = jobs["publish-runtime-images"]
+assert promotion["concurrency"] == {
+    "group": "runtime-image-promotion-protected-branches",
+    "cancel-in-progress": "false",
+    "queue": "max",
+}
+promotion_script, = (step["run"] for step in promotion["steps"]
+                     if step["name"] == "Promote smoke-tested service digests")
+assert re.search(r'if \[\[ "\$fixed" != true \]\]; then\n\s+assert_current_branch_head\n\s+fi\n\s+docker buildx imagetools create', promotion_script)
+assert re.search(r'if \[\[ "\$existing_digest" != "\$source_digest" \]\]; then\n\s+assert_current_branch_head\n\s+docker buildx imagetools create', promotion_script)
 
+# Exercise each complete parsed job guard rather than matching one branch clause.
 class Context:
     def __init__(self, value=None):
         self.value = value
@@ -171,21 +171,6 @@ for job_id, definition in jobs.items():
     needs = [needs] if isinstance(needs, str) else needs
     for expression in re.findall(r"needs\.([A-Za-z0-9_-]+)\.", json.dumps(definition)):
         assert expression in needs, (job_id, expression, needs)
-    digest_uses = []
-
-    def find_digest_uses(value, path=()):
-        if isinstance(value, dict):
-            for key, nested in value.items():
-                find_digest_uses(nested, (*path, key))
-        elif isinstance(value, list):
-            for index, nested in enumerate(value):
-                find_digest_uses(nested, (*path, index))
-        elif isinstance(value, str) and "needs.pin-protected-runtime-digests.outputs.runtime_digests" in value:
-            digest_uses.append((path, value))
-
-    find_digest_uses(definition)
-    if digest_uses:
-        assert "pin-protected-runtime-digests" in needs, (job_id, digest_uses)
 for job in ("select-protected-runtime-digests", "pin-protected-runtime-digests", "publish-runtime-images"):
     steps = jobs[job]["steps"]
     checkout = next(index for index, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout@"))
@@ -461,13 +446,8 @@ validation_path = Path(sys.argv[3])
 publisher_path = Path(sys.argv[4])
 runtime_path = Path(sys.argv[5])
 workflow = workflow_path.read_text(encoding="utf-8")
-download = workflow.index("- name: Download successful PR image artifacts")
-validate = workflow.index("- name: Validate exact PR source and artifact before registry login")
-login = workflow.index("- name: Login to GHCR")
-publish = workflow.index("- name: Publish fixed PR image tags")
-if not download < validate < login < publish:
-    raise SystemExit("source/artifact validation must precede registry login and publication")
-publisher_job = yaml.load(workflow, Loader=yaml.BaseLoader)["jobs"]["publish"]
+publisher_jobs = yaml.load(workflow, Loader=yaml.BaseLoader)["jobs"]
+publisher_job = publisher_jobs["publish"]
 assert publisher_job["concurrency"] == {
     "group": "publish-pr-merge-images-${{ needs.source.outputs.title }}",
     "cancel-in-progress": "false",
@@ -475,6 +455,13 @@ assert publisher_job["concurrency"] == {
 }
 publisher_steps = publisher_job["steps"]
 step_names = [step["name"] for step in publisher_steps]
+download, validate, login, publish = map(step_names.index, (
+    "Download successful PR image artifacts",
+    "Validate exact PR source and artifact before registry login",
+    "Login to GHCR",
+    "Publish fixed PR image tags",
+))
+assert download < validate < login < publish, "source/artifact validation must precede registry login and publication"
 download_step, = (step for step in publisher_steps if step["name"] == "Download successful PR image artifacts")
 assert download_step["id"] == "download-runtime-source" and "continue-on-error" not in download_step
 expiry_step, = (step for step in publisher_steps if step.get("id") == "recheck-download-expiry")
@@ -494,7 +481,7 @@ assert expiry_marker["name"] == (
 assert expiry_marker["run"] == "exit 1"
 assert publisher_steps.index(download_step) < publisher_steps.index(expiry_step) < publisher_steps.index(expiry_marker)
 assert publisher_steps.index(expiry_marker) < step_names.index("Validate exact PR source and artifact before registry login")
-source_job = yaml.load(workflow, Loader=yaml.BaseLoader)["jobs"]["source"]
+source_job = publisher_jobs["source"]
 source_step, = (step for step in source_job["steps"] if step.get("id") == "resolve")
 assert expiry_step["with"]["script"] == source_step["with"]["script"]
 assert expiry_step["env"] == {
@@ -515,16 +502,10 @@ assert step_names[fence - 1:fence + 2:2] == ["Load fixed-tag images", "Login to 
 validation_path.with_name("attempt-fence.sh").write_text(publisher_steps[fence]["run"])
 if "github.event.workflow_run.head_repository.full_name == github.repository" not in workflow:
     raise SystemExit("publisher must reject fork-owned source runs")
-validation_section = workflow[validate:login]
-match = re.search(r"(?ms)^          python3 - <<'PY'\n(?P<script>.*?)^          PY$", validation_section)
+match = re.search(r"(?ms)^python3 - <<'PY'\n(?P<script>.*?)^PY$", publisher_steps[validate]["run"])
 if match is None:
     raise SystemExit("publisher validation script was not found")
-script = match.group("script")
-validation_path.write_text(
-    "\n".join(line[10:] if line.startswith("          ") else line for line in script.splitlines()) + "\n",
-    encoding="utf-8",
-)
-publish = step_names.index("Publish fixed PR image tags")
+validation_path.write_text(match.group("script"), encoding="utf-8")
 receipt = step_names.index("Record exact fixed-tag publication receipt")
 retain = step_names.index("Retain exact fixed-tag publication receipt")
 assert publish < receipt < retain
@@ -535,20 +516,13 @@ assert receipt_artifact["path"].endswith("exact-pr-runtime-publication.json")
 assert receipt_artifact["if-no-files-found"] == "error"
 publisher_path.write_text(publisher_steps[publish]["run"], encoding="utf-8")
 validation_path.with_name("publication-receipt.sh").write_text(publisher_steps[receipt]["run"], encoding="utf-8")
-def javascript_step(text, name):
-    section = text.split("      - name: " + name + "\n", 1)[1]
-    section = re.split(r"(?m)^          script:(?: &[-a-z]+)? \|\n", section, maxsplit=1)[1]
-    lines = []
-    for line in section.splitlines():
-        if line and not line.startswith("            "):
-            break
-        lines.append(line[12:] if line.startswith("            ") else line)
-    return "\n".join(lines)
-
-Path(sys.argv[6]).write_text(javascript_step(workflow, "Resolve successful exact source run"))
+Path(sys.argv[6]).write_text(source_step["with"]["script"], encoding="utf-8")
 runtime_workflow = runtime_workflow_path.read_text(encoding="utf-8")
-Path(sys.argv[7]).write_text(javascript_step(runtime_workflow, "Dispatch exact runtime publication source"))
 runtime_definition = yaml.load(runtime_workflow, Loader=yaml.BaseLoader)
+handoff_steps = runtime_definition["jobs"]["dispatch-pr-runtime-publication"]["steps"]
+dispatch_script, = (step["with"]["script"] for step in handoff_steps
+                    if step["name"] == "Dispatch exact runtime publication source")
+Path(sys.argv[7]).write_text(dispatch_script, encoding="utf-8")
 producer_steps = {step["name"]: step for step in runtime_definition["jobs"]["pr-local-smoke"]["steps"]}
 export_script = producer_steps["Export fixed-tag preview image artifact"]["run"]
 assert 'SOURCE_RUN_ID="${{ github.run_id }}"' in export_script
@@ -579,13 +553,9 @@ for job in ["pr-local-smoke", "pr-controller-smoke"]:
         raise SystemExit("PR source jobs must remain read-only")
     if not re.search(r"(?m)^    cache-mode: read$", section) or "cache-to:" in section:
         raise SystemExit("PR source jobs must use provider-enforced read-only caches without exports")
-runtime_start = runtime_workflow.index("- name: Promote smoke-tested service digests")
-runtime_run = runtime_workflow.index("        run: |\n", runtime_start) + len("        run: |\n")
-runtime_script = runtime_workflow[runtime_run:]
-runtime_path.write_text(
-    "\n".join(line[10:] if line.startswith("          ") else line for line in runtime_script.splitlines()) + "\n",
-    encoding="utf-8",
-)
+runtime_script, = (step["run"] for step in runtime_definition["jobs"]["publish-runtime-images"]["steps"]
+                   if step["name"] == "Promote smoke-tested service digests")
+runtime_path.write_text(runtime_script, encoding="utf-8")
 PY
 
 node - "$resolver_script" "$dispatch_script" "$RUNTIME_WORKFLOW" "$WORKFLOW" "$fixture_dir/download-inputs.json" "$smoke_scope_script" "$refresh_selector_script" <<'JS'
@@ -1501,17 +1471,10 @@ run_validation() {
   python3 "$validation_script"
 }
 
-set_source_run_path() {
-  python3 - "$fixture_dir/source-run.json" "$1" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["path"] = sys.argv[2]
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
+update_fixture() {
+  local path="$fixture_dir/$1" filter="$2"
+  shift 2
+  jq "$@" "$filter" "$path" > "$path.next" && mv "$path.next" "$path"
 }
 
 run_validation
@@ -1523,7 +1486,7 @@ for valid_ref in \
   "refs/heads/feature/@/test" \
   "refs/heads/feature./test" \
   "$head_sha"; do
-  set_source_run_path ".github/workflows/runtime-images.yml@$valid_ref"
+  update_fixture source-run.json '.path = $path' --arg path ".github/workflows/runtime-images.yml@$valid_ref"
   run_validation || {
     echo "publisher rejected valid workflow path ref suffix: $valid_ref" >&2
     exit 1
@@ -1539,40 +1502,25 @@ for invalid_path in \
   '.github/workflows/runtime-images.yml@refs/heads/feature[/test' \
   '.github/workflows/runtime-images.yml@.hidden' \
   '.github/workflows/runtime-images.yml@feature/.lock'; do
-  set_source_run_path "$invalid_path"
+  update_fixture source-run.json '.path = $path' --arg path "$invalid_path"
   if run_validation >/dev/null 2>"$fixture_dir/path-error"; then
     echo "publisher accepted unrelated or malformed workflow path: $invalid_path" >&2
     exit 1
   fi
   grep -Fq 'source workflow API path is not the trusted runtime-images workflow' "$fixture_dir/path-error"
 done
-set_source_run_path '.github/workflows/runtime-images.yml'
+update_fixture source-run.json '.path = ".github/workflows/runtime-images.yml"'
 run_validation
 # Both API name representations are valid; display_title remains the exact identity.
-python3 - "$fixture_dir/source-run.json" "$source_title" <<'PY'
-import json
-import sys
-from pathlib import Path
-p = Path(sys.argv[1]); data = json.loads(p.read_text()); data["name"] = sys.argv[2]; p.write_text(json.dumps(data))
-PY
+update_fixture source-run.json '.name = $title' --arg title "$source_title"
 run_validation
 for mutation in name display_title; do
-  python3 - "$fixture_dir/source-run.json" "$mutation" <<'PY'
-import json
-import sys
-from pathlib import Path
-p = Path(sys.argv[1]); data = json.loads(p.read_text()); data[sys.argv[2]] = "forged"; p.write_text(json.dumps(data))
-PY
+  update_fixture source-run.json '.[$field] = "forged"' --arg field "$mutation"
   if run_validation; then
     echo "publisher accepted forged source $mutation" >&2
     exit 1
   fi
-  python3 - "$fixture_dir/source-run.json" "$source_title" <<'PY'
-import json
-import sys
-from pathlib import Path
-p = Path(sys.argv[1]); data = json.loads(p.read_text()); data["name"] = "Build Runtime Images"; data["display_title"] = sys.argv[2]; p.write_text(json.dumps(data))
-PY
+  update_fixture source-run.json '.name = "Build Runtime Images" | .display_title = $title' --arg title "$source_title"
 done
 run_validation
 grep -Fxq "IMAGE_TAG=pr-merge-$merge_sha" "$fixture_dir/github-env"
@@ -1697,67 +1645,19 @@ fi
 test "$(<"$sequence_dir/count")" -eq 3
 unset PULL_REQUEST_SEQUENCE_DIR
 
-python3 - "$fixture_dir/pull-request.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["base"]["ref"] = "feature/stack"
-payload["labels"] = [{"name": "preview:priority"}]
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
+update_fixture pull-request.json '.base.ref = "feature/stack" | .labels = [{"name": "preview:priority"}]'
 run_validation
-python3 - "$fixture_dir/pull-request.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["labels"] = []
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
+update_fixture pull-request.json '.labels = []'
 if run_validation; then
   echo "publisher accepted an unlabelled stacked pull request" >&2
   exit 1
 fi
 
-python3 - "$fixture_dir/pull-request.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["labels"] = [{"name": "preview:priority"}]
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
-
 default_branch_sha='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
-python3 - "$fixture_dir/pull-request.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["base"]["ref"] = "develop"
-payload["labels"] = [{"name": "preview:priority"}]
-payload["base"]["sha"] = "d" * 40
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
-python3 - "$fixture_dir/source-run.json" "$default_branch_sha" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload.update({"event": "repository_dispatch", "head_sha": sys.argv[2], "head_branch": "develop"})
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
+update_fixture pull-request.json \
+  '.base.ref = "develop" | .labels = [{"name": "preview:priority"}] | .base.sha = ("d" * 40)'
+update_fixture source-run.json \
+  '.event = "repository_dispatch" | .head_sha = $head | .head_branch = "develop"' --arg head "$default_branch_sha"
 run_validation repository_dispatch develop "$default_branch_sha"
 grep -Fxq "IMAGE_TAG=pr-merge-$merge_sha" "$fixture_dir/github-env"
 if [[ -e "$fixture_dir/registry-marker" ]]; then
@@ -1765,66 +1665,19 @@ if [[ -e "$fixture_dir/registry-marker" ]]; then
   exit 1
 fi
 
-python3 - "$fixture_dir/source-run.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["event"] = "workflow_dispatch"
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
+update_fixture source-run.json '.event = "workflow_dispatch"'
 if run_validation repository_dispatch develop "$default_branch_sha"; then
   echo "typed refresh validation accepted a source run with the wrong API event" >&2
   exit 1
 fi
 
-python3 - "$fixture_dir/source-run.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload.update({"event": "pull_request", "head_sha": "a" * 40, "head_branch": "feature/ci"})
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
-python3 - "$fixture_dir/pull-request.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["base"]["sha"] = "b" * 40
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
-
-python3 - "$fixture_dir/pull-request.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["merge_commit_sha"] = "d" * 40
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
+update_fixture source-run.json '.event = "pull_request" | .head_sha = $head | .head_branch = "feature/ci"' --arg head "$head_sha"
+update_fixture pull-request.json '.base.sha = $base | .merge_commit_sha = ("d" * 40)' --arg base "$base_sha"
 if run_validation; then
   echo "stale PR merge was accepted" >&2
   exit 1
 fi
-python3 - "$fixture_dir/pull-request.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-payload["merge_commit_sha"] = "c" * 40
-path.write_text(json.dumps(payload), encoding="utf-8")
-PY
+update_fixture pull-request.json '.merge_commit_sha = $merge' --arg merge "$merge_sha"
 
 python3 - "$artifact_dir/pr-runtime-provenance.json" <<'PY'
 import json

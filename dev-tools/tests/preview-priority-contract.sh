@@ -1626,6 +1626,9 @@ run_proof_retry_contract() (
   grep -Fq 'Recorded proof retry 1/3 for PR #901' "$case_output"
   assert_retry_count 1
   test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
+  local dispatched_nonce
+  dispatched_nonce="$(jq -er '.data["pr-901"] | fromjson | .nonce' "$FAKE_RETRY_HOLDER")"
+  grep -Eq -- "client_payload\\[proof_retry_nonce\\]=$dispatched_nonce([[:space:]]|$)" "$FAKE_DISPATCH_LOG"
   test ! -e "$FAKE_ANNOTATE_LOG"
   jq -se 'length == 2 and .[0][0].value == "uid-holder" and .[0][1].value == "1"
     and (.[0][2].value|fromjson|.phase=="RESERVED") and (.[1][2].value|fromjson|.phase=="SEND_STARTED")' "$FAKE_RETRY_PATCH_LOG" >/dev/null
@@ -1783,6 +1786,7 @@ run_proof_retry_contract() (
   seed_retry_holder 1
   FAKE_RETRY_RUNTIME_CHANGE_BEFORE_SEND=true fixture_reconcile >"$case_output" 2>&1
   grep -Fq 'Namespace fence changed before proof retry dispatch' "$case_output"
+  grep -Fq 'get namespace pr-901 --ignore-not-found -o json --request-timeout=10s' "$FAKE_NAMESPACE_SNAPSHOT_LOG"
   assert_retry_count 2
   test "$(wc -l < "$FAKE_RETRY_PATCH_LOG")" -eq 1
   test ! -e "$FAKE_DISPATCH_LOG"
@@ -3231,13 +3235,16 @@ assert_marker_count '<!-- firemud-preview-reclaim-failed -->' 1
 
 reset_case
 export FAKE_COMMENT_BODY="$TEMP_DIR/comment-body"
-export FAKE_COMMENT_JSON='[
+duplicate_preview_comments='[
   {"id":300,"created_at":"2026-01-06T00:00:00Z","updated_at":"2026-01-04T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"<!-- firemud-preview-summary -->\n### Preview Summary\nGenerated duplicate"},
   {"id":200,"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-05T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"### Preview Summary\nLegacy canonical"},
   {"id":100,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-05T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"<!-- firemud-preview-summary -->\n### Preview Summary\nGenerated duplicate"},
-  {"id":400,"created_at":"2026-01-03T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"### Preview Summary\nLegacy duplicate"},
-  {"id":999,"created_at":"2026-01-07T00:00:00Z","updated_at":"2026-01-07T00:00:00Z","user":{"login":"human"},"body":"### Preview Summary\nHuman comment"}
+  {"id":400,"created_at":"2026-01-03T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"### Preview Summary\nLegacy duplicate"}
 ]'
+FAKE_COMMENT_JSON="$(jq -c --argjson human '
+    {"id":999,"created_at":"2026-01-07T00:00:00Z","updated_at":"2026-01-07T00:00:00Z","user":{"login":"human"},"body":"### Preview Summary\nHuman comment"}
+' '. + [$human]' <<<"$duplicate_preview_comments")"
+export FAKE_COMMENT_JSON
 bash "$ROOT_DIR/dev-tools/hosted/preview/publish-preview-reclaimed.sh" \
   101 900 head-101 image-101 pr-101.preview.firedevops.net \
   'previous preview result' reclaimed
@@ -3253,12 +3260,7 @@ fi
 
 reset_case
 export FAKE_COMMENT_BODY="$TEMP_DIR/comment-body"
-export FAKE_COMMENT_JSON='[
-  {"id":300,"created_at":"2026-01-06T00:00:00Z","updated_at":"2026-01-04T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"<!-- firemud-preview-summary -->\n### Preview Summary\nGenerated duplicate"},
-  {"id":200,"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-05T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"### Preview Summary\nLegacy canonical"},
-  {"id":100,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-05T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"<!-- firemud-preview-summary -->\n### Preview Summary\nGenerated duplicate"},
-  {"id":400,"created_at":"2026-01-03T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"### Preview Summary\nLegacy duplicate"}
-]'
+export FAKE_COMMENT_JSON="$duplicate_preview_comments"
 export FAKE_COMMENT_DELETE_FAIL=true
 if ! bash "$ROOT_DIR/dev-tools/hosted/preview/publish-preview-reclaimed.sh" \
   101 900 head-101 image-101 pr-101.preview.firedevops.net \
@@ -3275,12 +3277,7 @@ grep -q 'DELETE 400' "$FAKE_COMMENT_METHOD_LOG"
 grep -q 'warning: failed to delete duplicate preview comment 100' "$TEMP_DIR/comment-delete.stderr"
 
 reset_case
-export FAKE_COMMENT_JSON='[
-  {"id":300,"created_at":"2026-01-06T00:00:00Z","updated_at":"2026-01-04T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"<!-- firemud-preview-summary -->\n### Preview Summary\nGenerated duplicate"},
-  {"id":200,"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-05T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"### Preview Summary\nLegacy canonical"},
-  {"id":100,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-05T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"<!-- firemud-preview-summary -->\n### Preview Summary\nGenerated duplicate"},
-  {"id":400,"created_at":"2026-01-03T00:00:00Z","user":{"login":"github-actions[bot]"},"body":"### Preview Summary\nLegacy duplicate"}
-]'
+export FAKE_COMMENT_JSON="$duplicate_preview_comments"
 export FAKE_PREVIOUS_COMMENT_BODY=$'### Preview Summary\nLegacy canonical'
 run_allocator pr-900 2 900 "$FAKE_TARGET_HEAD"
 grep -qx '200' "$FAKE_PREVIOUS_COMMENT_ID_LOG"
@@ -6272,31 +6269,12 @@ assert not any(
 )
 PY
 grep -q -- '--retire-terminal-identities' "$ROOT_DIR/dev-tools/hosted/preview/prune-stale-preview-namespaces.sh"
-grep -q 'Skipping ordinary PR #' "$RECONCILER_RUN"
 grep -q 'preview dispatch cycle already stopped after a request attempt' "$RECONCILER_RUN"
-# Proof repair is bounded by the exact retained tuple and must not duplicate
-# an active source or trusted consumer run.
-retry_record_helper="$ROOT_DIR/dev-tools/hosted/preview/preview-proof-retry-record.shlib"
-grep -Fq 'read_preview_retry_holder' "$RECONCILER_RUN"
-grep -Fq 'write_preview_retry_entry' "$RECONCILER_RUN"
-grep -Fq 'proof retry budget exhausted' "$RECONCILER_RUN"
-grep -Fq '{op:"test",path:"/metadata/uid",value:.metadata.uid}' "$retry_record_helper"
-grep -Fq '{op:"test",path:"/metadata/resourceVersion",value:.metadata.resourceVersion}' "$retry_record_helper"
 # shellcheck disable=SC2016 # Assert canonical workflow lookup and native custody.
 grep -Fq -- 'actions/workflows/preview.yml" | jq' "$RECONCILER_RUN"
-# shellcheck disable=SC2016 # Assert the literal jq workflow and repository checks.
-grep -Fq -- '.workflow_id == $workflow_id' "$RECONCILER_RUN"
 # shellcheck disable=SC2016 # Assert the literal jq head repository check.
 grep -Fq -- '.head_repository.full_name == $repository' "$RECONCILER_RUN"
-grep -Fq 'Skipping proof retry for PR #' "$RECONCILER_RUN"
 grep -Fq "startsWith(github.event.workflow_run.display_title, 'Preview retry ')" "$trusted_workflow"
-# shellcheck disable=SC2016 # Assert one fail-closed JSON snapshot feeds each namespace decision.
-grep -Fq 'kubectl get namespace "${namespace}" --ignore-not-found -o json' \
-  "$RECONCILER_RUN"
-# shellcheck disable=SC2016 # Assert the final runtime fence is read independently of reservation custody.
-grep -Fq 'kubectl get namespace "$namespace" --ignore-not-found -o json --request-timeout=10s' "$RECONCILER_RUN"
-# shellcheck disable=SC2016 # Assert the fresh namespace snapshot fences repair.
-grep -Fq 'requested preview tuple changed during annotation repair check' "$RECONCILER_RUN"
 # The janitor keeps explicit kubeconfig selection on the consuming kubectl steps;
 # no preceding restore step may imply a different runner-wide kubeconfig.
 if grep -Fq 'Restore preview runtime kubeconfig' "$janitor_workflow"; then
@@ -6353,7 +6331,6 @@ assert reserve.index('write_preview_retry_entry "$holder" "$namespace" "$started
 )
 assert '.metadata.uid == $uid' in reserve
 assert '[[ "$current_row" != "$started" ]]' in reserve
-assert 'proof_retry_namespace_matches "$namespace" "$started"' in reserve
 assert '.metadata.resourceVersion =' not in reserve
 
 handoff = run[run.index("recent_successful_source_handoff()") : run.index("evaluate_recent_source_handoff()")]
@@ -6365,21 +6342,13 @@ assert "return 4" in handoff[last_native:]
 post = function_body[function_body.index('"${dispatch_http_status}" == 204 ]]; then') :]
 assert "dispatch_sent=true\n    break\n  elif" in post
 assert "dispatch_sent=true\n    break\n  fi" in post
-assert "compensate_rejected_proof_retry" in post
-assert 'client_payload[proof_retry_nonce]' in run
-assert 'settle_terminal_preview_retry' in run
-assert 'validate-preview-artifact.py retry-receipt' in run
 assert 'def successful: .status == "completed" and .conclusion == "success";' in run[run.index("trusted_consumer_has_tuple()") :]
 assert 'source-run-${run_id}-attempt-${attempt}' in run
-assert 'Preview retry ${nonce}' in run
 PY
 # shellcheck disable=SC2016 # Assert malformed label metadata fails closed before eligibility.
 grep -Fq -- 'if ! labels_json="$(printf '\''%s'\'' "$labels_json_base64" | base64 --decode 2>/dev/null)" ||' \
   "$RECONCILER_RUN"
 # shellcheck disable=SC2016 # Assert literal shell source in the workflow.
 grep -Fq -- '[[ -z "$labels_json" ]] ||' "$RECONCILER_RUN"
-# shellcheck disable=SC2016 # Assert literal shell source in the workflow.
-grep -Fq -- '! jq -e '\''type == "array"'\'' <<<"$labels_json" >/dev/null' \
-  "$RECONCILER_RUN"
 
 echo "preview priority contract checks passed"

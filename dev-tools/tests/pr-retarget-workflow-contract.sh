@@ -1519,94 +1519,55 @@ require_contains "$image_wait_path" 'publisher_timeout_seconds="${HOSTED_IMAGE_P
 
 contract_fixture_dir="$(mktemp -d)"
 trap 'rm -rf "$contract_fixture_dir"' EXIT
-cat >"$contract_fixture_dir/publisher-checkout-other-job.yml" <<'EOF'
-jobs:
-  publish:
-    steps:
-      - uses: actions/checkout@fixture
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-  other:
-    steps:
-      - uses: actions/checkout@fixture
-EOF
-if (assert_publish_checkout_configuration \
-  "$contract_fixture_dir/publisher-checkout-other-job.yml" \
-  ) 2>"$contract_fixture_dir/publisher-checkout-other-job.error"; then
-  echo "assert_publish_checkout_configuration must reject checkout steps in another job" >&2
-  exit 1
-fi
-require_contains "$contract_fixture_dir/publisher-checkout-other-job.error" \
-  'workflow must contain exactly one actions/checkout step'
-cat >"$contract_fixture_dir/publisher-checkout-only-other-job.yml" <<'EOF'
-jobs:
-  other:
-    steps:
-      - uses: actions/checkout@fixture
-EOF
-if (assert_publish_checkout_configuration \
-  "$contract_fixture_dir/publisher-checkout-only-other-job.yml" \
-  ) 2>"$contract_fixture_dir/publisher-checkout-only-other-job.error"; then
-  echo "assert_publish_checkout_configuration must require the checkout in the publish job" >&2
-  exit 1
-fi
-require_contains "$contract_fixture_dir/publisher-checkout-only-other-job.error" \
-  'the workflow checkout must belong to the publish job'
-cat >"$contract_fixture_dir/publisher-checkout-wrong-ref.yml" <<'EOF'
-jobs:
-  publish:
-    steps:
-      - uses: actions/checkout@fixture
-        with:
-          ref: refs/heads/main
-          persist-credentials: false
-EOF
-if (assert_publish_checkout_configuration \
-  "$contract_fixture_dir/publisher-checkout-wrong-ref.yml" \
-  ) 2>"$contract_fixture_dir/publisher-checkout-wrong-ref.error"; then
-  echo "assert_publish_checkout_configuration must reject a non-default checkout ref" >&2
-  exit 1
-fi
-require_contains "$contract_fixture_dir/publisher-checkout-wrong-ref.error" \
-  'publish checkout must use the repository default branch'
-cat >"$contract_fixture_dir/publisher-checkout-string-persist-credentials.yml" <<'EOF'
-jobs:
-  publish:
-    steps:
-      - uses: actions/checkout@fixture
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: 'false'
-EOF
-if (assert_publish_checkout_configuration \
-  "$contract_fixture_dir/publisher-checkout-string-persist-credentials.yml" \
-  ) 2>"$contract_fixture_dir/publisher-checkout-string-persist-credentials.error"; then
-  echo "assert_publish_checkout_configuration must reject string false persisted credentials" >&2
-  exit 1
-fi
-require_contains "$contract_fixture_dir/publisher-checkout-string-persist-credentials.error" \
-  'publish checkout must disable persisted credentials with boolean false'
-for unexpected_key in repository submodules fetch-depth; do
-  cat >"$contract_fixture_dir/publisher-checkout-$unexpected_key.yml" <<EOF
-jobs:
-  publish:
-    steps:
-      - uses: actions/checkout@fixture
-        with:
-          ref: \${{ github.event.repository.default_branch }}
-          persist-credentials: false
-          $unexpected_key: fixture
-EOF
-  if (assert_publish_checkout_configuration \
-    "$contract_fixture_dir/publisher-checkout-$unexpected_key.yml" \
-    ) 2>"$contract_fixture_dir/publisher-checkout-$unexpected_key.error"; then
-    echo "assert_publish_checkout_configuration must reject $unexpected_key" >&2
+
+run_pr_waiter() {
+  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
+    timeout "$1" bash "$image_wait_path" \
+      cccccccccccccccccccccccccccccccccccccccc \
+      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+      aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+}
+python3 - "$contract_fixture_dir" <<'PY_CHECKOUT'
+from pathlib import Path
+import sys
+import yaml
+
+root = Path(sys.argv[1])
+checkout = {"uses": "actions/checkout@fixture"}
+default_options = {"ref": "${{ github.event.repository.default_branch }}", "persist-credentials": False}
+
+def job(**changes):
+    return {"steps": [{**checkout, "with": {**default_options, **changes}}]}
+
+other = {"steps": [checkout]}
+fixtures = {
+    "other-job": {"publish": job(), "other": other},
+    "only-other-job": {"other": other},
+    "wrong-ref": {"publish": job(ref="refs/heads/main")},
+    "string-credentials": {"publish": job(**{"persist-credentials": "false"})},
+}
+for key in ("repository", "submodules", "fetch-depth"):
+    fixtures[key] = {"publish": job(**{key: "fixture"})}
+for name, jobs in fixtures.items():
+    (root / f"publisher-checkout-{name}.yml").write_text(yaml.safe_dump({"jobs": jobs}))
+PY_CHECKOUT
+while IFS='|' read -r fixture expected; do
+  error_path="$contract_fixture_dir/publisher-checkout-$fixture.error"
+  if (assert_publish_checkout_configuration "$contract_fixture_dir/publisher-checkout-$fixture.yml") \
+    2>"$error_path"; then
+    printf 'Publisher checkout accepted invalid setup %s\n' "$fixture" >&2
     exit 1
   fi
-  require_contains "$contract_fixture_dir/publisher-checkout-$unexpected_key.error" \
-    'publish checkout must define exactly ref and persist-credentials'
-done
+  require_contains "$error_path" "$expected"
+done <<'CHECKOUT_EXPECTED'
+other-job|workflow must contain exactly one actions/checkout step
+only-other-job|the workflow checkout must belong to the publish job
+wrong-ref|publish checkout must use the repository default branch
+string-credentials|publish checkout must disable persisted credentials with boolean false
+repository|publish checkout must define exactly ref and persist-credentials
+submodules|publish checkout must define exactly ref and persist-credentials
+fetch-depth|publish checkout must define exactly ref and persist-credentials
+CHECKOUT_EXPECTED
 # Give the positive waiter fixtures historic server-authored receipts. A
 # receipt belongs to the fixture's original producing run, not whichever run
 # the waiter happens to ask about.
@@ -1944,9 +1905,7 @@ GH_TOKEN=contract-token \
 GITHUB_REPOSITORY=example/FireMUD \
 HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 \
 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" \
-  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+run_pr_waiter 20s \
   >"$contract_fixture_dir/output"
 require_contains "$contract_fixture_dir/output" 'Matching runtime-images workflow 101 succeeded'
 require_contains "$contract_fixture_dir/output" 'Trusted PR image publisher 201 succeeded'
@@ -1958,9 +1917,7 @@ GH_TOKEN=contract-token \
 GITHUB_REPOSITORY=example/FireMUD \
 HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 \
 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" \
-  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+run_pr_waiter 20s \
   >"$contract_fixture_dir/retry-output" \
   2>"$contract_fixture_dir/retry-error"
 require_contains "$contract_fixture_dir/retry-error" \
@@ -2233,10 +2190,8 @@ for event in typed native; do
       CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB="$conclusion" \
       CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/$source_inventory.json" \
       CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$publisher_inventory.json" \
-      PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
       HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-      timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+      run_pr_waiter 20s \
         >"$contract_fixture_dir/duplicate-$event-$conclusion.output" 2>"$contract_fixture_dir/duplicate-$event-$conclusion.error"; then
       [[ "$conclusion" == "success" ]] || { echo "Skipped publication step bypassed duplicate wait" >&2; exit 1; }
       require_contains "$contract_fixture_dir/duplicate-$event-$conclusion.output" 'Trusted PR image publisher 202 succeeded'
@@ -2252,10 +2207,8 @@ for job_fixture in success-absent success-null; do
     CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB="$job_fixture" \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 20s \
       >"$contract_fixture_dir/job-run-attempt-$job_fixture.output" 2>"$contract_fixture_dir/job-run-attempt-$job_fixture.error"; then
     [[ "$job_fixture" == "success-absent" ]] || { echo "Present null run_attempt must be rejected" >&2; exit 1; }
     require_contains "$contract_fixture_dir/job-run-attempt-$job_fixture.output" 'Trusted PR image publisher 202 succeeded'
@@ -2270,10 +2223,8 @@ if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=
   CONTRACT_PUBLISHER_LOOKUP_LOG="$contract_fixture_dir/publisher-candidate-lookups" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-multiple-publishers.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 20s \
     >"$contract_fixture_dir/multiple-publishers.output" 2>"$contract_fixture_dir/multiple-publishers.error"; then
   require_contains "$contract_fixture_dir/multiple-publishers.output" 'Trusted PR image publisher 202 succeeded'
 else
@@ -2290,10 +2241,8 @@ if BASH_ENV='' CONTRACT_DUPLICATE_EVENT=typed CONTRACT_STALL_NEWER_PUBLISHER=tru
   CONTRACT_PUBLISHER_LOOKUP_LOG="$contract_fixture_dir/stalled-publisher-lookups" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-multiple-publishers.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 40s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 40s \
     >"$contract_fixture_dir/stalled-publisher.output" 2>"$contract_fixture_dir/stalled-publisher.error"; then
   require_contains "$contract_fixture_dir/stalled-publisher.output" 'Trusted PR image publisher 202 succeeded'
 else
@@ -2311,10 +2260,8 @@ for variant in terminal multi terminal-no-proof; do
     CONTRACT_UNREADABLE_ALTERNATE_MARKER="$contract_fixture_dir/competing-$variant.alternate-read" \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-$variant.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=6 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 20s \
       >"$contract_fixture_dir/competing-$variant.output" 2>"$contract_fixture_dir/competing-$variant.error"; then
     [[ "$variant" != "terminal-no-proof" ]]
     require_contains "$contract_fixture_dir/competing-$variant.output" 'Trusted PR image publisher 202 succeeded'
@@ -2339,10 +2286,8 @@ BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
   CONTRACT_LATE_PUBLISHER_MARKER="$contract_fixture_dir/late-publisher.lookup" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-late-publisher.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 20s \
     >"$contract_fixture_dir/late-publisher.output"
 require_contains "$contract_fixture_dir/late-publisher.output" 'Matching runtime-images workflow 104 succeeded'
 require_contains "$contract_fixture_dir/late-publisher.output" 'Trusted PR image publisher 202 succeeded'
@@ -2352,10 +2297,8 @@ BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
   CONTRACT_STALLED_LOOKUP_MARKER="$contract_fixture_dir/direct-before-alternate.lookup" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-success-sources.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/direct-and-alt-publishers.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 20s \
     >"$contract_fixture_dir/direct-before-alternate.output"
 require_contains "$contract_fixture_dir/direct-before-alternate.output" 'Trusted PR image publisher 201 succeeded'
 [[ ! -e "$contract_fixture_dir/direct-before-alternate.lookup" ]] || {
@@ -2378,10 +2321,8 @@ for direct_variant in native typed typed-native; do
     CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/$source_inventory.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/direct-publisher-only-$direct_variant.json" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 20s \
       >"$contract_fixture_dir/direct-skipped-$direct_variant.output" \
       2>"$contract_fixture_dir/direct-skipped-$direct_variant.error"; then
     echo "A successful direct $direct_variant publisher workflow with a skipped image step must not be accepted" >&2
@@ -2414,10 +2355,8 @@ for publisher_fixture in direct-publisher-only-typed-native typed-failed-after-n
     CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_DIRECT_JOB=success \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$publisher_fixture.json" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 20s \
       >"$contract_fixture_dir/typed-native-direct.output" 2>"$contract_fixture_dir/typed-native-direct.error" || {
         cat "$contract_fixture_dir/typed-native-direct.output" "$contract_fixture_dir/typed-native-direct.error" >&2
         exit 1
@@ -2437,10 +2376,8 @@ for expired_receipts in none 201 all; do
     CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_DIRECT_JOB=success \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/typed-native-and-explicit-success.json" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 30s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 30s \
       >"$contract_fixture_dir/dual-publishers.output" 2>"$contract_fixture_dir/dual-publishers.error" || wait_status=$?
   case "$expired_receipts" in
     none) expected_publisher=201 ;;
@@ -2470,11 +2407,9 @@ for publisher_fixture in typed-active-before-failed-callback typed-failed-with-u
     CONTRACT_DUPLICATE_DIRECT_EVENT=typed CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$publisher_fixture.json" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS=3 \
     HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 20s \
       >"$contract_fixture_dir/$publisher_fixture.output" \
       2>"$contract_fixture_dir/$publisher_fixture.error" || wait_status=$?
   if [[ "$wait_status" != 1 ]] || grep -Eq 'completed with failure|No trusted PR image publisher appeared' \
@@ -2501,10 +2436,8 @@ BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typ
   CONTRACT_DIRECT_JOB_MARKER="$contract_fixture_dir/typed-native-old.jobs" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/direct-publisher-only-typed-native-old.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=6 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 25s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 25s \
     >"$contract_fixture_dir/typed-native-old.output" 2>"$contract_fixture_dir/typed-native-old.error" || wait_status=$?
 if [[ "$wait_status" != 1 || -e "$contract_fixture_dir/typed-native-old.jobs" ]]; then
   echo "A typed native publisher title without its source run ID must not be accepted" >&2
@@ -2525,11 +2458,9 @@ BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typ
   CONTRACT_REFRESH_SOURCE_STALL_SECONDS=1 \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/cached-alternate-sources.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS=5 \
   HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 10s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 10s \
     >"$contract_fixture_dir/cached-refresh.output" 2>"$contract_fixture_dir/cached-refresh.error" || {
       cat "$contract_fixture_dir/cached-refresh.output" "$contract_fixture_dir/cached-refresh.error" >&2
       exit 1
@@ -2551,11 +2482,9 @@ CONTRACT_DUPLICATE_EVENT=typed CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
   CONTRACT_SOURCE_READ_STATE="$contract_fixture_dir/source-read-state" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/cached-alternate-sources.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
   BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-  timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 20s \
     >"$contract_fixture_dir/publisher-rerun.output" 2>"$contract_fixture_dir/publisher-rerun.error" || publisher_rerun_status=$?
 [[ "$publisher_rerun_status" == 1 ]] || {
   echo "Expected the runtime waiter to exit 1 after rejecting the superseded attempt, got $publisher_rerun_status" >&2
@@ -2581,10 +2510,8 @@ BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typ
   CONTRACT_REFRESH_SOURCE_PAYLOAD="$contract_fixture_dir/refresh-alternates-completed.json" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/refresh-alternates-initial.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 20s \
     >"$contract_fixture_dir/refreshed-alternate.output" 2>"$contract_fixture_dir/refreshed-alternate.error" || {
       cat "$contract_fixture_dir/refreshed-alternate.output" "$contract_fixture_dir/refreshed-alternate.error" >&2
       exit 1
@@ -2598,10 +2525,8 @@ BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
   CONTRACT_STALLED_LOOKUP_MARKER="$contract_fixture_dir/stalled-publisher.lookup" \
   CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
   CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=4 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  timeout 9s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  run_pr_waiter 9s \
     >"$contract_fixture_dir/stalled-publisher.output" 2>"$contract_fixture_dir/stalled-publisher.error" || stalled_status=$?
 if [[ ! -f "$contract_fixture_dir/stalled-publisher.lookup" || "$stalled_status" != "1" ]]; then
   echo "Expected a real blocked publisher lookup and waiter exit 1, got $stalled_status" >&2
@@ -2618,10 +2543,8 @@ for variant in qualified wrong-ref wrong-head full-ref wrong-workflow fork; do
     CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success CONTRACT_DUPLICATE_PATH="$variant" \
     CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
     CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 45s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 45s \
       >"$contract_fixture_dir/publisher-$variant.output" 2>"$contract_fixture_dir/publisher-$variant.error"; then
     [[ "$variant" == "qualified" || "$variant" == "full-ref" ]] || { echo "Untrusted publisher path bypassed: $variant" >&2; exit 1; }
     require_contains "$contract_fixture_dir/publisher-$variant.output" 'Trusted PR image publisher 202 succeeded'
@@ -2638,10 +2561,8 @@ done
 for fixture in missing-url empty-url; do
   missing_status=0
   if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/$fixture.json" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=2 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    timeout 20s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 20s \
       >"$contract_fixture_dir/$fixture.output" 2>"$contract_fixture_dir/$fixture.error"; then
     echo "$fixture unexpectedly verified publication" >&2
     exit 1
@@ -2663,11 +2584,9 @@ for fixture in dispatch-success dispatch-wrong-source dispatch-wrong-event dispa
   wait_status=0
   if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$fixture.json" \
     CONTRACT_SOURCE_PAYLOAD="$source_inventory" \
-    PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
     HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
     HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-    timeout 30s bash "$image_wait_path" "cccccccccccccccccccccccccccccccccccccccc" \
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    run_pr_waiter 30s \
       >"$contract_fixture_dir/$fixture.output" 2>"$contract_fixture_dir/$fixture.error"; then
     [[ "$fixture" == "dispatch-success" || "$fixture" == "dispatch-second-page" ]] || { echo "$fixture unexpectedly admitted publisher" >&2; exit 1; }
     require_contains "$contract_fixture_dir/$fixture.output" 'Trusted PR image publisher 202 succeeded'

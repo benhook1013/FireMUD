@@ -92,6 +92,10 @@ fetch_workflow_runs() {
   printf '%s' "${payload}"
 }
 
+fetch_runtime_producers() {
+  fetch_workflow_runs "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" "$@"
+}
+
 read_run_state() {
   python3 -c '
 import json
@@ -234,8 +238,6 @@ for run in ranked[:limit]:
         continue
     print(line)
     seen.add(run["id"])
-if (alternates or branch_alternates) and len(ranked) > limit:
-    print("incomplete")
 ' "${wait_mode}" "${image_tag}" "${merge_sha}" "${base_sha}" "${head_sha}" "$@"
 }
 
@@ -948,9 +950,7 @@ find_earlier_branch_publication() {
     candidate_attempt="$(verify_branch_publication "$candidate_id" "$candidate" success true)" || proof_status=$?
     if (( proof_status == 2 )); then return 2; fi
     if (( proof_status == 0 )); then
-      refreshed_inventory="$(fetch_workflow_runs \
-        "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-        "confirming branch promotion ordering" "$((deadline - SECONDS))")" || return 2
+      refreshed_inventory="$(fetch_runtime_producers "confirming branch promotion ordering" "$((deadline - SECONDS))")" || return 2
       [[ "$(read_run_state <<<"$refreshed_inventory")" == "$selected_state" &&
          "$(read_run_state "$selected_id" branch-alternates <<<"$refreshed_inventory")" == "$candidates" ]] || return 2
       for index in "${!bypassed_ids[@]}"; do
@@ -987,9 +987,7 @@ recheck_branch_publication_after_ref_move() {
   local inventory selected_state state run_id status conclusion
   local remaining=$((deadline - SECONDS))
   (( remaining > 0 )) || return 2
-  inventory="$(fetch_workflow_runs \
-    "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-    "rechecking branch promotion after its ref moved" "$remaining")" || return 2
+  inventory="$(fetch_runtime_producers "rechecking branch promotion after its ref moved" "$remaining")" || return 2
   selected_state="$(read_run_state <<<"$inventory")" || return 2
   IFS=$'\t' read -r state run_id status conclusion _ <<<"$selected_state"
   [[ "$state" == "found" && "$status" == "completed" && "$conclusion" == "success" ]] || return 2
@@ -1011,13 +1009,14 @@ refresh_publisher_inventory() {
   printf '[%s]\n' "$combined"
 }
 
-publisher_producer_coverage_unchanged() {
-  local deadline="$1" source_id="$2" source_state="$3" alternates="$4"
+producer_coverage_unchanged() {
+  local deadline="$1" source_id="$2" source_state="$3" alternates="$4" wait_context="$5"
   local inventory selected successful active
-  inventory="$(fetch_workflow_runs \
-    "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-    "confirming producer coverage before terminal publisher failure" "$((deadline - SECONDS))")" &&
-    selected="$(read_run_state "$source_id" selected <<<"$inventory")" &&
+  local -a selector=()
+  [[ "${6:-}" != selected ]] || selector=("$source_id" selected)
+
+  inventory="$(fetch_runtime_producers "$wait_context" "$((deadline - SECONDS))")" &&
+    selected="$(read_run_state "${selector[@]}" <<<"$inventory")" &&
     successful="$(read_run_state "$source_id" alternates <<<"$inventory")" &&
     active="$(read_run_state "$source_id" active-alternates <<<"$inventory")" &&
     [[ "$selected" == "$source_state" && "$successful" == "$alternates" && "$active" == "missing" ]]
@@ -1135,9 +1134,7 @@ wait_for_pr_publisher() {
     local source_refresh_unavailable=true
     active_replacement=""
     local source_refresh_remaining=$(((publisher_deadline - SECONDS + 1) / 2))
-    if (( source_refresh_remaining > 0 )) && refreshed_source_payload="$(fetch_workflow_runs \
-      "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-      "refreshing alternate runtime-image sources while waiting for publication" "$source_refresh_remaining")"; then
+    if (( source_refresh_remaining > 0 )) && refreshed_source_payload="$(fetch_runtime_producers "refreshing alternate runtime-image sources while waiting for publication" "$source_refresh_remaining")"; then
       if refreshed_alternates="$(read_run_state "${source_run_id}" alternates <<<"${refreshed_source_payload}")"; then
         if active_replacement="$(read_run_state "${source_run_id}" active-alternates <<<"${refreshed_source_payload}")"; then
           source_refresh_unavailable=false
@@ -1232,7 +1229,8 @@ wait_for_pr_publisher() {
         sleep "$sleep_seconds"
         continue
       fi
-      if ! publisher_producer_coverage_unchanged "$publisher_deadline" "$source_run_id" "$source_state" "$refreshed_alternates"; then
+      if ! producer_coverage_unchanged "$publisher_deadline" "$source_run_id" "$source_state" "$refreshed_alternates" \
+          "confirming producer coverage before terminal publisher failure" selected; then
         sleep "$sleep_seconds"
         continue
       fi
@@ -1318,7 +1316,8 @@ wait_for_pr_publisher() {
         # Producer freshness is the final bounded observation. A later publisher
         # can still appear after its inventory read. Separate API reads cannot
         # establish a simultaneous snapshot.
-        if ! publisher_producer_coverage_unchanged "$publisher_deadline" "$source_run_id" "$source_state" "$refreshed_alternates" ||
+        if ! producer_coverage_unchanged "$publisher_deadline" "$source_run_id" "$source_state" "$refreshed_alternates" \
+          "confirming producer coverage before terminal publisher failure" selected ||
           ! latest_source="$(fetch_alternate_run_metadata "$publisher_deadline" \
             "repos/${GITHUB_REPOSITORY}/actions/runs/${source_run_id}")" ||
           ! latest_source_state="$(jq -c '{workflow_runs:[.]}' <<<"$latest_source" | read_run_state)" ||
@@ -1363,9 +1362,7 @@ wait_for_pr_publisher() {
 publication_deadline=0
 while (( SECONDS < deadline )); do
   if ! workflow_payload="$(
-    fetch_workflow_runs \
-      "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-      "waiting for the runtime-images workflow" "$((deadline - SECONDS))"
+    fetch_runtime_producers "waiting for the runtime-images workflow" "$((deadline - SECONDS))"
   )"; then
     sleep "${sleep_seconds}"
     continue
@@ -1466,9 +1463,7 @@ while (( SECONDS < deadline )); do
     if [[ "$wait_mode" == "pull-request" ]] && (( SECONDS < deadline )); then
       # Reread producer ordering, then refresh publication even for unchanged
       # replacements. Publisher reruns do not change producer rows.
-      if ! terminal_inventory="$(fetch_workflow_runs \
-        "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-        "confirming terminal runtime-image failure" "$((deadline - SECONDS))")" ||
+      if ! terminal_inventory="$(fetch_runtime_producers "confirming terminal runtime-image failure" "$((deadline - SECONDS))")" ||
         ! terminal_state="$(read_run_state <<<"$terminal_inventory")" ||
         ! active_alternates="$(read_run_state "$run_id" active-alternates <<<"$terminal_inventory")" ||
         ! terminal_alternates="$(read_run_state "$run_id" alternates <<<"$terminal_inventory")"; then
@@ -1484,12 +1479,8 @@ while (( SECONDS < deadline )); do
       find_completed_alternate_publication "$terminal_alternates" "$deadline" handoff || alternate_status=$?
       if (( alternate_status == 0 )); then exit 0; fi
       if (( alternate_status == 1 )) &&
-        { ! final_inventory="$(fetch_workflow_runs \
-           "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?per_page=100" \
-           "confirming producer ordering after alternate publication" "$((deadline - SECONDS))")" ||
-          [[ "$(read_run_state <<<"$final_inventory")" != "$run_state" ||
-             "$(read_run_state "$run_id" alternates <<<"$final_inventory")" != "$terminal_alternates" ||
-             "$(read_run_state "$run_id" active-alternates <<<"$final_inventory")" != "missing" ]]; }; then
+        ! producer_coverage_unchanged "$deadline" "$run_id" "$run_state" "$terminal_alternates" \
+          "confirming producer ordering after alternate publication"; then
         sleep "${sleep_seconds}"
         continue
       fi
