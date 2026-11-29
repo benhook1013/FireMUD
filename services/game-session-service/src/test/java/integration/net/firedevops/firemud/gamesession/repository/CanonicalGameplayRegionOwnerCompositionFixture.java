@@ -2287,6 +2287,33 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     }
   }
 
+  static AclSetuserArgs regionOwnerPermissions(
+      String password, boolean allowScriptLoad, boolean allowTime) {
+    AclSetuserArgs args =
+        new AclSetuserArgs()
+            .reset()
+            .on()
+            .addPassword(password)
+            .keyPattern("tick-executor-lease:*")
+            .keyPattern("tick:*")
+            .addCommand(CommandType.HELLO)
+            .addCommand(CommandType.PING)
+            .addCommand(CommandType.CLIENT, CommandKeyword.SETINFO)
+            .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
+            .addCommand(CommandType.EVALSHA)
+            .addCommand(CommandType.TYPE)
+            .addCommand(CommandType.HGET)
+            .addCommand(CommandType.HSET)
+            .addCommand(CommandType.HLEN)
+            .addCommand(CommandType.PTTL)
+            .addCommand(CommandType.GET)
+            .addCommand(CommandType.SET)
+            .addCommand(CommandType.PEXPIRE);
+    if (allowTime) args.addCommand(CommandType.TIME);
+    if (allowScriptLoad) args.addCommand(CommandType.SCRIPT, CommandKeyword.LOAD);
+    return args;
+  }
+
   private static final class RegionRedis implements AutoCloseable {
     private final RedisClient administrator;
     private final RedisClient ownerClient;
@@ -2321,30 +2348,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       StatefulRedisConnection<byte[], byte[]> adminConnection =
           administrator.connect(ByteArrayCodec.INSTANCE);
       RedisCommands<byte[], byte[]> admin = adminConnection.sync();
-      AclSetuserArgs permissions =
-          new AclSetuserArgs()
-              .reset()
-              .on()
-              .addPassword(REDIS_PASSWORD)
-              .keyPattern("tick-executor-lease:*")
-              .keyPattern("tick:*")
-              .addCommand(CommandType.HELLO)
-              .addCommand(CommandType.PING)
-              .addCommand(CommandType.CLIENT, CommandKeyword.SETINFO)
-              .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
-              .addCommand(CommandType.SCRIPT, CommandKeyword.LOAD)
-              .addCommand(CommandType.EVALSHA)
-              // The composed deadline-bound region owner must enforce the documented server
-              // deadline.
-              .addCommand(CommandType.TIME)
-              .addCommand(CommandType.TYPE)
-              .addCommand(CommandType.HGET)
-              .addCommand(CommandType.HSET)
-              .addCommand(CommandType.HLEN)
-              .addCommand(CommandType.PTTL)
-              .addCommand(CommandType.GET)
-              .addCommand(CommandType.SET)
-              .addCommand(CommandType.PEXPIRE);
+      var permissions = regionOwnerPermissions(REDIS_PASSWORD, true, true);
       if (allowAccountMemberRepair) {
         permissions
             .keyPattern("session:game:index:account:*")

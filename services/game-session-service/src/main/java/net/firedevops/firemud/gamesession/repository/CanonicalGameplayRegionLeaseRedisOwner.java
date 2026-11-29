@@ -139,10 +139,6 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         null);
   }
 
-  CanonicalGameplayRegionLeaseRedisOwner forInstallation(Clock clock) {
-    return forInstallation(clock, Long.MAX_VALUE);
-  }
-
   /** Borrow the composed installation's admission and frozen deadline; never reserve again. */
   CanonicalGameplayRegionLeaseRedisOwner forInstallation(
       Clock clock, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
@@ -153,10 +149,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         redisClient, coordinationUri, catalog, clock, deadline, budget);
   }
 
-  private CanonicalGameplayRegionLeaseRedisOwner forInstallation(
-      Clock clock, long installationDeadline) {
-    // URI-less owners are the explicitly unbudgeted ordinary installation composition.
-    if (coordinationUri == null) return this;
+  CanonicalGameplayRegionLeaseRedisOwner forInstallation(Clock clock) {
+    if (coordinationUri == null) throw unavailable();
     Context caller = Context.current();
     if (caller.isCancelled()) throw unavailable();
     long remainingMillis = COMMAND_TIMEOUT_MILLIS;
@@ -171,7 +165,6 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     } catch (ArithmeticException invalid) {
       throw unavailable(invalid);
     }
-    deadline = Math.min(deadline, installationDeadline);
     if (handoffClock != null) deadline = Math.min(deadline, handoffDeadlineMillis);
     if (deadline <= clock.millis()) throw unavailable();
     return forHandoffDeadline(clock, deadline);
@@ -242,36 +235,37 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       installationBudget.retainUntilAsyncClose(session.disposal);
       return session;
     }
-    if (handoffClock != null) {
-      requireNoAmbientTransaction();
-      Object handoffLock = new Object();
-      AtomicReference<PreparedTimelineInitialization> prepared = new AtomicReference<>();
-      boolean[] callerAbandoned = {false};
-      try {
-        return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-            handoffClock,
-            handoffDeadlineMillis,
-            budget -> {
-              PreparedTimelineInitialization session =
-                  prepareTimelineInitialization(preparation, leaseTtl, identity, budget);
-              budget.retainUntilAsyncClose(session.disposal);
-              synchronized (handoffLock) {
-                prepared.set(session);
-                if (!callerAbandoned[0]) return session;
-              }
-              session.closeBoundedConnection();
-              throw unavailable();
-            });
-      } catch (RuntimeException failure) {
-        synchronized (handoffLock) {
-          callerAbandoned[0] = true;
-          PreparedTimelineInitialization session = prepared.get();
-          if (session != null) session.close();
-        }
-        throw failure;
-      }
+    if (handoffClock == null) {
+      return forInstallation(Clock.systemUTC())
+          .prepareTimelineInitialization(preparation, leaseTtl, identity);
     }
-    return prepareTimelineInitialization(preparation, leaseTtl, identity, null);
+    requireNoAmbientTransaction();
+    Object handoffLock = new Object();
+    AtomicReference<PreparedTimelineInitialization> prepared = new AtomicReference<>();
+    boolean[] callerAbandoned = {false};
+    try {
+      return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+          handoffClock,
+          handoffDeadlineMillis,
+          budget -> {
+            PreparedTimelineInitialization session =
+                prepareTimelineInitialization(preparation, leaseTtl, identity, budget);
+            budget.retainUntilAsyncClose(session.disposal);
+            synchronized (handoffLock) {
+              prepared.set(session);
+              if (!callerAbandoned[0]) return session;
+            }
+            session.closeBoundedConnection();
+            throw unavailable();
+          });
+    } catch (RuntimeException failure) {
+      synchronized (handoffLock) {
+        callerAbandoned[0] = true;
+        PreparedTimelineInitialization session = prepared.get();
+        if (session != null) session.close();
+      }
+      throw failure;
+    }
   }
 
   private PreparedTimelineInitialization prepareTimelineInitialization(
@@ -298,8 +292,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
             UUID.randomUUID().toString(),
             ownerService,
             ownerInstance);
-    boolean deadlineBound = budget != null;
-    RedisScriptDescriptor descriptor = timelineDescriptor(deadlineBound);
+    RedisScriptDescriptor descriptor = timelineDescriptor(true);
     byte[] script = scriptSource(descriptor);
     byte[][] keys =
         new byte[][] {
@@ -312,46 +305,38 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         };
     byte[][] arguments =
         new byte[][] {
-          ascii(deadlineBound ? TIMELINE_DEADLINE_SCHEMA : TIMELINE_SCHEMA),
+          ascii(TIMELINE_DEADLINE_SCHEMA),
           ascii("INITIALIZE"),
           ascii(grant.token),
           ascii(Long.toString(preparation.regionEpoch())),
           ascii(operationId.toString()),
           ascii(sourceDigest),
           ascii(Long.toString(ttlMillis)),
-          ascii("0")
+          ascii("0"),
+          null
         };
-    if (deadlineBound) arguments = Arrays.copyOf(arguments, arguments.length + 1);
-    if (arguments.length
-        != (deadlineBound ? TIMELINE_DEADLINE_ARGUMENTS : TIMELINE_ARGUMENTS).size()) {
-      throw unavailable();
-    }
 
     StatefulRedisConnection<byte[], byte[]> connection = null;
     try {
       connection = openConnection(budget);
-      if (deadlineBound) requireStableConnection(connection);
+      requireStableConnection(connection);
       RedisAsyncCommands<byte[], byte[]> commands = connection.async();
       requirePrincipal(await(commands::aclWhoami, budget));
       String loadedSha = await(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
-      if (budget != null) {
-        // Keep one translated cutoff across the probe, source rechecks, SQL claim and dispatch.
-        arguments[arguments.length - 1] = redisDeadlineArgument(commands, budget);
-        byte[][] probe = arguments.clone();
-        probe[1] = ascii("PROBE");
-        Long result =
-            await(() -> commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, probe), budget);
-        if (result == null || (result != 0L && result != 1L)) throw unavailable();
-      }
+      // Keep one translated cutoff across the probe, source rechecks, SQL claim and dispatch.
+      arguments[arguments.length - 1] = redisDeadlineArgument(commands, budget);
+      byte[][] probe = arguments.clone();
+      probe[1] = ascii("PROBE");
+      Long result =
+          await(() -> commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, probe), budget);
+      if (result == null || (result != 0L && result != 1L)) throw unavailable();
       return new PreparedTimelineInitialization(
           connection, commands, loadedSha, keys, arguments, grant, preparation, budget);
     } catch (RuntimeException failure) {
       if (connection != null) {
-        if (budget == null) connection.close();
-        else
-          budget.awaitAsyncClose(
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+        budget.awaitAsyncClose(
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
       }
       throw unavailable(failure);
     }
@@ -586,18 +571,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         initialized = true;
         evalArguments = arguments.clone();
         evalArguments[TIMELINE_ARGUMENTS.size() - 1] = ascii(mayCreate ? "1" : "0");
-        if (budget != null) initializationInFlight = true;
-      }
-      if (budget == null) {
-        Long outcome;
-        try {
-          outcome =
-              await(commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, evalArguments));
-        } catch (RuntimeException failure) {
-          throw unavailable(failure);
-        }
-        if (outcome == null || (outcome != 1L && outcome != 2L)) throw unavailable();
-        return grant;
+        initializationInFlight = true;
       }
 
       // Preparation already owns the retained background permit through disposal. Do not
@@ -663,8 +637,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     public synchronized void close() {
       if (!closed) {
         closed = true;
-        if (budget == null) connection.close();
-        else if (!initializationInFlight) closeBoundedConnection();
+        if (!initializationInFlight) closeBoundedConnection();
       }
     }
 
