@@ -33,9 +33,8 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Check cancelled source against the current pull head
+      - name: Check completed source against the current pull
         id: source-head
-        if: ${{ github.event.workflow_run.conclusion == 'cancelled' }}
         continue-on-error: true
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
@@ -52,9 +51,13 @@ jobs:
               ['.github/workflows/license-scan.yml', 'License Gate'],
               ['.github/workflows/smoke.yml', 'PR Smoke Gate'],
             ]);
+            const terminalConclusions = new Set([
+              'action_required', 'cancelled', 'failure', 'neutral', 'skipped', 'stale',
+              'startup_failure', 'success', 'timed_out',
+            ]);
             const {owner, repo} = context.repo;
             if (action !== 'completed' || source?.event !== 'pull_request' ||
-                source.status !== 'completed' || source.conclusion !== 'cancelled' ||
+                source.status !== 'completed' || !terminalConclusions.has(source.conclusion) ||
                 !positiveInteger(repository?.id) || repository.full_name !== `${owner}/${repo}` ||
                 !positiveInteger(source.id) || !positiveInteger(source.workflow_id) ||
                 !isSameRepository(source.repository) || !isSameRepository(source.head_repository) ||
@@ -72,9 +75,9 @@ jobs:
                 !positiveInteger(association?.number) || title[2] !== String(association.number) ||
                 !isSameRepository(association.head?.repo) || !isSameRepository(association.base?.repo) ||
                 association.head.ref !== source.head_branch || !isRef(association.base.ref) ||
-                !isSha(association.head.sha) || association.head.sha.toLowerCase() === source.head_sha.toLowerCase()) return;
+                !isSha(association.head.sha)) return;
 
-            // The attached head only selects this fast check. The current PR read decides it.
+            // The attached association identifies the PR. Only a live read proves obsolescence.
             let pull;
             try {
               ({data: pull} = await github.rest.pulls.get({owner, repo, pull_number: association.number}));
@@ -82,13 +85,19 @@ jobs:
               core.notice('Current pull head unavailable; using normal gate resolution.');
               return;
             }
-            if (pull?.number === association.number && pull.state === 'open' &&
-                isSameRepository(pull.head?.repo) && isSameRepository(pull.base?.repo) &&
-                pull.head.ref === source.head_branch && pull.base.ref === association.base.ref &&
-                isSha(pull.head.sha) && pull.head.sha.toLowerCase() !== source.head_sha.toLowerCase()) {
-              core.notice('Cancelled source head is obsolete; skipping gate resolution.');
-              core.setOutput('obsolete', 'true');
+            if (pull?.number !== association.number ||
+                !isSameRepository(pull.head?.repo) || !isSameRepository(pull.base?.repo) ||
+                pull.head.ref !== source.head_branch || pull.base.ref !== association.base.ref ||
+                !isSha(pull.head.sha)) return;
+
+            if (pull.state === 'closed') {
+              core.notice('Source pull request is closed; skipping gate resolution.');
+            } else if (pull.state === 'open' && pull.head.sha.toLowerCase() !== source.head_sha.toLowerCase()) {
+              core.notice('Source head is obsolete; skipping gate resolution.');
+            } else {
+              return;
             }
+            core.setOutput('obsolete', 'true');
 
       - name: Check out trusted resolver
         if: ${{ steps.source-head.outputs.obsolete != 'true' }}
