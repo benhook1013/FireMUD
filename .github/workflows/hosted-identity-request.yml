@@ -1262,11 +1262,8 @@ jobs:
           bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh \
             "$PR_NUMBER" "$EXPECTED_HEAD_SHA" "$EXPECTED_BASE_SHA" "$EXPECTED_MERGE_SHA" \
             "before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"
-          # Reconfirm stacked-PR eligibility after the final source comparison;
-          # a label change after this read can still race the apply.
-          bash ./dev-tools/hosted/preview/revalidate-preview-deploy.sh \
-            "$PR_NUMBER" "$EXPECTED_HEAD_SHA"
-          bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh \
+          # Enforce eligibility on the final PR observation used for source binding.
+          bash ./dev-tools/hosted/preview/revalidate-preview-source-binding.sh --deploy-eligibility \
             "$PR_NUMBER" "$EXPECTED_HEAD_SHA" "$EXPECTED_BASE_SHA" "$EXPECTED_MERGE_SHA" \
             "immediately before applying the preview runtime" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"
           kubectl apply --server-side --field-manager=trusted-hosted-preview -n "$RUNTIME_NAMESPACE" -f "$ARTIFACT_PATH"

@@ -73,27 +73,37 @@ def admitted_branch_job(condition, event, branch, *, missing='["account-service"
                         results=None, dependencies=(), cancelled=False):
     assert condition.startswith("${{") and condition.endswith("}}"), condition
     expression = condition[3:-2].strip()
-    expression = expression.replace("&&", " and ").replace("||", " or ")
-    expression = expression.replace("always()", "True")
-    expression = expression.replace("!cancelled()", "True" if not cancelled else "False")
+    parts = re.split(r"('(?:''|[^'])*')", expression)
+    has_status_check = any(re.search(r"\b(?:success|failure|cancelled|always)\(\)", part)
+                           for part in parts[::2])
+    for index, part in enumerate(parts):
+        if index % 2:
+            parts[index] = repr(part[1:-1].replace("''", "'"))
+            continue
+        part = part.replace("&&", " and ").replace("||", " or ")
+        part = part.replace("always()", "True")
+        part = part.replace("!cancelled()", "False" if cancelled else "True")
+        part = part.replace("github.event_name", "event")
+        part = part.replace("needs.image-meta.outputs.head_branch", "branch")
+        part = part.replace("needs.select-protected-runtime-digests.outputs.missing_services", "missing")
+        part = part.replace("needs.pin-protected-runtime-digests.outputs.runtime_digests", "pinned")
+        parts[index] = re.sub(r"needs\.([a-z0-9-]+)\.result",
+                              lambda match: f"results.get({match[1]!r}, default_success)", part)
     values = {
         "event": Context(event), "branch": Context(branch),
         "missing": Context(missing), "pinned": Context(pinned),
         "results": {name: Context(value) for name, value in (results or {}).items()},
         "default_success": Context("success"),
     }
-    expression = expression.replace("github.event_name", "event")
-    expression = expression.replace("needs.image-meta.outputs.head_branch", "branch")
-    expression = expression.replace("needs.select-protected-runtime-digests.outputs.missing_services", "missing")
-    expression = expression.replace("needs.pin-protected-runtime-digests.outputs.runtime_digests", "pinned")
-    expression = re.sub(r"needs\.([a-z0-9-]+)\.result",
-                        lambda match: f"results.get({match[1]!r}, default_success)", expression)
-    admitted = bool(eval(expression, {"__builtins__": {}}, values))
-    has_status_check = bool(re.search(r"\b(?:success|failure|cancelled|always)\(\)", condition))
+    admitted = bool(eval("".join(parts), {"__builtins__": {}}, values))
     if admitted and not has_status_check:
         admitted = not cancelled and all(Context((results or {}).get(dependency, "success")) == "success"
                                          for dependency in dependencies)
     return admitted
+
+assert admitted_branch_job("${{ 'github.event_name' == 'github.event_name' }}", "push", "develop")
+assert not admitted_branch_job("${{ 'github.event_name' == 'event' }}", "push", "develop")
+assert not admitted_branch_job("${{ 'always()' == 'always()' }}", "push", "develop", cancelled=True)
 
 for job in ("build-base-image", "build-runtime-images", "build-backup-verifier", "publish-backup-verifier",
             "select-protected-runtime-digests",
@@ -577,7 +587,7 @@ const producer = run => ({id: 8, run_id: run.id, run_attempt: run.run_attempt, h
   name: "PR Full-Stack Smoke (runtime-required=true)", workflow_name: run.name, status: "completed", conclusion: "success",
   started_at: "2026-10-15T12:01:00Z", completed_at: "2026-10-15T12:04:00Z", steps: [playMarker, upload]});
 const digest = "sha256:" + "a".repeat(64);
-async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifactOverride = {}, attemptOverride = {}, missingAttempt = false, legacyArchive = false, expectExpiry = false } = {}) {
+async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifactOverride = {}, attemptOverride = {}, missingAttempt = false, legacyArchive = false, expectExpiry = false, lookupDelays = [] } = {}) {
   let reads = 0, attemptReads = 0, clock = 0;
   const notices = [];
   class TestDate extends Date { static now() { return clock; } }
@@ -615,7 +625,14 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
         workflow_run: {id: run_id, head_sha: lastRead().head_sha},
         created_at: "2026-10-15T12:02:30Z", digest, ...artifactOverride}]}};
     },
-    getWorkflowRun: async request => { assert.equal(request.run_id, 4242); reads++; if (error) throw Error("API unavailable"); return {data: runs[Math.min(reads - 1, runs.length - 1)]}; },
+    getWorkflowRun: async request => {
+      assert.equal(request.run_id, 4242);
+      assert.ok(request.request.signal instanceof AbortSignal);
+      clock += lookupDelays[reads] ?? 0;
+      reads++;
+      if (error) throw Error("API unavailable");
+      return {data: lastRead()};
+    },
   } } };
   try {
     await resolver(github, context, {notice: message => notices.push(message), setOutput: (key, value) => {output[key] = value;}},
@@ -728,6 +745,8 @@ for (const publishable of ["false", "", undefined]) {
   }
   const pending = {...source, status: "in_progress", conclusion: null};
   assert.equal((await resolve({runs: [pending, source]})).reads, 2);
+  assert.equal((await resolve({runs: [pending, source], lookupDelays: [0, 59500]})).reads, 2);
+  await assert.rejects(resolve({runs: [pending, source], lookupDelays: [0, 60500]}), /terminal success within the bounded wait/);
   const callbackContext = {...baseContext, eventName: "workflow_run", payload: {repository, workflow_run: source}};
   const callback = await resolve({context: callbackContext});
   assert.equal(callback.output.title, direct.output.title);

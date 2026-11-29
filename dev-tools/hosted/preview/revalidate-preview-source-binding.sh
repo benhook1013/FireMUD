@@ -20,8 +20,13 @@ if [[ ${1:-} == --run-attempt && $# -ge 3 && $# -le 4 ]]; then
   require_current_run_attempt "$2" "$3" "${4:-}"
   exit
 fi
+deploy_eligibility=()
+if [[ ${1:-} == --deploy-eligibility ]]; then
+  deploy_eligibility=("$1")
+  shift
+fi
 if [[ $# -ne 4 && $# -ne 5 && $# -ne 7 ]]; then
-  echo "usage: $0 PR_NUMBER EXPECTED_HEAD_SHA EXPECTED_BASE_SHA EXPECTED_MERGE_SHA [stage [SOURCE_RUN_ID SOURCE_RUN_ATTEMPT]]" >&2
+  echo "usage: $0 [--deploy-eligibility] PR_NUMBER EXPECTED_HEAD_SHA EXPECTED_BASE_SHA EXPECTED_MERGE_SHA [stage [SOURCE_RUN_ID SOURCE_RUN_ATTEMPT]]" >&2
   echo "       $0 --run-attempt SOURCE_RUN_ID SOURCE_RUN_ATTEMPT [stage]" >&2
   exit 2
 fi
@@ -144,10 +149,18 @@ jq -e \
 if [[ $# -eq 7 ]]; then
   # A comparison read before the attempt lookup cannot detect a base advance
   # during that lookup. Re-read the exact comparison after confirming the
-  # pinned attempt, before the caller's final eligibility/apply fence.
+  # pinned attempt. When requested, enforce eligibility on that same PR read.
   require_current_run_attempt "$6" "$7" "$STAGE after the initial PR comparison"
-  bash "${BASH_SOURCE[0]}" \
+  bash "${BASH_SOURCE[0]}" "${deploy_eligibility[@]}" \
     "$PR_NUMBER" "$EXPECTED_HEAD_SHA" "$EXPECTED_BASE_SHA" "$EXPECTED_MERGE_SHA" \
     "$STAGE after the source attempt read"
   require_current_run_attempt "$6" "$7" "$STAGE after rechecking the PR comparison"
+elif (( ${#deploy_eligibility[@]} )); then
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if ! refusal_reason="$(python3 "$script_dir/preview-eligibility.py" --revalidate-deploy \
+    --expected-repository "$GITHUB_REPOSITORY" --expected-head-sha "$EXPECTED_HEAD_SHA" \
+    <<<"$pull_request_json")"; then
+    echo "::error::Refusing preview deploy for PR #${PR_NUMBER}: ${refusal_reason:-preview eligibility evaluation failed}" >&2
+    exit 1
+  fi
 fi

@@ -336,6 +336,24 @@ test('a newer exact failure visible during live identity lookup defeats stale ac
   assert.ok(identityReads >= 4, 'changed inventory must recheck tuple before claim and dispatch');
 });
 
+test('a completed successor observed after the active attempt lookup defeats stale suppression', async () => {
+  const f = admissionFixture();
+  const active = f.makePullRequestRun({id: 220, created_at: '2024-01-01T00:00:00Z'});
+  const completed = f.makePullRequestRun({
+    id: 221, created_at: '2024-01-01T00:00:01Z', status: 'completed', conclusion: 'failure',
+  });
+  f.runs.push(active);
+  const api = f.admission.github.rest.actions;
+  const readRun = api.getWorkflowRun;
+  api.getWorkflowRun = async request => {
+    const retained = await readRun(request);
+    if (request.run_id === active.id && !f.runs.includes(completed)) f.runs.push(completed);
+    return retained;
+  };
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.equal(f.sent.length, 1);
+});
+
 test('an exact native active producer appearing during live identity validation suppresses dispatch', async () => {
   const f = admissionFixture();
   const producer = f.makePullRequestRun({id: 220});
@@ -597,6 +615,15 @@ test('admission rereads PR and base through pending mergeability, a stale base p
   assert.deepEqual(f.state.commitRefs, [E, A, A, A, A, A]);
   assert.equal(f.state.baseReads, 12);
   assert.deepEqual(f.state.waits, [2000, 2000, 2000, 2000, 2000]);
+  assert.equal(f.sent[0].client_payload.merge_sha, A);
+});
+
+test('admission waits for the test merge of the live head to replace an older test merge', async () => {
+  const f = admissionFixture();
+  f.state.pullObservations = [{merge_commit_sha: E}];
+  f.state.alternateCommit = {sha: E, parents: [{sha: B}, {sha: D}]};
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatched-observed');
+  assert.deepEqual(f.state.waits.slice(0, 1), [2000]);
   assert.equal(f.sent[0].client_payload.merge_sha, A);
 });
 
@@ -1462,7 +1489,7 @@ function expiredPublicationFixture(previewOnly = false) {
     ? {data: {...publisher, ...f.state.currentPublisher}} : getWorkflowRun(request);
   actions.getWorkflowRunAttempt = request => {
     if (request.run_id !== receiver.id) return getWorkflowRunAttempt(request);
-    if (request.attempt_number === 1) {
+    if (request.attempt_number === 1 && receiver.run_attempt > 1) {
       return {data: {...receiver, run_attempt: 1,
         conclusion: f.state.priorReceiverConclusion ?? 'failure'}};
     }
@@ -1583,6 +1610,7 @@ function diagnosticPublicationFixture(attempt = 1) {
     const previous = jobs[0].steps.find(step => step.name.startsWith('Runtime refresh claim generation'));
     previous.name = previous.name.replace(' attempt 2 ', ' attempt 1 ');
     f.receiver.run_attempt = 1;
+    f.attempt.run_attempt = 1;
     f.receiverJobs.set('300:1', jobs.map(job => Object.assign(job, {run_attempt: 1})));
     f.receiverJobs.delete('300:2');
   }
@@ -1603,6 +1631,11 @@ function diagnosticPublicationFixture(attempt = 1) {
 
 test('a proven diagnostic without an upload requalifies only after the exact PR loses its waiver label', async () => {
   const f = diagnosticPublicationFixture();
+  const {data: exactAttempt} = await f.admission.github.rest.actions.getWorkflowRunAttempt({
+    run_id: f.receiver.id, attempt_number: 1,
+  });
+  assert.deepEqual([exactAttempt.id, exactAttempt.run_attempt, exactAttempt.conclusion],
+    [f.receiver.id, f.receiver.run_attempt, f.receiver.conclusion]);
   f.state.labels = [{name: 'canonical-play-transition'}];
   assert.equal(await admitRuntimeRefresh(f.admission), 'diagnostic-no-publication');
   assert.deepEqual(f.sent, []);

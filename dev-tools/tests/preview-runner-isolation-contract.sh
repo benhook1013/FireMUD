@@ -668,6 +668,10 @@ def check_candidate_execution(job):
             r"""(?:^|[;&|()]|\b(?:then|do|else)\s)\s*['"]?(?:\./)?candidate/""",
             script,
             flags=re.MULTILINE,
+        ) or re.search(
+            r"""(?:^|[;&|()]|\b(?:then|do|else)\s)\s*(?:source|\.)\s+(?:--\s+)?['"]?(?:\./)?candidate/""",
+            script,
+            flags=re.MULTILINE,
         ):
             raise AssertionError("preview render executes a candidate tool")
 
@@ -693,6 +697,13 @@ for command in ("bash -e", "sh -eu", "python3 -I"):
         pass
     else:
         raise AssertionError(f"candidate operand after options for {command} escaped isolation checking")
+for command in ("source './candidate/inert-fixture.sh'", 'if false; then . "./candidate/inert-fixture.sh"; fi'):
+    try:
+        check_candidate_execution({"steps": [{"run": command}]})
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("candidate shell sourcing escaped isolation checking")
 check_candidate_execution({"steps": [{"run": "if false; then ./chart-data/inert-fixture.sh; fi"}]})
 for job_name, job in preview_jobs.items():
     for checkout in checkouts(job):

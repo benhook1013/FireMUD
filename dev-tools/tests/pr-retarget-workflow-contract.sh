@@ -2004,7 +2004,9 @@ for conclusion in [None, ""]:
     split = subprocess.run(["bash", "-c", "IFS=$'\\t' read -r state id status conclusion url event created attempt; printf '%s\\n' \"$state\" \"$id\" \"$status\" \"$conclusion\" \"$url\" \"$event\" \"$created\" \"$attempt\""], input=result.stdout, capture_output=True, text=True)
     assert split.stdout.splitlines() == ["found", "101", "in_progress", "pending", source["html_url"], source["event"], source["created_at"], "1"], "optional conclusion must preserve Bash field positions"
 
-base = {"id": 202, "event": "repository_dispatch", "status": "completed", "conclusion": "success", "html_url": "https://example.test/publisher/202", "display_title": "Publish PR Runtime Images source-run-101", "created_at": "2026-07-24T00:04:00Z"}
+base = {"id": 202, "run_attempt": 2, "event": "repository_dispatch", "status": "completed",
+        "conclusion": "success", "html_url": "https://example.test/publisher/202",
+        "display_title": "Publish PR Runtime Images source-run-101", "created_at": "2026-07-24T00:04:00Z"}
 repository = {"full_name": "example/FireMUD"}
 typed_source = {**source, "event": "repository_dispatch", "head_branch": "develop", "head_sha": "d" * 40}
 (root / "duplicate-inventory.json").write_text(json.dumps({"workflow_runs": [pending_duplicate, typed_source]}))

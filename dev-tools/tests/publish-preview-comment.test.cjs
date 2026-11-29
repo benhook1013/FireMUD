@@ -444,7 +444,7 @@ test("publishes a failure only when the current successful render and final comp
     base: { sha: BASE_SHA },
     merge_commit_sha: MERGE_SHA,
   };
-  for (const result of ["current", "changed", "unavailable", "base-advanced"]) {
+  for (const result of ["current", "changed", "unavailable", "base-advanced", "changed-during-final-fence"]) {
     for (const comments of [
       [],
       [
@@ -452,7 +452,7 @@ test("publishes a failure only when the current successful render and final comp
         previewComment("202", "<!-- firemud-preview-summary -->\nduplicate", "2026-09-02T00:00:00Z"),
       ],
     ]) {
-      let observedAtGuard;
+      const observedAtGuard = [];
       const liveBaseShas = [BASE_SHA, BASE_SHA, BASE_SHA];
       const { calls } = await publish({
         pullRequests: [current, current, current],
@@ -466,14 +466,15 @@ test("publishes a failure only when the current successful render and final comp
         requireCurrentSourceAttempt: true,
         environment: { SOURCE_RUN_ID: "77", SOURCE_RUN_ATTEMPT: "1" },
         workflowRun: async (observed) => {
-          observedAtGuard = Object.fromEntries(
+          observedAtGuard.push(Object.fromEntries(
             Object.entries(observed).map(([name, requests]) => [name, requests.length]),
-          );
+          ));
           if (result === "unavailable") throw new Error("run read unavailable");
           if (result === "base-advanced") liveBaseShas[2] = "c".repeat(40);
           return {
             id: 77,
-            run_attempt: result === "changed" ? 2 : 1,
+            run_attempt: result === "changed" ||
+              (result === "changed-during-final-fence" && observed.get.length === 3) ? 2 : 1,
             repository: { full_name: "example/firemud" },
             status: "completed",
             conclusion: "success",
@@ -481,11 +482,19 @@ test("publishes a failure only when the current successful render and final comp
         },
       });
 
-      assert.deepEqual(observedAtGuard, {
+      assert.deepEqual(observedAtGuard[0], {
         get: 2, runs: 1, refs: 2, commits: 2, paginate: 1, deleted: 0, updates: 0, creates: 0,
       });
-      assert.deepEqual(calls.runs, [{ ...context.repo, run_id: 77 }]);
-      assert.equal(calls.get.length, result === "base-advanced" || result === "current" ? 3 : 2);
+      const finalAttemptRecheck = result === "current" || result === "changed-during-final-fence";
+      assert.equal(observedAtGuard.length, finalAttemptRecheck ? 2 : 1);
+      if (finalAttemptRecheck) {
+        assert.deepEqual(observedAtGuard[1], {
+          get: 3, runs: 2, refs: 3, commits: 3, paginate: 1, deleted: 0, updates: 0, creates: 0,
+        });
+      }
+      assert.deepEqual(calls.runs, Array.from({length: finalAttemptRecheck ? 2 : 1},
+        () => ({ ...context.repo, run_id: 77 })));
+      assert.equal(calls.get.length, result === "base-advanced" || finalAttemptRecheck ? 3 : 2);
       const currentAttempt = result === "current";
       assert.equal(calls.updates.length, currentAttempt && comments.length ? 1 : 0);
       if (currentAttempt && comments.length) {

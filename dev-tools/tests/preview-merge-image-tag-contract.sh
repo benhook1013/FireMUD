@@ -94,7 +94,7 @@ case "${GH_FIXTURE:-}" in
   empty)
     printf '%s' '[[]]'
     ;;
-  branch_runs|branch_obsolete|branch_unpromoted_current|branch_ref_unavailable|branch_ref_malformed|branch_ref_wrong_branch|branch_promotion_after_ref_read|branch_inventory_unavailable_after_ref_read)
+  branch_runs|branch_paginated|branch_obsolete|branch_unpromoted_current|branch_ref_unavailable|branch_ref_malformed|branch_ref_wrong_branch|branch_promotion_after_ref_read|branch_inventory_unavailable_after_ref_read)
     source="$(printf '{"id":103,"run_attempt":2,"status":"completed","conclusion":"success","event":"workflow_run","html_url":"https://example.test/runtime/103","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2026-09-21T00:02:00Z","repository":{"full_name":"example/firemud"},"head_repository":{"full_name":"example/firemud"}}' "$head_sha")"
     case "$*" in
       *actions/runs/104)
@@ -107,14 +107,20 @@ case "${GH_FIXTURE:-}" in
         printf '%s' "$source"
         ;;
       *actions/runs/103/attempts/2/jobs?per_page=100)
-        if [[ "$GH_FIXTURE" == branch_runs ]]; then
+        if [[ "$GH_FIXTURE" == branch_runs || "$GH_FIXTURE" == branch_paginated ]]; then
           printf '%s' '{"total_count":1,"jobs":[{"run_id":103,"run_attempt":2,"name":"Promote Smoke-Tested Runtime Images","status":"completed","conclusion":"success","steps":[{"name":"Promote smoke-tested service digests","status":"completed","conclusion":"success"}]}]}'
         else
           printf '%s' '{"total_count":1,"jobs":[{"run_id":103,"run_attempt":2,"name":"Promote Smoke-Tested Runtime Images","status":"completed","conclusion":"skipped","steps":[]}]}'
         fi
         ;;
       *actions/workflows/runtime-images.yml/runs?*)
-        if [[ "$GH_FIXTURE" == branch_promotion_after_ref_read && -e "$GH_FIXTURE_STATE" ]]; then
+        if [[ "$GH_FIXTURE" == branch_paginated ]]; then
+          test "$#" = 4
+          test "$1 $2 $3" = 'api --paginate --slurp'
+          [[ "$4" == *'?per_page=100' ]]
+          jq -c '[{total_count:101,workflow_runs:[range(200;300) | {id:.}]},
+            {total_count:101,workflow_runs:[.]}]' <<<"$source"
+        elif [[ "$GH_FIXTURE" == branch_promotion_after_ref_read && -e "$GH_FIXTURE_STATE" ]]; then
           jq -c '[{total_count:2,workflow_runs:[., (.id = 104 | .created_at = "2026-09-21T00:03:00Z"
             | .html_url = "https://example.test/runtime/104")]}]' <<<"$source"
         elif [[ "$GH_FIXTURE" == branch_inventory_unavailable_after_ref_read && -e "$GH_FIXTURE_STATE" ]]; then
@@ -672,7 +678,10 @@ PY_RECEIPT
         fi
         ;;
       *actions/workflows/publish-pr-runtime-images.yml/runs?*event=repository_dispatch*)
-        if [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* && -e "$GH_FIXTURE_STATE.refresh" ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_historic_slow ]]; then
+          : >"$GH_FIXTURE_STATE.other-discovered"
+        fi
+        if [[ "$GH_FIXTURE" == publisher_bound_native_failure_late_* && -e "$GH_FIXTURE_STATE.final-source" ]]; then
           jq -c '[{total_count:1,workflow_runs:[. | .id=104 | .event="repository_dispatch"
             | .status="queued" | .conclusion=null | .display_title="Publish PR Runtime Images source-run-101 attempt-2"]}]' <<<"$publisher"
         elif [[ "$GH_FIXTURE" == publisher_explicit_* || "$GH_FIXTURE" == publisher_bound_explicit_* ]]; then
@@ -686,7 +695,13 @@ PY_RECEIPT
         fi
         ;;
       *actions/workflows/runtime-images.yml/runs?*)
-        if [[ "$GH_FIXTURE" == publisher_bound_late_source_* && -e "$GH_FIXTURE_STATE.refresh" ]]; then
+        if [[ "$GH_FIXTURE" == publisher_bound_late_source_* || "$GH_FIXTURE" == publisher_bound_native_failure_late_* ]]; then
+          reads=0
+          [[ ! -e "$GH_FIXTURE_STATE.producers" ]] || read -r reads <"$GH_FIXTURE_STATE.producers"
+          printf '%s\n' "$((reads + 1))" >"$GH_FIXTURE_STATE.producers"
+          if (( reads >= 2 )); then : >"$GH_FIXTURE_STATE.final-source"; fi
+        fi
+        if [[ "$GH_FIXTURE" == publisher_bound_late_source_* && -e "$GH_FIXTURE_STATE.final-source" ]]; then
           alternate="$(jq -c '.id=103 | .status="in_progress" | .conclusion=null | .created_at="2026-09-21T00:02:00Z"' <<<"$source")"
           printf '[{"total_count":2,"workflow_runs":[%s,%s]}]' "$source" "$alternate"
         elif [[ "$GH_FIXTURE" == publisher_failure_same_tuple ]]; then
@@ -1079,6 +1094,31 @@ for publisher_fixture in publisher_bound_historic_late publisher_bound_historic_
   grep -Fq 'Trusted PR image publisher 105 succeeded' "$TEMP_DIR/$publisher_fixture.out"
 done
 
+# After observing both routes, a ready receipt can use more than 45 seconds.
+real_timeout="$(command -v timeout)"
+cat >"$TEMP_DIR/timeout" <<'EOF_TIMEOUT'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${GH_FIXTURE:-}" == publisher_bound_historic_slow && "$*" == *'/actions/artifacts/495/zip' ]]; then
+  test -f "$GH_FIXTURE_STATE.other-discovered"
+  if (( $2 < 49 )); then
+    echo 'mock receipt needs at least 49 seconds of proof budget' >&2
+    exit 124
+  fi
+  : >"$GH_FIXTURE_STATE.slow-budget"
+fi
+exec "$REAL_TIMEOUT" "$@"
+EOF_TIMEOUT
+chmod +x "$TEMP_DIR/timeout"
+GH_FIXTURE=publisher_bound_historic_slow GH_FIXTURE_STATE="$TEMP_DIR/slow-proof" REAL_TIMEOUT="$real_timeout" \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=70 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
+  "$real_timeout" 15s bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >"$TEMP_DIR/slow-proof.out" 2>&1
+test -f "$TEMP_DIR/slow-proof.slow-budget"
+grep -Fq 'Trusted PR image publisher 105 succeeded' "$TEMP_DIR/slow-proof.out"
+# Keep delegating unrelated timeout invocations for the rest of the suite.
+export REAL_TIMEOUT="$real_timeout"
+
 # A producer queued during the last publisher inventory read keeps both failure
 # and absence provisional, even with unchanged run detail for the original source.
 for publisher_fixture in publisher_bound_late_source_failure publisher_bound_late_source_missing; do
@@ -1256,6 +1296,11 @@ run = subprocess.run(["bash", "-euo", "pipefail", "-c", harness, "branch-pages",
 if run.returncode != 2 or "confirm 2\n" not in run.stdout or "has verified promotion" in run.stdout:
     raise SystemExit(f"stale intermediate branch run was not withheld: {run.returncode} {run.stdout}")
 PY_BRANCH_PAGES
+
+# Exercise native pagination through the branch waiter's public entry point.
+GH_FIXTURE=branch_paginated HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+  timeout 15s bash "$WAITER" "$head_sha" >"$TEMP_DIR/branch-paginated.out"
+grep -Fq 'Matching runtime-images workflow 103 succeeded' "$TEMP_DIR/branch-paginated.out"
 
 # An intermediate skip can be bypassed only while its exact attempt remains
 # current, including after the older candidate's successful jobs were read.

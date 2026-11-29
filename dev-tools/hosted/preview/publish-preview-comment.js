@@ -293,21 +293,26 @@ async function publishPreviewComment({
   };
   if (!(await verifyCurrentPublicationFence())) return;
 
-  if (requireCurrentSourceAttempt) {
+  const verifyPublicationSourceAttempt = async () => {
     let currentAttemptVerified = false;
     try {
       currentAttemptVerified = await verifyCurrentSourceAttempt(github, context);
     } catch {
       core.info(`Unable to verify the current source attempt for ${staleDescription} on PR #${prNumber}.`);
-      return;
+      return false;
     }
     if (currentAttemptVerified !== true) {
       core.info(`Skipping ${staleDescription} for PR #${prNumber}: the pinned source attempt is no longer verified.`);
-      return;
+      return false;
     }
-    // The run and PR APIs are separate reads. Check the comparison again after
-    // the run lookup to catch an update observed while that lookup was in flight.
+    return true;
+  };
+  if (requireCurrentSourceAttempt) {
+    if (!(await verifyPublicationSourceAttempt())) return;
     if (!(await verifyCurrentPublicationFence())) return;
+    // The run and PR APIs are separate reads. Observe the source again after
+    // checking the comparison, immediately before any comment changes.
+    if (!(await verifyPublicationSourceAttempt())) return;
   }
 
   const reclaimedComment = previewComments.find((comment) =>

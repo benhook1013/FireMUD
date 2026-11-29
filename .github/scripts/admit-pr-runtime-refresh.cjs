@@ -15,6 +15,7 @@ module.exports = async function admitPrRuntimeRefresh({
   const admissionPath = '.github/workflows/admit-pr-runtime-refresh.yml';
   const requiredFields = ['pr_number', 'base_ref', 'base_sha', 'head_sha', 'merge_sha'];
   const shaPattern = /^[0-9a-f]{40}$/;
+  const isSha = value => typeof value === 'string' && value.length === 40 && shaPattern.test(value);
   const activeStatuses = new Set(['queued', 'waiting', 'requested', 'pending', 'in_progress']);
   const inventoryEvents = ['pull_request', 'repository_dispatch'];
   const inventoryPages = 3;
@@ -168,15 +169,15 @@ module.exports = async function admitPrRuntimeRefresh({
       return transientIdentityRead(error);
     }
     const commit = dataOf(commitResponse);
-    if (commit?.sha !== reportedMerge || !Array.isArray(commit.parents) ||
-        commit.parents.length !== 2 || commit.parents[1]?.sha !== input.head_sha) return false;
+    if (commit?.sha !== reportedMerge || !Array.isArray(commit.parents) || commit.parents.length !== 2 ||
+        !commit.parents.every(parent => isSha(parent?.sha))) return false;
     const mergeBase = commit.parents[0]?.sha;
+    const mergeHead = commit.parents[1]?.sha;
     if (reportedMerge !== input.merge_sha) {
-      // GitHub can still report an older test merge while the pinned base is live.
-      return typeof mergeBase === 'string' && shaPattern.test(mergeBase) &&
-        mergeBase !== input.base_sha ? null : false;
+      // The live target can be current before GitHub refreshes its test merge.
+      return mergeBase !== input.base_sha || mergeHead !== input.head_sha ? null : false;
     }
-    if (mergeBase !== input.base_sha) return false;
+    if (mergeBase !== input.base_sha || mergeHead !== input.head_sha) return false;
     let fresh;
     try {
       fresh = dataOf(await github.rest.pulls.get({...contextRepo, pull_number: pullNumber,
@@ -372,6 +373,25 @@ module.exports = async function admitPrRuntimeRefresh({
     return [...merged.values()];
   };
   const rankRuns = (left, right) => Date.parse(right.created_at) - Date.parse(left.created_at);
+  const collectCompletedSuccessors = async (createdSince, runs) => {
+    for (const event of inventoryEvents) {
+      const completed = [];
+      await collectInventory(event, 'completed', createdSince, completed);
+      if (event === 'repository_dispatch' && completed.length > 0) {
+        const claim = await latestClaim();
+        if (claim) {
+          for (const run of completed) {
+            if (Date.parse(run.created_at) >= Date.parse(claim.date) &&
+                await receiverClaimJobs(run, claim) && await completedReceiverStillCurrent(run)) {
+              runs.push(run);
+            }
+          }
+        }
+      } else {
+        runs.push(...completed);
+      }
+    }
+  };
   const readNewestExact = async () => {
     const exactRuns = [];
     try {
@@ -385,24 +405,7 @@ module.exports = async function admitPrRuntimeRefresh({
       activeRuns.sort(rankRuns);
       if (activeRuns.length === 0) return null;
       // An older active producer only matters if no newer completed run supersedes it.
-      const createdSince = secondsUtc(Date.parse(activeRuns[0].created_at));
-      for (const event of inventoryEvents) {
-        const completed = [];
-        await collectInventory(event, 'completed', createdSince, completed);
-        if (event === 'repository_dispatch' && completed.length > 0) {
-          const claim = await latestClaim();
-          if (claim) {
-            for (const run of completed) {
-              if (Date.parse(run.created_at) >= Date.parse(claim.date) &&
-                  await receiverClaimJobs(run, claim) && await completedReceiverStillCurrent(run)) {
-                activeRuns.push(run);
-              }
-            }
-          }
-        } else {
-          activeRuns.push(...completed);
-        }
-      }
+      await collectCompletedSuccessors(secondsUtc(Date.parse(activeRuns[0].created_at)), activeRuns);
       const mergedRuns = mergeRunObservations(activeRuns);
       mergedRuns.sort(rankRuns);
       if (mergedRuns.length > 1 && Date.parse(mergedRuns[0].created_at) === Date.parse(mergedRuns[1].created_at)) {
@@ -442,6 +445,17 @@ module.exports = async function admitPrRuntimeRefresh({
       return false;
     }
   };
+  const noCompletedSuccessor = async producer => {
+    const completed = [];
+    const producerTime = Date.parse(producer.created_at);
+    try {
+      await collectCompletedSuccessors(secondsUtc(producerTime), completed);
+      return !completed.some(run => Date.parse(run.created_at) >= producerTime);
+    } catch {
+      core.warning('Runtime successor inventory was incomplete; preserving the required refresh fallback.');
+      return false;
+    }
+  };
   const tuple = Object.fromEntries(requiredFields.map(field => [field, input[field]]));
   const sha256 = value => createHash('sha256').update(value, 'utf8').digest('hex');
   const baseRefHash = sha256(input.base_ref);
@@ -451,7 +465,6 @@ module.exports = async function admitPrRuntimeRefresh({
   const claimMessage = (generation, witness_sha256, owner_revision) =>
     `${JSON.stringify({...tuple, generation: String(generation), witness_sha256, owner_revision})}\n`;
   const tagger = {name: 'FireMUD Runtime Refresh', email: 'runtime-refresh@firemud.dev'};
-  const isSha = value => typeof value === 'string' && value.length === 40 && shaPattern.test(value);
   const unsent = {kind: 'unsent', description: 'Pre-dispatch refusal'};
   const dispatchRejection = {kind: 'rejected', description: 'Dispatch rejection'};
   const preSendUnavailable = {kind: 'pre-send-unavailable', description: 'Final identity read failure'};
@@ -945,7 +958,8 @@ module.exports = async function admitPrRuntimeRefresh({
   }
   // A producer may have appeared while the PR comparison was resolving.
   const currentProducer = await readNewestExact();
-  if (currentProducer && isExactActiveRun(currentProducer) && await selectedProducerIsActive(currentProducer)) {
+  if (currentProducer && isExactActiveRun(currentProducer) && await selectedProducerIsActive(currentProducer) &&
+      await noCompletedSuccessor(currentProducer)) {
     core.info('The unique newest exact runtime producer is already active; no dispatch.');
     return 'already-active';
   }

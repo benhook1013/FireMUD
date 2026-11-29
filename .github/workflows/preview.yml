@@ -362,6 +362,7 @@ jobs:
               exit 1
             fi
             if [[ -n "${PLANNED_IMAGE_TAG:-}" && "$PLANNED_IMAGE_TAG" != "$IMAGE_TAG" ]]; then
+              record_obsolete_retry open
               echo "::error title=Stale preview image identity::The current PR image identity no longer matches the reconciler request." >&2
               exit 1
             fi
@@ -667,16 +668,22 @@ jobs:
                 echo "::error title=Stale preview merge ref::Could not positively re-read the retry's current PR comparison." >&2
                 exit 1
               }
+              jq -es --arg repo "$GITHUB_REPOSITORY" --arg pr "$PR_NUMBER" '
+                length == 1 and (.[0] | (.number | type == "number" and tostring == $pr)
+                  and .base.repo.full_name == $repo and .head.repo.full_name == $repo)
+              ' <<<"$current_pr" >/dev/null || exit 1
+              if jq -e '.state == "closed"' <<<"$current_pr" >/dev/null; then
+                echo "The retry's exact PR is closed; no artifact was created."
+                echo 'no_handoff=true' >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               current_base_ref="$(jq -er '.base.ref | select(type == "string" and test("^[A-Za-z0-9._/-]+$"))' <<<"$current_pr")" || exit 1
               current_base_json="$(GH_TOKEN="$retry_read_token" timeout 20s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${current_base_ref}")" || exit 1
               current_base="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_base_json")" || exit 1
               current_head="$(jq -er '.head.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$current_pr")" || exit 1
               if [[ "${CHECKOUT_OUTCOME:-success}" == failure ]] &&
                 { [[ "${current_base,,}" != "$BASE_SHA" ]] || [[ "${current_head,,}" != "$HEAD_SHA" ]]; } &&
-                jq -es --arg repo "$GITHUB_REPOSITORY" --arg pr "$PR_NUMBER" '
-                  length == 1 and (.[0] | .state == "open" and (.number | type == "number" and tostring == $pr)
-                    and .base.repo.full_name == $repo and .head.repo.full_name == $repo)
-                ' <<<"$current_pr" >/dev/null &&
+                jq -e '.state == "open"' <<<"$current_pr" >/dev/null &&
                 jq -es --arg ref "refs/heads/$current_base_ref" 'length == 1 and .[0].ref == $ref' \
                   <<<"$current_base_json" >/dev/null; then
                 echo "The retry's planned head or base is obsolete after checkout failed; no artifact was created."

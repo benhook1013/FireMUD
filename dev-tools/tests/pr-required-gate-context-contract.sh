@@ -1122,6 +1122,8 @@ const execute = new Function("github", "context", "core", "Date", "setTimeout", 
 async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   let now = 1000;
   let runLookups = 0;
+  const latestRunsRead = [];
+  const exactJobInventoriesRead = [];
   const start = now;
   const movedBase = "f".repeat(40), movedMerge = "e".repeat(40);
   const baseMoved = () => selectionCase === "cancelled-live-tuple-moves" && now - start >= 4 * 60 * 1000;
@@ -1159,6 +1161,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       getWorkflow: async () => ({data: {id: 7, path: ".github/workflows/runtime-images.yml", name: "Build Runtime Images"}}),
       getWorkflowRun: async ({run_id}) => {
         runLookups += 1;
+        latestRunsRead.push(run_id);
         if (selectionCase === "sole-final-attempt-transient" && runLookups <= 4) {
           throw Object.assign(new Error("final attempt temporarily unavailable"), {status: 503});
         }
@@ -1175,6 +1178,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     return {data: cancelledSource(input.run_id)};
   }, paginate: async (method, input) => {
     assert.equal(input.attempt_number, 1);
+    exactJobInventoriesRead.push([input.run_id, input.attempt_number]);
     if (!cancelledReads.has(input.run_id)) {
       return [{ id: input.run_id + 100, run_id: input.run_id, name: "PR Full-Stack Smoke", status: "completed", conclusion: "success",
         steps: [{ name: "Run credential-free full-stack smoke", status: "completed", conclusion: "success" }] }];
@@ -1243,7 +1247,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const clock = { now: () => now, parse: Date.parse };
   const sleep = (callback, duration) => { now += duration; queueMicrotask(callback); };
   await execute(github, context, core, clock, sleep);
-  return { failures, minutes: (now - start) / 60000, runLookups, replacementSearchMinutes };
+  return { failures, minutes: (now - start) / 60000, runLookups, replacementSearchMinutes,
+    latestRunsRead, exactJobInventoriesRead };
 }
 (async () => {
   const success = await scenario("success", 30);
@@ -1295,7 +1300,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     "a first verified comparison permits the absence decision without restarting the clock");
   const visibleOnFirstComparison = await scenario("cancelled", 0, "cancelled-replacement-visible-on-first-comparison");
   assert.equal(visibleOnFirstComparison.minutes, 8);
+  assert.equal(visibleOnFirstComparison.replacementSearchMinutes[0], 8);
   assert(visibleOnFirstComparison.replacementSearchMinutes.every(minute => minute === 8));
+  assert(visibleOnFirstComparison.latestRunsRead.includes(44));
+  assert(visibleOnFirstComparison.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 1));
   assert.deepEqual(visibleOnFirstComparison.failures, [],
     "a replacement already visible when the first verified comparison is available still qualifies");
   const movedCancellation = await scenario("cancelled", 0, "cancelled-live-tuple-moves");

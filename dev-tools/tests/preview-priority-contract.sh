@@ -235,8 +235,7 @@ if [[ "$1" == get && "$2" == namespace && "$3" == pr-901 &&
     fi
     rm -f "${FAKE_ANNOTATE_FAILURE_MARKER:?}"
   fi
-  if [[ "${FAKE_RETRY_RUNTIME_DELETED_AFTER_REQUEST:-false}" == true &&
-    -f "$FAKE_RUNTIME_DELETE_UID_LOG" ]]; then
+  if [[ -f "$FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER" ]]; then
     exit 0
   fi
   canonical_head() {
@@ -440,6 +439,9 @@ if [[ "$1" == delete && "$2" == --raw && "$4" == -f && "$5" == - ]]; then
     if [[ -z "$delete_resource_version" || "$delete_resource_version" != "$expected_delete_version" ]]; then
       exit 1
     fi
+  fi
+  if [[ "${FAKE_RETRY_RUNTIME_DELETED_AFTER_REQUEST:-false}" == true && "${3##*/}" == pr-901 ]]; then
+    : > "$FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER"
   fi
   exit 0
 fi
@@ -930,6 +932,9 @@ case "$resource" in
         '{ref:$ref,object:{sha:$sha}}'
     fi
     ;;
+  */pulls/900/files\?per_page=100)
+    printf '%s' '[[{"filename":"build.gradle.kts"}]]'
+    ;;
   */pulls/901/files\?per_page=100)
     if [[ -n "${FAKE_RECONCILER_RESOLUTION_LOG:-}" ]]; then
       printf '%s\n' "$resource" >> "$FAKE_RECONCILER_RESOLUTION_LOG"
@@ -1022,10 +1027,11 @@ case "$resource" in
         --arg author "${FAKE_TARGET_AUTHOR:-human}" \
         --argjson labels "$labels_json" \
         --arg base_sha "${FAKE_TARGET_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}" \
-        --arg merge_sha cccccccccccccccccccccccccccccccccccccccc \
+        --argjson number "${FAKE_TARGET_PR_NUMBER_JSON:-900}" \
+        --argjson merge_sha "${FAKE_TARGET_MERGE_SHA_JSON:-\"cccccccccccccccccccccccccccccccccccccccc\"}" \
         --argjson mergeable "$mergeable_json" \
         --arg mergeable_state "$mergeable_state" \
-        '{number:900, state: $state, head: {sha: $head, repo: {full_name: $repository}}, base: {ref: $base, sha: $base_sha, repo: {full_name: "example/FireMUD"}}, merge_commit_sha: $merge_sha, mergeable: $mergeable, mergeable_state: $mergeable_state, user: {login: $author}, labels: $labels}'
+        '{number:$number, changed_files:1, state: $state, head: {sha: $head, repo: {full_name: $repository}}, base: {ref: $base, sha: $base_sha, repo: {full_name: "example/FireMUD"}}, merge_commit_sha: $merge_sha, mergeable: $mergeable, mergeable_state: $mergeable_state, user: {login: $author}, labels: $labels}'
       exit 0
     fi
     if [[ "${FAKE_TARGET_JQ_QUERY_FAIL:-false}" == true ]]; then
@@ -1413,6 +1419,7 @@ export FAKE_NAMESPACE_SNAPSHOT_LOG="$TEMP_DIR/namespace-snapshot.log"
 export FAKE_NAMESPACE_SNAPSHOT_CALLS="$TEMP_DIR/namespace-snapshot-calls"
 export FAKE_RUNTIME_KUBECTL_LOG="$TEMP_DIR/runtime-kubectl.log"
 export FAKE_RUNTIME_DELETE_UID_LOG="$TEMP_DIR/runtime-delete-uid.log"
+export FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER="$TEMP_DIR/retry-runtime-accepted-delete"
 export FAKE_RUNTIME_NAMESPACE_DELETED_MARKER="$TEMP_DIR/runtime-namespace-deleted"
 export FAKE_RUNTIME_WAIT_MARKER="$TEMP_DIR/runtime-wait-failed"
 export FAKE_HELM_LOG="$TEMP_DIR/helm.log"
@@ -1439,7 +1446,7 @@ invalid_json_labels_base64="$(printf '%s' '{invalid-json' | base64 | tr -d '\n')
 reset_case() {
   rm -f "$FAKE_RETRY_HOLDER_READ_MARKER" "$FAKE_FINAL_CONSUMER_READ_MARKER" "$FAKE_RETRY_POST_ACK_GET_MARKER" \
     "$FAKE_CONSUMER_RERAN_MARKER" "$FAKE_SOURCE_RERAN_MARKER"
-  rm -f "$FAKE_DELETE_LOG" "$FAKE_DELETE_TIMEOUT_LOG" "$FAKE_PUBLISH_LOG" "$FAKE_PUBLISHED_STATE" "$FAKE_PUBLISH_CALLS" "$FAKE_SOURCE_BINDING_CALLS" "$FAKE_COMMENT_METHOD_LOG" "$FAKE_COMMENT_TARGET_LOG" "$FAKE_PREVIOUS_COMMENT_ID_LOG" "$FAKE_ANNOTATE_LOG" "$FAKE_ANNOTATE_FAILURE_MARKER" "$FAKE_DISPATCH_LOG" "$FAKE_RETRY_PATCH_LOG" "$FAKE_RETRY_HOLDER" "$FAKE_TRUSTED_CONSUMER_COMPLETED_MARKER" "$FAKE_SLEEP_LOG" "$FAKE_NAMESPACE_LIST_CALLS" "$FAKE_RECENT_HANDOFF_LOOKUP_LOG" "$FAKE_TARGET_CALLS" "$FAKE_TARGET_METADATA_CALLS" "$FAKE_PR_101_CALLS" "$FAKE_PRUNE_QUERY_LOG" "$FAKE_PRIORITY_QUERY_LOG" "$FAKE_NAMESPACE_JSON_CALLS" "$FAKE_RECONCILER_RESOLUTION_LOG" "$FAKE_NAMESPACE_SNAPSHOT_LOG" "$FAKE_NAMESPACE_SNAPSHOT_CALLS" "$FAKE_RUNTIME_KUBECTL_LOG" "$FAKE_RUNTIME_DELETE_UID_LOG" "$FAKE_RUNTIME_NAMESPACE_DELETED_MARKER" "$FAKE_RUNTIME_WAIT_MARKER" "$FAKE_HELM_LOG" "$FAKE_IDENTITY_LOG" "$FAKE_IDENTITY_LIST_KUBECONFIG_LOG" "$FAKE_IDENTITY_REQUEST_LOG" "$FAKE_IDENTITY_WAIT_LOG" "$FAKE_OPERATION_SEQUENCE" "$TEMP_DIR/output"
+  rm -f "$FAKE_DELETE_LOG" "$FAKE_DELETE_TIMEOUT_LOG" "$FAKE_PUBLISH_LOG" "$FAKE_PUBLISHED_STATE" "$FAKE_PUBLISH_CALLS" "$FAKE_SOURCE_BINDING_CALLS" "$FAKE_COMMENT_METHOD_LOG" "$FAKE_COMMENT_TARGET_LOG" "$FAKE_PREVIOUS_COMMENT_ID_LOG" "$FAKE_ANNOTATE_LOG" "$FAKE_ANNOTATE_FAILURE_MARKER" "$FAKE_DISPATCH_LOG" "$FAKE_RETRY_PATCH_LOG" "$FAKE_RETRY_HOLDER" "$FAKE_TRUSTED_CONSUMER_COMPLETED_MARKER" "$FAKE_SLEEP_LOG" "$FAKE_NAMESPACE_LIST_CALLS" "$FAKE_RECENT_HANDOFF_LOOKUP_LOG" "$FAKE_TARGET_CALLS" "$FAKE_TARGET_METADATA_CALLS" "$FAKE_PR_101_CALLS" "$FAKE_PRUNE_QUERY_LOG" "$FAKE_PRIORITY_QUERY_LOG" "$FAKE_NAMESPACE_JSON_CALLS" "$FAKE_RECONCILER_RESOLUTION_LOG" "$FAKE_NAMESPACE_SNAPSHOT_LOG" "$FAKE_NAMESPACE_SNAPSHOT_CALLS" "$FAKE_RUNTIME_KUBECTL_LOG" "$FAKE_RUNTIME_DELETE_UID_LOG" "$FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER" "$FAKE_RUNTIME_NAMESPACE_DELETED_MARKER" "$FAKE_RUNTIME_WAIT_MARKER" "$FAKE_HELM_LOG" "$FAKE_IDENTITY_LOG" "$FAKE_IDENTITY_LIST_KUBECONFIG_LOG" "$FAKE_IDENTITY_REQUEST_LOG" "$FAKE_IDENTITY_WAIT_LOG" "$FAKE_OPERATION_SEQUENCE" "$TEMP_DIR/output"
   export GITHUB_OUTPUT="$TEMP_DIR/output"
   export FAKE_TARGET_PRIORITY=true
   export FAKE_TARGET_LABELS_VALID=valid
@@ -2354,9 +2361,10 @@ run_proof_retry_contract() (
     FAKE_RUNTIME_NAMESPACE_UID=uid-pr-901 bash "$DELETE_HOSTED_NAMESPACE" pr-901 pr-901 >"$case_output"
   assert_retry_count 3
   test "$(<"$FAKE_RUNTIME_DELETE_UID_LOG")" = uid-pr-901
+  test -e "$FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER"
   # Stop between deletion and restore. There is no recreated Namespace or
   # workflow output to recover, and the next callback still sees count three.
-  FAKE_PR_901_NAMESPACE_ABSENT=true fixture_reconcile >"$case_output" 2>&1
+  fixture_reconcile >"$case_output" 2>&1
   assert_retry_count 3
   test "$(wc -l < "$FAKE_DISPATCH_LOG")" -eq 1
   if grep -Fq 'proof_retry_nonce' "$FAKE_DISPATCH_LOG"; then exit 1; fi
@@ -2366,7 +2374,7 @@ run_proof_retry_contract() (
   reset_case
   local previous_legacy
   previous_legacy="$(jq -c '.["firemud.dev/proof-retry-count"] = "1"' <<<"$legacy")"
-  if FAKE_RUNTIME_DELETE_CURRENT_VERSION=rv-higher-legacy \
+  if FAKE_RUNTIME_DELETE_CURRENT_VERSION=rv-higher-legacy FAKE_RETRY_RUNTIME_DELETED_AFTER_REQUEST=true \
     FAKE_LEGACY_RETRY_JSON="$previous_legacy" FAKE_RUNTIME_NAMESPACE_UID=uid-pr-901 \
     bash "$DELETE_HOSTED_NAMESPACE" pr-901 pr-901 >"$case_output" 2>&1; then
     echo 'hosted deletion crossed an intervening higher retry count' >&2
@@ -2375,11 +2383,13 @@ run_proof_retry_contract() (
   assert_retry_count 1
   test ! -e "$FAKE_RUNTIME_WAIT_MARKER"
   grep -Fxq uid-pr-901 "$FAKE_RUNTIME_DELETE_UID_LOG"
+  test ! -e "$FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER"
   # Only the second request can make the Namespace disappear in this fixture.
   rm -f "$FAKE_RUNTIME_DELETE_UID_LOG"
   FAKE_LEGACY_RETRY_JSON="$legacy" FAKE_RETRY_RUNTIME_DELETED_AFTER_REQUEST=true \
     FAKE_RUNTIME_NAMESPACE_UID=uid-pr-901 bash "$DELETE_HOSTED_NAMESPACE" pr-901 pr-901 >"$case_output"
   assert_retry_count 3
+  test -e "$FAKE_RETRY_RUNTIME_ACCEPTED_DELETE_MARKER"
   jq -se 'length == 2 and .[1][0].value == "uid-holder" and .[1][1].value == "2"
     and (.[1][2].value | fromjson | .count == 3)' "$FAKE_RETRY_PATCH_LOG" >/dev/null
 
@@ -2790,6 +2800,7 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
   previous_base=dddddddddddddddddddddddddddddddddddddddd
   previous_merge=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
   # Stub only the checkout observation; provider calls use the local gh fixture.
+  # shellcheck disable=SC2329 # Invoked by the child shell after export.
   git() {
     case "$*" in
       "-C candidate rev-parse --verify HEAD^{commit}") printf '%s\n' "$current_merge" ;;
@@ -2819,29 +2830,45 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" \
     fi
   done
 
-  for checkout_case in changed-comparison unchanged-conflict unavailable-comparison; do
+  for checkout_case in changed-comparison unchanged-conflict unavailable-comparison closed closed-wrong-number closed-malformed-number closed-unavailable; do
     reset_case
     : >"$TEMP_DIR/render.output"
     status=0
     planned_base="$previous_base"
     planned_merge="$previous_merge"
     query_fail=false
+    pr_state=open
+    pr_number_json=900
+    base_ref_status=''
+    merge_sha_json='"cccccccccccccccccccccccccccccccccccccccc"'
+    if [[ "$checkout_case" == closed* ]]; then
+      pr_state=closed
+      base_ref_status=404
+      merge_sha_json=null
+    fi
     case "$checkout_case" in
       unchanged-conflict)
         planned_base="$FAKE_TARGET_BASE_SHA"
         planned_merge="$current_merge"
         ;;
-      unavailable-comparison) query_fail=true ;;
+      unavailable-comparison|closed-unavailable) query_fail=true ;;
+      closed-wrong-number) pr_number_json=901 ;;
+      closed-malformed-number) pr_number_json='"900"' ;;
     esac
-    CHECKOUT_OUTCOME=failure FAKE_TARGET_HEAD="$current_head" \
-      FAKE_TARGET_RAW_QUERY_FAIL="$query_fail" FAKE_TARGET_MERGEABILITY_SEQUENCE=conflict \
+    CHECKOUT_OUTCOME=failure FAKE_TARGET_HEAD="$current_head" FAKE_TARGET_STATE="$pr_state" \
+      FAKE_TARGET_PR_NUMBER_JSON="$pr_number_json" FAKE_TARGET_MERGE_SHA_JSON="$merge_sha_json" \
+      FAKE_PRUNE_BASE_REF_STATUS="$base_ref_status" FAKE_TARGET_RAW_QUERY_FAIL="$query_fail" FAKE_TARGET_MERGEABILITY_SEQUENCE=conflict \
       PR_NUMBER=900 BASE_SHA="$planned_base" HEAD_SHA="$current_head" PLANNED_MERGE_SHA="$planned_merge" \
       PROOF_RETRY_NONCE=01234567-0123-4123-8123-0123456789ab GITHUB_OUTPUT="$TEMP_DIR/render.output" \
       bash "$render_step" >"$TEMP_DIR/render.log" 2>&1 || status=$?
-    if [[ "$checkout_case" == changed-comparison ]]; then
+    if [[ "$checkout_case" == changed-comparison || "$checkout_case" == closed ]]; then
       if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/render.log" >&2; exit 1; fi
       test "$(<"$TEMP_DIR/render.output")" = 'no_handoff=true'
-      grep -Fq 'planned head or base is obsolete after checkout failed' "$TEMP_DIR/render.log"
+      if [[ "$checkout_case" == closed ]]; then
+        grep -Fq "The retry's exact PR is closed" "$TEMP_DIR/render.log"
+      else
+        grep -Fq 'planned head or base is obsolete after checkout failed' "$TEMP_DIR/render.log"
+      fi
     else
       test "$status" -eq 1
       test ! -s "$TEMP_DIR/render.output"
@@ -2857,30 +2884,43 @@ extract_workflow_step_run "$ROOT_DIR/.github/workflows/preview.yml" "Derive prev
   head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   merge=cccccccccccccccccccccccccccccccccccccccc
   nonce=01234567-0123-4123-8123-0123456789ab
-  for plan_case in closed wrong-repository unavailable-pr invalid-image; do
+  for plan_case in closed wrong-repository unavailable-pr invalid-image changed-image ordinary-changed-image malformed-image-identity; do
     repository="$GITHUB_REPOSITORY"
     query_fail=false
     image="$base"
+    pr_number_json=900
+    pr_state=closed
+    base_ref_status=404
+    retry_nonce="$nonce"
+    retry_uid=uid-pr-900
+    if [[ "$plan_case" == *changed-image || "$plan_case" == malformed-image-identity ]]; then
+      pr_state=open
+      base_ref_status=''
+    fi
     case "$plan_case" in
       wrong-repository) repository=example/other ;;
       unavailable-pr) query_fail=true ;;
       invalid-image) image=another-image ;;
+      ordinary-changed-image) retry_nonce=''; retry_uid='' ;;
+      malformed-image-identity) pr_number_json='"900"' ;;
     esac
     : >"$TEMP_DIR/derive.output"
     status=0
     EVENT_NAME=repository_dispatch EVENT_ACTION=preview-deploy CLIENT_ACTION=deploy \
       GITHUB_REF=refs/heads/develop DEFAULT_BRANCH=develop CLIENT_PR_NUMBER=900 CLIENT_HEAD_SHA="$head" CLIENT_BASE_REF=develop CLIENT_BASE_SHA="$base" \
       CLIENT_MERGE_SHA="$merge" CLIENT_IMAGE_TAG="$image" CLIENT_PREVIEW_DOMAIN=preview.firedevops.net \
-      CLIENT_PROOF_RETRY_NAMESPACE_UID=uid-pr-900 CLIENT_PROOF_RETRY_NONCE="$nonce" \
-      FAKE_TARGET_STATE=closed FAKE_TARGET_REPOSITORY="$repository" FAKE_TARGET_RAW_QUERY_FAIL="$query_fail" \
-      FAKE_PRUNE_BASE_REF_STATUS=404 GITHUB_OUTPUT="$TEMP_DIR/derive.output" \
+      CLIENT_PROOF_RETRY_NAMESPACE_UID="$retry_uid" CLIENT_PROOF_RETRY_NONCE="$retry_nonce" \
+      FAKE_TARGET_STATE="$pr_state" FAKE_TARGET_PR_NUMBER_JSON="$pr_number_json" \
+      FAKE_TARGET_REPOSITORY="$repository" FAKE_TARGET_RAW_QUERY_FAIL="$query_fail" \
+      FAKE_PRUNE_BASE_REF_STATUS="$base_ref_status" GITHUB_OUTPUT="$TEMP_DIR/derive.output" \
       bash "$derive_step" >"$TEMP_DIR/derive.log" 2>&1 || status=$?
-    if [[ "$plan_case" == closed ]]; then
+    if [[ "$plan_case" == closed || "$plan_case" == changed-image ]]; then
       if [[ "$status" -ne 0 ]]; then cat "$TEMP_DIR/derive.log" >&2; exit 1; fi
       test "$(<"$TEMP_DIR/derive.output")" = "obsolete_retry_nonce=$nonce"
     else
       test "$status" -ne 0
       test ! -s "$TEMP_DIR/derive.output"
+      if [[ "$pr_state" == open ]]; then grep -Fq 'Stale preview image identity' "$TEMP_DIR/derive.log"; fi
     fi
   done
 )
@@ -4565,6 +4605,7 @@ for tuple_case in current qualified native_merge_associated native_merge_qualifi
     test ! -e "$FAKE_ANNOTATE_LOG"
     test ! -e "$FAKE_DISPATCH_LOG"
   else
+    test "$reconcile_status" -eq 0
     grep -Fqx \
       "Dispatching preview render for PR #901 (${preview_base_sha}/${preview_head_sha}/${preview_merge_sha}/${preview_image_tag}) from trusted ref develop" \
       "$reconciler_pull_request_output"

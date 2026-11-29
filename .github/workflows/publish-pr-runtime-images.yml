@@ -90,13 +90,18 @@ jobs:
             }
             const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
             const deadline = Date.now() + 120000;
-            const expiryReadOptions = (options, deadlineError = "publication expiry proof exceeded its bounded deadline") => {
+            const missingSourceSuccess = "publication source did not reach a real terminal success within the bounded wait";
+            const remainingTime = deadlineError => {
               const remaining = deadline - Date.now();
               if (remaining <= 0) throw new Error(deadlineError);
-              return {...options, request: {signal: AbortSignal.timeout(remaining)}};
+              return remaining;
             };
+            const expiryReadOptions = (options, deadlineError = "publication expiry proof exceeded its bounded deadline") =>
+              ({...options, request: {signal: AbortSignal.timeout(remainingTime(deadlineError))}});
             const missingPlayEvidence = "Exact runtime attempt PLAY exception step evidence is unavailable within the bounded wait.";
             let waitingForPlayEvidence = false;
+            const sourceWaitError = () => waitingForPlayEvidence ? missingPlayEvidence : missingSourceSuccess;
+            const sourceReadOptions = options => expiryReadOptions(options, sourceWaitError());
             const timestamp = value => {
               const match = typeof value === "string" &&
                 /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
@@ -119,10 +124,10 @@ jobs:
                 observed.repository?.full_name === repository && observed.head_repository?.full_name === repository;
             };
             for (;;) {
-              const sourceReadOptions = options => waitingForPlayEvidence ? expiryReadOptions(options, missingPlayEvidence) : options;
               const { data: run } = await github.rest.actions.getWorkflowRun(sourceReadOptions({
                 ...context.repo, run_id: sourceId,
               }));
+              remainingTime(sourceWaitError());
               const title = typeof run.display_title === "string" && run.display_title.match(titlePattern);
               if (run.id !== sourceId || run.workflow_id !== workflow.id ||
                   !positiveInteger(run.run_attempt) ||
@@ -173,6 +178,7 @@ jobs:
                   step?.name === "Known canonical transition PLAY failure with successful authenticated cleanup");
                 if (playMarkers.length > 1) throw new Error("Exact runtime attempt has ambiguous PLAY exception step evidence.");
                 const [playMarker] = playMarkers;
+                remainingTime(sourceWaitError());
                 if (playMarker?.status === "completed" && playMarker.conclusion === "success") {
                   core.notice("CI passed under the canonical PLAY transition exception; no runtime images are eligible for publication.");
                   return;
@@ -255,6 +261,7 @@ jobs:
                   core.setOutput("expired_artifact", `source-${sourceId}-${sourceAttempt} artifact-${artifact.id} ${artifact.digest}`);
                   return;
                 }
+                remainingTime(sourceWaitError());
                 core.setOutput("source", JSON.stringify(run));
                 core.setOutput("title", run.display_title);
                 core.setOutput("artifact_name", artifactName);
@@ -263,10 +270,10 @@ jobs:
                 break;
               }
               if (callback || !["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status) ||
-                  run.conclusion != null || Date.now() >= deadline) {
-                throw new Error("publication source did not reach a real terminal success within the bounded wait");
+                  run.conclusion != null) {
+                throw new Error(missingSourceSuccess);
               }
-              await new Promise(resolve => setTimeout(resolve, 2000));
+              await new Promise(resolve => setTimeout(resolve, Math.min(2000, remainingTime(missingSourceSuccess))));
             }
 
       - name: Exact runtime artifact expired ${{ steps.resolve.outputs.expired_artifact }}
