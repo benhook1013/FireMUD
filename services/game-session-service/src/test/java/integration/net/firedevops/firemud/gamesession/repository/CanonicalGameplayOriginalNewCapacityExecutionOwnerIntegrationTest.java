@@ -1102,7 +1102,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThatThrownBy(() ->
               capacityOwner()
                   .authorize(source, bound, account, issuer, controlledCapacity, deadline()))
-          .isInstanceOf(IllegalStateException.class);
+          .isExactlyInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate")
+          .satisfies(failure -> {
+            var refusal = failure.getStackTrace()[1];
+            assertThat(refusal.getClassName())
+                .isEqualTo(CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName());
+            assertThat(refusal.getMethodName()).isEqualTo("requireSelectedOwner");
+          });
     }
     assertThat(sqlImage()).isEqualTo(rows);
     assertThat(physicalImage()).isEqualTo(physical);

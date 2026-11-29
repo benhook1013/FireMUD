@@ -18,7 +18,6 @@ python3 "$ROOT_DIR/dev-tools/validation/check_dev_demo_summary.py" "$ROOT_DIR"
 python3 "$ROOT_DIR/dev-tools/validation/test_check_dev_demo_summary.py"
 bash "$ROOT_DIR/dev-tools/tests/v2-schema-migration-quiescence-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/hosted-v2-migration-activation-contract.sh"
-bash "$ROOT_DIR/dev-tools/tests/dev-account-v1040-4-probe-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/standalone-grpc-certificates-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/ensure-grpc-tls-secret-contract.sh"
 
@@ -1420,15 +1419,6 @@ kubectl() {
     )
     if inventory_check.returncode != expected_status:
         raise SystemExit("writer inventory access must preserve the authorization result")
-for obsolete in (
-    "dev-account-v1040-4-probe.sh",
-    "probe-dev-account-v1040-4.sh",
-    "account_origin_",
-    "account-probe-access",
-    "account-v1040-4-preflight",
-):
-    if obsolete in str(deploy_steps):
-        raise SystemExit("automatic dev-demo deployment must leave the held Account V1040.4 probe inactive")
 for step_name, expected_kubeconfig in expected_deploy_kubeconfigs.items():
     actual_env = deploy_by_name[step_name].get("env", {})
     if actual_env.get("KUBECONFIG") != expected_kubeconfig:

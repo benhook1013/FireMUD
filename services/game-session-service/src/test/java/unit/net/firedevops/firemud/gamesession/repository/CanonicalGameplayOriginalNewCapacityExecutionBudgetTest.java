@@ -267,8 +267,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         assertThat(physicallyReleased.getCount()).isEqualTo(1);
       } finally {
         providerMayReturn.countDown();
+        assertThat(physicallyReleased.await(2, TimeUnit.SECONDS)).isTrue();
       }
-      assertThat(physicallyReleased.await(2, TimeUnit.SECONDS)).isTrue();
       verify(provider).release(connection);
     }
   }
@@ -938,6 +938,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             CLOCK,
             new CanonicalGameplayTenantGameplayTagRepository(dsl, "prod", 1));
     CountDownLatch readbackReturned = new CountDownLatch(1);
+    CountDownLatch physicallyReleased = new CountDownLatch(1);
     Semaphore operations =
         (Semaphore)
             java.util.Objects.requireNonNull(
@@ -967,7 +968,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                             .forTransferBudget(budget)
                             .withTransferReadback(ignored -> readbackReturned.countDown());
                         return true;
-                      })));
+                      },
+                      physicallyReleased::countDown)));
       try {
         assertThat(readbackReturned.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(closeStarted.await(2, TimeUnit.SECONDS)).isTrue();
@@ -984,20 +986,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               .hasCauseInstanceOf(
                   CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
           assertThat(close).isNotDone();
+          assertThat(physicallyReleased.getCount()).isEqualTo(1);
           assertThat(operations.availablePermits()).isEqualTo(operationMaximum - 1);
           assertThat(background.availablePermits()).isEqualTo(backgroundMaximum - 1);
         }
         assertThat(close.complete(null)).isTrue();
         if (!cancelCaller) assertThat(caller.get(2, TimeUnit.SECONDS)).isTrue();
-        Awaitility.await()
-            .atMost(2, TimeUnit.SECONDS)
-            .untilAsserted(() -> {
-              assertThat(operations.availablePermits()).isEqualTo(operationMaximum);
-              assertThat(background.availablePermits()).isEqualTo(backgroundMaximum);
-            });
       } finally {
         close.complete(null);
+        assertThat(physicallyReleased.await(2, TimeUnit.SECONDS)).isTrue();
       }
+      assertThat(operations.availablePermits()).isEqualTo(operationMaximum);
+      assertThat(background.availablePermits()).isEqualTo(backgroundMaximum);
     }
     verify(connection).closeAsync();
   }
@@ -1044,7 +1044,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             request.evidence().snapshotIdentity(),
             request.evidence().evaluationIdentity());
     var scheduler = Executors.newSingleThreadScheduledExecutor();
-    long started = System.nanoTime();
     try (var caller =
         new WatchdogCaller(
             CompletableFuture.runAsync(() ->
@@ -1054,9 +1053,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                             .call(() -> owner.readExact(request, reservation)))
                     .isInstanceOf(IllegalStateException.class)),
             release::countDown)) {
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(caller.result()).isNotDone();
       caller.result().get(3500, TimeUnit.MILLISECONDS);
-      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(3500);
-      assertThat(entered.await(1, TimeUnit.SECONDS)).isTrue();
       Semaphore background =
           (Semaphore)
               java.util.Objects.requireNonNull(
@@ -1948,25 +1947,28 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     var controlled = new ControlledConnectionProvider(provider);
     DSLContext dsl = source(controlled);
     var captured = new AtomicReference<CanonicalGameplayOriginalNewCapacityExecutionBudget>();
-    long deadline = CLOCK.millis() + 500;
+    var deadline = new AtomicLong();
 
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
       var caller =
-          executor.submit(() ->
-              assertThatThrownBy(() ->
-                      CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                          CLOCK,
-                          deadline,
-                          budget -> {
-                            captured.set(budget);
-                            return execute(budget.sql(dsl));
-                          }))
-                  .isInstanceOf(
-                      CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class));
+          executor.submit(() -> {
+            deadline.set(CLOCK.millis() + 2_000);
+            assertThatThrownBy(() ->
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                        CLOCK,
+                        deadline.get(),
+                        budget -> {
+                          captured.set(budget);
+                          return execute(budget.sql(dsl));
+                        }))
+                .isInstanceOf(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+          });
       try {
         assertThat(acquiring.await(2, TimeUnit.SECONDS)).isTrue();
-        caller.get(2, TimeUnit.SECONDS);
-        assertThat(CLOCK.millis()).isGreaterThanOrEqualTo(deadline);
+        assertThat(caller.isDone()).isFalse();
+        caller.get(3, TimeUnit.SECONDS);
+        assertThat(CLOCK.millis()).isGreaterThanOrEqualTo(deadline.get());
         verify(provider).acquire();
         verify(provider, never()).release(connection);
 

@@ -333,8 +333,11 @@ class AccountGameplayAdmissionLeaseClientTest {
     try (var client = client(server, dispatchedDeadlines, dispatchedRemainingNanos)) {
       client.init();
       byte[] originalLease = lease().canonicalJson().getBytes(StandardCharsets.UTF_8);
+      var defaultIssueLower = Deadline.after(5, TimeUnit.SECONDS);
       OriginalNewCredential received =
           client.issueOriginalNewBoundGameplayCredential(JWT, originalLease);
+      assertThat(dispatchedDeadlines.getFirst())
+          .isBetween(defaultIssueLower, Deadline.after(5, TimeUnit.SECONDS));
       byte[] receivedHandle = received.opaqueRebindHandle();
       try {
         assertThat(receivedHandle).containsExactly(handle);
@@ -351,7 +354,10 @@ class AccountGameplayAdmissionLeaseClientTest {
               received.signedBoundGsACompactJwt(), boundedReceived.signedBoundGsACompactJwt());
       assertThat(received.toString())
           .doesNotContain(JWT, signedBoundJwts.getFirst(), HexFormat.of().formatHex(handle));
+      var defaultConfirmLower = Deadline.after(5, TimeUnit.SECONDS);
       var confirmation = client.confirmOriginalNewGameplayAdmission(JWT, originalLease);
+      assertThat(dispatchedDeadlines.get(2))
+          .isBetween(defaultConfirmLower, Deadline.after(5, TimeUnit.SECONDS));
       var requestedBoundedDeadline = Deadline.after(3, TimeUnit.SECONDS);
       var boundedConfirmation =
           client.confirmOriginalNewGameplayAdmission(JWT, originalLease, requestedBoundedDeadline);
@@ -391,12 +397,18 @@ class AccountGameplayAdmissionLeaseClientTest {
       assertThat(dispatchedDeadlines.get(1)).isSameAs(requestedIssueDeadline);
       assertThat(dispatchedDeadlines.get(3)).isSameAs(requestedBoundedDeadline);
       var longDeadline = Deadline.after(30, TimeUnit.SECONDS);
+      var cappedIssueLower = Deadline.after(5, TimeUnit.SECONDS);
       try (var longDeadlineCredential =
           client.issueOriginalNewBoundGameplayCredential(JWT, originalLease, longDeadline)) {
+        assertThat(dispatchedDeadlines.get(4))
+            .isBetween(cappedIssueLower, Deadline.after(5, TimeUnit.SECONDS));
         assertThat(longDeadlineCredential.originalLeaseId()).isEqualTo(received.originalLeaseId());
       }
+      var cappedConfirmLower = Deadline.after(5, TimeUnit.SECONDS);
       var longDeadlineConfirmation =
           client.confirmOriginalNewGameplayAdmission(JWT, originalLease, longDeadline);
+      assertThat(dispatchedDeadlines.get(5))
+          .isBetween(cappedConfirmLower, Deadline.after(5, TimeUnit.SECONDS));
       assertThat(longDeadlineConfirmation).usingRecursiveComparison().isEqualTo(confirmation);
       assertThat(dispatchedRemainingNanos.get(4)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
       assertThat(dispatchedRemainingNanos.get(5)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
