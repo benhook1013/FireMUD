@@ -589,17 +589,20 @@ def callback_group(branch, source_id, source_attempt, source_event="pull_request
             return NotImplemented if equal is NotImplemented else not equal
 
     def evaluate(match):
-        expression = re.sub(
-            r"('(?:''|[^'])*')|(github(?:\.[a-z_][a-z_0-9]*)+)|\bnull\b",
-            lambda token: f"ActionsString({token.group(1)[1:-1].replace(chr(39) * 2, chr(39))!r})"
-            if token.group(1) is not None
-            else repr(folded_values.get(token.group(2).casefold(), ""))
-            if token.group(2) is not None
-            else "None",
-            match.group(1),
-            flags=re.IGNORECASE,
-        )
-        expression = expression.replace("&&", " and ").replace("||", " or ")
+        parts = re.split(r"('(?:''|[^'])*')", match.group(1))
+        for index, part in enumerate(parts):
+            if index % 2:
+                parts[index] = f"ActionsString({part[1:-1].replace(chr(39) * 2, chr(39))!r})"
+                continue
+            part = re.sub(
+                r"(github(?:\.[a-z_][a-z_0-9]*)+)|\bnull\b",
+                lambda token: repr(folded_values.get(token.group(1).casefold(), ""))
+                if token.group(1) is not None else "None",
+                part,
+                flags=re.IGNORECASE,
+            )
+            parts[index] = part.replace("&&", " and ").replace("||", " or ")
+        expression = "".join(parts)
         return str(eval(expression, {
             "__builtins__": {}, "format": lambda pattern, *args: pattern.format(*args),
             "ActionsString": ActionsString,
@@ -630,6 +633,13 @@ quoted_null = "${{ 'null' == 'None' && 'wrong' || 'right' }}"
 assert callback_group("main", 7101, 1, selector=quoted_null) == "right", (
     "quoted callback strings must not be rewritten as expression null"
 )
+quoted_or = "${{ 'publication||retry' }}"
+quoted_word = "${{ 'publication or retry' }}"
+assert callback_group("main", 7101, 1, selector=quoted_or) == "publication||retry"
+assert callback_group("main", 7101, 1, selector=quoted_word) == "publication or retry"
+assert callback_group("main", 7101, 1, selector=quoted_or) != callback_group(
+    "main", 7101, 1, selector=quoted_word
+), "operators inside quoted group values must not collapse distinct concurrency keys"
 
 for branch in ("main", "develop", "feature/parent"):
     substantive = callback_group(branch, 7001, 1)
@@ -2440,7 +2450,10 @@ for expired_receipts in none 201 all; do
     cat "$contract_fixture_dir/dual-publishers.output" "$contract_fixture_dir/dual-publishers.error" >&2
     exit 1
   fi
-  require_contains "$contract_fixture_dir/dual-publishers.output" "Trusted PR image publisher $expected_publisher succeeded"
+  if ! grep -Fq "Trusted PR image publisher $expected_publisher succeeded" "$contract_fixture_dir/dual-publishers.output"; then
+    cat "$contract_fixture_dir/dual-publishers.output" "$contract_fixture_dir/dual-publishers.error" >&2
+    exit 1
+  fi
 done
 
 for publisher_fixture in typed-active-before-failed-callback typed-failed-with-unavailable-dispatch; do
@@ -2981,7 +2994,7 @@ node - "$smoke_gate_script" <<'NODE_DUPLICATE_SMOKE'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const script = fs.readFileSync(process.argv[2], "utf8");
-const start = script.indexOf("async function verifyCompletedCanonicalRuntime(");
+const start = script.indexOf("async function hasVerifiedPlayDiagnostic(");
 const end = script.indexOf("async function resolveCurrentIdentity(", start);
 assert.ok(start >= 0 && end > start);
 const source = script.slice(start, end);
@@ -3009,7 +3022,7 @@ async function choose(runs, verifiedId, smokeConclusion = "success") {
   const execute = new Function("owner", "repo", "prNumber", "github", "context", "core",
     "withTransientGitHubRetry", "positiveInteger", "isPreExecutionCancelledAttempt",
     "canonicalSmokeJobName", "verifyCanonicalSmokeProducer", "TerminalGitHubRequestError",
-    "isBaseRetarget", "identity", "title",
+    "isBaseRetarget", "identity", "title", "repositoryName",
     source + "\nreturn findMatchingRuntimeImagesRun('pull_request', title, identity);");
   const selected = await execute("example", "repo", "7", github, {}, {info() {}},
     (_label, run) => run(), n => Number.isInteger(n) && n > 0, async () => false, name,
@@ -3017,7 +3030,7 @@ async function choose(runs, verifiedId, smokeConclusion = "success") {
       assert.equal(job.id, run.id);
       assert.equal(tuple, identity);
       return run.id === verifiedId;
-    }, class extends Error {}, false, identity, title);
+    }, class extends Error {}, false, identity, title, "example/repo");
   return {id: selected.id, lookedUp};
 }
 (async () => {

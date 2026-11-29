@@ -183,8 +183,9 @@ with tempfile.TemporaryDirectory(prefix="preview-cleanup-proof-contract-") as tm
     assert result.returncode != 0
     result,_=scenario("missing-marker",delete={"MOCK_PROOF_MARKER":"false"})
     assert result.returncode != 0
-    result,_=scenario("missing-marker-on-delete-snapshot",delete={"MOCK_HELPER_PROOF_MARKER":"false"})
+    result,state=scenario("false-marker-on-delete-snapshot",delete={"MOCK_HELPER_PROOF_MARKER":"false"})
     assert result.returncode != 0 and "cleanup-proof marker is missing at deletion" in result.stderr
+    assert not (state/"delete-options").exists(), "false marker issued DELETE"
     result,state=scenario("absent-marker-on-delete-snapshot",delete={"MOCK_OMIT_PROOF_MARKER":"yes"})
     assert result.returncode != 0 and "cleanup-proof marker is missing at deletion" in result.stderr
     assert not (state/"delete-options").exists(), "missing marker issued DELETE"

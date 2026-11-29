@@ -17,6 +17,7 @@ python3 - "$ROOT_DIR" <<'PY'
 from __future__ import annotations
 
 import json
+import copy
 import re
 import subprocess
 import sys
@@ -544,6 +545,39 @@ if len(plan_checkouts) != 1:
 render_checkouts = checkouts(preview_jobs["preview-render"])
 if len(render_checkouts) != 2:
     raise AssertionError("preview render must isolate trusted tools and candidate chart checkouts")
+
+def check_render_checkout_order(job: dict[str, Any]) -> None:
+    steps = job.get("steps", [])
+    trusted_index = next(
+        index for index, step in enumerate(steps)
+        if step.get("name") == "Check out trusted default branch render tools"
+    )
+    candidate_index = next(
+        index for index, step in enumerate(steps)
+        if step.get("id") == "checkout-preview-merge"
+    )
+    render_index = next(
+        index for index, step in enumerate(steps)
+        if step.get("name") == "Render and sanitize preview without credentials"
+    )
+    if not trusted_index < render_index or not candidate_index < render_index:
+        raise AssertionError("trusted tools and exact candidate checkouts must precede preview rendering")
+
+check_render_checkout_order(preview_jobs["preview-render"])
+misordered_render = copy.deepcopy(preview_jobs["preview-render"])
+misordered_steps = misordered_render["steps"]
+candidate_step = next(step for step in misordered_steps if step.get("id") == "checkout-preview-merge")
+misordered_steps.remove(candidate_step)
+render_index = next(index for index, step in enumerate(misordered_steps)
+                    if step.get("name") == "Render and sanitize preview without credentials")
+misordered_steps.insert(render_index + 1, candidate_step)
+try:
+    check_render_checkout_order(misordered_render)
+except AssertionError as error:
+    if str(error) != "trusted tools and exact candidate checkouts must precede preview rendering":
+        raise
+else:
+    raise AssertionError("candidate checkout moved after rendering escaped step-order checking")
 
 def check_trusted_tools_checkout(checkout: dict[str, Any]) -> None:
     options = checkout.get("with", {})

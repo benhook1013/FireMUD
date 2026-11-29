@@ -171,7 +171,7 @@ repair_requested_tuple() {
     if ! annotation_failure_namespace_json="$(
       kubectl get namespace "${namespace}" --ignore-not-found -o json
     )"; then
-      echo "Unable to recheck namespace ${namespace} after annotation failure; refusing preview reconcile." >&2
+      echo "Unable to recheck namespace ${namespace} after annotation failure; skipping its preview reconcile." >&2
       return "$repair_abort"
     fi
     if [[ -n "${annotation_failure_namespace_json}" ]]; then
@@ -1579,8 +1579,9 @@ dispatch_candidates() {
   if ! namespace_json="$(
     kubectl get namespace "${namespace}" --ignore-not-found -o json
   )"; then
-    echo "Unable to inspect namespace ${namespace}; refusing preview reconcile." >&2
-    exit 1
+    echo "Unable to inspect namespace ${namespace}; skipping preview reconcile for PR #${pr_number}." >&2
+    dispatch_outcome_failed=true
+    continue
   fi
   if [[ -n "${namespace_json}" ]]; then
     namespace_exists=true
@@ -1675,7 +1676,8 @@ dispatch_candidates() {
           # The exact same Namespace remains live and must keep its UID and budget fence.
           ;;
         "$repair_abort")
-          exit 1
+          dispatch_outcome_failed=true
+          continue
           ;;
         *)
           echo "Unexpected requested-head repair status: ${repair_status}" >&2

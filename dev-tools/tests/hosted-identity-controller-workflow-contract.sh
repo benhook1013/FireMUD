@@ -2479,6 +2479,7 @@ deploy_failure = next(
 )
 assert deploy_failure["if"] == (
     "${{ !cancelled() && failure() && steps.deploy-checkout.outcome == 'success' && "
+    "steps.recheck-deployment-failure.outputs.suppress_failure != 'true' && "
     "(needs.validate-target.outputs.proof_retry_namespace_uid == '' || "
     "steps.recheck-proof-retry.outputs.proceed == 'true' || "
     "steps.recheck-deployment-failure.outputs.proceed == 'true' || "
@@ -2492,9 +2493,10 @@ assert_immutable_action_pin(deploy_failure, "actions/github-script")
 assert deploy_failure["env"] == {
     "PREVIEW_PROOF_UNKNOWN": (
         "${{ steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || "
-        "steps.setup-deployment-gh.outcome == 'failure' || "
+        "(steps.recheck-deployment-failure.outcome != 'success' && "
+        "(steps.setup-deployment-gh.outcome == 'failure' || "
         "steps.setup-deployment-kubectl.outcome == 'failure' || "
-        "steps.write-deployment-kubeconfig.outcome == 'failure' }}"
+        "steps.write-deployment-kubeconfig.outcome == 'failure')) }}"
     ),
     "SOURCE_RUN_ID": "${{ needs.validate-target.outputs.render_run_id }}",
     "SOURCE_RUN_ATTEMPT": "${{ needs.validate-target.outputs.render_run_attempt }}",
@@ -4137,6 +4139,40 @@ for preview_retry_case in obsolete matching unreadable; do
       test "$retry_status" -eq 1
       test ! -s "$preview_retry_output"
       grep -Fq 'Invalid pull request base ref' "$preview_retry_error"
+      ;;
+  esac
+done
+
+# Image classification sees a newer merge after the original plan check.
+# Only a fresh exact same-repository PR observation may emit the no-handoff nonce.
+preview_image_new_pr="$(jq -c '.head.sha = ("d" * 40) | .merge_commit_sha = ("e" * 40)' <<<"$preview_derive_retry_pr_json")"
+for image_race_case in moved-head closed retargeted unchanged different-pr malformed-head; do
+  image_race_output="$TEMP_DIR/preview-derive-image-race-$image_race_case.output"
+  image_race_error="$TEMP_DIR/preview-derive-image-race-$image_race_case.error"
+  case "$image_race_case" in
+    moved-head) recovery_pr="$preview_image_new_pr" ;;
+    closed) recovery_pr="$(jq -c '.state = "closed"' <<<"$preview_derive_retry_pr_json")" ;;
+    retargeted) recovery_pr="$(jq -c '.base.ref = "main"' <<<"$preview_derive_retry_pr_json")" ;;
+    unchanged) recovery_pr="$preview_derive_retry_pr_json" ;;
+    different-pr) recovery_pr="$(jq -c '.number = 902' <<<"$preview_image_new_pr")" ;;
+    malformed-head) recovery_pr="$(jq -c '.head.sha = "malformed"' <<<"$preview_image_new_pr")" ;;
+  esac
+  image_race_status=0
+  PREVIEW_DERIVE_PR_JSON="$preview_derive_retry_pr_json" PREVIEW_DERIVE_PR_JSON_2="$preview_image_new_pr" \
+    PREVIEW_DERIVE_PR_JSON_3="$recovery_pr" PREVIEW_DERIVE_RETRY_UID=uid-pr-901 \
+    PREVIEW_DERIVE_RETRY_NONCE="$preview_plan_retry_nonce" \
+    run_preview_derive_dispatch 901 "$preview_derive_head_lower" deploy "$preview_derive_base_lower" preview.firedevops.net \
+      "$image_race_output" "$image_race_error" || image_race_status=$?
+  grep -Fq 'merge SHA is missing or does not match the requested tested merge' "$image_race_error"
+  test "$(cat "${image_race_output}.calls")" -eq 3
+  case "$image_race_case" in
+    moved-head|closed|retargeted)
+      test "$image_race_status" -eq 0
+      test "$(cat "$image_race_output")" = "obsolete_retry_nonce=$preview_plan_retry_nonce"
+      ;;
+    *)
+      test "$image_race_status" -eq 1
+      test ! -s "$image_race_output"
       ;;
   esac
 done

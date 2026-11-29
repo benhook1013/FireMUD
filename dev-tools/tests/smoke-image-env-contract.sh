@@ -93,7 +93,6 @@ docker() {
       local protected_options_match=false
       if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
         local compose_root="$FIREMUD_SMOKE_SOURCE_ROOT/docker"
-        if [[ "${SMOKE_TEST_WORKFLOW_STOP:-false}" == true ]]; then compose_root=docker; fi
         local -a expected_options=(-f "$compose_root/docker-compose.yml" -f "$compose_root/docker-compose.override.yml"
           -f "$compose_root/docker-compose.smoke-images.override.yml" -f "$compose_root/docker-compose.grpc-mtls.override.yml")
         if (( ${#compose_options[@]} == ${#expected_options[@]} )); then
@@ -136,6 +135,7 @@ docker() {
               $# -eq 3 && "$2" == -d && "$3" == --remove-orphans &&
               -f "$config_marker" && "$(<"$config_marker")" == "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" ]] || return 94
             cmp -s "$config_marker.json" "${compose_options[3]}" || return 94
+            cp -- "${compose_options[3]}" "$startup_marker.config.json"
             printf '%s\n' up >>"$startup_marker"
           fi
         fi
@@ -156,8 +156,15 @@ docker() {
                 "$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH")" == "$(<"$startup_mounts")" ]] || return 96
           fi
           if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
-            [[ "$protected_options_match" == true && $# -eq 3 &&
-              "$2" == -v && "$3" == --remove-orphans ]] || return 96
+            [[ $# -eq 3 && "$2" == -v && "$3" == --remove-orphans ]] || return 96
+            if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.up" ]]; then
+              [[ ${#compose_options[@]} -eq 4 && "${compose_options[0]}" == --project-directory &&
+                "${compose_options[1]}" == "$FIREMUD_SMOKE_SOURCE_ROOT/docker" &&
+                "${compose_options[2]}" == -f ]] || return 96
+              cmp -s "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.up.config.json" "${compose_options[3]}" || return 96
+            elif [[ "$protected_options_match" != true ]]; then
+              return 96
+            fi
           fi
           if [[ "${SMOKE_TEST_CHECK_STOP_CONFIG:-false}" == true ]]; then
             command docker compose "${compose_options[@]}" config --quiet || return $?
@@ -265,6 +272,11 @@ bash() {
       command /bin/bash "$@"
       ;;
     ensure-dev-certs.sh)
+      if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && -n "${FIREMUD_SMOKE_SOURCE_ROOT:-}" &&
+        "$1" == "$FIREMUD_SMOKE_SOURCE_ROOT/dev-tools/certs/ensure-dev-certs.sh" ]]; then
+        echo "Protected smoke selected the source checkout's certificate helper." >&2
+        return 89
+      fi
       local certificate_root="${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:?}"
       mkdir -p "$certificate_root/workloads/game-session-service"
       mkdir -p "$certificate_root/workloads/world-management-service"
@@ -644,6 +656,7 @@ CANDIDATE_VERIFIER
   local retained_cert_root
   IFS= read -r retained_cert_root <"$TEST_OWNERSHIP_DIR/$retained_run_id.mounts"
   [[ ! -e "${retained_cert_root%.grpc-mtls}.marker" ]]
+  [[ ! -e "${retained_cert_root%.grpc-mtls}.compose.json" ]]
   for drift in image build teardown retry; do
     FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
       SMOKE_TEST_PROTECTED_DRIFT="$drift" SMOKE_COMPOSE_UP_ATTEMPTS=2 SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS=0 \

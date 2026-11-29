@@ -1372,7 +1372,9 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   }, request: async (route, input) => {
     assert.equal(route, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}");
     if (selectionCase.startsWith("retarget-") && [44, 46].includes(input.run_id)) {
-      return {data: refreshSource(input.run_id, input.attempt_number)};
+      const source = refreshSource(input.run_id, input.attempt_number);
+      if (terminalRefresh && input.attempt_number === 1) source.conclusion = "failure";
+      return {data: source};
     }
     assert.equal(input.attempt_number, 1);
     cancelledReads.add(input.run_id);
@@ -1383,7 +1385,8 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
     if (!cancelledReads.has(input.run_id) || (failedCancellationReplacement && input.attempt_number === 2)) {
       const producer = { id: input.run_id + 100, run_id: input.run_id, name: "PR Full-Stack Smoke", status: "completed", conclusion: "success",
         steps: [{ name: "Run credential-free full-stack smoke", status: "completed", conclusion: "success" }] };
-      if (!selectionCase.startsWith("retarget-") || ![44, 46].includes(input.run_id)) return [producer];
+      if (!selectionCase.startsWith("retarget-") || ![44, 46].includes(input.run_id) ||
+          selectionCase.endsWith("-unattributed")) return [producer];
       const tagSha = input.run_id === 44 ? exactClaimSha : otherClaimSha;
       return [producer, {id: input.run_id + 200, name: "Derive Runtime Image Metadata",
         run_id: input.run_id, run_attempt: input.attempt_number, head_sha: defaultSha,
@@ -1415,7 +1418,7 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
       if (terminalRefresh) {
         refreshFailureSelected = true;
         const ref = selectionCase.endsWith("-old-ref") ? "main" : "develop";
-        const pull_requests = selectionCase.endsWith("-unattributed") ? [] :
+        const pull_requests = ["-unattributed", "-claim"].some(suffix => selectionCase.endsWith(suffix)) ? [] :
           [{number: 42, head: {sha: head}, base: {ref, sha: base}}];
         yield {data: [{...replacement, run_attempt: refreshAttempt, pull_requests,
           conclusion: refreshAttempt === 1 ? "failure" : "success"}]};
@@ -1561,6 +1564,10 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const boundFailure = await scenario("success", 0, "retarget-refresh-failure-current-ref");
   assert.match(boundFailure.failures[0], /Runtime images run 44 did not complete successfully: run=failure/);
   assert(boundFailure.latestRunsRead.includes(44), "the attributed failure must still be the latest attempt");
+  const claimFailure = await scenario("success", 0, "retarget-refresh-failure-claim");
+  assert.match(claimFailure.failures[0], /Runtime images run 44 did not complete successfully: run=failure/);
+  assert(claimFailure.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 1));
+  assert(claimFailure.latestRunsRead.includes(44), "the claim-backed failure must still be the latest attempt");
   const failedThenRerun = await scenario("success", 0, "retarget-refresh-failure-rerun");
   assert.deepEqual(failedThenRerun.failures, []);
   assert(failedThenRerun.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 2),
@@ -5171,7 +5178,10 @@ const classifierDefinitions = JSON.parse(fs.readFileSync(process.argv[2] + ".cla
 const headSha = "a".repeat(40), baseSha = "b".repeat(40), mergeSha = "c".repeat(40);
 const workflowSha = "d".repeat(40);
 const identity = {headSha, baseSha, mergeSha, baseRef: "develop"};
-const run = {id: 99, run_attempt: 2, event: "pull_request"};
+const diagnosticClaimSha = "e".repeat(40);
+const diagnosticClaimName = `firemud-runtime-refresh-intent/v1/pr-3390/${mergeSha}/` +
+  require("node:crypto").createHash("sha256").update("develop").digest("hex") + "/g1";
+const run = {id: 99, run_attempt: 2, event: "pull_request", status: "completed", conclusion: "success"};
 const failures = ["Run credential-free full-stack smoke", "Require successful runtime smoke and authenticated cleanup"];
 const step = (name, conclusion) => ({name, conclusion, status: "completed"});
 const source = {...run, status: "completed", conclusion: "success", path: workflowPath,
@@ -5184,7 +5194,7 @@ const candidate = {id: 123, run_id: 99, run_attempt: 2, head_sha: headSha, name:
   steps: [...failures.map(name => step(name, "success")), step("Stop smoke stack", "success"),
     step("Known canonical transition PLAY failure with successful authenticated cleanup", "success"),
     step("Export fixed-tag preview image artifact", "skipped"), step("Upload preview image artifact", "skipped")]};
-async function verify(mutate = () => {}, event = "pull_request", knownPlay = true) {
+async function verify(mutate = () => {}, event = "pull_request", knownPlay = true, requireCurrentLabel = true) {
   const data = structuredClone({pr: "3390", consumerRepository: repositoryName, run, identity, source, candidate, jobs: [candidate], latest: {...source},
     eventHeadRepository: repositoryName,
     currentPullRequest: {state: "open", head: {sha: headSha, repo: {full_name: repositoryName}},
@@ -5208,7 +5218,20 @@ async function verify(mutate = () => {}, event = "pull_request", knownPlay = tru
   const github = {request: async () => ({data: data.source}), paginate: async () => data.jobs,
     rest: {actions: {getWorkflow: async () => ({data: {id: 7, path: workflowPath, name: "Build Runtime Images"}}),
       getWorkflowRun: async () => ({data: data.latest})}, pulls: {get: async () => ({data: data.currentPullRequest})},
-      git: {getRef: async ({ref}) => {assert.equal(ref, `heads/${data.identity.baseRef}`); return {data: data.currentBase};}},
+      git: {
+        getRef: async ({ref}) => {
+          if (ref === `tags/${diagnosticClaimName}`) return {data: {ref: `refs/${ref}`, object: {type: "tag", sha: diagnosticClaimSha}}};
+          assert.equal(ref, `heads/${data.identity.baseRef}`);
+          return {data: data.currentBase};
+        },
+        getTag: async ({tag_sha}) => {
+          assert.equal(tag_sha, diagnosticClaimSha);
+          return {data: {sha: tag_sha, tag: diagnosticClaimName, object: {type: "commit", sha: workflowSha},
+            tagger: {name: "FireMUD Runtime Refresh", email: "runtime-refresh@firemud.dev", date: "2026-09-01T00:00:00Z"},
+            message: JSON.stringify({pr_number: "3390", base_ref: "develop", base_sha: baseSha, head_sha: headSha,
+              merge_sha: mergeSha, generation: "1", witness_sha256: "f".repeat(64), owner_revision: workflowSha}) + "\n"}};
+        },
+      },
       repos: {getContent: async ({owner, repo, path, ref}) => {
         assert.equal(`${owner}/${repo}`, repositoryName);
         assert.equal(ref, path === workflowPath && event === "repository_dispatch" ? workflowSha : mergeSha,
@@ -5220,7 +5243,7 @@ async function verify(mutate = () => {}, event = "pull_request", knownPlay = tru
   const verifier = knownPlay ? "verifyKnownPlayFailure" : "verifyCanonicalSmokeProducer";
   const accepted = await new Function("github", "prNumber", "repositoryName", "canonicalSmokeJobName", "workflowPath",
     "canonicalRuntimeWorkflowSha256", "canonicalMergeOnlyArtifactRuntimeWorkflowSha256", "canonicalPreviousTrustedRefreshRuntimeWorkflowSha256", "canonicalLegacyRuntimeWorkflowSha256", "outgoingTrustedRefreshRuntimeWorkflowSha256", "canonicalPlayClassifierSha256", "positiveInteger", "withTransientGitHubRetry", "context", "owner", "repo", "require", "data",
-    `${fn}; return ${verifier}(data.run, data.candidate, data.identity);`)(
+    `${fn}; return ${verifier}(data.run, data.candidate, data.identity${knownPlay ? `, ${requireCurrentLabel}` : ""});`)(
       github, data.pr, data.consumerRepository, canonicalSmokeJobName, workflowPath, canonicalRuntimeWorkflowSha256,
       mergeOnlyArtifactFixtureSha256,
       canonicalPreviousTrustedRefreshRuntimeWorkflowSha256,
@@ -5233,6 +5256,41 @@ async function verify(mutate = () => {}, event = "pull_request", knownPlay = tru
   if (accepted) assert.deepEqual(contentRequests, knownPlay ? [workflowPath, ...Object.keys(classifierDefinitions)] : [workflowPath]);
   return accepted;
 }
+
+async function selectBehindPending(withDiagnostic, finalFence) {
+  const proofSource = script.slice(script.indexOf("async function hasVerifiedPlayDiagnostic("),
+    script.indexOf("async function resolveCurrentIdentity("));
+  const title = source.display_title;
+  const pending = {...source, id: 103, created_at: "2026-09-01T00:00:03Z", status: "queued", conclusion: null};
+  const diagnostic = {...source, id: 102, created_at: "2026-09-01T00:00:02Z"};
+  const ordinary = {...source, id: 101, created_at: "2026-09-01T00:00:01Z"};
+  const diagnosticReads = [];
+  const readJobs = async selected => {
+    if (selected.id === ordinary.id) return [{...candidate, steps: [step("Run credential-free full-stack smoke", "success")]}];
+    const steps = withDiagnostic ? candidate.steps : candidate.steps.filter(
+      item => item.name !== "Known canonical transition PLAY failure with successful authenticated cleanup");
+    return [{...candidate, steps}];
+  };
+  const github = {paginate: async (_method, input) => readJobs({id: input.run_id}),
+    rest: {actions: {listWorkflowRuns: () => {}}}};
+  github.paginate.iterator = async function* () {
+    yield {data: [pending, diagnostic, ordinary]};
+  };
+  const select = new Function("github", "owner", "repo", "repositoryName", "prNumber", "isBaseRetarget",
+    "positiveInteger", "withTransientGitHubRetry", "canonicalSmokeJobName", "readExactRuntimeAttemptJobs",
+    "verifyCanonicalSmokeProducer", "verifyKnownPlayFailure", "core", "input",
+    `${proofSource}; return findMatchingRuntimeImagesRun("pull_request", input.title, input.identity, input.selection);`);
+  const selected = await select(github, "benhook1013", "FireMUD", repositoryName, "3390", false,
+    value => Number.isSafeInteger(value) && value > 0, (_label, call) => call(), canonicalSmokeJobName,
+    readJobs, async run => run.id === ordinary.id, async (run, _candidate, _identity, requireCurrentLabel) => {
+      diagnosticReads.push(run.id);
+      assert.equal(requireCurrentLabel, false, "negative evidence is independent of current exception eligibility");
+      return run.id === diagnostic.id;
+    }, {info: () => {}}, {title, identity, selection: finalFence ? {fallbackFence: ordinary, allowCompletedFallback: false} : {}});
+  assert.deepEqual(diagnosticReads, withDiagnostic ? [diagnostic.id] : []);
+  return selected?.id ?? null;
+}
+
 // Proof errors in a successful exception attempt must fail closed.
 const failedStart = script.indexOf('// A continued probe');
 const failedEnd = script.indexOf('if (fullSmokeJob?.conclusion !== "success")', failedStart);
@@ -5522,6 +5580,23 @@ function markerAccepted(overrides = {}) {
     {"github.event_name": "workflow_run"},
   ]) assert.equal(markerAccepted(overrides), false);
   assert.equal(await verify(), true);
+  const withdrawPlayLabel = data => { data.currentPullRequest.labels = []; };
+  assert.equal(await verify(withdrawPlayLabel), false);
+  assert.equal(await verify(withdrawPlayLabel, "pull_request", true, false), true,
+    "a proved diagnostic remains negative evidence after exception label withdrawal");
+  const addDiagnosticClaim = (data, tag = diagnosticClaimSha) => {
+    withdrawPlayLabel(data);
+    data.jobs.push({...data.jobs[0], id: 124, name: "Derive Runtime Image Metadata", steps: [
+      step(`Runtime refresh claim generation 1 attempt 2 tag ${tag}`, "success"),
+    ]});
+  };
+  assert.equal(await verify(addDiagnosticClaim, "repository_dispatch", true, false), true);
+  assert.equal(await verify(data => addDiagnosticClaim(data, "f".repeat(40)), "repository_dispatch", true, false), false,
+    "same-SHA diagnostics without exact base-ref claim attribution cannot block fallback");
+  assert.equal(await selectBehindPending(true, false), 103, "selection must stop at a newer PLAY diagnostic");
+  assert.equal(await selectBehindPending(true, true), null, "a newly observed diagnostic must block final fallback");
+  assert.equal(await selectBehindPending(false, false), 101, "ordinary fallback remains available without a verified diagnostic");
+  assert.equal(await selectBehindPending(false, true), 103, "the final fence retains an ordinary pending candidate");
   for (const event of ["pull_request", "repository_dispatch"]) {
     assert.equal(await verify(d => {
       d.legacyDefinition = true;

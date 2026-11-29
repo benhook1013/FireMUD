@@ -3201,7 +3201,7 @@ for deployment_case in missing complete changed api-error; do
   )
   case "$deployment_case" in
     missing) test "$(<"$TEMP_DIR/deployment-proof.output")" = 'proceed=true' ;;
-    complete|changed) test ! -s "$TEMP_DIR/deployment-proof.output" ;;
+    complete|changed) test "$(<"$TEMP_DIR/deployment-proof.output")" = 'suppress_failure=true' ;;
     api-error) test "$(<"$TEMP_DIR/deployment-proof.output")" = $'proceed=true\nproof_unknown=true' ;;
   esac
 done
@@ -5681,7 +5681,7 @@ reset_case
 reconciler_namespace_error_output="$TEMP_DIR/reconciler-namespace-error.out"
 if (
   cd "$ROOT_DIR"
-  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n1\t902\thead-902\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
     FAKE_PR_901_HEAD=head-901 \
     FAKE_NAMESPACE_SNAPSHOT_ERROR=true \
 PREVIEW_MAX_ACTIVE=2 \
@@ -5692,7 +5692,8 @@ PREVIEW_MAX_ACTIVE=2 \
 fi
 grep -q 'Unable to inspect namespace pr-901' "$reconciler_namespace_error_output"
 test ! -e "$FAKE_ANNOTATE_LOG"
-test ! -e "$FAKE_DISPATCH_LOG"
+test "$(wc -l <"$FAKE_DISPATCH_LOG")" -eq 1
+grep -Fq 'client_payload[pr_number]=902' "$FAKE_DISPATCH_LOG"
 test "$(<"$FAKE_NAMESPACE_SNAPSHOT_CALLS")" -eq 1
 
 reset_case
@@ -5816,7 +5817,7 @@ reset_case
 reconciler_annotation_confirmation_error_output="$TEMP_DIR/reconciler-annotation-confirmation-error.out"
 if (
   cd "$ROOT_DIR"
-  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n1\t902\thead-902\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD='' \
     FAKE_ANNOTATE_ERROR=true \
@@ -5828,10 +5829,11 @@ PREVIEW_MAX_ACTIVE=2 \
   exit 1
 fi
 grep -qx \
-  'Unable to recheck namespace pr-901 after annotation failure; refusing preview reconcile.' \
+  'Unable to recheck namespace pr-901 after annotation failure; skipping its preview reconcile.' \
   "$reconciler_annotation_confirmation_error_output"
 test "$(<"$FAKE_NAMESPACE_SNAPSHOT_CALLS")" -eq 3
-test ! -e "$FAKE_DISPATCH_LOG"
+test "$(wc -l <"$FAKE_DISPATCH_LOG")" -eq 1
+grep -Fq 'client_payload[pr_number]=902' "$FAKE_DISPATCH_LOG"
 
 reset_case
 reconciler_namespace_recheck_error_output="$TEMP_DIR/reconciler-namespace-recheck-error.out"

@@ -645,10 +645,7 @@ PY_RECEIPT
             jq -c '.run_attempt=3 | .status="in_progress" | .conclusion=null' <<<"$publisher"
             exit
           fi
-          if [[ -e "$GH_FIXTURE_STATE.publisher-read" ]]; then
-            : >"$GH_FIXTURE_STATE.publisher-confirmed"
-          fi
-          : >"$GH_FIXTURE_STATE.publisher-read"
+          : >"$GH_FIXTURE_STATE.publisher-confirmed"
         elif [[ "$GH_FIXTURE" == publisher_producer_rerun_at_acceptance ]]; then
           if [[ -e "$GH_FIXTURE_STATE.publisher-read" ]]; then
             touch "$GH_FIXTURE_STATE"

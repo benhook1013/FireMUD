@@ -945,7 +945,10 @@ module.exports = async function admitPrRuntimeRefresh({
         job.head_sha === publisher.head_sha && job.status === 'completed' ? job : null;
     };
     const fixed = exactJob('Publish Fixed PR Merge Image Tags');
-    if (!Array.isArray(fixed?.steps)) return false;
+    const resolver = exactJob('Resolve Exact Runtime Publication Source');
+    if (!Array.isArray(resolver?.steps) ||
+        !successfulStep(resolver, 'Resolve successful exact source run')) return false;
+    const markers = resolver.steps.filter(step => step?.name?.startsWith('Exact runtime artifact expired'));
     const neverStarted = step => {
       if (step?.status !== 'completed' || step.conclusion !== 'skipped' ||
           Object.hasOwn(step, 'started_at') !== Object.hasOwn(step, 'completed_at')) return false;
@@ -957,16 +960,14 @@ module.exports = async function admitPrRuntimeRefresh({
       return Number.isFinite(started) && started >= timestamp(publisher.created_at) &&
         started === timestamp(step.completed_at);
     };
-    if (fixed.conclusion === 'skipped') {
-      if (!fixed.steps.every(neverStarted)) return false;
-      const resolver = exactJob('Resolve Exact Runtime Publication Source');
-      if (resolver?.conclusion !== 'failure' || !Array.isArray(resolver.steps) ||
-          !successfulStep(resolver, 'Resolve successful exact source run')) return false;
-      const markers = resolver.steps.filter(step => step?.name?.startsWith('Exact runtime artifact expired'));
+    if (fixed?.conclusion === 'skipped') {
+      if (resolver.conclusion !== 'failure' ||
+          (fixed.steps !== null && (!Array.isArray(fixed.steps) || !fixed.steps.every(neverStarted)))) return false;
       if (markers.length !== 1 || markers[0].status !== 'completed' || markers[0].conclusion !== 'failure' ||
           markers[0].name !== `Exact runtime artifact expired source-${run.id}-${run.run_attempt} artifact-${artifact.id} ${artifact.digest}`) return false;
     } else {
-      if (fixed.conclusion !== 'failure') return false;
+      if (resolver.conclusion !== 'success' || markers.length !== 0 ||
+          fixed?.conclusion !== 'failure' || !Array.isArray(fixed.steps)) return false;
       const validation = exactStep(fixed, 'Validate exact PR source and artifact before registry login');
       const download = exactStep(fixed, 'Download successful PR image artifacts');
       const load = exactStep(fixed, 'Load fixed-tag images');

@@ -553,7 +553,7 @@ async function assertProducerSelectionRace() {
       display_title: `CodeQL Analysis pr-42 base-${baseSha} head-${headSha}`,
       head_repository: {id: 123}, head_branch: "feature", pull_requests: [{number: 42}],
     });
-    github.paginate = async (method, input) => {
+    const fixturePaginate = async (method, input) => {
       const rows = await originalPaginate(method, input);
       if (method === commentsList) {
         readComments = true;
@@ -565,6 +565,7 @@ async function assertProducerSelectionRace() {
       return rememberWorkflowRuns([...selected, {...selected[0], id: 999, created_at: "2026-09-24T00:00:00Z",
         status: "in_progress", conclusion: null}]);
     };
+    github.paginate = fixturePaginate;
     let lostEnforcementRead = false;
     github.request = async (route, input) => {
       const result = await originalRequest(route, input);
@@ -661,13 +662,13 @@ async function assertFinalProducerRead() {
     let licenseJobReads = 0;
     let licenseRerunStarted = false;
     const directReads = [];
-    github.paginate = async (method, input) => {
+    const fixturePaginate = async (method, input) => {
       const rows = await originalPaginate(method, input);
       if (method !== codeqlListWorkflowRuns) return rows;
       const selected = rows.filter(row => row.id === (input.workflow_id === "codeql.yml" ? 200 : 300));
       if (change === "license-rerun-during-final-codeql" && licenseRerunStarted &&
           input.workflow_id === "license-scan.yml") {
-        return rememberWorkflowRuns(selected.map(row => ({...row, id: 301,
+        return rememberWorkflowRuns(selected.map(row => ({...row,
           created_at: "2026-09-25T00:00:00Z", run_attempt: 2,
           status: "completed", conclusion: "failure"})));
       }
@@ -680,14 +681,16 @@ async function assertFinalProducerRead() {
       return rememberWorkflowRuns([...selected, {...selected[0], id: 999, created_at: "2026-09-24T00:00:00Z",
         status: "in_progress", conclusion: null}]);
     };
-    github.request = async (route, input) => {
+    const fixtureRequest = async (route, input) => {
       const result = await originalRequest(route, input);
       if (input.run_id === 300) licenseJobReads += 1;
       const jobs = result.data.jobs.map(job => withOutcome(job,
-        input.run_id === 300 && licensePending ? null : "success"));
+        input.run_id === 300 && licensePending ? null :
+          change === "license-rerun-during-final-codeql" && input.run_id === 300 &&
+            input.attempt_number === 2 && job.name === licenseGate ? "failure" : "success"));
       return {data: {...result.data, jobs}};
     };
-    github.rest.actions.getWorkflowRun = async (input) => {
+    const fixtureGetRun = async (input) => {
       const result = await originalGetRun(input);
       const {run_id: id} = input;
       directReads.push(id);
@@ -712,6 +715,9 @@ async function assertFinalProducerRead() {
       }
       return result;
     };
+    github.paginate = fixturePaginate;
+    github.request = fixtureRequest;
+    github.rest.actions.getWorkflowRun = fixtureGetRun;
     const before = mutationCounts();
     try {
       await run(github, context, core);
@@ -735,10 +741,28 @@ async function assertFinalProducerRead() {
       }
       existingBody = firstPublished[0].body;
       currentHeadSha = headSha; currentBaseSha = baseSha; currentBaseRef = "develop"; pullRequestReads = 0;
+      const originalCallback = {...context.payload.workflow_run};
+      Object.assign(context.payload.workflow_run, {
+        id: 300, run_attempt: 2, event: "pull_request", name: "License Gate",
+        path: ".github/workflows/license-scan.yml", conclusion: "failure",
+        display_title: `License Gate pr-42 base-${baseSha} head-${headSha}`,
+      });
       const correctionBefore = mutationCounts();
-      await run(github, context, core);
+      github.paginate = fixturePaginate;
+      github.request = fixtureRequest;
+      github.rest.actions.getWorkflowRun = fixtureGetRun;
+      try {
+        await run(github, context, core);
+      } finally {
+        github.paginate = originalPaginate;
+        github.request = originalRequest;
+        github.rest.actions.getWorkflowRun = originalGetRun;
+      }
       const corrected = [...calls.updated.slice(correctionBefore[0]), ...calls.created.slice(correctionBefore[1])];
-      if (corrected.length !== 1 || !corrected[0].body.includes("Static analysis checks failed")) {
+      Object.assign(context.payload.workflow_run, originalCallback);
+      if (corrected.length !== 1 || !corrected[0].body.includes("Static analysis checks failed") ||
+          !corrected[0].body.includes("- ✅ CodeQL gate: `success`") ||
+          !corrected[0].body.includes("- ❌ License gate: `failure`")) {
         throw new Error("the License rerun completion callback must correct the bounded success snapshot");
       }
     } else {

@@ -306,7 +306,11 @@ retire_merged_preview_retry_entries() {
         continue
       fi
     fi
-    holder="$(read_preview_retry_holder)" || return 1
+    if ! holder="$(read_preview_retry_holder)"; then
+      echo "Unable to read the preview proof-retry holder for ${namespace}; keeping its row." >&2
+      retirement_failed=true
+      continue
+    fi
     jq -e --arg uid "$holder_uid" '.metadata.uid == $uid' <<<"$holder" >/dev/null || return 1
     if ! row="$(preview_retry_entry "$holder" "$namespace")"; then
       echo "Unable to recheck preview proof-retry row ${namespace}; keeping its row." >&2

@@ -20,7 +20,7 @@ TCP_SMOKE_SCRIPT="$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.s
 WS_SMOKE_SCRIPT="$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"
 HEALTH_CHECK_SCRIPT="$ROOT_DIR/dev-tools/verify-compose-health.sh"
 HELD_ADMISSION_QUALIFICATION_SCRIPT="$SMOKE_TOOLS_ROOT/dev-tools/smoke/held-admission-qualification.sh"
-ENSURE_CERTS_SCRIPT="$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh"
+ENSURE_CERTS_SCRIPT="$SMOKE_TOOLS_ROOT/dev-tools/certs/ensure-dev-certs.sh"
 COMPOSE_UP_ARGS=(up -d --remove-orphans)
 SMOKE_COMPOSE_UP_ATTEMPTS="${SMOKE_COMPOSE_UP_ATTEMPTS:-3}"
 SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS="${SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS:-5}"
@@ -138,6 +138,9 @@ cleanup() {
   local service
   trap - EXIT
   trap '' INT TERM HUP
+  if [[ "$COMPOSE_START_ATTEMPTED" == true && -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+    COMPOSE_FILES=(--project-directory "$DOCKER_DIR" -f "$COMPOSE_CONFIG_FILE")
+  fi
   if ((exit_status != 0)) && [[ "$COMPOSE_START_ATTEMPTED" == true ]]; then
     for service in game-design-service game-session-service world-management-service; do
       echo "Capturing bounded run-owned smoke logs for $service." >&2
@@ -161,7 +164,9 @@ cleanup() {
     fi
   fi
   finish_run_owned_compose_proof "$exit_status" || exit_status=$?
-  if [[ -n "$COMPOSE_CONFIG_FILE" ]]; then
+  if [[ -n "$COMPOSE_CONFIG_FILE" ]] &&
+    { [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]] ||
+      [[ ! -e "${FIREMUD_SMOKE_MARKER_PATH:-}" && ! -L "${FIREMUD_SMOKE_MARKER_PATH:-}" ]]; }; then
     rm -f "$COMPOSE_CONFIG_FILE"
   fi
   rm -f "$DOCKER_ENV_FILE"
@@ -233,12 +238,19 @@ for service, digest in digests.items():
     rendered = services.get(compose_name, {})
     if rendered.get("image") != f"ghcr.io/benhook1013/{service}@{digest}" or rendered.get("build") is not None:
         raise SystemExit(f"Effective smoke Compose does not select the fixed digest without a build for {service}")
-' "${services[@]}" <"$COMPOSE_CONFIG_FILE"
+' "${services[@]}" <"$1"
 )
 
 render_pinned_runtime_config() {
-  docker compose "${COMPOSE_FILES[@]}" config --format json >"$COMPOSE_CONFIG_FILE" &&
-    verify_pinned_runtime_images
+  local candidate
+  candidate="$(mktemp "${COMPOSE_CONFIG_FILE}.XXXXXX")" || return 1
+  if docker compose "${COMPOSE_FILES[@]}" config --format json >"$candidate" &&
+    verify_pinned_runtime_images "$candidate" &&
+    mv -f -- "$candidate" "$COMPOSE_CONFIG_FILE"; then
+    return 0
+  fi
+  rm -f -- "$candidate"
+  return 1
 }
 
 compose_up_with_retry() {
@@ -259,7 +271,10 @@ compose_up_with_retry() {
     fi
     echo "docker compose up failed on attempt ${attempt}/${max_attempts}; retrying after ${SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS}s" >&2
     claim_run_owned_compose_project
-    docker compose "${COMPOSE_FILES[@]}" down -v --remove-orphans || true
+    if ! docker compose "${startup_files[@]}" down -v --remove-orphans &&
+      [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+      return 1
+    fi
     sleep "$SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS"
     attempt=$((attempt + 1))
   done
@@ -311,7 +326,7 @@ if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
     echo "Protected digest qualification cannot use local-only smoke images." >&2
     exit 1
   fi
-  COMPOSE_CONFIG_FILE="$(mktemp)"
+  COMPOSE_CONFIG_FILE="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.compose.json"
   render_pinned_runtime_config
 elif [[ "$SMOKE_MINIO_LOCAL_ONLY" == "true" ]]; then
   COMPOSE_CONFIG_FILE="$(mktemp)"

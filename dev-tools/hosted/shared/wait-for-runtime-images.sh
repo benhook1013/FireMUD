@@ -805,13 +805,14 @@ use_completed_duplicate_publication() {
         if [[ "$?" == 2 ]]; then unavailable=true; fi
         continue
       }
-      # The producer read can overlap a publisher rerun. Require the same
-      # exact publisher attempt on both sides before accepting its receipt.
+      # Recheck the publisher observed before its jobs and receipt, bracketed
+      # by exact producer checks. The producer is the final observation.
       (
-        confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" "$proof_origin" &&
         confirm_publication_source_attempt "$candidate_deadline" "$older_id" "$source_workflow_id" \
           "$source_attempt" "$source_title" "$source_state" "$source_branch" "$proof_origin" &&
-        confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" "$proof_origin"
+        confirm_publication_publisher_attempt "$candidate_deadline" "$publisher_id" "$run" "$proof_origin" &&
+        confirm_publication_source_attempt "$candidate_deadline" "$older_id" "$source_workflow_id" \
+          "$source_attempt" "$source_title" "$source_state" "$source_branch" "$proof_origin"
       ) || {
         if [[ "$?" == 2 ]]; then unavailable=true; fi
         continue
@@ -1328,9 +1329,8 @@ wait_for_pr_publisher() {
           sleep "$sleep_seconds"
           continue
         fi
-        # Producer freshness is the final bounded observation. A later publisher
-        # can still appear after its inventory read. Separate API reads cannot
-        # establish a simultaneous snapshot.
+        # Keep producer freshness as the final observation for a receipt or a
+        # known failure. Terminal absence also needs a later publisher read.
         if ! producer_coverage_unchanged "$publisher_deadline" "$source_run_id" "$source_state" "$refreshed_alternates" \
           "confirming producer coverage before terminal publisher failure" selected ||
           ! latest_source="$(fetch_alternate_run_metadata "$publisher_deadline" \
@@ -1343,6 +1343,14 @@ wait_for_pr_publisher() {
         if [[ "$publication_skipped" == "true" ]]; then
           printf 'Trusted PR image publishers skipped fixed-tag publication for %s.\n' "$image_tag" >&2
         elif [[ "$state" == "missing" ]]; then
+          if ! fresh_payload="$(refresh_publisher_inventory "$publisher_deadline" "$source_created_at")" ||
+            ! fresh_state="$(read_publisher_state "$source_run_id" "$source_state_event" "$source_attempt" poll-terminal \
+              <<<"$fresh_payload")" ||
+            [[ "$fresh_state" != "$publisher_state" ]]; then
+            coverage_unavailable=true
+            sleep "$sleep_seconds"
+            continue
+          fi
           printf 'No trusted PR image publisher appeared for %s after %ss.\n' "$image_tag" "$elapsed_seconds" >&2
         else
           printf 'Trusted PR image publisher %s completed with %s for %s.\n' \

@@ -127,9 +127,20 @@ grep -F 'prospective stored values: 1048577 bytes' diagnostic_binary >/dev/null
       "pr-124":($row | .namespace = "pr-124" | tojson)}
   ')
   printf '%s\n' "$snapshot" > sweep-holder
+  first_refresh_mode=normal
   # The sourced retirement function invokes these fixture functions.
   # shellcheck disable=SC2329
   read_preview_retry_holder() {
+    printf 'read\n' >> sweep-reads
+    if [[ "$(wc -l < sweep-reads)" -eq 2 ]]; then
+      case "$first_refresh_mode" in
+        unavailable) return 1 ;;
+        replaced)
+          validate_preview_retry_holder "$(jq -c '.metadata.uid = "replacement"' sweep-holder)"
+          return
+          ;;
+      esac
+    fi
     validate_preview_retry_holder "$(cat sweep-holder)"
   }
   # shellcheck disable=SC2329
@@ -137,14 +148,15 @@ grep -F 'prospective stored values: 1048577 bytes' diagnostic_binary >/dev/null
     [[ "$1" == 10s && "$2" == gh && "$3" == api ]] || return 1
     local number="${4##*/}"
     [[ "$number" == 123 || "$number" == "$merged_pr" ]] || return 1
-    jq -cn --argjson number "$number" --argjson merged "$merged_pr" '
-      {number:$number,state:"closed",merged:($number == $merged),
+    jq -cn --argjson number "$number" --argjson merged "$merged_pr" --arg refresh "$first_refresh_mode" '
+      {number:$number,state:"closed",merged:($number == $merged or $refresh != "normal"),
         head:{repo:{full_name:env.GITHUB_REPOSITORY}},base:{repo:{full_name:env.GITHUB_REPOSITORY}}}
     '
   }
   # shellcheck disable=SC2329
   kubectl() {
-    [[ "$*" == "get namespace pr-$merged_pr --ignore-not-found -o json --request-timeout=10s" ]]
+    [[ "$*" == 'get namespace pr-123 --ignore-not-found -o json --request-timeout=10s' ||
+      "$*" == "get namespace pr-$merged_pr --ignore-not-found -o json --request-timeout=10s" ]]
   }
   # shellcheck disable=SC2329
   write_preview_retry_entry() {
@@ -162,6 +174,23 @@ grep -F 'prospective stored values: 1048577 bytes' diagnostic_binary >/dev/null
   grep -Fq 'Unable to inspect preview proof-retry row pr-100' incomplete-sweep
   grep -Fq "Retired the proof-retry record for merged PR #$merged_pr" incomplete-sweep
   jq -e '.data["pr-100"] == "malformed" and .data["pr-123"] and (.data["pr-124"] | not)' sweep-holder >/dev/null
+
+  for first_refresh_mode in unavailable replaced; do
+    printf '%s\n' "$snapshot" > sweep-holder
+    : > sweep-reads
+    if retire_merged_preview_retry_entries > failed-refresh 2>&1; then
+      echo "Retirement reported success after a $first_refresh_mode holder refresh" >&2
+      exit 1
+    fi
+    if [[ "$first_refresh_mode" == unavailable ]]; then
+      grep -Fq 'Unable to read the preview proof-retry holder for pr-123' failed-refresh
+      grep -Fq "Retired the proof-retry record for merged PR #$merged_pr" failed-refresh
+      jq -e '.data["pr-123"] and (.data["pr-124"] | not)' sweep-holder >/dev/null
+    else
+      test "$(cat sweep-holder)" = "$snapshot"
+      test "$(wc -l < sweep-reads)" -eq 2
+    fi
+  done
 )
 
 echo "Read-only preview proof retry capacity checks passed"

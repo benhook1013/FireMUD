@@ -1586,9 +1586,10 @@ function expiredPublicationFixture(previewOnly = false) {
   const fixed = {...job, id: 3, name: 'Publish Fixed PR Merge Image Tags', conclusion: 'skipped', steps: []};
   const marker = {name: `Exact runtime artifact expired source-300-2 artifact-9001 ${artifact.digest}`,
     status: 'completed', conclusion: 'failure'};
-  f.receiverJobs.set('302:1', [fixed, {...job, id: 4, name: 'Resolve Exact Runtime Publication Source', conclusion: 'failure', steps: [
+  const resolver = {...job, id: 4, name: 'Resolve Exact Runtime Publication Source', conclusion: 'failure', steps: [
     {name: 'Resolve successful exact source run', status: 'completed', conclusion: 'success'}, marker,
-  ]}]);
+  ]};
+  f.receiverJobs.set('302:1', [fixed, resolver]);
   const {actions} = f.admission.github.rest;
   const {getWorkflow, getWorkflowRun, getWorkflowRunAttempt, listWorkflowRuns} = actions;
   const publicationRuns = [publisher];
@@ -1622,7 +1623,7 @@ function expiredPublicationFixture(previewOnly = false) {
     assert.ok(request.request.signal instanceof AbortSignal);
     return {data: {total_count: 1, artifacts: [artifact]}};
   };
-  return {...f, artifact, publisher, publicationRuns, receiver, attempt, fixed, marker};
+  return {...f, artifact, publisher, publicationRuns, receiver, attempt, fixed, resolver, marker};
 }
 
 test('admission permits generation 300 and holds a full claim inventory', async () => {
@@ -1689,6 +1690,26 @@ function failedPublisherSteps(f) {
   ];
 }
 
+function recordPublishJobFailure(f, steps) {
+  f.resolver.conclusion = 'success';
+  f.resolver.steps = f.resolver.steps.filter(step => step !== f.marker);
+  Object.assign(f.fixed, {conclusion: 'failure', steps});
+}
+
+test('explicit skipped publisher without a step list proves the early-expiry no-write path', async () => {
+  const f = expiredPublicationFixture();
+  f.fixed.steps = null;
+  assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
+  assert.equal(f.sent.length, 1);
+});
+
+test('expiry keeps the claim held without an explicit skipped publisher job', async () => {
+  const f = expiredPublicationFixture();
+  f.receiverJobs.set('302:1', [f.resolver]);
+  assert.equal(await admitRuntimeRefresh(f.admission), 'already-complete');
+  assert.deepEqual(f.sent, []);
+});
+
 function partialPublisherSteps(f) {
   const [validation, login, write] = failedPublisherSteps(f);
   validation.conclusion = 'success';
@@ -1701,7 +1722,7 @@ function partialPublisherSteps(f) {
 
 test('native skipped tag step with equal timestamps proves no write after preflight failure', async () => {
   const f = expiredPublicationFixture();
-  Object.assign(f.fixed, {conclusion: 'failure', steps: failedPublisherSteps(f)});
+  recordPublishJobFailure(f, failedPublisherSteps(f));
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
 });
@@ -1718,7 +1739,7 @@ test('exact expiry recorded after a failed download permits one replacement befo
         status: 'completed', conclusion: 'failure'};
       if (proof === 'login started') login.conclusion = 'success';
       const steps = [download, ...(proof === 'missing marker' ? [] : [marker]), validation, login, write];
-      Object.assign(f.fixed, {conclusion: 'failure', steps});
+      recordPublishJobFailure(f, steps);
       assert.equal(await admitRuntimeRefresh(f.admission), proof === 'exact' ? 'dispatch-accepted' : 'already-complete');
       assert.equal(f.sent.length, proof === 'exact' ? 1 : 0);
     });
@@ -1732,7 +1753,7 @@ test('an expired artifact can be replaced after an exact load failure before reg
   const download = {name: 'Download successful PR image artifacts', status: 'completed', conclusion: 'success'};
   const load = {name: 'Load fixed-tag images', status: 'completed', conclusion: 'failure'};
   const fence = {...login, name: 'Fence current source attempt before registry login'};
-  Object.assign(f.fixed, {conclusion: 'failure', steps: [download, validation, load, fence, login, write]});
+  recordPublishJobFailure(f, [download, validation, load, fence, login, write]);
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
 });
@@ -1743,7 +1764,7 @@ test('an expiry after a proven pre-login refusal permits one replacement', async
   validation.conclusion = 'success';
   const download = {name: 'Download successful PR image artifacts', status: 'completed', conclusion: 'success'};
   const fence = {name: 'Fence current source attempt before registry login', status: 'completed', conclusion: 'failure'};
-  Object.assign(f.fixed, {conclusion: 'failure', steps: [download, validation, fence, login, write]});
+  recordPublishJobFailure(f, [download, validation, fence, login, write]);
   assert.equal(await admitRuntimeRefresh(f.admission), 'dispatch-accepted');
   assert.equal(f.sent.length, 1);
   assert.equal(await admitRuntimeRefresh(f.admission), 'claim-held');
@@ -1826,24 +1847,24 @@ test('a successful producer stays held when expiry or the pre-write publisher ou
     'different source attempt': f => {f.attempt.run_attempt = 1;},
     'wrong artifact identifier': f => {f.marker.name = f.marker.name.replace('artifact-9001', 'artifact-9002');},
     'possibly partial publication': f => {
-      Object.assign(f.fixed, {conclusion: 'failure', steps: partialPublisherSteps(f)});
+      recordPublishJobFailure(f, partialPublisherSteps(f));
     },
     'contradictory skipped publication': f => {f.fixed.steps.push({name: 'Publish fixed PR image tags',
       status: 'completed', conclusion: 'success', started_at: f.publisher.created_at});},
     'incomplete skipped tag timestamps': f => {
       const steps = failedPublisherSteps(f);
       delete steps[2].completed_at;
-      Object.assign(f.fixed, {conclusion: 'failure', steps});
+      recordPublishJobFailure(f, steps);
     },
     'nonmatching skipped tag timestamps': f => {
       const steps = failedPublisherSteps(f);
       steps[2].completed_at = new Date(Date.parse(f.publisher.created_at) + 1000).toISOString();
-      Object.assign(f.fixed, {conclusion: 'failure', steps});
+      recordPublishJobFailure(f, steps);
     },
     'registry access after validation failure': f => {
       const steps = failedPublisherSteps(f);
       steps[1].conclusion = 'success';
-      Object.assign(f.fixed, {conclusion: 'failure', steps});
+      recordPublishJobFailure(f, steps);
     },
     'publisher rerun': f => {f.state.currentPublisher = {run_attempt: 2};},
     'second publisher': f => {f.publicationRuns.push({...f.publisher, id: 303});},
@@ -1867,7 +1888,7 @@ test('preview-only wake holds a successful receiver with a live artifact or poss
   for (const [name, change] of Object.entries({
     'available archive': f => {f.artifact.expired = false;},
     'possible prior write': f => {
-      Object.assign(f.fixed, {conclusion: 'failure', steps: partialPublisherSteps(f)});
+      recordPublishJobFailure(f, partialPublisherSteps(f));
     },
     'successful publisher': f => {f.publisher.conclusion = 'success';},
   })) {

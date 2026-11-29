@@ -92,7 +92,8 @@ def admitted_branch_job(condition, event, branch, *, missing='["account-service"
     )
     for index, part in enumerate(parts):
         if index % 2:
-            parts[index] = repr(part[1:-1].replace("''", "'"))
+            literal = part[1:-1].replace("''", "'")
+            parts[index] = f"ActionsString({literal!r})"
             continue
         part = part.replace("&&", " and ").replace("||", " or ")
         part = re.sub(r"\bsuccess\(\)", str(successful_dependencies), part)
@@ -109,6 +110,7 @@ def admitted_branch_job(condition, event, branch, *, missing='["account-service"
         "missing": Context(missing), "pinned": Context(pinned),
         "results": {name: Context(value) for name, value in (results or {}).items()},
         "default_success": Context("success"),
+        "ActionsString": ActionsString,
     }
     return (has_status_check or successful_dependencies) and bool(eval("".join(parts), {"__builtins__": {}}, values))
 
@@ -117,6 +119,9 @@ assert not admitted_branch_job("${{ 'github.event_name' == 'event' }}", "push", 
 assert not admitted_branch_job("${{ 'always()' == 'always()' }}", "push", "develop", cancelled=True)
 assert admitted_branch_job("${{ 'success()' == 'success()' }}", "push", "develop")
 assert not admitted_branch_job("${{ 'success()' == 'True' }}", "push", "develop")
+assert not admitted_branch_job("${{ 'main' != 'MAIN' }}", "push", "develop"), (
+    "Actions must compare quoted string literals case-insensitively"
+)
 
 for result, cancelled, expected in [
     ("success", False, True), ("failure", False, False), ("skipped", False, False), ("success", True, False),

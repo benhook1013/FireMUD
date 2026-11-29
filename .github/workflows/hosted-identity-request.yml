@@ -1423,16 +1423,16 @@ jobs:
             "$RUNTIME_NAMESPACE" "$RETRY_NAMESPACE_UID" "$BASE_SHA" "$HEAD_SHA" "$MERGE_SHA" "$IMAGE_TAG")"; then
             case "$result" in
               proof-missing) echo 'proceed=true' >> "$GITHUB_OUTPUT"; exit 0 ;;
-              proof-complete|namespace-changed) exit 0 ;;
+              proof-complete|namespace-changed) echo 'suppress_failure=true' >> "$GITHUB_OUTPUT"; exit 0 ;;
             esac
           fi
           printf '%s\n' 'proceed=true' 'proof_unknown=true' >> "$GITHUB_OUTPUT"
 
       - name: Publish trusted preview deployment failure
-        if: ${{ !cancelled() && failure() && steps.deploy-checkout.outcome == 'success' && (needs.validate-target.outputs.proof_retry_namespace_uid == '' || steps.recheck-proof-retry.outputs.proceed == 'true' || steps.recheck-deployment-failure.outputs.proceed == 'true' || (steps.setup-deployment-gh.outcome == 'failure' || steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure')) && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
+        if: ${{ !cancelled() && failure() && steps.deploy-checkout.outcome == 'success' && steps.recheck-deployment-failure.outputs.suppress_failure != 'true' && (needs.validate-target.outputs.proof_retry_namespace_uid == '' || steps.recheck-proof-retry.outputs.proceed == 'true' || steps.recheck-deployment-failure.outputs.proceed == 'true' || (steps.setup-deployment-gh.outcome == 'failure' || steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure')) && (steps.allocate-capacity.outputs.allocation_status != 'unavailable' || steps.publish-capacity-unavailable.outcome == 'failure') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
-          PREVIEW_PROOF_UNKNOWN: ${{ steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || steps.setup-deployment-gh.outcome == 'failure' || steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure' }}
+          PREVIEW_PROOF_UNKNOWN: ${{ steps.recheck-deployment-failure.outputs.proof_unknown == 'true' || (steps.recheck-deployment-failure.outcome != 'success' && (steps.setup-deployment-gh.outcome == 'failure' || steps.setup-deployment-kubectl.outcome == 'failure' || steps.write-deployment-kubeconfig.outcome == 'failure')) }}
           SOURCE_RUN_ID: ${{ needs.validate-target.outputs.render_run_id }}
           SOURCE_RUN_ATTEMPT: ${{ needs.validate-target.outputs.render_run_attempt }}
           PREVIEW_PR_NUMBER: ${{ needs.validate-target.outputs.pr_number }}

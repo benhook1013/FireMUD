@@ -151,7 +151,14 @@ jobs:
           PY
 
       - name: Generate Dev Certificates
-        run: ./dev-tools/certs/generate-dev-certs.sh
+        env:
+          FIREMUD_SMOKE_RUNTIME_DIGESTS: ${{ inputs.runtime_digests }}
+        run: |
+          if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
+            ./.trusted-runtime-workflow/dev-tools/certs/generate-dev-certs.sh ./dev-tools/certs
+          else
+            ./dev-tools/certs/generate-dev-certs.sh
+          fi
 
       - name: Login to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -199,11 +206,20 @@ jobs:
           _firemud_smoke_prepare
           _firemud_smoke_initial_admission_context
           export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
-          if ! stop_run_owned_compose_project \
+          compose_files=(
             -f docker/docker-compose.yml \
             -f docker/docker-compose.override.yml \
             -f docker/docker-compose.smoke-images.override.yml \
-            -f docker/docker-compose.grpc-mtls.override.yml; then
+            -f docker/docker-compose.grpc-mtls.override.yml
+          )
+          if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
+            protected_config="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.compose.json"
+            compose_files=(--project-directory "$PWD/docker" -f "$protected_config")
+          fi
+          if ! stop_run_owned_compose_project "${compose_files[@]}"; then
             echo "Unable to prove or release the smoke Compose project; refusing unowned teardown." >&2
             exit 1
+          fi
+          if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
+            rm -f -- "$protected_config"
           fi
