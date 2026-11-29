@@ -4346,10 +4346,14 @@ assert.ok(script.includes("const completedSnapshotTimeoutMs = 8 * snapshotSleepM
 // A failed original event may recover only through a newer exact verified exception.
 const refreshStart = script.indexOf("async function verifyFailedPullCanonicalRefresh(");
 const refreshEnd = script.indexOf("// Commit objects", refreshStart);
-const refreshFunction = script.slice(refreshStart, refreshEnd);
+const runtimeTitle = script.slice(script.indexOf("function runtimeDisplayTitle("),
+  script.indexOf("// Preserve the difference between", script.indexOf("function runtimeDisplayTitle(")));
+const exactRuntimeJobs = script.slice(script.indexOf("function listExactRuntimeJobs("),
+  script.indexOf("async function verifyCanonicalSmokeProducer("));
+const refreshFunction = runtimeTitle + exactRuntimeJobs + script.slice(refreshStart, refreshEnd);
 const cancelledTypedFunction = script.slice(script.indexOf("function isReplaceableTypedProducer("), refreshStart);
 const isReplaceableTypedProducer = new Function("prNumber", "positiveInteger", "repositoryName", "isRuntimeSourceWorkflowPath", "context",
-  `${cancelledTypedFunction}; return isReplaceableTypedProducer;`)("3390", value => Number.isSafeInteger(value) && value > 0,
+  `${runtimeTitle}${cancelledTypedFunction}; return isReplaceableTypedProducer;`)("3390", value => Number.isSafeInteger(value) && value > 0,
     repositoryName, isRuntimeSourceWorkflowPath, {payload: {repository: {default_branch: "develop"}}});
 async function recoveredFailure(options = {}, selectedRun = null, selectedIdentity = identity, raw = false) {
   const original = selectedRun ?? {id: 98, event: "pull_request", status: "completed", conclusion: "failure", ...options.original};
@@ -4543,7 +4547,7 @@ async function selectedProducerFinalFence(event, moved = false, superseded = fal
 // Execute the failed-run branch so proof errors retain the deterministic failure diagnostic.
 const legacyFailedStart = script.indexOf('if (matching.conclusion !== "success")');
 const legacyFailedEnd = script.indexOf("async function fenceCompletedRuntimeIdentity", legacyFailedStart);
-const legacyFailedBranch = script.slice(legacyFailedStart, legacyFailedEnd);
+const legacyFailedBranch = exactRuntimeJobs + script.slice(legacyFailedStart, legacyFailedEnd);
 // Ordinary recovery brackets the final comparison with source reads.
 // The diagnostic exception keeps its separate final live label check.
 async function recoveredFinalFence(disposition, change = null) {
@@ -4622,7 +4626,7 @@ const loopStart = script.indexOf("let currentIdentity = null;");
 const replacementVerifier = script.indexOf("async function verifySameTupleReplacementProof(", loopStart);
 const pollStart = script.indexOf("smokeGatePolling: while", replacementVerifier);
 assert.ok(loopStart >= 0 && replacementVerifier > loopStart && pollStart > replacementVerifier);
-const actualPollingLoop = cancelledTypedFunction + script.slice(loopStart, replacementVerifier) + script.slice(pollStart);
+const actualPollingLoop = runtimeTitle + exactRuntimeJobs + cancelledTypedFunction + script.slice(loopStart, replacementVerifier) + script.slice(pollStart);
 async function sameTupleProof(marker, ordinaryProof, exceptionProof, omitJobAttempt = false) {
   const replacement = {...source, event: "repository_dispatch", head_sha: workflowSha};
   const job = {...candidate, head_sha: workflowSha, steps: candidate.steps.map(value =>
@@ -4631,7 +4635,7 @@ async function sameTupleProof(marker, ordinaryProof, exceptionProof, omitJobAtte
   const verifiers = [];
   const proof = new Function("positiveInteger", "withTransientGitHubRetry", "github", "owner", "repo",
     "repositoryName", "canonicalSmokeJobName", "verifyCanonicalSmokeProducer", "verifyKnownPlayFailure",
-    `${script.slice(replacementVerifier, pollStart)}; return verifySameTupleReplacementProof;`)(
+    `${exactRuntimeJobs}${script.slice(replacementVerifier, pollStart)}; return verifySameTupleReplacementProof;`)(
       Number.isSafeInteger, (_label, call) => call(), {paginate: async (_route, input) => {
         assert.equal(input.run_id, replacement.id);
         assert.equal(input.attempt_number, replacement.run_attempt);

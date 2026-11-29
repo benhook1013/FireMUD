@@ -174,13 +174,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       );
       if (workflow.id !== before.workflow_id || workflow.path !== workflowPath ||
           workflow.name !== "Build Runtime Images") return false;
-      const jobs = await withTransientGitHubRetry(
-        "exact cancelled runtime attempt jobs lookup",
-        () => github.paginate(
-          "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
-          { owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100 }
-        )
-      );
+      const jobs = await listExactRuntimeJobs(run, "exact cancelled runtime attempt jobs lookup");
       if (!Array.isArray(jobs) || jobs.length !== preExecutionCancelledJobNames.size) return false;
       const jobIds = new Set();
       const jobNames = new Set();
@@ -292,35 +286,47 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     }
   }
 
-  async function verifyCanonicalSmokeProducer(run, candidate, identity, requireTerminalSmokeProof = false) {
-    if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt)) return false;
-    const exactSnapshotPending = requireTerminalSmokeProof && run.event === "repository_dispatch";
-    const pendingExactSnapshot = () => exactSnapshotPending ? "snapshot-pending" : false;
-    const { data: source } = await withTransientGitHubRetry(
+  function runtimeDisplayTitle({baseSha, headSha, mergeSha}) {
+    return `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
+      `base-${baseSha} head-${headSha} merge-${mergeSha} mode-required`;
+  }
+
+  // Preserve the difference between conflicting provenance and sparse native
+  // fields. Only existing bounded callers may wait for the latter to converge.
+  async function readExactRuntimeAttempt(run, identity) {
+    const {data: source} = await withTransientGitHubRetry(
       "exact runtime workflow attempt lookup",
       () => github.request("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}", {
         owner, repo, run_id: run.id, attempt_number: run.run_attempt,
       })
     );
-    const expectedTitle = `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${identity.baseSha} head-${identity.headSha} merge-${identity.mergeSha} mode-required`;
+    const repository = source.repository?.full_name;
     if ((source.id != null && source.id !== run.id) ||
-        (source.run_attempt != null && source.run_attempt !== run.run_attempt)) return false;
-    if ((source.path != null && !isRuntimeSourceWorkflowPath(source.path, run.event, prNumber)) ||
-        (source.repository?.full_name != null && source.repository.full_name !== repositoryName) ||
+        (source.run_attempt != null && source.run_attempt !== run.run_attempt) ||
+        (source.path != null && !isRuntimeSourceWorkflowPath(source.path, run.event, prNumber)) ||
+        (repository != null && repository !== repositoryName) ||
         (source.workflow_id != null && !positiveInteger(source.workflow_id)) ||
-        (source.display_title != null && source.display_title !== expectedTitle) ||
+        (source.display_title != null && source.display_title !== runtimeDisplayTitle(identity)) ||
         (source.event != null && (source.event !== run.event ||
           !["pull_request", "repository_dispatch"].includes(source.event)))) return false;
-    if ([source.id, source.run_attempt, source.path, source.repository?.full_name,
-      source.workflow_id, source.display_title, source.event].some(value => value == null)) {
-      return pendingExactSnapshot();
-    }
-    if (
-      !isRuntimeSourceWorkflowPath(source.path, source.event, prNumber) || source.repository?.full_name !== repositoryName ||
-      !positiveInteger(source.workflow_id) || source.display_title !== expectedTitle ||
-      source.event !== run.event || !["pull_request", "repository_dispatch"].includes(source.event)
-    ) return false;
+    return [source.id, source.run_attempt, source.path, repository,
+      source.workflow_id, source.display_title, source.event].some(value => value == null) ? null : source;
+  }
+
+  function listExactRuntimeJobs(run, label = "exact runtime attempt jobs lookup") {
+    return withTransientGitHubRetry(label, () => github.paginate(
+      "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
+      {owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100}
+    ));
+  }
+
+  async function verifyCanonicalSmokeProducer(run, candidate, identity, requireTerminalSmokeProof = false) {
+    if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt)) return false;
+    const exactSnapshotPending = requireTerminalSmokeProof && run.event === "repository_dispatch";
+    const pendingExactSnapshot = () => exactSnapshotPending ? "snapshot-pending" : false;
+    const source = await readExactRuntimeAttempt(run, identity);
+    if (source === false) return false;
+    if (source == null) return pendingExactSnapshot();
     if (source.status !== "completed" || source.conclusion == null) {
       if (exactSnapshotPending && source.status == null && source.conclusion === run.conclusion) {
         return pendingExactSnapshot();
@@ -370,13 +376,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
       if (latest.run_attempt !== run.run_attempt || latest.status !== "completed" ||
           latest.conclusion !== run.conclusion) return pendingExactSnapshot();
     }
-    const jobs = await withTransientGitHubRetry(
-      "exact runtime attempt jobs lookup",
-      () => github.paginate(
-        "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
-        { owner, repo, run_id: source.id, attempt_number: source.run_attempt, per_page: 100 }
-      )
-    );
+    const jobs = await listExactRuntimeJobs(source);
     if (!Array.isArray(jobs)) return false;
     const producers = jobs.filter((job) => job.name === canonicalSmokeJobName);
     if (producers.length > 1) return false;
@@ -522,31 +522,9 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     if (repositoryName !== "benhook1013/FireMUD" ||
         !["pull_request", "repository_dispatch"].includes(run.event)) return false;
     if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt)) return false;
-    const { data: source } = await withTransientGitHubRetry(
-      "exact runtime workflow attempt lookup",
-      () => github.request("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}", {
-        owner, repo, run_id: run.id, attempt_number: run.run_attempt,
-      })
-    );
-    const expectedTitle = `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${identity.baseSha} head-${identity.headSha} merge-${identity.mergeSha} mode-required`;
-    if ((source.id != null && source.id !== run.id) ||
-        (source.run_attempt != null && source.run_attempt !== run.run_attempt)) return false;
-    if ((source.path != null && !isRuntimeSourceWorkflowPath(source.path, run.event, prNumber)) ||
-        (source.repository?.full_name != null && source.repository.full_name !== repositoryName) ||
-        (source.workflow_id != null && !positiveInteger(source.workflow_id)) ||
-        (source.display_title != null && source.display_title !== expectedTitle) ||
-        (source.event != null && (source.event !== run.event ||
-          !["pull_request", "repository_dispatch"].includes(source.event)))) return false;
-    if ([source.id, source.run_attempt, source.path, source.repository?.full_name,
-      source.workflow_id, source.display_title, source.event].some(value => value == null)) {
-      return allowIncompleteSteps ? "snapshot-pending" : false;
-    }
-    if (
-      !isRuntimeSourceWorkflowPath(source.path, source.event, prNumber) || source.repository?.full_name !== repositoryName ||
-      !positiveInteger(source.workflow_id) || source.display_title !== expectedTitle ||
-      source.event !== run.event
-    ) return false;
+    const source = await readExactRuntimeAttempt(run, identity);
+    if (source === false) return false;
+    if (source == null) return allowIncompleteSteps ? "snapshot-pending" : false;
     if (source.status !== "completed" || source.conclusion == null) {
       if (allowIncompleteSteps && source.status == null && source.conclusion === run.conclusion) {
         return "snapshot-pending";
@@ -589,13 +567,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     if (source.conclusion === "success"
         ? !isSuccessfulRuntimeWorkflowDefinition(workflowHash)
         : source.event !== "pull_request" || workflowHash !== canonicalLegacyRuntimeWorkflowSha256) return false;
-    const jobs = await withTransientGitHubRetry(
-      "exact runtime attempt jobs lookup",
-      () => github.paginate(
-        "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
-        { owner, repo, run_id: source.id, attempt_number: source.run_attempt, per_page: 100 }
-      )
-    );
+    const jobs = await listExactRuntimeJobs(source);
     if (!Array.isArray(jobs)) return false;
     const producers = jobs.filter((job) => job.name === canonicalSmokeJobName);
     if (producers.length > 1 || (!allowIncompleteSteps && producers.length === 0)) return false;
@@ -782,8 +754,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
   // Cancellation/timeout grants waiting time, never smoke proof. Even that bounded
   // recovery requires an attributable native typed producer for this tuple.
   function isReplaceableTypedProducer(run, identity, conclusions = ["cancelled", "timed_out"]) {
-    const title = `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${identity.baseSha} head-${identity.headSha} merge-${identity.mergeSha} mode-required`;
+    const title = runtimeDisplayTitle(identity);
     return run.event === "repository_dispatch" && run.status === "completed" &&
       conclusions.includes(run.conclusion) && positiveInteger(run.id) && positiveInteger(run.run_attempt) &&
       positiveInteger(run.workflow_id) && run.repository?.full_name === repositoryName &&
@@ -876,8 +847,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         run.event !== "pull_request" ||
         run.status !== "completed" || !["failure", "timed_out"].includes(run.conclusion) ||
         !positiveInteger(run.id)) return false;
-    const title = `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${identity.baseSha} head-${identity.headSha} merge-${identity.mergeSha} mode-required`;
+    const title = runtimeDisplayTitle(identity);
     const replacement = await findMatchingRuntimeImagesRun("repository_dispatch", title, identity);
     if (!replacement) return "absent";
     if (!positiveInteger(replacement.id) ||
@@ -903,11 +873,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     const failedProof = await provesOrdinaryTypedFailure(replacement, identity);
     if (failedProof === "snapshot-pending") return {status: failedProof, run: proofRun};
     if (failedProof === true) return "replaceable-failure";
-    const jobs = await withTransientGitHubRetry("canonical transition refresh jobs lookup", () =>
-      github.paginate("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs", {
-        owner, repo, run_id: replacement.id, attempt_number: replacement.run_attempt, per_page: 100,
-      })
-    );
+    const jobs = await listExactRuntimeJobs(replacement, "canonical transition refresh jobs lookup");
     const candidate = jobs.find((job) => job.name === canonicalSmokeJobName);
     const canonicalProof = replacement.conclusion === "success"
       ? await verifyCanonicalSmokeProducer(replacement, candidate, identity, true) : false;
@@ -1187,11 +1153,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         replacement.status !== "completed" || !["success", "failure"].includes(replacement.conclusion)) {
       return false;
     }
-    const jobs = await withTransientGitHubRetry("same-tuple replacement exact jobs lookup", () =>
-      github.paginate("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs", {
-        owner, repo, run_id: replacement.id, attempt_number: replacement.run_attempt, per_page: 100,
-      })
-    );
+    const jobs = await listExactRuntimeJobs(replacement, "same-tuple replacement exact jobs lookup");
     if (!Array.isArray(jobs)) return false;
     const producers = jobs.filter((job) => job.name === canonicalSmokeJobName);
     if (producers.length > 1) return false;
@@ -1255,10 +1217,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
     }
     pollIteration += 1;
 
-    const expectedDisplayTitle =
-      `Build Runtime Images secure-pr-artifact pr-${prNumber} ` +
-      `base-${currentIdentity.baseSha} head-${currentIdentity.headSha} ` +
-      `merge-${currentIdentity.mergeSha} mode-required`;
+    const expectedDisplayTitle = runtimeDisplayTitle(currentIdentity);
     let matching;
     try {
       matching = await findMatchingRuntimeImagesRun(
@@ -1755,11 +1714,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
           let refreshVerified = false;
           let verifiedRefreshRun = null;
           try {
-            const jobs = await withTransientGitHubRetry("canonical transition PLAY failure jobs lookup", () =>
-              github.paginate("GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs", {
-                owner, repo, run_id: matching.id, attempt_number: matching.run_attempt, per_page: 100,
-              })
-            );
+            const jobs = await listExactRuntimeJobs(matching, "canonical transition PLAY failure jobs lookup");
             const candidate = jobs.find((job) => job.name === canonicalSmokeJobName);
             const directRefresh = matching.event === "repository_dispatch" && matching.conclusion === "failure";
             const directProof = matching.conclusion !== "failure" ? false
@@ -2221,19 +2176,7 @@ module.exports = async function trackRuntimeSmoke({github, context, core}) {
         }
         let jobs;
         try {
-          jobs = await withTransientGitHubRetry(
-            "runtime-images job lookup",
-            () => github.paginate(
-              "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
-              {
-                owner,
-                repo,
-                run_id: matching.id,
-                attempt_number: matching.run_attempt,
-                per_page: 100,
-              }
-            )
-          );
+          jobs = await listExactRuntimeJobs(matching, "runtime-images job lookup");
         } catch (error) {
           if (error instanceof TerminalGitHubRequestError) throw error;
           if (!isTransientGitHubFailure(error)) throw error;
