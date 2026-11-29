@@ -891,6 +891,55 @@ public final class CanonicalGameplayBindingInventoryRepository {
     return readOriginalNewSource(originalDecision, OriginalNewSourcePurpose.FINAL_ADMISSION);
   }
 
+  /** Locks the retained first-NEW abort as denial evidence, with no final-admission capability. */
+  static OriginalNewAbortedDenialSource lockOriginalNewAbortedDenialSource(
+      DSLContext transaction, CanonicalGameplayAdmissionDecision expected) {
+    UUID transitionId = expected.bindingDecisionId();
+    Record row =
+        transaction.fetchOne(
+            "SELECT * FROM " + TRANSITION + " WHERE transition_id = ? FOR UPDATE", transitionId);
+    if (row == null || !"ABORTED".equals(row.get("status", String.class))) return null;
+    requireNoOriginalNewFinalAdmissionReceipt(row);
+    if (row.get("original_new_capacity_execution_digest") != null) {
+      throw conflict("Aborted NEW already has capacity execution evidence");
+    }
+    var aborted =
+        readRetainedDefinitiveFirstNewAccountAbortSourceInTransaction(
+            transaction, transitionId, false);
+    requireSameAdmissionDecision(expected, aborted.originalDecision());
+    byte[] bytes = row.get("original_new_candidate_bytes", byte[].class);
+    try {
+      String digest = row.get("original_new_candidate_digest", String.class);
+      String readbackDigest = row.get("original_new_candidate_readback_digest", String.class);
+      if (!"READBACK_CONFIRMED".equals(row.get("original_new_candidate_state", String.class))
+          || bytes == null
+          || bytes.length == 0
+          || bytes.length > CanonicalGameplayOriginalNewCandidateCodec.MAX_CANDIDATE_BYTES
+          || !CanonicalGameplayIssuerMemberV2Codec.sha256(bytes).equals(digest)
+          || readbackDigest == null
+          || !readbackDigest.matches("sha256:[0-9a-f]{64}")) {
+        throw conflict("Aborted NEW lacks its exact retained original candidate");
+      }
+      var candidate = CanonicalGameplayOriginalNewCandidate.parseCanonical(bytes);
+      if (!candidate.matchesOriginalDecision(expected)
+          || !sameRegionTransferCandidate(candidate, aborted)) {
+        throw conflict("Aborted NEW differs from its retained original candidate");
+      }
+      return new OriginalNewAbortedDenialSource(
+          candidate,
+          digest,
+          requireOriginalNewFinalRegionAcknowledgement(
+              transaction, candidate, aborted.transition(), aborted.candidate()));
+    } finally {
+      if (bytes != null) Arrays.fill(bytes, (byte) 0);
+    }
+  }
+
+  record OriginalNewAbortedDenialSource(
+      CanonicalGameplayOriginalNewCandidate candidate,
+      String candidateDigest,
+      CanonicalGameplayBindingRegionBridgeObligation regionAcknowledgement) {}
+
   /**
    * Reads a retained COMMITTED original only as topology input for normal region handoff.
    *
@@ -1970,6 +2019,13 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
   private static void requireCurrentRegionOwner(
       DSLContext transaction, CanonicalGameplayRegionRuntimeStatus expected) {
+    requireCurrentRegionOwner(transaction, expected, true);
+  }
+
+  static void requireCurrentRegionOwner(
+      DSLContext transaction,
+      CanonicalGameplayRegionRuntimeStatus expected,
+      boolean requireOriginalWatermark) {
     Record row =
         transaction.fetchOne(
             "SELECT * FROM game_session_region_runtime_status"
@@ -1998,11 +2054,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
         || !Objects.equals(
             row.get("preparation_input_digest", String.class), expected.preparationInputDigest())
         || !Boolean.FALSE.equals(row.get("paused", Boolean.class))
-        || !Objects.equals(
-            row.get("last_committed_tick_id", Long.class), expected.lastCommittedTickId())
-        || !Objects.equals(
-            row.get("last_committed_tick_batch_id", String.class),
-            expected.lastCommittedTickBatchId())) {
+        || (requireOriginalWatermark
+            && (!Objects.equals(
+                    row.get("last_committed_tick_id", Long.class), expected.lastCommittedTickId())
+                || !Objects.equals(
+                    row.get("last_committed_tick_batch_id", String.class),
+                    expected.lastCommittedTickBatchId())))) {
       throw conflict("Durable region owner, timeline, or executor fence changed");
     }
   }

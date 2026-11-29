@@ -111,8 +111,17 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         throw unavailable();
       }
 
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source =
-          inventory.readOriginalNewFinalAdmissionSource(originalDecision);
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source;
+      try {
+        source = inventory.readOriginalNewFinalAdmissionSource(originalDecision);
+      } catch (CanonicalGameplayBindingInventoryConflictException finalUnavailable) {
+        Refusal denial =
+            reconcileAbortedDenial(
+                originalDecision, capacityRequest,
+                privateRegionInstallation, absoluteDeadlineMillis);
+        if (denial != null) throw CapacityRefusedException.retainedAdmissionDenial(denial);
+        throw finalUnavailable;
+      }
       requireOriginalSource(source, originalDecision);
       if (source.transitionStatus() == CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL
           && capacityRequest.evidence().permitsCreation()
@@ -386,6 +395,25 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     } finally {
       wipe(originalLeaseBytes);
     }
+  }
+
+  private Refusal reconcileAbortedDenial(
+      CanonicalGameplayAdmissionDecision decision,
+      TenantCapacityAdmission.Request request,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      long deadline) {
+    if (!request.evidence().permitsCreation()) return null;
+    var charge =
+        capacityExecution.reconcileAbortedDenial(decision, request, installation, null, deadline);
+    if (charge == null) return null;
+    if (!charge.possibleSend()) return charge.accountDenial();
+    var accountDenial = capacityClient.readRetainedAdmissionDenial(request, deadline);
+    if (accountDenial == null) throw unavailable();
+    var settled =
+        capacityExecution.reconcileAbortedDenial(
+            decision, request, installation, accountDenial, deadline);
+    if (settled == null || !accountDenial.equals(settled.accountDenial())) throw unavailable();
+    return settled.accountDenial();
   }
 
   private static void requireDenialScope(

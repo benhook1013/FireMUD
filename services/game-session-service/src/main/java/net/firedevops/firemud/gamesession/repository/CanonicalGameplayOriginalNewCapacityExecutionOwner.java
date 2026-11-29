@@ -33,6 +33,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Re
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
@@ -142,7 +143,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     if (budget == null)
       return within(deadline, owner -> owner.requireRequestBinding(source, request, deadline));
     budget.check();
-    requireExactRequest(source, request);
+    requireExactRequest(source.candidate(), request);
     CurrentOwner selected = currentOwner(source.candidate());
     if (selected.fence() != source.regionAcknowledgement().executorFence().longValueExact())
       throw unavailable();
@@ -150,11 +151,9 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
   }
 
   private static void requireExactRequest(
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
-      Request request) {
+      CanonicalGameplayOriginalNewCandidate candidate, Request request) {
     // Account owns fresh policy denial; coherent non-creating evidence must reach that owner.
     request.requireStructurallyValid();
-    var candidate = source.candidate();
     var binding = candidate.bindingIdentity();
     var target = candidate.targetEvidence();
     if (!(request.context() instanceof PlayerContext player)
@@ -192,7 +191,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     return within(
         deadline,
         owner -> {
-          requireExactRequest(source, request);
+          requireExactRequest(source.candidate(), request);
           OriginalNewCapacityExecution.requireOriginalNewRequest(request);
           var successor = installation.status;
           var original = source.regionAcknowledgement();
@@ -233,6 +232,90 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                     denial);
               });
         });
+  }
+
+  /** The retained abort only permits reading or settling one possible-send charge. */
+  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge reconcileAbortedDenial(
+      CanonicalGameplayAdmissionDecision decision,
+      Request request,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      Refusal denial,
+      long deadline) {
+    OriginalNewCapacityExecution.requireOriginalNewRequest(request);
+    var installed = installation.status;
+    var identity = decision.candidate();
+    if (!decision.bindingDecisionId().equals(installation.transitionId)
+        || !identity.tenantId().equals(installed.tenantId())
+        || !identity.gameInstanceId().equals(installed.gameInstanceId())
+        || !identity.regionId().equals(installed.regionId())
+        || identity.regionEpoch().longValueExact() != installed.regionEpoch()) {
+      throw unavailable();
+    }
+    return within(
+        deadline,
+        owner ->
+            owner
+                .sql()
+                .transactionResult(configuration -> {
+                  var tx = DSL.using(configuration);
+                  tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                  var selected =
+                      new CurrentOwner(
+                          installed.ownerInstanceId(), installed.executorFence().longValueExact());
+                  tx.fetch(
+                      "SELECT require_gs_capacity_send_owner(?,?,?,?)",
+                      identity.tenantId(),
+                      decision.bindingDecisionId(),
+                      selected.instanceId(),
+                      selected.fence());
+                  var source =
+                      CanonicalGameplayBindingInventoryRepository
+                          .lockOriginalNewAbortedDenialSource(tx, decision);
+                  if (source == null) return null;
+
+                  requireExactRequest(source.candidate(), request);
+                  var original = source.regionAcknowledgement();
+                  long originalFence = original.executorFence().longValueExact();
+                  if (selected.fence() < originalFence) throw unavailable();
+                  var assignment =
+                      owner
+                          .scopedTags()
+                          .readAssignmentForRetainedCapacityExecution(
+                              tx, decision.bindingDecisionId());
+                  if (selected.fence() > originalFence) {
+                    tx.fetch(
+                        "SELECT require_gs_capacity_denial_successor(?,?,?,?,?,?,?,?)",
+                        request.identity().tenantId(),
+                        request.identity().requestId(),
+                        request.identity().admissionId(),
+                        source.candidateDigest(),
+                        originalFence,
+                        selected.instanceId(),
+                        selected.fence(),
+                        installed.leaseTokenCorrelation());
+                    return CanonicalGameplayCapacityEvidenceBudget.reconcileSuccessorDenial(
+                        tx,
+                        request,
+                        source.candidateDigest(),
+                        assignment.tenantGameplayTag(),
+                        originalFence,
+                        installed,
+                        denial);
+                  }
+
+                  if (!original.leaseTokenCorrelation().equals(installed.leaseTokenCorrelation())) {
+                    throw unavailable();
+                  }
+                  CanonicalGameplayBindingInventoryRepository.requireCurrentRegionOwner(
+                      tx, installed, false);
+                  return CanonicalGameplayCapacityEvidenceBudget.reconcileSelectedDenial(
+                      tx,
+                      request,
+                      source.candidateDigest(),
+                      selected,
+                      assignment.tenantGameplayTag(),
+                      denial);
+                }));
   }
 
   /** Checks the caller's complete original request against the execution linked by the receipt. */

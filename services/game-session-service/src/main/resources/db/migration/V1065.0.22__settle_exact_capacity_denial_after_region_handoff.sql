@@ -31,7 +31,14 @@ BEGIN
             AND r.region_epoch=b.region_epoch
         WHERE t.transition_id=p_admission AND t.tenant_id=p_tenant AND b.tenant_id=p_tenant
             AND t.admission_request_id=p_request AND t.original_new_candidate_digest=p_candidate
-            AND t.status='PROVISIONAL' AND b.status='ACKNOWLEDGED'
+            AND (t.status='PROVISIONAL'
+                OR (t.status='ABORTED' AND t.admission_orphan_cleanup_id IS NOT NULL))
+            AND t.original_new_final_session_sha256 IS NULL
+            AND t.original_new_capacity_execution_digest IS NULL
+            AND t.original_new_admission_at_ms IS NULL
+            AND t.original_new_continuity_expires_at_ms IS NULL
+            AND t.original_new_session_duration_ms IS NULL
+            AND b.status='ACKNOWLEDGED'
             AND b.executor_fence=p_original_fence
             AND r.lease_token_correlation=p_correlation
             AND r.canonical_region_id=b.canonical_region_id AND r.lifecycle_epoch=b.world_lifecycle_epoch

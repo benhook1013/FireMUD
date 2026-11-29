@@ -2,6 +2,13 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
@@ -20,9 +27,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -121,6 +131,148 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+    "false,false",
+    "false,true",
+    "true,false",
+    "true,true"
+  })
+  void exactRetainedDenialSettlesAnAbortedOriginalWithTheCurrentOwner(
+      boolean successor, boolean stopped) throws Exception {
+    try (var proof = new TransferSqlProof(true)) {
+      var execution = proof.execution;
+      var request = execution.request();
+      var original = proof.region.installation();
+      String tag = proof.tags.assignmentForTransition(execution.transitionId()).tenantGameplayTag();
+      assertThat(proof.authorizeAccountSend(execution))
+          .isEqualTo(AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW);
+
+      var installed = successor ? installSuccessor(proof, proof.begin()) : original;
+      var abort = proof.fixture.recordOriginalAccountAbort();
+      assertThat(abort.isAccountAborted()).isTrue();
+      if (stopped) proof.fixture.stopRuntime();
+
+      var decision = abort.originalDecision();
+      var inventory = new CanonicalGameplayBindingInventoryRepository(proof.sql);
+      assertThatThrownBy(() -> inventory.readOriginalNewFinalAdmissionSource(decision))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+      var before = readCharge(proof, execution);
+      var client = mock(AccountTenantCapacityClient.class);
+      var coordinator = denialCoordinator(proof, inventory, client);
+      if (successor) {
+        assertThatThrownBy(() ->
+                coordinator.completeOriginalNew(
+                    decision, "unused", original, 120_000L, transferDeadline(), request))
+            .isInstanceOf(IllegalStateException.class);
+        verifyNoInteractions(client);
+        assertThat(readCharge(proof, execution)).isEqualTo(before);
+      }
+
+      var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
+      when(client.readRetainedAdmissionDenial(eq(request), anyLong())).thenReturn(denial);
+      for (int replay = 0; replay < 2; replay++) {
+        assertThatThrownBy(() ->
+                coordinator.completeOriginalNew(
+                    decision, "unused", installed, 120_000L, transferDeadline(), request))
+            .isInstanceOfSatisfying(
+                CapacityRefusedException.class,
+                failure -> {
+                  assertThat(failure.code()).isEqualTo(denial.code());
+                  assertThat(failure.durableDenialId()).isEqualTo(denial.durableDenialId());
+                });
+      }
+      verify(client).readRetainedAdmissionDenial(eq(request), anyLong());
+      verifyNoMoreInteractions(client);
+      assertThat(readCharge(proof, execution))
+          .containsEntry("account_send_state", "MAY_HAVE_SENT")
+          .containsEntry("account_denial_id", denial.durableDenialId())
+          .containsEntry("account_denial_kind", denial.code().name())
+          .containsEntry(
+              "denial_settlement_owner_fence",
+              successor ? installed.status.executorFence().longValueExact() : null);
+      assertThat(proof.currentOwner()).isEqualTo(installed.status);
+      assertThat(proof.executionState(execution)).isNull();
+      assertThat(proof.physicalExecutionExists(execution, tag)).isFalse();
+    }
+  }
+
+  @Test
+  void abortedDenialKeepsTheChargeWithoutExactAttemptOwnerAndAccountDenial() throws Exception {
+    try (var proof = new TransferSqlProof(true)) {
+      var original = proof.execution;
+      var request = original.request();
+      var absent =
+          new Request(
+                  request.identity(),
+                  UUID.randomUUID(),
+                  request.capacityRearmFence(),
+                  request.targetNamespace(),
+                  request.context(),
+                  request.operation(),
+                  request.priorShape(),
+                  request.requestedShape(),
+                  request.evidence(),
+                  request.capacityDelta(),
+                  null)
+              .withDigest();
+      assertThat(proof.authorizeAccountSend(original))
+          .isEqualTo(AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW);
+      var decision = proof.fixture.recordOriginalAccountAbort().originalDecision();
+      var installation = proof.region.installation();
+      var client = mock(AccountTenantCapacityClient.class);
+      var coordinator =
+          denialCoordinator(
+              proof, new CanonicalGameplayBindingInventoryRepository(proof.sql), client);
+      var before = readCharge(proof, original);
+
+      assertThatThrownBy(() ->
+              coordinator.completeOriginalNew(
+                  decision, "unused", installation, 120_000L, transferDeadline(), absent))
+          .isInstanceOf(IllegalStateException.class);
+      verifyNoInteractions(client);
+      when(client.readRetainedAdmissionDenial(eq(request), anyLong()))
+          .thenThrow(io.grpc.Status.UNKNOWN.asRuntimeException());
+      assertThatThrownBy(() ->
+              coordinator.completeOriginalNew(
+                  decision, "unused", installation, 120_000L, transferDeadline(), request))
+          .isInstanceOf(IllegalStateException.class);
+      verify(client).readRetainedAdmissionDenial(eq(request), anyLong());
+      assertThat(
+              proof.sql.execute(
+                  "DELETE FROM game_session_region_runtime_status"
+                      + " WHERE tenant_id=? AND game_instance_id=? AND region_id=?",
+                  installation.status.tenantId(),
+                  installation.status.gameInstanceId(),
+                  installation.status.regionId()))
+          .isOne();
+      assertThatThrownBy(() ->
+              coordinator.completeOriginalNew(
+                  decision, "unused", installation, 120_000L, transferDeadline(), request))
+          .isInstanceOf(IllegalStateException.class);
+      verifyNoMoreInteractions(client);
+      assertThat(readCharge(proof, original)).isEqualTo(before);
+      assertThat(proof.executionState(original)).isNull();
+    }
+  }
+
+  private static CanonicalGameplayOriginalNewFinalAdmissionCoordinator denialCoordinator(
+      TransferSqlProof proof,
+      CanonicalGameplayBindingInventoryRepository inventory,
+      AccountTenantCapacityClient capacity) {
+    return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
+        inventory,
+        mock(),
+        mock(),
+        mock(),
+        proof.region.owner(),
+        mock(),
+        mock(),
+        proof.clock,
+        capacity,
+        proof.capacity(proof.sql));
+  }
+
   @Test
   void successorCannotSettlePossibleAcceptedEffectWithExecutionCustody() throws Exception {
     try (var proof = new TransferSqlProof(true)) {
@@ -163,6 +315,16 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 assertThat(failure.getServerErrorMessage().getMessage())
                     .isEqualTo("Successor denial requires a charge without execution custody");
               });
+      var decision = proof.fixture.recordOriginalAccountAbort().originalDecision();
+      var client = mock(AccountTenantCapacityClient.class);
+      var coordinator =
+          denialCoordinator(
+              proof, new CanonicalGameplayBindingInventoryRepository(proof.sql), client);
+      assertThatThrownBy(() ->
+              coordinator.completeOriginalNew(
+                  decision, "unused", installed, 120_000L, transferDeadline(), original.request()))
+          .isInstanceOf(IllegalStateException.class);
+      verifyNoInteractions(client);
       assertThat(readCharge(proof, original)).isEqualTo(beforeDenial);
       assertThat(proof.executionState(original)).isEqualTo("INSTALL_DISPATCHED");
       assertThat(proof.currentOwner()).isEqualTo(installed.status);
