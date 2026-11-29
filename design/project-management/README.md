@@ -26,6 +26,6 @@ Key files include:
 - [**ai-task-prompt-library/**](./ai-task-prompt-library/) – Reusable prompt material for architecture and implementation review workflows.
 - [**ai-observations.md**](./ai-observations.md) – Append-only inbox for reusable AI process, tooling, environment, and design observations.
 - [**recurring-code-review-sweeps.md**](./recurring-code-review-sweeps.md) – Reusable convergence and safety sweep patterns distilled from recurring review findings.
-- [**review-checklists.md**](./review-checklists.md) – Enforced architecture and completion-review criteria used by repository validation and PR review.
+- [**review-checklists.md**](./review-checklists.md) – Architecture and completion-review criteria applied before calling a slice complete, content-checked by repository validation.
 - [**design-assumptions.md**](./design-assumptions.md) – Product and implementation assumptions that inform planning.
 - [**testing-focus-areas.md**](./testing-focus-areas.md) – Testing priorities and quality-risk areas.

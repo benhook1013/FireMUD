@@ -277,7 +277,7 @@ The recorded Markdown and contract checks for these slices include `./gradlew li
 
 ## To Discuss
 
-No competing target state is currently recorded. Sol must decide the policy and evidence required before adaptive scheduling, true region partitioning, lease-owner forwarding, a new durable work-source or payload family, or a new authoritative gameplay mutation path is introduced. The [ADR 0016](../../architecture/decisions/adr-0016-canonical-gameplay-command-status-lifecycle.md) decision resolves command-status authority in favor of evolving `GetGameplayCommandStatus` in place; the four dimension statuses, terminal-reason mapping, attempt-history, bound-tick, and convergence proof remain implementation gaps rather than unresolved design.
+No competing target state is currently recorded. The Overseer or the human must decide the policy and evidence required before adaptive scheduling, true region partitioning, lease-owner forwarding, a new durable work-source or payload family, or a new authoritative gameplay mutation path is introduced. The [ADR 0016](../../architecture/decisions/adr-0016-canonical-gameplay-command-status-lifecycle.md) decision resolves command-status authority in favor of evolving `GetGameplayCommandStatus` in place; the four dimension statuses, terminal-reason mapping, attempt-history, bound-tick, and convergence proof remain implementation gaps rather than unresolved design.
 
 ## Service and Contract Map
 

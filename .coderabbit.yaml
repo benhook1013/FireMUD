@@ -55,7 +55,7 @@ reviews:
       instructions: |
         Review docs for canonical-current-state consistency.
         Flag obsolete transitional guidance, conflicts between architecture docs, broken repo links, or instructions that contradict AGENTS.md.
-        Architecture owns technical target state; AGENTS.md owns only repository-wide AI authority, safety, and workflow routing.
+        Architecture owns technical target state; AGENTS.md states always-on AI intent, safety, roles, and workflow routing; it owns no technical rules.
     - path: "design/architecture/decisions/**"
       instructions: |
         Before challenging an ADR's status or human-review metadata, apply the Status-to-Review Mapping in design/architecture/decisions/README.md, the checked rows in design/project-management/design-alignment/consequential-decision-inventory.md, and the checks in dev-tools/validation/check-adr-review-status.py. Pre-formal ADRs 0001 through 0011 are the historical exception. Do not infer review evidence from ADR-local text alone.
