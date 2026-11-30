@@ -168,24 +168,25 @@ public final class AccountTenantCapacityOwner {
               throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
             return refuseExpired(request);
           }
-          boolean delegationElapsed = false;
+          // An exact delegation or connect scope that elapses during qualification is accepted
+          // only as part of an expiry denial; missing or changed sources stay unavailable.
+          boolean sourceElapsed = false;
           Instant now = clock.instant();
           try {
             currentDelegation(request, now);
           } catch (CommittedCandidateExpiredException elapsed) {
-            delegationElapsed = true;
+            sourceElapsed = true;
           }
-          currentScope(request, parsed, now);
+          sourceElapsed |= exactScopeElapsed(request, parsed, now);
           if (!evidence.permitsCreation()) {
-            if (delegationElapsed) throw unavailable();
+            if (sourceElapsed) throw unavailable();
             if (capacity.retainedEvaluationExpired(evidence))
               throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
             throw new CapacityException(Failure.TENANT_BILLING_BLOCKED);
           }
           Record usage = capacity.usage(request);
           boolean expired = capacity.retainedEvaluationExpired(evidence);
-          // An elapsed delegation is acceptable only as part of an expiry denial.
-          if (delegationElapsed && !expired) throw unavailable();
+          if (sourceElapsed && !expired) throw unavailable();
           if (expired) return refuseExpired(request);
           var reservation =
               capacity.createWithLockedUsageIfQuotaAvailable(request, usage, evidence.expiresAt());
@@ -292,7 +293,7 @@ public final class AccountTenantCapacityOwner {
     } catch (CommittedCandidateExpiredException expired) {
       throw unavailable();
     }
-    currentScope(request, parsed, now);
+    if (exactScopeElapsed(request, parsed, now)) throw unavailable();
   }
 
   private RuntimePlayerAdmissionEntitlementEvidence currentMembership(Request request) {
@@ -361,7 +362,8 @@ public final class AccountTenantCapacityOwner {
       throw unavailable();
   }
 
-  private void currentScope(
+  /** Requires the exact retained connect scope and reports whether it has elapsed. */
+  private boolean exactScopeElapsed(
       Request request, RuntimePlayerAdmissionEntitlementEvidence parsed, Instant now) {
     if (!(request.context() instanceof PlayerContext player)) throw unavailable();
     var source = sourceReferences(request.evidence());
@@ -375,8 +377,8 @@ public final class AccountTenantCapacityOwner {
         || !scope.gameInstanceUuid().equals(player.gameInstanceId())
         || !scope.playableStateNamespaceUuid().equals(player.playableStateNamespaceId())
         || !scope.realmId().equals(player.realmId())
-        || !scope.playableStateScope().equals(player.playableStateScope())
-        || !now.isBefore(Instant.parse(scope.connectScopeExpiresAt()))) throw unavailable();
+        || !scope.playableStateScope().equals(player.playableStateScope())) throw unavailable();
+    return !now.isBefore(Instant.parse(scope.connectScopeExpiresAt()));
   }
 
   private static Map<?, ?> sourceReferences(Evidence evidence) {

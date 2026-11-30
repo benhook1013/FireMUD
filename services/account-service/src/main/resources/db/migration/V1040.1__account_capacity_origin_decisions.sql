@@ -234,7 +234,7 @@ BEGIN
                   AND origin.evaluation_identity = NEW.evaluation_identity
                   AND evaluation.evaluated_at <= observed AND observed < evaluation.expires_at
             ) THEN
-                RAISE EXCEPTION 'Retained capacity evaluation expired before deferred reservation validation'
+                RAISE EXCEPTION 'Retained capacity evaluation is outside its lifetime at deferred reservation validation'
                     USING ERRCODE = 'P1040';
             END IF;
         END IF;

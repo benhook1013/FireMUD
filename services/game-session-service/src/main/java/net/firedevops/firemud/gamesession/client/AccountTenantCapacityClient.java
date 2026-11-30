@@ -89,13 +89,24 @@ public final class AccountTenantCapacityClient
     }
   }
 
-  /** Recovers an exact immutable denial while the caller owns the original held attempt. */
+  /**
+   * Recovers an exact immutable denial while the caller owns the original held attempt. Recovery
+   * usually follows an expired or cancelled admission call, so the read runs in a forked Context
+   * bounded only by its own absolute deadline and the five-second cap.
+   */
   public Refusal readRetainedAdmissionDenial(Request request, long absoluteDeadlineMillis) {
-    var response =
-        invoke(
-            request,
-            absoluteDeadlineMillis,
-            AccountServiceBlockingStub::readTenantCapacityAdmissionDenial);
+    Context recovery = Context.current().fork();
+    Context previous = recovery.attach();
+    final CommitTenantCapacityAdmissionResponse response;
+    try {
+      response =
+          invoke(
+              request,
+              absoluteDeadlineMillis,
+              AccountServiceBlockingStub::readTenantCapacityAdmissionDenial);
+    } finally {
+      recovery.detach(previous);
+    }
     try {
       return TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response)
           .filter(refusal -> refusal.durableDenialId() != null)
@@ -202,6 +213,9 @@ public final class AccountTenantCapacityClient
     }
   }
 
+  private static final java.util.regex.Pattern RESOLVER_SCHEME =
+      java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9+.-]*://");
+
   @Override
   protected String configuredTarget(ServiceEndpointsProperties endpoints) {
     String target = endpoints.getAccountService();
@@ -209,7 +223,8 @@ public final class AccountTenantCapacityClient
       return null;
     }
     boolean dnsTarget = target.regionMatches(true, 0, "dns:/", 0, 5);
-    boolean resolverTarget = dnsTarget || target.contains("://");
+    // Only a leading URI scheme selects a resolver; "://" later in a bare address does not.
+    boolean resolverTarget = dnsTarget || RESOLVER_SCHEME.matcher(target).lookingAt();
     // Non-DNS resolvers own their socket addresses, including the port.
     if (resolverTarget && !dnsTarget) {
       return target;
