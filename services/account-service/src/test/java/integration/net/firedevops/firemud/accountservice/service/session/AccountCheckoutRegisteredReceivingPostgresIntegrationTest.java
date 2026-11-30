@@ -678,6 +678,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         grpc =
             NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
                 .sslContext(grpcTls)
+                // The gateway channel pings every 30s without calls; the test idles across a
+                // rate-limit window, so admit those pings instead of answering too_many_pings.
+                .permitKeepAliveTime(30, TimeUnit.SECONDS)
+                .permitKeepAliveWithoutCalls(true)
                 .addService(
                     ServerInterceptors.intercept(
                         account.getBean(AccountControlUiAuthenticationGrpcService.class),
