@@ -6,7 +6,7 @@ This guide explains how to configure a local development environment for the Fir
 
 Install the following tools before building the services:
 
-- **Java 25** – the build toolchain and production runtime. Gradle provisions the pinned Temurin 25 JDK itself, so a local JDK only has to start the wrapper (Gradle 9 needs 17 or newer).
+- **Java 25** – the build toolchain and production runtime. Gradle uses any installed Java 25 JDK and otherwise downloads the pinned Temurin 25 build, so a local JDK only has to start the wrapper (Gradle 9 needs 17 or newer).
 - **Node.js at the repository-pinned version** – needed if you plan to build the React frontend. The repository's exact Node version is declared once in [`.node-version`](.node-version) and consumed by both Gradle and CI.
 - **Docker** and **Docker Compose** – run the full stack locally.
 - **Git** – version control for cloning and contributing.
