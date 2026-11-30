@@ -330,7 +330,13 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       probe[1] = ascii("PROBE");
       Long result =
           await(() -> commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, probe), budget);
-      if (result == null || (result != 0L && result != 1L)) throw unavailable();
+      // A PREPARED row may claim creation only after proved absence and create permission.
+      if (result == null
+          || (result != 0L && result != 1L)
+          || (result != 1L
+              && preparation.phase()
+                  == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
+                      .PREPARED)) throw unavailable();
       return new PreparedTimelineInitialization(
           connection, commands, loadedSha, keys, arguments, grant, preparation, budget);
     } catch (RuntimeException failure) {

@@ -495,22 +495,25 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
     var earliestDeadlineReturn = new AtomicLong();
+    var callerReturned = new AtomicLong();
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      // Leave the resource worker ample time to reach the blocked connect before the deadline.
       var caller =
           executor.submit(() -> {
-            earliestDeadlineReturn.set(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400));
+            earliestDeadlineReturn.set(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_900));
             assertThatThrownBy(() ->
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
                         CLOCK,
-                        CLOCK.millis() + 500,
+                        CLOCK.millis() + 2_000,
                         budget ->
                             ReflectionTestUtils.invokeMethod(owner, "openConnection", budget)))
                 .isInstanceOf(IllegalStateException.class);
+            callerReturned.set(System.nanoTime());
           });
       try {
-        assertThat(connected.await(2, TimeUnit.SECONDS)).isTrue();
-        caller.get(2, TimeUnit.SECONDS);
-        assertThat(System.nanoTime()).isGreaterThanOrEqualTo(earliestDeadlineReturn.get());
+        assertThat(connected.await(4, TimeUnit.SECONDS)).isTrue();
+        caller.get(4, TimeUnit.SECONDS);
+        assertThat(callerReturned.get()).isGreaterThanOrEqualTo(earliestDeadlineReturn.get());
         assertThat(handshake.isDone()).isFalse();
         assertPermitRemainsHeld(permits, maximum);
 

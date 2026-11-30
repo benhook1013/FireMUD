@@ -81,7 +81,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             ascii("1"),
             ascii(operationId),
             ascii(sourceDigest),
-            ascii("30000"),
+            // Request a TTL longer than the remaining deadline so the cap is observable.
+            ascii("120000"),
             ascii("1"),
             ascii(deadline)
           };
@@ -91,6 +92,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
           if (live && "INITIALIZE".equals(action)) {
             assertThat(redis.admin().get(keys[0])).containsExactly(ascii(token));
             assertThat(redis.admin().pttl(keys[0])).isPositive();
+            assertThat(redis.admin().pexpiretime(keys[0])).isLessThanOrEqualTo(Long.parseLong(deadline));
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_operation_id")))
                 .containsExactly(ascii(operationId));
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_source_digest")))
@@ -134,12 +136,14 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                 java.util.List.of(new CanonicalGameplayRegionLeaseRedisScriptContribution()));
         Clock clock = Clock.systemUTC();
         var acquisitionStarted = new CompletableFuture<Void>();
+        var elapsedNanos = new java.util.concurrent.atomic.AtomicLong();
         var refusal =
             CompletableFuture.runAsync(() -> {
               var owner =
                   new CanonicalGameplayRegionLeaseRedisOwner(client, uri, catalog)
                       .forHandoffDeadline(clock, clock.millis() + 1_000L);
               acquisitionStarted.complete(null);
+              long started = System.nanoTime();
               assertThatThrownBy(() ->
                       owner.acquire(
                           source(GAME_INSTANCE_ID_A),
@@ -147,9 +151,12 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                           Duration.ofSeconds(30),
                           identity("stalled")))
                   .isInstanceOf(IllegalStateException.class);
+              elapsedNanos.set(System.nanoTime() - started);
             });
         acquisitionStarted.get(2, TimeUnit.SECONDS);
-        refusal.get(1500, TimeUnit.MILLISECONDS);
+        // The future timeout is only a watchdog; the bound is measured around acquire itself.
+        refusal.get(5, TimeUnit.SECONDS);
+        assertThat(elapsedNanos.get()).isLessThan(TimeUnit.MILLISECONDS.toNanos(1_500));
         assertThat(disconnected.get(2, TimeUnit.SECONDS)).isTrue();
       }
     }

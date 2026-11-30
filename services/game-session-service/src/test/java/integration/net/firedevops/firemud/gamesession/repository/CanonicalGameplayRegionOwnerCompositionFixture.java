@@ -1243,15 +1243,28 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             () -> snapshotRegionRedisState(redis, redisKey, initialMetaKey);
         var sqlBefore = readSql.get();
         var timelineBefore = readTimeline.get();
+        byte[] firstBindingKey =
+            ascii(
+                CanonicalGameplayRegionRedisKeys.sessionBinding(
+                    identity.tenantId(),
+                    identity.gameInstanceId(),
+                    identity.regionId(),
+                    firstProof.runtimeEntityId()));
+        byte[] firstBindingBefore = redis.admin().dump(firstBindingKey);
+        long firstBindingExpiryBefore = redis.admin().pexpiretime(firstBindingKey);
         if (timelineBefore.metadataTtlMillis() != -1L
+            || firstBindingBefore == null
             || redis.admin().dump(secondBindingKey) != null) {
           throw new IllegalStateException(
-              "Fixture requires persistent timeline metadata and an unbridged second binding");
+              "Fixture requires persistent timeline metadata, the first actor's binding and an"
+                  + " unbridged second binding");
         }
         Runnable requireUnchangedState =
             () -> {
               if (!sqlBefore.equals(readSql.get())
                   || !timelineBefore.equals(readTimeline.get())
+                  || !Arrays.equals(firstBindingBefore, redis.admin().dump(firstBindingKey))
+                  || firstBindingExpiryBefore != redis.admin().pexpiretime(firstBindingKey)
                   || redis.admin().dump(secondBindingKey) != null) {
                 throw new IllegalStateException("Expired grant refusal changed SQL or Redis");
               }

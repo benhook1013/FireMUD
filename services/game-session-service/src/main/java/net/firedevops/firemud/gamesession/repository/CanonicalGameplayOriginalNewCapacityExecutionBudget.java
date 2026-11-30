@@ -476,7 +476,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   Deadline operationDeadline() {
     check();
-    return deadline;
+    // Snapshot the wall-clock bound too, so an exported RPC deadline never outlives the budget.
+    return deadline.minimum(Deadline.after(remainingNanos(), TimeUnit.NANOSECONDS));
   }
 
   long absoluteDeadlineMillis() {
@@ -516,6 +517,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         releaseIfFinished();
       }
     });
+    // Report a close still pending at the operation deadline even when no caller awaits it.
+    CompletableFuture.runAsync(
+        () -> {
+          if (!closeAttempt.isDone()) recordRedisCloseRetained("timeout");
+        },
+        CompletableFuture.delayedExecutor(
+            Math.max(0L, deadline.timeRemaining(TimeUnit.NANOSECONDS)), TimeUnit.NANOSECONDS));
   }
 
   private void recordRedisCloseRetained(String category) {
