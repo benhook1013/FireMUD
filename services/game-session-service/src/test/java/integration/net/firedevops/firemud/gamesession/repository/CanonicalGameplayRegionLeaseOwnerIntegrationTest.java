@@ -2672,7 +2672,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-  void laterPlacementReusesCurrentGrantWithoutChangingInitialTimeline(boolean expireBeforeBridge)
+  void laterPlacementReusesCurrentGrantAndPreservesInitialTimelineProvenance(boolean expireBeforeBridge)
       throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema schema = newTestSchema();
@@ -2747,7 +2747,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           assertThat(result.second()).isNull();
           return;
         }
-        assertThat(result.firstTimelineUnchanged()).isTrue();
+        assertThat(result.firstTimelineProvenancePreserved()).isTrue();
         assertThat(result.initialMetaUnchanged()).isTrue();
         assertThat(result.first().exactLostReplyRetry()).isTrue();
         assertThat(result.second().exactLostReplyRetry()).isTrue();

@@ -147,9 +147,15 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerTestSupport {
       try {
         if (fixture != null) fixture.close();
       } finally {
-        if (adminConnection != null) adminConnection.close();
-        if (ownerClient != null) ownerClient.shutdown(Duration.ZERO, Duration.ofSeconds(2));
-        if (administrator != null) administrator.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+        try {
+          if (adminConnection != null) adminConnection.close();
+        } finally {
+          try {
+            if (ownerClient != null) ownerClient.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+          } finally {
+            if (administrator != null) administrator.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+          }
+        }
       }
     }
   }

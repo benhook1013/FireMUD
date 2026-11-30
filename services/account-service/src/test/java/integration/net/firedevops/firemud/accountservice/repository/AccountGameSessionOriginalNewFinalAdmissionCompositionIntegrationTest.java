@@ -560,7 +560,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   private static void awaitCompetingFreshAccountDecisions(Connection connection, int blocker)
       throws InterruptedException, SQLException {
     var inspector = DSL.using(connection, SQLDialect.POSTGRES);
-    long expiry = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    // Both RPCs have five-second deadlines; keep one second to release the lock and collect them.
+    long expiry = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
     for (long remaining = expiry - System.nanoTime();
         remaining > 0L;
         remaining = expiry - System.nanoTime()) {
@@ -1167,7 +1168,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         clockQuery.queryTimeout(queryTimeoutSeconds);
         postgresTime =
             Objects.requireNonNull(
-                    clockQuery.fetchOne(0, OffsetDateTime.class), "PostgreSQL clock returned no time")
+                    clockQuery.fetchOne(0, OffsetDateTime.class),
+                    "PostgreSQL clock returned no time")
                 .toInstant();
         remainingNanos = clockWaitDeadline - System.nanoTime();
         if (remainingNanos <= 0) {

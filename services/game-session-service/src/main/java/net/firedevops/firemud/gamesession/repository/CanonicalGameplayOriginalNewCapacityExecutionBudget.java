@@ -114,12 +114,12 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       ThreadFactory cancellationThreads,
       boolean background,
       Deadline enclosingDeadline,
+      long startedMillis,
       Deadline entryDeadline) {
     this.background = background;
     this.clock = clock;
     this.cancellationThreads = Objects.requireNonNull(cancellationThreads);
     caller = Context.current();
-    long startedMillis = clock.millis();
     long nanos = TimeUnit.MILLISECONDS.toNanos(MAX_OPERATION_MILLIS);
     if (caller.getDeadline() != null)
       nanos = Math.min(nanos, caller.getDeadline().timeRemaining(TimeUnit.NANOSECONDS));
@@ -319,6 +319,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Runnable onPhysicalRelease,
       Deadline enclosingDeadline,
       Runnable onLogicalFinish) {
+    // Sample wall time first so a stall before the entry deadline only shortens the Redis cutoff.
+    long startedMillis = clock.millis();
     Deadline entryDeadline = Deadline.after(MAX_OPERATION_MILLIS, TimeUnit.MILLISECONDS);
     final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
     try {
@@ -329,6 +331,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
               cancellationThreads,
               background,
               enclosingDeadline,
+              startedMillis,
               entryDeadline);
       budget.check();
       // Background reads and transfer work share the same four-operation ceiling, but cannot

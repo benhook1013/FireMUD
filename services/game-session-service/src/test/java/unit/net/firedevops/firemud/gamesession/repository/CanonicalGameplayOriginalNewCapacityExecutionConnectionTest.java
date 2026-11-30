@@ -14,7 +14,6 @@ import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
-import java.lang.reflect.Constructor;
 import java.time.Clock;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -239,9 +238,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
     long completedBefore = connectors.getCompletedTaskCount();
     var dsl = mock(DSLContext.class);
     var tags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
-    var scripts =
-        RedisScriptCatalog.fromContributions(
-            List.of(new CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution()));
     var foregroundOwner = owner(dsl, redis, tags);
     var callerThreads = Executors.newFixedThreadPool(backgroundMaximum);
     var callers = new java.util.ArrayList<java.util.concurrent.Future<Void>>();
@@ -260,7 +256,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
                               Clock.systemUTC(),
                               Long.MAX_VALUE,
                               budget ->
-                                  budgetOwner(dsl, redis, scripts, tags, budget).connectForRead())))
+                                  foregroundOwner.forTransferBudget(budget).connectForRead())))
                   .isInstanceOf(IllegalStateException.class);
               return null;
             }));
@@ -498,28 +494,5 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
             List.of(new CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution())),
         Clock.systemUTC(),
         tags);
-  }
-
-  private static CanonicalGameplayOriginalNewCapacityExecutionOwner budgetOwner(
-      DSLContext dsl,
-      RedisClient redis,
-      RedisScriptCatalog scripts,
-      CanonicalGameplayTenantGameplayTagRepository tags,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    try {
-      Constructor<CanonicalGameplayOriginalNewCapacityExecutionOwner> constructor =
-          CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getDeclaredConstructor(
-              DSLContext.class,
-              RedisClient.class,
-              RedisScriptCatalog.class,
-              Clock.class,
-              CanonicalGameplayTenantGameplayTagRepository.class,
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
-              StatefulRedisConnection.class);
-      constructor.setAccessible(true);
-      return constructor.newInstance(dsl, redis, scripts, Clock.systemUTC(), tags, budget, null);
-    } catch (ReflectiveOperationException failure) {
-      throw new AssertionError("Unable to create scoped owner for connector proof", failure);
-    }
   }
 }

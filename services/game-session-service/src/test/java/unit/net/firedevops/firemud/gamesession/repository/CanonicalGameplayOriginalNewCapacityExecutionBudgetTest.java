@@ -174,6 +174,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     var disposed = new CountDownLatch(1);
     var value = new Object();
     var disposalCount = new AtomicInteger();
+    var operations =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    int priorOperations = operations.availablePermits();
     try (var caller = Context.current().withCancellation();
         var executor = Executors.newVirtualThreadPerTaskExecutor()) {
       var result =
@@ -209,6 +215,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         release.countDown();
       }
       assertThat(disposed.await(2, TimeUnit.SECONDS)).isTrue();
+      // The cancelled worker returns its permit only after disposal has finished.
+      org.awaitility.Awaitility.await()
+          .atMost(2, TimeUnit.SECONDS)
+          .until(() -> operations.availablePermits() == priorOperations);
       assertThat(disposalCount.get()).isEqualTo(1);
     }
     Object returned =
@@ -1271,13 +1281,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         assertThat(provider.retired(connection)).isFalse();
         resumeDriver.countDown();
         var budget = captured.get();
+        Object workerLifecycle =
+            java.util.Objects.requireNonNull(ReflectionTestUtils.getField(budget, "lifecycle"));
         org.awaitility.Awaitility.await()
             .atMost(2, TimeUnit.SECONDS)
-            .untilAsserted(() ->
-                assertThat(
-                        java.util.Objects.requireNonNull(
-                            ReflectionTestUtils.getField(budget, "workerDone")))
-                    .isEqualTo(true));
+            .until(() -> {
+              synchronized (workerLifecycle) {
+                return Boolean.TRUE.equals(ReflectionTestUtils.getField(budget, "workerDone"));
+              }
+            });
         assertThat(permits.availablePermits()).isEqualTo(availableBefore - 1);
         assertThat(retained.get()).isEqualTo(beforeRetained + 1);
         assertThat(
@@ -1490,6 +1502,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     CompletableFuture<Void> late = new CompletableFuture<>();
     CompletableFuture<Void> cancelled = new CompletableFuture<>();
     var operationsEntered = new AtomicInteger();
+    boolean retainedStateVerified = false;
     try {
       assertThatThrownBy(() ->
               CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
@@ -1533,26 +1546,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                   .gauge()
                   .value())
           .isEqualTo(priorRetained + 2);
+      retainedStateVerified = true;
     } finally {
       late.complete(null);
       cancelled.complete(null);
       logger.detachAppender(events);
       events.stop();
-      // Both runBackground calls have returned, so their resource workers have finished; neither
-      // operation acquired SQL resources or started a cancellation worker. The terminal failed
-      // and cancelled close futures therefore retain exactly the admitted operation count. Undo
-      // only that test-created retained state after proving it still exists.
-      int ownedOperations = operationsEntered.get();
-      int retainedOperationPermits = priorOperations - operations.availablePermits();
-      int retainedBackgroundPermits = priorBackground - background.availablePermits();
-      if (retainedOperationPermits >= 0 && retainedOperationPermits <= ownedOperations) {
-        operations.release(retainedOperationPermits);
-      }
-      if (retainedBackgroundPermits >= 0 && retainedBackgroundPermits <= ownedOperations) {
-        background.release(retainedBackgroundPermits);
-      }
-      if (retained.get() == priorRetained + ownedOperations) {
-        retained.addAndGet(-ownedOperations);
+      // Undo only the retained state proven above. After a failed assertion a worker may still
+      // own its permit, so leave the JVM-wide state alone and let the failure stand.
+      if (retainedStateVerified) {
+        operations.release(2);
+        background.release(2);
+        retained.addAndGet(-2);
       }
       Metrics.removeRegistry(registry);
       registry.close();
