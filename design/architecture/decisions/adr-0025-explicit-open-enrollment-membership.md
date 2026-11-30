@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The accepted explicit-join decision is target state. Current first-party connect-token issuance and text `PLAY` now require existing membership and do not invoke an implicit membership writer; fresh authoritative missing or `INACTIVE` public-production membership fails closed with `JOIN_REQUIRED`. The obsolete differently named writer RPC and service implementation have been removed rather than retained as compatibility behavior. Explicit `JOIN` / `Join & Play`, the membership transaction, monotonic versioning, durable audit/outbox boundary, and the exact current membership snapshot plus independent `membershipVersion` and `membershipAuthorityGeneration` reread at every connect-token issuance remain incomplete. No complete runtime implementation is claimed by this ADR.
+Explicit `JOIN` / `Join & Play`, the membership transaction, monotonic versioning, the durable audit/outbox boundary, and the membership reread at connect-token issuance are not yet implemented. Status and proof: [Player access and session tracker](../../project-management/implementation-tracking/player-access-and-session.md).
 
 ## Decision Record
 
