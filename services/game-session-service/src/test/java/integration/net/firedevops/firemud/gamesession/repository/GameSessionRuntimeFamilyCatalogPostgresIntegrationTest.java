@@ -1469,13 +1469,14 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             .isInstanceOf(org.jooq.exception.DataAccessException.class)
             .hasMessageContaining("Region owner transfer custody is retained");
       }
-      // CASCADE also fires the item guard, so check each table's own guard is enabled.
+      // CASCADE also fires the item guard, so check each table's own enabled BEFORE TRUNCATE guard.
       assertThat(
               f.dsl
                   .fetchSingle(
                       "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid"
                           + " JOIN pg_namespace n ON n.oid=c.relnamespace"
-                          + " WHERE n.nspname=? AND t.tgenabled='O' AND (c.relname,t.tgname) IN ("
+                          + " WHERE n.nspname=? AND t.tgenabled='O'"
+                          + " AND t.tgtype::integer=34 AND (c.relname,t.tgname) IN ("
                           + "('game_session_region_owner_transfer','gs_region_owner_transfer_no_truncate'),"
                           + "('game_session_region_owner_transfer_item',"
                           + "'gs_region_owner_transfer_item_no_truncate'))",

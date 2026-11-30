@@ -141,7 +141,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         var template = credential.template();
         var boundTemplate = template.bindCapacityExecution(controlledCapacity)) {
       var originalOpen = controlledAccountOpen();
-      long openExpiry = Math.addExact(CLOCK.millis(), 2_500L);
+      // Redis also receives this real cutoff, so keep it well beyond a slow first FINAL; the
+      // owner clock still jumps to it exactly at the readback close.
+      long openExpiry = Math.addExact(CLOCK.millis(), 30_000L);
       var accountOpen =
           new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
               originalOpen.initializerId(),

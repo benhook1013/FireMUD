@@ -897,7 +897,11 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     }
   }
 
-  /** Runs the real first owner chain, then exercises a second candidate under its private grant. */
+  /**
+   * Runs the real first owner chain, then exercises a second candidate under its private grant.
+   * Same-grant reuse is limited to the initial timeline: the region has committed no tick, and a
+   * progressed region (tick past -1) is refused by design.
+   */
   public static TwoBindingProof installAndBridgeTwoCandidates(
       DSLContext dsl,
       String redisHost,
@@ -2023,6 +2027,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     return new RegionRedisState(
         redis.admin().type(leaseKey),
         asciiString(redis.admin().get(leaseKey)),
+        redis.admin().pexpiretime(leaseKey),
         Map.copyOf(metadata));
   }
 
@@ -2120,8 +2125,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       boolean foreignOwnerCapabilityRejectedWithoutStateChange,
       boolean expiredGrantRejectedWithoutStateChange) {}
 
+  // Absolute lease expiry detects a renewal without failing on elapsed time.
   private record RegionRedisState(
-      String leaseType, String leaseValue, Map<String, String> metadata) {}
+      String leaseType, String leaseValue, long leaseExpiresAt, Map<String, String> metadata) {}
 
   private record RegionBridgeRedisState(
       String leaseValue,

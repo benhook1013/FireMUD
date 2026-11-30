@@ -63,6 +63,10 @@ CREATE INDEX gs_capacity_evidence_execution_tenant
 CREATE INDEX gs_capacity_evidence_charge_active
     ON game_session_capacity_evidence_charge(tenant_id, admission_attempt_id)
     WHERE account_denial_id IS NULL;
+-- Binding cleanup and region transfer completion look up unsettled charges by transition.
+CREATE INDEX gs_capacity_evidence_charge_active_admission
+    ON game_session_capacity_evidence_charge(admission_id)
+    WHERE account_denial_id IS NULL;
 
 -- A retained INITIALIZING row without a claim generation supplies no exact local no-dispatch proof.
 ALTER TABLE game_session_region_timeline_preparation

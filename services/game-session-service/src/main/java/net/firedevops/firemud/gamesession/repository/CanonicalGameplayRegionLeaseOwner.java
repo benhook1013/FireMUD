@@ -177,7 +177,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               : statusRepository.matchesInstalledTimelineInitialization(
                   preparation, source, incarnation);
       // An installation handle is issued only after the installed phase is durable.
-      // A partial SQL/Redis initialization remains held for original owner recovery.
+      // A partial SQL/Redis initialization stays held: this path offers no continuation for it.
       if (!matchesInitialization
           || preparation.phase()
               != CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase

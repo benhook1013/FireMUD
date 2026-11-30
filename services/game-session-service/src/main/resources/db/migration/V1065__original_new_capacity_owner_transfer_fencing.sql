@@ -154,6 +154,17 @@ BEGIN
               AND NEW.verification_complete)) THEN
         RAISE EXCEPTION 'Unresolved original lacks complete current transfer custody' USING ERRCODE='23514';
     END IF;
+    -- A charge without an execution is settled only under its selected owner, so keep that
+    -- owner current until Account's exact denial is retained.
+    IF NEW.state='COMPLETED' AND EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=NEW.tenant_id AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
+          AND c.account_denial_id IS NULL AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id)) THEN
+        RAISE EXCEPTION 'Unsettled capacity charge blocks region transfer completion' USING ERRCODE='23514';
+    END IF;
     RETURN NEW;
 END;
 $$;
@@ -462,6 +473,7 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM game_session_region_owner_transfer_item i
            WHERE i.execution_digest=NEW.execution_digest AND i.transfer_id<>NEW.transfer_id
              AND i.fence_readback=NEW.fence_readback
+             AND i.incarnation_digest=NEW.incarnation_digest
              AND i.before_payload_digest=NEW.before_payload_digest
              AND i.after_payload_digest=NEW.after_payload_digest) THEN
         RAISE EXCEPTION 'Region fence receipt requires a recorded dispatch or an earlier exact receipt' USING ERRCODE='23514';

@@ -245,8 +245,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertThat(admin.get(ascii(testCase.keys()[0]))).containsExactly(finalized);
   }
 
-  @Test
-  void finalRequiresBothWritePermissionsBeforeUpdatingEitherKey() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      value = CommandType.class,
+      names = {"HSET", "SET"})
+  void finalRequiresBothWritePermissionsBeforeUpdatingEitherKey(CommandType revoked)
+      throws Exception {
     ScriptCase original = seed();
     byte[] sessionKey = ascii(original.keys()[0]);
     byte[] executionKey = ascii(original.keys()[6]);
@@ -256,7 +260,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
         CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, executionKey);
 
     try {
-      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().removeCommand(CommandType.HSET));
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().removeCommand(revoked));
       assertThat(eval(original)).isEqualTo(-1L);
       assertThat(
               CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
@@ -267,7 +271,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
                   admin, executionKey))
           .containsExactly(executionBefore);
     } finally {
-      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().addCommand(CommandType.HSET));
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().addCommand(revoked));
     }
 
     assertThat(eval(original)).isEqualTo(1L);
@@ -424,6 +428,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertThat(eval(action(original, "CLOSE"))).isEqualTo(-1L);
     assertThat(eval(action(original, "FENCE"))).isEqualTo(8L);
     assertThat(eval(expired(action(original, "FENCE")))).isEqualTo(8L);
+    // A different dispatch cannot claim this deny as its own outcome.
+    byte[][] otherDispatch = action(original, "FENCE").arguments().clone();
+    otherDispatch[15] = ascii(UUID.randomUUID().toString());
+    assertThat(eval(new ScriptCase(original.keys(), otherDispatch))).isEqualTo(-1L);
+    // A three-field deny without a dispatch identity is not a supported marker.
+    admin.hdel(ascii(original.keys()[6]), ascii("fenceDispatchId"));
+    assertThat(eval(action(original, "FENCE"))).isEqualTo(-1L);
+    admin.hset(ascii(original.keys()[6]), ascii("fenceDispatchId"), fenceDispatchId(original));
     assertPhysicalImage(original, denied, 7);
     for (String key : original.keys()) assertThat(admin.pttl(ascii(key))).isEqualTo(-1L);
   }
