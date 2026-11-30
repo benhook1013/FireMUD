@@ -1469,6 +1469,19 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             .isInstanceOf(org.jooq.exception.DataAccessException.class)
             .hasMessageContaining("Region owner transfer custody is retained");
       }
+      // CASCADE also fires the item guard, so check each table's own guard is enabled.
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid"
+                          + " JOIN pg_namespace n ON n.oid=c.relnamespace"
+                          + " WHERE n.nspname=? AND t.tgenabled='O' AND (c.relname,t.tgname) IN ("
+                          + "('game_session_region_owner_transfer','gs_region_owner_transfer_no_truncate'),"
+                          + "('game_session_region_owner_transfer_item',"
+                          + "'gs_region_owner_transfer_item_no_truncate'))",
+                      f.schema)
+                  .get(0, Integer.class))
+          .isEqualTo(2);
       migration(f.source, f.schema, f.history, "1065").validate();
     }
   }
@@ -1481,18 +1494,25 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String receiptBinding =
           constraints.get(
               "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation");
-      // Normalize PostgreSQL's implicit varchar-to-text casts and grouping parentheses.
-      assertThat(
-              receiptBinding
-                  .replaceAll("[()\\s]+", "")
-                  .replaceAll("(incarnation_digest|fence_dispatch_incarnation)::text", "$1"))
-          .isEqualTo(
-              ("CHECK(fence_dispatch_id IS NULL OR ("
-                      + "fence_dispatch_id <> '00000000-0000-0000-0000-000000000000'::uuid"
-                      + " AND (fence_readback IS NULL OR (incarnation_digest IS NOT NULL"
-                      + " AND fence_dispatch_incarnation IS NOT NULL"
-                      + " AND incarnation_digest = fence_dispatch_incarnation)))):true")
-                  .replaceAll("[()\\s]+", ""));
+      // Let PostgreSQL render the expected predicate on the same column types, so casts are
+      // normalized identically while predicate grouping stays significant.
+      f.dsl.execute(
+          "CREATE TEMP TABLE expected_receipt_binding (fence_dispatch_id UUID,"
+              + " fence_readback BYTEA, incarnation_digest VARCHAR(71),"
+              + " fence_dispatch_incarnation VARCHAR(71), CONSTRAINT expected_receipt_binding CHECK ("
+              + "fence_dispatch_id IS NULL OR ("
+              + "fence_dispatch_id <> '00000000-0000-0000-0000-000000000000'::uuid"
+              + " AND (fence_readback IS NULL OR (incarnation_digest IS NOT NULL"
+              + " AND fence_dispatch_incarnation IS NOT NULL"
+              + " AND incarnation_digest = fence_dispatch_incarnation)))))");
+      String expectedReceiptBinding =
+          f.dsl
+              .fetchSingle(
+                  "SELECT pg_get_constraintdef(oid,true) FROM pg_constraint"
+                      + " WHERE conname='expected_receipt_binding'")
+              .get(0, String.class);
+      f.dsl.execute("DROP TABLE expected_receipt_binding");
+      assertThat(receiptBinding).isEqualTo(expectedReceiptBinding + ":true");
       assertThat(constraints)
           .hasEntrySatisfying(
               "game_session_original_new_capacity_execution.gs_capacity_execution_record_bytes",
@@ -1546,7 +1566,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       var triggerFacts =
           f.dsl.fetch(
               "SELECT c.relname||'.'||t.tgname AS identity,t.tgtype::integer AS event_mask,"
-                  + " t.tgdeferrable,t.tginitdeferred,"
+                  + " t.tgenabled::text AS enabled,t.tgdeferrable,t.tginitdeferred,"
                   + " 'sha256:'||encode(sha256(convert_to(jsonb_build_array("
                   + " pg_get_triggerdef(t.oid,true),t.tgenabled,t.tgtype,t.tgdeferrable,t.tginitdeferred"
                   + " )::text,'UTF8')),'hex') AS digest"
@@ -1562,6 +1582,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 .orElseThrow();
         boolean deferred = identity.endsWith(".gs_region_transfer_successor_installation");
         assertThat(trigger.get("event_mask", Integer.class)).isEqualTo(eventMask);
+        assertThat(trigger.get("enabled", String.class)).isEqualTo("O");
         assertThat(trigger.get("tgdeferrable", Boolean.class)).isEqualTo(deferred);
         assertThat(trigger.get("tginitdeferred", Boolean.class)).isEqualTo(deferred);
         assertThat(current.catalog().schemaFacts())

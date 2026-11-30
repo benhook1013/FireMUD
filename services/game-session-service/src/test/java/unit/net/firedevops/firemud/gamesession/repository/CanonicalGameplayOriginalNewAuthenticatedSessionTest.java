@@ -244,10 +244,12 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void strictFinalReaderRejectsUnknownDuplicateTrailingMalformedAndOversizeJson() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var template = template(fixture)) {
+        var unbound = template(fixture);
+        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
       byte[] candidate = template.finalCasTemplateBytes();
       byte[] complete = finalizeTemplate(candidate, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
       try {
+        assertAccepted(template, complete);
         assertDenied(addRootField(complete, "lineageId", "not-persisted"));
         String duplicate =
             new String(complete, StandardCharsets.UTF_8)
@@ -271,11 +273,13 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void strictFinalReaderRejectsMissingNullPlaceholderAndChangedAnchors() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var template = template(fixture)) {
+        var unbound = template(fixture);
+        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
       byte[] templateBytes = template.finalCasTemplateBytes();
       byte[] complete =
           finalizeTemplate(templateBytes, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
       try {
+        assertAccepted(template, complete);
         assertDenied(mutate(complete, root -> root.remove("rebindHandle")));
         assertDenied(mutate(complete, root -> root.putNull("membershipBaseline")));
         assertDenied(mutate(complete, root -> root.put("bindingGeneration", "2")));
@@ -313,7 +317,8 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void finalCasReadbackAllowsOnlyAdmissionAndContinuityTimeSlotsToChange() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var template = template(fixture)) {
+        var unbound = template(fixture);
+        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
       byte[] templateBytes = template.finalCasTemplateBytes();
       byte[] complete =
           finalizeTemplate(templateBytes, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
@@ -326,6 +331,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
                 root.put("continuityBindingExpiresAt", Long.toString(admissionAt + 119_999L));
               });
       try {
+        assertAccepted(template, complete);
         assertThatThrownBy(() -> template.requireFinalizedReadback(changed))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
@@ -347,6 +353,14 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
       Fixture fixture) {
     return CanonicalGameplayOriginalNewAuthenticatedSession.template(
         fixture.candidate, fixture.credential, fixture.verifier, SESSION_DURATION_MILLIS);
+  }
+
+  /** Proves the unmutated bound base is valid, so each rejection isolates its own mutation. */
+  private static void assertAccepted(
+      CanonicalGameplayOriginalNewAuthenticatedSession.Template bound, byte[] complete) {
+    try (var accepted = bound.requireFinalizedReadback(complete.clone())) {
+      assertThat(accepted).isNotNull();
+    }
   }
 
   private static void assertDenied(byte[] bytes) {

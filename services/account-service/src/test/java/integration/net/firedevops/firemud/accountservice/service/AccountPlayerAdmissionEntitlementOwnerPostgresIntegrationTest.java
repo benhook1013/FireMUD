@@ -863,14 +863,25 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     String imageSql =
         """
         SELECT (
-            SELECT jsonb_agg(to_jsonb(r) ORDER BY r.reservation_id)
+            SELECT jsonb_agg(to_jsonb(r) || jsonb_build_object('xmin', r.xmin::text)
+                ORDER BY r.reservation_id)
             FROM account_tenant_capacity_reservations r
         )::text, (
-            SELECT jsonb_agg(to_jsonb(d) ORDER BY d.decision_id)
+            SELECT jsonb_agg(to_jsonb(d) || jsonb_build_object('xmin', d.xmin::text)
+                ORDER BY d.decision_id)
             FROM account_capacity_origin_decisions d
         )::text, (
-            SELECT jsonb_agg(to_jsonb(u) ORDER BY u.tenant_uuid, u.owner_service)
+            SELECT jsonb_agg(to_jsonb(u) || jsonb_build_object('xmin', u.xmin::text)
+                ORDER BY u.tenant_uuid, u.owner_service)
             FROM account_tenant_capacity_usage u
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(h) || jsonb_build_object('xmin', h.xmin::text)
+                ORDER BY to_jsonb(h)::text)
+            FROM account_tenant_capacity_attempt_history h
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(e) || jsonb_build_object('xmin', e.xmin::text)
+                ORDER BY to_jsonb(e)::text)
+            FROM account_tenant_capacity_recovery_evidence e
         )::text
         """;
     var before = f.dsl.fetchSingle(imageSql).intoList();

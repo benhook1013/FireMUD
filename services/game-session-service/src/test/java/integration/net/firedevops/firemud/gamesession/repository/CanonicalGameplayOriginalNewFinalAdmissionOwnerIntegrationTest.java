@@ -1202,7 +1202,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
 
     @Override
     public long millis() {
-      return expired ? openExpiryMillis : CLOCK.millis();
+      // Stay before the cutoff until the readback close, however slow the run is.
+      return expired ? openExpiryMillis : Math.min(CLOCK.millis(), openExpiryMillis - 1);
     }
 
     @Override

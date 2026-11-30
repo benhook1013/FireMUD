@@ -1347,7 +1347,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         throw new IllegalStateException(
             "A foreign region owner accepted or changed state for another owner's installation");
       }
-      redis.admin().pexpire(redisKey, 0L);
+      if (!redis.admin().pexpire(redisKey, 0L)) {
+        throw new IllegalStateException("The first private region grant could not be expired");
+      }
       List<List<String>> sqlBeforeExpiredGrant =
           snapshotRegionOwnerSqlState(
               dsl, identity.tenantId(), identity.gameInstanceId(), identity.regionId());
@@ -1359,7 +1361,11 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             secondInstallation, secondTransitionId, secondBinding.worldRequest());
         expiredGrantInstallationRejected = false;
       } catch (IllegalStateException expected) {
-        expiredGrantInstallationRejected = true;
+        // Only the Redis lease check refuses without a cause; an earlier World failure would not.
+        expiredGrantInstallationRejected =
+            expected.getCause() == null
+                && "Canonical Game Session region lease is unavailable"
+                    .equals(expected.getMessage());
       }
       boolean expiredGrantRejectedWithoutStateChange =
           expiredGrantInstallationRejected
@@ -1971,7 +1977,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       DSLContext dsl, UUID tenantId, UUID gameInstanceId, UUID regionId) {
     return List.of(
         dsl.fetch(
-                "SELECT to_jsonb(runtime_status)::text AS image"
+                "SELECT (to_jsonb(runtime_status) || jsonb_build_object('xmin', runtime_status.xmin::text))::text"
+                    + " AS image"
                     + " FROM game_session_region_runtime_status runtime_status"
                     + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?"
                     + " ORDER BY tenant_id, game_instance_id, region_id",
@@ -1980,7 +1987,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                 regionId)
             .getValues("image", String.class),
         dsl.fetch(
-                "SELECT to_jsonb(preparation)::text AS image"
+                "SELECT (to_jsonb(preparation) || jsonb_build_object('xmin', preparation.xmin::text))::text"
+                    + " AS image"
                     + " FROM game_session_region_timeline_preparation preparation"
                     + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?"
                     + " ORDER BY initialization_operation_id",
@@ -1989,13 +1997,19 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                 regionId)
             .getValues("image", String.class),
         dsl.fetch(
-                "SELECT to_jsonb(obligation)::text AS image"
+                "SELECT (to_jsonb(obligation) || jsonb_build_object('xmin', obligation.xmin::text))::text"
+                    + " AS image"
                     + " FROM game_session_canonical_binding_region_bridge_obligation obligation"
                     + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?"
                     + " ORDER BY transition_id",
                 tenantId,
                 gameInstanceId,
                 regionId)
+            .getValues("image", String.class),
+        // nextval is not rolled back, so a refused replacement must not consume a fence either.
+        dsl.fetch(
+                "SELECT last_value::text || ':' || is_called AS image"
+                    + " FROM game_session_region_executor_fence_seq")
             .getValues("image", String.class));
   }
 
@@ -2100,7 +2114,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       Proof first,
       Proof second,
       AccountAbortProof firstAbort,
-      boolean firstTimelineUnchanged,
+      boolean firstTimelineProvenancePreserved,
       boolean initialMetaUnchanged,
       boolean regionLeaseStillLive,
       boolean foreignOwnerCapabilityRejectedWithoutStateChange,

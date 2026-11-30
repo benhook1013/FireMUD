@@ -1237,7 +1237,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  void laterPlacementReusesCurrentGrantWithoutChangingInitialTimeline() throws Exception {
+  void laterPlacementReusesCurrentGrantAndPreservesInitialTimelineProvenance() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema schema = newTestSchema();
     try {
@@ -1301,7 +1301,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 entity.client(),
                 new CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding(
                     secondRequest, target.playableTarget(), entity.client()));
-        assertThat(result.firstTimelineUnchanged()).isTrue();
+        assertThat(result.firstTimelineProvenancePreserved()).isTrue();
         assertThat(result.initialMetaUnchanged()).isTrue();
         assertThat(result.first().exactLostReplyRetry()).isTrue();
         assertThat(result.second().exactLostReplyRetry()).isTrue();

@@ -3556,7 +3556,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   .isEqualTo("TERMINAL_UNRESOLVED");
               assertThat(regionProofs.firstAbort().reservationLifecycle())
                   .isEqualTo("RELEASE_PENDING");
-              assertThat(regionProofs.firstTimelineUnchanged()).isTrue();
+              assertThat(regionProofs.firstTimelineProvenancePreserved()).isTrue();
               assertThat(regionProofs.initialMetaUnchanged()).isTrue();
               assertThat(regionProofs.regionLeaseStillLive()).isTrue();
               assertThat(regionProofs.foreignOwnerCapabilityRejectedWithoutStateChange()).isTrue();
