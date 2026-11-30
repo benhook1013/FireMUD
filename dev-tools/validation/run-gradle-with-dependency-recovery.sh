@@ -141,24 +141,10 @@ failure_body() {
   ' "$log_path"
 }
 
-contains_http_429() {
-  # Read the complete stream so failure_body can still validate its framing.
-  # Match the same status prefix used by retry_delay_seconds; the server's
-  # human-readable reason is not stable across repositories.
-  grep -E '^[[:space:]]*(> )?Received status code 429 from server([[:space:]]|:)' "$@" >/dev/null
-}
-
 classify_failure_body() {
   local log_path="$1"
-  local jooq_throttled=0
 
-  # Select the strict download-chain parser for cache-wrapped jOOQ throttling.
-  # The parser still requires every artifact, repository URL and HTTP result to match.
-  if contains_http_429 "$log_path"; then
-    jooq_throttled=1
-  fi
-
-  awk -v jooq_throttled="$jooq_throttled" '
+  awk '
     BEGIN { quote = sprintf("%c", 39) }
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)
@@ -225,16 +211,11 @@ classify_failure_body() {
 
       # Require the complete matching coordinate, repository path and 429 chain.
       if (jar_download_step) {
-        if (jar_download_step == 1 && buildsrc_jar && !buildsrc_jar_requester && line == "Required by:") {
-          jar_download_step = 4
-        } else if (jar_download_step == 4 && line ~ /^buildscript of project \047:buildSrc\047( > [[:alnum:]_.-]+:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*)*$/) {
-          buildsrc_jar_requester = 1
-          jar_download_step = 1
-        } else if (jar_download_step == 1 && line == "> Could not get resource " quote jar_resource_url quote ".") {
+        if (jar_download_step == 1 && line == "> Could not get resource " quote jar_resource_url quote ".") {
           jar_download_step = 2
         } else if (jar_download_step == 2 && line == "> Could not GET " quote jar_url quote ".") {
           jar_download_step = 3
-        } else if (jar_download_step == 3 && line ~ /^> Received status code 429 from server(:.*)?$/) {
+        } else if (jar_download_step == 3 && line == "> Received status code 429 from server: Too Many Requests") {
           jar_download_step = 0
           jar_downloads++
           if (buildsrc_jar) buildsrc_jar_downloads++
@@ -247,9 +228,8 @@ classify_failure_body() {
         next
       }
       if ((buildsrc_jar_resolver || cache_jar_resolver || fixtures_resolver ||
-           compile_jar_resolver || jooq_execution_resolver ||
-           (wrapped_cache_cause && resolved_configuration == expected_wrapped_configuration) ||
-           (jooq_throttled && jooq_wrapper_causes == 1 && jooq_module != "" && jooq_root_module == jooq_module)) &&
+           cached_compile_resolver || jooq_execution_resolver ||
+           (wrapped_cache_cause && resolved_configuration == expected_wrapped_configuration)) &&
           line ~ /^> Could not download [[:alnum:]_.-]+\.jar \([[:alnum:]_-]+(\.[[:alnum:]_-]+)*:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*\)$/) {
         artifact_coordinate = line
         sub(/^.*\(/, "", artifact_coordinate)
@@ -282,14 +262,14 @@ classify_failure_body() {
         classified_fixture_jar = fixtures_resolver && index(jar_name, jar_stem "-") == 1 &&
           substr(jar_name, length(jar_stem) + 2) ~ /^[[:alnum:]][[:alnum:]_.-]*\.jar$/
         if ((jar_name != jar_stem ".jar" && !classified_fixture_jar && !gradle_variant_jar && !checkstyle_data_jar) ||
-            jar_coordinate[2] == "." || jar_coordinate[2] == "..") {
+            ((fixtures_resolver || cache_jar_resolver || buildsrc_jar || cached_compile_resolver || jooq_execution_resolver) &&
+             (jar_coordinate[2] == "." || jar_coordinate[2] == ".."))) {
           invalid++
         }
         gsub(/\./, "/", jar_coordinate[1])
         jar_path = jar_coordinate[1] "/" jar_coordinate[2] "/" jar_version "/" jar_name
         jar_url = "https://repo.maven.apache.org/maven2/" jar_path
         jar_resource_url = buildsrc_jar ? "https://plugins.gradle.org/m2/" jar_path : jar_url
-        buildsrc_jar_requester = 0
         jar_download_step = 1
         next
       }
@@ -388,23 +368,6 @@ classify_failure_body() {
         cache_cause++
         next
       }
-      # Gradle 9.9 can resolve main or cross-service classpaths while
-      # serializing JavaCompile.classpath. Match the exact task and source set.
-      if (line ~ /^Configuration cache state could not be cached: field `classpath` of task `:[[:alnum:]-]+:compile(Java|CrossServiceTestJava)` of type `org\.gradle\.api\.tasks\.compile\.JavaCompile`: error writing value of type \047org\.gradle\.api\.internal\.artifacts\.configurations\.DefaultResolvableConfiguration\047$/) {
-        task_reference = line
-        sub(/^.* of task `/, "", task_reference)
-        sub(/`.*$/, "", task_reference)
-        if (cache_task != "" && cache_task != task_reference) invalid++
-        cache_task = task_reference
-        module = task_reference
-        cross_service = module ~ /:compileCrossServiceTestJava$/
-        sub(/:compile(Java|CrossServiceTestJava)$/, "", module)
-        if (compile_classpath_module != "" && compile_classpath_module != module) invalid++
-        compile_classpath_module = module
-        expected_compile_configuration = module (cross_service ? ":crossServiceTestCompileClasspath" : ":compileClasspath")
-        compile_classpath_wrapper++
-        next
-      }
       if (line ~ /^Execution failed for task \047:[[:alnum:]-]+:generateJooq\047 \(registered by plugin \047net\.firedevops\.firemud\.jooq-conventions\047\)\.$/) {
         task_reference = line
         sub(/^Execution failed for task \047/, "", task_reference)
@@ -468,8 +431,6 @@ classify_failure_body() {
           line ~ /^- Task `:[^`]+:compile[A-Za-z0-9]+` of type .*JavaCompile.*: error writing value of type .*DefaultResolvableConfiguration/) {
         if (match(line, /`:[^`]+:compile[A-Za-z0-9]+`/)) {
           task_reference = substr(line, RSTART, RLENGTH)
-          sub(/^`/, "", task_reference)
-          sub(/`$/, "", task_reference)
           if (cache_task != "" && cache_task != task_reference) {
             invalid++
           }
@@ -502,16 +463,16 @@ classify_failure_body() {
           configuration_name = substr(configuration_name, 2, length(configuration_name) - 2)
         }
         resolved_configuration = configuration_name
-        if (compile_classpath_wrapper && configuration_name != expected_compile_configuration) invalid++
-        if (configuration_name == "classpath") buildsrc_classpath++
         jooq_execution_resolver = jooq_execution_causes == 1 &&
           line == "> Could not resolve all files for configuration " quote jooq_execution_module ":jooqCodegen" quote "."
-        compile_jar_resolver = compile_classpath_wrapper == 1 &&
-          line == "> Could not resolve all files for configuration " quote expected_compile_configuration quote "."
-        if (compile_jar_resolver && configuration_name ~ /^:[[:alnum:]-]+:compileClasspath$/) {
-          compile_owner = compile_classpath_module
-          cached_compile_resolver = 1
+        if (configuration_name ~ /^:[[:alnum:]-]+:compileClasspath$/) {
+          compile_owner = configuration_name
+          sub(/:compileClasspath$/, "", compile_owner)
+          cached_compile_resolver = cache_cause == 1 && cache_task == ("`" compile_owner ":compileJava`") &&
+            line == "> Could not resolve all files for configuration " quote configuration_name quote "." &&
+            cause_lines[1] == ("Configuration cache state could not be cached: field `classpath` of task " cache_task " of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type " quote "org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration" quote)
         }
+        if (configuration_name == "classpath") buildsrc_classpath++
         if (configuration_name ~ /^:[[:alnum:]-]+:jooqCodegen$/) {
           jooq_codegen_roots++
           root_module = configuration_name
@@ -592,6 +553,9 @@ classify_failure_body() {
              repository_requests != 2 * jar_downloads || searched || repository_urls ||
              ((fixtures_resolver || cached_compile_resolver || jooq_execution_resolver) &&
               (resolver_roots != 1 || other_cause_lines != 2)))) ||
+          (buildsrc_jar_downloads &&
+            (buildsrc_configuration != 1 || resolver_roots != 1 ||
+             buildsrc_jar_downloads != jar_downloads || other_cause_lines != 2 || cache_summary)) ||
           (cache_jar_cause &&
             (cache_jar_cause != 1 || !cache_jar_resolver || resolver_roots != 1 ||
              !jar_downloads || other_cause_lines != 2)) ||
@@ -605,26 +569,12 @@ classify_failure_body() {
              jooq_jar_resource != 1 || jooq_jar_get != 1 ||
              coordinates != 1 || repository_requests != 2 || searched ||
              jooq_wrapper_causes != 1)) ||
-          (compile_classpath_wrapper && jar_downloads &&
-            (compile_classpath_wrapper != 1 || compile_classpath_module == "" ||
-             resolver_roots != 1 || resolved_configuration != expected_compile_configuration ||
-             cache_cause > 1 || compile_task_failure || jar_downloads == 0 ||
-             other_cause_lines != 2 ||
-             buildsrc_configuration || buildsrc_context || buildsrc_repository || buildsrc_pom ||
-             mavenrepo_disabled || protoc_connect_timeout || jooq_wrapper_causes || jooq_execution_causes ||
-             wrapped_resolution_causes || fixtures_resolver)) ||
-          (buildsrc_jar_downloads &&
-            (buildsrc_configuration != 1 || buildsrc_classpath != 1 || resolver_roots != 1 ||
-             buildsrc_jar_downloads != jar_downloads || other_cause_lines != 2 || cache_summary ||
-             buildsrc_context || buildsrc_repository || buildsrc_pom || buildsrc_http_429 ||
-             cache_cause || compile_task_failure || jooq_wrapper_causes ||
-             jooq_execution_causes || wrapped_resolution_causes || fixtures_resolver)) ||
           (!buildsrc_jar_downloads &&
             (buildsrc_configuration || buildsrc_context || buildsrc_repository || buildsrc_pom || buildsrc_http_429) &&
             (buildsrc_configuration != 1 || buildsrc_context == 0 ||
              resolver_roots != 1 || buildsrc_classpath != 1 || buildsrc_http_429 == 0 ||
              cache_cause || compile_task_failure || searched)) ||
-          (cache_summary && ((cache_cause == 0 && !compile_classpath_wrapper) || cache_cause > 2)) ||
+          (cache_summary && (cache_cause == 0 || cache_cause > 2)) ||
           (compile_task_failure && compile_classpath_roots == 0) ||
           (wrapped_resolution_causes &&
             (wrapped_resolution_causes != 1 || resolver_roots != 1 ||
@@ -634,10 +584,6 @@ classify_failure_body() {
           (jooq_wrapper_causes &&
             (jooq_wrapper_causes != 1 || jooq_codegen_roots != 1 || resolver_roots != 1 ||
              cache_cause != 1 || jooq_execution_causes || jooq_module == "" || jooq_root_module != jooq_module)) ||
-          (jooq_throttled && jooq_wrapper_causes &&
-            (jar_downloads == 0 || other_cause_lines != 2 || jooq_jar_downloads ||
-             jooq_tls_context || jooq_tls_terminated || wrapped_resolution_causes ||
-             compile_classpath_wrapper || fixtures_resolver || compile_task_failure)) ||
           (jooq_execution_causes &&
             (jooq_execution_causes != 1 || jooq_codegen_roots != 1 || resolver_roots != 1 ||
              cache_cause != 0 || jooq_execution_module == "" || jooq_root_module != jooq_execution_module)) ||
@@ -647,8 +593,7 @@ classify_failure_body() {
       }
       if (checkstyle_configuration) print "before-compile-cached-configuration-only"
       else if (buildsrc_jar_downloads || buildsrc_http_429 || cache_jar_resolver ||
-               ((jooq_execution_resolver || compile_jar_resolver ||
-                 (jooq_throttled && jooq_wrapper_causes)) && jar_downloads) ||
+               ((jooq_execution_resolver || cached_compile_resolver) && jar_downloads) ||
                is_compile_pom_429()) print "before-compile-cached"
       else if (wrapped_resolution_causes || (fixtures_resolver && jar_downloads)) print "before-compile"
       exit 0
@@ -942,7 +887,7 @@ fi
 
 retry_refresh=true
 retry_description="with dependency metadata refresh"
-if [[ "$RESOLUTION_BOUNDARY" == before-compile-cached* ]] || failure_body "$NORMAL_LOG" | contains_http_429; then
+if [[ "$RESOLUTION_BOUNDARY" == before-compile-cached* ]]; then
   # Keep the original cache policy after recognized repository throttling.
   retry_refresh=false
   retry_description="with cached dependency metadata"
