@@ -557,6 +557,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       closeAttempt.get(remainingNanos(), TimeUnit.NANOSECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
+      // The permit stays held until the pending close completes; report it like a timeout.
+      if (!closeAttempt.isDone()) recordRedisCloseRetained("interrupted");
       throw unavailable();
     } catch (java.util.concurrent.ExecutionException
         | java.util.concurrent.CancellationException failedClose) {

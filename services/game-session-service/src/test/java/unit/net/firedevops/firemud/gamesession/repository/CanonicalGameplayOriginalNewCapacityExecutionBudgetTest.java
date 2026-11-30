@@ -2088,7 +2088,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               return deadline;
             });
 
-    assertThat(retainedDeadline).isEqualTo(initial + 5_000L);
+    // Monotonic time elapsed before the wall sample may shorten, never lengthen, the cutoff.
+    assertThat(retainedDeadline).isBetween(initial + 1, initial + 5_000L);
   }
 
   @Test

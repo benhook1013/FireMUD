@@ -303,6 +303,14 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
           finalizeTemplate(templateBytes, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
       try {
         assertAccepted(template, complete);
+        // Only the capacity digest changes: the reader requires a well-formed digest, and the
+        // bound template requires its own exact execution.
+        assertDenied(mutate(complete, root -> root.put("capacityExecutionDigest", "UNBOUND")));
+        byte[] otherExecution =
+            mutate(
+                complete, root -> root.put("capacityExecutionDigest", "sha256:" + "0".repeat(64)));
+        assertThatThrownBy(() -> template.requireFinalizedReadback(otherExecution))
+            .isInstanceOf(IllegalArgumentException.class);
         assertDenied(mutate(complete, root -> root.remove("rebindHandle")));
         assertDenied(mutate(complete, root -> root.putNull("membershipBaseline")));
         assertDenied(mutate(complete, root -> root.put("bindingGeneration", "2")));

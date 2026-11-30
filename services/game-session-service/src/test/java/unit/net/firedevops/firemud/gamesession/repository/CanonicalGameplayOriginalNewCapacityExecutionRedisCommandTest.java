@@ -58,7 +58,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
             owner.closeCapacityExecutionOnce(
                 fixture.execution, fixture.candidate, fixture.assignment, Long.MAX_VALUE))
         .isEqualTo(4);
-    assertThat(fixture.evaluationDeadlineMillis.get()).isEqualTo(fixture.deadline - 100 + 5000L);
+    // The five-second cap is an upper bound; elapsed monotonic time may shorten it.
+    assertThat(fixture.evaluationDeadlineMillis.get())
+        .isBetween(fixture.deadline - 100 + 4_900L, fixture.deadline - 100 + 5_000L);
     verify(fixture.whoami)
         .get(
             org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 5000),
@@ -104,7 +106,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
 
       long expectedBudget = Math.min(callerBudget, 5_000L);
       assertThat(fixture.evaluationSubmissions).hasValue(1);
-      assertThat(fixture.evaluationDeadlineMillis).hasValue(start + expectedBudget);
+      // An explicit shorter deadline is exact; the five-second cap is only an upper bound.
+      if (callerBudget < 5_000L) {
+        assertThat(fixture.evaluationDeadlineMillis).hasValue(start + expectedBudget);
+      } else {
+        assertThat(fixture.evaluationDeadlineMillis.get())
+            .isBetween(start + expectedBudget - 100L, start + expectedBudget);
+      }
       verify(fixture.evaluation)
           .get(
               org.mockito.ArgumentMatchers.longThat(

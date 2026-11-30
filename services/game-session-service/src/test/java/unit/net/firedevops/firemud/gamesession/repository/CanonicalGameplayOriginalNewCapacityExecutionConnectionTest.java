@@ -353,6 +353,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
                     "REDIS_CLOSE_FAILURE_RETAINED_OPERATIONS"));
     int available = operationPermits.availablePermits();
     int before = retained.get();
+    boolean retainedStateVerified = false;
     try {
       assertThatThrownBy(owner::connectForRead).isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(owner::connectForRead).isInstanceOf(IllegalStateException.class);
@@ -360,10 +361,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
       verify(syncFailure).closeAsync();
       assertThat(operationPermits.availablePermits()).isEqualTo(available - 2);
       assertThat(retained.get()).isEqualTo(before + 2);
+      retainedStateVerified = true;
     } finally {
-      // No physical sockets exist in this mock fixture.
-      operationPermits.release(available - operationPermits.availablePermits());
-      retained.set(before);
+      // Undo only the proven permanent retention; after a failed assertion a worker may still own
+      // its permit, so leave the JVM-wide state alone and let the failure stand.
+      if (retainedStateVerified) {
+        operationPermits.release(2);
+        retained.addAndGet(-2);
+      }
     }
   }
 

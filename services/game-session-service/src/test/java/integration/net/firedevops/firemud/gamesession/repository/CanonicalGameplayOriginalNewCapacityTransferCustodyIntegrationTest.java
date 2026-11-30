@@ -951,6 +951,27 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
   }
 
   @Test
+  void unsettledChargeWithoutExecutionKeepsItsSelectedOwnerUntilDenialIsRetained()
+      throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      var original = proof.execution;
+      proof.precharge(original);
+      UUID transfer = proof.insertRawFrozenTransfer(proof.sql);
+      assertThatThrownBy(() ->
+              proof.rawCompleteAndInstall(transfer, "charge-successor", "e".repeat(64), false))
+          .hasMessageContaining("Unsettled capacity charge blocks region transfer completion");
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+      // The still-current selected owner settles the exact Account denial; handoff then proceeds.
+      proof.settle(original, UUID.randomUUID());
+      assertThat(
+              proof
+                  .rawCompleteAndInstall(transfer, "charge-successor", "e".repeat(64), false)
+                  .ownerInstanceId())
+          .isEqualTo("charge-successor");
+    }
+  }
+
+  @Test
   void firstFenceReceiptNeedsRecordedDispatchButExactReceiptCarriesForward() throws Exception {
     try (var proof = new TransferSqlProof()) {
       proof.seedUndeliveredDispatch(proof.execution);
@@ -975,6 +996,12 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
       proof.insertRawTransferItem(proof.sql, second, 0);
       byte[] other = ascii("other-readback");
       assertThatThrownBy(() -> proof.sql.execute(receiptSql, other, digest, digest, digest, second))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      // The same receipt under a different storage incarnation is not a carry-forward.
+      String otherIncarnation = "sha256:" + "b".repeat(64);
+      assertThatThrownBy(() ->
+              proof.sql.execute(receiptSql, readback, otherIncarnation, digest, digest, second))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
       assertThat(proof.sql.execute(receiptSql, readback, digest, digest, digest, second))
@@ -1115,6 +1142,8 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
   void transferCompletionRequiresQualifiedSuccessorAtCommit(boolean installPausedSuccessor)
       throws Exception {
     try (var proof = new TransferSqlProof()) {
+      // Settle the fixture's precharge so only successor qualification blocks completion.
+      proof.settle(proof.execution, UUID.randomUUID());
       UUID transfer = proof.insertRawFrozenTransfer(proof.sql);
       String frozen = proof.transferImage(transfer);
       String successor = "sql-proof-successor";

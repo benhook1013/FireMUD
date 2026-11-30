@@ -266,8 +266,9 @@ public final class AccountTenantCapacityClient
           && address.getRawFragment() == null
           && port > 0
           && port <= 65535) {
-        // The shared address builder splits bare targets on colons. Use its resolver path for IPv6.
-        if (!dnsTarget && address.getHost().startsWith("[")) {
+        // Give every bare address an explicit DNS target: the shared builder splits bare targets
+        // on colons (IPv6), and a host named like a scheme (dns:7443) would read as one.
+        if (!dnsTarget) {
           return new URI("dns", "", "/" + endpoint, null).toASCIIString();
         }
         return target;

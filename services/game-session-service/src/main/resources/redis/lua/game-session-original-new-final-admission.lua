@@ -133,7 +133,8 @@ if action == 'FENCE' then
     end
     -- Completed exact outcomes are read-only, even after the operation deadline.
     if state == 'FENCED_INDETERMINATE' then
-      if fields == 3 or (fields == 4 and uuid(redis.call('HGET', KEYS[7], 'fenceDispatchId'))) then return 8 end
+      -- Only this exact dispatch's own four-field marker is its completed outcome.
+      if fields == 4 and redis.call('HGET', KEYS[7], 'fenceDispatchId') == dispatchId then return 8 end
       return -1
     end
     if fields ~= 3 then return -1 end

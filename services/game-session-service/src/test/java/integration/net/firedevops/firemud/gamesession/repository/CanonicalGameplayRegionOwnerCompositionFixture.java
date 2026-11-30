@@ -2270,6 +2270,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       boolean foreignOwnerCapabilityRejectedWithoutStateChange,
       boolean expiredGrantRejectedWithoutStateChange) {}
 
+  // Absolute lease expiry detects a renewal without failing on elapsed time.
   private record RegionRedisState(
       String leaseType, String leaseValue, Map<String, String> metadata, long metadataTtlMillis) {}
 
