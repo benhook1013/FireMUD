@@ -130,12 +130,11 @@ while IFS='|' read -r workflow gate_job_id gate workflow_name workflow_file work
   }
   expected_run_name="run-name: ${workflow_name} \${{ github.event_name == 'pull_request' && format('pr-{0} base-{1} head-{2}', github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.head.sha) || github.ref_name }}"
   if [[ "$workflow" == runtime-images.yml ]]; then
-    # The runtime title appends the built merge and mode to the canonical tuple.
-    expected_run_name="run-name: ${workflow_name} \${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha"
-    grep -Fq "$expected_run_name" "$path"
-  else
-    grep -Fxq "$expected_run_name" "$path"
-  fi || {
+    # The runtime title appends the built merge and a mode the publisher matches
+    # (mode-required for substantive PRs and refreshes, mode-metadata for edits).
+    expected_run_name="run-name: ${workflow_name} \${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}"
+  fi
+  grep -Fxq "$expected_run_name" "$path" || {
     echo "$workflow must publish its canonical pull-request run title" >&2
     exit 1
   }
@@ -803,6 +802,11 @@ def can_reuse_required_name(name, required_names):
         not gate.startswith(("Build and Test (", "CodeQL Analysis (")) for gate in required_names
     ):
         return False
+    # A rendered name starts with its literal text before the first
+    # expression, so it cannot equal a required context without that prefix.
+    literal = name.split("${{", 1)[0]
+    if "${{" in name and literal and not any(gate.startswith(literal) for gate in required_names):
+        return False
     dynamic = re.fullmatch(r"\$\{\{(.*?)\}\}", name)
     if not dynamic:
         return "${{" in name or name in required_names
@@ -908,11 +912,9 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
         "github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.head.sha) || github.ref_name }}"
     )
     if workflow == "runtime-images.yml":
-        expected_title = (
-            f"{workflow_name} ${{{{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && "
-            "format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', "
-        )
-        title_matches = str(data.get("run-name", "")).startswith(expected_title)
+        # Pinned in full by the run-name check above; here only the mode switch.
+        title_matches = ("github.event_name == 'pull_request' && github.event.action == 'edited' && "
+                         "github.event.changes.base.ref == null && 'metadata' || 'required')") in str(data.get("run-name", ""))
     else:
         title_matches = data.get("run-name") == expected_title
     if not title_matches:
@@ -1013,6 +1015,8 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     for job_id, job in data["jobs"].items():
         if job_id == gate_job:
             continue
+        if can_reuse_required_name(job.get("name", job_id), {name for _, _, name, *_ in gates.values()}):
+            raise SystemExit(f"{workflow} job {job_id} has a possible required gate name collision")
         condition = job.get("if", "")
         if workflow == "runtime-images.yml" and (
             "github.event_name == 'pull_request'" not in condition or
@@ -1023,8 +1027,6 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
             continue
         if not excludes_metadata(condition):
             raise SystemExit(f"{workflow} job {job_id} can run for a metadata-only edit")
-        if can_reuse_required_name(job.get("name", job_id), {name for _, _, name, *_ in gates.values()}):
-            raise SystemExit(f"{workflow} job {job_id} has a possible required gate name collision")
 
     # Metadata runs never cancel or replace the substantive run.
     concurrency = data["concurrency"]

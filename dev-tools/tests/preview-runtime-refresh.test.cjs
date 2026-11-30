@@ -69,6 +69,9 @@ test("an empty association falls back to the refs/pull path", async () => {
   await f.run();
   assert.deepEqual(f.calls.pullsGet, [9]);
   assert.equal(f.calls.dispatches.length, 1);
+  assert.deepEqual(f.calls.dispatches[0].client_payload, {
+    pr_number: "9", base_ref: "develop", base_sha: sha("b"), head_sha: sha("c"), merge_sha: sha("d"),
+  });
 });
 
 test("an empty association without a PR path looks the PR up by head branch", async () => {

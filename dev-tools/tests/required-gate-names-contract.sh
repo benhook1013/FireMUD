@@ -26,21 +26,24 @@ owners = {}
 for path in sorted((root / ".github/workflows").glob("*.yml")):
     workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     triggers = workflow.get("on", {})
-    if "pull_request" not in (triggers if isinstance(triggers, (dict, list)) else [triggers]):
+    # A scalar or list trigger has no filters.
+    triggers = triggers if isinstance(triggers, dict) else {t: None for t in ([triggers] if isinstance(triggers, str) else triggers)}
+    if "pull_request" not in triggers:
         continue
     for job_id, job in (workflow.get("jobs") or {}).items():
         if job.get("name") in PROTECTED:
-            owners.setdefault(job["name"], []).append((path.name, job_id, job))
+            owners.setdefault(job["name"], []).append((path.name, job_id, job, triggers["pull_request"] or {}))
 
 for name, expected_file in PROTECTED.items():
     found = owners.get(name, [])
-    assert len(found) == 1, f"{name} must come from exactly one pull_request job, found {[(f, j) for f, j, _ in found]}"
-    filename, job_id, job = found[0]
+    assert len(found) == 1, f"{name} must come from exactly one pull_request job, found {[(f, j) for f, j, *_ in found]}"
+    filename, job_id, job, pr_trigger = found[0]
     assert filename == expected_file, f"{name} moved from {expected_file} to {filename}"
     condition = str(job.get("if", ""))
-    assert condition.startswith("${{ always()"), f"{name} must always report a result, not be skipped: {condition!r}"
-    pr_trigger = yaml.load((root / ".github/workflows" / filename).read_text(), Loader=yaml.BaseLoader)["on"]["pull_request"]
-    assert "paths" not in pr_trigger and "paths-ignore" not in pr_trigger, f"{name}'s workflow must not filter paths"
+    assert condition in ("${{ always() }}", "${{ always() && github.event_name == 'pull_request' }}"), \
+        f"{name} must report for every PR, not be skipped: {condition!r}"
+    assert not {"paths", "paths-ignore", "branches", "branches-ignore"} & set(pr_trigger), \
+        f"{name}'s workflow must not filter PR paths or branches"
 
 # The shared preservation helpers accept the runtime title's trailing merge and mode.
 assess = (root / ".github/actions/preserve-required-gate/assess-required-gate.sh").read_text()

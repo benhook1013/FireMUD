@@ -19,6 +19,8 @@ guard, = (s for s in steps if s.get("name") == "Require successful runtime smoke
 marker, = (s for s in steps if s.get("id") == "canonical-play-transition")
 Path(sys.argv[2], "guard.js").write_text(guard["with"]["script"])
 Path(sys.argv[2], "marker.txt").write_text(marker["if"])
+gate, = (s for s in workflow["jobs"]["smoke-gate"]["steps"] if s.get("name") == "Require this run's runtime smoke")
+Path(sys.argv[2], "gate.sh").write_text(gate["run"])
 PY
 
 # The marker attests only the exact failure code and cleanup; labels are not read there.
@@ -26,10 +28,28 @@ for clause in "steps.runtime-smoke.outputs.known_play_failure == 'direct-backend
   "steps.runtime-cleanup.outcome == 'success'" "steps.runtime-smoke.outcome == 'failure'"; do
   grep -Fq "$clause" "$work/marker.txt" || { echo "PLAY marker lacks: $clause" >&2; exit 1; }
 done
+# Every clause is required: no alternative branch can set the marker.
+if grep -Fq '||' "$work/marker.txt"; then
+  echo "PLAY marker clauses must all be required" >&2
+  exit 1
+fi
 if grep -Fq 'labels' "$work/marker.txt"; then
   echo "PLAY marker must not read event-payload labels; the guard reads them live" >&2
   exit 1
 fi
+
+# Smoke Gate passes only on this run's successful smoke jobs.
+gate() {
+  IMAGE_META_RESULT="$1" LOCAL_SMOKE_RESULT="$2" CONTROLLER_SMOKE_RESULT="$3" CONTROLLER_SMOKE_REQUIRED="$4" \
+    bash "$work/gate.sh" >/dev/null 2>&1
+}
+gate success success success true || { echo "Smoke Gate must pass on successful smoke" >&2; exit 1; }
+gate success success skipped false || { echo "Smoke Gate must pass without required controller smoke" >&2; exit 1; }
+for args in "success failure success true" "success success skipped true" "failure success success true" \
+  "success cancelled skipped false"; do
+  # shellcheck disable=SC2086
+  if gate $args; then echo "Smoke Gate must fail for: $args" >&2; exit 1; fi
+done
 
 node - "$work/guard.js" <<'NODE'
 const assert = require("node:assert/strict");

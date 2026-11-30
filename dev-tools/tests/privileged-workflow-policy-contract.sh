@@ -39,7 +39,8 @@ def triggers(workflow):
 
 
 def writes(permissions):
-    if permissions in ("write-all",):
+    # Omitted permissions inherit the repository default, which may write.
+    if permissions is None or permissions == "write-all":
         return True
     return isinstance(permissions, dict) and any(value == "write" for value in permissions.values())
 
@@ -76,8 +77,9 @@ def violations(name, workflow):
         return found
     for job_name, job in (workflow.get("jobs") or {}).items():
         permissions = job.get("permissions", workflow.get("permissions"))
-        # Workflow-level env is inherited by every job.
-        secrets = set(re.findall(r"secrets\.([A-Za-z_]+)", str(job) + str(workflow.get("env", "")))) - {"GITHUB_TOKEN"}
+        # Workflow-level env is inherited by every job. Any secrets reference
+        # (dot or index form) counts, except the job's own GITHUB_TOKEN.
+        secrets = "secrets" in re.sub(r"secrets\.GITHUB_TOKEN\b", "", str(job) + str(workflow.get("env", "")))
         for step in job.get("steps") or []:
             if not str(step.get("uses", "")).startswith("actions/checkout@"):
                 continue
@@ -85,7 +87,8 @@ def violations(name, workflow):
             if str(options.get("persist-credentials")).lower() != "false":
                 found.append(f"{name}:{job_name} checkout persists credentials")
             ref = options.get("ref")
-            if ref in TRUSTED_REFS:
+            # A default or trusted ref is trusted only in this repository.
+            if ref in TRUSTED_REFS and options.get("repository") in (None, "${{ github.repository }}"):
                 continue
             if (name, job_name) in PROTECTED_BRANCH_JOBS:
                 guard = PROTECTED_BRANCH_JOBS[(name, job_name)]
@@ -113,7 +116,10 @@ def self_hosted(name, workflow):
     return [
         f"{name}:{job_name} selects a self-hosted runner"
         for job_name, job in (workflow.get("jobs") or {}).items()
-        if "self-hosted" in str(job.get("runs-on", "")) and (name, job_name) not in SELF_HOSTED_PENDING
+        # Only a GitHub-hosted image label is accepted; labels and runner groups
+        # can otherwise select self-hosted machines.
+        if not (isinstance(job.get("runs-on"), str) and job["runs-on"].startswith("ubuntu-"))
+        and "uses" not in job and (name, job_name) not in SELF_HOSTED_PENDING
     ]
 
 
@@ -165,6 +171,16 @@ workflow_secret = {"on": {"workflow_run": {}}, "env": {"TOKEN": "${{ secrets.DEP
     "jobs": {"build": {"permissions": {"contents": "read"}, "steps": [
         {"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}
 assert violations("fixture.yml", workflow_secret), "a workflow-level secret reaches candidate checkouts"
+bracket_secret = {"on": {"workflow_run": {}}, "jobs": {"build": {"permissions": {"contents": "read"},
+    "env": {"T": "${{ secrets['DEPLOY_TOKEN'] }}"}, "steps": [
+        {"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}
+assert violations("fixture.yml", bracket_secret), "an index-form secret reaches candidate checkouts"
+inherited = {"on": {"workflow_run": {}}, "jobs": {"build": {"steps": [
+    {"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}
+assert violations("fixture.yml", inherited), "omitted permissions may inherit write access"
+foreign = {"on": {"workflow_run": {}}, "jobs": {"build": {"permissions": {"contents": "write"}, "steps": [
+    {"uses": "actions/checkout@x", "with": {"repository": "other/repo", "persist-credentials": "false"}}]}}}
+assert violations("fixture.yml", foreign), "another repository's default branch is not trusted"
 read_only = {
     "on": {"repository_dispatch": {}},
     "jobs": {"smoke": {"permissions": {"contents": "read"}, "steps": [
@@ -174,5 +190,7 @@ read_only = {
 assert not violations("fixture.yml", read_only), "read-only candidate checkout is allowed"
 assert self_hosted("hosted-identity-request.yml", {"jobs": {"deploy-runtime": {"runs-on": ["self-hosted", "preview"]}}}), \
     "a protected job on a self-hosted runner must fail"
+assert self_hosted("fixture.yml", {"jobs": {"build": {"runs-on": {"group": "private"}}}}), \
+    "a runner group must fail"
 print("privileged workflow policy contract passed")
 PY
