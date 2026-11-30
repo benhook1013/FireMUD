@@ -112,16 +112,20 @@ jobs:
                   core.notice("CI passed under the canonical PLAY transition exception; no runtime images are eligible for publication.");
                   return;
                 }
-                // Docs-only PRs and refreshes of already published tags skip the build.
-                if (!jobs.some(job => /^PR Full-Stack Smoke \(runtime-required=(true|false)\)$/.test(job.name) &&
-                    (job.steps ?? []).some(step => step.name === "Upload preview image artifact" &&
-                      step.status === "completed" && step.conclusion === "success"))) {
-                  core.notice("Source run exported no runtime image archive; nothing to publish.");
+                // Publish only the archive this run exported for its titled merge.
+                // Docs-only PRs, skipped refreshes and runs that built a recomputed
+                // merge export none; a failed lookup throws rather than skipping.
+                const artifactName = `pr-runtime-images-pr-merge-${title[4]}`;
+                const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                  ...context.repo, run_id: sourceId, name: artifactName, per_page: 100,
+                });
+                if (!artifacts.some(artifact => artifact.name === artifactName && !artifact.expired)) {
+                  core.notice(`Source run exported no ${artifactName} archive; nothing to publish.`);
                   return;
                 }
                 core.setOutput("source", JSON.stringify(run));
                 core.setOutput("title", run.display_title);
-                core.setOutput("artifact_name", `pr-runtime-images-pr-merge-${title[4]}`);
+                core.setOutput("artifact_name", artifactName);
                 break;
               }
               if (callback || !["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status) ||
@@ -633,6 +637,12 @@ jobs:
               missing_services+=("$service")
             fi
           done
+          # Tags are write-once and provenance is tag-level: a set another build of
+          # this merge already completed is final, even with different image IDs.
+          if ((${#missing_services[@]} == 0)); then
+            echo "Every ${IMAGE_TAG} tag is already published; nothing to do."
+            exit 0
+          fi
           for service in "${existing_services[@]}"; do
             verify_existing_target "$service"
           done

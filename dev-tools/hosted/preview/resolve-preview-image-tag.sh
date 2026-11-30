@@ -27,10 +27,11 @@ runtime_relevant() {
   local file="$1"
 
   case "${file}" in
-    # Markdown never reaches an image; the native changes job drops it the same way.
+    # Packaged resources reach the service JAR; other Markdown never reaches an
+    # image. The native changes job applies the same rule.
     *.md)
-      return 1
-      ;;
+      [[ "${file}" == */src/main/* ]] || return 1
+      ;;&
     build.gradle.kts | settings.gradle.kts | gradle.properties | gradlew | gradlew.bat | .python-version)
       return 0
       ;;

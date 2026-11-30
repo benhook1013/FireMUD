@@ -2536,7 +2536,7 @@ reconciler_pull_request_target_output="$TEMP_DIR/reconciler-pull-request-target.
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD=head-901 \
     FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5254,"name":"PR Preview Environment","event":"pull_request","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5254,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
 ) > "$reconciler_pull_request_target_output"
@@ -2556,7 +2556,7 @@ reconciler_foreign_pull_request_output="$TEMP_DIR/reconciler-foreign-pull-reques
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD=head-901 \
     FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5255,"name":"PR Preview Environment","event":"pull_request","pull_requests":[{"number":902}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5255,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pull_requests":[{"number":902}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
 ) > "$reconciler_foreign_pull_request_output" 2>&1
@@ -2572,12 +2572,27 @@ reconciler_native_path_output="$TEMP_DIR/reconciler-native-path.out"
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD=head-901 \
     FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5257,"name":"PR Preview Environment","event":"pull_request","pull_requests":[],"path":".github/workflows/preview.yml@refs/pull/901/merge","head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5257,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pull_requests":[],"path":".github/workflows/preview.yml@refs/pull/901/merge","head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
 ) > "$reconciler_native_path_output"
 grep -Fq "trusted consumer run 5257" "$reconciler_native_path_output"
 test ! -e "$FAKE_DISPATCH_LOG"
+
+reset_case
+# A queued run of an older head cannot render the current one, so repair proceeds.
+reconciler_stale_head_output="$TEMP_DIR/reconciler-stale-head.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 \
+    FAKE_PR_901_REQUESTED_HEAD=head-901 \
+    FAKE_PR_901_PROOF_COMPLETE=false \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5258,"name":"PR Preview Environment","event":"pull_request","head_sha":"ffffffffffffffffffffffffffffffffffffffff","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+PREVIEW_MAX_ACTIVE=2 \
+    bash "$RECONCILER_RUN"
+) > "$reconciler_stale_head_output" 2>&1
+grep -Fq 'client_payload[pr_number]=901' "$FAKE_DISPATCH_LOG"
 
 reset_case
 reconciler_workflow_run_output="$TEMP_DIR/reconciler-workflow-run.out"
@@ -3197,18 +3212,15 @@ janitor_steps = janitor_job["steps"]
 requester_check = next(
     step for step in janitor_steps if step.get("id") == "requester-credentials"
 )
-assert requester_check["if"] == (
-    "${{ steps.certificate-identity.outputs.mode == 'hosted-controller' }}"
-)
+# Checked in every certificate mode so identities kept from hosted-controller
+# mode still retire while hosted close cleanup is gated off.
+assert "if" not in requester_check
 assert "available=false" in requester_check["run"]
 assert "available=true" in requester_check["run"]
 requester_write = next(
     step for step in janitor_steps if step.get("name") == "Write hosted identity requester kubeconfig"
 )
-assert requester_write["if"] == (
-    "${{ steps.certificate-identity.outputs.mode == 'hosted-controller' && "
-    "steps.requester-credentials.outputs.available == 'true' }}"
-)
+assert requester_write["if"] == "${{ steps.requester-credentials.outputs.available == 'true' }}"
 prune_step = next(
     step for step in janitor_steps if step.get("name") == "Prune stale preview namespaces"
 )
@@ -3545,7 +3557,8 @@ test "$(grep -Fc 'cancel-in-progress: false' "$trusted_workflow")" -eq 4
 test "$(grep -Fc 'queue: max' "$trusted_workflow")" -eq 4
 grep -q 'group: preview-allocation-lifecycle' "$janitor_workflow"
 grep -q 'uses: ./.github/actions/resolve-certificate-identity-mode' "$janitor_workflow"
-grep -q "steps.certificate-identity.outputs.mode == 'hosted-controller'" "$janitor_workflow"
+# shellcheck disable=SC2016
+grep -Fq 'HOSTED_IDENTITY_MODE: ${{ steps.certificate-identity.outputs.mode }}' "$janitor_workflow"
 grep -q 'HOSTED_IDENTITY_REQUESTER_KUBECONFIG' "$janitor_workflow"
 # shellcheck disable=SC2016 # Assert the explicit hosted-controller retirement branch.
 grep -Fq -- '--retire-terminal-identities' "$janitor_workflow"

@@ -178,16 +178,22 @@ const title = `Build Runtime Images pr-42 base-${sha("b")} head-${sha("a")} merg
 const repository = { full_name: "benhook1013/FireMUD", default_branch: "develop" };
 const source = { id: 4242, workflow_id: 777, path: ".github/workflows/runtime-images.yml", name: title, display_title: title, event: "repository_dispatch", repository, head_repository: repository, head_branch: "develop", head_sha: sha("b"), status: "completed", conclusion: "success" };
 const baseContext = { eventName: "repository_dispatch", ref: "refs/heads/develop", repo: {owner: "benhook1013", repo: "FireMUD"}, runId: 4242, payload: { repository, action: "pr-runtime-image-publication", client_payload: { source_run_id: "4242" } } };
-const exportJob = {name: "PR Full-Stack Smoke (runtime-required=true)", steps: [{name: "Upload preview image artifact", status: "completed", conclusion: "success"}]};
-async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs } = {}) {
+const archive = {name: `pr-runtime-images-pr-merge-${sha("c")}`, expired: false};
+async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifacts = [archive], artifactError = false } = {}) {
   let reads = 0, clock = 0;
   const output = {};
-  const github = { paginate: async () => jobs ?? [exportJob], rest: { actions: {
+  const github = { paginate: async (method, request) => {
+    if (method !== "artifacts") return jobs ?? [];
+    assert.equal(request.name, archive.name);
+    if (artifactError) throw Error("artifact lookup unavailable");
+    return artifacts;
+  }, rest: { actions: {
+    listWorkflowRunArtifacts: "artifacts",
     getWorkflow: async () => ({data: workflow}),
     getWorkflowRun: async request => { assert.equal(request.run_id, 4242); reads++; if (error) throw Error("API unavailable"); return {data: runs[Math.min(reads - 1, runs.length - 1)]}; },
   } } };
   await resolver(github, context, {notice: () => {}, setOutput: (key, value) => {output[key] = value;}}, {now: () => {clock += 60000; return clock;}}, fn => fn());
-  if (jobs) return {reads, output};
+  if (jobs || artifacts[0] !== archive) return {reads, output};
   assert.equal(output.title, title);
   assert.equal(output.artifact_name, `pr-runtime-images-pr-merge-${sha("c")}`);
   assert.equal(JSON.parse(output.source).status, "completed");
@@ -257,12 +263,14 @@ for (const publishable of ["false", "", undefined]) {
   await dispatch({rest: {repos: {createDispatchEvent: async payload => {dispatched = payload;}}}}, baseContext);
   assert.deepEqual(dispatched, {...baseContext.repo, event_type: "pr-runtime-image-publication", client_payload: {source_run_id: "4242"}});
   const direct = await resolve();
-  assert.deepEqual((await resolve({jobs: []})).output, {}, "a run without an exported archive has nothing to publish");
+  assert.deepEqual((await resolve({artifacts: []})).output, {}, "a run without the titled archive has nothing to publish");
+  assert.deepEqual((await resolve({artifacts: [{...archive, expired: true}]})).output, {});
+  await assert.rejects(resolve({artifactError: true}), /artifact lookup unavailable/);
   const exceptionJob = {name: "PR Full-Stack Smoke (runtime-required=true)", steps: [{
     name: "Known canonical transition PLAY failure with successful authenticated cleanup",
     status: "completed", conclusion: "success"}]};
   assert.deepEqual((await resolve({jobs: [exceptionJob]})).output, {});
-  assert.equal((await resolve({jobs: [{...exceptionJob, steps: [{...exceptionJob.steps[0], conclusion: "skipped"}, ...exportJob.steps]}]})).output.title, title);
+  assert.equal((await resolve({jobs: [{...exceptionJob, steps: [{...exceptionJob.steps[0], conclusion: "skipped"}]}]})).output.title, title);
   const pending = {...source, status: "in_progress", conclusion: null};
   assert.equal((await resolve({runs: [pending, source]})).reads, 2);
   const callbackContext = {...baseContext, eventName: "workflow_run", payload: {repository, workflow_run: source}};
@@ -270,7 +278,7 @@ for (const publishable of ["false", "", undefined]) {
   assert.equal(callback.output.title, direct.output.title);
   assert.equal(callback.output.artifact_name, direct.output.artifact_name);
   const metadataSource = {...source, display_title: title.replace(/ mode-required$/, " mode-metadata")};
-  assert.deepEqual((await resolve({runs: [metadataSource], context: {...callbackContext, payload: {repository, workflow_run: metadataSource}}, jobs: [exportJob]})).output, {},
+  assert.deepEqual((await resolve({runs: [metadataSource], context: {...callbackContext, payload: {repository, workflow_run: metadataSource}}, jobs: []})).output, {},
     "a metadata-only callback publishes nothing");
   const prSource = {...source, event: "pull_request", head_sha: sha("a"), head_branch: "feature/ci"};
   const prCallback = {...callbackContext, payload: {repository, workflow_run: prSource}};

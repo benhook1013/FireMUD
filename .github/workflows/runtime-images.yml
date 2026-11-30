@@ -87,7 +87,8 @@ jobs:
               file === "mkdocs.yml" ||
               file.startsWith("design/") ||
               file.startsWith("dev-tools/docs/") ||
-              file.endsWith(".md");
+              // Markdown under src/main/ is a packaged resource, so it is runtime input.
+              (file.endsWith(".md") && !file.includes("/src/main/"));
 
             const frontendOnlyPredicate = (file) =>
               file.startsWith("web-client/") ||
@@ -228,16 +229,33 @@ jobs:
               echo "PR event base/head SHAs are not lowercase 40-character commit SHAs." >&2
               exit 1
             }
-            merge_commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_SHA}")"
-            jq -e \
-              --arg base_sha "$BASE_SHA" \
-              --arg head_sha "$HEAD_SHA" \
-              --arg merge_sha "$MERGE_SHA" \
-              '.sha == $merge_sha and (.parents | type) == "array" and (.parents | length) == 2 and .parents[0].sha == $base_sha and .parents[1].sha == $head_sha' \
-              <<<"$merge_commit_json" >/dev/null || {
-                echo "PR event merge commit does not have the event's exact base/head parents; refusing a stale PR artifact." >&2
+            exact_merge() {
+              gh api "repos/${GITHUB_REPOSITORY}/commits/$1" | jq -e \
+                --arg base_sha "$BASE_SHA" \
+                --arg head_sha "$HEAD_SHA" \
+                --arg merge_sha "$1" \
+                '.sha == $merge_sha and (.parents | type) == "array" and (.parents | length) == 2 and .parents[0].sha == $base_sha and .parents[1].sha == $head_sha' \
+                >/dev/null
+            }
+            if ! exact_merge "$MERGE_SHA"; then
+              # A retarget edit can carry the previous test merge. Build GitHub's
+              # recomputed merge instead when its parents are exactly the event's.
+              MERGE_SHA=""
+              for attempt in 1 2 3 4 5 6; do
+                live_merge="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.merge_commit_sha // ""')"
+                if [[ "$live_merge" =~ ^[0-9a-f]{40}$ ]] && exact_merge "$live_merge"; then
+                  MERGE_SHA="$live_merge"
+                  break
+                fi
+                (( attempt < 6 )) && sleep 10
+              done
+              [[ -n "$MERGE_SHA" ]] || {
+                echo "No PR test merge has the event's exact base/head parents; refusing a stale PR artifact." >&2
                 exit 1
               }
+              CHECKOUT_REF="$MERGE_SHA"
+              echo "Event merge was stale; building recomputed test merge ${MERGE_SHA}."
+            fi
           elif [ "$EVENT_NAME" = "repository_dispatch" ]; then
             [[ "$EVENT_ACTION" == "pr-runtime-base-refresh" ]] || {
               echo "Runtime PR refresh requires the typed pr-runtime-base-refresh dispatch." >&2
@@ -386,37 +404,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Published pr-merge tags are write-once, so a complete set needs no rebuild,
-      # and an active PR build of the same merge will publish it. A partial set
-      # is a manual hold: a rebuild cannot match the published image IDs.
-      - name: Skip a refresh whose PR merge images are published or being built
+      # One rule: build only when no pr-merge tag exists. Tags are write-once and
+      # the publisher serializes per merge and leaves a complete set alone, so a
+      # duplicate build only costs CI time. Any existing tag means a publisher has
+      # already started; a rebuild cannot complete a partial set.
+      - name: Skip a refresh whose PR merge images are already being published
         id: published
         if: ${{ github.event_name == 'repository_dispatch' }}
         env:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
-          BASE_SHA: ${{ steps.meta.outputs.base_sha }}
-          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           source ./dev-tools/hosted/shared/protected-runtime-image-registry.sh
-          if workflow_run_active runtime-images.yml \
-            " base-${BASE_SHA} head-${HEAD_SHA} merge-${MERGE_SHA} mode-required" "&event=pull_request"; then
-            echo "skip_build=true" >> "$GITHUB_OUTPUT"
-            echo "The PR's own build of this exact merge is active and will publish it; skipping the rebuild."
-            exit 0
-          fi
           pr_merge_publication_state "$MERGE_SHA" state
           case "$state" in
+            none) echo "skip_build=false" >> "$GITHUB_OUTPUT" ;;
             complete) echo "skip_build=true" >> "$GITHUB_OUTPUT"
               echo "All pr-merge-${MERGE_SHA} runtime images already exist; skipping the rebuild." ;;
-            none) echo "skip_build=false" >> "$GITHUB_OUTPUT" ;;
-            *)
-              echo "::error title=Partial PR runtime publication::Some pr-merge-${MERGE_SHA} tags exist and others do not, and the set stopped growing. A rebuild cannot match the published images. Re-run the original publisher while its source archive exists; otherwise delete the partial tags or push a new PR head." >&2
-              exit 1
-              ;;
+            *) echo "skip_build=true" >> "$GITHUB_OUTPUT"
+              echo "::warning title=Partial PR runtime publication::Some pr-merge-${MERGE_SHA} tags exist. A running publisher will finish them; otherwise this is a manual hold: re-run the original publisher while its source archive exists, or delete the partial tags or push a new PR head." ;;
           esac
 
       - name: Verify successful CI push for manual publication
@@ -1482,8 +1490,9 @@ jobs:
     timeout-minutes: 45
     # A newer PR push cancels the PR's older build; typed refreshes never cancel.
     concurrency:
-      group: runtime-images-local-smoke-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      # A re-run keeps its old commit, so it gets its own group and never cancels the current head.
+      group: runtime-images-local-smoke-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-attempt-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
     # A repository dispatch runs on the default branch but builds candidate code.
     cache-mode: read
     permissions:
@@ -1816,8 +1825,9 @@ jobs:
     timeout-minutes: 15
     # A newer PR push cancels the PR's older build; typed refreshes never cancel.
     concurrency:
-      group: runtime-images-controller-smoke-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      # A re-run keeps its old commit, so it gets its own group and never cancels the current head.
+      group: runtime-images-controller-smoke-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-attempt-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
     cache-mode: read
     permissions:
       # PR-controlled source receives no registry or repository write credential.

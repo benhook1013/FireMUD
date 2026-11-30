@@ -521,6 +521,7 @@ jobs:
                 --arg trusted_workflow_name "Trusted Hosted Identity Request" \
                 --arg default_branch "${DEFAULT_BRANCH}" \
                 --arg pr_title "PR preview ${pr_number}" \
+                --arg head_sha "${head_sha}" \
                 --argjson pr "${pr_number}" \
                 --arg run_name "Preview dispatch pr-${pr_number}-base-${base_sha}-head-${head_sha}-merge-${merge_sha}" '
                     if type != "array" then
@@ -547,10 +548,11 @@ jobs:
                             and (.display_title == $run_name or .display_title == $pr_title)
                             # Names and titles of pull_request runs come from PR-authored
                             # YAML; only the GitHub association (or, when it is empty, the
-                            # native refs/pull path) binds such a run to this PR.
-                            and (.event != "pull_request"
-                              or ((.pull_requests // []) | any(.number == $pr))
-                              or ((.pull_requests // []) == [] and .path == ".github/workflows/preview.yml@refs/pull/\($pr)/merge"))
+                            # native refs/pull path) binds such a run to this PR, and only a
+                            # run of the current head can render it.
+                            and (.event != "pull_request" or (.head_sha == $head_sha and (
+                              ((.pull_requests // []) | any(.number == $pr))
+                              or ((.pull_requests // []) == [] and .path == ".github/workflows/preview.yml@refs/pull/\($pr)/merge"))))
                             and (
                               .status == "requested"
                               or .status == "queued"

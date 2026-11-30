@@ -635,8 +635,9 @@ if pull_request_selector not in concurrency_group:
 for job_name in ("pr-local-smoke", "pr-controller-smoke"):
     job_concurrency = runtime_jobs[job_name]["concurrency"]
     if "format('pr-{0}', github.event.pull_request.number)" not in job_concurrency["group"] or \
-            job_concurrency["cancel-in-progress"] != "${{ github.event_name == 'pull_request' }}":
-        raise SystemExit(f"{job_name} must cancel the PR's older build and never a typed refresh")
+            "format('run-{0}-attempt-{1}', github.run_id, github.run_attempt)" not in job_concurrency["group"] or \
+            job_concurrency["cancel-in-progress"] != "${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}":
+        raise SystemExit(f"{job_name} must cancel the PR's older build, never a typed refresh or the current head from a re-run")
 dispatch_fields = ("pr_number", "base_sha", "head_sha", "merge_sha")
 for field in dispatch_fields:
     if f"github.event.client_payload.{field} != ''" not in concurrency_group:
@@ -1181,7 +1182,7 @@ require_contains "$runtime_images_path" 'Runtime PR refresh must run from the re
 require_contains "$runtime_images_path" 'Runtime PR refresh base SHA is not the current ${BASE_REF} branch ref.'
 require_contains "$runtime_images_path" 'Runtime PR refresh payload is stale, conflicted, fork-owned, closed, or has an invalid merge tuple.'
 require_contains "$runtime_images_path" 'Runtime PR refresh merge commit does not have the exact current base/head parents.'
-require_contains "$runtime_images_path" "PR event merge commit does not have the event's exact base/head parents; refusing a stale PR artifact."
+require_contains "$runtime_images_path" "No PR test merge has the event's exact base/head parents; refusing a stale PR artifact."
 require_contains "$runtime_images_path" 'GH_TOKEN: ${{ github.token }}'
 require_contains "$runtime_images_path" "format('trusted-branch branch-{0} sha-{1}'"
 require_contains "$runtime_images_path" "format('base-refresh-only branch-{0} sha-{1} ci-{2}'"

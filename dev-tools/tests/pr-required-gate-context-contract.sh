@@ -401,7 +401,7 @@ PY
   fi
   if ! grep -Fq '  cancel-in-progress: true' "$path" &&
     ! { [[ "$workflow" == runtime-images.yml ]] &&
-      grep -Fq "      cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$path"; }; then
+      grep -Fq "      cancel-in-progress: \${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}" "$path"; }; then
     echo "$workflow must cancel only within its metadata/required concurrency namespace" >&2
     exit 1
   fi

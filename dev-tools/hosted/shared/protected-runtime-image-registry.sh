@@ -219,65 +219,30 @@ preflight_fixed_digest_set() {
   done
 }
 
-# True while a run of the workflow whose title ends with the suffix is queued
-# or in progress; an optional query (such as &event=pull_request) narrows it.
-# An unreadable inventory counts as active, so callers wait rather than act.
-workflow_run_active() {
-  local workflow="$1" title_suffix="$2" query="${3:-}" status titles
-  for status in queued in_progress; do
-    titles="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs?status=${status}&per_page=100${query}" \
-      --jq '[.workflow_runs[].display_title]')" || return 0
-    jq -e --arg suffix "$title_suffix" 'type == "array" and any(.[]; type == "string" and endswith($suffix))' \
-      <<<"${titles:-[]}" >/dev/null && return 0
-  done
-  return 1
-}
-
-# Classify the pr-merge-<sha> tags as complete, none, or partial. Tags are
-# write-once, so a complete set needs no rebuild and a partial set is a hold.
-# The PR publisher also pushes backup-verifier. A publisher can still be pushing
-# while this reads, so a partial set is reported only once its count stops
-# growing and no publisher run is active (bounded by PR_PUBLICATION_SETTLE_MAX_SECONDS).
+# Classify the pr-merge-<sha> tags (services plus backup-verifier, which the PR
+# publisher also pushes) as complete, partial or none in one sweep.
 pr_merge_publication_state() {
   # Locals must not shadow the caller's output variable name.
-  local merge_sha="$1" output_name="$2" image tag_state present previous=-1 stable_reads=0
-  local settle_deadline=$((SECONDS + ${PR_PUBLICATION_SETTLE_MAX_SECONDS:-1200}))
+  local merge_sha="$1" output_name="$2" image tag_state present=0
   local -a images=("${services[@]}" backup-verifier) missing=()
   [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]] || {
     echo "PR merge SHA must be 40 lowercase hexadecimal characters." >&2
     return 1
   }
-  while :; do
-    present=0
-    missing=()
-    for image in "${images[@]}"; do
-      registry_manifest_state "ghcr.io/benhook1013/${image}:pr-merge-${merge_sha}" tag_state || return
-      if [[ "$tag_state" == existing ]]; then
-        present=$((present + 1))
-      else
-        missing+=("$image")
-      fi
-    done
-    if (( present == ${#images[@]} )); then
-      printf -v "$output_name" '%s' complete
-      return
-    elif (( present == 0 )); then
-      printf -v "$output_name" '%s' none
-      return
-    fi
-    # Any active publisher may still be pushing this set (dispatch titles omit the merge).
-    if (( present == previous )) && { (( SECONDS >= settle_deadline )) ||
-      ! workflow_run_active publish-pr-runtime-images.yml ""; }; then
-      stable_reads=$((stable_reads + 1))
+  for image in "${images[@]}"; do
+    registry_manifest_state "ghcr.io/benhook1013/${image}:pr-merge-${merge_sha}" tag_state || return
+    if [[ "$tag_state" == existing ]]; then
+      present=$((present + 1))
     else
-      stable_reads=0
+      missing+=("$image")
     fi
-    previous=$present
-    if (( stable_reads >= ${PR_PUBLICATION_SETTLE_READS:-3} )); then
-      echo "Missing pr-merge-${merge_sha} images: ${missing[*]}" >&2
-      printf -v "$output_name" '%s' partial
-      return
-    fi
-    sleep "${PR_PUBLICATION_SETTLE_SECONDS:-30}"
   done
+  if (( present == ${#images[@]} )); then
+    printf -v "$output_name" '%s' complete
+  elif (( present == 0 )); then
+    printf -v "$output_name" '%s' none
+  else
+    echo "Missing pr-merge-${merge_sha} images: ${missing[*]}" >&2
+    printf -v "$output_name" '%s' partial
+  fi
 }

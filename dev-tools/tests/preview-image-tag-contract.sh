@@ -639,6 +639,7 @@ run_resolver 'dev-tools/hosted/shared/check-kubectl-version-skew.sh' "$base_imag
 run_resolver 'services/game-logic-service/src/main/Foo.kt' "$runtime_image_tag"
 # Markdown under services/ is docs-only for the native build too.
 run_resolver 'services/account-service/README.md' "$base_image_tag"
+run_resolver 'services/account-service/src/main/resources/runtime.md' "$runtime_image_tag"
 run_resolver 'gradlew' "$runtime_image_tag"
 run_resolver 'gradlew.bat' "$runtime_image_tag"
 run_resolver 'dev-tools/validation/run-locked-gradle.sh' "$runtime_image_tag"
