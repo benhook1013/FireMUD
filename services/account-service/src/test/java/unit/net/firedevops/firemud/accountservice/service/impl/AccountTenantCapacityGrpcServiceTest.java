@@ -220,6 +220,7 @@ class AccountTenantCapacityGrpcServiceTest {
               StatusProto.fromThrowable(
                   Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(
                       Status.Code.FAILED_PRECONDITION)));
+      verifyNoMoreInteractions(observer);
       verifyNoInteractions(owner);
     }
   }

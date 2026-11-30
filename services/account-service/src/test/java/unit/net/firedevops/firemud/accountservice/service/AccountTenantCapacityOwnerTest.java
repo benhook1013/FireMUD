@@ -296,12 +296,9 @@ class AccountTenantCapacityOwnerTest {
                 return Optional.of(exactSources.scope());
               });
       case SCOPE_ELAPSES_BEFORE_DATABASE_EXPIRY -> {
-        // The exact scope shares the evaluation cutoff and has elapsed on the Account clock;
-        // PostgreSQL confirms the evaluation expiry later, at the decision point.
-        var cutoff = f.request.evidence().expiresAt();
-        assertThat(sourceTokenExpiry(f.request)).isAfter(cutoff);
-        when(exactSources.scope().connectScopeExpiresAt()).thenReturn(cutoff.toString());
-        when(f.clock.instant()).thenReturn(cutoff);
+        // The exact scope has elapsed on the PostgreSQL clock; the same sample at the decision
+        // point also establishes evaluation expiry.
+        f.scopeElapsed = true;
         doAnswer(
                 ignored -> {
                   f.databaseExpired = true;
@@ -384,10 +381,9 @@ class AccountTenantCapacityOwnerTest {
     var f = new Fixture(false, qualifiedRequest(true));
     f.existing = false;
     f.retained = true;
-    var exactSources = qualifySources(f);
-    var cutoff = f.request.evidence().expiresAt();
-    when(exactSources.scope().connectScopeExpiresAt()).thenReturn(cutoff.toString());
-    when(f.clock.instant()).thenReturn(cutoff);
+    qualifySources(f);
+    // Only the exact scope has elapsed on the PostgreSQL sample; the evaluation is live.
+    f.scopeElapsed = true;
     Record usage = mock(Record.class);
     org.mockito.Mockito.doReturn(usage)
         .when(f.dsl)
@@ -783,7 +779,7 @@ class AccountTenantCapacityOwnerTest {
             return elapsed.get();
           }
         };
-    // Each aborted attempt spends one controlled second of the caller's 1.9 s budget.
+    // Each aborted attempt spends one controlled second of the caller's 2.9 s budget.
     when(f.accounts.findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT))
         .thenAnswer(ignored -> {
           elapsed.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
@@ -797,13 +793,14 @@ class AccountTenantCapacityOwnerTest {
     try (var caller =
         Context.current()
             .withDeadline(
-                io.grpc.Deadline.after(1900, java.util.concurrent.TimeUnit.MILLISECONDS, ticker),
+                io.grpc.Deadline.after(2900, java.util.concurrent.TimeUnit.MILLISECONDS, ticker),
                 scheduler)) {
       caller.run(() ->
           assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
               .isSameAs(aborted));
     }
-    // 1,900 ms rounds up to 2 s, 900 ms to 1 s, and no transaction starts once it is spent.
+    // 2,900 ms gives a 2 s timeout and 1,900 ms gives 1 s; with 900 ms left no whole second
+    // fits, so no further transaction starts and the original failure surfaces.
     assertThat(f.timeouts).containsExactly(2, 1);
   }
 
@@ -1252,6 +1249,7 @@ class AccountTenantCapacityOwnerTest {
     private boolean existing = true;
     private boolean retained;
     private boolean databaseEarly;
+    private boolean scopeElapsed;
     private boolean databaseExpired;
     private boolean databaseRejectsDeferredCommit;
     private boolean pendingReservation;
@@ -1314,6 +1312,8 @@ class AccountTenantCapacityOwnerTest {
           .thenReturn(AccountTenantCapacityRepository.at(evidence.expiresAt()));
       Record databaseObservation = mock(Record.class);
       when(databaseObservation.get("early", Boolean.class)).thenAnswer(ignored -> databaseEarly);
+      when(databaseObservation.get("scope_elapsed", Boolean.class))
+          .thenAnswer(ignored -> scopeElapsed);
       when(databaseObservation.get("expired", Boolean.class))
           .thenAnswer(ignored -> databaseExpired);
       when(dsl.fetchOne(anyString(), any(Object[].class)))

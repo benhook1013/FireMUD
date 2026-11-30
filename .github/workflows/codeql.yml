@@ -181,7 +181,7 @@ jobs:
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: ${{ matrix.language }}
-          dependency-caching: true
+          dependency-caching: ${{ github.event_name == 'pull_request' && 'restore' || 'true' }}
           build-mode: none
 
       - name: 🔍 Initialize CodeQL (Java Full Scan)
@@ -197,7 +197,7 @@ jobs:
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: ${{ matrix.language }}
-          dependency-caching: true
+          dependency-caching: ${{ github.event_name == 'pull_request' && 'restore' || 'true' }}
 
       - name: ⚙️ Build project for full Java CodeQL
         if: matrix.language == 'java' && github.event_name != 'pull_request'

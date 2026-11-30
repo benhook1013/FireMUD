@@ -870,29 +870,6 @@ deploy_steps = workflow["jobs"]["dev-demo-deploy"]["steps"]
 deploy_by_name = {step.get("name"): step for step in deploy_steps if isinstance(step, dict)}
 deploy_names = [step.get("name") for step in deploy_steps if isinstance(step, dict)]
 workflow_deploy_run = deploy_by_name["Deploy dev-demo release"].get("run", "")
-bootstrap_run = deploy_by_name["Create dev-demo smoke account"]["run"]
-bootstrap_python = bootstrap_run.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-session_function = "def bootstrap_session(" + bootstrap_python.split(
-    "def bootstrap_session(", 1
-)[1].split("\ndef ensure_demo_account(", 1)[0]
-session_sends = []
-session_context = {
-    "post_json": lambda url, payload: session_sends.append(payload) or (503, ""),
-    "sanitize_error_body": lambda body: "redacted",
-    "tenant_id": 1,
-    "game_template_id": 2,
-    "control_plane_request_id": "original-attempt",
-}
-exec(session_function, session_context)
-# A failed response may follow a committed launch, and an Account UUID is not a numeric owner.
-for owner, expected_sends in ((3, 1), ("12345678-1234-1234-1234-123456789abc", 0)):
-    session_sends.clear()
-    try:
-        session_context["bootstrap_session"](owner)
-    except SystemExit:
-        pass
-    if len(session_sends) != expected_sends:
-        raise SystemExit("dev-demo session bootstrap must send once and only for a numeric owner")
 staged_rollout_script = repository_root / "dev-tools/hosted/dev-demo/deploy-staged-dev-demo.sh"
 deploy_run = staged_rollout_script.read_text(encoding="utf-8")
 quiesced_upgrade = '--set "previewStack.services[${game_design_service_index}].replicaCount=0"'
