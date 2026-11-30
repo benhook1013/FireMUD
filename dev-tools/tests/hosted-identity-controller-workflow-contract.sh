@@ -40,7 +40,7 @@ push_verified_image="$ROOT_DIR/dev-tools/hosted/shared/push-verified-image.sh"
 runner_label_validator="$ROOT_DIR/dev-tools/tests/preview_runner_labels.py"
 
 python3 "$runner_label_validator" --self-test
-python3 "$runner_label_validator" "$trusted" "$preview_reconciler" "$janitor"
+python3 "$runner_label_validator" "$janitor"
 python3 - "$preview_reconciler" "$janitor" <<'PY'
 import sys
 from pathlib import Path

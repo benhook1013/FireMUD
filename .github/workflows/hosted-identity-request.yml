@@ -426,11 +426,7 @@ jobs:
   prepare-runtime:
     name: Prepare Validated Preview Inputs
     timeout-minutes: 45
-    runs-on:
-      - self-hosted
-      - preview
-      - linux
-      - x64
+    runs-on: ubuntu-latest
     needs: validate-target
     if: ${{ needs.validate-target.outputs.action == 'deploy' }}
     environment: trusted-hosted-cluster
@@ -556,11 +552,7 @@ jobs:
     # projection, and deployment; the pre-apply projection wait is bounded to
     # 15 minutes.
     timeout-minutes: 45
-    runs-on:
-      - self-hosted
-      - preview
-      - linux
-      - x64
+    runs-on: ubuntu-latest
     needs: [validate-target, prepare-runtime]
     if: ${{ needs.validate-target.outputs.action == 'deploy' && needs.prepare-runtime.result == 'success' }}
     outputs:
@@ -1196,11 +1188,7 @@ jobs:
   verify-runtime:
     name: Verify Hosted Preview Runtime
     timeout-minutes: 60
-    runs-on:
-      - self-hosted
-      - preview
-      - linux
-      - x64
+    runs-on: ubuntu-latest
     needs: [validate-target, deploy-runtime]
     if: ${{ needs.validate-target.outputs.action == 'deploy' && needs.deploy-runtime.result == 'success' && needs.deploy-runtime.outputs.allocation_status == 'allocated' }}
     environment: trusted-hosted-cluster
@@ -1491,11 +1479,7 @@ jobs:
   publish-preview-proof:
     name: Publish Verified Hosted Preview Proof
     timeout-minutes: 20
-    runs-on:
-      - self-hosted
-      - preview
-      - linux
-      - x64
+    runs-on: ubuntu-latest
     needs: [validate-target, deploy-runtime, verify-runtime]
     if: ${{ needs.validate-target.outputs.action == 'deploy' && needs.deploy-runtime.result == 'success' && needs.deploy-runtime.outputs.allocation_status == 'allocated' && needs.verify-runtime.result == 'success' }}
     environment: trusted-hosted-cluster
@@ -1707,11 +1691,7 @@ jobs:
   destroy-runtime:
     name: Delete Preview Runtime
     timeout-minutes: 60
-    runs-on:
-      - self-hosted
-      - preview
-      - linux
-      - x64
+    runs-on: ubuntu-latest
     needs: validate-target
     # Close cleanup is mode-independent: a retained identity may have been created
     # before the default-branch certificate identity mode changed.
@@ -1828,11 +1808,7 @@ jobs:
   retire-identity:
     name: Retire Hosted Identity After Runtime Deletion
     timeout-minutes: 60
-    runs-on:
-      - self-hosted
-      - preview
-      - linux
-      - x64
+    runs-on: ubuntu-latest
     needs: [validate-target, destroy-runtime]
     if: ${{ needs.validate-target.outputs.action == 'destroy' && needs.validate-target.outputs.retire_identity == 'true' && needs.destroy-runtime.result == 'success' }}
     environment: trusted-hosted-cluster

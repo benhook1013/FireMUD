@@ -69,9 +69,30 @@ def violations(name, workflow):
     return found
 
 
+# Protected jobs run on GitHub-hosted runners. These remaining self-hosted
+# jobs await the owner's decision to move them as well; nothing may join them.
+SELF_HOSTED_PENDING = {
+    ("dev-demo-reconciler.yml", "reconcile-dev-demo"),
+    ("dev-demo.yml", "dev-demo-deploy"),
+    ("dev-demo.yml", "dev-demo-destroy"),
+    ("preview-ca-recovery.yml", "recover-preview-ca"),
+    ("preview-cleanup-proof.yml", "cleanup-proof"),
+    ("preview-janitor.yml", "prune-stale-preview-namespaces"),
+}
+
+
+def self_hosted(name, workflow):
+    return [
+        f"{name}:{job_name} selects a self-hosted runner"
+        for job_name, job in (workflow.get("jobs") or {}).items()
+        if "self-hosted" in str(job.get("runs-on", "")) and (name, job_name) not in SELF_HOSTED_PENDING
+    ]
+
+
 all_violations = []
 for path in sorted((root / ".github/workflows").glob("*.yml")):
-    all_violations += violations(path.name, yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
+    workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    all_violations += violations(path.name, workflow) + self_hosted(path.name, workflow)
 if all_violations:
     raise SystemExit("\n".join(all_violations))
 
@@ -109,5 +130,7 @@ read_only = {
     ]}},
 }
 assert not violations("fixture.yml", read_only), "read-only candidate checkout is allowed"
+assert self_hosted("hosted-identity-request.yml", {"jobs": {"deploy-runtime": {"runs-on": ["self-hosted", "preview"]}}}), \
+    "a protected job on a self-hosted runner must fail"
 print("privileged workflow policy contract passed")
 PY

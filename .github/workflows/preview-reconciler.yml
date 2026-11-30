@@ -19,11 +19,7 @@ jobs:
   reconcile-previews:
     name: Reconcile Open PR Previews
     timeout-minutes: 60
-    runs-on:
-      - self-hosted
-      - preview
-      - linux
-      - x64
+    runs-on: ubuntu-latest
     environment: trusted-hosted-cluster
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
