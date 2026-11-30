@@ -57,7 +57,15 @@ jobs:
                 ...context.repo, basehead: `${base}...${merge}`, page: 1, per_page: 1,
               });
               fileEntries = Array.isArray(comparison?.files) ? comparison.files : [];
-              fileListComplete = comparison?.base_commit?.sha === base && comparison.merge_base_commit?.sha === base &&
+              // Only a merge whose ordered parents are the event base and head may skip
+              // smoke; otherwise image-meta resolves the exact merge and smoke runs.
+              const {data: commit} = await github.request("GET /repos/{owner}/{repo}/commits/{ref}", {
+                ...context.repo, ref: merge,
+              });
+              const parents = (commit?.parents ?? []).map((parent) => parent?.sha);
+              fileListComplete = parents.length === 2 && parents[0] === base &&
+                parents[1] === context.payload.pull_request.head.sha &&
+                comparison?.base_commit?.sha === base && comparison.merge_base_commit?.sha === base &&
                 comparison.status === "ahead" && Array.isArray(comparison.files) && comparison.files.length < 300;
             } catch (error) {
               core.warning(`Test-merge comparison unavailable: ${error.message}`);

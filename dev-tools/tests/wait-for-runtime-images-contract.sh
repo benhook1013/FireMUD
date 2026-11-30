@@ -13,6 +13,7 @@ mkdir -p "$work/bin"
 cat >"$work/bin/curl" <<'SH'
 #!/usr/bin/env bash
 url="${*: -1}"
+[[ -z "${CURL_LOG:-}" ]] || printf '%s\n' "$url" >>"$CURL_LOG"
 case "$url" in
   https://ghcr.io/token) printf '{"token":"fake"}\n' ;;
   */tags/list*) repo="${url#https://ghcr.io/v2/}"; printf '{"name":"%s","tags":[]}\n' "${repo%/tags/list*}" ;;
@@ -57,13 +58,21 @@ if FAKE_MANIFEST_STATUS=401 run_wait; then fail "auth errors must not pass"; fi
 grep -Fq "GHCR lookup failed" "$work/out" || fail "auth error must not be read as absence"
 grep -Fq "Timed out" "$work/out" || fail "auth error must keep polling to the deadline"
 
-# dev-demo may pass an explicit tag; only the registry decides.
-FAKE_MANIFEST_STATUS=200 PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD \
-  GHCR_USERNAME=u GHCR_TOKEN=t bash "$WAIT" develop >"$work/out" 2>&1 || fail "an explicit tag must be accepted"
+# Every required image counts, including backup-verifier for a PR merge.
+all_services="account-service automation-scripting-service entity-management-service game-design-service game-logic-service game-session-service logging-admin-service social-groups-service spring-cloud-gateway tcp-proxy-service world-management-service backup-verifier"
+FAKE_PRESENT_SERVICES="$all_services" run_wait || fail "a complete PR set must pass"
+for absent in world-management-service backup-verifier; do
+  if FAKE_PRESENT_SERVICES="${all_services/$absent/}" run_wait; then fail "a set missing $absent must not pass"; fi
+done
 
-if PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=r bash "$WAIT" "not/a-tag" >"$work/out" 2>&1; then
-  fail "invalid arguments must be refused"
+# Mutable aliases such as develop are refused before any registry request.
+: >"$work/curl-calls"
+if FAKE_MANIFEST_STATUS=200 CURL_LOG="$work/curl-calls" PATH="$work/bin:$PATH" GH_TOKEN=x \
+  GITHUB_REPOSITORY=benhook1013/FireMUD GHCR_USERNAME=u GHCR_TOKEN=t timeout 10 bash "$WAIT" develop >"$work/out" 2>&1; then
+  fail "a mutable tag must be refused"
 fi
+grep -Fq "arguments must be 40-character hexadecimal SHAs" "$work/out" || fail "missing argument diagnostic"
+[[ ! -s "$work/curl-calls" ]] || fail "argument validation must precede registry access"
 
 # A typed refresh builds only when no pr-merge tag exists. Run the real
 # runtime-images step against the shared registry helper.
@@ -79,7 +88,6 @@ run_published() {
   (cd "$ROOT_DIR" && PATH="$work/bin:$PATH" GHCR_USERNAME=u GHCR_TOKEN=t MERGE_SHA="$merge" \
     GITHUB_OUTPUT="$work/output" bash "$work/published-step.sh") >"$work/out" 2>&1
 }
-all_services="account-service automation-scripting-service entity-management-service game-design-service game-logic-service game-session-service logging-admin-service social-groups-service spring-cloud-gateway tcp-proxy-service world-management-service backup-verifier"
 FAKE_PRESENT_SERVICES=none-present run_published || fail "absent tag set must build"
 grep -Fxq skip_build=false "$work/output" || fail "absent tag set must build"
 FAKE_PRESENT_SERVICES="$all_services" run_published || fail "complete tag set must skip cleanly"

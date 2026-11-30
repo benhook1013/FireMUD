@@ -1972,11 +1972,11 @@ test ! -e "$FAKE_IDENTITY_WAIT_LOG"
 reset_case
 export FAKE_NAMESPACE_ROWS='pr-101\t101\n'
 export FAKE_PRUNE_METADATA="open\tfeature/stack\thuman\t${adversarial_labels_base64}\n"
-if bash "$PRUNER" --apply --retire-terminal-identities 2>"$TEMP_DIR/retire-mode.error"; then
-  echo "terminal identity retirement was allowed outside hosted-controller mode" >&2
+if HOSTED_IDENTITY_MODE=unsupported bash "$PRUNER" --apply --retire-terminal-identities 2>"$TEMP_DIR/retire-mode.error"; then
+  echo "terminal identity retirement was allowed without a supported identity mode" >&2
   exit 1
 fi
-grep -Fq 'HOSTED_IDENTITY_MODE=hosted-controller' "$TEMP_DIR/retire-mode.error"
+grep -Fq 'unless HOSTED_IDENTITY_MODE is hosted-controller or standalone' "$TEMP_DIR/retire-mode.error"
 test ! -e "$FAKE_DELETE_LOG"
 
 reset_case

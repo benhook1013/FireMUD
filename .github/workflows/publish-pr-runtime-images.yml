@@ -119,7 +119,11 @@ jobs:
                 const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
                   ...context.repo, run_id: sourceId, name: artifactName, per_page: 100,
                 });
-                if (!artifacts.some(artifact => artifact.name === artifactName && !artifact.expired)) {
+                const exact = artifacts.filter(artifact => artifact.name === artifactName);
+                if (exact.length > 0 && exact.every(artifact => artifact.expired)) {
+                  throw new Error(`${artifactName} has expired; publish from a fresh source run (or follow the partial-set manual hold if tags exist).`);
+                }
+                if (exact.length === 0) {
                   core.notice(`Source run exported no ${artifactName} archive; nothing to publish.`);
                   return;
                 }

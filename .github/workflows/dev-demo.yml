@@ -82,10 +82,13 @@ jobs:
           if [ -z "$IMAGE_TAG" ]; then
             IMAGE_TAG="${HEAD_SHA}"
           fi
-          if [[ -z "$IMAGE_TAG" || ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo "::error title=Invalid dev-demo image tag::Expected a non-empty tag of at most 128 safe characters." >&2
+          # Mutable aliases can point at another commit's images, so only the exact
+          # deploy head's immutable SHA tag is accepted.
+          if [[ "${IMAGE_TAG,,}" != "$HEAD_SHA" ]]; then
+            echo "::error title=Invalid dev-demo image tag::The image tag must be the deploy head SHA." >&2
             exit 1
           fi
+          IMAGE_TAG="$HEAD_SHA"
           if [[ "$HOSTNAME" != "dev.preview.firedevops.net" ]]; then
             echo "::error title=Invalid dev-demo hostname::Expected the canonical dev.preview.firedevops.net hostname." >&2
             exit 1

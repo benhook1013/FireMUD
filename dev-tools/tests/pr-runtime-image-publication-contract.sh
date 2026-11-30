@@ -211,7 +211,10 @@ async function smokeDecision(paths) {
   process.env.VERIFIED_BASE_SHA = base;
   process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
   await smokeScope(
-    {request: async () => ({data: {base_commit: {sha: base}, merge_base_commit: {sha: base}, status: "ahead", files: entries}})},
+    {request: async (route, args) => {
+      assert.ok(route.includes("/compare/{basehead}") && args.basehead === `${base}...${"c".repeat(40)}`, "scope must compare the verified base and merge");
+      return {data: {base_commit: {sha: base}, merge_base_commit: {sha: base}, status: "ahead", files: entries}};
+    }},
     {eventName: "pull_request", repo: {}, payload: {pull_request: {number: 42}}},
     {warning: () => {}, setOutput: (key, value) => {outputs[key] = value;}},
   );
@@ -264,7 +267,7 @@ for (const publishable of ["false", "", undefined]) {
   assert.deepEqual(dispatched, {...baseContext.repo, event_type: "pr-runtime-image-publication", client_payload: {source_run_id: "4242"}});
   const direct = await resolve();
   assert.deepEqual((await resolve({artifacts: []})).output, {}, "a run without the titled archive has nothing to publish");
-  assert.deepEqual((await resolve({artifacts: [{...archive, expired: true}]})).output, {});
+  await assert.rejects(resolve({artifacts: [{...archive, expired: true}]}), /has expired/);
   await assert.rejects(resolve({artifactError: true}), /artifact lookup unavailable/);
   const exceptionJob = {name: "PR Full-Stack Smoke (runtime-required=true)", steps: [{
     name: "Known canonical transition PLAY failure with successful authenticated cleanup",
@@ -1637,5 +1640,38 @@ if [[ -e "$fixture_dir/runtime-registry-marker" ]]; then
   echo "runtime publisher published after an unknown registry preflight failure" >&2
   exit 1
 fi
+
+# Docs-only scope may skip smoke only for a merge whose ordered parents are the
+# event base and head, read from the exact base...merge comparison.
+python3 -c 'import json, sys, yaml
+steps = yaml.safe_load(open(sys.argv[1]))["jobs"]["changes"]["steps"]
+print(json.dumps(next(s for s in steps if s.get("id") == "compute")["with"]["script"]))' \
+  "$RUNTIME_WORKFLOW" >"$fixture_dir/changes-compute.json"
+node - "$fixture_dir/changes-compute.json" <<'NODE'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const compute = new AsyncFunction("github", "context", "core", JSON.parse(fs.readFileSync(process.argv[2], "utf8")));
+const [base, head, merge] = ["b", "c", "d"].map(c => c.repeat(40));
+async function smokeFull(parents) {
+  const outputs = {};
+  const github = {request: async (route, args) => {
+    if (route.includes("/compare/")) {
+      assert.equal(args.basehead, `${base}...${merge}`);
+      return {data: {status: "ahead", base_commit: {sha: base}, merge_base_commit: {sha: base}, files: [{filename: "docs/notes.md"}]}};
+    }
+    assert.equal(args.ref, merge);
+    return {data: {parents: parents.map(sha => ({sha}))}};
+  }};
+  await compute(github, {repo: {owner: "o", repo: "r"}, sha: merge,
+    payload: {pull_request: {number: 7, base: {sha: base}, head: {sha: head}}}},
+    {setOutput: (k, v) => { outputs[k] = v; }, warning() {}});
+  return outputs.run_smoke_full;
+}
+(async () => {
+  assert.equal(await smokeFull([base, head]), "false", "an exact docs-only merge skips smoke");
+  assert.equal(await smokeFull(["e".repeat(40), head]), "true", "a stale event merge runs smoke");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+NODE
 
 echo 'PR runtime image publication contract checks passed (live GitHub and registry operations are not run)'

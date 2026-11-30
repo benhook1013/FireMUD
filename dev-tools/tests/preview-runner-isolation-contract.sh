@@ -399,6 +399,9 @@ if [checkout.get("with", {}).get("ref") for checkout in render_checkouts] != [
     "refs/pull/${{ needs.preview-plan.outputs.pr_number }}/merge",
 ] or render_checkouts[1].get("with", {}).get("path") != "candidate":
     raise AssertionError("preview render must run default-branch tools against the exact PR merge as data")
+for checkout in (plan_checkouts[0], *render_checkouts):
+    if checkout.get("with", {}).get("repository", "${{ github.repository }}") != "${{ github.repository }}":
+        raise AssertionError("preview checkouts must stay in the current repository")
 for job_name, job in preview_jobs.items():
     for checkout in checkouts(job):
         if checkout.get("with", {}).get("persist-credentials") is not False:

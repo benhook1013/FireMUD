@@ -100,7 +100,8 @@ import sys
 import yaml
 jobs = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["jobs"]
 for job in ("changes", "image-meta", "dispatch-pr-base-refreshes"):
-    assert '"dev-tools/minio/"' in str(jobs[job]), f"{job} must classify dev-tools/minio/ changes"
+    if '"dev-tools/minio/"' not in str(jobs[job]):
+        sys.exit(f"{job} must classify dev-tools/minio/ changes")
 PY
 
 overlay="$(<"$OVERLAY")"

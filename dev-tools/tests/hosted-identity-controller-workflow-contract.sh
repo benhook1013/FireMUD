@@ -6835,6 +6835,15 @@ FAKE_FIXTURE_WORKFLOW_RUN_JSON="$distinct_source_workflow_run_json" \
 FAKE_FIXTURE_WORKFLOW_RUN_HEAD_SHA="$distinct_source_sha" \
   run_deploy_target_fixture distinct-source-head 0 'action=deploy'
 grep -Fxq "artifact_name=${canonical_artifact_name}" "$TEMP_DIR/deploy-target-distinct-source-head.output"
+# With an empty association, only the native refs/pull path binds the artifact's PR.
+FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml@refs/pull/900/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+  run_deploy_target_fixture path-bound 0 'action=deploy'
+FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml@refs/pull/901/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+  run_deploy_target_fixture path-other-pr 0 'Ignoring artifact not bound to the source path pull request.'
+if grep -Fxq 'action=deploy' "$TEMP_DIR/deploy-target-path-other-pr.output"; then
+  echo "a refs/pull path for another PR must not deploy" >&2
+  exit 1
+fi
 
 FAKE_FIXTURE_ARTIFACTS_JSON='[{"artifacts":[]}]' \
   run_deploy_target_fixture missing-canonical 0 \
