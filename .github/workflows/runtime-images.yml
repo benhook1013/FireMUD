@@ -15,13 +15,14 @@ run-name: Build Runtime Images ${{ (github.event_name == 'pull_request' || githu
 permissions:
   contents: read
 
-# One group per PR, typed refresh tuple or protected commit. The queue keeps
-# every pending request, so a main request cannot replace a pending develop
-# publication of the same commit; PR pushes still cancel the older PR build.
+# GitHub rejects queue: max together with a cancelling run, so the workflow
+# group never cancels. Typed refresh tuples and protected commits queue every
+# pending request, so a main request cannot replace a pending develop
+# publication of the same commit. Each PR run has its own group here; the PR
+# build jobs below cancel the PR's older build at job level instead.
 concurrency:
-  group: runtime-images-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number != '' && github.event.client_payload.base_sha != '' && github.event.client_payload.head_sha != '' && github.event.client_payload.merge_sha != '' && format('pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.client_payload.pr_number, github.event.client_payload.base_sha, github.event.client_payload.head_sha, github.event.client_payload.merge_sha)) || (github.event_name == 'repository_dispatch' && format('repository-dispatch-run-{0}', github.run_id)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && format('ci-pr-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop') && format('protected-sha-{0}', github.event.workflow_run.head_sha)) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && format('protected-sha-{0}', github.sha)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && format('ci-push-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && format('metadata-{0}', github.run_id) || 'required' }}
-  # A newer PR push replaces the running PR build; other events never cancel.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: runtime-images-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}-run-{1}', github.event.pull_request.number, github.run_id)) || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number != '' && github.event.client_payload.base_sha != '' && github.event.client_payload.head_sha != '' && github.event.client_payload.merge_sha != '' && format('pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.client_payload.pr_number, github.event.client_payload.base_sha, github.event.client_payload.head_sha, github.event.client_payload.merge_sha)) || (github.event_name == 'repository_dispatch' && format('repository-dispatch-run-{0}', github.run_id)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && format('ci-pr-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop') && format('protected-sha-{0}', github.event.workflow_run.head_sha)) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && format('protected-sha-{0}', github.sha)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && format('ci-push-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && format('metadata-{0}', github.run_id) || 'required' }}
+  cancel-in-progress: false
   queue: max
 
 jobs:
@@ -1473,6 +1474,10 @@ jobs:
     if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null)) || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.already_published == 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # A newer PR push cancels the PR's older build; typed refreshes never cancel.
+    concurrency:
+      group: runtime-images-local-smoke-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     # A repository dispatch runs on the default branch but builds candidate code.
     cache-mode: read
     permissions:
@@ -1803,6 +1808,10 @@ jobs:
     if: ${{ ((github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null)) || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.already_published == 'false')) && needs.image-meta.outputs.controller_smoke_required == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # A newer PR push cancels the PR's older build; typed refreshes never cancel.
+    concurrency:
+      group: runtime-images-controller-smoke-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     cache-mode: read
     permissions:
       # PR-controlled source receives no registry or repository write credential.

@@ -94,8 +94,8 @@ require_contains "$trusted_builder" 'if: github.event_name == '\''push'\'''
 require_contains "$trusted_builder" 'uses: actions/upload-artifact@'
 
 runtime_workflow="$(<"$WORKFLOW")"
-require_contains "$runtime_workflow" "      - 'dev-tools/minio/**'"
-require_count "$runtime_workflow" '"dev-tools/minio/"' 2
+# No paths filter: the change-detection job and both smoke scopes name MinIO sources.
+require_count "$runtime_workflow" '"dev-tools/minio/"' 3
 
 overlay="$(<"$OVERLAY")"
 require_contains "$overlay" 'minio:'

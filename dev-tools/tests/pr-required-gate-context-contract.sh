@@ -402,7 +402,7 @@ PY
   fi
   if ! grep -Fq '  cancel-in-progress: true' "$path" &&
     ! { [[ "$workflow" == runtime-images.yml ]] &&
-      grep -Fq "  cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$path"; }; then
+      grep -Fq "      cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$path"; }; then
     echo "$workflow must cancel only within its metadata/required concurrency namespace" >&2
     exit 1
   fi
@@ -1033,6 +1033,13 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     if "github.event.pull_request.number" not in group or META.split(" && ", 1)[1] not in group or suffix not in group:
         raise SystemExit(f"{workflow} concurrency group must keep metadata runs out of the PR's required namespace")
     for pr_number in (42, 43, 44):
+        if workflow == "runtime-images.yml":
+            # Every PR run has its own workflow group; metadata runs stay out of the required namespace.
+            metadata = effective_group(group, "edited", None, workflow_name, pr_number=pr_number)
+            substantive = effective_group(group, "synchronize", None, workflow_name, pr_number=pr_number)
+            if not (metadata.endswith("-metadata-123") and substantive.endswith("-required") and metadata != substantive):
+                raise SystemExit(f"{workflow} PR {pr_number} effective metadata and substantive groups must differ")
+            continue
         if not isolates_metadata_group(group, run_scoped, workflow_name, pr_number=pr_number):
             raise SystemExit(f"{workflow} PR {pr_number} effective metadata and substantive groups must differ")
     # The old substring guard would accept this expression despite its bypass.
@@ -1054,8 +1061,9 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
         )
         assert isolates_metadata_group(split_opened, run_scoped, "Required Gate")
         assert not isolates_metadata_group(split_opened, run_scoped, workflow_name), workflow
-    # Build Runtime Images cancels only pull_request runs; refreshes and callbacks never cancel.
-    expected_cancel = "${{ github.event_name == 'pull_request' }}" if workflow == "runtime-images.yml" else "true"
+    # Build Runtime Images queues (queue: max) and so never cancels at workflow level;
+    # its PR build jobs cancel the older PR build instead.
+    expected_cancel = "false" if workflow == "runtime-images.yml" else "true"
     if concurrency.get("cancel-in-progress") != expected_cancel:
         raise SystemExit(f"{workflow} must cancel obsolete runs within each namespace")
 

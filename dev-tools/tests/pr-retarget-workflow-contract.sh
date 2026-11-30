@@ -626,11 +626,17 @@ dispatch_condition = runtime_jobs["dispatch-pr-base-refreshes"].get("if", "")
 if "github.event_name == 'workflow_run'" not in dispatch_condition:
     raise SystemExit("runtime refresh dispatch is not isolated from pull-request metadata events")
 
-# A newer push replaces the PR's running build. Typed refreshes group by their
-# exact tuple; a dispatch missing any tuple field gets a unique run namespace.
-pull_request_selector = "format('pr-{0}', github.event.pull_request.number)"
+# Each PR run has its own workflow group; the PR build jobs cancel the older
+# build per PR. Typed refreshes group by their exact tuple; a dispatch missing
+# any tuple field gets a unique run namespace.
+pull_request_selector = "format('pr-{0}-run-{1}', github.event.pull_request.number, github.run_id)"
 if pull_request_selector not in concurrency_group:
-    raise SystemExit("pull_request runtime concurrency must be per PR")
+    raise SystemExit("pull_request runtime concurrency must be per PR run")
+for job_name in ("pr-local-smoke", "pr-controller-smoke"):
+    job_concurrency = runtime_jobs[job_name]["concurrency"]
+    if "format('pr-{0}', github.event.pull_request.number)" not in job_concurrency["group"] or \
+            job_concurrency["cancel-in-progress"] != "${{ github.event_name == 'pull_request' }}":
+        raise SystemExit(f"{job_name} must cancel the PR's older build and never a typed refresh")
 dispatch_fields = ("pr_number", "base_sha", "head_sha", "merge_sha")
 for field in dispatch_fields:
     if f"github.event.client_payload.{field} != ''" not in concurrency_group:
@@ -643,8 +649,8 @@ if "format('repository-dispatch-run-{0}', github.run_id)" not in concurrency_gro
 if "github.sha" in concurrency_group.split("github.event_name == 'repository_dispatch'", 1)[-1].split("github.event_name == 'workflow_run'", 1)[0]:
     raise SystemExit("repository_dispatch concurrency must not use the default-branch github.sha")
 # Execute the workflow-level selector before its dispatcher can classify a CI
-# callback. Only pull_request runs cancel; callbacks and refreshes never do.
-assert runtime["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+# callback. GitHub rejects queue: max with a cancelling run, so the workflow group never cancels.
+assert runtime["concurrency"]["cancel-in-progress"] == "false"
 assert runtime["concurrency"]["queue"] == "max", "pending protected publications must not replace each other"
 
 def callback_group(branch, source_id, source_attempt, source_event="pull_request", head="a" * 40):
@@ -1161,8 +1167,7 @@ require_contains "$runtime_images_path" 'types: [opened, synchronize, reopened, 
 require_contains "$runtime_images_path" 'types: [pr-runtime-base-refresh]'
 require_contains "$runtime_images_path" 'repository_dispatch:'
 require_contains "$runtime_images_path" "&& format('metadata-{0}', github.run_id) || 'required' }}"
-# shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
-require_contains "$runtime_images_path" '  cancel-in-progress: ${{ github.event_name == '\''pull_request'\'' }}'
+require_contains "$runtime_images_path" '  cancel-in-progress: false'
 require_contains "$runtime_images_path" 'run-name: Build Runtime Images '
 require_contains "$runtime_images_path" "format('pr-{0}"
 require_contains "$runtime_images_path" 'github.event.pull_request.base.sha'
