@@ -156,13 +156,13 @@ public final class AccountTenantCapacityOwner {
           lockPlayerAccount(request);
           var evidence = request.evidence();
           capacity.requireRetained(evidence);
-          // PostgreSQL time alone decides the evaluation lifetime; deferred validation repeats
-          // the check at commit for any new reservation.
+          var parsed = currentMembership(request);
+          requireSupportedShape(request);
+          // PostgreSQL time alone decides the evaluation lifetime, sampled after membership
+          // qualification; deferred validation repeats the check at commit for a reservation.
           boolean expired = capacity.retainedEvaluationExpired(evidence);
           if (expired && !evidence.permitsCreation())
             throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-          var parsed = currentMembership(request);
-          requireSupportedShape(request);
           // An already elapsed original can only commit a denial. It binds the
           // exact retained evaluation and current membership without renewing
           // the historical delegation or connect scope.
@@ -426,7 +426,13 @@ public final class AccountTenantCapacityOwner {
     Context caller = Context.current();
     Deadline localDeadline = Deadline.after(TRANSACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     Deadline incoming = caller.getDeadline();
-    Deadline retryDeadline = incoming == null ? localDeadline : localDeadline.minimum(incoming);
+    // Pick the sooner deadline without comparing their tickers.
+    Deadline retryDeadline =
+        incoming != null
+                && incoming.timeRemaining(TimeUnit.NANOSECONDS)
+                    < localDeadline.timeRemaining(TimeUnit.NANOSECONDS)
+            ? incoming
+            : localDeadline;
     if (caller.isCancelled() || retryDeadline.isExpired()) throw unavailable();
     for (int attempt = 1; ; attempt++) {
       try {

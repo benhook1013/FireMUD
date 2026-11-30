@@ -16,7 +16,6 @@ import static org.mockito.Mockito.when;
 
 import com.google.protobuf.Any;
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.sql.Connection;
@@ -104,18 +103,7 @@ class AccountTenantCapacityGrpcServiceTest {
           .commitTenantCapacityAdmission(
               TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
 
-      var error = ArgumentCaptor.forClass(Throwable.class);
-      verify(observer).onError(error.capture());
-      Status status = Status.fromThrowable(error.getValue());
-      assertThat(status.getCode()).isEqualTo(Status.Code.INTERNAL);
-      assertThat(
-              TenantCapacityAdmissionGrpcCodec.validateFailure(
-                  (StatusRuntimeException) error.getValue()))
-          .isSameAs(error.getValue());
-      assertThat(status.getCause()).isNull();
-      assertThat(error.getValue().getCause()).isNull();
-      verify(observer, never()).onNext(any());
-      verify(observer, never()).onCompleted();
+      assertFailure(observer, Failure.INTERNAL);
       verify(owner).commit(request, CapacityAdmissionTestFixture.PEER);
     }
   }
@@ -142,18 +130,7 @@ class AccountTenantCapacityGrpcServiceTest {
       new AccountTenantCapacityGrpcService(owner, "prod")
           .commitTenantCapacityAdmission(
               TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
-      var error = ArgumentCaptor.forClass(Throwable.class);
-      verify(observer).onError(error.capture());
-      Throwable thrown = error.getValue();
-      assertThat(thrown).isInstanceOf(StatusRuntimeException.class);
-      assertThat(thrown.getCause()).isNull();
-      Status status = ((StatusRuntimeException) thrown).getStatus();
-      assertThat(status.getCode()).isEqualTo(Status.Code.INTERNAL);
-      assertThat(TenantCapacityAdmissionGrpcCodec.validateFailure((StatusRuntimeException) thrown))
-          .isSameAs(thrown);
-      assertThat(status.getCause()).isNull();
-      verify(observer, never()).onNext(any());
-      verify(observer, never()).onCompleted();
+      assertFailure(observer, Failure.INTERNAL);
       verify(owner).commit(request, CapacityAdmissionTestFixture.PEER);
     }
   }

@@ -15,6 +15,7 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.protobuf.StatusProto;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.List;
@@ -22,6 +23,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLSession;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.junit.jupiter.api.AfterEach;
@@ -141,12 +143,13 @@ class AccountTenantCapacityWorkloadGuardTest {
     verify(call, org.mockito.Mockito.atMostOnce()).close(captured.capture(), trailers.capture());
     assertThat(starts.get()).isEqualTo(captured.getAllValues().isEmpty() ? 1 : 0);
     if (!captured.getAllValues().isEmpty()) {
-      // Denials carry the bounded capacity detail, not bare status.
-      var denied = new StatusRuntimeException(captured.getValue(), trailers.getValue());
-      assertThat(
-              net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec
-                  .validateFailure(denied))
-          .isSameAs(denied);
+      // Denials carry exactly the bounded capacity detail for their status, not bare status.
+      var expected =
+          captured.getValue().getCode() == Status.Code.UNAUTHENTICATED
+              ? Failure.AUTH_UNAVAILABLE
+              : Failure.PERMISSION_DENIED;
+      assertThat(StatusProto.fromStatusAndTrailers(captured.getValue(), trailers.getValue()))
+          .isEqualTo(StatusProto.fromThrowable(expected.toStatusException()));
     }
     return captured.getAllValues().isEmpty() ? null : captured.getValue();
   }

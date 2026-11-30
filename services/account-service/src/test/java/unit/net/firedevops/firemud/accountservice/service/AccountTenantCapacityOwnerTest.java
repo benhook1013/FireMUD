@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepository;
@@ -132,10 +133,12 @@ class AccountTenantCapacityOwnerTest {
   void exactReplayPrecedesFreshnessCurrentSourcesAndUsageEvenAfterOriginalExpiry()
       throws Exception {
     var f = new Fixture(true);
+    f.databaseExpired = true;
     var result = f.owner.commit(f.request, f.request.evidence().callerWorkload());
     assertThat(result.reservationId()).isEqualTo(f.reservation);
     assertThat(f.owner.commit(f.request, f.request.evidence().callerWorkload())).isEqualTo(result);
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
+    verify(f.dsl, never()).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
@@ -170,7 +173,7 @@ class AccountTenantCapacityOwnerTest {
 
   private enum InitialDenialPath {
     QUOTA,
-    EXPIRES_AT_MEMBERSHIP_OBSERVATION,
+    EXPIRES_DURING_MEMBERSHIP_READ,
     SCOPE_ALREADY_ELAPSED,
     DELEGATION_ALREADY_ELAPSED,
     EXPIRES_DURING_SCOPE_QUALIFICATION,
@@ -264,7 +267,15 @@ class AccountTenantCapacityOwnerTest {
         };
     switch (path) {
       case QUOTA -> {}
-      case EXPIRES_AT_MEMBERSHIP_OBSERVATION -> f.onDatabaseObservation = expire;
+      case EXPIRES_DURING_MEMBERSHIP_READ -> {
+        var player = (TenantCapacityAdmission.PlayerContext) f.request.context();
+        var membership = f.memberships.readCurrent(player.accountId(), player.tenantId());
+        when(f.memberships.readCurrent(player.accountId(), player.tenantId()))
+            .thenAnswer(ignored -> {
+              expire.run();
+              return membership;
+            });
+      }
       case SCOPE_ALREADY_ELAPSED -> {
         f.databaseExpired = true;
         var scopeExpiry = Instant.parse(exactSources.scope().connectScopeExpiresAt());
@@ -305,7 +316,7 @@ class AccountTenantCapacityOwnerTest {
     assertThat(f.originDecision).isSameAs(genericRefusal);
     assertThat(f.pendingOriginDecision).isNull();
     UUID committedId = genericRefusal.get("decision_id", UUID.class);
-    if (path == InitialDenialPath.EXPIRES_AT_MEMBERSHIP_OBSERVATION
+    if (path == InitialDenialPath.EXPIRES_DURING_MEMBERSHIP_READ
         || path == InitialDenialPath.SCOPE_ALREADY_ELAPSED
         || path == InitialDenialPath.DELEGATION_ALREADY_ELAPSED) {
       verifyNoInteractions(f.issuances, f.scopes);
@@ -439,12 +450,13 @@ class AccountTenantCapacityOwnerTest {
     f.existing = false;
     f.retained = true;
     f.databaseEarly = true;
+    qualifySources(f);
 
     assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
         .hasMessage("CAPACITY_ADMISSION_STALE");
     verify(f.dsl).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
-    verifyNoInteractions(f.memberships, f.issuances, f.scopes);
+    verifyNoInteractions(f.issuances, f.scopes);
   }
 
   @Test
@@ -723,19 +735,34 @@ class AccountTenantCapacityOwnerTest {
     var f = new Fixture(true);
     f.existing = false;
     var aborted = serializationFailure();
+    var elapsed = new AtomicLong();
+    var ticker =
+        new io.grpc.Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    // Each aborted attempt spends one controlled second of the caller's 1.9 s budget.
     when(f.accounts.findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT))
-        .thenThrow(aborted);
+        .thenAnswer(ignored -> {
+          elapsed.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
+          throw aborted;
+        });
     var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
     try (var caller =
-        Context.current().withDeadlineAfter(2, java.util.concurrent.TimeUnit.SECONDS, scheduler)) {
+        Context.current()
+            .withDeadline(
+                io.grpc.Deadline.after(1900, java.util.concurrent.TimeUnit.MILLISECONDS, ticker),
+                scheduler)) {
       caller.run(() ->
           assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
               .isSameAs(aborted));
     } finally {
       scheduler.shutdownNow();
     }
-    // No attempt's transaction may outlive the caller's remaining budget.
-    assertThat(f.timeouts).hasSize(4).allSatisfy(timeout -> assertThat(timeout).isBetween(1, 2));
+    // 1,900 ms rounds up to 2 s, 900 ms to 1 s, and no transaction starts once it is spent.
+    assertThat(f.timeouts).containsExactly(2, 1);
   }
 
   private static org.jooq.exception.DataAccessException serializationFailure() {
@@ -893,13 +920,14 @@ class AccountTenantCapacityOwnerTest {
 
   @Test
   void exactRetainedNonCreatingEvidenceOutsideWindowIsStale() throws Exception {
-    var f = new Fixture(true, CapacityAdmissionTestFixture.playerRequest(false));
+    var f = new Fixture(true, qualifiedRequest(false));
     f.existing = false;
     f.retained = true;
     f.databaseExpired = true;
+    qualifySources(f);
     assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
         .hasMessage("CAPACITY_ADMISSION_STALE");
-    verifyNoInteractions(f.memberships, f.issuances, f.scopes);
+    verifyNoInteractions(f.issuances, f.scopes);
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
@@ -1042,12 +1070,14 @@ class AccountTenantCapacityOwnerTest {
               expired
                   ? f.request.evidence().expiresAt()
                   : CapacityAdmissionTestFixture.NOW.plusSeconds(1));
+      f.databaseExpired = expired;
       stubRetainedAttemptConflict(f);
       assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
           .isInstanceOfSatisfying(
               AccountTenantCapacityRepository.CapacityException.class,
               failure -> assertThat(failure.code()).isEqualTo(Failure.IDEMPOTENCY_CONFLICT));
       verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+      verify(f.dsl, never()).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
       verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
     }
   }
@@ -1182,7 +1212,6 @@ class AccountTenantCapacityOwnerTest {
     private boolean databaseEarly;
     private boolean databaseExpired;
     private boolean databaseRejectsDeferredCommit;
-    private Runnable onDatabaseObservation = () -> {};
     private boolean pendingReservation;
     private Record originDecision;
     private Record pendingOriginDecision;
@@ -1259,7 +1288,6 @@ class AccountTenantCapacityOwnerTest {
             if (sql.startsWith("SELECT * FROM account_tenant_capacity_evaluations "))
               return retained ? evaluation : null;
             if (sql.startsWith("SELECT observed < ?")) {
-              onDatabaseObservation.run();
               return databaseObservation;
             }
             throw new AssertionError(sql);

@@ -6,7 +6,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import integration.net.firedevops.firemud.accountservice.AccountTenantCreatorBootstrapIntegrationFixture;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -522,7 +521,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   "SELECT 1 FROM account_capacity_origin_refusal_budget WHERE tenant_uuid = ?",
                   acceptedTenant.canonicalTenantId()))
           .isNull();
-      var accepted = freshAcceptedAttempt();
+      var accepted = freshAcceptedAttempt(dsl);
       transaction.executeWithoutResult(status ->
           insertAcceptedCapacityAttempt(dsl, acceptedTenant.canonicalTenantId(), accepted, 0, 1));
       assertThat(
@@ -601,7 +600,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(usageRows(dsl, acceptedTenant.canonicalTenantId()))
           .isEqualTo(acceptedUsageBeforeReplay);
 
-      var rolledBackAccepted = freshAcceptedAttempt();
+      var rolledBackAccepted = freshAcceptedAttempt(dsl);
       transaction.executeWithoutResult(status -> {
         insertAcceptedCapacityAttempt(
             dsl, acceptedTenant.canonicalTenantId(), rolledBackAccepted, 1, 2);
@@ -934,7 +933,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
 
       // An evaluation that has not started on the PostgreSQL clock cannot commit either.
-      Instant future = Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.MICROS);
+      Instant future = databaseNow(dsl).plusSeconds(30);
       var notStarted = acceptedAttempt(future, future.plusSeconds(60), future.plusSeconds(30));
       assertThatThrownBy(() ->
               transaction.executeWithoutResult(
@@ -946,7 +945,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
 
-      var fresh = freshAcceptedAttempt();
+      var fresh = freshAcceptedAttempt(dsl);
       transaction.executeWithoutResult(
           status -> insertAcceptedCapacityAttempt(dsl, tenantId, fresh, 1, 2));
       assertThat(reservationRows(dsl, tenantId)).hasSize(2);
@@ -1022,9 +1021,16 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                 row.get("decision_id", UUID.class)));
   }
 
-  private static AcceptedCapacityAttempt freshAcceptedAttempt() {
-    Instant evaluatedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+  /** The deferred guard checks PostgreSQL time, so fixtures start from a database sample. */
+  private static AcceptedCapacityAttempt freshAcceptedAttempt(org.jooq.DSLContext dsl) {
+    Instant evaluatedAt = databaseNow(dsl);
     return acceptedAttempt(evaluatedAt, evaluatedAt.plusSeconds(60), evaluatedAt.plusSeconds(30));
+  }
+
+  private static Instant databaseNow(org.jooq.DSLContext dsl) {
+    return dsl.fetchSingle("SELECT clock_timestamp() AS observed")
+        .get("observed", java.time.OffsetDateTime.class)
+        .toInstant();
   }
 
   private static AcceptedCapacityAttempt acceptedAttempt(
