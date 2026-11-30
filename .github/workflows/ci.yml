@@ -1068,6 +1068,10 @@ jobs:
           npm run format -- -c
         working-directory: web-client
 
+      - name: Run email-link regression tests
+        run: npm run test:email-link
+        working-directory: web-client
+
       - name: Run first-invoice checkout regression tests
         run: npm run test:checkout
         working-directory: web-client
@@ -1186,7 +1190,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 60
+    # The fourth partition needs time for static analysis and proof retention after integration tests.
+    timeout-minutes: ${{ matrix.partition == '4' && 75 || 60 }}
     strategy:
       fail-fast: false
       matrix:

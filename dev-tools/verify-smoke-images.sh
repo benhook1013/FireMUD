@@ -89,13 +89,14 @@ case "$SMOKE_MINIO_LOCAL_ONLY" in
 FIREMUD_SMOKE_ADMISSION_QUALIFICATION="${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}"
 case "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" in
   baseline|held)
-    export FIREMUD_SMOKE_ADMISSION_QUALIFICATION
     ;;
   *)
     echo "FIREMUD_SMOKE_ADMISSION_QUALIFICATION must be baseline or held; refusing to run." >&2
     exit 1
     ;;
 esac
+apply_pre_v1_waived_admission_qualification
+export FIREMUD_SMOKE_ADMISSION_QUALIFICATION
 
 # The proof's mTLS profile must be last so it supersedes the ordinary local
 # plaintext override and all image/MinIO-specific overlays.
