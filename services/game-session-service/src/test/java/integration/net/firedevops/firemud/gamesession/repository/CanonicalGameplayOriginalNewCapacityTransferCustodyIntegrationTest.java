@@ -185,11 +185,18 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
       var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
       assertThat(proof.executionState(original)).isNull();
       assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
+      // Abandonment cleanup cannot terminalize the binding while its charge is unsettled.
+      assertThatThrownBy(() ->
+              CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
+                  proof.sql, original.transitionId()))
+          .hasMessageContaining("waits for its capacity charge to settle");
 
       proof
           .capacity(proof.sql)
           .settleDeniedCharge(
               proof.admission, original.request(), selected, denial, transferDeadline());
+      CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
+          proof.sql, original.transitionId());
 
       String chargeSql =
           "SELECT account_denial_id,account_denial_kind FROM game_session_capacity_evidence_charge"
@@ -940,6 +947,38 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
       assertThat(proof.itemImage(winner)).isEqualTo("[]");
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(status.find(otherScope)).contains(otherPrior);
+    }
+  }
+
+  @Test
+  void firstFenceReceiptNeedsRecordedDispatchButExactReceiptCarriesForward() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      String receiptSql =
+          "UPDATE game_session_region_owner_transfer_item SET fence_readback=?,"
+              + "incarnation_digest=?,before_payload_digest=?,after_payload_digest=?"
+              + " WHERE transfer_id=?";
+      String digest = "sha256:" + "a".repeat(64);
+      byte[] readback = ascii("controlled-readback");
+      UUID first = proof.insertRawFrozenTransfer(proof.sql);
+      proof.insertRawTransferItem(proof.sql, first, 0);
+      String undispatched = proof.itemImage(first);
+      assertThatThrownBy(
+              () -> proof.sql.execute(receiptSql, readback, digest, digest, digest, first))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      assertThat(proof.itemImage(first)).isEqualTo(undispatched);
+
+      proof.retainControlledTransferReceipt(first);
+      var installed = proof.rawCompleteAndInstall(first, "carry-successor", "e".repeat(64), false);
+      UUID second = proof.insertRawFrozenTransfer(proof.sql, proof.scope, installed);
+      proof.insertRawTransferItem(proof.sql, second, 0);
+      byte[] other = ascii("other-readback");
+      assertThatThrownBy(() -> proof.sql.execute(receiptSql, other, digest, digest, digest, second))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      assertThat(proof.sql.execute(receiptSql, readback, digest, digest, digest, second))
+          .isEqualTo(1);
     }
   }
 

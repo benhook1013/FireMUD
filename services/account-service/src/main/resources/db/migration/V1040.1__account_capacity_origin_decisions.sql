@@ -203,7 +203,7 @@ CREATE TRIGGER account_capacity_origin_refusal_budget_required
     FOR EACH ROW EXECUTE FUNCTION require_account_capacity_origin_refusal_budget();
 
 CREATE OR REPLACE FUNCTION account_tenant_capacity_exact_usage() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-DECLARE held NUMERIC; used NUMERIC; actual account_tenant_capacity_usage%ROWTYPE;
+DECLARE held NUMERIC; used NUMERIC; actual account_tenant_capacity_usage%ROWTYPE; observed TIMESTAMPTZ;
 BEGIN
     SELECT * INTO actual FROM account_tenant_capacity_usage
         WHERE tenant_uuid = NEW.tenant_uuid AND owner_service = NEW.owner_service FOR UPDATE;
@@ -214,10 +214,12 @@ BEGIN
     IF actual.tenant_uuid IS NULL OR held <> actual.held_units OR used <> actual.used_units THEN
         RAISE EXCEPTION 'Capacity usage differs from its complete durable reservation inventory' USING ERRCODE = '23514';
     END IF;
-    -- This runs after inventory validation for a new reservation attempt. Later
-    -- recovery or settlement of the same retained attempt may occur after expiry.
+    -- This runs after inventory validation for a new reservation attempt. PostgreSQL time
+    -- is the sole lifetime authority. Later recovery or settlement of the same retained
+    -- attempt may occur after expiry.
     IF TG_TABLE_NAME = 'account_tenant_capacity_reservations' THEN
         IF TG_OP = 'INSERT' OR NEW.admission_attempt_id IS DISTINCT FROM OLD.admission_attempt_id THEN
+            observed := clock_timestamp();
             IF NOT EXISTS (
                 SELECT 1 FROM account_capacity_origin_decisions origin
                 JOIN account_tenant_capacity_evaluations evaluation
@@ -230,7 +232,7 @@ BEGIN
                   AND origin.canonical_payload = NEW.canonical_payload
                   AND origin.decision = 'ACCEPTED'
                   AND origin.evaluation_identity = NEW.evaluation_identity
-                  AND evaluation.expires_at > clock_timestamp()
+                  AND evaluation.evaluated_at <= observed AND observed < evaluation.expires_at
             ) THEN
                 RAISE EXCEPTION 'Retained capacity evaluation expired before deferred reservation validation'
                     USING ERRCODE = 'P1040';

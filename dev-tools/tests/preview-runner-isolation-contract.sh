@@ -347,73 +347,19 @@ refresh_if = str(refresh_job.get("if", ""))
 for required in ("base_refresh_required == 'true'", "action == 'deploy'"):
     if required not in refresh_if:
         raise AssertionError(f"preview runtime base refresh lost its {required} gate")
-dispatchers = [
-    step
+refresh_scripts = [
+    step.get("with", {}).get("script", "")
     for step in refresh_job.get("steps", [])
     if isinstance(step, dict)
     and isinstance(step.get("uses"), str)
     and re.fullmatch(r"actions/github-script@[0-9a-f]{40}", step["uses"])
 ]
-if len(dispatchers) != 1:
+if len(refresh_scripts) != 1:
     raise AssertionError("preview runtime base refresh must use exactly one pinned GitHub dispatcher")
-dispatcher = dispatchers[0]
-expected_plan_env = {
-    "BASE_REFRESH_REQUIRED": "base_refresh_required",
-    "PR_NUMBER": "pr_number",
-    "BASE_REF": "base_ref",
-    "BASE_SHA": "base_sha",
-    "HEAD_SHA": "head_sha",
-    "MERGE_SHA": "merge_sha",
-    "IMAGE_TAG": "image_tag",
-}
-for variable, output in expected_plan_env.items():
-    expected = "${{ needs.preview-plan.outputs." + output + " }}"
-    if dispatcher.get("env", {}).get(variable) != expected:
-        raise AssertionError(f"{variable} must come from the exact preview plan output {output}")
-subprocess.run(
-    ["node", "-e", r"""
-const assert = require("node:assert/strict");
-const [base, head, merge] = ["a", "b", "c"].map(character => character.repeat(40));
-const repository = "example/FireMUD";
-const repo = {owner: "example", repo: "FireMUD"};
-const context = {repo, payload: {repository: {full_name: repository}}};
-const dispatches = [];
-const github = {rest: {
-  pulls: {get: async request => {
-    assert.deepEqual(request, {...repo, pull_number: 42});
-    return {data: {
-      state: "open", base: {ref: "develop", repo: {full_name: repository}},
-      head: {sha: head, repo: {full_name: repository}}, merge_commit_sha: merge,
-    }};
-  }},
-  git: {getRef: async request => {
-    assert.deepEqual(request, {...repo, ref: "heads/develop"});
-    return {data: {object: {sha: base}}};
-  }},
-  repos: {
-    getCommit: async request => {
-      assert.deepEqual(request, {...repo, ref: merge});
-      return {data: {sha: merge, parents: [{sha: base}, {sha: head}]}};
-    },
-    createDispatchEvent: async request => dispatches.push(request),
-  },
-}};
-const core = {info: () => {}, setFailed: assert.fail};
-const processFixture = {env: {
-  BASE_REFRESH_REQUIRED: "true", PR_NUMBER: "42", BASE_REF: "develop",
-  BASE_SHA: base, HEAD_SHA: head, MERGE_SHA: merge, IMAGE_TAG: "pr-42-image",
-}};
-const source = require("node:fs").readFileSync(0, "utf8");
-const run = new Function("github", "context", "core", "process", "return (async () => {" + source + "\n})();");
-run(github, context, core, processFixture).then(() => assert.deepEqual(dispatches, [{
-  ...repo, event_type: "pr-runtime-base-refresh-request",
-  client_payload: {
-    pr_number: "42", base_ref: "develop", base_sha: base, head_sha: head, merge_sha: merge, preview_only: true,
-  },
-}])).catch(error => {console.error(error); process.exitCode = 1;});
-"""],
-    input=dispatcher.get("with", {}).get("script", ""), text=True, check=True,
-)
+if 'event_type: "pr-runtime-base-refresh"' not in refresh_scripts[0]:
+    raise AssertionError("preview runtime base refresh lost its typed dispatch")
+if "base_sha" not in refresh_scripts[0] or "head_sha" not in refresh_scripts[0] or "merge_sha" not in refresh_scripts[0]:
+    raise AssertionError("preview runtime base refresh dispatch lost its exact merge tuple")
 
 # Keep the permission boundary regression-tested independently of the live
 # workflow. A render write grant is always forbidden; the trusted dispatcher

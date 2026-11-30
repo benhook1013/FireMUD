@@ -455,6 +455,17 @@ CREATE TRIGGER gs_region_transfer_dispatch_incarnation
 CREATE FUNCTION preserve_gs_region_fence_dispatch() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE parent game_session_region_owner_transfer%ROWTYPE;
 BEGIN
+    -- A first receipt follows this item's already recorded dispatch. Without one, only an
+    -- earlier transfer's exact receipt for the same execution may be carried forward.
+    IF NEW.fence_readback IS NOT NULL
+       AND (TG_OP='INSERT' OR (OLD.fence_readback IS NULL AND OLD.fence_dispatch_id IS NULL))
+       AND NOT EXISTS (SELECT 1 FROM game_session_region_owner_transfer_item i
+           WHERE i.execution_digest=NEW.execution_digest AND i.transfer_id<>NEW.transfer_id
+             AND i.fence_readback=NEW.fence_readback
+             AND i.before_payload_digest=NEW.before_payload_digest
+             AND i.after_payload_digest=NEW.after_payload_digest) THEN
+        RAISE EXCEPTION 'Region fence receipt requires a recorded dispatch or an earlier exact receipt' USING ERRCODE='23514';
+    END IF;
     IF TG_OP='INSERT' THEN
         IF NEW.fence_dispatch_id IS NOT NULL THEN
             RAISE EXCEPTION 'Region fence dispatch requires a retained item' USING ERRCODE='23514';

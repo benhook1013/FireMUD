@@ -139,6 +139,7 @@ class AccountTenantCapacityClientMtlsTest {
   @CsvSource({
     "account.internal:7443, account.internal:7443",
     "dns:///account.internal:7443, dns:///account.internal:7443",
+    "DNS:///account.internal:7443, dns:///account.internal:7443",
     "dns://resolver.internal/%5B::1%5D:7443, dns://resolver.internal/%5B::1%5D:7443",
     "test:///account, test:///account",
     "[::1]:7443, dns:///%5B::1%5D:7443"
@@ -163,8 +164,14 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"[::1]:7443", "dns:///%5B::1%5D:7443"})
-  void ipv6EndpointBuildsARealNettyChannel(String target) throws Exception {
+  @ValueSource(
+      strings = {
+        "[::1]:7443",
+        "dns:///%5B::1%5D:7443",
+        "dns:///account.internal:7443",
+        "DNS:///account.internal:7443"
+      })
+  void resolverEndpointBuildsARealNettyChannel(String target) throws Exception {
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setAccountService(target);
     try (var client =
@@ -606,11 +613,14 @@ class AccountTenantCapacityClientMtlsTest {
         .isEqualTo(TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED);
     assertThat(replay.durableDenialId()).isEqualTo(denialId);
     var receiptless = new Refusal(Failure.TENANT_BILLING_BLOCKED, null);
+    var created = new AtomicReference<RuntimeException>();
     assertThatThrownBy(() ->
-            AccountTenantCapacityClient.CapacityRefusedException.retainedAdmissionDenial(
-                receiptless))
+            created.set(
+                AccountTenantCapacityClient.CapacityRefusedException.retainedAdmissionDenial(
+                    receiptless)))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("A retained capacity denial requires its decision ID");
+    assertThat(created.get()).isNull();
   }
 
   @Test

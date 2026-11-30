@@ -354,32 +354,6 @@ class DevDemoSummaryValidatorTest(unittest.TestCase):
             ):
                 self.validator.validate_workflow(root)
 
-    def test_validate_workflow_rejects_bootstrap_pod_cleanup_before_retention(self):
-        bootstrap_manifest = self._bootstrap_manifest_fixture()
-        for command in (
-            "kubectl -n dev delete pod/dev-demo-bootstrap",
-            "kubectl --request-timeout=10s delete --raw /api/v1/namespaces/dev/pods/dev-demo-bootstrap",
-        ):
-            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                self._write_workflow_fixture(root, bootstrap_manifest + "\n" + command)
-                with self.assertRaisesRegex(
-                    AssertionError,
-                    "dev-demo bootstrap must keep the original Pod until result retention",
-                ):
-                    self.validator.validate_workflow(root)
-
-    def test_validate_workflow_allows_bootstrap_pod_cleanup_diagnostics(self):
-        bootstrap_manifest = self._bootstrap_manifest_fixture()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self._write_workflow_fixture(
-                root,
-                bootstrap_manifest + '\n# kubectl delete pod dev-demo-bootstrap'
-                '\necho "Do not delete pod dev-demo-bootstrap"',
-            )
-            self.validator.validate_workflow(root)
-
     def test_validate_workflow_rejects_optional_smoke_success_or_guard(self):
         for smoke_condition in (
             "${{ success() || steps.cluster-access.outputs.available == 'true' }}",

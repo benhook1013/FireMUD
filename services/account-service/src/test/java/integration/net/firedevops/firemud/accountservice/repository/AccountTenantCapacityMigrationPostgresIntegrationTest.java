@@ -933,6 +933,19 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(usageRows(dsl, tenantId)).isEqualTo(oldUsage);
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
 
+      // An evaluation that has not started on the PostgreSQL clock cannot commit either.
+      Instant future = Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.MICROS);
+      var notStarted = acceptedAttempt(future, future.plusSeconds(60), future.plusSeconds(30));
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(
+                  status -> insertAcceptedCapacityAttempt(dsl, tenantId, notStarted, 1, 2)))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              java.sql.SQLException.class,
+              failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"));
+      assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
+      assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
+
       var fresh = freshAcceptedAttempt();
       transaction.executeWithoutResult(
           status -> insertAcceptedCapacityAttempt(dsl, tenantId, fresh, 1, 2));

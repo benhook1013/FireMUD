@@ -229,6 +229,8 @@ public final class AccountTenantCapacityClient
     if (resolverTarget && !target.regionMatches(true, 0, "dns://", 0, 6)) {
       return target;
     }
+    // The gRPC DNS provider accepts only the lowercase scheme; keep the rest unchanged.
+    if (resolverTarget) target = "dns" + target.substring(3);
     try {
       String endpoint = target;
       if (resolverTarget) {

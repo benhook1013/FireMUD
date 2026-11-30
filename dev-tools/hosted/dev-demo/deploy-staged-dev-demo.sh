@@ -261,11 +261,6 @@ while :; do
   sleep 2
 done
 
-# Game Design draining can outlast an earlier readback of the migration writers.
-if [[ "${RETAINED_ACTIVATION:-false}" == true ]]; then
-  bash ./dev-tools/deploy/quiesce-v2-schema-migrations.sh --verify-only "$runtime_namespace"
-fi
-
 # Helm --wait proves that every participant generation is ready while
 # Game Design remains at zero and its Service admission stays closed.
 admission_mutation_started=true
