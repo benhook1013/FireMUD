@@ -35,8 +35,10 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -167,6 +169,37 @@ class GameSessionCanonicalStartingInstanceRepositoryIntegrationTest {
         .isEqualTo(1);
     assertThat(fixture.dsl().fetchCount(DSL.table(DSL.name("gameplay_admission_pointer"))))
         .isZero();
+  }
+
+  @Test
+  void canonicalStartingUuidRejectsReplacementAndClearingAndPreservesExactReplay() {
+    Fixture fixture = fixture(true);
+    CompleteLaunchBindingEvidence binding =
+        launchBinding(fixture.source().source(), fixture.publishedSet(), CONTROL_PLANE_REQUEST_ID);
+    StartingInstance original =
+        fixture.start(OWNER_ACCOUNT_UUID, CONTROL_PLANE_REQUEST_ID, REQUEST_DIGEST, binding);
+    UUID replacementUuid = uuid(210);
+    assertThat(original.gameInstanceUuid())
+        .isNotNull()
+        .isNotEqualTo(new UUID(0L, 0L))
+        .isNotEqualTo(replacementUuid);
+    String receiptBefore = persistedLaunchReceipt(fixture);
+
+    assertUuidMutationRejected(fixture, original, replacementUuid);
+    assertUuidMutationRejected(fixture, original, null);
+
+    assertThat(
+            fixture
+                .dsl()
+                .fetchSingle(
+                    "SELECT game_instance_uuid FROM game_instances WHERE tenant_id = ? AND id = ?",
+                    fixture.tenantAssociation().legacyGameSessionTenantId(),
+                    original.gameInstanceId())
+                .get(0, UUID.class))
+        .isEqualTo(original.gameInstanceUuid());
+    assertThat(persistedLaunchReceipt(fixture)).isEqualTo(receiptBefore);
+    assertThat(fixture.start(OWNER_ACCOUNT_UUID, CONTROL_PLANE_REQUEST_ID, REQUEST_DIGEST, binding))
+        .isEqualTo(original);
   }
 
   @Test
@@ -407,6 +440,41 @@ class GameSessionCanonicalStartingInstanceRepositoryIntegrationTest {
     assertThat(
             fixture.dsl().fetchCount(DSL.table(DSL.name("game_session_canonical_instance_launch"))))
         .isZero();
+  }
+
+  private static void assertUuidMutationRejected(
+      Fixture fixture, StartingInstance original, UUID replacementUuid) {
+    assertThatThrownBy(
+            () ->
+                fixture
+                    .dsl()
+                    .execute(
+                        "UPDATE game_instances SET game_instance_uuid = CAST(? AS uuid) "
+                            + "WHERE tenant_id = ? AND id = ?",
+                        replacementUuid,
+                        fixture.tenantAssociation().legacyGameSessionTenantId(),
+                        original.gameInstanceId()))
+        .isInstanceOf(DataAccessException.class)
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getServerErrorMessage()).isNotNull();
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("game_instances_game_instance_uuid_immutable");
+            });
+  }
+
+  private static String persistedLaunchReceipt(Fixture fixture) {
+    return fixture
+        .dsl()
+        .fetchSingle(
+            "SELECT to_jsonb(launch)::text FROM game_session_canonical_instance_launch launch "
+                + "WHERE target_namespace = ? AND control_plane_request_id = ?",
+            NAMESPACE,
+            CONTROL_PLANE_REQUEST_ID)
+        .get(0, String.class);
   }
 
   private static CompleteLaunchBindingEvidence launchBinding(
