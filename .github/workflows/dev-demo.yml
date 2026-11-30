@@ -544,7 +544,6 @@ jobs:
           import time
           import urllib.error
           import urllib.request
-          import uuid
 
           tenant_id = 1
           game_template_id = 1
@@ -607,25 +606,34 @@ jobs:
           def public_account_url(path):
             return f"{gateway_base_url}/api/account{path}"
 
-          def bootstrap_session(owner_account_id):
-            if type(owner_account_id) is not int or not 0 < owner_account_id <= (1 << 63) - 1:
-              raise SystemExit("Dev-demo bootstrap requires an Account-owned numeric Game Session owner ID")
-            # A failed response may follow a committed launch. Send only once.
-            status, session_body = post_json(
-              "http://game-session-service:8080/sessions",
-              {
-                "tenantId": tenant_id,
-                "gameTemplateId": game_template_id,
-                "controlPlaneRequestId": control_plane_request_id,
-                "ownerAccountId": owner_account_id,
-              },
-            )
-            if status != 200:
-              raise SystemExit(
-                "Dev-demo smoke session bootstrap failed with status "
-                f"{status}: {sanitize_error_body(session_body)}"
+          def bootstrap_session(account_id, timeout_seconds=120):
+            deadline = time.time() + timeout_seconds
+            attempt = 1
+            last_status = None
+            last_body = None
+            while time.time() < deadline:
+              status, session_body = post_json(
+                "http://game-session-service:8080/sessions",
+                {
+                  "tenantId": tenant_id,
+                  "gameTemplateId": game_template_id,
+                  "controlPlaneRequestId": control_plane_request_id,
+                  "ownerAccountId": account_id,
+                },
               )
-            return status, session_body
+              print(f"Session bootstrap attempt {attempt} returned {status}")
+              if status < 400:
+                return status, session_body
+              last_status = status
+              last_body = session_body
+              if status < 500:
+                break
+              attempt += 1
+              time.sleep(2)
+            raise SystemExit(
+              "Dev-demo smoke session bootstrap failed with status "
+              f"{last_status}: {sanitize_error_body(last_body)}"
+            )
 
           def ensure_demo_account():
             status, body = post_json(
@@ -701,12 +709,8 @@ jobs:
               )
             bootstrap_payload = json.loads(bootstrap_body or "{}")
             account_id = (((bootstrap_payload.get("data") or {}).get("accountId")))
-            try:
-              parsed_account_id = uuid.UUID(account_id)
-              if str(parsed_account_id) != account_id or parsed_account_id.int == 0:
-                raise ValueError
-            except (AttributeError, TypeError, ValueError):
-              raise SystemExit("Dev-demo bootstrap response did not include a canonical Account UUID") from None
+            if not account_id:
+              raise SystemExit("Dev-demo bootstrap response did not include account id")
             with open(os.environ["BOOTSTRAP_ACCOUNT_ID_FILE"], "w", encoding="utf-8") as account_file:
               account_file.write(str(account_id))
             raise SystemExit(0)

@@ -229,28 +229,21 @@ public final class AccountTenantCapacityClient
     }
   }
 
-  private static final java.util.regex.Pattern RESOLVER_SCHEME =
-      java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9+.-]*://");
-
   @Override
   protected String configuredTarget(ServiceEndpointsProperties endpoints) {
     String target = endpoints.getAccountService();
     if (target == null || target.isBlank()) {
       return null;
     }
+    // Supported targets are a plain host:port or dns:///host:port. Any other resolver scheme
+    // fails the address checks below and is refused.
     boolean dnsTarget = target.regionMatches(true, 0, "dns:/", 0, 5);
-    // Only a leading URI scheme selects a resolver; "://" later in a bare address does not.
-    boolean resolverTarget = dnsTarget || RESOLVER_SCHEME.matcher(target).lookingAt();
-    // Non-DNS resolvers own their socket addresses, including the port.
-    if (resolverTarget && !dnsTarget) {
-      return target;
-    }
     // The gRPC DNS provider accepts only the lowercase scheme. A single-slash path has no
     // authority, so write it in the canonical empty-authority form.
     if (dnsTarget) target = "dns:" + (target.startsWith("//", 4) ? "" : "//") + target.substring(4);
     try {
       String endpoint = target;
-      if (resolverTarget) {
+      if (dnsTarget) {
         URI resolver = URI.create(target);
         String path = resolver.getPath();
         // The pinned gRPC DNS provider ignores a resolver authority, so refuse one.
@@ -274,7 +267,7 @@ public final class AccountTenantCapacityClient
           && port > 0
           && port <= 65535) {
         // The shared address builder splits bare targets on colons. Use its resolver path for IPv6.
-        if (!resolverTarget && address.getHost().startsWith("[")) {
+        if (!dnsTarget && address.getHost().startsWith("[")) {
           return new URI("dns", "", "/" + endpoint, null).toASCIIString();
         }
         return target;

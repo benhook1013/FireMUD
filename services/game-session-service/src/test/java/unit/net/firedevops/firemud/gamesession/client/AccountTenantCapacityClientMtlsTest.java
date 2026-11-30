@@ -102,6 +102,8 @@ class AccountTenantCapacityClientMtlsTest {
         "dns:///account.internal:7443?alternate=1",
         "dns://resolver.internal/account.internal:7443",
         "account.internal:7443/path://ignored",
+        "test:///account",
+        "capacity-retry-test:/account",
         "account.internal:0",
         "account.internal:65536"
       })
@@ -143,7 +145,6 @@ class AccountTenantCapacityClientMtlsTest {
     "dns:///account.internal:7443, dns:///account.internal:7443",
     "DNS:///account.internal:7443, dns:///account.internal:7443",
     "dns:/account.internal:7443, dns:///account.internal:7443",
-    "test:///account, test:///account",
     "[::1]:7443, dns:///%5B::1%5D:7443"
   })
   void channelFactoryReceivesValidatedAccountEndpoint(String configured, String target)
@@ -349,22 +350,22 @@ class AccountTenantCapacityClientMtlsTest {
         standard.shutdownNow();
         assertThat(standard.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
       }
-      var endpoints = new ServiceEndpointsProperties();
-      endpoints.setAccountService(target);
-      try (var client =
-          new AccountTenantCapacityClient(
-              endpoints,
-              tls,
-              factory,
-              "prod",
-              Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC))) {
-        client.init();
-        assertThatThrownBy(() -> client.commit(request, deadline()))
+      // The client accepts only address targets, so prove the dedicated channel directly.
+      var dedicated = factory.buildChannelWithoutRetries(target, 6565, tls, true);
+      try {
+        assertThatThrownBy(() ->
+                AccountServiceGrpc.newBlockingStub(dedicated)
+                    .withDeadlineAfter(5, TimeUnit.SECONDS)
+                    .commitTenantCapacityAdmission(
+                        TenantCapacityAdmissionGrpcCodec.toRequest(request)))
             .isInstanceOfSatisfying(
                 StatusRuntimeException.class,
                 failure ->
                     assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
         assertThat(calls).hasValue(3); // Exactly one additional transport attempt, not two.
+      } finally {
+        dedicated.shutdownNow();
+        assertThat(dedicated.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
       }
     } finally {
       registry.deregister(resolver);
