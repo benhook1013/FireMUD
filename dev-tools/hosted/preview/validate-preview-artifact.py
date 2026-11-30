@@ -2032,7 +2032,6 @@ def validate_metadata(
     image_tag: str,
     hostname: str,
     certificate_identity_mode: str = "hosted-controller",
-    expected_source_run_attempt: str | None = None,
 ) -> None:
     _validate_certificate_identity_mode(certificate_identity_mode)
     metadata = _require_mapping(json.loads(path.read_text(encoding="utf-8")), "metadata")
@@ -2060,37 +2059,6 @@ def validate_metadata(
     if event == "repository_dispatch":
         expected["action"] = "deploy"
     allowed_fields = set(expected) | {"manifestSha256"}
-    if event == "repository_dispatch" and "proofRetryNamespaceUid" in metadata:
-        retry_uid = metadata["proofRetryNamespaceUid"]
-        if not isinstance(retry_uid, str) or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", retry_uid
-        ):
-            fail("metadata proofRetryNamespaceUid must be a canonical Namespace UID")
-        if "proofRetryNonce" not in metadata or "sourceRunAttempt" not in metadata:
-            fail("retry metadata must bind its reservation nonce and exact source run attempt")
-        allowed_fields.add("proofRetryNamespaceUid")
-    if "proofRetryNonce" in metadata:
-        retry_nonce = metadata["proofRetryNonce"]
-        if not isinstance(retry_nonce, str) or re.fullmatch(
-            r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}",
-            retry_nonce,
-        ) is None:
-            fail("metadata proofRetryNonce must be a canonical reservation UUID")
-        if "proofRetryNamespaceUid" not in allowed_fields or "sourceRunAttempt" not in metadata:
-            fail("retry metadata must bind its Namespace UID and exact source run attempt")
-        allowed_fields.add("proofRetryNonce")
-    if "sourceRunAttempt" in metadata:
-        attempt = metadata["sourceRunAttempt"]
-        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
-            fail("metadata sourceRunAttempt must be a positive integer")
-        if expected_source_run_attempt is not None and (
-            not re.fullmatch(r"[1-9][0-9]*", expected_source_run_attempt)
-            or attempt != int(expected_source_run_attempt)
-        ):
-            fail("metadata sourceRunAttempt does not match the current source run attempt")
-        allowed_fields.add("sourceRunAttempt")
-    elif expected_source_run_attempt is not None:
-        fail("metadata sourceRunAttempt is required for the current source run attempt")
     unexpected_fields = set(metadata) - allowed_fields
     if unexpected_fields:
         fail(f"metadata contains unsupported fields: {sorted(unexpected_fields)}")
@@ -2107,41 +2075,6 @@ def validate_metadata(
         hostname,
         certificate_identity_mode,
     )
-
-
-def validate_retry_receipt(
-    metadata_path: Path,
-    repository: str,
-    source_run_id: str,
-    source_run_attempt: str,
-    pr_number: str,
-    base_sha: str,
-    head_sha: str,
-    merge_sha: str,
-    image_tag: str,
-    namespace_uid: str,
-    nonce: str,
-) -> None:
-    metadata = _require_mapping(json.loads(metadata_path.read_text(encoding="utf-8")), "metadata")
-    expected = {
-        "event": "repository_dispatch",
-        "action": "deploy",
-        "repository": repository,
-        "sourceWorkflow": ".github/workflows/preview.yml",
-        "sourceRunId": int(source_run_id),
-        "sourceRunAttempt": int(source_run_attempt),
-        "prNumber": int(pr_number),
-        "baseSha": base_sha,
-        "headSha": head_sha,
-        "mergeSha": merge_sha,
-        "imageTag": image_tag,
-        "proofRetryNamespaceUid": namespace_uid,
-        "proofRetryNonce": nonce,
-    }
-    for key, value in expected.items():
-        actual = metadata.get(key)
-        if type(actual) is not type(value) or actual != value:
-            fail(f"retry receipt metadata {key} does not match the retained reservation")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2188,29 +2121,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"preview exposure mode rejected: {exc}", file=sys.stderr)
             return 1
         return 0
-    if command == "retry-receipt":
-        if len(args) != 13:
-            print(
-                "usage: validate-preview-artifact.py retry-receipt <metadata> <repository> <run-id> <run-attempt> <pr> <base> <head> <merge> <image> <namespace-uid> <nonce>",
-                file=sys.stderr,
-            )
-            return 2
-        try:
-            validate_retry_receipt(Path(args[2]), *args[3:])
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            print(f"preview retry receipt rejected: {exc}", file=sys.stderr)
-            return 1
-        return 0
-    if len(args) not in {12, 13}:
+    if len(args) != 12:
         print(
             "usage: validate-preview-artifact.py <metadata> <manifest> <repository> "
             "<source-run-id> <pr-number> <base-sha> <head-sha> <merge-sha> "
-            "<image-tag> <hostname> <standalone|hosted-controller> [source-run-attempt]\n"
+            "<image-tag> <hostname> <standalone|hosted-controller>\n"
             "       validate-preview-artifact.py sanitize <render> <output>\n"
             "       validate-preview-artifact.py inject <render> <output> <namespace> <port> <standalone|hosted-controller> <private|public>\n"
             "       validate-preview-artifact.py runtime-target <render> <namespace> <port> <standalone|hosted-controller> <private|public>\n"
-            "       validate-preview-artifact.py exposure-mode <render> <standalone|hosted-controller>\n"
-            "       validate-preview-artifact.py retry-receipt <metadata> <repository> <run-id> <run-attempt> <pr> <base> <head> <merge> <image> <namespace-uid> <nonce>",
+            "       validate-preview-artifact.py exposure-mode <render> <standalone|hosted-controller>",
             file=sys.stderr,
         )
         return 2
