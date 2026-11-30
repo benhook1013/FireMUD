@@ -79,7 +79,7 @@ def violations(name, workflow):
         permissions = job.get("permissions", workflow.get("permissions"))
         # Workflow-level env is inherited by every job. Any secrets reference
         # (dot or index form) counts, except the job's own GITHUB_TOKEN.
-        secrets = "secrets" in re.sub(r"secrets\.GITHUB_TOKEN\b", "", str(job) + str(workflow.get("env", "")))
+        secrets = bool(re.search(r"\bsecrets\s*[.\[]", re.sub(r"secrets\.GITHUB_TOKEN\b", "", str(job) + str(workflow.get("env", "")))))
         for step in job.get("steps") or []:
             if not str(step.get("uses", "")).startswith("actions/checkout@"):
                 continue
@@ -112,19 +112,23 @@ SELF_HOSTED_PENDING = {
 }
 
 
+# The exact GitHub-hosted labels in use; custom labels can name self-hosted machines.
+GITHUB_HOSTED_LABELS = {"ubuntu-latest", "ubuntu-26.04"}
+
+
 def self_hosted(name, workflow):
     return [
         f"{name}:{job_name} selects a self-hosted runner"
         for job_name, job in (workflow.get("jobs") or {}).items()
         # Only a GitHub-hosted image label is accepted; labels and runner groups
         # can otherwise select self-hosted machines.
-        if not (isinstance(job.get("runs-on"), str) and job["runs-on"].startswith("ubuntu-"))
+        if not (isinstance(job.get("runs-on"), str) and job["runs-on"] in GITHUB_HOSTED_LABELS)
         and "uses" not in job and (name, job_name) not in SELF_HOSTED_PENDING
     ]
 
 
 all_violations = []
-for path in sorted((root / ".github/workflows").glob("*.yml")):
+for path in sorted([*(root / ".github/workflows").glob("*.yml"), *(root / ".github/workflows").glob("*.yaml")]):
     workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     all_violations += violations(path.name, workflow) + self_hosted(path.name, workflow)
 if all_violations:
@@ -190,6 +194,12 @@ read_only = {
 assert not violations("fixture.yml", read_only), "read-only candidate checkout is allowed"
 assert self_hosted("hosted-identity-request.yml", {"jobs": {"deploy-runtime": {"runs-on": ["self-hosted", "preview"]}}}), \
     "a protected job on a self-hosted runner must fail"
+assert self_hosted("fixture.yml", {"jobs": {"build": {"runs-on": "ubuntu-preview"}}}), \
+    "a custom ubuntu-like label must fail"
+assert not violations("fixture.yml", {"on": {"workflow_run": {}}, "jobs": {"build": {"permissions": {"contents": "read"},
+    "steps": [{"name": "Check that no secrets are present"},
+              {"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}), \
+    "the word secrets outside an expression is not a secret reference"
 assert self_hosted("fixture.yml", {"jobs": {"build": {"runs-on": {"group": "private"}}}}), \
     "a runner group must fail"
 print("privileged workflow policy contract passed")

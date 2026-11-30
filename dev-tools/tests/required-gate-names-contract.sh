@@ -23,7 +23,7 @@ PROTECTED = {
 }
 
 owners = {}
-for path in sorted((root / ".github/workflows").glob("*.yml")):
+for path in sorted([*(root / ".github/workflows").glob("*.yml"), *(root / ".github/workflows").glob("*.yaml")]):
     workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     triggers = workflow.get("on", {})
     # A scalar or list trigger has no filters.
@@ -44,6 +44,10 @@ for name, expected_file in PROTECTED.items():
         f"{name} must report for every PR, not be skipped: {condition!r}"
     assert not {"paths", "paths-ignore", "branches", "branches-ignore"} & set(pr_trigger), \
         f"{name}'s workflow must not filter PR paths or branches"
+    # Omitted types exclude edited, so a retarget would never report the gate.
+    types = pr_trigger.get("types", [])
+    types = [types] if isinstance(types, str) else types
+    assert {"opened", "synchronize", "reopened", "edited"} <= set(types), f"{name} must run on PR retargets and updates"
 
 # The shared preservation helpers accept the runtime title's trailing merge and mode.
 assess = (root / ".github/actions/preserve-required-gate/assess-required-gate.sh").read_text()

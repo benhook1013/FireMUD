@@ -337,7 +337,9 @@ assert "if" not in build_runtime_step
 # Gate publication on the native smoke outcome, never its continued conclusion.
 artifact_gate = (
     "${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' "
-    "|| steps.runtime-smoke.outcome == 'success') }}"
+    "|| steps.runtime-smoke.outcome == 'success') "
+    # A recomputed retarget merge cannot be selected by the publisher.
+    "&& (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}"
 )
 assert export_step["if"] == artifact_gate
 assert upload_step["if"] == artifact_gate
@@ -6844,6 +6846,10 @@ if grep -Fxq 'action=deploy' "$TEMP_DIR/deploy-target-path-other-pr.output"; the
   echo "a refs/pull path for another PR must not deploy" >&2
   exit 1
 fi
+# Without an association, the source run's own head must be the expected head.
+FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"dddddddddddddddddddddddddddddddddddddddd","path":".github/workflows/preview.yml@refs/pull/900/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+FAKE_FIXTURE_WORKFLOW_RUN_HEAD_SHA="$distinct_source_sha" \
+  run_deploy_target_fixture path-other-head 0 'Ignoring artifact not bound to the source run pull request and head.'
 
 FAKE_FIXTURE_ARTIFACTS_JSON='[{"artifacts":[]}]' \
   run_deploy_target_fixture missing-canonical 0 \

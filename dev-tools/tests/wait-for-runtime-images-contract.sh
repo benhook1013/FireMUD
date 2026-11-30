@@ -20,7 +20,10 @@ case "$url" in
   */manifests/*)
     service="${url#https://ghcr.io/v2/benhook1013/}"
     service="${service%%/*}"
-    if [[ -n "${FAKE_PRESENT_SERVICES:-}" ]]; then
+    if [[ -n "${FAKE_LATE_SERVICE:-}" && "$service" == "$FAKE_LATE_SERVICE" && ! -e "$FAKE_LATE_MARKER" ]]; then
+      : >"$FAKE_LATE_MARKER"
+      printf 404
+    elif [[ -n "${FAKE_PRESENT_SERVICES:-}" ]]; then
       if [[ " $FAKE_PRESENT_SERVICES " == *" $service "* ]]; then printf 200; else printf 404; fi
     else
       printf '%s' "${FAKE_MANIFEST_STATUS:?}"
@@ -64,6 +67,15 @@ FAKE_PRESENT_SERVICES="$all_services" run_wait || fail "a complete PR set must p
 for absent in world-management-service backup-verifier; do
   if FAKE_PRESENT_SERVICES="${all_services/$absent/}" run_wait; then fail "a set missing $absent must not pass"; fi
 done
+
+# A missing image is looked up again on a later poll until it appears.
+if ! FAKE_MANIFEST_STATUS=200 FAKE_LATE_SERVICE=world-management-service FAKE_LATE_MARKER="$work/late" \
+  PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD GHCR_USERNAME=u GHCR_TOKEN=t \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 timeout 20 \
+  bash "$WAIT" "$merge" "$base" "$head" >"$work/out" 2>&1; then
+  fail "a set completed on a later poll must pass"
+fi
+[[ -e "$work/late" ]] || fail "the late image was never looked up"
 
 # Mutable aliases such as develop are refused before any registry request.
 : >"$work/curl-calls"

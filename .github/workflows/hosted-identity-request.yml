@@ -196,7 +196,7 @@ jobs:
                 [[ -z "$source_path_pr" || "$source_path_pr" == "$PR_NUMBER" ]] ||
                   emit_no_action "Ignoring artifact not bound to the source path pull request."
                 jq -e --argjson pr "$PR_NUMBER" --arg head "$EXPECTED_HEAD_SHA" --arg qualified "$source_path_pr" '
-                  if (.pull_requests | length) == 0 then $qualified == ($pr | tostring)
+                  if (.pull_requests | length) == 0 then $qualified == ($pr | tostring) and .head_sha == $head
                   else ([.pull_requests[] | select(.number == $pr and .head.sha == $head)] | length) == 1
                   end
                 ' <<<"$workflow_run_json" >/dev/null ||

@@ -643,6 +643,8 @@ CANDIDATE_VERIFIER
   }
   grep -Fxq "$(printf '%s\t%s' '.trusted-runtime-workflow/dev-tools/verify-smoke-images.sh' "$source_root")" "$entrypoint_log"
   [[ -s "$TEST_OWNERSHIP_DIR/$retained_run_id.up" && -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
+  # The verifier stages .env files for Compose and removes them on exit; this
+  # checks only that none is left behind.
   [[ ! -e "$source_root/.env" && ! -e "$source_root/docker/.env" ]]
   (
     cd "$source_root"

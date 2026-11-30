@@ -638,6 +638,9 @@ for job_name in ("pr-local-smoke", "pr-controller-smoke"):
             "format('run-{0}-attempt-{1}', github.run_id, github.run_attempt)" not in job_concurrency["group"] or \
             job_concurrency["cancel-in-progress"] != "${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}":
         raise SystemExit(f"{job_name} must cancel the PR's older build, never a typed refresh or the current head from a re-run")
+    # A delayed run of a superseded head never enters the per-PR group.
+    if "needs.image-meta.outputs.head_current == 'true'" not in runtime_jobs[job_name]["if"]:
+        raise SystemExit(f"{job_name} must skip a superseded PR head before joining the cancellation group")
 dispatch_fields = ("pr_number", "base_sha", "head_sha", "merge_sha")
 for field in dispatch_fields:
     if f"github.event.client_payload.{field} != ''" not in concurrency_group:

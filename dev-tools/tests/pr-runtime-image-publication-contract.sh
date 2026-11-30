@@ -183,12 +183,15 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
   let reads = 0, clock = 0;
   const output = {};
   const github = { paginate: async (method, request) => {
-    if (method !== "artifacts") return jobs ?? [];
+    assert.equal(request.run_id, 4242, "lookups must use the admitted source run");
+    if (method === "jobs") return jobs ?? [];
+    assert.equal(method, "artifacts");
     assert.equal(request.name, archive.name);
     if (artifactError) throw Error("artifact lookup unavailable");
     return artifacts;
   }, rest: { actions: {
     listWorkflowRunArtifacts: "artifacts",
+    listJobsForWorkflowRun: "jobs",
     getWorkflow: async () => ({data: workflow}),
     getWorkflowRun: async request => { assert.equal(request.run_id, 4242); reads++; if (error) throw Error("API unavailable"); return {data: runs[Math.min(reads - 1, runs.length - 1)]}; },
   } } };

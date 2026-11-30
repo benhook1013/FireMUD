@@ -18,16 +18,16 @@ function fixture({ run = {}, pull = {}, baseSha = sha("b"), parents, eligible = 
     base: { ref: "develop", repo: { full_name: full } },
     ...pull,
   };
-  const calls = { dispatches: [], pullsGet: [], pullsList: [] };
+  const calls = { dispatches: [], pullsGet: [], pullsList: [], refs: [], commits: [] };
   const github = {
     rest: {
       pulls: {
         get: async ({ pull_number }) => { calls.pullsGet.push(pull_number); return { data: { ...livePull, number: pull_number } }; },
         list: async (args) => { calls.pullsList.push(args.head); return { data: [{ number: 7 }] }; },
       },
-      git: { getRef: async () => ({ data: { object: { sha: baseSha } } }) },
+      git: { getRef: async ({ ref }) => { calls.refs.push(ref); return { data: { object: { sha: baseSha } } }; } },
       repos: {
-        getCommit: async () => ({ data: { sha: sha("d"), parents: (parents ?? [baseSha, sha("c")]).map((s) => ({ sha: s })) } }),
+        getCommit: async ({ ref }) => calls.commits.push(ref) && ({ data: { sha: sha("d"), parents: (parents ?? [baseSha, sha("c")]).map((s) => ({ sha: s })) } }),
         createDispatchEvent: async (args) => { calls.dispatches.push(args); },
       },
     },
@@ -56,6 +56,7 @@ test("dispatches the live tuple when the base moved since the event", async () =
   assert.deepEqual(f.calls.dispatches[0].client_payload, {
     pr_number: "7", base_ref: "develop", base_sha: sha("b"), head_sha: sha("c"), merge_sha: sha("d"),
   });
+  assert.deepEqual([f.calls.refs, f.calls.commits], [["heads/develop"], [sha("d")]], "reads the live base ref and test merge");
 });
 
 test("skips when the native build already covers the live main/develop base", async () => {

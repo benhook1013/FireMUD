@@ -1774,6 +1774,19 @@ grep -Fqx -- '-n firemud-system get hostedenvironmentidentity pr-101 --ignore-no
 grep -Fqx -- '-n firemud-system delete hostedenvironmentidentity pr-101 --ignore-not-found --wait=true --timeout=37s' \
   "$FAKE_IDENTITY_LOG"
 
+# Standalone mode with a retained requester credential still prunes the runtime
+# and retires the identity kept from hosted-controller mode.
+reset_case
+export FAKE_NAMESPACE_ROWS='pr-101\t101\n'
+export FAKE_PRUNE_METADATA="open\tfeature/stack\thuman\t${adversarial_labels_base64}\n"
+export HOSTED_IDENTITY_MODE=standalone
+export FAKE_RUNTIME_NAMESPACE_PRESENT=false
+export FAKE_RECORD_RUNTIME_CHECK=true
+export PREVIEW_DELETE_TIMEOUT=37
+bash "$PRUNER" --apply --retire-terminal-identities
+test "$(<"$FAKE_OPERATION_SEQUENCE")" = $'runtime-delete\nruntime-check\nidentity-request\nidentity-wait\nidentity-delete'
+grep -qx 'pr-101 Retired' "$FAKE_IDENTITY_REQUEST_LOG"
+
 # The terminal janitor also rediscovers stranded identity requests after their
 # runtime namespace is already gone. Every recoverable phase is revalidated
 # against current PR eligibility and then uses the same exact-absence retirement path.
