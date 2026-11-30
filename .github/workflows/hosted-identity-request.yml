@@ -495,6 +495,8 @@ jobs:
         if: ${{ needs.validate-target.outputs.image_tag != needs.validate-target.outputs.base_sha }}
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIEW_GHCR_USERNAME: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_USERNAME }}
+          PREVIEW_GHCR_TOKEN: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_TOKEN }}
         run: |
           bash ./dev-tools/hosted/shared/wait-for-runtime-images.sh \
             "${{ needs.validate-target.outputs.merge_sha }}" \

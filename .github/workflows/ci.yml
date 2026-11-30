@@ -628,6 +628,8 @@ jobs:
           time bash ./dev-tools/tests/preview-image-tag-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-merge-image-tag-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-merge-image-tag-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/wait-for-runtime-images-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/wait-for-runtime-images-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/overlay-preflight-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/overlay-preflight-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/validate-external-credentials-contract.sh: real=%3R user=%3U sys=%3S'
