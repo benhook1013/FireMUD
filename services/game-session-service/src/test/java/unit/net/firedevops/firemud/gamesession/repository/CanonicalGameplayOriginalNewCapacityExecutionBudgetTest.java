@@ -593,8 +593,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn("gamesession_coord_app");
     when(commands.scriptLoad(any(byte[].class))).thenReturn(scriptLoad);
     var descriptor =
-        catalog.require(
-            CanonicalGameplayRegionLeaseRedisScriptContribution.TIMELINE_INITIALIZE_ID);
+        catalog.require(CanonicalGameplayRegionLeaseRedisScriptContribution.TIMELINE_INITIALIZE_ID);
     byte[] script;
     try (var scriptResource =
         CanonicalGameplayRegionLeaseRedisOwner.class
@@ -720,8 +719,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn("gamesession_coord_app");
     when(commands.scriptLoad(any(byte[].class))).thenReturn(scriptLoad);
     var descriptor =
-        catalog.require(
-            CanonicalGameplayRegionLeaseRedisScriptContribution.TIMELINE_INITIALIZE_ID);
+        catalog.require(CanonicalGameplayRegionLeaseRedisScriptContribution.TIMELINE_INITIALIZE_ID);
     byte[] script;
     try (var scriptResource =
         CanonicalGameplayRegionLeaseRedisOwner.class
