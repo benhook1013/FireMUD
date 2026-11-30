@@ -4094,7 +4094,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .read(Mockito.any(ReadPreseededActorRuntimeReferenceRequest.class));
     return new ControlledSecondBinding(
         new CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding(
-            secondRequest, currentTarget, entityReferenceClient),
+            secondRequest, currentTarget, secondWorldRegionResolver, entityReferenceClient),
         secondWorldRegionResolver);
   }
 
