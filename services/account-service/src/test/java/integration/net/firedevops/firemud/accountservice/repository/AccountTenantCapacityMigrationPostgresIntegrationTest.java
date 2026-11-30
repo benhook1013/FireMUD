@@ -275,7 +275,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
           dsl.fetchSingle(
                   "SELECT *, xmin::text AS row_version FROM account_capacity_origin_refusal_budget")
               .intoMap();
-      // The repository generates a new candidate decision ID on an exact retry.
+      // SQL arbitration: a different candidate decision ID for the same original is skipped
+      // and must not charge the budget.
       Object[] retry = original.clone();
       retry[retry.length - 1] = UUID.randomUUID();
       assertThat(dsl.execute(insert, retry)).isZero();
@@ -884,16 +885,17 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
             current.requestId(),
             AccountTenantCreatorBootstrapIntegrationFixture.completion(current));
       });
-      Instant retainedExpiry =
-          dsl.fetchSingle("SELECT clock_timestamp() AS observed")
-              .get("observed", java.time.OffsetDateTime.class)
-              .toInstant()
-              .plusSeconds(8);
+      // Sample inside the baseline transaction so a pause before it cannot expire the baseline.
       var retained =
-          acceptedAttempt(
-              retainedExpiry.minusSeconds(60), retainedExpiry, retainedExpiry.minusSeconds(1));
-      transaction.executeWithoutResult(
-          status -> insertAcceptedCapacityAttempt(dsl, tenantId, retained, 0, 1));
+          Objects.requireNonNull(
+              transaction.execute(status -> {
+                Instant expiry = databaseNow(dsl).plusSeconds(15);
+                var attempt =
+                    acceptedAttempt(expiry.minusSeconds(60), expiry, expiry.minusSeconds(1));
+                insertAcceptedCapacityAttempt(dsl, tenantId, attempt, 0, 1);
+                return attempt;
+              }));
+      Instant retainedExpiry = retained.evaluationExpiresAt();
       var oldReservations = reservationRows(dsl, tenantId);
       var oldOrigins = originRows(dsl, tenantId);
       var oldUsage = usageRows(dsl, tenantId);
@@ -925,7 +927,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
               java.sql.SQLException.class,
               failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"))
           .hasMessageContaining(
-              "Retained capacity evaluation expired before deferred reservation validation");
+              "Retained capacity evaluation is outside its lifetime at deferred reservation validation");
       assertThat(provisional).isTrue();
       assertThat(originRows(dsl, tenantId)).isEqualTo(oldOrigins);
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
@@ -952,6 +954,13 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(originRows(dsl, tenantId)).hasSize(2);
       assertTenantCapacityInventoryMatches(dsl, tenantId);
 
+      // Recovery of the retained attempt is exercised after an explicit, bounded database wait.
+      transaction.executeWithoutResult(status -> {
+        dsl.execute("SET LOCAL statement_timeout = '30s'");
+        dsl.execute(
+            "SELECT pg_sleep_until(?::timestamptz)",
+            AccountTenantCapacityRepository.at(retainedExpiry));
+      });
       assertThat(
               dsl.fetchSingle(
                       "SELECT clock_timestamp() > ?::timestamptz AS expired",

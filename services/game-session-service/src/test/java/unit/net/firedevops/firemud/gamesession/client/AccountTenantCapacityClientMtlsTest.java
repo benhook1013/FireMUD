@@ -101,6 +101,7 @@ class AccountTenantCapacityClientMtlsTest {
         "dns:///account.internal%2Fextra:7443",
         "dns:///account.internal:7443?alternate=1",
         "dns://resolver.internal/account.internal:7443",
+        "account.internal:7443/path://ignored",
         "account.internal:0",
         "account.internal:65536"
       })
@@ -507,7 +508,19 @@ class AccountTenantCapacityClientMtlsTest {
     BILLING_REFUSAL
   }
 
+  @Test
+  void recoveryReadIgnoresTheExpiredAdmissionCallContext() throws Exception {
+    assertOriginalDenialRecovery(
+        Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.RECOVERED, true, true);
+  }
+
   private void assertOriginalDenialRecovery(Failure code, DenialReadback readback, boolean timeOut)
+      throws Exception {
+    assertOriginalDenialRecovery(code, readback, timeOut, false);
+  }
+
+  private void assertOriginalDenialRecovery(
+      Failure code, DenialReadback readback, boolean timeOut, boolean expiredCaller)
       throws Exception {
     var clock = mock(Clock.class);
     var now = new AtomicReference<>(CapacityAdmissionTestFixture.NOW);
@@ -611,7 +624,20 @@ class AccountTenantCapacityClientMtlsTest {
       long readDeadline = now.get().plusSeconds(5).toEpochMilli();
       try (var restarted = client(server, tls, new GrpcChannelFactory(), clock)) {
         restarted.init();
-        if (readback == DenialReadback.RECOVERED) {
+        if (readback == DenialReadback.RECOVERED && expiredCaller) {
+          // The admission call that timed out has an expired Context; recovery must still read.
+          var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+          try (var expired =
+              io.grpc.Context.current().withDeadlineAfter(0, TimeUnit.NANOSECONDS, scheduler)) {
+            assertThat(expired.isCancelled()).isTrue();
+            assertThat(
+                    expired.call(
+                        () -> restarted.readRetainedAdmissionDenial(request, readDeadline)))
+                .isEqualTo(new Refusal(code, denialId));
+          } finally {
+            scheduler.shutdownNow();
+          }
+        } else if (readback == DenialReadback.RECOVERED) {
           assertThat(restarted.readRetainedAdmissionDenial(request, readDeadline))
               .isEqualTo(new Refusal(code, denialId));
         } else if (readback == DenialReadback.UNAVAILABLE) {
