@@ -630,8 +630,12 @@ class AccountTenantCapacityClientMtlsTest {
                   StatusRuntimeException.class,
                   failure -> {
                     assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNKNOWN);
+                    // A valid commitment is a proven outcome, just not a denial.
                     assertThat(failure.getStatus().getDescription())
-                        .isEqualTo("Account retained admission outcome was not proven");
+                        .isEqualTo(
+                            readback == DenialReadback.COMMITMENT
+                                ? "Account retained admission denial was not proven"
+                                : "Account retained admission outcome was not proven");
                   });
         }
       }
