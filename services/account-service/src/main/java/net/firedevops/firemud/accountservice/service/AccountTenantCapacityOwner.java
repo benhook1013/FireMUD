@@ -468,16 +468,13 @@ public final class AccountTenantCapacityOwner {
     if (caller.isCancelled() || retryDeadline.isExpired()) throw unavailable();
     for (int attempt = 1; ; attempt++) {
       try {
-        // Each attempt's database waits share the one retry budget. Spring times statements
-        // in whole seconds, so an attempt starts only when a whole second still fits.
-        long remainingMillis = retryDeadline.timeRemaining(TimeUnit.MILLISECONDS);
-        if (remainingMillis < 1000) throw unavailable();
+        // Each attempt's database waits share the one retry budget.
         return inTransaction(
             () -> {
               if (caller.isCancelled() || retryDeadline.isExpired()) throw unavailable();
               return action.get();
             },
-            (int) (remainingMillis / 1000));
+            retryDeadline);
       } catch (RuntimeException failure) {
         if (hasSqlState(failure, DEFERRED_EVALUATION_EXPIRED_SQLSTATE))
           throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
@@ -493,7 +490,7 @@ public final class AccountTenantCapacityOwner {
   private static boolean waitForFreshSnapshot(Context caller, Deadline deadline, int attempt) {
     long minimumDelay = INITIAL_RETRY_DELAY_MILLIS << (attempt - 1);
     long delay = ThreadLocalRandom.current().nextLong(minimumDelay, 2 * minimumDelay);
-    if (caller.isCancelled() || deadline.timeRemaining(TimeUnit.MILLISECONDS) - delay < 1000) {
+    if (caller.isCancelled() || deadline.timeRemaining(TimeUnit.MILLISECONDS) <= delay) {
       return false;
     }
     try {
@@ -522,16 +519,21 @@ public final class AccountTenantCapacityOwner {
   }
 
   <T> T inTransaction(Supplier<T> action) {
-    return inTransaction(action, TRANSACTION_TIMEOUT_SECONDS);
+    return inTransaction(action, Deadline.after(TRANSACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS));
   }
 
-  private <T> T inTransaction(Supplier<T> action, int timeoutSeconds) {
+  private <T> T inTransaction(Supplier<T> action, Deadline budget) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
+    long remainingMillis = budget.timeRemaining(TimeUnit.MILLISECONDS);
+    if (remainingMillis <= 0) throw unavailable();
     var attempt =
         new TransactionTemplate(
             Objects.requireNonNull(transaction.getTransactionManager()), transaction);
-    attempt.setTimeout(Math.min(timeoutSeconds, TRANSACTION_TIMEOUT_SECONDS));
+    // Spring times statements only in whole seconds, so it is a backstop; PostgreSQL bounds
+    // each statement by the remaining milliseconds.
+    attempt.setTimeout(
+        (int) Math.min(TRANSACTION_TIMEOUT_SECONDS, Math.ceilDiv(remainingMillis, 1000)));
     return Objects.requireNonNull(
         attempt.execute(status -> {
           AccountTenantCapacityRepository.transaction();
@@ -540,6 +542,9 @@ public final class AccountTenantCapacityOwner {
                 || connection.isReadOnly()
                 || connection.getTransactionIsolation() != Connection.TRANSACTION_SERIALIZABLE)
               throw unavailable();
+            try (var statement = connection.createStatement()) {
+              statement.execute("SET LOCAL statement_timeout = " + remainingMillis);
+            }
           });
           return action.get();
         }));
