@@ -752,6 +752,14 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                     round,
                     id))
             .isEqualTo(1);
+        // The first receipt follows a recorded dispatch; keep one the test already recorded.
+        transaction.execute(
+            "UPDATE game_session_region_owner_transfer_item"
+                + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
+                + " WHERE transfer_id=? AND fence_dispatch_id IS NULL",
+            UUID.randomUUID(),
+            digest,
+            id);
         assertThat(
                 transaction.execute(
                     "UPDATE game_session_region_owner_transfer_item"
