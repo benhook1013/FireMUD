@@ -1479,7 +1479,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             clock,
             Long.MAX_VALUE,
             budget -> {
-              assertThat(budget.absoluteDeadlineMillis()).isEqualTo(fixedWallMillis + capMillis);
+              // The 200 ms stall before the wall sample shortens the exported Redis cutoff.
+              assertThat(budget.absoluteDeadlineMillis())
+                  .isBetween(fixedWallMillis + 1, fixedWallMillis + capMillis - 200);
               return budget.operationDeadline();
             });
 

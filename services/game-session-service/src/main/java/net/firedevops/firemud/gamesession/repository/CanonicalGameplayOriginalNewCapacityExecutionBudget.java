@@ -113,12 +113,12 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       ThreadFactory cancellationThreads,
       boolean background,
       Deadline enclosingDeadline,
-      long startedMillis,
       Deadline entryDeadline) {
     this.background = background;
     this.clock = clock;
     this.cancellationThreads = Objects.requireNonNull(cancellationThreads);
     caller = Context.current();
+    long startedMillis = clock.millis();
     long nanos = TimeUnit.MILLISECONDS.toNanos(MAX_OPERATION_MILLIS);
     if (caller.getDeadline() != null)
       nanos = Math.min(nanos, caller.getDeadline().timeRemaining(TimeUnit.NANOSECONDS));
@@ -136,11 +136,17 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       nanos = Math.min(nanos, explicitNanos);
       local = local.minimum(Deadline.after(explicitNanos, TimeUnit.NANOSECONDS));
     }
-    if (nanos <= 0 || caller.isCancelled()) throw unavailable();
+    // Bound the exported Redis cutoff by what remains of the entry budget after the wall sample,
+    // so a stall before the sample cannot push it past the local cap. Round to the nearest
+    // millisecond so an unstalled operation still exports the full five seconds.
+    long entryMillis = (entryDeadline.timeRemaining(TimeUnit.NANOSECONDS) + 500_000L) / 1_000_000L;
+    if (nanos <= 0 || entryMillis <= 0 || caller.isCancelled()) throw unavailable();
     try {
       absoluteDeadlineMillis =
           Math.min(
-              explicitDeadline, Math.addExact(startedMillis, TimeUnit.NANOSECONDS.toMillis(nanos)));
+              explicitDeadline,
+              Math.addExact(
+                  startedMillis, Math.min(TimeUnit.NANOSECONDS.toMillis(nanos), entryMillis)));
     } catch (ArithmeticException invalid) {
       throw unavailable();
     }
@@ -318,8 +324,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Runnable onPhysicalRelease,
       Deadline enclosingDeadline,
       Runnable onLogicalFinish) {
-    // Sample wall time first so a stall before the entry deadline only shortens the Redis cutoff.
-    long startedMillis = clock.millis();
     Deadline entryDeadline = Deadline.after(MAX_OPERATION_MILLIS, TimeUnit.MILLISECONDS);
     final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
     try {
@@ -330,7 +334,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
               cancellationThreads,
               background,
               enclosingDeadline,
-              startedMillis,
               entryDeadline);
       budget.check();
       // Background reads and transfer work share the same four-operation ceiling, but cannot

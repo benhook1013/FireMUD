@@ -1496,22 +1496,29 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation");
       // Let PostgreSQL render the expected predicate on the same column types, so casts are
       // normalized identically while predicate grouping stays significant.
-      f.dsl.execute(
-          "CREATE TEMP TABLE expected_receipt_binding (fence_dispatch_id UUID,"
-              + " fence_readback BYTEA, incarnation_digest VARCHAR(71),"
-              + " fence_dispatch_incarnation VARCHAR(71), CONSTRAINT expected_receipt_binding CHECK ("
-              + "fence_dispatch_id IS NULL OR ("
-              + "fence_dispatch_id <> '00000000-0000-0000-0000-000000000000'::uuid"
-              + " AND (fence_readback IS NULL OR (incarnation_digest IS NOT NULL"
-              + " AND fence_dispatch_incarnation IS NOT NULL"
-              + " AND incarnation_digest = fence_dispatch_incarnation)))))");
       String expectedReceiptBinding =
-          f.dsl
-              .fetchSingle(
-                  "SELECT pg_get_constraintdef(oid,true) FROM pg_constraint"
-                      + " WHERE conname='expected_receipt_binding'")
-              .get(0, String.class);
-      f.dsl.execute("DROP TABLE expected_receipt_binding");
+          f.dsl.connectionResult(connection -> {
+            var session = org.jooq.impl.DSL.using(connection, org.jooq.SQLDialect.POSTGRES);
+            session.execute(
+                "CREATE TEMP TABLE expected_receipt_binding (fence_dispatch_id UUID,"
+                    + " fence_readback BYTEA, incarnation_digest VARCHAR(71),"
+                    + " fence_dispatch_incarnation VARCHAR(71),"
+                    + " CONSTRAINT expected_receipt_binding CHECK ("
+                    + "fence_dispatch_id IS NULL OR ("
+                    + "fence_dispatch_id <> '00000000-0000-0000-0000-000000000000'::uuid"
+                    + " AND (fence_readback IS NULL OR (incarnation_digest IS NOT NULL"
+                    + " AND fence_dispatch_incarnation IS NOT NULL"
+                    + " AND incarnation_digest = fence_dispatch_incarnation)))))");
+            try {
+              return session
+                  .fetchSingle(
+                      "SELECT pg_get_constraintdef(oid,true) FROM pg_constraint"
+                          + " WHERE conname='expected_receipt_binding'")
+                  .get(0, String.class);
+            } finally {
+              session.execute("DROP TABLE expected_receipt_binding");
+            }
+          });
       assertThat(receiptBinding).isEqualTo(expectedReceiptBinding + ":true");
       assertThat(constraints)
           .hasEntrySatisfying(
