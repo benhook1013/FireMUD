@@ -654,7 +654,8 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                     .get(0, java.time.OffsetDateTime.class))
             .max(java.util.Comparator.naturalOrder())
             .orElseThrow();
-    var waiter = fixtures.getFirst().context.dsl;
+    var waiterContext = fixtures.getFirst().context;
+    var waiter = waiterContext.dsl;
     assertThat(
             waiter
                 .fetchSingle(
@@ -662,7 +663,11 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                     latestDeadline)
                 .get(0, Boolean.class))
         .isTrue();
-    waiter.execute("SELECT pg_sleep_until(?::timestamptz)", latestDeadline);
+    // The timeout and the sleep share one transaction, so a database clock step cannot stall it.
+    waiterContext.tx(() -> {
+      waiter.execute("SET LOCAL statement_timeout = '100s'");
+      return waiter.execute("SELECT pg_sleep_until(?::timestamptz)", latestDeadline);
+    });
     for (int index = 0; index < outcomes.size(); index++) {
       String outcome = outcomes.get(index);
       boolean positive = outcome.equals("positive");
@@ -759,8 +764,17 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
       assertThat(usage.get("used_units", Long.class)).isEqualTo(positive ? 17 : 0);
       var retained =
           f.context.dsl.fetchSingle(
-              "SELECT outcome, canonical_readback FROM account_tenant_capacity_recovery_evidence");
-      if (positive) continue;
+              "SELECT admission_attempt_id, outcome, canonical_readback, readback_digest"
+                  + " FROM account_tenant_capacity_recovery_evidence");
+      if (positive) {
+        // The late positive keeps its owner proof bound to the original attempt.
+        assertThat(retained.get("admission_attempt_id", UUID.class))
+            .isEqualTo(f.request.admissionAttemptId());
+        assertThat(retained.get("outcome", String.class)).isEqualTo("COMMITTED");
+        assertThat(retained.get("canonical_readback", byte[].class)).isNotEmpty();
+        assertThat(retained.get("readback_digest", String.class)).isNotNull();
+        continue;
+      }
       assertThat(retained.get("outcome", String.class))
           .isEqualTo("QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION");
       assertThat(retained.get("canonical_readback")).isNull();
