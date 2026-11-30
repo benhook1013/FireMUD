@@ -178,7 +178,8 @@ class AccountTenantCapacityOwnerTest {
     DELEGATION_ALREADY_ELAPSED,
     EXPIRES_DURING_SCOPE_QUALIFICATION,
     EXPIRES_DURING_DELEGATION_READ,
-    EXPIRES_DURING_USAGE_LOCK
+    EXPIRES_DURING_USAGE_LOCK,
+    SCOPE_ELAPSES_BEFORE_DATABASE_EXPIRY
   }
 
   @ParameterizedTest
@@ -294,6 +295,22 @@ class AccountTenantCapacityOwnerTest {
                 expire.run();
                 return Optional.of(exactSources.scope());
               });
+      case SCOPE_ELAPSES_BEFORE_DATABASE_EXPIRY -> {
+        // The exact scope shares the evaluation cutoff and has elapsed on the Account clock;
+        // PostgreSQL confirms the evaluation expiry later, at the decision point.
+        var cutoff = f.request.evidence().expiresAt();
+        assertThat(sourceTokenExpiry(f.request)).isAfter(cutoff);
+        when(exactSources.scope().connectScopeExpiresAt()).thenReturn(cutoff.toString());
+        when(f.clock.instant()).thenReturn(cutoff);
+        doAnswer(
+                ignored -> {
+                  f.databaseExpired = true;
+                  return usage;
+                })
+            .when(f.dsl)
+            .fetchOne(
+                startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+      }
       case EXPIRES_DURING_USAGE_LOCK ->
           doAnswer(
                   ignored -> {
@@ -360,6 +377,30 @@ class AccountTenantCapacityOwnerTest {
     verify(f.dsl, times(2)).fetchOne(eq(originLookupSql), aryEq(originKey));
     verify(f.dsl, times(2)).connection(any(ConnectionRunnable.class));
     verifyNoMoreInteractions(f.dsl);
+  }
+
+  @Test
+  void elapsedScopeWithLiveDatabaseEvaluationIsUnavailableWithoutWrites() throws Exception {
+    var f = new Fixture(false, qualifiedRequest(true));
+    f.existing = false;
+    f.retained = true;
+    var exactSources = qualifySources(f);
+    var cutoff = f.request.evidence().expiresAt();
+    when(exactSources.scope().connectScopeExpiresAt()).thenReturn(cutoff.toString());
+    when(f.clock.instant()).thenReturn(cutoff);
+    Record usage = mock(Record.class);
+    org.mockito.Mockito.doReturn(usage)
+        .when(f.dsl)
+        .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> {
+              assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE);
+              assertThat(failure.durableDenialId()).isNull();
+            });
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
   @Test
