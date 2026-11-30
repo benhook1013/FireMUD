@@ -141,7 +141,8 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @CsvSource({
-    "account.internal:7443, account.internal:7443",
+    "account.internal:7443, dns:///account.internal:7443",
+    "dns:7443, dns:///dns:7443",
     "dns:///account.internal:7443, dns:///account.internal:7443",
     "DNS:///account.internal:7443, dns:///account.internal:7443",
     "dns:/account.internal:7443, dns:///account.internal:7443",
@@ -870,9 +871,9 @@ class AccountTenantCapacityClientMtlsTest {
       var measuredSecondInvocationEntered = new CountDownLatch(1);
       var tls = pki.clientProperties(directory, pki.identity("client"));
       var factory = new BlockingReloadChannelFactory();
+      var observedNanos = new AtomicLong();
       var server =
-          server(
-              "account", calls, false, new AtomicLong(), respond, measuredSecondInvocationEntered);
+          server("account", calls, false, observedNanos, respond, measuredSecondInvocationEntered);
       try (AutoCloseable stopServer = () -> stop(server)) {
         var client = client(server, tls, factory);
         var executor = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
@@ -909,6 +910,8 @@ class AccountTenantCapacityClientMtlsTest {
             timedOut.get(4, TimeUnit.SECONDS);
             assertThat(factory.releaseReload.getCount()).isEqualTo(1);
             assertThat(calls).hasValue(2);
+            // The deadline Account observed is the three-second budget, not the five-second cap.
+            assertThat(observedNanos.get()).isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(3));
           } finally {
             factory.releaseReload.countDown();
           }

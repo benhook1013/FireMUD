@@ -213,12 +213,25 @@ class AbstractReloadingBlockingGrpcClientTest {
               var first = submitCall.apply(startFirst);
               var second = submitCall.apply(startSecond);
               assertThat(selected.await(15, TimeUnit.SECONDS)).isTrue();
+              // Bound the lifecycle call: if it waited for the selected calls, the latches would
+              // never be released. A timeout fails here and the finally block releases them.
+              var lifecycle =
+                  Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
+              try {
+                lifecycle
+                    .submit(() -> {
+                      if (close) client.close();
+                      else client.reloadChannel();
+                      return null;
+                    })
+                    .get(10, TimeUnit.SECONDS);
+              } finally {
+                lifecycle.shutdownNow();
+              }
               if (close) {
-                client.close();
                 assertThatThrownBy(client::requirePublishedExplicitStub)
                     .isInstanceOf(IllegalStateException.class);
               } else {
-                client.reloadChannel();
                 assertThat(client.requirePublishedExplicitStub().getChannel())
                     .isSameAs(replacement);
               }
