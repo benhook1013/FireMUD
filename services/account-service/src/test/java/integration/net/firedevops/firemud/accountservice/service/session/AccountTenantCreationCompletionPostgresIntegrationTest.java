@@ -781,7 +781,12 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     var base =
         net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture.worldRequest(
             17L);
-    var now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    // The deferred guard checks PostgreSQL time, so the evaluation starts from a database sample.
+    var now =
+        c.dsl
+            .fetchSingle("SELECT clock_timestamp()")
+            .get(0, java.time.OffsetDateTime.class)
+            .toInstant();
     String json =
         new String(base.evidence().canonicalBytes(), java.nio.charset.StandardCharsets.UTF_8)
             .replace(base.identity().tenantId().toString(), tenant.toString())

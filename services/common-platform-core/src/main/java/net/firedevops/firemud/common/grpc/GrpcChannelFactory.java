@@ -27,7 +27,10 @@ public class GrpcChannelFactory {
     return buildChannel(target, defaultPort, properties, keepAlive, tlsMaterial, true);
   }
 
-  /** Builds a dedicated channel whose mutations require explicit reconciliation before replay. */
+  /**
+   * Builds a dedicated channel whose mutations require explicit reconciliation before replay. It
+   * ignores resolver service config, so only the caller's deadline bounds a call.
+   */
   public ManagedChannel buildChannelWithoutRetries(
       String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
       throws SSLException {
@@ -50,7 +53,7 @@ public class GrpcChannelFactory {
     if (properties.isPlaintext()) {
       ManagedChannelBuilder<?> builder = createPlaintextBuilder(resolved, defaultPort);
       configureKeepAlive(builder, keepAlive);
-      if (!retriesEnabled) builder.disableRetry();
+      if (!retriesEnabled) builder.disableRetry().disableServiceConfigLookUp();
       return builder.build();
     }
 
@@ -80,8 +83,8 @@ public class GrpcChannelFactory {
       builder = builder.sslContext(sslBuilder.build());
     }
     configureKeepAlive(builder, keepAlive);
-    // Resolver-supplied service config must not enable retries or hedging on this channel.
-    if (!retriesEnabled) builder.disableRetry();
+    // Resolver-supplied service config must not add retries, hedging or method timeouts here.
+    if (!retriesEnabled) builder.disableRetry().disableServiceConfigLookUp();
     return builder.build();
   }
 
