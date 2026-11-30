@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-Partially implemented: no forwarded owner mutation family, including moderation policy input, is an executable external route until its action schema, shared `mutationDigest/v1` vectors, and Account authorization-reference issuance and redemption exist. Status and proof: [Platform Operations and Delivery tracker](../../project-management/implementation-tracking/platform-operations-and-delivery.md).
+Partially implemented: no forwarded owner mutation family is an executable external route until its action schema, shared `mutationDigest/v1` vectors, and Account authorization-reference issuance and redemption exist. The separate Logging & Admin moderation policy-input persistence path stays gated until its action schema, shared vectors, Account authorization-reference issuance, and Logging & Admin validation and redemption exist; it needs no owner-side redemption. Status and proof: [Platform Operations and Delivery tracker](../../project-management/implementation-tracking/platform-operations-and-delivery.md).
 
 ## Decision Record
 
