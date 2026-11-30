@@ -100,6 +100,7 @@ class AccountTenantCapacityClientMtlsTest {
         "dns:///account.internal/extra:7443",
         "dns:///account.internal%2Fextra:7443",
         "dns:///account.internal:7443?alternate=1",
+        "dns://resolver.internal/account.internal:7443",
         "account.internal:0",
         "account.internal:65536"
       })
@@ -141,7 +142,6 @@ class AccountTenantCapacityClientMtlsTest {
     "dns:///account.internal:7443, dns:///account.internal:7443",
     "DNS:///account.internal:7443, dns:///account.internal:7443",
     "dns:/account.internal:7443, dns:///account.internal:7443",
-    "dns://resolver.internal/%5B::1%5D:7443, dns://resolver.internal/%5B::1%5D:7443",
     "test:///account, test:///account",
     "[::1]:7443, dns:///%5B::1%5D:7443"
   })

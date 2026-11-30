@@ -16,6 +16,8 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.PingRequest;
@@ -44,28 +46,41 @@ class GrpcChannelFactoryTest {
                 })
             .build()
             .start();
-    var provider = new ShortTimeoutResolverProvider(server.getPort());
-    NameResolverRegistry.getDefaultRegistry().register(provider);
     var properties = new CommonGrpcClientProperties();
     properties.setPlaintext(true);
     var factory = new GrpcChannelFactory();
-    var standard = factory.buildChannel(SCHEME + ":///capacity", 0, properties, false);
-    var dedicated =
-        factory.buildChannelWithoutRetries(SCHEME + ":///capacity", 0, properties, false);
+    var target = SCHEME + ":///capacity";
+    // Each resource is released by the scope opened right after it is acquired.
     try (AutoCloseable stopServer =
-            () -> assertThat(server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)).isTrue();
-        AutoCloseable unregister =
-            () -> NameResolverRegistry.getDefaultRegistry().deregister(provider);
-        AutoCloseable stopStandard = terminate(standard);
-        AutoCloseable stopDedicated = terminate(dedicated)) {
-      // Control: the resolver's 50 ms method timeout applies to an ordinary channel.
-      assertThatThrownBy(() -> ping(standard))
-          .isInstanceOfSatisfying(
-              StatusRuntimeException.class,
-              failure ->
-                  assertThat(failure.getStatus().getCode())
-                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
-      assertThat(ping(dedicated)).isEqualTo(PingResponse.getDefaultInstance());
+        () -> assertThat(server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)).isTrue()) {
+      var provider = new ShortTimeoutResolverProvider(server.getPort());
+      NameResolverRegistry.getDefaultRegistry().register(provider);
+      try (AutoCloseable unregister =
+          () -> NameResolverRegistry.getDefaultRegistry().deregister(provider)) {
+        var standard = factory.buildChannel(target, 0, properties, false);
+        try (AutoCloseable stopStandard = terminate(standard)) {
+          var dedicated = factory.buildChannelWithoutRetries(target, 0, properties, false);
+          var executor = Executors.newSingleThreadExecutor();
+          try (AutoCloseable stopDedicated = terminate(dedicated);
+              AutoCloseable stopExecutor = executor::shutdownNow) {
+            // Control: with no caller deadline, only the resolver's 50 ms method timeout can
+            // end the standard call before the test's own wait.
+            var control =
+                executor.submit(() ->
+                    GameDesignServiceGrpc.newBlockingStub(standard)
+                        .ping(PingRequest.getDefaultInstance()));
+            assertThatThrownBy(() -> control.get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .cause()
+                .isInstanceOfSatisfying(
+                    StatusRuntimeException.class,
+                    failure ->
+                        assertThat(failure.getStatus().getCode())
+                            .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+            assertThat(ping(dedicated)).isEqualTo(PingResponse.getDefaultInstance());
+          }
+        }
+      }
     }
   }
 

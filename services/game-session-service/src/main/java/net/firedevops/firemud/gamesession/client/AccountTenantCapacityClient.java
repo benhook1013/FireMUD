@@ -238,7 +238,9 @@ public final class AccountTenantCapacityClient
       if (resolverTarget) {
         URI resolver = URI.create(target);
         String path = resolver.getPath();
-        if (path == null
+        // The pinned gRPC DNS provider ignores a resolver authority, so refuse one.
+        if (resolver.getRawAuthority() != null
+            || path == null
             || path.length() <= 1
             || path.indexOf('/', 1) >= 0
             || resolver.getRawQuery() != null
