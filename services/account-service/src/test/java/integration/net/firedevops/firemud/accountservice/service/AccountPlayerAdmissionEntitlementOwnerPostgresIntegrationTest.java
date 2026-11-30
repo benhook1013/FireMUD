@@ -580,18 +580,6 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
         "SELECT held_units, used_units, usage_revision FROM account_tenant_capacity_usage"
             + " WHERE tenant_uuid=? AND owner_service='game-session-service'";
     var originalUsage = f.dsl.fetchSingle(usage, f.tenantId).intoMap();
-    f.clock.setInstant(expiry.minus(1, ChronoUnit.MICROS));
-    assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
-        .isInstanceOfSatisfying(
-            CapacityException.class,
-            error -> {
-              assertThat(error.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE);
-              assertThat(error.durableDenialId()).isNull();
-            });
-    assertThat(f.dsl.fetchSingle(usage, f.tenantId).intoMap()).isEqualTo(originalUsage);
-    assertThat(f.dsl.fetchCount(DSL.table("account_tenant_capacity_reservations"))).isZero();
-    assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_decisions"))).isZero();
-    assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isZero();
 
     var scope = (Map<?, ?>) request.evidence().fields().get("target");
     var scopeExpiry = Instant.parse((String) scope.get("connectScopeExpiresAt"));

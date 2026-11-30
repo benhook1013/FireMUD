@@ -639,67 +639,34 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
   }
 
   @Test
-  void firstRecoveryAfterDeadlineFinalizesAnExactPositiveOnce() {
-    var f = capacityPersistenceFixture();
-    Instant late = f.initial.expiresAt().plusSeconds(61);
-    var calls = new java.util.concurrent.atomic.AtomicInteger();
-    var recovery =
-        new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
-            f.owner,
-            f.context.dsl,
-            (request, reservation, deadline) -> {
-              calls.incrementAndGet();
-              assertThat(deadline).isEqualTo(late.plusSeconds(5));
-              return capacityObservation(
-                  request,
-                  reservation,
-                  net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
-                      .Disposition.COMMITTED);
-            },
-            Clock.fixed(late, ZoneOffset.UTC));
-    var result =
-        recovery.reconcile(
-            f.request,
-            net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
-                .NoCommitAction.RELEASE);
-    assertThat(result.state())
-        .isEqualTo(
-            net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State.FINALIZED);
-    assertThat(result.reservationId()).isEqualTo(f.initial.reservationId());
-    assertThat(result.reservationFence()).isEqualTo(f.initial.reservationFence());
-    assertThat(
-            recovery.reconcile(
-                f.request,
-                net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
-                    .NoCommitAction.RELEASE))
-        .isEqualTo(result);
-    assertThat(calls).hasValue(1);
-    var usage =
-        f.context.dsl.fetchSingle(
-            "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'world-management-service'",
-            f.request.identity().tenantId());
-    assertThat(usage.get("held_units", Long.class)).isZero();
-    assertThat(usage.get("used_units", Long.class)).isEqualTo(17);
-    assertThat(f.context.dsl.fetchCount(DSL.table("account_tenant_capacity_recovery_evidence")))
-        .isEqualTo(1);
-  }
-
-  @Test
-  void firstLateNegativeMalformedUnavailableAndOverBudgetReadsQuarantineWithoutReleasing() {
-    var outcomes = List.of("negative", "indeterminate", "malformed", "unavailable", "late");
+  void firstRecoveryAfterStoredDeadlineFinalizesPositiveAndQuarantinesOtherReads() {
+    var outcomes =
+        List.of("positive", "negative", "indeterminate", "malformed", "unavailable", "late");
     var fixtures = outcomes.stream().map(ignored -> capacityPersistenceFixture()).toList();
+    // All fixtures share one PostgreSQL clock: one bounded sleep covers every stored deadline.
+    var latestDeadline =
+        fixtures.stream()
+            .map(f ->
+                f.context
+                    .dsl
+                    .fetchSingle(
+                        "SELECT reconcile_deadline FROM account_tenant_capacity_reservations")
+                    .get(0, java.time.OffsetDateTime.class))
+            .max(java.util.Comparator.naturalOrder())
+            .orElseThrow();
+    var waiter = fixtures.getFirst().context.dsl;
+    assertThat(
+            waiter
+                .fetchSingle(
+                    "SELECT ?::timestamptz - clock_timestamp() < interval '90 seconds'",
+                    latestDeadline)
+                .get(0, Boolean.class))
+        .isTrue();
+    waiter.execute("SELECT pg_sleep_until(?::timestamptz)", latestDeadline);
     for (int index = 0; index < outcomes.size(); index++) {
       String outcome = outcomes.get(index);
+      boolean positive = outcome.equals("positive");
       var f = fixtures.get(index);
-      org.awaitility.Awaitility.await("PostgreSQL reaches the stored reconciliation deadline")
-          .atMost(java.time.Duration.ofSeconds(90))
-          .until(() ->
-              Boolean.TRUE.equals(
-                  f.context
-                      .dsl
-                      .fetchSingle(
-                          "SELECT clock_timestamp() >= reconcile_deadline FROM account_tenant_capacity_reservations")
-                      .get(0, Boolean.class)));
       var observed =
           f.context
               .dsl
@@ -736,15 +703,18 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                   throw new IllegalStateException("Controlled source unavailable");
                 if (outcome.equals("late")) now.set(deadline);
                 var disposition =
-                    outcome.equals("negative")
+                    positive
                         ? net.firedevops.firemud.accountservice.service
-                            .AccountTenantCapacityRecoveryWorker.Disposition
-                            .NOT_EXECUTED_AFTER_AUTHORIZATION
-                        : outcome.equals("indeterminate")
+                            .AccountTenantCapacityRecoveryWorker.Disposition.COMMITTED
+                        : outcome.equals("negative")
                             ? net.firedevops.firemud.accountservice.service
-                                .AccountTenantCapacityRecoveryWorker.Disposition.INDETERMINATE
-                            : net.firedevops.firemud.accountservice.service
-                                .AccountTenantCapacityRecoveryWorker.Disposition.COMMITTED;
+                                .AccountTenantCapacityRecoveryWorker.Disposition
+                                .NOT_EXECUTED_AFTER_AUTHORIZATION
+                            : outcome.equals("indeterminate")
+                                ? net.firedevops.firemud.accountservice.service
+                                    .AccountTenantCapacityRecoveryWorker.Disposition.INDETERMINATE
+                                : net.firedevops.firemud.accountservice.service
+                                    .AccountTenantCapacityRecoveryWorker.Disposition.COMMITTED;
                 var observation = capacityObservation(request, reservation, disposition);
                 if (!outcome.equals("malformed")) return observation;
                 return new net.firedevops.firemud.accountservice.service
@@ -767,8 +737,11 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
       assertThat(result.state())
           .as(outcome)
           .isEqualTo(
-              net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State
-                  .QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION);
+              positive
+                  ? net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State
+                      .FINALIZED
+                  : net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State
+                      .QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION);
       assertThat(result.reservationId()).isEqualTo(f.initial.reservationId());
       assertThat(result.reservationFence()).isEqualTo(f.initial.reservationFence());
       assertThat(
@@ -782,11 +755,12 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
           f.context.dsl.fetchSingle(
               "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'world-management-service'",
               f.request.identity().tenantId());
-      assertThat(usage.get("held_units", Long.class)).isEqualTo(17);
-      assertThat(usage.get("used_units", Long.class)).isZero();
+      assertThat(usage.get("held_units", Long.class)).isEqualTo(positive ? 0 : 17);
+      assertThat(usage.get("used_units", Long.class)).isEqualTo(positive ? 17 : 0);
       var retained =
           f.context.dsl.fetchSingle(
               "SELECT outcome, canonical_readback FROM account_tenant_capacity_recovery_evidence");
+      if (positive) continue;
       assertThat(retained.get("outcome", String.class))
           .isEqualTo("QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION");
       assertThat(retained.get("canonical_readback")).isNull();

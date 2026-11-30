@@ -2,7 +2,6 @@ package net.firedevops.firemud.accountservice.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -138,8 +137,17 @@ class AccountTenantCapacityWorkloadGuardTest {
         };
     guard.interceptCall(call, new Metadata(), next);
     var captured = ArgumentCaptor.forClass(Status.class);
-    verify(call, org.mockito.Mockito.atMostOnce()).close(captured.capture(), any(Metadata.class));
+    var trailers = ArgumentCaptor.forClass(Metadata.class);
+    verify(call, org.mockito.Mockito.atMostOnce()).close(captured.capture(), trailers.capture());
     assertThat(starts.get()).isEqualTo(captured.getAllValues().isEmpty() ? 1 : 0);
+    if (!captured.getAllValues().isEmpty()) {
+      // Denials carry the bounded capacity detail, not bare status.
+      var denied = new StatusRuntimeException(captured.getValue(), trailers.getValue());
+      assertThat(
+              net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec
+                  .validateFailure(denied))
+          .isSameAs(denied);
+    }
     return captured.getAllValues().isEmpty() ? null : captured.getValue();
   }
 

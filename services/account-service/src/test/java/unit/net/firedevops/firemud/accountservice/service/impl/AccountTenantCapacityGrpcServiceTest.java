@@ -108,7 +108,10 @@ class AccountTenantCapacityGrpcServiceTest {
       verify(observer).onError(error.capture());
       Status status = Status.fromThrowable(error.getValue());
       assertThat(status.getCode()).isEqualTo(Status.Code.INTERNAL);
-      assertThat(status.getDescription()).isNull();
+      assertThat(
+              TenantCapacityAdmissionGrpcCodec.validateFailure(
+                  (StatusRuntimeException) error.getValue()))
+          .isSameAs(error.getValue());
       assertThat(status.getCause()).isNull();
       assertThat(error.getValue().getCause()).isNull();
       verify(observer, never()).onNext(any());
@@ -146,7 +149,8 @@ class AccountTenantCapacityGrpcServiceTest {
       assertThat(thrown.getCause()).isNull();
       Status status = ((StatusRuntimeException) thrown).getStatus();
       assertThat(status.getCode()).isEqualTo(Status.Code.INTERNAL);
-      assertThat(status.getDescription()).isNull();
+      assertThat(TenantCapacityAdmissionGrpcCodec.validateFailure((StatusRuntimeException) thrown))
+          .isSameAs(thrown);
       assertThat(status.getCause()).isNull();
       verify(observer, never()).onNext(any());
       verify(observer, never()).onCompleted();
