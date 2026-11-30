@@ -96,35 +96,18 @@ if [[ "$require_cleanup_proof" == true ]] &&
   exit 1
 fi
 delete_uid="${expected_namespace_uid:-$namespace_uid}"
+# A proof deletion also fences the marker read: any later update fails the delete.
 delete_resource_version=""
-
-if [[ -n "$expected_pr_number" ]]; then
-  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  # shellcheck source=dev-tools/hosted/preview/preview-proof-retry-record.shlib disable=SC1091
-  source "$script_dir/../preview/preview-proof-retry-record.shlib"
-  if ! legacy_retry="$(legacy_preview_retry_entry "$namespace_json" "$namespace")"; then
-    echo "unable to read legacy proof-retry evidence for $namespace; refusing deletion" >&2
-    exit 1
-  fi
-  # Fence the read of both a present legacy record and its absence. An
-  # intervening writer can add the first record without changing the UID.
-  if ! delete_resource_version="$(jq -er '.metadata.resourceVersion | select(type == "string" and length > 0)' <<<"$namespace_json")"; then
-    echo "unable to read namespace resource version for $namespace; refusing deletion" >&2
-    exit 1
-  fi
-  if [[ "$legacy_retry" != null ]] && ! preserve_legacy_preview_retry_entry "$legacy_retry" "$namespace"; then
-    echo "unable to retain the proof-retry budget for $namespace; refusing deletion" >&2
-    exit 1
-  fi
+if [[ "$require_cleanup_proof" == true ]] &&
+  ! delete_resource_version="$(jq -er '.metadata.resourceVersion | select(type == "string" and length > 0)' <<<"$namespace_json")"; then
+  echo "hosted namespace ${namespace} has no resourceVersion for proof deletion" >&2
+  exit 1
 fi
 
 delete_options="$(
   jq -cn \
-    --arg uid "$delete_uid" \
-    --arg resource_version "$delete_resource_version" '
-      {apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}
-      | if $resource_version != "" then .preconditions.resourceVersion = $resource_version else . end
-    '
+    --arg uid "$delete_uid" --arg resource_version "$delete_resource_version" \
+    '{apiVersion:"v1",kind:"DeleteOptions",preconditions:({uid:$uid} + (if $resource_version == "" then {} else {resourceVersion:$resource_version} end))}'
 )"
 delete_status=0
 printf '%s\n' "$delete_options" |

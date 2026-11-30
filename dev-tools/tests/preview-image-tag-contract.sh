@@ -204,8 +204,9 @@ for required in (
 ):
     if required not in publish_text:
         raise SystemExit(f"canonical promotion is missing: {required}")
-# The runtime image publication contract checks the full promotion expression
-# against failed and skipped smoke results.
+# The job uses always(), so listing smoke-full in needs does not require success.
+if "needs.smoke-full.result == 'success'" not in str(publish.get("if", "")):
+    raise SystemExit("canonical promotion must require successful full-stack smoke")
 
 docker_text = str(docker)
 if "docker/build-push-action@" in docker_text or "packages: write" in docker_text:
@@ -225,7 +226,7 @@ grep -Fq 'const validFileEntries = changedFiles.every((file) =>' "$ROOT_DIR/.git
   echo "PR runtime smoke detection must validate every changed-file entry" >&2
   exit 1
 }
-grep -Fq '|| !validFileEntries' "$ROOT_DIR/.github/workflows/runtime-images.yml" || {
+grep -Fq 'if (!validFileEntries) {' "$ROOT_DIR/.github/workflows/runtime-images.yml" || {
   echo "malformed changed-file entries must require both PR smoke scopes" >&2
   exit 1
 }
@@ -257,7 +258,7 @@ grep -Fq 'image-meta is missing exact CI/branch guard' "$fixture_dir/negative-ru
 }
 
 # Keep callback coverage wide while retaining the protected writer and proof guards.
-for mutation in filtered-callback failed-callback unprotected-writer tag-only-smoke unrelated-promotion-digests step-promotion-digests; do
+for mutation in filtered-callback failed-callback unprotected-writer tag-only-smoke unrelated-promotion-digests step-promotion-digests smoke-not-required; do
   negative_runtime_workflow="$fixture_dir/$mutation-runtime-images.yml"
   python3 - "$ROOT_DIR/.github/workflows/runtime-images.yml" "$negative_runtime_workflow" "$mutation" <<'PY'
 import sys
@@ -276,6 +277,11 @@ elif mutation == "unprotected-writer":
     job["if"] = job["if"].replace("needs.image-meta.outputs.head_branch == 'main'", "true")
 elif mutation == "tag-only-smoke":
     del workflow["jobs"]["smoke-full"]["with"]["runtime_digests"]
+elif mutation == "smoke-not-required":
+    job = workflow["jobs"]["publish-runtime-images"]
+    mutated = job["if"].replace(" && needs.smoke-full.result == 'success'", "")
+    assert mutated != job["if"], "the smoke-success mutation must change the promotion condition"
+    job["if"] = mutated
 elif mutation == "unrelated-promotion-digests":
     workflow["jobs"]["publish-runtime-images"]["env"]["RUNTIME_DIGESTS"] = (
         "${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}"
@@ -301,6 +307,8 @@ PY
       expected='full-stack smoke must consume the complete pinned runtime digest set' ;;
     unrelated-promotion-digests|step-promotion-digests)
       expected='canonical promotion must consume the same pinned runtime digest set as smoke' ;;
+    smoke-not-required)
+      expected='canonical promotion must require successful full-stack smoke' ;;
   esac
   grep -Fq "$expected" "$fixture_dir/$mutation-output" || {
     echo "runtime publication contract rejected $mutation for an unexpected reason" >&2
@@ -629,6 +637,9 @@ run_resolver 'dev-tools/backups/pg-dump-s3-selection.shlib' "$runtime_image_tag"
 run_resolver 'dev-tools/backups/smoke-backup-verifier-image.sh' "$runtime_image_tag"
 run_resolver 'dev-tools/hosted/shared/check-kubectl-version-skew.sh' "$base_image_tag"
 run_resolver 'services/game-logic-service/src/main/Foo.kt' "$runtime_image_tag"
+# Markdown under services/ is docs-only for the native build too.
+run_resolver 'services/account-service/README.md' "$base_image_tag"
+run_resolver 'services/account-service/src/main/resources/runtime.md' "$runtime_image_tag"
 run_resolver 'gradlew' "$runtime_image_tag"
 run_resolver 'gradlew.bat' "$runtime_image_tag"
 run_resolver 'dev-tools/validation/run-locked-gradle.sh' "$runtime_image_tag"

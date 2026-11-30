@@ -554,8 +554,6 @@ jobs:
           time bash ./dev-tools/tests/testcontainers-disabled-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/pr-retarget-workflow-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/pr-retarget-workflow-contract.sh
-          TIMEFORMAT='bash ./dev-tools/tests/static-analysis-summary-contract.sh: real=%3R user=%3U sys=%3S'
-          time bash ./dev-tools/tests/static-analysis-summary-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/ci-validation-summary-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/ci-validation-summary-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/security-summary-contract.sh: real=%3R user=%3U sys=%3S'
@@ -584,6 +582,12 @@ jobs:
           time bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-runner-isolation-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-runner-isolation-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/privileged-workflow-policy-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/privileged-workflow-policy-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/required-gate-names-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/required-gate-names-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/play-waiver-guard-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/play-waiver-guard-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-ca-recovery-contract.sh: real=%3R user=%3U sys=%3S'
@@ -628,6 +632,8 @@ jobs:
           time bash ./dev-tools/tests/preview-image-tag-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-merge-image-tag-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-merge-image-tag-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/wait-for-runtime-images-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/wait-for-runtime-images-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/overlay-preflight-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/overlay-preflight-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/validate-external-credentials-contract.sh: real=%3R user=%3U sys=%3S'

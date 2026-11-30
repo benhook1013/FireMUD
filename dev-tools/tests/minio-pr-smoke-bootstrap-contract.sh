@@ -93,9 +93,15 @@ require_contains "$trusted_builder" 'run: bash ./dev-tools/minio/build-and-smoke
 require_contains "$trusted_builder" 'if: github.event_name == '\''push'\'''
 require_contains "$trusted_builder" 'uses: actions/upload-artifact@'
 
-runtime_workflow="$(<"$WORKFLOW")"
-require_contains "$runtime_workflow" "      - 'dev-tools/minio/**'"
-require_count "$runtime_workflow" '"dev-tools/minio/"' 2
+# No paths filter: change detection, the PR smoke scope and the refresh
+# selector each name MinIO sources.
+python3 - "$WORKFLOW" <<'PY'
+import sys
+import yaml
+jobs = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["jobs"]
+for job in ("changes", "image-meta", "dispatch-pr-base-refreshes"):
+    assert '"dev-tools/minio/"' in str(jobs[job]), f"{job} must classify dev-tools/minio/ changes"
+PY
 
 overlay="$(<"$OVERLAY")"
 require_contains "$overlay" 'minio:'

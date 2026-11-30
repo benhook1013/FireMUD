@@ -3,7 +3,6 @@
 const { execFileSync } = require("child_process");
 
 const PREVIEW_SUMMARY_MARKER = "<!-- firemud-preview-summary -->";
-const PREPARATION_DIAGNOSTIC_MARKER = "<!-- firemud-preview-preparation-diagnostic -->";
 const LEGACY_SUMMARY_PREFIX = "### Preview Summary";
 const RECLAIMED_MARKER = "<!-- firemud-preview-reclaimed -->";
 const PREVIEW_STATE_POLICIES = new Set([
@@ -27,7 +26,7 @@ function isRetryableLiveFenceError(error) {
 async function readLiveFence(core, description, operation) {
   for (let attempt = 1; attempt <= LIVE_FENCE_MAX_ATTEMPTS; attempt += 1) {
     try {
-      return await operation(attempt);
+      return await operation();
     } catch (error) {
       if (!isRetryableLiveFenceError(error) || attempt === LIVE_FENCE_MAX_ATTEMPTS) {
         throw error;
@@ -54,16 +53,12 @@ function commentTimestamp(comment) {
   return Number.isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed;
 }
 
-function oldestPreviewComment(comments, marker) {
+function oldestPreviewComment(comments) {
   const isBotAuthored = (comment) => comment.user?.login === "github-actions[bot]";
   const isWorkflowComment = (comment) =>
-    isBotAuthored(comment) && (marker === PREPARATION_DIAGNOSTIC_MARKER
-      ? (comment.body ?? "").startsWith(marker)
-      : !(comment.body ?? "").startsWith(PREPARATION_DIAGNOSTIC_MARKER) &&
-        (comment.body ?? "").includes(marker));
+    isBotAuthored(comment) && (comment.body ?? "").includes(PREVIEW_SUMMARY_MARKER);
   const isLegacyWorkflowComment = (comment) =>
-    marker === PREVIEW_SUMMARY_MARKER && isBotAuthored(comment) &&
-    (comment.body ?? "").startsWith(LEGACY_SUMMARY_PREFIX);
+    isBotAuthored(comment) && (comment.body ?? "").startsWith(LEGACY_SUMMARY_PREFIX);
   const previewComments = [];
   const seenCommentIds = new Set();
   for (const comment of comments) {
@@ -101,25 +96,6 @@ async function deleteCommentIfPresent(github, context, comment) {
   }
 }
 
-async function verifyCurrentSourceAttempt(github, context) {
-  const { SOURCE_RUN_ID: sourceRunId, SOURCE_RUN_ATTEMPT: sourceRunAttempt } = process.env;
-  const runId = Number(sourceRunId);
-  const attempt = Number(sourceRunAttempt);
-  if (
-    !Number.isSafeInteger(runId) || runId <= 0 || String(runId) !== sourceRunId ||
-    !Number.isSafeInteger(attempt) || attempt <= 0 || String(attempt) !== sourceRunAttempt
-  ) {
-    return false;
-  }
-  const { data: run } = await github.rest.actions.getWorkflowRun({
-    ...context.repo,
-    run_id: runId,
-  });
-  return run?.id === runId && run.run_attempt === attempt &&
-    run.repository?.full_name === `${context.repo.owner}/${context.repo.repo}` &&
-    run.status === "completed" && run.conclusion === "success";
-}
-
 async function publishPreviewComment({
   github,
   context,
@@ -132,7 +108,6 @@ async function publishPreviewComment({
   failureStage = "unknown",
   staleDescription = "preview result",
   summaryExecutor = execFileSync,
-  requireCurrentSourceAttempt = false,
 }) {
   if (!PREVIEW_STATE_POLICIES.has(statePolicy)) {
     throw new Error(`Unknown preview pull request state policy: ${statePolicy}`);
@@ -272,12 +247,7 @@ async function publishPreviewComment({
   }
 
   const summaryText = summaryExecutor("bash", args, { encoding: "utf8" });
-  const preparationDiagnostic = markerPolicy === "preparation-diagnostic";
-  const marker = preparationDiagnostic ? PREPARATION_DIAGNOSTIC_MARKER : PREVIEW_SUMMARY_MARKER;
-  const diagnosticStage = failureStage === "deploy-runtime" ? "deployment" : "preparation";
-  const bodyLines = preparationDiagnostic
-    ? [marker, `### Preview ${diagnosticStage} failed`, "", "The cluster could not verify the current preview proof.", "", summaryText.trimEnd()]
-    : [marker, LEGACY_SUMMARY_PREFIX, "", summaryText.trimEnd()];
+  const bodyLines = [PREVIEW_SUMMARY_MARKER, LEGACY_SUMMARY_PREFIX, "", summaryText.trimEnd()];
   if (includeDemoCredentials) {
     bodyLines.push(`- Demo login username: ${process.env.DEMO_SMOKE_USERNAME}`);
     bodyLines.push(`- Demo login email: ${process.env.DEMO_SMOKE_EMAIL}`);
@@ -290,42 +260,15 @@ async function publishPreviewComment({
     issue_number: prNumber,
     per_page: 100,
   });
-  const { existing, previewComments } = oldestPreviewComment(comments, marker);
+  const { existing, previewComments } = oldestPreviewComment(comments);
 
-  const verifyCurrentPublicationFence = async () => {
-    const { data: latestPullRequest } = await getCurrentPullRequest();
-    if (await validatePublicationFence(latestPullRequest)) return true;
+  const { data: latestPullRequest } = await getCurrentPullRequest();
+  if (!(await validatePublicationFence(latestPullRequest))) {
     core.info(
       `Skipping superseded ${staleDescription} for PR #${prNumber}: ` +
         `expected ${headSha}, current ${latestPullRequest?.state}/${latestPullRequest?.head?.sha}`
     );
-    return false;
-  };
-  if (!(await verifyCurrentPublicationFence())) return;
-
-  const verifyPublicationSourceAttempt = async () => {
-    let currentAttemptVerified = false;
-    try {
-      currentAttemptVerified = await readLiveFence(core, "source attempt lookup", async attempt => {
-        if (attempt > 1 && !(await verifyCurrentPublicationFence())) return false;
-        return verifyCurrentSourceAttempt(github, context);
-      });
-    } catch {
-      core.info(`Unable to verify the current source attempt for ${staleDescription} on PR #${prNumber}.`);
-      return false;
-    }
-    if (currentAttemptVerified !== true) {
-      core.info(`Skipping ${staleDescription} for PR #${prNumber}: the pinned source attempt is no longer verified.`);
-      return false;
-    }
-    return true;
-  };
-  if (requireCurrentSourceAttempt) {
-    if (!(await verifyPublicationSourceAttempt())) return;
-    if (!(await verifyCurrentPublicationFence())) return;
-    // The run and PR APIs are separate reads. Observe the source again after
-    // checking the comparison, immediately before any comment changes.
-    if (!(await verifyPublicationSourceAttempt())) return;
+    return;
   }
 
   const reclaimedComment = previewComments.find((comment) =>
@@ -359,23 +302,6 @@ async function publishPreviewComment({
       issue_number: prNumber,
       body,
     });
-  }
-
-  if ((mode === "success" || mode === "removed") && !preparationDiagnostic) {
-    // Reuse the canonical comment snapshot so cleanup needs no separate list request.
-    const diagnostics = oldestPreviewComment(comments, PREPARATION_DIAGNOSTIC_MARKER).previewComments;
-    let failedDeletes = 0;
-    for (const diagnostic of diagnostics) {
-      if (String(diagnostic.id) === String(existing?.id)) continue;
-      try {
-        await deleteCommentIfPresent(github, context, diagnostic);
-      } catch {
-        failedDeletes += 1;
-      }
-    }
-    if (failedDeletes > 0) {
-      core.warning(`Could not remove ${failedDeletes} obsolete preview preparation diagnostic comment(s) for PR #${prNumber}.`);
-    }
   }
 
   for (const comment of previewComments) {

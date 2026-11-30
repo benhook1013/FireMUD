@@ -4,14 +4,11 @@ inputs:
   artifact-directory:
     description: Runner-local directory where the preview artifact will be downloaded
     required: true
-  artifact-id:
-    description: Immutable ID of the artifact validated for the source workflow attempt
+  artifact-name:
+    description: Exact source workflow artifact name
     required: true
   source-run-id:
     description: Exact source preview workflow run ID
-    required: true
-  source-run-attempt:
-    description: Exact source preview workflow run attempt
     required: true
   github-token:
     description: Token authorized to download the source workflow artifact
@@ -46,7 +43,7 @@ runs:
     - name: Download exact source render artifact
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
-        artifact-ids: ${{ inputs['artifact-id'] }}
+        name: ${{ inputs['artifact-name'] }}
         path: ${{ inputs['artifact-directory'] }}
         github-token: ${{ inputs['github-token'] }}
         run-id: ${{ inputs['source-run-id'] }}
@@ -62,7 +59,6 @@ runs:
         ARTIFACT_DIRECTORY: ${{ inputs['artifact-directory'] }}
         SOURCE_REPOSITORY: ${{ inputs.repository }}
         SOURCE_RUN_ID: ${{ inputs['source-run-id'] }}
-        SOURCE_RUN_ATTEMPT: ${{ inputs['source-run-attempt'] }}
         PR_NUMBER: ${{ inputs['pr-number'] }}
         BASE_SHA: ${{ inputs['base-sha'] }}
         HEAD_SHA: ${{ inputs['head-sha'] }}
@@ -77,4 +73,4 @@ runs:
           "$ARTIFACT_DIRECTORY/preview-rendered-sanitized.yaml" \
           "$SOURCE_REPOSITORY" "$SOURCE_RUN_ID" "$PR_NUMBER" "$BASE_SHA" \
           "$HEAD_SHA" "$MERGE_SHA" "$IMAGE_TAG" "$PREVIEW_HOSTNAME" \
-          "$CERTIFICATE_IDENTITY_MODE" "$SOURCE_RUN_ATTEMPT"
+          "$CERTIFICATE_IDENTITY_MODE"

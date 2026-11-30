@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Sourced by trusted branch runtime selection, digest pinning, and promotion.
+# Sourced by trusted branch runtime selection, digest pinning, promotion, and
+# the PR merge image publication checks.
 
 services=(
   account-service
@@ -72,6 +73,12 @@ registry_manifest_state() {
         return 1
       fi
       printf -v "$output_name" '%s' missing
+      ;;
+    401)
+      # Drop the rejected bearer so the next call exchanges a fresh one.
+      unset 'registry_tokens[$repository_path]'
+      echo "GHCR rejected the cached pull bearer for $image; refusing to infer absence." >&2
+      return 1
       ;;
     *)
       echo "Authenticated OCI manifest HEAD returned HTTP ${status} for $image; refusing to push." >&2
@@ -210,4 +217,32 @@ preflight_fixed_digest_set() {
     # shellcheck disable=SC2034
     retained_fixed[$service]="$actual"
   done
+}
+
+# Classify the pr-merge-<sha> tags (services plus backup-verifier, which the PR
+# publisher also pushes) as complete, partial or none in one sweep.
+pr_merge_publication_state() {
+  # Locals must not shadow the caller's output variable name.
+  local merge_sha="$1" output_name="$2" image tag_state present=0
+  local -a images=("${services[@]}" backup-verifier) missing=()
+  [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "PR merge SHA must be 40 lowercase hexadecimal characters." >&2
+    return 1
+  }
+  for image in "${images[@]}"; do
+    registry_manifest_state "ghcr.io/benhook1013/${image}:pr-merge-${merge_sha}" tag_state || return
+    if [[ "$tag_state" == existing ]]; then
+      present=$((present + 1))
+    else
+      missing+=("$image")
+    fi
+  done
+  if (( present == ${#images[@]} )); then
+    printf -v "$output_name" '%s' complete
+  elif (( present == 0 )); then
+    printf -v "$output_name" '%s' none
+  else
+    echo "Missing pr-merge-${merge_sha} images: ${missing[*]}" >&2
+    printf -v "$output_name" '%s' partial
+  fi
 }

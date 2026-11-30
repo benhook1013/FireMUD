@@ -523,6 +523,15 @@ assert_rate_limit_delay
 assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
 assert_output_contains "refreshed-compile-classpath"
 
+# The same-task cache summary entry inside the body is not an extra cause.
+new_case compile-classpath-429-task-summary
+write_compile_classpath_429_cause
+sed -i "/^\* What went wrong:/a 1 problem was found storing the configuration cache.\\n- Task \`:account-service:compileJava\` of type \`org.gradle.api.tasks.compile.JavaCompile\`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration'" "$CASE_DIR/cause.log"
+# shellcheck disable=SC2016
+write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-compile-classpath; exit 0'
+run_case account-service 0
+assert_call_count 2
+
 for mutation in auth wrong-module unterminated-configuration compile-started unrelated-guava-artifact; do
   new_case "compile-classpath-429-$mutation"
   write_compile_classpath_429_cause

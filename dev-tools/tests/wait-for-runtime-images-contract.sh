@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Behaviour test: the runtime image wait polls GHCR through the shared registry
+# helper until every tag exists or the timeout passes.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+WAIT="$ROOT_DIR/dev-tools/hosted/shared/wait-for-runtime-images.sh"
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$work/bin"
+
+# FAKE_MANIFEST_STATUS: HTTP status for every manifest HEAD (200, 404 or 401).
+cat >"$work/bin/curl" <<'SH'
+#!/usr/bin/env bash
+url="${*: -1}"
+case "$url" in
+  https://ghcr.io/token) printf '{"token":"fake"}\n' ;;
+  */tags/list*) repo="${url#https://ghcr.io/v2/}"; printf '{"name":"%s","tags":[]}\n' "${repo%/tags/list*}" ;;
+  */manifests/*)
+    service="${url#https://ghcr.io/v2/benhook1013/}"
+    service="${service%%/*}"
+    if [[ -n "${FAKE_PRESENT_SERVICES:-}" ]]; then
+      if [[ " $FAKE_PRESENT_SERVICES " == *" $service "* ]]; then printf 200; else printf 404; fi
+    else
+      printf '%s' "${FAKE_MANIFEST_STATUS:?}"
+    fi
+    ;;
+  *) exit 7 ;;
+esac
+SH
+# The wait and the refresh check read only GHCR; gh must never be needed.
+cat >"$work/bin/gh" <<'SH'
+#!/usr/bin/env bash
+echo "unexpected gh call: $*" >&2
+exit 9
+SH
+chmod +x "$work/bin/curl" "$work/bin/gh"
+
+merge="$(printf 'a%.0s' {1..40})"
+base="$(printf 'b%.0s' {1..40})"
+head="$(printf 'c%.0s' {1..40})"
+run_wait() {
+  PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD \
+    GHCR_USERNAME=u GHCR_TOKEN=t HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=0 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    bash "$WAIT" "$merge" "$base" "$head" >"$work/out" 2>&1
+}
+fail() { echo "FAIL: $*" >&2; cat "$work/out" >&2; exit 1; }
+
+FAKE_MANIFEST_STATUS=200 run_wait || fail "existing images must pass"
+grep -Fq "pr-merge-${merge} exist" "$work/out" || fail "missing success message"
+
+# One rule: wait until every tag exists or the timeout passes.
+if FAKE_MANIFEST_STATUS=404 run_wait; then fail "missing images must time out"; fi
+grep -Fq "Timed out" "$work/out" || fail "missing timeout reason"
+
+if FAKE_MANIFEST_STATUS=401 run_wait; then fail "auth errors must not pass"; fi
+grep -Fq "GHCR lookup failed" "$work/out" || fail "auth error must not be read as absence"
+grep -Fq "Timed out" "$work/out" || fail "auth error must keep polling to the deadline"
+
+# dev-demo may pass an explicit tag; only the registry decides.
+FAKE_MANIFEST_STATUS=200 PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD \
+  GHCR_USERNAME=u GHCR_TOKEN=t bash "$WAIT" develop >"$work/out" 2>&1 || fail "an explicit tag must be accepted"
+
+if PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=r bash "$WAIT" "not/a-tag" >"$work/out" 2>&1; then
+  fail "invalid arguments must be refused"
+fi
+
+# A typed refresh builds only when no pr-merge tag exists. Run the real
+# runtime-images step against the shared registry helper.
+python3 - "$ROOT_DIR/.github/workflows/runtime-images.yml" >"$work/published-step.sh" <<'PY'
+import sys
+import yaml
+workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+step, = (step for step in workflow["jobs"]["image-meta"]["steps"] if step.get("id") == "published")
+print(step["run"])
+PY
+run_published() {
+  : >"$work/output"
+  (cd "$ROOT_DIR" && PATH="$work/bin:$PATH" GHCR_USERNAME=u GHCR_TOKEN=t MERGE_SHA="$merge" \
+    GITHUB_OUTPUT="$work/output" bash "$work/published-step.sh") >"$work/out" 2>&1
+}
+all_services="account-service automation-scripting-service entity-management-service game-design-service game-logic-service game-session-service logging-admin-service social-groups-service spring-cloud-gateway tcp-proxy-service world-management-service backup-verifier"
+FAKE_PRESENT_SERVICES=none-present run_published || fail "absent tag set must build"
+grep -Fxq skip_build=false "$work/output" || fail "absent tag set must build"
+FAKE_PRESENT_SERVICES="$all_services" run_published || fail "complete tag set must skip cleanly"
+grep -Fxq skip_build=true "$work/output" || fail "complete tag set must skip the build"
+for present in "${all_services% backup-verifier}" "account-service tcp-proxy-service"; do
+  FAKE_PRESENT_SERVICES="$present" run_published || fail "a partial set must not fail the refresh"
+  grep -Fxq skip_build=true "$work/output" || fail "a rebuild cannot complete a partial set"
+  grep -Fq "Partial PR runtime publication" "$work/out" || fail "missing partial-set warning"
+done
+
+echo "wait-for-runtime-images contract passed"
