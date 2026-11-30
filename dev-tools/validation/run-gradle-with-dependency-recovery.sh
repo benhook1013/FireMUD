@@ -151,33 +151,6 @@ classify_failure_body() {
       sub(/[[:space:]]+$/, "", s)
       return s
     }
-    function is_compile_pom_429(   i, coordinate, parts, group_path, url) {
-      if (!cached_compile_resolver || resolver_roots != 1 || jar_downloads ||
-          other_cause_lines < 9 || (other_cause_lines - 2) % 7 != 0) {
-        return 0
-      }
-      for (i = 3; i <= other_cause_lines; i += 7) {
-        if (cause_lines[i] !~ /^> Could not resolve [[:alnum:]_-]+(\.[[:alnum:]_-]+)*:[[:alnum:]_-]+:[0-9][[:alnum:]_.-]*\.$/ ||
-            cause_lines[i+1] != "Required by:" ||
-            cause_lines[i+2] != "project " quote compile_owner quote ||
-            cause_lines[i+3] != cause_lines[i]) {
-          return 0
-        }
-        coordinate = cause_lines[i]
-        sub(/^> Could not resolve /, "", coordinate)
-        sub(/\.$/, "", coordinate)
-        split(coordinate, parts, ":")
-        group_path = parts[1]
-        gsub(/\./, "/", group_path)
-        url = "https://repo.maven.apache.org/maven2/" group_path "/" parts[2] "/" parts[3] "/" parts[2] "-" parts[3] ".pom"
-        if (cause_lines[i+4] != "> Could not get resource " quote url quote "." ||
-            cause_lines[i+5] != "> Could not GET " quote url quote "." ||
-            cause_lines[i+6] != "> Received status code 429 from server: Too Many Requests") {
-          return 0
-        }
-      }
-      return 1
-    }
     function is_disabled_processor_pom_429(   processor_module, version, pom_url) {
       if (invalid || jar_download_step || jar_downloads || cache_summary > 1 ||
           wrapped_resolution_causes != 1 || !wrapped_cache_cause || cache_cause != 1 ||
@@ -228,7 +201,6 @@ classify_failure_body() {
         next
       }
       if ((buildsrc_jar_resolver || cache_jar_resolver || fixtures_resolver ||
-           cached_compile_resolver || jooq_execution_resolver ||
            (wrapped_cache_cause && resolved_configuration == expected_wrapped_configuration)) &&
           line ~ /^> Could not download [[:alnum:]_.-]+\.jar \([[:alnum:]_-]+(\.[[:alnum:]_-]+)*:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*\)$/) {
         artifact_coordinate = line
@@ -262,7 +234,7 @@ classify_failure_body() {
         classified_fixture_jar = fixtures_resolver && index(jar_name, jar_stem "-") == 1 &&
           substr(jar_name, length(jar_stem) + 2) ~ /^[[:alnum:]][[:alnum:]_.-]*\.jar$/
         if ((jar_name != jar_stem ".jar" && !classified_fixture_jar && !gradle_variant_jar && !checkstyle_data_jar) ||
-            ((fixtures_resolver || cache_jar_resolver || buildsrc_jar || cached_compile_resolver || jooq_execution_resolver) &&
+            ((fixtures_resolver || cache_jar_resolver || buildsrc_jar) &&
              (jar_coordinate[2] == "." || jar_coordinate[2] == ".."))) {
           invalid++
         }
@@ -292,7 +264,7 @@ classify_failure_body() {
       }
       # A JAR-only failure may have only its owning wrapper and resolver root.
       other_cause_lines++
-      cause_lines[other_cause_lines] = line
+      if (other_cause_lines <= 11) cause_lines[other_cause_lines] = line
 
       # buildSrc plugin resolution may wrap a pinned dependency HTTP 429 in
       # configuration, repository-disablement and parent-POM context. These
@@ -314,7 +286,7 @@ classify_failure_body() {
         next
       }
       if (line == "> Received status code 429 from server: Too Many Requests") {
-        if (buildsrc_configuration) buildsrc_http_429++
+        buildsrc_http_429++
         transient++
         next
       }
@@ -463,15 +435,6 @@ classify_failure_body() {
           configuration_name = substr(configuration_name, 2, length(configuration_name) - 2)
         }
         resolved_configuration = configuration_name
-        jooq_execution_resolver = jooq_execution_causes == 1 &&
-          line == "> Could not resolve all files for configuration " quote jooq_execution_module ":jooqCodegen" quote "."
-        if (configuration_name ~ /^:[[:alnum:]-]+:compileClasspath$/) {
-          compile_owner = configuration_name
-          sub(/:compileClasspath$/, "", compile_owner)
-          cached_compile_resolver = cache_cause == 1 && cache_task == ("`" compile_owner ":compileJava`") &&
-            line == "> Could not resolve all files for configuration " quote configuration_name quote "." &&
-            cause_lines[1] == ("Configuration cache state could not be cached: field `classpath` of task " cache_task " of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type " quote "org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration" quote)
-        }
         if (configuration_name == "classpath") buildsrc_classpath++
         if (configuration_name ~ /^:[[:alnum:]-]+:jooqCodegen$/) {
           jooq_codegen_roots++
@@ -551,8 +514,7 @@ classify_failure_body() {
           (jar_downloads &&
             (coordinates != jar_downloads || transient != jar_downloads ||
              repository_requests != 2 * jar_downloads || searched || repository_urls ||
-             ((fixtures_resolver || cached_compile_resolver || jooq_execution_resolver) &&
-              (resolver_roots != 1 || other_cause_lines != 2)))) ||
+             (fixtures_resolver && other_cause_lines != 2))) ||
           (buildsrc_jar_downloads &&
             (buildsrc_configuration != 1 || resolver_roots != 1 ||
              buildsrc_jar_downloads != jar_downloads || other_cause_lines != 2 || cache_summary)) ||
@@ -592,9 +554,7 @@ classify_failure_body() {
         exit 1
       }
       if (checkstyle_configuration) print "before-compile-cached-configuration-only"
-      else if (buildsrc_jar_downloads || buildsrc_http_429 || cache_jar_resolver ||
-               ((jooq_execution_resolver || cached_compile_resolver) && jar_downloads) ||
-               is_compile_pom_429()) print "before-compile-cached"
+      else if (buildsrc_jar_downloads || cache_jar_resolver) print "before-compile-cached"
       else if (wrapped_resolution_causes || (fixtures_resolver && jar_downloads)) print "before-compile"
       exit 0
     }
@@ -643,21 +603,15 @@ is_dependency_resolution_failure() {
     }
   ' "$body_path")" || jooq_execution_module=""
 
-  if [[ -n "$jooq_execution_module" ]] && ! awk -v expected_module="$jooq_execution_module" \
-    -v boundary="$resolution_boundary" '
-    /^Starting process .*org[.]jooq[.]codegen[.]GenerationTool([[:space:]]|$)/ { invalid++ }
+  if [[ -n "$jooq_execution_module" ]] && ! awk -v expected_module="$jooq_execution_module" '
     /^> Task / {
       task = $3
       outcome = $4
       name = task
       sub(/^.*:/, "", name)
       if (name == "generateJooq") {
-        if (task != expected_module ":generateJooq") invalid++
-        else if (outcome == "FAILED") jooq_failures++
-        # Gradle --info emits a leading task banner when its classpath
-        # starts resolving, before it prints the terminal FAILED outcome.
-        else if (boundary == "before-compile-cached" && NF == 3 && !jooq_failures) jooq_banners++
-        else invalid++
+        jooq_tasks++
+        if (task != expected_module ":generateJooq" || outcome != "FAILED") invalid++
       }
       is_compile = name ~ /^compile[A-Z][A-Za-z0-9]*$/
       is_test = !is_compile && name ~ /(^|[A-Za-z0-9])(test|Test)[A-Za-z0-9]*$/
@@ -666,7 +620,7 @@ is_dependency_resolution_failure() {
       if ((is_compile || is_test) && !cached_or_skipped) invalid++
     }
     END {
-      if (jooq_failures != 1 || jooq_banners > 1 || invalid) exit 1
+      if (jooq_tasks != 1 || invalid) exit 1
     }
   ' "$log_path"; then
     rm -f -- "$body_path"
@@ -888,7 +842,7 @@ fi
 retry_refresh=true
 retry_description="with dependency metadata refresh"
 if [[ "$RESOLUTION_BOUNDARY" == before-compile-cached* ]]; then
-  # Keep the original cache policy after recognized repository throttling.
+  # Avoid revalidating the entire cache after these all-JAR throttling failures.
   retry_refresh=false
   retry_description="with cached dependency metadata"
   for gradle_argument in "${GRADLE_ARGS[@]}"; do

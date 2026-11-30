@@ -62,7 +62,7 @@ public final class AccountTenantCapacityRepository {
     requireRetained(evidence);
   }
 
-  public Instant requireRetained(Evidence evidence) {
+  public void requireRetained(Evidence evidence) {
     transaction();
     Record row =
         dsl.fetchOne(
@@ -82,17 +82,24 @@ public final class AccountTenantCapacityRepository {
             .expiresAt()
             .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
             .equals(time(row, "expires_at"))) throw unavailable();
-    return time(row, "expires_at");
   }
 
-  /** Compare the exact retained deadline to the database clock after locking its evaluation. */
-  public boolean retainedEvaluationExpired(Instant retainedExpiry) {
+  /**
+   * PostgreSQL time alone decides the retained evaluation lifetime, from one clock sample. An
+   * evaluation that has not started on that clock is stale.
+   */
+  public boolean retainedEvaluationExpired(Evidence evidence) {
     transaction();
     Record observation =
-        dsl.fetchOne("SELECT clock_timestamp() >= ?::timestamptz AS expired", at(retainedExpiry));
+        dsl.fetchOne(
+            "SELECT observed < ?::timestamptz AS early, observed >= ?::timestamptz AS expired FROM (SELECT clock_timestamp() AS observed) sample",
+            at(evidence.evaluatedAt()),
+            at(evidence.expiresAt()));
     if (observation == null) throw unavailable();
+    Boolean early = observation.get("early", Boolean.class);
     Boolean expired = observation.get("expired", Boolean.class);
-    if (expired == null) throw unavailable();
+    if (early == null || expired == null) throw unavailable();
+    if (early) throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
     return expired;
   }
 
@@ -174,17 +181,16 @@ public final class AccountTenantCapacityRepository {
   public Optional<Result> createIfQuotaAvailable(Request request, Instant expiresAt, Clock clock) {
     Record usage = usage(request);
     requireCurrentLifetime(request.evidence(), clock.instant());
-    return createWithLockedUsageIfQuotaAvailable(request, usage, expiresAt, clock);
+    return createWithLockedUsageIfQuotaAvailable(request, usage, expiresAt);
   }
 
-  /** The caller holds the usage lock and has qualified freshness for this attempt. */
+  /** The caller holds the usage lock; deferred validation rechecks the evaluation lifetime. */
   public Optional<Result> createWithLockedUsageIfQuotaAvailable(
-      Request request, Record usage, Instant expiresAt, Clock clock) {
+      Request request, Record usage, Instant expiresAt) {
     long delta = Objects.requireNonNull(request.capacityDelta());
     long occupied = Math.addExact(number(usage, "held_units"), number(usage, "used_units"));
     if (delta > request.evidence().quota() - occupied) return Optional.empty();
     new AccountCapacityOriginDecisionRepository(dsl).accept(request);
-    requireCurrentLifetime(request.evidence(), clock.instant());
     long held = Math.addExact(number(usage, "held_units"), delta);
     updateUsage(request, usage, held, number(usage, "used_units"));
     int created =

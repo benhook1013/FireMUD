@@ -168,80 +168,84 @@ class AbstractReloadingBlockingGrpcClientTest {
                 })
             .build()
             .start();
-    try {
+    // Resources close in reverse order and keep a body failure primary with cleanup suppressed.
+    try (AutoCloseable stopServer =
+        () -> assertThat(server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)).isTrue()) {
       var previous =
           NettyChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
-      try {
+      try (AutoCloseable stopPrevious = terminate(previous)) {
         var replacement =
             NettyChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
-        var grpc = new CommonGrpcClientProperties();
-        grpc.setPlaintext(true);
-        var factory = mock(GrpcChannelFactory.class);
-        when(factory.buildChannel(anyString(), anyInt(), any(), anyBoolean()))
-            .thenReturn(previous, replacement);
-        var selected = new CountDownLatch(2);
-        var startFirst = new CountDownLatch(1);
-        var startSecond = new CountDownLatch(1);
-        try (var client = new TestClient(new ServiceEndpointsProperties(), grpc, factory)) {
-          client.initExplicit();
-          var executor = Executors.newFixedThreadPool(2);
-          Function<CountDownLatch, Future<PingResponse>> submitCall =
-              ready ->
-                  executor.submit(() ->
-                      client.withPublishedInitializedStub(
-                          "test client has no stub",
-                          stub -> {
-                            assertThat(stub.getChannel()).isSameAs(previous);
-                            selected.countDown();
-                            try {
-                              // The second call also waits for stub selection and the first RPC.
-                              assertThat(ready.await(30, TimeUnit.SECONDS))
-                                  .as("the selected call must be released before its bounded wait")
-                                  .isTrue();
-                            } catch (InterruptedException interrupted) {
-                              Thread.currentThread().interrupt();
-                              throw new AssertionError(interrupted);
-                            }
-                            return stub.withDeadlineAfter(5, TimeUnit.SECONDS)
-                                .ping(PingRequest.getDefaultInstance());
-                          }));
-          try {
-            var first = submitCall.apply(startFirst);
-            var second = submitCall.apply(startSecond);
-            assertThat(selected.await(15, TimeUnit.SECONDS)).isTrue();
-            if (close) {
-              client.close();
-              assertThatThrownBy(client::requirePublishedExplicitStub)
-                  .isInstanceOf(IllegalStateException.class);
-            } else {
-              client.reloadChannel();
-              assertThat(client.requirePublishedExplicitStub().getChannel()).isSameAs(replacement);
+        try (AutoCloseable stopReplacement = terminate(replacement)) {
+          var grpc = new CommonGrpcClientProperties();
+          grpc.setPlaintext(true);
+          var factory = mock(GrpcChannelFactory.class);
+          when(factory.buildChannel(anyString(), anyInt(), any(), anyBoolean()))
+              .thenReturn(previous, replacement);
+          var selected = new CountDownLatch(2);
+          var startFirst = new CountDownLatch(1);
+          var startSecond = new CountDownLatch(1);
+          try (var client = new TestClient(new ServiceEndpointsProperties(), grpc, factory)) {
+            client.initExplicit();
+            var executor = Executors.newFixedThreadPool(2);
+            Function<CountDownLatch, Future<PingResponse>> submitCall =
+                ready ->
+                    executor.submit(() ->
+                        client.withPublishedInitializedStub(
+                            "test client has no stub",
+                            stub -> {
+                              assertThat(stub.getChannel()).isSameAs(previous);
+                              selected.countDown();
+                              try {
+                                // The second call also waits for stub selection and the first RPC.
+                                assertThat(ready.await(30, TimeUnit.SECONDS))
+                                    .as(
+                                        "the selected call must be released before its bounded wait")
+                                    .isTrue();
+                              } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(interrupted);
+                              }
+                              return stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+                                  .ping(PingRequest.getDefaultInstance());
+                            }));
+            try {
+              var first = submitCall.apply(startFirst);
+              var second = submitCall.apply(startSecond);
+              assertThat(selected.await(15, TimeUnit.SECONDS)).isTrue();
+              if (close) {
+                client.close();
+                assertThatThrownBy(client::requirePublishedExplicitStub)
+                    .isInstanceOf(IllegalStateException.class);
+              } else {
+                client.reloadChannel();
+                assertThat(client.requirePublishedExplicitStub().getChannel())
+                    .isSameAs(replacement);
+              }
+              assertThat(previous.isShutdown()).isFalse();
+              assertThat(calls).hasValue(0);
+              startFirst.countDown();
+              assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
+              assertThat(calls).hasValue(1);
+              assertThat(previous.isShutdown()).isFalse();
+              startSecond.countDown();
+              assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
+              assertThat(calls).hasValue(2);
+              assertThat(previous.isShutdown()).isTrue();
+            } finally {
+              startFirst.countDown();
+              startSecond.countDown();
+              executor.shutdownNow();
+              assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
             }
-            assertThat(previous.isShutdown()).isFalse();
-            assertThat(calls).hasValue(0);
-            startFirst.countDown();
-            assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
-            assertThat(calls).hasValue(1);
-            assertThat(previous.isShutdown()).isFalse();
-            startSecond.countDown();
-            assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
-            assertThat(calls).hasValue(2);
-            assertThat(previous.isShutdown()).isTrue();
-          } finally {
-            startFirst.countDown();
-            startSecond.countDown();
-            executor.shutdownNow();
-            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
           }
-        } finally {
-          replacement.shutdownNow();
         }
-      } finally {
-        previous.shutdownNow();
       }
-    } finally {
-      server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
     }
+  }
+
+  private static AutoCloseable terminate(ManagedChannel channel) {
+    return () -> assertThat(channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)).isTrue();
   }
 
   @Test

@@ -91,7 +91,7 @@ public final class AccountTenantCapacityGrpcService
             TenantCapacityAdmissionGrpcCodec.toRefusal(
                 request, denied.code(), denied.durableDenialId());
       } catch (RuntimeException internal) {
-        observer.onError(Status.INTERNAL.asRuntimeException());
+        observer.onError(Failure.INTERNAL.toStatusException());
         return;
       }
     } catch (org.jooq.exception.DataAccessException
@@ -100,13 +100,13 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     try {
       observer.onNext(result);
     } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     observer.onCompleted();
@@ -165,13 +165,13 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     try {
       observer.onNext(result);
     } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     observer.onCompleted();
