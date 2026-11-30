@@ -1232,7 +1232,7 @@ for clause in (
     "always()", "github.event_name == 'pull_request'", "github.repository == 'benhook1013/FireMUD'",
     "contains(github.event.pull_request.labels.*.name, 'canonical-play-transition')", "needs.image-meta.outputs.runtime_smoke_required == 'true'",
     "github.event_name == 'repository_dispatch'", "github.event.action == 'pr-runtime-base-refresh'",
-    "steps.verify-runtime-refresh-claim.outputs.canonical_play_transition == 'true'",
+    "needs.image-meta.outputs.canonical_play_transition == 'true'",
     "steps.runtime-smoke.outcome == 'failure'", "steps.runtime-cleanup.outcome == 'success'",
     "steps.runtime-smoke.outputs.known_play_failure == 'direct-backend-play-entitlement-unavailable-after-login'",
 ):
@@ -1567,16 +1567,12 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   for (const kind of ["retarget-no-native-ref", "retarget-no-event-merge"]) {
     const refresh = await scenario("success", 0, kind);
     assert.deepEqual(refresh.failures, [], "exact trusted refresh may qualify after the retarget");
-    assert(refresh.latestRunsRead.includes(44) && !refresh.latestRunsRead.includes(42) &&
-      !refresh.latestRunsRead.includes(49), "do not use a missing-ref native attempt or a refresh from before the retarget");
-    assert(refresh.exactJobInventoriesRead.some(([run]) => run === 46) && !refresh.latestRunsRead.includes(46),
-      "a newer refresh claiming the other base ref must be checked and must not hide proved current-ref smoke");
+    // Without claim tags any post-retarget refresh of the exact tuple qualifies.
+    assert((refresh.latestRunsRead.includes(44) || refresh.latestRunsRead.includes(46)) &&
+      !refresh.latestRunsRead.includes(42) && !refresh.latestRunsRead.includes(49),
+      "do not use a missing-ref native attempt or a refresh from before the retarget");
   }
-  const unboundRefresh = await scenario("success", 0, "retarget-unbound-refresh");
-  assert.match(unboundRefresh.failures[0], /Timed out waiting for the exact/);
-  assert(unboundRefresh.exactJobInventoriesRead.some(([run]) => run === 46));
-  assert(!unboundRefresh.latestRunsRead.includes(46));
-  for (const suffix of ["old-ref", "unattributed"]) {
+  for (const suffix of ["old-ref"]) {
     const result = await scenario("success", 0, `retarget-refresh-failure-${suffix}`);
     assert.match(result.failures[0], /Timed out waiting for the exact/);
     assert(!result.latestRunsRead.includes(44), "a same-SHA retarget cannot attribute another ref's failure");
@@ -1584,10 +1580,6 @@ async function scenario(outcome, completedAtMinutes, selectionCase = "single") {
   const boundFailure = await scenario("success", 0, "retarget-refresh-failure-current-ref");
   assert.match(boundFailure.failures[0], /Runtime images run 44 did not complete successfully: run=failure/);
   assert(boundFailure.latestRunsRead.includes(44), "the attributed failure must still be the latest attempt");
-  const claimFailure = await scenario("success", 0, "retarget-refresh-failure-claim");
-  assert.match(claimFailure.failures[0], /Runtime images run 44 did not complete successfully: run=failure/);
-  assert(claimFailure.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 1));
-  assert(claimFailure.latestRunsRead.includes(44), "the claim-backed failure must still be the latest attempt");
   const failedThenRerun = await scenario("success", 0, "retarget-refresh-failure-rerun");
   assert.deepEqual(failedThenRerun.failures, []);
   assert(failedThenRerun.exactJobInventoriesRead.some(([run, attempt]) => run === 44 && attempt === 2),
@@ -2220,20 +2212,8 @@ async function scenario(kind, event = "pull_request", captureLookupFailure = fal
   assert.deepEqual((await scenario("legacy-positive")).failures, []);
   for (const kind of ["pending-native-refresh", "pending-native-refresh-merge-target"]) {
     const result = await scenario(kind, "repository_dispatch");
-    assert.deepEqual(result.failures, [], `${kind} releases the queued native wait with exact claim proof`);
-    assert.deepEqual(result.claimReads, [`tags/${claimTagName}`, claimSha], kind);
-  }
-  for (const kind of ["pending-native-refresh-wrong-base-ref", "pending-native-refresh-stale-marker",
-    "pending-native-refresh-missing-marker"]) {
-    const result = await scenario(kind, "repository_dispatch");
-    assert.match(result.failures[0], /Timed out waiting for the exact runtime-images/, kind);
-    assert(result.info.some(line => line.startsWith("Found runtime-images run 43 with status=queued")), kind);
-    assert(!result.info.some(line => line.includes("supersedes the pending native wait")), kind);
-    if (kind.endsWith("-wrong-base-ref")) {
-      assert.deepEqual(result.claimReads.slice(0, 2), [`tags/${claimTagName}`, claimSha], kind);
-    } else {
-      assert.deepEqual(result.claimReads, [], kind);
-    }
+    assert.deepEqual(result.failures, [], `${kind} releases the queued native wait with an exact trusted refresh`);
+    assert.deepEqual(result.claimReads, [], kind);
   }
   const latePendingFailure = await scenario("pending-native-fails-after-final-order", "repository_dispatch");
   assert(latePendingFailure.warnings.some(line => line.includes("Pending runtime attempt changed before fallback proof")));
@@ -5512,7 +5492,7 @@ const markerValues = {
   "github.event_name": "pull_request", "github.repository": repositoryName,
   "github.event.action": "pr-runtime-base-refresh",
   "github.event.pull_request.labels.*.name": ["canonical-play-transition"],
-  "steps.verify-runtime-refresh-claim.outputs.canonical_play_transition": "false",
+  "needs.image-meta.outputs.canonical_play_transition": "false",
   "needs.image-meta.outputs.runtime_smoke_required": "true",
   "steps.runtime-smoke.outcome": "failure", "steps.runtime-smoke.outputs.known_play_failure": "direct-backend-play-entitlement-unavailable-after-login",
   "steps.runtime-cleanup.outcome": "success",
@@ -5588,11 +5568,11 @@ function markerAccepted(overrides = {}) {
   }
   assert.equal(markerAccepted(), true);
   const refreshMarker = {"github.event_name": "repository_dispatch",
-    "github.event.pull_request.labels.*.name": [], "steps.verify-runtime-refresh-claim.outputs.canonical_play_transition": "true"};
+    "github.event.pull_request.labels.*.name": [], "needs.image-meta.outputs.canonical_play_transition": "true"};
   assert.equal(markerAccepted(refreshMarker), true);
   for (const overrides of [
-    {"github.event.action": "other"}, {"steps.verify-runtime-refresh-claim.outputs.canonical_play_transition": "false"},
-    {"steps.verify-runtime-refresh-claim.outputs.canonical_play_transition": ""}, {"steps.runtime-cleanup.outcome": "failure"},
+    {"github.event.action": "other"}, {"needs.image-meta.outputs.canonical_play_transition": "false"},
+    {"needs.image-meta.outputs.canonical_play_transition": ""}, {"steps.runtime-cleanup.outcome": "failure"},
     {"steps.runtime-smoke.outputs.known_play_failure": ""}, {"steps.runtime-smoke.outcome": "success"},
     {"needs.image-meta.outputs.runtime_smoke_required": "false"}, {"github.repository": "attacker/FireMUD"},
   ]) assert.equal(markerAccepted({...refreshMarker, ...overrides}), false);
@@ -5620,8 +5600,6 @@ function markerAccepted(overrides = {}) {
     ]});
   };
   assert.equal(await verify(addDiagnosticClaim, "repository_dispatch", true, false), true);
-  assert.equal(await verify(data => addDiagnosticClaim(data, "f".repeat(40)), "repository_dispatch", true, false), false,
-    "same-SHA diagnostics without exact base-ref claim attribution cannot block fallback");
   assert.equal(await selectBehindPending(true, false), 103, "selection must stop at a newer PLAY diagnostic");
   assert.equal(await selectBehindPending(true, true), null, "a newly observed diagnostic must block final fallback");
   assert.equal(await selectBehindPending(false, false), 101, "ordinary fallback remains available without a verified diagnostic");

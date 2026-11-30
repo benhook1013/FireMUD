@@ -1454,7 +1454,7 @@ require_contains "$trusted_preview_path" '--cleanup "$PR_NUMBER" "$EXPECTED_HEAD
 require_contains "$trusted_preview_path" "needs.validate-target.outputs.retire_identity == 'true'"
 for job in prepare-runtime deploy-runtime destroy-runtime retire-identity; do
   assert_job_contains hosted-identity-request.yml "$job" 'runs-on:'
-  assert_job_contains hosted-identity-request.yml "$job" 'self-hosted'
+  assert_job_contains hosted-identity-request.yml "$job" 'runs-on: ubuntu-latest'
   assert_job_contains hosted-identity-request.yml "$job" 'environment: trusted-hosted-cluster'
 done
 require_contains "$preview_reconciler_path" 'actions/runs?branch=${DEFAULT_BRANCH}&status=${active_status}&per_page=100'
@@ -1813,16 +1813,16 @@ require_contains "$smoke_path" 'github.paginate.iterator('
 require_contains "$smoke_path" 'for await (const response of github.paginate.iterator('
 require_contains "$smoke_path" 'run.display_title !== expectedDisplayTitle'
 require_contains "$smoke_path" 'const pullRequests = run.pull_requests ?? [];'
-require_contains "$smoke_path" 'pullRequests.length > 0 &&'
+require_contains "$smoke_path" '(pullRequests.length > 0 || isBaseRetarget) &&'
 require_contains "$smoke_path" '!pullRequests.some'
 require_contains "$smoke_path" 'pullRequest.head?.sha === identity.headSha'
-require_contains "$smoke_path" 'matchingRuns.push({ run, createdAt });'
+require_contains "$smoke_path" 'matchingRuns.push({run, createdAt, needsClaim});'
 require_contains "$smoke_path" 'workflowRunQuery.head_sha = identity.headSha;'
 require_contains "$smoke_path" 'matching.conclusion === "cancelled"'
 require_contains "$smoke_path" 'waiting for an exact repository_dispatch replacement'
 require_contains "$smoke_path" 'const cancelledReplacementTimeoutMs = 5 * 60 * 1000;'
-require_contains "$smoke_path" 'Cancelled runtime-images run ${cancelledRunId} has no exact repository_dispatch replacement '
-require_contains "$smoke_path" 'github.rest.actions.listJobsForWorkflowRun'
+require_contains "$smoke_path" 'Cancelled runtime-images run ${matching.id} has no exact repository_dispatch replacement '
+require_contains "$smoke_path" '"GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs"'
 require_contains "$smoke_path" 'job.name === "PR Full-Stack Smoke"'
 require_contains "$smoke_path" 'step.name === "Run credential-free full-stack smoke"'
 require_contains "$smoke_path" 'fullSmokeJob?.status === "completed"'
@@ -1858,7 +1858,7 @@ require_contains "$smoke_path" 'Stopping obsolete completed smoke gate for'
 require_contains "$smoke_path" 'Stopping obsolete stale-snapshot smoke gate for'
 require_ordered_sequence \
   "$smoke_path" \
-  'github.rest.actions.listJobsForWorkflowRun,' \
+  '"GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",' \
   'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
 require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
 require_ordered_sequence \
@@ -2177,6 +2177,66 @@ script_path.write_text(textwrap.dedent("\n".join(body)) + "\n", encoding="utf-8"
 PY
 
 # Exercise the checked-in retry/cache functions without live GitHub requests.
+node - "$smoke_gate_script" <<'NODE_DUPLICATE_SMOKE'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const script = fs.readFileSync(process.argv[2], "utf8");
+const start = script.indexOf("async function hasVerifiedPlayDiagnostic(");
+const end = script.indexOf("async function resolveCurrentIdentity(", start);
+assert.ok(start >= 0 && end > start);
+const source = script.slice(start, end);
+const identity = {baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeSha: "c".repeat(40)};
+const title = "exact runtime producer";
+const name = "PR Full-Stack Smoke (runtime-required=true)";
+const pending = {id: 10, event: "pull_request", head_sha: identity.headSha, display_title: title,
+  status: "in_progress", run_attempt: 1, created_at: "2026-07-24T00:10:00Z"};
+const older = id => ({...pending, id, status: "completed", conclusion: "success",
+  created_at: "2026-07-24T00:01:00Z"});
+async function choose(runs, verifiedId, smokeConclusion = "success") {
+  const lookedUp = [];
+  const paginate = async (route, args) => {
+    assert.match(route, /\/attempts\/\{attempt_number\}\/jobs$/);
+    assert.equal(args.attempt_number, 1);
+    lookedUp.push(args.run_id);
+    return [{id: args.run_id, name, steps: [{name: "Run credential-free full-stack smoke",
+      status: "completed", conclusion: smokeConclusion}]}];
+  };
+  paginate.iterator = async function* (_method, query) {
+    assert.equal(query.head_sha, identity.headSha);
+    yield {data: runs};
+  };
+  const github = {paginate, rest: {actions: {listWorkflowRuns() {}}}};
+  const execute = new Function("owner", "repo", "prNumber", "github", "context", "core",
+    "withTransientGitHubRetry", "positiveInteger", "isPreExecutionCancelledAttempt",
+    "canonicalSmokeJobName", "verifyCanonicalSmokeProducer", "TerminalGitHubRequestError",
+    "isBaseRetarget", "identity", "title", "repositoryName",
+    source + "\nreturn findMatchingRuntimeImagesRun('pull_request', title, identity);");
+  const selected = await execute("example", "repo", "7", github, {}, {info() {}},
+    (_label, run) => run(), n => Number.isInteger(n) && n > 0, async () => false, name,
+    async (run, job, tuple) => {
+      assert.equal(job.id, run.id);
+      assert.equal(tuple, identity);
+      return run.id === verifiedId;
+    }, class extends Error {}, false, identity, title, "example/repo");
+  return {id: selected.id, lookedUp};
+}
+(async () => {
+  assert.deepEqual(await choose([pending, older(3)], 3), {id: 3, lookedUp: [3]});
+  assert.deepEqual(await choose([pending, older(3)], 9), {id: 10, lookedUp: [3]});
+  assert.deepEqual(await choose([pending, older(3)], 3, "skipped"), {id: 10, lookedUp: [3]});
+  assert.deepEqual(await choose([pending, {...older(3), display_title: "wrong tuple"}], 3),
+    {id: 10, lookedUp: []});
+  // Shuffle completed rows and put the newest pending run last. Creation time
+  // outranks even the largest ID; equal-time candidates retain descending IDs.
+  const boundedCandidates = [older(2), {...older(99), created_at: "2026-07-24T00:00:00Z"},
+    older(3), older(4), pending];
+  assert.deepEqual(await choose(boundedCandidates, 2), {id: 2, lookedUp: [4, 3, 2]},
+    "completed fallback must select verified proof at the third lookup in native chronology order");
+  assert.deepEqual(await choose(boundedCandidates, 99), {id: 10, lookedUp: [4, 3, 2]},
+    "completed fallback must retain pending when verified proof lies beyond the three-candidate cap");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+NODE_DUPLICATE_SMOKE
+
 node - "$smoke_gate_script" <<'NODE'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -2310,6 +2370,7 @@ const quota = (reset, remaining = "0") => ({ status: 403, response: { headers: {
 NODE
 
 node - "$smoke_gate_script" <<'NODE'
+const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const script = fs.readFileSync(process.argv[2], "utf8");
 const headSha = "a".repeat(40);
@@ -2321,6 +2382,7 @@ let currentBaseSha = baseSha;
 let liveBaseSha = baseSha;
 let currentMergeSha = mergeSha;
 let currentPullRequestState = "open";
+let eventMergeMissing = false;
 let eventMergeParents = [{ sha: baseSha }, { sha: headSha }];
 let currentMergeParents = [{ sha: baseSha }, { sha: headSha }];
 let availableRuns = [];
@@ -2340,9 +2402,11 @@ function runtimeTitle(base, head, merge) {
   return `Build Runtime Images secure-pr-artifact pr-42 base-${base} head-${head} merge-${merge} mode-required`;
 }
 
+const knownRuns = new Map();
 function runtimeRun(id, title) {
   return {
     id,
+    run_attempt: 1,
     event: "pull_request",
     head_sha: headSha,
     display_title: title,
@@ -2411,6 +2475,9 @@ const github = {
     repos: {
       getCommit: async ({ ref }) => {
         requestedCommitRefs.push(ref);
+        if (eventMergeMissing && ref === mergeSha) {
+          throw Object.assign(new Error("event commit is no longer available"), {status: 404});
+        }
         return {
           data: {
             sha: ref,
@@ -2419,12 +2486,23 @@ const github = {
         };
       },
     },
-    actions: { listWorkflowRuns, listJobsForWorkflowRun },
+    actions: { listWorkflowRuns, listJobsForWorkflowRun,
+      getWorkflowRun: async ({run_id}) => {
+        const source = availableRuns.find(run => run.id === run_id) ?? knownRuns.get(run_id);
+        if (!source) throw new Error(`unbound native run lookup ${run_id}`);
+        return {data: source};
+      },
+    },
   },
   paginate: async (method, input) => {
-    if (method === listJobsForWorkflowRun) {
+    if (method === "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs") {
+      const source = availableRuns.find(run => run.id === input.run_id) ?? knownRuns.get(input.run_id);
+      if (!source) throw new Error(`unbound attempt jobs lookup ${input.run_id}`);
+      if (input.attempt_number !== source.run_attempt) throw new Error("jobs must bind to selected native attempt");
+      if (source.conclusion === "cancelled") return []; // No complete cancellation inventory is supplied by this fixture.
       jobQueries.push(input);
       return [{
+        id: 1000,
         name: "PR Full-Stack Smoke",
         status: "completed",
         conclusion: "success",
@@ -2448,6 +2526,7 @@ github.paginate.iterator = (method, input) => {
     onRepositoryDispatchQuery?.(repositoryDispatchQueryCount);
   }
   return (async function* workflowRunPages() {
+    for (const source of availableRuns) knownRuns.set(source.id, {...source});
     yield { data: availableRuns };
   })();
 };
@@ -2455,8 +2534,9 @@ const run = new Function("github", "context", "core", `return (async () => {\n${
 async function check(conclusion, expectedFailure, expectedFailureText) {
   smokeStepConclusion = conclusion;
   const failures = [];
+  const infos = [];
   const core = {
-    info: () => {},
+    info: (message) => infos.push(message),
     warning: () => {},
     setFailed: (message) => failures.push(message),
   };
@@ -2467,6 +2547,99 @@ async function check(conclusion, expectedFailure, expectedFailureText) {
     }
   } else if (failures.length !== 0) {
     throw new Error(`successful smoke step was rejected: ${JSON.stringify(failures)}`);
+  }
+  return infos;
+}
+async function checkNativeSmokeEvidence() {
+  setExactEventRun();
+  const [exact] = availableRuns;
+  availableRuns.push(
+    {...exact, id: 203, pull_requests: [{number: 43, head: {sha: headSha}}]},
+    {...exact, id: 204, pull_requests: [{number: 42, head: {sha: baseSha}}]},
+    {...exact, id: 205, display_title: exact.display_title.replace("mode-required", "mode-metadata")},
+    {...exact, id: 206, event: "repository_dispatch"},
+  );
+  let jobStart = jobQueries.length;
+  await check("success", false);
+  assert.deepEqual(jobQueries.slice(jobStart).map(({run_id}) => run_id), [exact.id],
+    "another association, event, or metadata mode cannot displace the exact native producer");
+
+  const getPull = github.rest.pulls.get;
+  const paginate = github.paginate;
+  const listRuns = paginate.iterator;
+  const deadline = 90 * 60 * 1000;
+  const sparseJob = {status: "in_progress", conclusion: null};
+  const sparseStep = {steps: [{name: "Run credential-free full-stack smoke", status: "in_progress", conclusion: null}]};
+  const cases = [
+    {job: {conclusion: "failure"}, snapshots: 1, failure: "PR Full-Stack Smoke job did not complete successfully"},
+    {duplicate: true, snapshots: 1, failure: "with ambiguous producer jobs"},
+    {job: sparseJob, convergeAfter: 1, snapshots: 2, sleeps: [15000]},
+    {job: sparseStep, snapshots: 9, failure: "after 8 retries", sleeps: Array(8).fill(15000)},
+    {beforeJobs: deadline, snapshots: 0, failure: "before the workflow deadline", sleeps: []},
+    {job: sparseJob, afterFirstJob: deadline, snapshots: 1, failure: "before the workflow deadline", sleeps: []},
+    {job: sparseJob, afterFirstJob: deadline - 20, snapshots: 1, failure: "before the workflow deadline", sleeps: [20]},
+    {job: {conclusion: "failure"}, snapshots: 1, obsoleteRead: 1, notice: "Stopping obsolete completed smoke gate"},
+    {job: {conclusion: "failure"}, snapshots: 1, obsoleteRead: 2, notice: "Stopping obsolete failed full-smoke gate"},
+    {job: sparseJob, snapshots: 1, obsoleteRead: 2, afterFirstJob: deadline, notice: "Stopping obsolete stale-snapshot smoke gate"},
+  ];
+  for (const fixture of cases) {
+    setExactEventRun();
+    jobStart = jobQueries.length;
+    const startedAt = fakeNow;
+    const sleeps = [];
+    let pullsAfterJobs = 0;
+    onSmokeSleep = (milliseconds) => sleeps.push(milliseconds);
+    github.rest.pulls.get = async (...args) => {
+      const pull = await getPull(...args);
+      if (jobQueries.length > jobStart && ++pullsAfterJobs === fixture.obsoleteRead) {
+        return {data: {...pull.data, state: "closed"}};
+      }
+      return pull;
+    };
+    github.paginate = async (method, input) => {
+      const [job, ...otherJobs] = await paginate(method, input);
+      const snapshot = jobQueries.length - jobStart;
+      if (snapshot === 1 && fixture.afterFirstJob !== undefined) fakeNow = startedAt + fixture.afterFirstJob;
+      if (fixture.duplicate) return [job, {...job, id: job.id + 1}];
+      const change = snapshot <= (fixture.convergeAfter ?? Infinity) ? fixture.job : undefined;
+      return [{...job, ...change}, ...otherJobs];
+    };
+    github.paginate.iterator = async function* (...args) {
+      yield* listRuns(...args);
+      if (fixture.beforeJobs !== undefined) fakeNow = startedAt + fixture.beforeJobs;
+    };
+    try {
+      const infos = await check("success", Boolean(fixture.failure), fixture.failure);
+      assert.equal(jobQueries.length - jobStart, fixture.snapshots, fixture.failure ?? fixture.notice);
+      if (fixture.sleeps) assert.deepEqual(sleeps, fixture.sleeps, fixture.failure);
+      if (fixture.notice) assert(infos.some(message => message.startsWith(fixture.notice)), fixture.notice);
+    } finally {
+      github.rest.pulls.get = getPull;
+      github.paginate = paginate;
+      onSmokeSleep = null;
+    }
+  }
+
+  for (const hasPendingRun of [false, true]) {
+    setExactEventRun();
+    if (hasPendingRun) Object.assign(availableRuns[0], {status: "in_progress", conclusion: null});
+    else availableRuns = [];
+    jobStart = jobQueries.length;
+    let queriesAtClose;
+    onSmokeSleep = () => {
+      queriesAtClose ??= workflowRunQueries.length;
+      currentPullRequestState = "closed";
+    };
+    try {
+      const infos = await check("success", false);
+      assert(infos.some(message => message.includes("current PR state/base/head is closed/")));
+      assert(Number.isInteger(queriesAtClose) && workflowRunQueries.length - queriesAtClose <= 1,
+        "the wait must detect closure during the next poll");
+      assert.equal(jobQueries.length, jobStart);
+    } finally {
+      currentPullRequestState = "open";
+      onSmokeSleep = null;
+    }
   }
 }
 async function checkPartialPaginationRetry() {
@@ -2486,7 +2659,9 @@ async function checkPartialPaginationRetry() {
     workflowRunQueries.push(input);
     return (async function* partialPages() {
       attempts++;
-      yield { data: [attempts === 1 ? stale : fresh] };
+      const source = attempts === 1 ? stale : fresh;
+      knownRuns.set(source.id, {...source});
+      yield { data: [source] };
       if (attempts === 1) throw { status: 503, message: "controlled pagination interruption" };
     })();
   };
@@ -2546,7 +2721,7 @@ async function checkIdentityQuotaFailures() {
     onSmokeSleep = originalSleep;
   }
 }
-checkPartialPaginationRetry().then(checkIdentityQuotaFailures).then(() => {
+checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQuotaFailures).then(() => {
   setExactEventRun(101);
   return check("skipped", true, "credential-free full-stack smoke step did not pass");
 })
@@ -2590,6 +2765,110 @@ checkPartialPaginationRetry().then(checkIdentityQuotaFailures).then(() => {
         throw new Error("Smoke Gate must wait for and validate the exact dispatch replacement smoke job");
       }
     });
+  })
+  .then(async () => {
+    const native = {
+      ...runtimeRun(671, runtimeTitle(baseSha, headSha, mergeSha)),
+      status: "completed", conclusion: "cancelled",
+    };
+    const earlierRefresh = dispatchRun(672, baseSha, headSha, mergeSha);
+    const nextBase = "d".repeat(40);
+    const nextMerge = "e".repeat(40);
+    const currentRefresh = dispatchRun(673, nextBase, headSha, nextMerge);
+    const actions = github.rest.actions;
+    const originalRun = actions.getWorkflowRun;
+    const jobStart = jobQueries.length;
+    let advancedDuringOrdering = false;
+    const finalAttemptReads = [];
+    availableRuns = [native, earlierRefresh];
+    actions.getWorkflowRun = async (input) => {
+      const run = await originalRun(input);
+      if (input.run_id === native.id && jobQueries.length > jobStart && !advancedDuringOrdering) {
+        advancedDuringOrdering = true;
+        currentBaseSha = liveBaseSha = nextBase;
+        currentMergeSha = nextMerge;
+        currentMergeParents = [{ sha: nextBase }, { sha: headSha }];
+        availableRuns.push(currentRefresh);
+      }
+      if (input.run_id === currentRefresh.id && jobQueries.at(-1)?.run_id === currentRefresh.id) {
+        finalAttemptReads.push(run.data.run_attempt);
+        if (run.data.run_attempt === 1) {
+          const rerun = {...run.data, run_attempt: 2};
+          availableRuns = availableRuns.map(candidate => candidate.id === rerun.id ? rerun : candidate);
+          return {data: rerun};
+        }
+      }
+      return run;
+    };
+    try {
+      await check("success", false);
+      assert.ok(advancedDuringOrdering, "the comparison should advance during the cancelled native ordering read");
+      assert.deepEqual(jobQueries.slice(jobStart).map(job => [job.run_id, job.attempt_number]),
+        [[672, 1], [673, 1], [673, 2]], "a rerun at the final selected attempt read needs fresh evidence");
+      assert.equal(finalAttemptReads[0], 1);
+      assert.equal(finalAttemptReads.at(-1), 2,
+        "only the final read of the reselected current attempt can qualify smoke");
+    } finally {
+      actions.getWorkflowRun = originalRun;
+      currentBaseSha = liveBaseSha = baseSha;
+      currentMergeSha = mergeSha;
+      currentMergeParents = eventMergeParents;
+    }
+  })
+  .then(async () => {
+    const native = {
+      ...runtimeRun(651, runtimeTitle(baseSha, headSha, mergeSha)),
+      status: "completed", conclusion: "cancelled",
+    };
+    const replacement = dispatchRun(652, baseSha, headSha, mergeSha);
+    const beforeLiveReads = forbiddenCurrentBaseLookups;
+    availableRuns = [replacement, native];
+    currentBaseSha = liveBaseSha = "d".repeat(40);
+    currentMergeSha = "e".repeat(40);
+    currentMergeParents = [{ sha: liveBaseSha }, { sha: headSha }];
+    onSmokeSleep = () => {
+      native.status = "completed";
+      native.conclusion = "success";
+      native.run_attempt = 2;
+    };
+    try {
+      await check("success", false);
+      if (forbiddenCurrentBaseLookups <= beforeLiveReads || jobQueries.at(-1).run_id !== native.id) {
+        throw new Error("a dispatch with an advanced live base must fall back to independently qualified native event proof");
+      }
+      if (jobQueries.at(-1).attempt_number !== 2) {
+        throw new Error("native fallback must read the successful rerun attempt rather than reuse cancelled attempt evidence");
+      }
+    } finally {
+      onSmokeSleep = null;
+      currentBaseSha = liveBaseSha = baseSha;
+      currentMergeSha = mergeSha;
+      currentMergeParents = eventMergeParents;
+    }
+  })
+  .then(async () => {
+    const native = {
+      ...runtimeRun(653, runtimeTitle(baseSha, headSha, mergeSha)),
+      status: "completed", conclusion: "cancelled",
+    };
+    const replacement = dispatchRun(654, baseSha, headSha, mergeSha);
+    const latest = {
+      ...dispatchRun(655, baseSha, headSha, mergeSha),
+      created_at: "2026-09-21T00:00:00Z", conclusion: "failure",
+    };
+    const firstQuery = repositoryDispatchQueryCount;
+    availableRuns = [replacement, native];
+    onRepositoryDispatchQuery = (queryCount) => {
+      if (queryCount > firstQuery + 1) availableRuns = [latest, replacement, native];
+    };
+    try {
+      await check("success", true, `Runtime images run ${latest.id} did not complete successfully`);
+      if (jobQueries.at(-1).run_id !== replacement.id) {
+        throw new Error("the newer terminal failure must be observed after checking the original replacement proof");
+      }
+    } finally {
+      onRepositoryDispatchQuery = null;
+    }
   })
   .then(() => {
     const eventRun = {
@@ -2656,6 +2935,7 @@ checkPartialPaginationRetry().then(checkIdentityQuotaFailures).then(() => {
     eventMergeParents = [{ sha: baseSha }, { sha: headSha }];
     const queryStart = workflowRunQueries.length;
     const jobStart = jobQueries.length;
+    const beforeLiveReads = forbiddenCurrentBaseLookups;
     availableRuns = [
       runtimeRun(303, runtimeTitle(currentBaseSha, headSha, currentMergeSha)),
       runtimeRun(304, `Build Runtime Images secure-pr-artifact pr-42 head-${headSha} mode-required`),
@@ -2675,7 +2955,7 @@ checkPartialPaginationRetry().then(checkIdentityQuotaFailures).then(() => {
       if (jobQueries.length !== jobStart + 1 || jobQueries.at(-1).run_id !== 202) {
         throw new Error("Smoke Gate must select the exact successful event base/head/merge tuple");
       }
-      if (forbiddenCurrentBaseLookups !== 0) {
+      if (forbiddenCurrentBaseLookups !== beforeLiveReads) {
         throw new Error("Smoke Gate must not require the live base SHA to accept event-tuple smoke");
       }
     });
@@ -2737,8 +3017,9 @@ checkPartialPaginationRetry().then(checkIdentityQuotaFailures).then(() => {
     // malformed event data grants head-only success: exact current parents
     // and the typed refresh source are still mandatory.
     const originalEventSha = context.sha;
-    for (const missingEventSha of [undefined, "", "not-a-sha"]) {
+    for (const missingEventSha of [undefined, "", "not-a-sha", mergeSha]) {
       context.sha = missingEventSha;
+      eventMergeMissing = missingEventSha === mergeSha;
       availableRuns = [dispatchRun(506, liveBaseSha, headSha, currentMergeSha)];
       const jobStart = jobQueries.length;
       await check("success", false);
@@ -2752,6 +3033,7 @@ checkPartialPaginationRetry().then(checkIdentityQuotaFailures).then(() => {
       }
       currentMergeParents = [{ sha: liveBaseSha }, { sha: headSha }];
     }
+    eventMergeMissing = false;
     context.sha = originalEventSha;
   })
   .then(() => {
