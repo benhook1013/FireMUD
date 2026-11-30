@@ -10,6 +10,7 @@ import java.util.function.BiConsumer;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
@@ -132,10 +133,20 @@ public class CommonGrpcRequestBoundsAutoConfiguration {
     duration(keepAlive.getMaxIdle(), builder::maxConnectionIdle);
     duration(keepAlive.getMaxAge(), builder::maxConnectionAge);
     duration(keepAlive.getMaxAgeGrace(), builder::maxConnectionAgeGrace);
-    duration(keepAlive.getPermitTime(), builder::permitKeepAliveTime);
-    builder.permitKeepAliveWithoutCalls(keepAlive.isPermitWithoutCalls());
+    duration(platformPermitTime(keepAlive.getPermitTime()), builder::permitKeepAliveTime);
+    // Platform channels ping while idle, so servers always admit idle pings.
+    builder.permitKeepAliveWithoutCalls(true);
     builder.maxInboundMetadataSize(
         Math.toIntExact(properties.getMaxInboundMetadataSize().toBytes()));
+  }
+
+  /**
+   * Returns the configured permit time, capped at the platform channel ping interval. The framework
+   * default of five minutes would refuse platform pings on idle connections.
+   */
+  static Duration platformPermitTime(Duration configured) {
+    Duration client = GrpcChannelFactory.KEEP_ALIVE_TIME;
+    return configured == null || configured.compareTo(client) > 0 ? client : configured;
   }
 
   private static void duration(Duration duration, BiConsumer<Long, TimeUnit> apply) {
