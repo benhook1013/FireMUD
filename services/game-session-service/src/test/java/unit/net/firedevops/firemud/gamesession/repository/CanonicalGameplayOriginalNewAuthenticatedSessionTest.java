@@ -269,8 +269,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void strictFinalReaderRejectsUnknownDuplicateTrailingMalformedAndOversizeJson() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var unbound = template(fixture);
-        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
+        var template = template(fixture)) {
       byte[] candidate = template.finalCasTemplateBytes();
       byte[] complete = finalizeTemplate(candidate, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
       try {
@@ -298,8 +297,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void strictFinalReaderRejectsMissingNullPlaceholderAndChangedAnchors() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var unbound = template(fixture);
-        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
+        var template = template(fixture)) {
       byte[] templateBytes = template.finalCasTemplateBytes();
       byte[] complete =
           finalizeTemplate(templateBytes, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
@@ -342,8 +340,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void finalCasReadbackAllowsOnlyAdmissionAndContinuityTimeSlotsToChange() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var unbound = template(fixture);
-        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
+        var template = template(fixture)) {
       byte[] templateBytes = template.finalCasTemplateBytes();
       byte[] complete =
           finalizeTemplate(templateBytes, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);

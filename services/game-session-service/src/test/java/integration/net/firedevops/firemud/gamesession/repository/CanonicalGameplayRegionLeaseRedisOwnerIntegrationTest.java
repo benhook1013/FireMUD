@@ -92,7 +92,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
           if (live && "INITIALIZE".equals(action)) {
             assertThat(redis.admin().get(keys[0])).containsExactly(ascii(token));
             assertThat(redis.admin().pttl(keys[0])).isPositive();
-            assertThat(redis.admin().pexpiretime(keys[0])).isLessThanOrEqualTo(Long.parseLong(deadline));
+            assertThat(redis.admin().pexpiretime(keys[0]))
+                .isLessThanOrEqualTo(Long.parseLong(deadline));
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_operation_id")))
                 .containsExactly(ascii(operationId));
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_source_digest")))

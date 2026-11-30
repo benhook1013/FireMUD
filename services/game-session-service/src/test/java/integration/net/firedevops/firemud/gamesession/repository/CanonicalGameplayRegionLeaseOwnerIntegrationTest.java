@@ -2672,8 +2672,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-  void laterPlacementReusesCurrentGrantAndPreservesInitialTimelineProvenance(boolean expireBeforeBridge)
-      throws Exception {
+  void laterPlacementReusesCurrentGrantAndPreservesInitialTimelineProvenance(
+      boolean expireBeforeBridge) throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema schema = newTestSchema();
     try (var compositionPool = newCompositionPool(schema)) {
