@@ -250,6 +250,68 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void resolverMethodTimeoutShortensStandardTlsChannelButNotCapacityChannel() throws Exception {
+    AtomicInteger calls = new AtomicInteger();
+    Server server =
+        startServer(
+            "account",
+            new AccountServiceGrpc.AccountServiceImplBase() {
+              @Override
+              public void commitTenantCapacityAdmission(
+                  CommitTenantCapacityAdmissionRequest request,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                calls.incrementAndGet();
+                try {
+                  TimeUnit.MILLISECONDS.sleep(300);
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                }
+                // A recognizable delayed response, distinct from a client-side timeout.
+                observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+              }
+            });
+    var resolver =
+        new ServiceConfigNameResolverProvider(
+            server.getPort(), "capacity-timeout-test", Map.of("timeout", "0.05s"));
+    var registry = NameResolverRegistry.getDefaultRegistry();
+    registry.register(resolver);
+    try {
+      String target = resolver.getDefaultScheme() + ":///account";
+      var tls = pki.clientProperties(directory, pki.identity("client"));
+      var factory = new GrpcChannelFactory();
+      var wire =
+          TenantCapacityAdmissionGrpcCodec.toRequest(CapacityAdmissionTestFixture.playerRequest());
+      for (boolean dedicated : new boolean[] {false, true}) {
+        var channel =
+            dedicated
+                ? factory.buildChannelWithoutRetries(target, 6565, tls, true)
+                : factory.buildChannel(target, 6565, tls, true);
+        try {
+          assertThatThrownBy(() ->
+                  AccountServiceGrpc.newBlockingStub(channel)
+                      .withDeadlineAfter(5, TimeUnit.SECONDS)
+                      .commitTenantCapacityAdmission(wire))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure ->
+                      assertThat(failure.getStatus().getCode())
+                          .isEqualTo(
+                              dedicated
+                                  ? Status.Code.FAILED_PRECONDITION
+                                  : Status.Code.DEADLINE_EXCEEDED));
+        } finally {
+          channel.shutdownNow();
+          assertThat(channel.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+      }
+      assertThat(calls).hasPositiveValue();
+    } finally {
+      registry.deregister(resolver);
+      stop(server);
+    }
+  }
+
+  @Test
   void resolverRetryPolicyRetriesStandardChannelButNotCapacityCommit() throws Exception {
     AtomicInteger calls = new AtomicInteger();
     Server server =
@@ -265,7 +327,7 @@ class AccountTenantCapacityClientMtlsTest {
                 observer.onError(Status.UNAVAILABLE.asRuntimeException());
               }
             });
-    var resolver = new RetryPolicyNameResolverProvider(server.getPort());
+    var resolver = ServiceConfigNameResolverProvider.retryPolicy(server.getPort());
     var registry = NameResolverRegistry.getDefaultRegistry();
     registry.register(resolver);
     try {
@@ -833,6 +895,39 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void pauseBetweenPairedClockSamplesIsSampledAgainInsteadOfSpendingTheBudget() throws Exception {
+    var calls = new AtomicInteger();
+    Server server = server("account", calls, false);
+    var paused = new AtomicBoolean();
+    var clock = mock(Clock.class);
+    var afterPause = CapacityAdmissionTestFixture.NOW.plusMillis(1_500);
+    when(clock.instant())
+        .thenAnswer(ignored -> {
+          if (!paused.get()) return CapacityAdmissionTestFixture.NOW;
+          // The first read after arming pauses between the monotonic and wall-clock samples.
+          if (paused.compareAndSet(true, false)) TimeUnit.MILLISECONDS.sleep(1_500);
+          return afterPause;
+        });
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            new GrpcChannelFactory(),
+            clock)) {
+      client.init();
+      var request = CapacityAdmissionTestFixture.playerRequest();
+      var first = client.commit(request, deadline());
+      paused.set(true);
+      // 1.5 s remain after the pause; anchoring on the pre-pause sample would leave none.
+      long absoluteDeadline = CapacityAdmissionTestFixture.NOW.toEpochMilli() + 3_000L;
+      assertThat(client.commit(request, absoluteDeadline)).isEqualTo(first);
+      assertThat(calls).hasValue(2);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void explicitRemainingBudgetBoundsAStalledAccountCall() throws Exception {
     AtomicInteger calls = new AtomicInteger();
     AtomicBoolean respond = new AtomicBoolean(true);
@@ -1292,11 +1387,36 @@ class AccountTenantCapacityClientMtlsTest {
     }
   }
 
-  private static final class RetryPolicyNameResolverProvider extends NameResolverProvider {
+  /** Test-only resolver that supplies one Account commit method config. */
+  private static final class ServiceConfigNameResolverProvider extends NameResolverProvider {
     private final int port;
+    private final String scheme;
+    private final Map<String, ?> methodSettings;
 
-    private RetryPolicyNameResolverProvider(int port) {
+    private static ServiceConfigNameResolverProvider retryPolicy(int port) {
+      return new ServiceConfigNameResolverProvider(
+          port,
+          "capacity-retry-test",
+          Map.of(
+              "retryPolicy",
+              Map.of(
+                  "maxAttempts",
+                  2.0,
+                  "initialBackoff",
+                  "0.01s",
+                  "maxBackoff",
+                  "0.01s",
+                  "backoffMultiplier",
+                  1.0,
+                  "retryableStatusCodes",
+                  List.of("UNAVAILABLE"))));
+    }
+
+    private ServiceConfigNameResolverProvider(
+        int port, String scheme, Map<String, ?> methodSettings) {
       this.port = port;
+      this.scheme = scheme;
+      this.methodSettings = methodSettings;
     }
 
     @Override
@@ -1311,7 +1431,7 @@ class AccountTenantCapacityClientMtlsTest {
 
     @Override
     public String getDefaultScheme() {
-      return "capacity-retry-test";
+      return scheme;
     }
 
     @Override
@@ -1322,32 +1442,20 @@ class AccountTenantCapacityClientMtlsTest {
     @Override
     public NameResolver newNameResolver(URI targetUri, NameResolver.Args args) {
       if (!getDefaultScheme().equals(targetUri.getScheme())) return null;
+      var methodConfig =
+          new java.util.HashMap<String, Object>(
+              Map.of(
+                  "name",
+                  List.of(
+                      Map.of(
+                          "service",
+                          AccountServiceGrpc.SERVICE_NAME,
+                          "method",
+                          "CommitTenantCapacityAdmission"))));
+      methodConfig.putAll(methodSettings);
       var serviceConfig =
           args.getServiceConfigParser()
-              .parseServiceConfig(
-                  Map.of(
-                      "methodConfig",
-                      List.of(
-                          Map.of(
-                              "name",
-                              List.of(
-                                  Map.of(
-                                      "service",
-                                      AccountServiceGrpc.SERVICE_NAME,
-                                      "method",
-                                      "CommitTenantCapacityAdmission")),
-                              "retryPolicy",
-                              Map.of(
-                                  "maxAttempts",
-                                  2.0,
-                                  "initialBackoff",
-                                  "0.01s",
-                                  "maxBackoff",
-                                  "0.01s",
-                                  "backoffMultiplier",
-                                  1.0,
-                                  "retryableStatusCodes",
-                                  List.of("UNAVAILABLE"))))));
+              .parseServiceConfig(Map.of("methodConfig", List.of(methodConfig)));
       return new NameResolver() {
         @Override
         public String getServiceAuthority() {

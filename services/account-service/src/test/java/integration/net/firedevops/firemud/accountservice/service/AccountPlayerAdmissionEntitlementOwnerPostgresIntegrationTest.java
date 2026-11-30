@@ -569,9 +569,8 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     assertThat(f.dsl.fetchSingle(countDeniedReservations, identity).get("n", Long.class)).isZero();
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void expiredOriginalEvaluationRetainsOnlyTheExactDenial(boolean scopeElapsed) {
+  @Test
+  void expiredOriginalEvaluationRetainsOnlyTheExactDenial() {
     Fixture f = fixture(true, true);
     var request = capacityRequest(f);
     var expiry = request.evidence().expiresAt();
@@ -581,10 +580,8 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             + " WHERE tenant_uuid=? AND owner_service='game-session-service'";
     var originalUsage = f.dsl.fetchSingle(usage, f.tenantId).intoMap();
 
-    var scope = (Map<?, ?>) request.evidence().fields().get("target");
-    var scopeExpiry = Instant.parse((String) scope.get("connectScopeExpiresAt"));
-    assertThat(scopeExpiry).isAfterOrEqualTo(expiry);
-    f.clock.setInstant(scopeElapsed ? scopeExpiry : expiry.plus(1, ChronoUnit.MICROS));
+    // PostgreSQL already shows the evaluation expired, so the owner denies before it reads the
+    // delegation or connect scope; their lifetimes do not affect this outcome.
     var decisionId = new AtomicReference<UUID>();
     assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
         .isInstanceOfSatisfying(

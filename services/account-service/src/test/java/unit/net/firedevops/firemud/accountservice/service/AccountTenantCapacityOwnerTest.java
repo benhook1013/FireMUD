@@ -77,6 +77,8 @@ class AccountTenantCapacityOwnerTest {
     assertThat(resource).isNotNull();
     try (resource) {
       var corpus = JsonMapper.builder().build().readTree(resource);
+      assertThat(corpus.path("rejectedUsage").isArray()).isTrue();
+      assertThat(corpus.path("rejectedUsage").size()).isPositive();
       for (var vector : corpus.path("rejectedUsage")) {
         DSLContext dsl = mock(DSLContext.class);
         Record usage = mock(Record.class);
@@ -395,6 +397,27 @@ class AccountTenantCapacityOwnerTest {
               assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE);
               assertThat(failure.durableDenialId()).isNull();
             });
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
+  void nonCreatingEvidenceWhoseExactScopeExpiresWithItIsStale() throws Exception {
+    var f = new Fixture(false, qualifiedRequest(false));
+    f.existing = false;
+    f.retained = true;
+    var scope = qualifySources(f).scope();
+    // Fresh at the first sample; the exact scope and its evaluation then expire together.
+    when(f.scopes.findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request)))
+        .thenAnswer(ignored -> {
+          f.scopeElapsed = true;
+          f.databaseExpired = true;
+          return Optional.of(scope);
+        });
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 

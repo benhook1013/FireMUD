@@ -59,6 +59,9 @@ public final class AccountTenantCapacityClient
     this.clock = Objects.requireNonNull(clock);
   }
 
+  private static final long MAX_CLOCK_BRACKET_MILLIS = 50;
+  private static final int MAX_CLOCK_BRACKETS = 3;
+
   public void init() throws IOException {
     requireNoAmbientSql("Capacity client initialization requires no SQL transaction");
     initOnce("Capacity client is closed", "Account capacity unavailable");
@@ -130,10 +133,18 @@ public final class AccountTenantCapacityClient
         TimeUnit.SECONDS.toMillis(TenantCapacityAdmissionGrpcCodec.CALL_DEADLINE_SECONDS);
     Deadline maximum = Deadline.after(maximumMillis, TimeUnit.MILLISECONDS);
     requireNoAmbientSql("Capacity request requires no ambient SQL");
-    // Anchor conversion near the wall-clock sample, not at invocation entry. A pause
-    // during sampling can only shorten the bound; it must never extend the caller budget.
-    Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
-    Instant sampledInstant = clock.instant();
+    // Bracket the wall-clock read with monotonic samples and anchor on the earlier edge, so the
+    // conversion can only shorten the caller budget. A bracket widened by a pause would waste
+    // that pause, so it is sampled again while the invocation cap still allows.
+    Deadline sampledAt;
+    Instant sampledInstant;
+    int brackets = 0;
+    do {
+      sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+      sampledInstant = clock.instant();
+    } while (-sampledAt.timeRemaining(TimeUnit.MILLISECONDS) > MAX_CLOCK_BRACKET_MILLIS
+        && ++brackets < MAX_CLOCK_BRACKETS
+        && !maximum.isExpired());
     var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
     if (request.context().owner() != TenantCapacityAdmission.Owner.GAME_SESSION
         || !namespace.equals(request.targetNamespace()))

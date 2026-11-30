@@ -180,9 +180,11 @@ public final class AccountTenantCapacityOwner {
           Instant scopeExpiresAt = exactScopeExpiry(request, parsed);
           if (!evidence.permitsCreation()) {
             var lifetime = capacity.lifetime(evidence, scopeExpiresAt);
-            if (delegationElapsed || lifetime.scopeElapsed()) throw unavailable();
+            // Expiry decides first, as on the creating path; an exact source that elapsed with
+            // it does not turn a stale evaluation into a source failure.
             if (lifetime.evaluationExpired())
               throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+            if (delegationElapsed || lifetime.scopeElapsed()) throw unavailable();
             throw new CapacityException(Failure.TENANT_BILLING_BLOCKED);
           }
           Record usage = capacity.usage(request);
