@@ -1033,7 +1033,8 @@ assert jobs["retire-identity"]["if"] == (
 for job_name in ("destroy-runtime", "retire-identity"):
     assert "certificate_identity_mode" not in jobs[job_name]["if"], job_name
 assert validate_job["if"] == (
-    "${{ (github.event_name == 'workflow_run' && "
+    "${{ vars.PREVIEW_GITHUB_HOSTED_CLUSTER_ACCESS == 'true' && ("
+    "(github.event_name == 'workflow_run' && "
     "github.event.workflow_run.conclusion == 'success' && "
     "github.event.workflow_run.head_repository.full_name == github.repository && "
     "github.event.workflow_run.name == 'PR Preview Environment' && "
@@ -1041,7 +1042,7 @@ assert validate_job["if"] == (
     "github.event.workflow_run.event == 'repository_dispatch')) || "
     "(github.event_name == 'pull_request_target' && "
     "github.event.action == 'closed' && "
-    "github.event.pull_request.head.repo.full_name == github.repository) }}"
+    "github.event.pull_request.head.repo.full_name == github.repository)) }}"
 )
 assert validate_job["permissions"] == {
     "actions": "read",

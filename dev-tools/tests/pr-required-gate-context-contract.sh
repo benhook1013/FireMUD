@@ -961,6 +961,9 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
         step = result_steps[0]
         if step["env"].get("HELM_TRANSACTION_PROOF") != "${{ needs.helm-transaction-proof.result }}":
             raise SystemExit("Validation enforcement must use the Helm transaction proof result")
+        # A gate can read only the results of its direct dependencies.
+        if "helm-transaction-proof" not in data["jobs"][gate_job].get("needs", []):
+            raise SystemExit("Validation Gate must depend directly on the Helm transaction proof")
         successful_results = {name: "success" for name, binding in step["env"].items()
                               if binding.endswith(".result }}")}
         validation_inputs = dict.fromkeys((

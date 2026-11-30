@@ -2536,7 +2536,7 @@ reconciler_pull_request_target_output="$TEMP_DIR/reconciler-pull-request-target.
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD=head-901 \
     FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5254,"name":"PR Preview Environment","head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5254,"name":"PR Preview Environment","event":"pull_request","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
 ) > "$reconciler_pull_request_target_output"
@@ -2545,6 +2545,25 @@ grep -Fqx \
   "$reconciler_pull_request_target_output"
 test ! -e "$FAKE_ANNOTATE_LOG"
 test ! -e "$FAKE_DISPATCH_LOG"
+
+reset_case
+# A PR-authored pull_request run can copy another PR's title; only its GitHub
+# association may let it suppress that PR's repair.
+reconciler_foreign_pull_request_output="$TEMP_DIR/reconciler-foreign-pull-request.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 \
+    FAKE_PR_901_REQUESTED_HEAD=head-901 \
+    FAKE_PR_901_PROOF_COMPLETE=false \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5255,"name":"PR Preview Environment","event":"pull_request","pull_requests":[{"number":902}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+PREVIEW_MAX_ACTIVE=2 \
+    bash "$RECONCILER_RUN"
+) > "$reconciler_foreign_pull_request_output" 2>&1 || true
+if grep -Fq "trusted consumer run 5255" "$reconciler_foreign_pull_request_output"; then
+  echo "a pull_request run bound to another PR suppressed PR #901 repair" >&2
+  exit 1
+fi
 
 reset_case
 reconciler_workflow_run_output="$TEMP_DIR/reconciler-workflow-run.out"

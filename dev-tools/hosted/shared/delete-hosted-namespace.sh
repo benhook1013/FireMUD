@@ -96,11 +96,18 @@ if [[ "$require_cleanup_proof" == true ]] &&
   exit 1
 fi
 delete_uid="${expected_namespace_uid:-$namespace_uid}"
+# A proof deletion also fences the marker read: any later update fails the delete.
+delete_resource_version=""
+if [[ "$require_cleanup_proof" == true ]] &&
+  ! delete_resource_version="$(jq -er '.metadata.resourceVersion | select(type == "string" and length > 0)' <<<"$namespace_json")"; then
+  echo "hosted namespace ${namespace} has no resourceVersion for proof deletion" >&2
+  exit 1
+fi
 
 delete_options="$(
   jq -cn \
-    --arg uid "$delete_uid" \
-    '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}'
+    --arg uid "$delete_uid" --arg resource_version "$delete_resource_version" \
+    '{apiVersion:"v1",kind:"DeleteOptions",preconditions:({uid:$uid} + (if $resource_version == "" then {} else {resourceVersion:$resource_version} end))}'
 )"
 delete_status=0
 printf '%s\n' "$delete_options" |

@@ -74,6 +74,12 @@ registry_manifest_state() {
       fi
       printf -v "$output_name" '%s' missing
       ;;
+    401)
+      # Drop the rejected bearer so the next call exchanges a fresh one.
+      unset 'registry_tokens[$repository_path]'
+      echo "GHCR rejected the cached pull bearer for $image; refusing to infer absence." >&2
+      return 1
+      ;;
     *)
       echo "Authenticated OCI manifest HEAD returned HTTP ${status} for $image; refusing to push." >&2
       return 1
@@ -215,26 +221,45 @@ preflight_fixed_digest_set() {
 
 # Classify the pr-merge-<sha> tags as complete, none, or partial. Tags are
 # write-once, so a complete set needs no rebuild and a partial set is a hold.
+# The PR publisher also pushes backup-verifier. A publisher can still be pushing
+# while this reads, so a partial set is reported only once its count stops growing.
 pr_merge_publication_state() {
   # Locals must not shadow the caller's output variable name.
-  local merge_sha="$1" output_name="$2" service tag_state present=0
+  local merge_sha="$1" output_name="$2" image tag_state present previous=-1 stable_reads=0
+  local -a images=("${services[@]}" backup-verifier) missing=()
   [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]] || {
     echo "PR merge SHA must be 40 lowercase hexadecimal characters." >&2
     return 1
   }
-  for service in "${services[@]}"; do
-    registry_manifest_state "ghcr.io/benhook1013/${service}:pr-merge-${merge_sha}" tag_state || return
-    if [[ "$tag_state" == existing ]]; then
-      present=$((present + 1))
-    else
-      echo "Missing: ghcr.io/benhook1013/${service}:pr-merge-${merge_sha}" >&2
+  while :; do
+    present=0
+    missing=()
+    for image in "${images[@]}"; do
+      registry_manifest_state "ghcr.io/benhook1013/${image}:pr-merge-${merge_sha}" tag_state || return
+      if [[ "$tag_state" == existing ]]; then
+        present=$((present + 1))
+      else
+        missing+=("$image")
+      fi
+    done
+    if (( present == ${#images[@]} )); then
+      printf -v "$output_name" '%s' complete
+      return
+    elif (( present == 0 )); then
+      printf -v "$output_name" '%s' none
+      return
     fi
+    if (( present == previous )); then
+      stable_reads=$((stable_reads + 1))
+    else
+      stable_reads=0
+    fi
+    previous=$present
+    if (( stable_reads >= ${PR_PUBLICATION_SETTLE_READS:-3} )); then
+      echo "Missing pr-merge-${merge_sha} images: ${missing[*]}" >&2
+      printf -v "$output_name" '%s' partial
+      return
+    fi
+    sleep "${PR_PUBLICATION_SETTLE_SECONDS:-30}"
   done
-  if (( present == ${#services[@]} )); then
-    printf -v "$output_name" '%s' complete
-  elif (( present == 0 )); then
-    printf -v "$output_name" '%s' none
-  else
-    printf -v "$output_name" '%s' partial
-  fi
 }

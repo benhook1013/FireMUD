@@ -44,13 +44,40 @@ def writes(permissions):
     return isinstance(permissions, dict) and any(value == "write" for value in permissions.values())
 
 
+def top_level_or(body):
+    depth, quoted = 0, False
+    for index, char in enumerate(body):
+        if char == "'":
+            quoted = not quoted
+        elif not quoted and char == "(":
+            depth += 1
+        elif not quoted and char == ")":
+            depth -= 1
+        elif not quoted and depth == 0 and body.startswith("||", index):
+            return True
+    return False
+
+
+def guarded(condition, guard):
+    """The guard must be a required top-level conjunct, not one side of an OR."""
+    body = condition.strip()
+    if not (body.startswith("${{") and body.endswith("}}")):
+        return False
+    body = body[3:-2].strip()
+    for prefix in ("always() && ", "!cancelled() && "):
+        if body.startswith(prefix):
+            body = body[len(prefix):]
+    return (body == guard or body.startswith(guard + " && ")) and not top_level_or(body)
+
+
 def violations(name, workflow):
     found = []
     if not triggers(workflow) & PRIVILEGED:
         return found
     for job_name, job in (workflow.get("jobs") or {}).items():
         permissions = job.get("permissions", workflow.get("permissions"))
-        secrets = set(re.findall(r"secrets\.([A-Za-z_]+)", str(job))) - {"GITHUB_TOKEN"}
+        # Workflow-level env is inherited by every job.
+        secrets = set(re.findall(r"secrets\.([A-Za-z_]+)", str(job) + str(workflow.get("env", "")))) - {"GITHUB_TOKEN"}
         for step in job.get("steps") or []:
             if not str(step.get("uses", "")).startswith("actions/checkout@"):
                 continue
@@ -62,7 +89,7 @@ def violations(name, workflow):
                 continue
             if (name, job_name) in PROTECTED_BRANCH_JOBS:
                 guard = PROTECTED_BRANCH_JOBS[(name, job_name)]
-                if guard and guard not in str(job.get("if", "")):
+                if guard and not guarded(str(job.get("if", "")), guard):
                     found.append(f"{name}:{job_name} publication job can run for PR or dispatch events")
                 continue
             if writes(permissions) or secrets:
@@ -124,6 +151,20 @@ unguarded = {
     ]}},
 }
 assert violations("runtime-images.yml", unguarded), "unguarded publication job must fail"
+disjunction = {"on": {"repository_dispatch": {}}, "jobs": {"build-runtime-images": {
+    "if": "${{ (github.event_name != 'pull_request' && github.event_name != 'repository_dispatch') || github.event_name == 'repository_dispatch' }}",
+    "permissions": {"packages": "write"},
+    "steps": [{"uses": "actions/checkout@x", "with": {"ref": "x", "persist-credentials": "false"}}]}}}
+assert violations("runtime-images.yml", disjunction), "a guard inside an OR must fail"
+protected_only = {"on": {"repository_dispatch": {}}, "jobs": {"build-runtime-images": {
+    "if": "${{ always() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && (github.ref == 'a' || github.ref == 'b') }}",
+    "permissions": {"packages": "write"},
+    "steps": [{"uses": "actions/checkout@x", "with": {"ref": "x", "persist-credentials": "false"}}]}}}
+assert not violations("runtime-images.yml", protected_only), "a conjunctive protected guard is allowed"
+workflow_secret = {"on": {"workflow_run": {}}, "env": {"TOKEN": "${{ secrets.DEPLOY_TOKEN }}"},
+    "jobs": {"build": {"permissions": {"contents": "read"}, "steps": [
+        {"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}
+assert violations("fixture.yml", workflow_secret), "a workflow-level secret reaches candidate checkouts"
 read_only = {
     "on": {"repository_dispatch": {}},
     "jobs": {"smoke": {"permissions": {"contents": "read"}, "steps": [

@@ -211,7 +211,6 @@ docker() {
             printf '%q ' compose "${compose_options[@]}" "$@" >>"$TEST_OWNERSHIP_DIR/disallowed-compose-operations"
             return 96
           }
-          touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.docker-config-json"
           local model_file="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.rendered.json"
           local restarted_file="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.reloaded.json"
           command docker compose "${compose_options[@]}" "$@" >"$model_file" || return $?
@@ -223,6 +222,8 @@ docker() {
               $reloaded.image == $gateway and ($reloaded.volumes == $rendered.volumes) and
               any($reloaded.volumes[]; .type == "bind" and (.source | startswith($root + "/")))
             ' "$model_file" "$restarted_file" >/dev/null || return $?
+          # Record only a render that also reloaded with the expected Gateway.
+          touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.docker-config-json"
           cat "$model_file"
           return 0
         fi

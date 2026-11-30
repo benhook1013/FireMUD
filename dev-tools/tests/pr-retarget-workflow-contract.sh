@@ -645,7 +645,7 @@ if "github.sha" in concurrency_group.split("github.event_name == 'repository_dis
 # Execute the workflow-level selector before its dispatcher can classify a CI
 # callback. Only pull_request runs cancel; callbacks and refreshes never do.
 assert runtime["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
-assert "queue" not in runtime["concurrency"]
+assert runtime["concurrency"]["queue"] == "max", "pending protected publications must not replace each other"
 
 def callback_group(branch, source_id, source_attempt, source_event="pull_request", head="a" * 40):
     values = {

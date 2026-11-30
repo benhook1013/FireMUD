@@ -15,12 +15,14 @@ run-name: Build Runtime Images ${{ (github.event_name == 'pull_request' || githu
 permissions:
   contents: read
 
-# One running and one pending run per PR, typed refresh tuple or protected
-# commit; a newer pending duplicate replaces an older pending one.
+# One group per PR, typed refresh tuple or protected commit. The queue keeps
+# every pending request, so a main request cannot replace a pending develop
+# publication of the same commit; PR pushes still cancel the older PR build.
 concurrency:
   group: runtime-images-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number != '' && github.event.client_payload.base_sha != '' && github.event.client_payload.head_sha != '' && github.event.client_payload.merge_sha != '' && format('pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.client_payload.pr_number, github.event.client_payload.base_sha, github.event.client_payload.head_sha, github.event.client_payload.merge_sha)) || (github.event_name == 'repository_dispatch' && format('repository-dispatch-run-{0}', github.run_id)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && format('ci-pr-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop') && format('protected-sha-{0}', github.event.workflow_run.head_sha)) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && format('protected-sha-{0}', github.sha)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && format('ci-push-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && format('metadata-{0}', github.run_id) || 'required' }}
   # A newer PR push replaces the running PR build; other events never cancel.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  queue: max
 
 jobs:
   changes:
@@ -398,7 +400,7 @@ jobs:
               echo "All pr-merge-${MERGE_SHA} runtime images already exist; skipping the rebuild." ;;
             none) echo "already_published=false" >> "$GITHUB_OUTPUT" ;;
             *)
-              echo "::error title=Partial PR runtime publication::Some pr-merge-${MERGE_SHA} tags exist and others do not. A rebuild cannot match the published images. Delete the partial tags or push a new PR head." >&2
+              echo "::error title=Partial PR runtime publication::Some pr-merge-${MERGE_SHA} tags exist and others do not, and the set stopped growing. A rebuild cannot match the published images. Re-run the original publisher while its source archive exists; otherwise delete the partial tags or push a new PR head." >&2
               exit 1
               ;;
           esac

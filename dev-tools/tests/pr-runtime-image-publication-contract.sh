@@ -1284,7 +1284,8 @@ services = [service for service in Path(sys.argv[1]).read_text().splitlines() if
 root = Path(sys.argv[2])
 for mode in ("candidate", "fixed"):
     inventory = {service: "sha256:" + hashlib.sha256(f"{mode}:{service}".encode()).hexdigest() for service in services}
-    assert len(set(inventory.values())) == len(services) == 11
+    if not len(set(inventory.values())) == len(services) == 11:
+        raise SystemExit("runtime digest fixture must cover 11 distinct services")
     (root / f"{mode}-digests.json").write_text(json.dumps(inventory, separators=(",", ":"), sort_keys=True))
 PY_RUNTIME_DIGESTS
 
@@ -1345,7 +1346,8 @@ for service, digest in json.loads(digests).items():
     if branch == "develop":
         tags.append("latest")
     expected += [f"buildx imagetools create --prefer-index=false --tag {repository}:{tag} {repository}@{digest}" for tag in tags]
-assert Path(writes).read_text().splitlines() == expected
+if Path(writes).read_text().splitlines() != expected:
+    raise SystemExit("promotion write trace differs from the expected alias writes")
 PY_ALIASES
 }
 expected_account='ghcr.io/benhook1013/account-service'
@@ -1383,12 +1385,14 @@ import sys
 root, head, digest_map = sys.argv[1:]
 paths = [f"benhook1013/{service}" for service in json.loads(digest_map)]
 root = Path(root)
-assert Counter((root / "runtime-token-log").read_text().splitlines()) == Counter(
+if Counter((root / "runtime-token-log").read_text().splitlines()) != Counter(
     f"scope=repository:{path}:pull" for path in paths
-)
-assert Counter((root / "runtime-manifest-log").read_text().splitlines()) == Counter(
+):
+    raise SystemExit("registry token exchange must happen once per repository")
+if Counter((root / "runtime-manifest-log").read_text().splitlines()) != Counter(
     f"{path}/manifests/{tag}" for path in paths for tag in [head, head, "develop", "latest"]
-)
+):
+    raise SystemExit("registry manifest reads differ from the expected trace")
 PY_TOKEN_CACHE
 if grep -Fvxq "$head_sha" "$fixture_dir/runtime-head-reads"; then
   echo "unchanged-A publication observed an unexpected branch head" >&2

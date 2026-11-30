@@ -26,9 +26,10 @@ done
 
 if [[ $# -eq 1 ]]; then
   image_tag="${1,,}"
-  # Protected branch builds are workflow_run runs whose head is the branch SHA.
+  # The one-SHA caller is dev-demo: only the develop branch build counts, never
+  # a main build of the same commit.
   producer_query="event=workflow_run&head_sha=${image_tag}"
-  producer_title=" sha-${image_tag}"
+  producer_title=" branch-develop sha-${image_tag}"
 else
   merge_sha="${1,,}"
   image_tag="pr-merge-${merge_sha}"
@@ -56,9 +57,10 @@ all_images_exist() {
 # Prints the newest exact producer run as "<status> <conclusion>", if any.
 newest_producer() {
   local query runs
+  # Either lookup failing makes the inventory inconclusive.
   runs="$(for query in "$producer_query" ${native_query:+"$native_query"}; do
     gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/runtime-images.yml/runs?${query}&per_page=50" \
-      --jq '.workflow_runs[]'
+      --jq '.workflow_runs[]' || exit 1
   done)" || return 1
   jq -rs --arg title "$producer_title" '
     [.[] | select((.display_title | type) == "string" and (.display_title | endswith($title)))]
@@ -79,11 +81,19 @@ while :; do
   if producer="$(newest_producer)"; then
     case "$producer" in
       "completed failure" | "completed cancelled" | "completed timed_out" | "completed startup_failure")
-        # The publisher can still be finishing a tag set from an older success.
-        if ! all_images_exist; then
+        # The publisher can still be finishing a tag set from an older success,
+        # so recheck. Only positively missing tags end the wait; an unavailable
+        # registry keeps polling within the deadline.
+        recheck=0
+        all_images_exist || recheck=$?
+        if (( recheck == 0 )); then
+          echo "All runtime images for ${image_tag} exist in GHCR."
+          exit 0
+        elif (( recheck == 1 )); then
           echo "::error title=Runtime images unavailable::The newest runtime-images run for ${image_tag} ended ${producer#completed } and the images are not published." >&2
           exit 1
         fi
+        echo "GHCR lookup failed; retrying." >&2
         ;;
     esac
   else
