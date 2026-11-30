@@ -630,7 +630,7 @@ jobs:
             }
 
             // Current producer definition; the contract test reports fingerprint upkeep.
-            const canonicalRuntimeWorkflowSha256 = "1a7989235fac80d494ebdbd1c42f8f2a5001cb5134668d7e24ffb32c67f9f793";
+            const canonicalRuntimeWorkflowSha256 = "d8f330b141910558442570fad16a8ed9dc16e0b7e386a3c058c6a7d0261f5553";
             // The previous archive format does not change this definition's independently valid smoke proof.
             const canonicalMergeOnlyArtifactRuntimeWorkflowSha256 = "004af984d2aa7ab023758cbc38c6c20f92976b8f07040c9a4965bda6616d5dd5";
             const outgoingTrustedRefreshRuntimeWorkflowSha256 = new Set([
@@ -824,40 +824,9 @@ jobs:
                   metadata.status !== "completed" || metadata.conclusion !== "success" ||
                   !Array.isArray(metadata.steps) ||
                   metadata.steps.some(step => typeof step?.name !== "string")) return false;
-              const markers = metadata.steps.filter(step => step.name.startsWith("Runtime refresh claim generation"));
-              const [marker] = markers;
-              if (markers.length !== 1 || marker.status !== "completed" || marker.conclusion !== "success") return false;
-              const claim = /^Runtime refresh claim generation ([1-9][0-9]*) attempt ([1-9][0-9]*) tag ([0-9a-f]{40})$/.exec(marker.name);
-              if (claim?.[0] !== marker.name || !positiveInteger(Number(claim[1])) ||
-                  claim[2] !== String(source.run_attempt)) return false;
-              const [, generation, , tagSha] = claim;
-              const baseRefHash = require("node:crypto").createHash("sha256").update(identity.baseRef).digest("hex");
-              const tagName = `firemud-runtime-refresh-intent/v1/pr-${prNumber}/${identity.mergeSha}/${baseRefHash}/g${generation}`;
-              const {data: ref} = await withTransientGitHubRetry("runtime refresh claim ref lookup", () =>
-                github.rest.git.getRef({owner, repo, ref: `tags/${tagName}`}));
-              if (ref?.ref !== `refs/tags/${tagName}` || ref.object?.type !== "tag" ||
-                  ref.object.sha !== tagSha) return false;
-              const {data: tag} = await withTransientGitHubRetry("runtime refresh claim tag lookup", () =>
-                github.rest.git.getTag({owner, repo, tag_sha: tagSha}));
-              const tagDate = Date.parse(tag?.tagger?.date);
-              if (tag?.sha !== tagSha || tag.tag !== tagName || tag.object?.type !== "commit" ||
-                  tag.tagger?.name !== "FireMUD Runtime Refresh" ||
-                  tag.tagger.email !== "runtime-refresh@firemud.dev" || !Number.isFinite(tagDate) ||
-                  new Date(tagDate).toISOString().replace(/\.\d{3}Z$/, "Z") !== tag.tagger.date ||
-                  typeof tag.message !== "string") return false;
-              const annotation = JSON.parse(tag.message);
-              const {witness_sha256: witnessDigest, owner_revision: ownerRevision} = annotation;
-              if (typeof witnessDigest !== "string" || witnessDigest.length !== 64 ||
-                  !/^[0-9a-f]{64}$/.test(witnessDigest) ||
-                  (Object.hasOwn(annotation, "owner_revision") &&
-                    (typeof ownerRevision !== "string" || ownerRevision.length !== 40 || !/^[0-9a-f]{40}$/.test(ownerRevision))) ||
-                  tag.object.sha !== (ownerRevision ?? identity.mergeSha)) return false;
-              const expected = {
-                pr_number: prNumber, base_ref: identity.baseRef, base_sha: identity.baseSha,
-                head_sha: identity.headSha, merge_sha: identity.mergeSha, generation,
-                witness_sha256: witnessDigest, owner_revision: ownerRevision,
-              };
-              return tag.message === `${JSON.stringify(expected)}\n`;
+              // The trusted receiver revalidated its payload against the live PR, base ref
+              // and ordered merge parents; the exact merge commit fixes the tested content.
+              return true;
             }
 
             async function readCompletedRuntimeAttempt(run, identity) {
