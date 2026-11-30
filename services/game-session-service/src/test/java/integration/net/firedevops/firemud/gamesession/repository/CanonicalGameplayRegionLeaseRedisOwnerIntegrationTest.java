@@ -47,13 +47,13 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(PORT);
 
   @Test
-  void expiredTimelineProbeAndInitializeReturnNoWriteRefusal() throws Exception {
+  void expiredTimelineProbeAndInitializeRefuseBeforeAnyWrite() throws Exception {
     try (RedisFixture redis = RedisFixture.open();
         var connection = redis.ownerClient().connect(ByteArrayCodec.INSTANCE);
         var input =
             getClass()
                 .getClassLoader()
-                .getResourceAsStream("redis/lua/game-session-region-timeline-initialize-v2.lua")) {
+                .getResourceAsStream("redis/lua/game-session-region-timeline-initialize.lua")) {
       var commands = connection.sync();
       String sha = commands.scriptLoad(input.readAllBytes());
       assertThat(commands.aclWhoami()).isEqualTo(PRINCIPAL);

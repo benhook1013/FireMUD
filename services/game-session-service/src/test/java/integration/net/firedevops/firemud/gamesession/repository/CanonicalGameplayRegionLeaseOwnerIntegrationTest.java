@@ -520,7 +520,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       try (InputStream input =
           getClass()
               .getClassLoader()
-              .getResourceAsStream("redis/lua/game-session-region-timeline-initialize-v2.lua")) {
+              .getResourceAsStream("redis/lua/game-session-region-timeline-initialize.lua")) {
         assertThat(input).isNotNull();
         script = input.readAllBytes();
       }
@@ -717,10 +717,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
   }
 
-  @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-  void installationReleasesOrRetainsDefinitiveRedisExpiryForExactRetry(boolean refuseFirstCleanup)
-      throws Exception {
+  @Test
+  void installationHoldsTheClaimAfterAPhysicalRedisDeadlineRefusal() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
     try (RedisFixture redis = RedisFixture.open()) {
@@ -739,20 +737,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var preparation =
           prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
       var deadlineObservation = new PreparedTimelineDeadlineObservation(redis.ownerClient(), true);
-      var controlledRepository = org.mockito.Mockito.spy(statusRepository);
-      var scopedRepositoryCalls = new java.util.concurrent.atomic.AtomicInteger();
-      org.mockito.Mockito.doAnswer(
-              invocation -> {
-                int call = scopedRepositoryCalls.incrementAndGet();
-                // The first scope installs. Its definitive Redis refusal asks for a second,
-                // independent SQL cleanup scope. Refuse only that controlled cleanup attempt.
-                if (refuseFirstCleanup && call == 2) {
-                  throw new IllegalStateException("controlled first cleanup refusal");
-                }
-                return statusRepository.forBudget(invocation.getArgument(0));
-              })
-          .when(controlledRepository)
-          .forBudget(org.mockito.ArgumentMatchers.any());
       world.resetReads();
       // The second source read occurs after Redis preflight, before the irreversible SQL claim.
       world.setAfterRead(
@@ -760,7 +744,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var owner =
           new CanonicalGameplayRegionLeaseOwner(
               inventory,
-              controlledRepository,
+              statusRepository,
               redisOwner,
               incarnationSource,
               world.resolver(),
@@ -815,32 +799,11 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         redis.ownerClient().removeListener(observedOwnerCommand);
       }
       world.setAfterRead(2, () -> {});
-      if (refuseFirstCleanup) {
-        assertThat(scopedRepositoryCalls).hasValue(2);
-        assertThat(
-                testSchema
-                    .dsl()
-                    .fetchSingle(
-                        "SELECT phase FROM game_session_region_timeline_preparation"
-                            + " WHERE initialization_operation_id = ?",
-                        preparation.operationId())
-                    .get(0, String.class))
-            .isEqualTo("INITIALIZING");
-        // The real callback retained the proof, which the same owner must discover by transition.
-        assertThat(owner.installForTransition(TRANSITION_ID, world.request())).isNotNull();
-      } else {
-        assertPreparedTimelineUnchanged(
-            testSchema.dsl(), statusRepository, redis, source, preparation);
-        var retry =
-            owner(
-                inventory,
-                statusRepository,
-                redisOwner,
-                world,
-                "fresh-after-definitive-no-write",
-                incarnationSource);
-        assertThat(retry.installForTransition(TRANSITION_ID, world.request())).isNotNull();
-      }
+      // A definitive -3 after the single-use claim still leaves the scope held.
+      assertHeldWithoutRedisWrites(testSchema.dsl(), statusRepository, redis, source, preparation);
+      assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
+          .isInstanceOf(IllegalStateException.class);
+      assertHeldWithoutRedisWrites(testSchema.dsl(), statusRepository, redis, source, preparation);
     } finally {
       dropSchema(testSchema.schema());
     }
@@ -850,8 +813,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   @org.junit.jupiter.params.provider.EnumSource(
       value = CommandType.class,
       names = {"SET", "TIME"})
-  void installationRetainsNoWritesAfterPostClaimPermissionRefusalAndAllowsExactRetry(
-      CommandType commandPermission) throws Exception {
+  void installationHoldsTheClaimAfterAPostClaimPermissionRefusal(CommandType commandPermission)
+      throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema schema = newTestSchema();
     try (RedisFixture redis = RedisFixture.open();
@@ -917,22 +880,18 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         assertThat(probe.get(2, TimeUnit.SECONDS)).isEqualTo(1L);
         assertThat(refusedClaim.get()).isNotNull();
         assertThat(initialize.get(2, TimeUnit.SECONDS)).isEqualTo(-4L);
-        assertPreparedTimelineUnchanged(schema.dsl(), repository, redis, source, preparation);
+        // Permissions are checked before either write, and the consumed claim stays held.
+        assertHeldWithoutRedisWrites(schema.dsl(), repository, redis, source, preparation);
       } finally {
         redis.ownerClient().removeListener(permissionChange);
         redis.setOwnerCommandAllowed(commandPermission, true);
       }
 
-      assertThat(owner.installForTransition(TRANSITION_ID, world.request())).isNotNull();
-      var observed = repository.findTimelinePreparation(source).orElseThrow();
-      assertThat(observed.operationId()).isEqualTo(preparation.operationId());
-      assertThat(observed.sourceDigest()).isEqualTo(preparation.sourceDigest());
-      assertThat(observed.phase())
-          .isEqualTo(
-              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
+      assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
+          .isInstanceOf(IllegalStateException.class);
+      assertHeldWithoutRedisWrites(schema.dsl(), repository, redis, source, preparation);
       assertThat(initializationClaim(schema.dsl(), preparation.operationId()))
-          .isNotNull()
-          .isNotEqualTo(refusedClaim.get());
+          .isEqualTo(refusedClaim.get());
     } finally {
       dropSchema(schema.schema());
     }
@@ -1339,690 +1298,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     } finally {
       dropSchema(testSchema.schema());
     }
-  }
-
-  @Test
-  void definitiveExpiredInitializeReleasesOnlyItsConsumedClaimAndAllowsFreshRetry()
-      throws Exception {
-    assertKnownNoWriteRecovery(0);
-  }
-
-  @Test
-  void expiryBeforeDispatchReleasesOnlyTheNeverDispatchedClaim() throws Exception {
-    assertKnownNoWriteRecovery(1);
-  }
-
-  @Test
-  void confirmedSqlRollbackPreservesExactNoWriteProofForRetry() throws Exception {
-    assertKnownNoWriteRecovery(2);
-  }
-
-  @Test
-  void unresolvedReleaseCommitCanRetryAfterExactClaimReadback() throws Exception {
-    assertKnownNoWriteRecovery(7);
-  }
-
-  @Test
-  void ambiguousReleaseCommitNeverRestoresProofEvenAfterRollbackReturns() throws Exception {
-    assertKnownNoWriteRecovery(3);
-  }
-
-  @Test
-  void deadlineBeforeRawCommitRestoresTheSameNoWriteProofAfterConfirmedRollback() throws Exception {
-    assertKnownNoWriteRecovery(6);
-  }
-
-  @Test
-  void composedOwnerRetainsNoWriteProofAcrossRefusedCleanupAndExactRetry() throws Exception {
-    assertKnownNoWriteRecovery(4);
-  }
-
-  @Test
-  void composedOwnerKeepsCleanupExclusiveUntilPhysicalProviderReturn() throws Exception {
-    assertKnownNoWriteRecovery(5);
-  }
-
-  @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 2})
-  void committedClaimCompletionFailureRecoversExactUndispatchedGeneration(int mode)
-      throws Exception {
-    boolean lostCommitAcknowledgement = mode == 1;
-    boolean lateWorker = mode == 2;
-    var cleanupEntered = new java.util.concurrent.CountDownLatch(1);
-    var releaseCleanup = new java.util.concurrent.CountDownLatch(1);
-    var proofReady = new java.util.concurrent.CountDownLatch(1);
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
-    TestSchema schema = newTestSchema();
-    try (RedisFixture redis = RedisFixture.open()) {
-      var repository = new CanonicalGameplayRegionRuntimeStatusRepository(schema.dsl());
-      var redisOwner = redis.owner();
-      WorldFixture world = WorldFixture.open();
-      var incarnationSource = new ControlledStableIncarnationSource();
-      var source = source(world.originalEvidence());
-      var incarnation =
-          incarnationSource.readCurrent(
-              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
-      var preparation =
-          prepareTimeline(
-              repository,
-              redisOwner,
-              world,
-              provisionalEvidence(world.request()),
-              source,
-              incarnation);
-      var provider = schema.dsl().configuration().connectionProvider();
-      var originals = new java.util.IdentityHashMap<Connection, Connection>();
-      var fault = new java.util.concurrent.atomic.AtomicBoolean(true);
-      var committed = new java.util.concurrent.atomic.AtomicBoolean();
-      var failing =
-          new org.jooq.ConnectionProvider() {
-            @Override
-            public Connection acquire() {
-              Connection raw = provider.acquire();
-              Connection wrapped =
-                  (Connection)
-                      java.lang.reflect.Proxy.newProxyInstance(
-                          Connection.class.getClassLoader(),
-                          new Class<?>[] {Connection.class},
-                          (ignored, method, args) -> {
-                            try {
-                              Object result = method.invoke(raw, args);
-                              if (method.getName().equals("commit")) {
-                                committed.set(true);
-                                if (lostCommitAcknowledgement && fault.compareAndSet(true, false))
-                                  throw new java.sql.SQLException(
-                                      "controlled lost commit acknowledgement");
-                              }
-                              if (!lostCommitAcknowledgement
-                                  && committed.get()
-                                  && method.getName().equals("setAutoCommit")
-                                  && Boolean.TRUE.equals(args[0])
-                                  && fault.compareAndSet(true, false)) {
-                                if (lateWorker) {
-                                  cleanupEntered.countDown();
-                                  if (!releaseCleanup.await(10, TimeUnit.SECONDS))
-                                    throw new IllegalStateException(
-                                        "controlled cleanup release timed out");
-                                }
-                                throw new java.sql.SQLException(
-                                    "controlled post-commit completion failure");
-                              }
-                              return result;
-                            } catch (java.lang.reflect.InvocationTargetException failure) {
-                              throw failure.getCause();
-                            }
-                          });
-              originals.put(wrapped, raw);
-              return wrapped;
-            }
-
-            @Override
-            public void release(Connection connection) {
-              provider.release(originals.remove(connection));
-            }
-          };
-      var faultRepository =
-          new CanonicalGameplayRegionRuntimeStatusRepository(
-              DSL.using(schema.dsl().configuration().derive(failing)));
-      var proof =
-          new AtomicReference<CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof>();
-      Runnable call =
-          () ->
-              assertThatThrownBy(() ->
-                      CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                          Clock.systemUTC(),
-                          Long.MAX_VALUE,
-                          budget ->
-                              faultRepository
-                                  .forBudget(budget)
-                                  .beginInitialTimeline(
-                                      preparation,
-                                      NOW,
-                                      retained -> {
-                                        proof.set(retained);
-                                        proofReady.countDown();
-                                      })))
-                  .isInstanceOf(RuntimeException.class);
-      if (lateWorker) {
-        try (var caller = io.grpc.Context.current().withCancellation()) {
-          var returned = CompletableFuture.runAsync(() -> caller.run(call));
-          try {
-            assertThat(cleanupEntered.await(10, TimeUnit.SECONDS)).isTrue();
-            caller.cancel(new IllegalStateException("controlled caller cancellation"));
-            returned.get(5, TimeUnit.SECONDS);
-            assertThat(proof.get()).isNull();
-          } finally {
-            releaseCleanup.countDown();
-          }
-          assertThat(proofReady.await(10, TimeUnit.SECONDS)).isTrue();
-        }
-      } else {
-        call.run();
-      }
-      assertThat(committed.get()).isTrue();
-      assertThat(fault.get()).isFalse();
-      assertThat(repository.findTimelinePreparation(source).orElseThrow().phase())
-          .isEqualTo(
-              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INITIALIZING);
-      String selectGeneration =
-          "SELECT initialization_claim_generation FROM game_session_region_timeline_preparation"
-              + " WHERE initialization_operation_id = ?";
-      UUID committedGeneration =
-          schema.dsl().fetchSingle(selectGeneration, preparation.operationId()).get(0, UUID.class);
-      assertThat(committedGeneration).isNotNull();
-      assertThat(proof.get()).isNotNull();
-      assertThat(proof.get().generation()).isEqualTo(committedGeneration);
-      assertThat(repository.find(source)).isEmpty();
-      assertThat(repository.beginInitialTimeline(preparation, NOW)).isEmpty();
-      var aborted = org.mockito.Mockito.mock(CanonicalGameplayBindingTransitionSnapshot.class);
-      org.mockito.Mockito.when(aborted.status())
-          .thenReturn(CanonicalGameplayBindingTransitionSnapshot.Status.ABORTED);
-      var rejectedEvidence =
-          org.mockito.Mockito.mock(CanonicalGameplayBindingProvisionalCasEvidence.class);
-      org.mockito.Mockito.when(rejectedEvidence.transition()).thenReturn(aborted);
-      var inventory = org.mockito.Mockito.mock(CanonicalGameplayBindingInventoryRepository.class);
-      org.mockito.Mockito.when(inventory.readProvisionalCasEvidence(preparation.transitionId()))
-          .thenReturn(rejectedEvidence);
-      var cleanupIdentity = runtimeIdentity("aborted-claim-cleanup");
-      var owner =
-          new CanonicalGameplayRegionLeaseOwner(
-              inventory,
-              repository,
-              redisOwner,
-              incarnationSource,
-              world.resolver(),
-              cleanupIdentity,
-              Duration.ofSeconds(30),
-              Clock.systemUTC());
-      var slot = owner.reserveNoWriteRecovery(preparation.operationId());
-      owner.retainNoWriteProof(preparation, slot, proof.get());
-      owner.releaseNoWriteRecovery(preparation.operationId(), slot);
-      // Retained cleanup runs before the unchanged PROVISIONAL admission gate.
-      assertThatThrownBy(
-              () -> owner.installForTransition(preparation.transitionId(), world.request()))
-          .isInstanceOf(IllegalStateException.class);
-      org.mockito.Mockito.verify(inventory).readProvisionalCasEvidence(preparation.transitionId());
-      assertThat(slot.proof).isNull();
-      var replacement = owner.reserveNoWriteRecovery(preparation.operationId());
-      assertThat(replacement).isNotSameAs(slot);
-      owner.releaseNoWriteRecovery(preparation.operationId(), replacement);
-      assertPreparedTimelineUnchanged(schema.dsl(), repository, redis, source, preparation);
-      var retryPermit = repository.beginInitialTimeline(preparation, NOW).orElseThrow();
-      assertThat(retryPermit.generation()).isNotEqualTo(committedGeneration);
-      assertThatThrownBy(
-              () -> repository.releaseInitialTimelineNoWrite(preparation, proof.get(), NOW))
-          .isInstanceOf(IllegalStateException.class);
-      assertThat(
-              schema
-                  .dsl()
-                  .fetchSingle(selectGeneration, preparation.operationId())
-                  .get(0, UUID.class))
-          .isEqualTo(retryPermit.generation());
-      var identity = runtimeIdentity("claim-completion-retry");
-      try (var session =
-          redisOwner.prepareTimelineInitialization(preparation, Duration.ofSeconds(30), identity)) {
-        redisOwner.verifyInitializedTimeline(session.initialize(retryPermit), preparation);
-      }
-    } finally {
-      dropSchema(schema.schema());
-    }
-  }
-
-  private void assertKnownNoWriteRecovery(int mode) throws Exception {
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
-    TestSchema testSchema = newTestSchema();
-    try (RedisFixture redis = RedisFixture.open()) {
-      var repository = new CanonicalGameplayRegionRuntimeStatusRepository(testSchema.dsl());
-      var redisOwner = redis.owner();
-      WorldFixture world = WorldFixture.open();
-      var incarnationSource = new ControlledStableIncarnationSource();
-      var evidence = provisionalEvidence(world.request());
-      var source = source(world.originalEvidence());
-      var incarnation =
-          incarnationSource.readCurrent(
-              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
-      var preparation =
-          prepareTimeline(repository, redisOwner, world, evidence, source, incarnation);
-      var identity = runtimeIdentity("exact-no-write-recovery");
-      long localBudgetMillis =
-          CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS;
-      var deadlineObservation =
-          new PreparedTimelineDeadlineObservation(redis.ownerClient(), mode != 1);
-      var proof =
-          new AtomicReference<CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof>();
-      var recoveryRepository = org.mockito.Mockito.spy(repository);
-      org.mockito.Mockito.doThrow(new IllegalStateException("controlled cleanup admission refusal"))
-          .doAnswer(invocation -> repository.forBudget(invocation.getArgument(0)))
-          .when(recoveryRepository)
-          .forBudget(org.mockito.ArgumentMatchers.any());
-      var returning = new java.util.concurrent.CountDownLatch(1);
-      var allowProviderReturn = new java.util.concurrent.CountDownLatch(1);
-      var delegate = testSchema.dsl().configuration().connectionProvider();
-      var delayedReturn =
-          new org.jooq.ConnectionProvider() {
-            @Override
-            public Connection acquire() {
-              return delegate.acquire();
-            }
-
-            @Override
-            public void release(Connection connection) {
-              returning.countDown();
-              try {
-                if (!allowProviderReturn.await(10, TimeUnit.SECONDS))
-                  throw new IllegalStateException("Controlled provider return latch did not open");
-              } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException(interrupted);
-              } finally {
-                delegate.release(connection);
-              }
-            }
-          };
-      var physicalCleanupRepository =
-          new CanonicalGameplayRegionRuntimeStatusRepository(
-              DSL.using(testSchema.dsl().configuration().derive(delayedReturn)));
-      var recoveryOwner =
-          new CanonicalGameplayRegionLeaseOwner(
-              org.mockito.Mockito.mock(),
-              mode == 4 ? recoveryRepository : mode == 5 ? physicalCleanupRepository : repository,
-              redisOwner,
-              incarnationSource,
-              world.resolver(),
-              identity,
-              Duration.ofSeconds(30),
-              Clock.systemUTC(),
-              mode == 5);
-      var recoverySlot =
-          (mode == 3 || mode == 4 || mode == 5 || mode == 7)
-              ? recoveryOwner.reserveNoWriteRecovery(preparation.operationId())
-              : null;
-      CanonicalGameplayRegionRuntimeStatusRepository.InitialInitializationPermit permit;
-      var observeInitialization = new java.util.concurrent.atomic.AtomicBoolean();
-      var initializationCommand = new AtomicReference<RedisCommand<Object, Object, Object>>();
-      var evaluations = new java.util.concurrent.atomic.AtomicInteger();
-      var completed = new CompletableFuture<Object>();
-      var observed =
-          new CommandListener() {
-            @Override
-            public void commandStarted(CommandStartedEvent event) {
-              if (observeInitialization.get()
-                  && event.getCommand().getType() == CommandType.EVALSHA
-                  && event.getCommand().getArgs().toCommandString().contains("value<INITIALIZE>")) {
-                evaluations.incrementAndGet();
-                initializationCommand.compareAndSet(null, event.getCommand());
-              }
-            }
-
-            @Override
-            public void commandSucceeded(CommandSucceededEvent event) {
-              if (event.getCommand() == initializationCommand.get()) {
-                observeInitialization.set(false);
-                completed.complete(event.getCommand().getOutput().get());
-              }
-            }
-          };
-      // Lettuce installs and snapshots command listeners as it opens the connection.
-      // Attach before the real PROBE, but arm only after the committed SQL claim.
-      redis.ownerClient().addListener(observed);
-      AutoCloseable removeObserver = () -> redis.ownerClient().removeListener(observed);
-      try (deadlineObservation;
-          removeObserver;
-          var session =
-              redisOwner
-                  .forHandoffDeadline(
-                      deadlineObservation.clock(Clock.systemUTC()),
-                      System.currentTimeMillis() + 10_000L)
-                  .prepareTimelineInitialization(preparation, Duration.ofSeconds(30), identity)) {
-        // Real PROBE completed on the pinned connection before the durable SQL claim.
-        permit = repository.beginInitialTimeline(preparation, NOW).orElseThrow();
-        assertThat(repository.findTimelinePreparation(source).orElseThrow().phase())
-            .isEqualTo(
-                CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                    .INITIALIZING);
-        observeInitialization.set(true);
-        try {
-          if (mode == 1) {
-            // This control intentionally exhausts the local monotonic deadline before dispatch.
-            Thread.sleep(localBudgetMillis + 500L);
-          } else {
-            awaitRedisTimelineCutoff(redis.admin(), deadlineObservation.probeCutoff());
-          }
-          assertThatThrownBy(() ->
-                  session.initialize(
-                      permit,
-                      retained -> {
-                        proof.set(retained);
-                        if (mode == 5) {
-                          recoveryOwner.retainNoWriteProof(preparation, recoverySlot, retained);
-                          recoveryOwner.releaseNoWriteRecovery(
-                              preparation.operationId(), recoverySlot);
-                          try (var deadlines =
-                                  java.util.concurrent.Executors
-                                      .newSingleThreadScheduledExecutor();
-                              var caller =
-                                  io.grpc.Context.current()
-                                      .withDeadlineAfter(1500, TimeUnit.MILLISECONDS, deadlines)) {
-                            var install =
-                                CompletableFuture.runAsync(() ->
-                                    caller.run(() ->
-                                        recoveryOwner.installForTransition(
-                                            preparation.transitionId(), world.request())));
-                            assertThat(returning.await(2, TimeUnit.SECONDS)).isTrue();
-                            assertThatThrownBy(() -> install.get(3, TimeUnit.SECONDS))
-                                .hasCauseInstanceOf(IllegalStateException.class);
-                            assertThatThrownBy(() ->
-                                    recoveryOwner.recoverRetainedNoWriteForTransition(
-                                        preparation.transitionId()))
-                                .isInstanceOf(IllegalStateException.class);
-                          } catch (InterruptedException interrupted) {
-                            Thread.currentThread().interrupt();
-                            throw new IllegalStateException(interrupted);
-                          } finally {
-                            allowProviderReturn.countDown();
-                          }
-                          return;
-                        }
-                        if (mode == 4) {
-                          recoverySlot.proof = retained;
-                          try {
-                            recoveryOwner.recoverNoWrite(preparation, recoverySlot);
-                          } finally {
-                            recoveryOwner.releaseNoWriteRecovery(
-                                preparation.operationId(), recoverySlot);
-                          }
-                          return;
-                        }
-                        if (mode == 6) {
-                          assertPreLockRefusalLeavesProofAvailable(
-                              testSchema, repository, preparation, retained);
-                          assertPreCommitDeadlineRestoresProof(
-                              testSchema, repository, preparation, retained);
-                          return;
-                        }
-                        if (mode == 2) {
-                          var concurrentRelease = new AtomicReference<CompletableFuture<Void>>();
-                          var lockAttempted = new CompletableFuture<Void>();
-                          var concurrentConfiguration =
-                              testSchema
-                                  .dsl()
-                                  .configuration()
-                                  .derive(
-                                      new org.jooq.impl.DefaultExecuteListenerProvider(
-                                          new org.jooq.impl.DefaultExecuteListener() {
-                                            @Override
-                                            public void executeStart(
-                                                org.jooq.ExecuteContext context) {
-                                              String sql = context.sql();
-                                              if (sql != null
-                                                  && sql.contains("pg_advisory_xact_lock")) {
-                                                lockAttempted.complete(null);
-                                              }
-                                            }
-                                          }));
-                          var concurrentRepository =
-                              new CanonicalGameplayRegionRuntimeStatusRepository(
-                                  DSL.using(concurrentConfiguration));
-                          var rollbackConfiguration =
-                              testSchema
-                                  .dsl()
-                                  .configuration()
-                                  .derive(
-                                      new org.jooq.impl.DefaultExecuteListenerProvider(
-                                          new org.jooq.impl.DefaultExecuteListener() {
-                                            @Override
-                                            public void executeStart(
-                                                org.jooq.ExecuteContext context) {
-                                              String sql = context.sql();
-                                              if (sql != null
-                                                  && sql.contains("SET phase = 'PREPARED'")) {
-                                                concurrentRelease.set(
-                                                    CompletableFuture.runAsync(() ->
-                                                        concurrentRepository
-                                                            .releaseInitialTimelineNoWrite(
-                                                                preparation, retained, NOW)));
-                                                // The retry must wait for the original
-                                                // transaction to resolve before inspecting the
-                                                // claim.
-                                                lockAttempted
-                                                    .orTimeout(10, TimeUnit.SECONDS)
-                                                    .join();
-                                                assertThat(concurrentRelease.get().isDone())
-                                                    .isFalse();
-                                                throw new IllegalStateException(
-                                                    "forced SQL rollback");
-                                              }
-                                            }
-                                          }));
-                          var failing =
-                              new CanonicalGameplayRegionRuntimeStatusRepository(
-                                  DSL.using(rollbackConfiguration));
-                          assertThatThrownBy(() ->
-                                  failing.releaseInitialTimelineNoWrite(preparation, retained, NOW))
-                              .isInstanceOf(RuntimeException.class);
-                          assertThat(concurrentRelease.get()).isNotNull();
-                          concurrentRelease.get().orTimeout(10, TimeUnit.SECONDS).join();
-                          assertThat(
-                                  repository.findTimelinePreparation(source).orElseThrow().phase())
-                              .isEqualTo(
-                                  CanonicalGameplayRegionRuntimeStatusRepository
-                                      .TimelinePreparationPhase.PREPARED);
-                        }
-                        if (mode == 3 || mode == 7) {
-                          recoverySlot.proof = retained;
-                          var tx = testSchema.dsl().configuration().transactionProvider();
-                          var ambiguous =
-                              new org.jooq.TransactionProvider() {
-                                @Override
-                                public void begin(org.jooq.TransactionContext context) {
-                                  tx.begin(context);
-                                }
-
-                                @Override
-                                public void commit(org.jooq.TransactionContext context) {
-                                  if (mode == 3) {
-                                    tx.commit(context);
-                                  } else {
-                                    tx.rollback(context);
-                                  }
-                                  throw new IllegalStateException("lost commit reply");
-                                }
-
-                                @Override
-                                public void rollback(org.jooq.TransactionContext context) {
-                                  // The underlying transaction has already finished.
-                                }
-                              };
-                          var uncertain =
-                              new CanonicalGameplayRegionRuntimeStatusRepository(
-                                  DSL.using(testSchema.dsl().configuration().derive(ambiguous)));
-                          assertThatThrownBy(() ->
-                                  uncertain.releaseInitialTimelineNoWrite(
-                                      preparation, retained, NOW))
-                              .isInstanceOf(IllegalStateException.class)
-                              .hasMessage("lost commit reply");
-                        } else {
-                          repository.releaseInitialTimelineNoWrite(preparation, retained, NOW);
-                        }
-                      }))
-              .isInstanceOf(IllegalStateException.class);
-          if (mode != 1) {
-            assertThat(evaluations).hasValue(1);
-            assertThat(timelineCommandCutoff(initializationCommand.get()))
-                .isEqualTo(deadlineObservation.probeCutoff());
-            assertThat(completed.get(2, TimeUnit.SECONDS)).isEqualTo(-3L);
-          } else {
-            assertThat(evaluations).as("no INITIALIZE after local expiration").hasValue(0);
-          }
-        } finally {
-          observeInitialization.set(false);
-        }
-      }
-      assertThat(proof.get()).isNotNull();
-      if (mode == 3 || mode == 7) {
-        // The caller could not tell whether the commit reached PREPARED. The owner
-        // retains the consumed proof until a locked read can establish the outcome.
-        assertThat(proof.get().consumedFor(preparation)).isTrue();
-        assertThat(repository.findTimelinePreparation(source).orElseThrow().phase())
-            .isEqualTo(
-                mode == 3
-                    ? CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                        .PREPARED
-                    : CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                        .INITIALIZING);
-        recoveryOwner.releaseNoWriteRecovery(preparation.operationId(), recoverySlot);
-        var retry = recoveryOwner.reserveNoWriteRecovery(preparation.operationId());
-        assertThat(retry).isSameAs(recoverySlot);
-        recoveryOwner.recoverNoWrite(preparation, retry);
-        assertThat(retry.proof).isNull();
-        assertThat(proof.get().consumedFor(preparation)).isTrue();
-        recoveryOwner.releaseNoWriteRecovery(preparation.operationId(), retry);
-      }
-      if (mode == 4) {
-        assertThat(repository.findTimelinePreparation(source).orElseThrow().phase())
-            .isEqualTo(
-                CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                    .INITIALIZING);
-        var retry = recoveryOwner.reserveNoWriteRecovery(preparation.operationId());
-        assertThat(retry).isSameAs(recoverySlot);
-        assertThat(retry.proof).isSameAs(proof.get());
-        recoveryOwner.recoverNoWrite(preparation, retry);
-        recoveryOwner.releaseNoWriteRecovery(preparation.operationId(), retry);
-      }
-      if (mode == 5) {
-        // The blocked provider return kept the transaction call in flight. Once that call
-        // finishes, the owner can reconcile the exact committed PREPARED state.
-        org.awaitility.Awaitility.await()
-            .atMost(Duration.ofSeconds(3))
-            .ignoreExceptions()
-            .untilAsserted(() -> {
-              recoveryOwner.recoverRetainedNoWriteForTransition(preparation.transitionId());
-              var replacement = recoveryOwner.reserveNoWriteRecovery(preparation.operationId());
-              try {
-                assertThat(replacement).isNotSameAs(recoverySlot);
-              } finally {
-                recoveryOwner.releaseNoWriteRecovery(preparation.operationId(), replacement);
-              }
-            });
-        assertThat(proof.get().consumedFor(preparation)).isTrue();
-      }
-      assertPreparedTimelineUnchanged(testSchema.dsl(), repository, redis, source, preparation);
-      var retryPermit = repository.beginInitialTimeline(preparation, NOW).orElseThrow();
-      // A stale proof cannot release the next claim, and a previously dispatched creation permit
-      // cannot be replayed through a different Redis session after PREPARED is restored.
-      assertThatThrownBy(
-              () -> repository.releaseInitialTimelineNoWrite(preparation, proof.get(), NOW))
-          .isInstanceOf(IllegalStateException.class);
-      assertThat(repository.findTimelinePreparation(source).orElseThrow().phase())
-          .isEqualTo(
-              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INITIALIZING);
-      try (var stale =
-          redisOwner.prepareTimelineInitialization(preparation, Duration.ofSeconds(30), identity)) {
-        assertThatThrownBy(() -> stale.initialize(permit))
-            .isInstanceOf(IllegalStateException.class);
-      }
-      try (var retry =
-          redisOwner.prepareTimelineInitialization(preparation, Duration.ofSeconds(30), identity)) {
-        var grant = retry.initialize(retryPermit);
-        redisOwner.verifyInitializedTimeline(grant, preparation);
-      }
-    } finally {
-      dropSchema(testSchema.schema());
-    }
-  }
-
-  private static void assertPreLockRefusalLeavesProofAvailable(
-      TestSchema schema,
-      CanonicalGameplayRegionRuntimeStatusRepository repository,
-      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
-      CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof proof) {
-    var attemptedLock = new java.util.concurrent.atomic.AtomicBoolean();
-    var beforeLock =
-        new org.jooq.impl.DefaultExecuteListener() {
-          @Override
-          public void executeStart(org.jooq.ExecuteContext context) {
-            String sql = context.sql();
-            if (sql != null && sql.contains("pg_advisory_xact_lock")) {
-              attemptedLock.set(true);
-              assertThat(proof.consumedFor(preparation)).isFalse();
-              throw new IllegalStateException(
-                  "Controlled cleanup admission refusal before the lock");
-            }
-          }
-        };
-    var interrupted =
-        new CanonicalGameplayRegionRuntimeStatusRepository(
-            DSL.using(
-                schema
-                    .dsl()
-                    .configuration()
-                    .derive(new org.jooq.impl.DefaultExecuteListenerProvider(beforeLock))));
-    assertThatThrownBy(() -> interrupted.releaseInitialTimelineNoWrite(preparation, proof, NOW))
-        .isInstanceOf(RuntimeException.class);
-    assertThat(attemptedLock).isTrue();
-    assertThat(proof.consumedFor(preparation)).isFalse();
-    assertThat(repository.findTimelinePreparation(preparation.source()).orElseThrow().phase())
-        .isEqualTo(
-            CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INITIALIZING);
-  }
-
-  private static void assertPreCommitDeadlineRestoresProof(
-      TestSchema schema,
-      CanonicalGameplayRegionRuntimeStatusRepository repository,
-      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
-      CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof proof) {
-    long cutoff = NOW.toEpochMilli() + 4_000L;
-    var time = new java.util.concurrent.atomic.AtomicLong(NOW.toEpochMilli());
-    var clock = org.mockito.Mockito.mock(Clock.class);
-    org.mockito.Mockito.when(clock.millis()).thenAnswer(ignored -> time.get());
-    var releaseUpdates = new java.util.concurrent.atomic.AtomicInteger();
-    var invokedCommits = new java.util.concurrent.atomic.AtomicLong(-1);
-    var released = new CompletableFuture<Void>();
-    var observedSql =
-        schema
-            .dsl()
-            .configuration()
-            .derive(
-                new org.jooq.impl.DefaultExecuteListenerProvider(
-                    new org.jooq.impl.DefaultExecuteListener() {
-                      @Override
-                      public void executeEnd(org.jooq.ExecuteContext context) {
-                        String sql = context.sql();
-                        if (sql != null && sql.contains("SET phase = 'PREPARED'")) {
-                          assertThat(context.rows()).isEqualTo(1);
-                          releaseUpdates.incrementAndGet();
-                          time.set(cutoff);
-                        }
-                      }
-                    }));
-    var observed = new CanonicalGameplayRegionRuntimeStatusRepository(DSL.using(observedSql));
-
-    assertThatThrownBy(() ->
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                clock,
-                cutoff,
-                budget -> {
-                  try {
-                    observed
-                        .forBudget(budget)
-                        .releaseInitialTimelineNoWrite(preparation, proof, NOW);
-                    return null;
-                  } finally {
-                    invokedCommits.set(budget.jdbcCommitInvocations());
-                  }
-                },
-                () -> released.complete(null)))
-        .isInstanceOf(IllegalStateException.class);
-    released.orTimeout(3, TimeUnit.SECONDS).join();
-    assertThat(releaseUpdates).hasValue(1);
-    assertThat(invokedCommits).hasValue(0);
-    assertThat(proof.consumedFor(preparation)).isFalse();
-    assertThat(repository.findTimelinePreparation(preparation.source()).orElseThrow().phase())
-        .isEqualTo(
-            CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INITIALIZING);
-
-    repository.releaseInitialTimelineNoWrite(preparation, proof, NOW);
-    assertThat(proof.consumedFor(preparation)).isTrue();
   }
 
   @Test
@@ -3226,6 +2501,31 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
   private static byte[] ascii(String value) {
     return value.getBytes(StandardCharsets.US_ASCII);
+  }
+
+  private static void assertHeldWithoutRedisWrites(
+      DSLContext dsl,
+      CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
+      RedisFixture redis,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation) {
+    assertThat(statusRepository.find(source)).isEmpty();
+    var row =
+        dsl.fetchSingle(
+            "SELECT phase, initialization_claim_generation"
+                + " FROM game_session_region_timeline_preparation"
+                + " WHERE initialization_operation_id = ?",
+            preparation.operationId());
+    assertThat(row.get("phase", String.class)).isEqualTo("INITIALIZING");
+    assertThat(row.get("initialization_claim_generation", UUID.class)).isNotNull();
+    for (String key :
+        List.of(
+            CanonicalGameplayRegionRedisKeys.lease(
+                source.tenantId(), source.gameInstanceId(), source.regionId()),
+            CanonicalGameplayRegionRedisKeys.meta(
+                source.tenantId(), source.gameInstanceId(), source.regionId()))) {
+      assertThat(redis.admin().type(ascii(key))).isEqualTo("none");
+    }
   }
 
   private static void assertPreparedTimelineUnchanged(

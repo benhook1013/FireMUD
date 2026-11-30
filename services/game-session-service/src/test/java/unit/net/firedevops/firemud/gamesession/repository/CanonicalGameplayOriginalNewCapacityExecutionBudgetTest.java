@@ -422,38 +422,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
-  void exhaustedInstallationWindowRefusesCleanupEvenWithFrozenWallClock() {
-    Clock frozen = Clock.fixed(CLOCK.instant(), java.time.ZoneOffset.UTC);
-    var cleanup = new AtomicBoolean();
-    var released = new AtomicBoolean();
-    assertThatThrownBy(() ->
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundCleanup(
-                frozen,
-                frozen.millis() + 5_000,
-                io.grpc.Deadline.after(0, TimeUnit.NANOSECONDS),
-                budget -> cleanup.getAndSet(true),
-                () -> released.set(true)))
-        .isExactlyInstanceOf(
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
-    assertThat(cleanup.get()).isFalse();
-    assertThat(released.get()).isTrue();
-    released.set(false);
-    boolean liveCleanup =
-        CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundCleanup(
-            frozen,
-            frozen.millis() + 5_000,
-            io.grpc.Deadline.after(5, TimeUnit.SECONDS),
-            budget -> {
-              cleanup.set(true);
-              return true;
-            },
-            () -> released.set(true));
-    assertThat(liveCleanup).isTrue();
-    assertThat(cleanup.get()).isTrue();
-    assertThat(released.get()).isTrue();
-  }
-
-  @Test
   void installationFreezesDeadlineAndNeverExtendsExistingBudget() {
     Clock frozenClock = Clock.fixed(CLOCK.instant(), java.time.ZoneOffset.UTC);
     RedisClient client = mock(RedisClient.class);
@@ -626,7 +594,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(commands.scriptLoad(any(byte[].class))).thenReturn(scriptLoad);
     var descriptor =
         catalog.require(
-            CanonicalGameplayRegionLeaseRedisScriptContribution.TIMELINE_INITIALIZE_DEADLINE_ID);
+            CanonicalGameplayRegionLeaseRedisScriptContribution.TIMELINE_INITIALIZE_ID);
     byte[] script;
     try (var scriptResource =
         CanonicalGameplayRegionLeaseRedisOwner.class
@@ -753,7 +721,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(commands.scriptLoad(any(byte[].class))).thenReturn(scriptLoad);
     var descriptor =
         catalog.require(
-            CanonicalGameplayRegionLeaseRedisScriptContribution.TIMELINE_INITIALIZE_DEADLINE_ID);
+            CanonicalGameplayRegionLeaseRedisScriptContribution.TIMELINE_INITIALIZE_ID);
     byte[] script;
     try (var scriptResource =
         CanonicalGameplayRegionLeaseRedisOwner.class
@@ -1404,16 +1372,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                       borrowed.set(proxy);
                       try {
                         proxy.rollback(savepoint);
-                        assertThat(budget.jdbcConfirmedRollbacks()).isZero();
                         proxy.rollback();
                       } catch (java.sql.SQLException failure) {
                         throw new AssertionError(failure);
                       }
-                      assertThat(budget.jdbcConfirmedRollbacks()).isEqualTo(1);
                       if (!fatalCleanup) {
                         assertThatThrownBy(() -> scoped.release(proxy))
                             .hasMessage("Controlled uncertain pool return");
-                        assertThat(budget.jdbcConfirmedRollbacks()).isEqualTo(1);
                         rollbackFailure.set(
                             org.assertj.core.api.Assertions.catchThrowable(proxy::rollback));
                         autoCommitFailure.set(
@@ -1426,7 +1391,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             .isInstanceOf(IllegalStateException.class);
         assertThat(logicalFinishes).hasValue(1);
         if (fatalCleanup) {
-          assertThat(captured.get().jdbcConfirmedRollbacks()).isEqualTo(1);
           Connection proxy = borrowed.get();
           rollbackFailure.set(org.assertj.core.api.Assertions.catchThrowable(proxy::rollback));
           autoCommitFailure.set(

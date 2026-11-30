@@ -10,7 +10,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingInventoryEntry;
@@ -38,161 +37,6 @@ final class CanonicalGameplayRegionLeaseOwner {
   private final Duration leaseTtl;
   private final Clock clock;
   private final boolean deadlineBoundInstallation;
-  // Reserve before claiming Redis creation permission: never generate a proof we cannot retain.
-  private final java.util.Map<UUID, RetainedNoWriteRecovery> noWriteRecoveries =
-      new java.util.HashMap<>();
-  private static final int MAX_NO_WRITE_RECOVERIES = 64;
-
-  static final class RetainedNoWriteRecovery {
-    private boolean inUse;
-    private boolean cleanupActive;
-    CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof proof;
-    CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation;
-  }
-
-  RetainedNoWriteRecovery reserveNoWriteRecovery(UUID operation) {
-    synchronized (noWriteRecoveries) {
-      var retained = noWriteRecoveries.get(operation);
-      if (retained == null) {
-        if (noWriteRecoveries.size() >= MAX_NO_WRITE_RECOVERIES) throw unavailable();
-        retained = new RetainedNoWriteRecovery();
-        noWriteRecoveries.put(operation, retained);
-      }
-      if (retained.inUse || retained.cleanupActive) throw unavailable();
-      retained.inUse = true;
-      return retained;
-    }
-  }
-
-  void releaseNoWriteRecovery(UUID operation, RetainedNoWriteRecovery retained) {
-    synchronized (noWriteRecoveries) {
-      retained.inUse = false;
-      if (!retained.cleanupActive && retained.proof == null) {
-        noWriteRecoveries.remove(operation, retained);
-      }
-    }
-  }
-
-  void retainNoWriteProof(
-      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
-      RetainedNoWriteRecovery retained,
-      CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof proof) {
-    synchronized (noWriteRecoveries) {
-      retained.preparation = Objects.requireNonNull(preparation, "preparation");
-      retained.proof = Objects.requireNonNull(proof, "proof");
-    }
-  }
-
-  /** Cleanup has no admission authority and remains possible after the binding was aborted. */
-  void recoverRetainedNoWriteForTransition(UUID transitionId) {
-    recoverRetainedNoWriteForTransition(transitionId, Long.MAX_VALUE, null);
-  }
-
-  private void recoverRetainedNoWriteForTransition(
-      UUID transitionId, long installationDeadline, Deadline monotonicDeadline) {
-    Objects.requireNonNull(transitionId, "transitionId");
-    RetainedNoWriteRecovery selected = null;
-    synchronized (noWriteRecoveries) {
-      for (var retained : noWriteRecoveries.values()) {
-        if (retained.proof != null
-            && retained.preparation != null
-            && retained.preparation.transitionId().equals(transitionId)) {
-          if (retained.inUse || retained.cleanupActive) throw unavailable();
-          retained.inUse = true;
-          selected = retained;
-          break;
-        }
-      }
-    }
-    if (selected == null) return;
-    try {
-      if (installationDeadline == Long.MAX_VALUE) {
-        recoverNoWrite(selected.preparation, selected);
-      } else {
-        // This pre-install wait belongs to the new caller's budget, not the prior operation.
-        recoverNoWrite(
-            selected.preparation, selected, clock, installationDeadline, monotonicDeadline);
-      }
-    } finally {
-      releaseNoWriteRecovery(selected.preparation.operationId(), selected);
-    }
-  }
-
-  boolean recoverRetainedNoWriteForPreparation(
-      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation current,
-      CanonicalGameplayRegionRuntimeStatusRepository budgetedStatusRepository) {
-    UUID operation = current.operationId();
-    RetainedNoWriteRecovery retained;
-    synchronized (noWriteRecoveries) {
-      retained = noWriteRecoveries.get(operation);
-      if (retained == null || retained.proof == null) return false;
-      if (retained.inUse || retained.cleanupActive) throw unavailable();
-      retained.inUse = true;
-    }
-    try {
-      if (!deadlineBoundInstallation) {
-        recoverNoWrite(retained.preparation, retained);
-        return true;
-      }
-      // The current scoped row selects the original operation. The repository still checks
-      // the retained immutable preparation and generation under the region lock.
-      budgetedStatusRepository.releaseInitialTimelineNoWrite(
-          retained.preparation, retained.proof, clock.instant());
-      synchronized (noWriteRecoveries) {
-        retained.proof = null;
-      }
-      return true;
-    } finally {
-      releaseNoWriteRecovery(operation, retained);
-    }
-  }
-
-  void recoverNoWrite(
-      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
-      RetainedNoWriteRecovery retained) {
-    io.grpc.Context previous = io.grpc.Context.ROOT.attach();
-    try {
-      recoverNoWrite(preparation, retained, Clock.systemUTC(), Long.MAX_VALUE, null);
-    } finally {
-      io.grpc.Context.ROOT.detach(previous);
-    }
-  }
-
-  private void recoverNoWrite(
-      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
-      RetainedNoWriteRecovery retained,
-      Clock cleanupClock,
-      long cleanupDeadline,
-      Deadline monotonicDeadline) {
-    CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof proof;
-    synchronized (noWriteRecoveries) {
-      proof = retained.proof;
-      if (proof == null) return;
-      if (retained.cleanupActive) throw unavailable();
-      retained.cleanupActive = true;
-    }
-    var cleanupSucceeded = new java.util.concurrent.atomic.AtomicBoolean();
-    Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Void> cleanupWork =
-        cleanup -> {
-          this.statusRepository
-              .forBudget(cleanup)
-              .releaseInitialTimelineNoWrite(preparation, proof, clock.instant());
-          cleanupSucceeded.set(true);
-          return null;
-        };
-    Runnable release =
-        () -> {
-          synchronized (noWriteRecoveries) {
-            if (cleanupSucceeded.get()) retained.proof = null;
-            retained.cleanupActive = false;
-            if (!retained.inUse && retained.proof == null) {
-              noWriteRecoveries.remove(preparation.operationId(), retained);
-            }
-          }
-        };
-    CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundCleanup(
-        cleanupClock, cleanupDeadline, monotonicDeadline, cleanupWork, release);
-  }
 
   CanonicalGameplayRegionLeaseOwner(
       CanonicalGameplayBindingInventoryRepository bindingInventory,
@@ -255,7 +99,6 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalInitialPlayerLocationRequest worldRequest) {
     requireNoAmbientTransaction();
     if (!deadlineBoundInstallation) {
-      recoverRetainedNoWriteForTransition(transitionId);
       return installForTransition(
           existingRegionInstallation,
           transitionId,
@@ -268,7 +111,6 @@ final class CanonicalGameplayRegionLeaseOwner {
     long maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS;
     Deadline monotonicDeadline = Deadline.after(maximum, TimeUnit.MILLISECONDS);
     long installationDeadline = deadlineAfter(clock, maximum);
-    recoverRetainedNoWriteForTransition(transitionId, installationDeadline, monotonicDeadline);
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
         clock,
         installationDeadline,
@@ -325,14 +167,6 @@ final class CanonicalGameplayRegionLeaseOwner {
     if (prior == null) {
       if (existingRegionInstallation != null) throw unavailable();
       preparation = statusRepository.findTimelinePreparation(source).orElse(null);
-      // Use the retry's budgeted repository without taking another background permit.
-      if (preparation != null
-          && recoverRetainedNoWriteForPreparation(preparation, statusRepository)) {
-        preparation =
-            statusRepository
-                .findTimelinePreparation(source)
-                .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
-      }
       if (preparation == null) {
         CanonicalGameplayRegionLeaseRedisOwner.TimelineAbsenceProof absenceProof =
             redisOwner.requireTimelineAbsent(source, incarnation);
@@ -360,52 +194,30 @@ final class CanonicalGameplayRegionLeaseOwner {
       }
       try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization session =
           redisOwner.prepareTimelineInitialization(preparation, leaseTtl, runtimeIdentity)) {
-        var retained = reserveNoWriteRecovery(preparation.operationId());
-        try {
-          // A concurrent attempt can retain a proof after this retry read the scoped row.
-          // Let the next retry reconcile it before opening a prepared Redis session.
-          if (retained.proof != null) throw unavailable();
-          // Any recovery wait belongs before the last source/incarnation qualification.
-          CanonicalGameplayBindingProvisionalCasEvidence beforeClaimEvidence =
-              readCurrentProvisionalEvidence(transitionId, bindingInventory);
-          bindingInventory.requireSameProvisionalSource(evidence, beforeClaimEvidence);
-          ResolvedBridgeSource beforeClaimWorld =
-              resolveExactBridgeSource(worldRequest, beforeClaimEvidence, operationDeadline);
-          requireSameSource(source, beforeClaimWorld.source);
-          CanonicalGameplayRegionIncarnationSource.StableEvidence beforeClaimIncarnation =
-              readCurrentIncarnation(source);
-          requireSameIncarnation(incarnation, beforeClaimIncarnation);
-          if (!statusRepository.matchesTimelinePreparation(
-              preparation,
-              beforeClaimEvidence,
-              worldRequest,
-              beforeClaimWorld.resolvedRegion,
-              source,
-              beforeClaimIncarnation)) {
-            throw unavailable();
-          }
-          var claimedPreparation = preparation;
-          Optional<CanonicalGameplayRegionRuntimeStatusRepository.InitialInitializationPermit>
-              permit =
-                  statusRepository.beginInitialTimeline(
-                      preparation,
-                      clock.instant(),
-                      bindingInventory,
-                      beforeClaimEvidence,
-                      proof -> {
-                        retainNoWriteProof(claimedPreparation, retained, proof);
-                        recoverNoWrite(claimedPreparation, retained);
-                      });
-          grant =
-              session.initialize(
-                  permit.orElse(null),
-                  proof -> {
-                    retainNoWriteProof(claimedPreparation, retained, proof);
-                    recoverNoWrite(claimedPreparation, retained);
-                  });
-        } finally {
-          releaseNoWriteRecovery(preparation.operationId(), retained);
+        CanonicalGameplayBindingProvisionalCasEvidence beforeClaimEvidence =
+            readCurrentProvisionalEvidence(transitionId, bindingInventory);
+        bindingInventory.requireSameProvisionalSource(evidence, beforeClaimEvidence);
+        ResolvedBridgeSource beforeClaimWorld =
+            resolveExactBridgeSource(worldRequest, beforeClaimEvidence, operationDeadline);
+        requireSameSource(source, beforeClaimWorld.source);
+        CanonicalGameplayRegionIncarnationSource.StableEvidence beforeClaimIncarnation =
+            readCurrentIncarnation(source);
+        requireSameIncarnation(incarnation, beforeClaimIncarnation);
+        if (!statusRepository.matchesTimelinePreparation(
+            preparation,
+            beforeClaimEvidence,
+            worldRequest,
+            beforeClaimWorld.resolvedRegion,
+            source,
+            beforeClaimIncarnation)) {
+          throw unavailable();
         }
+        // The claim is single-use: any failure after it leaves INITIALIZING held.
+        Optional<CanonicalGameplayRegionRuntimeStatusRepository.InitialInitializationPermit>
+            permit =
+                statusRepository.beginInitialTimeline(
+                    preparation, clock.instant(), bindingInventory, beforeClaimEvidence);
+        grant = session.initialize(permit.orElse(null));
       }
       redisOwner.verifyInitializedTimeline(grant, preparation);
       requireSameIncarnation(incarnation, readCurrentIncarnation(source));
