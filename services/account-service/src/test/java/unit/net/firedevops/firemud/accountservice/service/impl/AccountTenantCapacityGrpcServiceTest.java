@@ -207,7 +207,7 @@ class AccountTenantCapacityGrpcServiceTest {
       TransactionSynchronizationManager.setActualTransactionActive(true);
       try {
         new AccountTenantCapacityGrpcService(owner, "prod")
-            .readTenantCapacityAdmissionDenial(
+            .readTenantCapacityAdmissionOutcome(
                 TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
       } finally {
         TransactionSynchronizationManager.setActualTransactionActive(false);
