@@ -325,7 +325,9 @@ class AccountTenantCapacityOwnerTest {
           .readCurrentCommittedCandidateByJti(CapacityAdmissionTestFixture.DELEGATION_JTI);
       verify(f.scopes).findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request));
     }
-    if (path != InitialDenialPath.QUOTA && path != InitialDenialPath.EXPIRES_DURING_USAGE_LOCK) {
+    if (path == InitialDenialPath.EXPIRES_DURING_MEMBERSHIP_READ
+        || path == InitialDenialPath.SCOPE_ALREADY_ELAPSED
+        || path == InitialDenialPath.DELEGATION_ALREADY_ELAPSED) {
       verify(f.dsl, never())
           .fetchOne(
               startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
@@ -500,7 +502,7 @@ class AccountTenantCapacityOwnerTest {
   }
 
   private enum RearmExpiry {
-    EVALUATION_AFTER_USAGE_LOCK,
+    EVALUATION_BEFORE_SOURCES,
     CLAIM_AFTER_ACCEPTANCE,
     CLAIM_DURING_HISTORY_INSERT
   }
@@ -508,7 +510,7 @@ class AccountTenantCapacityOwnerTest {
   @ParameterizedTest
   @EnumSource(RearmExpiry.class)
   void expiryDuringRearmRollsBackBeforeFenceMutation(RearmExpiry expiry) throws Exception {
-    boolean evaluationExpires = expiry == RearmExpiry.EVALUATION_AFTER_USAGE_LOCK;
+    boolean evaluationExpires = expiry == RearmExpiry.EVALUATION_BEFORE_SOURCES;
     var f = new Fixture(false, qualifiedRequest(true));
     f.retained = true;
     qualifySources(f);
@@ -543,16 +545,11 @@ class AccountTenantCapacityOwnerTest {
     String usageLock =
         "SELECT * FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = ? FOR UPDATE";
     Record usage = mock(Record.class);
-    doAnswer(
-            invocation -> {
-              if (evaluationExpires) {
-                f.databaseExpired = true;
-                when(f.clock.instant()).thenReturn(next.evidence().expiresAt());
-              }
-              return usage;
-            })
+    org.mockito.Mockito.doReturn(usage)
         .when(f.dsl)
         .fetchOne(startsWith(usageLock), any(Object[].class));
+    // Expiry during source qualification is left to the deferred PostgreSQL guard.
+    f.databaseExpired = evaluationExpires;
     if (!evaluationExpires) {
       retainOriginThen(
           f,
@@ -588,12 +585,14 @@ class AccountTenantCapacityOwnerTest {
                             ? Failure.CAPACITY_ADMISSION_STALE
                             : Failure.IDEMPOTENCY_CONFLICT));
     var lockOrder = org.mockito.Mockito.inOrder(f.dsl);
-    lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
     if (evaluationExpires) {
+      verify(f.dsl, never()).fetchOne(startsWith(usageLock), any(Object[].class));
+      verifyNoInteractions(f.memberships, f.issuances, f.scopes);
       verify(f.dsl, never())
           .execute(
               startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
     } else {
+      lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
       lockOrder
           .verify(f.dsl)
           .execute(
@@ -749,7 +748,11 @@ class AccountTenantCapacityOwnerTest {
           elapsed.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
           throw aborted;
         });
-    var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    // The cancellation callback never runs; only the controlled deadline ends the retries.
+    var scheduler = mock(java.util.concurrent.ScheduledExecutorService.class);
+    org.mockito.Mockito.doReturn(mock(java.util.concurrent.ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
     try (var caller =
         Context.current()
             .withDeadline(
@@ -758,8 +761,6 @@ class AccountTenantCapacityOwnerTest {
       caller.run(() ->
           assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
               .isSameAs(aborted));
-    } finally {
-      scheduler.shutdownNow();
     }
     // 1,900 ms rounds up to 2 s, 900 ms to 1 s, and no transaction starts once it is spent.
     assertThat(f.timeouts).containsExactly(2, 1);

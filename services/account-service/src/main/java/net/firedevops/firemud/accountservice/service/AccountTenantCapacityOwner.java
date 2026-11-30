@@ -158,15 +158,16 @@ public final class AccountTenantCapacityOwner {
           capacity.requireRetained(evidence);
           var parsed = currentMembership(request);
           requireSupportedShape(request);
-          // PostgreSQL time alone decides the evaluation lifetime, sampled after membership
-          // qualification; deferred validation repeats the check at commit for a reservation.
-          boolean expired = capacity.retainedEvaluationExpired(evidence);
-          if (expired && !evidence.permitsCreation())
-            throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-          // An already elapsed original can only commit a denial. It binds the
-          // exact retained evaluation and current membership without renewing
-          // the historical delegation or connect scope.
-          if (expired) return refuseExpired(request);
+          // PostgreSQL time alone decides the evaluation lifetime, in two checks: once before
+          // live source qualification, and once at the decision point after the last wait.
+          // Deferred validation repeats it at commit for a reservation.
+          if (capacity.retainedEvaluationExpired(evidence)) {
+            // An already elapsed original can only commit a denial. It binds the exact
+            // retained evaluation and membership without renewing delegation or scope.
+            if (!evidence.permitsCreation())
+              throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+            return refuseExpired(request);
+          }
           boolean delegationElapsed = false;
           Instant now = clock.instant();
           try {
@@ -175,15 +176,17 @@ public final class AccountTenantCapacityOwner {
             delegationElapsed = true;
           }
           currentScope(request, parsed, now);
-          expired = capacity.retainedEvaluationExpired(evidence);
-          if (delegationElapsed && (!evidence.permitsCreation() || !expired)) throw unavailable();
-          if (expired && evidence.permitsCreation()) return refuseExpired(request);
-          if (expired) throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-          if (!evidence.permitsCreation())
+          if (!evidence.permitsCreation()) {
+            if (delegationElapsed) throw unavailable();
+            if (capacity.retainedEvaluationExpired(evidence))
+              throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
             throw new CapacityException(Failure.TENANT_BILLING_BLOCKED);
-
+          }
           Record usage = capacity.usage(request);
-          if (capacity.retainedEvaluationExpired(evidence)) return refuseExpired(request);
+          boolean expired = capacity.retainedEvaluationExpired(evidence);
+          // An elapsed delegation is acceptable only as part of an expiry denial.
+          if (delegationElapsed && !expired) throw unavailable();
+          if (expired) return refuseExpired(request);
           var reservation =
               capacity.createWithLockedUsageIfQuotaAvailable(request, usage, evidence.expiresAt());
           if (reservation.isPresent()) return new CommitDecision(reservation.orElseThrow(), null);
@@ -232,12 +235,14 @@ public final class AccountTenantCapacityOwner {
           || !"NOT_EXECUTED_AFTER_AUTHORIZATION".equals(row.get("execution_status", String.class))
           || row.get("owner_readback", byte[].class) == null) throw conflict();
       capacity.requireRetained(next.evidence());
+      // Expired evidence is stale before live sources are read; the deferred guard rechecks
+      // PostgreSQL time at commit.
+      if (capacity.retainedEvaluationExpired(next.evidence()))
+        throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
       current(next, clock.instant());
       requireSupportedShape(next);
       // Match the fresh reservation/refusal path before arbitrating the attempt UUID.
       capacity.usage(next);
-      if (capacity.retainedEvaluationExpired(next.evidence()))
-        throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
       originDecisions.accept(next);
       requireClaim(row, recoveryOwner, claimFence, clock.instant());
       int history =

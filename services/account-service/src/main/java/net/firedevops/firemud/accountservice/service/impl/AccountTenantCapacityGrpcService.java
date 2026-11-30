@@ -126,7 +126,8 @@ public final class AccountTenantCapacityGrpcService
     }
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
-      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+      observer.onError(
+          Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(Status.Code.FAILED_PRECONDITION));
       return;
     }
     final Request request;

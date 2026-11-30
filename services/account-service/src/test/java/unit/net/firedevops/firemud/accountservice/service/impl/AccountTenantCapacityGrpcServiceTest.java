@@ -196,6 +196,33 @@ class AccountTenantCapacityGrpcServiceTest {
     }
   }
 
+  @Test
+  void ambientSqlScopeBlocksTheDenialReadAsAPrecondition() {
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var peer = request.evidence().callerWorkload();
+    try (var guards = quotaDenialReader(peer)) {
+      AccountTenantCapacityOwner owner = mock();
+      StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
+      TransactionSynchronizationManager.setActualTransactionActive(true);
+      try {
+        new AccountTenantCapacityGrpcService(owner, "prod")
+            .readTenantCapacityAdmissionDenial(
+                TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
+      } finally {
+        TransactionSynchronizationManager.setActualTransactionActive(false);
+      }
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(observer).onError(error.capture());
+      // Retrying inside the same SQL scope cannot succeed, so this is not UNAVAILABLE.
+      assertThat(StatusProto.fromThrowable(error.getValue()))
+          .isEqualTo(
+              StatusProto.fromThrowable(
+                  Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(
+                      Status.Code.FAILED_PRECONDITION)));
+      verifyNoInteractions(owner);
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void completionCallbackFailureDoesNotSignalAnotherTerminalEvent(boolean readDenial) {
@@ -467,6 +494,9 @@ class AccountTenantCapacityGrpcServiceTest {
     }
     assertThat(Status.fromThrowable(error.getValue()).getCode())
         .isEqualTo(expectedFailure.getStatus().getCode());
+    // The transport description stays fixed too, so no exception text leaks there.
+    assertThat(Status.fromThrowable(error.getValue()).getDescription())
+        .isEqualTo(expectedFailure.getStatus().getDescription());
     assertThat(StatusProto.fromThrowable(error.getValue()))
         .isEqualTo(StatusProto.fromThrowable(expectedFailure));
     assertThat(error.getValue().getCause()).isNull();
