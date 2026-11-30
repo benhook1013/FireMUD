@@ -3,6 +3,8 @@ set -euo pipefail
 
 # Mock contracts never admit work to the live user resource slot.
 export CI=true
+# An inherited source root would make the verifier rewrite another checkout's docker/.env.
+unset FIREMUD_SMOKE_SOURCE_ROOT FIREMUD_SMOKE_RUNTIME_DIGESTS
 
 DIAGNOSTICS_ONLY=false
 case "$#:${1:-}" in
