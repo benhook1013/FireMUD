@@ -140,6 +140,7 @@ class AccountTenantCapacityClientMtlsTest {
     "account.internal:7443, account.internal:7443",
     "dns:///account.internal:7443, dns:///account.internal:7443",
     "DNS:///account.internal:7443, dns:///account.internal:7443",
+    "dns:/account.internal:7443, dns:///account.internal:7443",
     "dns://resolver.internal/%5B::1%5D:7443, dns://resolver.internal/%5B::1%5D:7443",
     "test:///account, test:///account",
     "[::1]:7443, dns:///%5B::1%5D:7443"
@@ -485,11 +486,25 @@ class AccountTenantCapacityClientMtlsTest {
         Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.UNAVAILABLE, false);
   }
 
+  @Test
+  void restartedClientRejectsCommitmentOnTheDenialReadAndDoesNotCommitAgain() throws Exception {
+    assertOriginalDenialRecovery(Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.COMMITMENT, false);
+  }
+
+  @Test
+  void restartedClientRejectsReceiptlessBillingRefusalOnTheDenialRead() throws Exception {
+    assertOriginalDenialRecovery(
+        Failure.TENANT_BILLING_BLOCKED, DenialReadback.BILLING_REFUSAL, false);
+  }
+
   private enum DenialReadback {
     RECOVERED,
     MISSING_RECEIPT,
     DIFFERENT_ATTEMPT,
-    UNAVAILABLE
+    UNAVAILABLE,
+    // Valid commit outcomes that are not a durable denial.
+    COMMITMENT,
+    BILLING_REFUSAL
   }
 
   private void assertOriginalDenialRecovery(Failure code, DenialReadback readback, boolean timeOut)
@@ -499,7 +514,8 @@ class AccountTenantCapacityClientMtlsTest {
     when(clock.instant()).thenAnswer(ignored -> now.get());
     long originalDeadline = deadline();
     var tls = pki.clientProperties(directory, pki.identity("client"));
-    var request = CapacityAdmissionTestFixture.playerRequest();
+    var request =
+        CapacityAdmissionTestFixture.playerRequest(readback != DenialReadback.BILLING_REFUSAL);
     var denialRequest =
         readback == DenialReadback.DIFFERENT_ATTEMPT
             ? new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request(
@@ -547,6 +563,29 @@ class AccountTenantCapacityClientMtlsTest {
                   observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
                   return;
                 }
+                if (readback == DenialReadback.COMMITMENT) {
+                  observer.onNext(
+                      TenantCapacityAdmissionGrpcCodec.toResponse(
+                          request,
+                          new TenantCapacityAdmission.Result(
+                              request.identity(),
+                              request.admissionAttemptId(),
+                              request.capacityRearmFence(),
+                              request.mutationDigest(),
+                              UUID.randomUUID(),
+                              1,
+                              request.evidence().expiresAt(),
+                              TenantCapacityAdmission.State.RESERVED,
+                              request.evidence().snapshotIdentity(),
+                              request.evidence().evaluationIdentity())));
+                  observer.onCompleted();
+                  return;
+                }
+                if (readback == DenialReadback.BILLING_REFUSAL) {
+                  observer.onNext(TenantCapacityAdmissionGrpcCodec.toRefusal(request, code, null));
+                  observer.onCompleted();
+                  return;
+                }
                 observer.onNext(
                     denialResponse(
                         denialRequest,
@@ -579,13 +618,12 @@ class AccountTenantCapacityClientMtlsTest {
           assertThatThrownBy(() -> restarted.readRetainedAdmissionDenial(request, readDeadline))
               .isInstanceOfSatisfying(
                   StatusRuntimeException.class,
-                  failure -> {
-                    var expected =
-                        Status.fromThrowable(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
-                    assertThat(failure.getStatus().getCode()).isEqualTo(expected.getCode());
-                    assertThat(failure.getStatus().getDescription())
-                        .isEqualTo(expected.getDescription());
-                  });
+                  failure ->
+                      // The detail, not only the status, distinguishes it from a stale admission.
+                      assertThat(io.grpc.protobuf.StatusProto.fromThrowable(failure))
+                          .isEqualTo(
+                              io.grpc.protobuf.StatusProto.fromThrowable(
+                                  Failure.ENTITLEMENT_UNAVAILABLE.toStatusException())));
         } else {
           assertThatThrownBy(() -> restarted.readRetainedAdmissionDenial(request, readDeadline))
               .isInstanceOfSatisfying(

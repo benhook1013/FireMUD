@@ -224,13 +224,15 @@ public final class AccountTenantCapacityClient
     if (target == null || target.isBlank()) {
       return null;
     }
-    boolean resolverTarget = target.contains("://");
+    boolean dnsTarget = target.regionMatches(true, 0, "dns:/", 0, 5);
+    boolean resolverTarget = dnsTarget || target.contains("://");
     // Non-DNS resolvers own their socket addresses, including the port.
-    if (resolverTarget && !target.regionMatches(true, 0, "dns://", 0, 6)) {
+    if (resolverTarget && !dnsTarget) {
       return target;
     }
-    // The gRPC DNS provider accepts only the lowercase scheme; keep the rest unchanged.
-    if (resolverTarget) target = "dns" + target.substring(3);
+    // The gRPC DNS provider accepts only the lowercase scheme. A single-slash path has no
+    // authority, so write it in the canonical empty-authority form.
+    if (dnsTarget) target = "dns:" + (target.startsWith("//", 4) ? "" : "//") + target.substring(4);
     try {
       String endpoint = target;
       if (resolverTarget) {
