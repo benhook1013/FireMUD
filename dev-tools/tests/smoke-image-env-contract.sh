@@ -300,6 +300,19 @@ run_failure_diagnostic_regressions() {
     return 1
   fi
 
+  # The smoke profile enables pre-v1 gate waivers, so a held request runs the baseline proof.
+  run_diagnostic_smoke_case held-waived false 0 false 0 "" held
+  if ! grep -Fq 'Held admission is unattainable with pre-v1 gate waivers enabled' "$ERR_FILE" ||
+    ! grep -Fq 'MOCK_WEBSOCKET_PROBE' "$OUT_FILE" || ! grep -Fq 'MOCK_TELNET_PROBE' "$OUT_FILE" ||
+    grep -Fq 'MOCK_HELD_ADMISSION_PROBE' "$OUT_FILE"; then
+    echo "held request under pre-v1 gate waivers did not run the baseline proof" >&2
+    cat "$OUT_FILE" >&2
+    cat "$ERR_FILE" >&2
+    return 1
+  fi
+
+  # The remaining cases exercise the held wrapper itself.
+  export SMOKE_TEST_HELD_IGNORES_WAIVERS=true
   run_diagnostic_smoke_case held-success false 0 false 0 "" held
   if ! grep -Fq 'MOCK_HELD_ADMISSION_PROBE' "$OUT_FILE" ||
     ! grep -Fq 'MOCK_WEBSOCKET_PROBE' "$OUT_FILE" ||
@@ -368,6 +381,7 @@ run_failure_diagnostic_regressions() {
       return 1
     fi
   done
+  unset SMOKE_TEST_HELD_IGNORES_WAIVERS
 
   run_diagnostic_smoke_case config-only true 37 false 0
   if grep -Fq 'MOCK_LOG service=' "$OUT_FILE" || grep -Fq 'MOCK_WEBSOCKET_PROBE' "$OUT_FILE"; then
