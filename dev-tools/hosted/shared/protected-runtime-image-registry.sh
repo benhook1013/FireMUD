@@ -216,14 +216,15 @@ preflight_fixed_digest_set() {
 # Classify the pr-merge-<sha> tags as complete, none, or partial. Tags are
 # write-once, so a complete set needs no rebuild and a partial set is a hold.
 pr_merge_publication_state() {
-  local merge_sha="$1" output_name="$2" service state present=0
+  # Locals must not shadow the caller's output variable name.
+  local merge_sha="$1" output_name="$2" service tag_state present=0
   [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]] || {
     echo "PR merge SHA must be 40 lowercase hexadecimal characters." >&2
     return 1
   }
   for service in "${services[@]}"; do
-    registry_manifest_state "ghcr.io/benhook1013/${service}:pr-merge-${merge_sha}" state || return
-    if [[ "$state" == existing ]]; then
+    registry_manifest_state "ghcr.io/benhook1013/${service}:pr-merge-${merge_sha}" tag_state || return
+    if [[ "$tag_state" == existing ]]; then
       present=$((present + 1))
     else
       echo "Missing: ghcr.io/benhook1013/${service}:pr-merge-${merge_sha}" >&2

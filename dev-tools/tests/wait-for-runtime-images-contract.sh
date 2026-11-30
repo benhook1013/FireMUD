@@ -16,7 +16,15 @@ url="${*: -1}"
 case "$url" in
   https://ghcr.io/token) printf '{"token":"fake"}\n' ;;
   */tags/list*) repo="${url#https://ghcr.io/v2/}"; printf '{"name":"%s","tags":[]}\n' "${repo%/tags/list*}" ;;
-  */manifests/*) printf '%s' "${FAKE_MANIFEST_STATUS:?}" ;;
+  */manifests/*)
+    service="${url#https://ghcr.io/v2/benhook1013/}"
+    service="${service%%/*}"
+    if [[ -n "${FAKE_PRESENT_SERVICES:-}" ]]; then
+      if [[ " $FAKE_PRESENT_SERVICES " == *" $service "* ]]; then printf 200; else printf 404; fi
+    else
+      printf '%s' "${FAKE_MANIFEST_STATUS:?}"
+    fi
+    ;;
   *) exit 7 ;;
 esac
 SH
@@ -55,5 +63,30 @@ grep -Fq "GHCR lookup failed" "$work/out" || fail "auth error must not be read a
 if PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=r bash "$WAIT" not-a-sha >"$work/out" 2>&1; then
   fail "invalid arguments must be refused"
 fi
+
+# A typed refresh skips a complete tag set and holds on a partial one. Run the
+# real runtime-images step against the shared registry helper.
+python3 - "$ROOT_DIR/.github/workflows/runtime-images.yml" >"$work/published-step.sh" <<'PY'
+import sys
+import yaml
+workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+step, = (step for step in workflow["jobs"]["image-meta"]["steps"] if step.get("id") == "published")
+print(step["run"])
+PY
+run_published() {
+  : >"$work/output"
+  (cd "$ROOT_DIR" && PATH="$work/bin:$PATH" GHCR_USERNAME=u GHCR_TOKEN=t MERGE_SHA="$merge" \
+    GITHUB_OUTPUT="$work/output" bash "$work/published-step.sh") >"$work/out" 2>&1
+}
+all_services="account-service automation-scripting-service entity-management-service game-design-service game-logic-service game-session-service logging-admin-service social-groups-service spring-cloud-gateway tcp-proxy-service world-management-service"
+FAKE_PRESENT_SERVICES="$all_services" run_published || fail "complete tag set must skip cleanly"
+grep -Fxq already_published=true "$work/output" || fail "complete tag set must mark already_published"
+FAKE_PRESENT_SERVICES=none-present run_published || fail "absent tag set must build"
+grep -Fxq already_published=false "$work/output" || fail "absent tag set must not skip"
+if FAKE_PRESENT_SERVICES="account-service tcp-proxy-service" run_published; then
+  fail "a partial tag set must fail as a manual hold"
+fi
+grep -Fq "Partial PR runtime publication" "$work/out" || fail "missing manual-hold diagnostic"
+[[ ! -s "$work/output" ]] || fail "a partial tag set must not report a publication state"
 
 echo "wait-for-runtime-images contract passed"
