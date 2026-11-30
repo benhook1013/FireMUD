@@ -169,24 +169,26 @@ public final class AccountTenantCapacityOwner {
             return refuseExpired(request);
           }
           // An exact delegation or connect scope that elapses during qualification is accepted
-          // only as part of an expiry denial; missing or changed sources stay unavailable.
-          boolean sourceElapsed = false;
-          Instant now = clock.instant();
+          // only as part of an expiry denial; missing or changed sources stay unavailable. The
+          // scope expiry is judged on the same PostgreSQL sample as the evaluation.
+          boolean delegationElapsed = false;
           try {
-            currentDelegation(request, now);
+            currentDelegation(request, clock.instant());
           } catch (CommittedCandidateExpiredException elapsed) {
-            sourceElapsed = true;
+            delegationElapsed = true;
           }
-          sourceElapsed |= exactScopeElapsed(request, parsed, now);
+          Instant scopeExpiresAt = exactScopeExpiry(request, parsed);
           if (!evidence.permitsCreation()) {
-            if (sourceElapsed) throw unavailable();
-            if (capacity.retainedEvaluationExpired(evidence))
+            var lifetime = capacity.lifetime(evidence, scopeExpiresAt);
+            if (delegationElapsed || lifetime.scopeElapsed()) throw unavailable();
+            if (lifetime.evaluationExpired())
               throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
             throw new CapacityException(Failure.TENANT_BILLING_BLOCKED);
           }
           Record usage = capacity.usage(request);
-          boolean expired = capacity.retainedEvaluationExpired(evidence);
-          if (sourceElapsed && !expired) throw unavailable();
+          var lifetime = capacity.lifetime(evidence, scopeExpiresAt);
+          boolean expired = lifetime.evaluationExpired();
+          if ((delegationElapsed || lifetime.scopeElapsed()) && !expired) throw unavailable();
           if (expired) return refuseExpired(request);
           var reservation =
               capacity.createWithLockedUsageIfQuotaAvailable(request, usage, evidence.expiresAt());
@@ -240,10 +242,15 @@ public final class AccountTenantCapacityOwner {
       // PostgreSQL time at commit.
       if (capacity.retainedEvaluationExpired(next.evidence()))
         throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-      current(next, clock.instant());
+      Instant scopeExpiresAt = current(next, clock.instant());
       requireSupportedShape(next);
       // Match the fresh reservation/refusal path before arbitrating the attempt UUID.
       capacity.usage(next);
+      // Same decision-point sample as commit; the deferred guard rechecks the evaluation.
+      var lifetime = capacity.lifetime(next.evidence(), scopeExpiresAt);
+      if (lifetime.evaluationExpired())
+        throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+      if (lifetime.scopeElapsed()) throw unavailable();
       originDecisions.accept(next);
       requireClaim(row, recoveryOwner, claimFence, clock.instant());
       int history =
@@ -286,14 +293,15 @@ public final class AccountTenantCapacityOwner {
     });
   }
 
-  private void current(Request request, Instant now) {
+  /** Qualifies the live sources and returns the exact connect scope's expiry. */
+  private Instant current(Request request, Instant now) {
     var parsed = currentMembership(request);
     try {
       currentDelegation(request, now);
     } catch (CommittedCandidateExpiredException expired) {
       throw unavailable();
     }
-    if (exactScopeElapsed(request, parsed, now)) throw unavailable();
+    return exactScopeExpiry(request, parsed);
   }
 
   private RuntimePlayerAdmissionEntitlementEvidence currentMembership(Request request) {
@@ -362,9 +370,9 @@ public final class AccountTenantCapacityOwner {
       throw unavailable();
   }
 
-  /** Requires the exact retained connect scope and reports whether it has elapsed. */
-  private boolean exactScopeElapsed(
-      Request request, RuntimePlayerAdmissionEntitlementEvidence parsed, Instant now) {
+  /** Requires the exact retained connect scope and returns its expiry. */
+  private Instant exactScopeExpiry(
+      Request request, RuntimePlayerAdmissionEntitlementEvidence parsed) {
     if (!(request.context() instanceof PlayerContext player)) throw unavailable();
     var source = sourceReferences(request.evidence());
     var scope =
@@ -378,7 +386,11 @@ public final class AccountTenantCapacityOwner {
         || !scope.playableStateNamespaceUuid().equals(player.playableStateNamespaceId())
         || !scope.realmId().equals(player.realmId())
         || !scope.playableStateScope().equals(player.playableStateScope())) throw unavailable();
-    return !now.isBefore(Instant.parse(scope.connectScopeExpiresAt()));
+    try {
+      return Instant.parse(scope.connectScopeExpiresAt());
+    } catch (java.time.DateTimeException malformed) {
+      throw unavailable();
+    }
   }
 
   private static Map<?, ?> sourceReferences(Evidence evidence) {
@@ -443,15 +455,16 @@ public final class AccountTenantCapacityOwner {
     if (caller.isCancelled() || retryDeadline.isExpired()) throw unavailable();
     for (int attempt = 1; ; attempt++) {
       try {
-        // Each attempt's database waits share the one retry budget.
+        // Each attempt's database waits share the one retry budget. Spring times statements
+        // in whole seconds, so an attempt starts only when a whole second still fits.
         long remainingMillis = retryDeadline.timeRemaining(TimeUnit.MILLISECONDS);
-        if (remainingMillis <= 0) throw unavailable();
+        if (remainingMillis < 1000) throw unavailable();
         return inTransaction(
             () -> {
               if (caller.isCancelled() || retryDeadline.isExpired()) throw unavailable();
               return action.get();
             },
-            (int) Math.ceil(remainingMillis / 1000.0));
+            (int) (remainingMillis / 1000));
       } catch (RuntimeException failure) {
         if (hasSqlState(failure, DEFERRED_EVALUATION_EXPIRED_SQLSTATE))
           throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
@@ -467,7 +480,7 @@ public final class AccountTenantCapacityOwner {
   private static boolean waitForFreshSnapshot(Context caller, Deadline deadline, int attempt) {
     long minimumDelay = INITIAL_RETRY_DELAY_MILLIS << (attempt - 1);
     long delay = ThreadLocalRandom.current().nextLong(minimumDelay, 2 * minimumDelay);
-    if (caller.isCancelled() || deadline.timeRemaining(TimeUnit.MILLISECONDS) <= delay) {
+    if (caller.isCancelled() || deadline.timeRemaining(TimeUnit.MILLISECONDS) - delay < 1000) {
       return false;
     }
     try {

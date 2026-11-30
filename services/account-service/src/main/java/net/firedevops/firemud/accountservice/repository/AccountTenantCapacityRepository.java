@@ -89,19 +89,31 @@ public final class AccountTenantCapacityRepository {
    * evaluation that has not started on that clock is stale.
    */
   public boolean retainedEvaluationExpired(Evidence evidence) {
+    return lifetime(evidence, null).evaluationExpired();
+  }
+
+  /**
+   * One PostgreSQL clock sample for the evaluation lifetime and, when given, the qualified
+   * connect-scope expiry, so both are judged on the same clock.
+   */
+  public Lifetime lifetime(Evidence evidence, Instant scopeExpiresAt) {
     transaction();
     Record observation =
         dsl.fetchOne(
-            "SELECT observed < ?::timestamptz AS early, observed >= ?::timestamptz AS expired FROM (SELECT clock_timestamp() AS observed) sample",
+            "SELECT observed < ?::timestamptz AS early, observed >= ?::timestamptz AS expired, observed >= COALESCE(?::timestamptz, 'infinity'::timestamptz) AS scope_elapsed FROM (SELECT clock_timestamp() AS observed) sample",
             at(evidence.evaluatedAt()),
-            at(evidence.expiresAt()));
+            at(evidence.expiresAt()),
+            scopeExpiresAt == null ? null : at(scopeExpiresAt));
     if (observation == null) throw unavailable();
     Boolean early = observation.get("early", Boolean.class);
     Boolean expired = observation.get("expired", Boolean.class);
-    if (early == null || expired == null) throw unavailable();
+    Boolean scopeElapsed = observation.get("scope_elapsed", Boolean.class);
+    if (early == null || expired == null || scopeElapsed == null) throw unavailable();
     if (early) throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-    return expired;
+    return new Lifetime(expired, scopeElapsed);
   }
+
+  public record Lifetime(boolean evaluationExpired, boolean scopeElapsed) {}
 
   public Record find(Identity id) {
     return find(id, FIND_RESERVATION + " FOR UPDATE");
