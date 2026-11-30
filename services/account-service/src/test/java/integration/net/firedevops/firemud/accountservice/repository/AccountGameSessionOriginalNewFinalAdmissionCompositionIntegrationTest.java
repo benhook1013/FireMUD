@@ -1167,7 +1167,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         clockQuery.queryTimeout(queryTimeoutSeconds);
         postgresTime =
             Objects.requireNonNull(
-                    clockQuery.fetchOne(0, OffsetDateTime.class), "PostgreSQL clock returned no time")
+                    clockQuery.fetchOne(0, OffsetDateTime.class),
+                    "PostgreSQL clock returned no time")
                 .toInstant();
         remainingNanos = clockWaitDeadline - System.nanoTime();
         if (remainingNanos <= 0) {

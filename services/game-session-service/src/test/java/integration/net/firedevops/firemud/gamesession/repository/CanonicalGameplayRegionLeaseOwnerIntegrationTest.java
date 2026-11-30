@@ -419,7 +419,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       String timelineImageSql =
           "SELECT to_jsonb(preparation)::text FROM game_session_region_timeline_preparation"
               + " preparation WHERE transition_id = ?";
-      String retainedTimeline = dsl.fetchOne(timelineImageSql, TRANSITION_ID).get(0, String.class);
+      String retainedTimeline =
+          dsl.fetchSingle(timelineImageSql, TRANSITION_ID).get(0, String.class);
       assertThat(retainedTimeline).isNotNull();
       var replacementOwner =
           owner(
@@ -437,7 +438,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThatThrownBy(() -> firstOwner.revalidateBeforeBridge(reused))
           .isInstanceOf(IllegalStateException.class);
       assertThat(statusRepository.find(qualifiedSource)).contains(firstStatus);
-      assertThat(dsl.fetchOne(timelineImageSql, TRANSITION_ID).get(0, String.class))
+      assertThat(dsl.fetchSingle(timelineImageSql, TRANSITION_ID).get(0, String.class))
           .isEqualTo(retainedTimeline);
       assertThat(fenceSequenceValue(dsl)).isEqualTo(sequenceAfterInstall);
       assertThat(redis.admin().type(redisKey)).isEqualTo("none");
