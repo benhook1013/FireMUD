@@ -174,7 +174,7 @@ const dispatch = new AsyncFunction("github", "context", fs.readFileSync(process.
 const smokeScope = new AsyncFunction("github", "context", "core", fs.readFileSync(process.argv[7], "utf8"));
 const refreshSelector = new AsyncFunction("github", "context", "core", `${fs.readFileSync(process.argv[8], "utf8")}\nreturn hasRuntimeChange;`);
 const sha = character => character.repeat(40);
-const title = `Build Runtime Images secure-pr-artifact pr-42 base-${sha("b")} head-${sha("a")} merge-${sha("c")} mode-required`;
+const title = `Build Runtime Images pr-42 base-${sha("b")} head-${sha("a")} merge-${sha("c")} mode-required`;
 const repository = { full_name: "benhook1013/FireMUD", default_branch: "develop" };
 const source = { id: 4242, workflow_id: 777, path: ".github/workflows/runtime-images.yml", name: title, display_title: title, event: "repository_dispatch", repository, head_repository: repository, head_branch: "develop", head_sha: sha("b"), status: "completed", conclusion: "success" };
 const baseContext = { eventName: "repository_dispatch", ref: "refs/heads/develop", repo: {owner: "benhook1013", repo: "FireMUD"}, runId: 4242, payload: { repository, action: "pr-runtime-image-publication", client_payload: { source_run_id: "4242" } } };
@@ -325,7 +325,7 @@ pr_number='42'
 base_sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
 head_sha='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 merge_sha='cccccccccccccccccccccccccccccccccccccccc'
-source_title="Build Runtime Images secure-pr-artifact pr-${pr_number} base-${base_sha} head-${head_sha} merge-${merge_sha} mode-required"
+source_title="Build Runtime Images pr-${pr_number} base-${base_sha} head-${head_sha} merge-${merge_sha} mode-required"
 artifact_dir="$(python3 - "$fixture_dir/download-inputs.json" "$artifact_root" <<'PY'
 import json
 import sys
@@ -481,19 +481,10 @@ try:
     assert f"base_ref={request['base']['ref']}\n" in output
     assert f"image_tag=pr-merge-{merge['sha']}\n" in output
     assert f"base_image=ghcr.io/benhook1013/firemud-base:{merge['sha']}\n" in output
-    assert "canonical_play_transition=false\n" in output
+    # The PLAY waiver reads live labels in the smoke terminal guard, not here.
+    assert "canonical_play_transition" not in output
     labeled_request = json.loads(json.dumps(request))
     labeled_request["labels"] = [{"name": "canonical-play-transition"}]
-    assert admit(labeled_request, merge, branch).returncode == 0
-    assert "canonical_play_transition=true\n" in Path(env["GITHUB_OUTPUT"]).read_text()
-    # Event labels are a separate marker path; only typed-refresh admission may
-    # export verified live-label authority through this metadata output.
-    assert admit(labeled_request, merge, branch, event_name="pull_request").returncode == 0
-    assert "canonical_play_transition=false\n" in Path(env["GITHUB_OUTPUT"]).read_text()
-    for labels in (None, [], [{"name": "other"}], "canonical-play-transition"):
-        unlabeled_request = {**request, "labels": labels}
-        assert admit(unlabeled_request, merge, branch).returncode == 0
-        assert "canonical_play_transition=false\n" in Path(env["GITHUB_OUTPUT"]).read_text()
     assert admit(labeled_request, merge, branch, {"EVENT_ACTION": "other"}).returncode != 0
     assert branch["object"]["sha"] not in dict(line.split("=", 1) for line in output.splitlines())["base_image"]
     literal_marker = fixture / "must-not-execute"
@@ -540,7 +531,6 @@ try:
             overrides["GITHUB_REF"] = "refs/heads/feature/untrusted"
         rejected = admit(mutated_request, mutated_merge, mutated_branch, overrides)
         assert rejected.returncode != 0, f"runtime metadata admitted {mutation}"
-        assert "canonical_play_transition=true\n" not in Path(env["GITHUB_OUTPUT"]).read_text()
 finally:
     for path, original in zip(paths, originals):
         path.write_text(original)
@@ -563,7 +553,7 @@ root, fixture = map(Path, sys.argv[1:3])
 merge_sha, feature_base_sha = sys.argv[3:5]
 workflow = yaml.load((root / ".github/workflows/runtime-images.yml").read_text(), Loader=yaml.BaseLoader)
 job = workflow["jobs"]["pr-local-smoke"]
-assert job["permissions"] == {"contents": "read"}
+assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
 assert job["env"]["SMOKE_IMAGE_LOCAL_ONLY"] == "true"
 assert job["env"]["SMOKE_MINIO_LOCAL_ONLY"] == "true"
 gradle_setup = [step for step in job["steps"] if step.get("uses", "").startswith("gradle/actions/setup-gradle@")]
@@ -580,11 +570,8 @@ assert evidence["with"]["name"] == "runtime-bootjar-compile-failure-${{ github.r
 assert "steps.runtime-images-build.outputs.runtime_compile_failure_path" in evidence["with"]["path"]
 assert evidence["with"]["if-no-files-found"] == "warn"
 assert evidence["with"]["retention-days"] == "3"
-for dependency in ("collect-gradle-compile-failure.py", "compile-failure-facts.init.gradle"):
-    path = "dev-tools/validation/" + dependency
-    assert path not in workflow["on"]["pull_request"]["paths"]
-for source_path in ("services/**", "dev-tools/build-local-smoke-images.sh", "dev-tools/build-compose-service-jars.sh"):
-    assert source_path in workflow["on"]["pull_request"]["paths"]
+# Every PR runs the workflow; the changes job selects whether images build.
+assert "paths" not in workflow["on"]["pull_request"]
 
 source_tree = fixture / "stacked-source"
 (source_tree / "dev-tools/validation").mkdir(parents=True)

@@ -68,7 +68,7 @@ jobs:
               return ref.split("/").every(part => part && part !== "." && part !== ".." &&
                 !part.startsWith(".") && !part.endsWith(".lock"));
             }
-            const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
+            const titlePattern = /^Build Runtime Images pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
             const deadline = Date.now() + 120000;
             for (;;) {
               const { data: run } = await github.rest.actions.getWorkflowRun({
@@ -215,7 +215,7 @@ jobs:
           SHA_PATTERN = r"[0-9a-f]{40}"
           SOURCE_WORKFLOW_PATH = ".github/workflows/runtime-images.yml"
           TITLE_PATTERN = re.compile(
-              rf"^Build Runtime Images secure-pr-artifact "
+              rf"^Build Runtime Images "
               rf"pr-([1-9][0-9]*) base-({SHA_PATTERN}) head-({SHA_PATTERN}) "
               rf"merge-({SHA_PATTERN}) mode-required$"
           )

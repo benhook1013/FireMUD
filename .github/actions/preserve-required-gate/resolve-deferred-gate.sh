@@ -35,7 +35,7 @@ case "${workflow_file}" in
   .github/workflows/security.yml) workflow_name='Security Gate'; gate_name='Security Gate' ;;
   .github/workflows/codeql.yml) workflow_name='CodeQL Analysis'; gate_name='CodeQL Gate' ;;
   .github/workflows/license-scan.yml) workflow_name='License Gate'; gate_name='License Gate' ;;
-  .github/workflows/smoke.yml) workflow_name='PR Smoke Gate'; gate_name='Smoke Gate' ;;
+  .github/workflows/runtime-images.yml) workflow_name='Build Runtime Images'; gate_name='Smoke Gate' ;;
   *) fail_closed "Source does not own a supported required gate." ;;
 esac
 workflow_filename="${workflow_file##*/}"
@@ -45,7 +45,7 @@ workflow_id="$(jq -er --arg name "${workflow_name}" --arg path "${workflow_file}
   | .id | select(type == "number" and . > 0 and . == floor)' <<<"${workflow_json}")"
 source_title="$(jq -er '.display_title' <<<"${source_json}")"
 title_identity="$(jq -ern --arg title "${source_title}" --arg name "${workflow_name}" '
-  $title | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})$")
+  $title | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})( merge-[0-9A-Fa-f]{40} mode-(required|metadata))?$")
   | select(.name == $name) | [.pr, .base, .head] | @tsv')"
 IFS=$'\t' read -r pr_number base_sha head_sha <<<"${title_identity}"
 head_branch="$(jq -er '.head_branch | select(type == "string" and length > 0)' <<<"${source_json}")"
@@ -102,7 +102,7 @@ jq -e --argjson id "${GITHUB_RUN_ID}" --argjson workflow_id "${resolver_id}" \
   .id == $id and .workflow_id == $workflow_id and .repository.full_name == $repository and
   .event == "workflow_run" and (.name == "Resolve Required Gates" or .name == $title) and
   (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
-  .display_title == $title and .run_attempt == 1 and .status == "in_progress" and
+  (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and .run_attempt == 1 and .status == "in_progress" and
   (.head_sha | type) == "string" and (.head_sha | test("^[0-9A-Fa-f]{40}$")) and
   (try (.created_at | fromdateiso8601 | type == "number") catch false)' <<<"${current_resolver_json}" >/dev/null ||
   fail_closed "Current resolver identity or first attempt is unproved; explicit recovery is required."
@@ -151,7 +151,7 @@ if [[ "${resolution_phase}" == reconcile ]]; then
     target="$(gh api --method GET "/repos/${GITHUB_REPOSITORY}/actions/runs/${bridge_run_id}/attempts/${bridge_attempt}")" || return 1
     historical_title="$(jq -er --arg name "${workflow_name}" --arg pr "${pr_number}" --arg head "${head_sha}" '
       .display_title as $value | $value
-      | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})$")
+      | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})( merge-[0-9A-Fa-f]{40} mode-(required|metadata))?$")
       | select(.name == $name and .pr == $pr and .head == $head) | $value' <<<"${target}")" || return 1
     jq -e --argjson id "${bridge_run_id}" --argjson attempt "${bridge_attempt}" \
       --argjson workflow "${workflow_id}" --arg repo "${GITHUB_REPOSITORY}" \
@@ -159,7 +159,7 @@ if [[ "${resolution_phase}" == reconcile ]]; then
       --arg title "${historical_title}" --arg name "${workflow_name}" --arg path "${workflow_file}" --argjson pr "${pr_number}" '
       .id == $id and .run_attempt == $attempt and .workflow_id == $workflow and
       .repository.full_name == $repo and .head_repository.full_name == $head_repo and
-      .head_sha == $head and .head_branch == $branch and .display_title == $title and
+      .head_sha == $head and .head_branch == $branch and (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and
       (.name == $name or .name == $title) and
       (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
       .event == "pull_request" and
@@ -241,7 +241,7 @@ if [[ "${resolution_phase}" == reconcile ]]; then
         --arg path "${workflow_file}" --argjson pr "${pr_number}" '
         .id == $id and .run_attempt == $attempt and .workflow_id == $workflow and
         .repository.full_name == $repo and .head_repository.full_name == $head_repo and
-        .head_sha == $head and .head_branch == $branch and .display_title == $title and
+        .head_sha == $head and .head_branch == $branch and (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and
         (.name == $name or .name == $title) and
         (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
         .event == "pull_request" and .status == "completed" and (.pull_requests | type == "array") and
@@ -530,7 +530,7 @@ deferred_job_identity() {
     (.name == $name or .name == $title) and
     (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
     .repository.full_name == $repository and .head_repository.full_name == $head_repository and
-    .head_sha == $head and .head_branch == $branch and .display_title == $title and
+    .head_sha == $head and .head_branch == $branch and (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and
     .event == "pull_request" and .status == "completed" and .conclusion == "failure" and
     .run_attempt == 1 and (.created_at | type) == "string" and
     (try ((.created_at | fromdateiso8601) <= ($resolver_created | fromdateiso8601)) catch false) and

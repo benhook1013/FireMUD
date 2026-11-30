@@ -600,6 +600,8 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh',
     'bash ./dev-tools/tests/preview-runner-isolation-contract.sh',
     'bash ./dev-tools/tests/privileged-workflow-policy-contract.sh',
+    'bash ./dev-tools/tests/required-gate-names-contract.sh',
+    'bash ./dev-tools/tests/play-waiver-guard-contract.sh',
     'bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh',
     'bash ./dev-tools/tests/preview-ca-recovery-contract.sh',
     'bash ./dev-tools/tests/trust-bootstrap-rbac-contract.sh',

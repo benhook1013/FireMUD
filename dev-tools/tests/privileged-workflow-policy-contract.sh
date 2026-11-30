@@ -17,7 +17,8 @@ import yaml
 root = Path(sys.argv[1])
 PRIVILEGED = {"workflow_run", "repository_dispatch", "pull_request_target"}
 # github.sha is the default-branch head for these events.
-TRUSTED_REFS = {None, "${{ github.event.repository.default_branch }}", "${{ github.workflow_sha }}", "${{ github.sha }}"}
+TRUSTED_REFS = {None, "${{ github.event.repository.default_branch }}", "${{ github.workflow_sha }}", "${{ github.sha }}",
+                "${{ github.event.pull_request.base.sha }}"}
 PROTECTED_ONLY = "github.event_name != 'pull_request' && github.event_name != 'repository_dispatch'"
 # Jobs that check out protected develop/main commits and publish from them.
 PROTECTED_BRANCH_JOBS = {

@@ -344,7 +344,7 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
     --arg expected_pr "${PR_NUMBER}" \
     --arg expected_display_title "${expected_display_title}" \
     '. as $run
-    | ((try (.display_title | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})$")) catch null) // {}) as $title
+    | ((try (.display_title | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})( merge-[0-9A-Fa-f]{40} mode-(required|metadata))?$")) catch null) // {}) as $title
     | if ($run.id | type) == "number" and
           ($run.workflow_id | type) == "number" and
           ($run.id == ($expected_id | tonumber)) and
@@ -365,10 +365,10 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
           (($run.pull_requests | length) > 0 and
             any($run.pull_requests[]; ((.number // null) | tostring) == $expected_pr)) or
           (($run.pull_requests | length) == 0 and
-            ($run.display_title // null) == $expected_display_title)
+            (($run.display_title // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title)
         )
       then
-        if ($run.display_title // null) == $expected_display_title then
+        if (($run.display_title // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title then
           "current"
         elif (($run.pull_requests | length) > 0) and
           $title.name == $expected_name and $title.pr == $expected_pr and

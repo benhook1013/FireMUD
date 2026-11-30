@@ -66,7 +66,7 @@ contains() {
   }
 }
 
-contains "$runtime" 'services/**'
+contains "$runtime" '"services/",'
 # shellcheck disable=SC2016 # These assertions intentionally match literal publisher shell.
 contains "$publisher" 'source_image_id="$(docker image inspect --format'
 # shellcheck disable=SC2016 # This assertion intentionally matches literal publisher shell.
@@ -157,15 +157,17 @@ for job in workflow["jobs"].values():
                 assert_immutable_action_pin(step, action)
 
 pull_request = workflow[True]["pull_request"]
-assert "dev-tools/smoke/**" in pull_request["paths"]
+assert "paths" not in pull_request
+changes_script = workflow["jobs"]["changes"]["steps"][-1]["with"]["script"]
 for required_path in (
-    ".github/actions/setup-python/**",
-    ".python-version",
-    "config/python/smoke-requirements.txt",
-    "config/python/smoke-requirements.in",
-    "services/**",
+    '"dev-tools/smoke/"',
+    '".github/actions/setup-python/"',
+    '".python-version"',
+    '"config/python/smoke-requirements.txt"',
+    '"config/python/smoke-requirements.in"',
+    '"services/"',
 ):
-    assert required_path in pull_request["paths"], required_path
+    assert required_path in changes_script, required_path
 image_meta = workflow["jobs"]["image-meta"]
 assert image_meta["outputs"]["runtime_smoke_required"] == (
     "${{ steps.smoke_scope.outputs.runtime_smoke_required }}"
@@ -376,7 +378,6 @@ assert exception_step["id"] == "canonical-play-transition"
 for condition in (
     "always()",
     "github.repository == 'benhook1013/FireMUD'",
-    "contains(github.event.pull_request.labels.*.name, 'canonical-play-transition')",
     "needs.image-meta.outputs.runtime_smoke_required == 'true'",
     "steps.runtime-smoke.outcome == 'failure'",
     "steps.runtime-smoke.outputs.known_play_failure == 'direct-backend-play-entitlement-unavailable-after-login'",
@@ -390,9 +391,9 @@ assert guard["env"] == {
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
     "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
+    "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",
 }
-# Executed success/failure, skipped, cancelled and malformed-outcome guard cases
-# are exercised by pr-required-gate-context-contract.sh.
+# The guard's live-label waiver decision is exercised by play-waiver-guard-contract.sh.
 assert "needs.pr-local-smoke.outputs.publishable == 'true'" in (
     workflow["jobs"]["dispatch-pr-runtime-publication"]["if"]
 )

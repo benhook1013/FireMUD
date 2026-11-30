@@ -56,7 +56,7 @@ jq -e --argjson id "$run_id" --argjson attempt "$attempt" --argjson workflow "$w
   .id == $id and .run_attempt == $attempt and .workflow_id == $workflow and
   (.name == $name or .name == $title) and
   (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
-  .display_title == $title and .repository.full_name == $repo and
+  (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and .repository.full_name == $repo and
   .head_repository.full_name == $head_repo and
   .head_sha == $head and .head_branch == $branch and .event == "pull_request" and
   .status == "completed" and (.pull_requests | type) == "array" and

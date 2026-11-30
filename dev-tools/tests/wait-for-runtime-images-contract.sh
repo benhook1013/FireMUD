@@ -33,7 +33,7 @@ cat >"$work/bin/gh" <<'SH'
 #!/usr/bin/env bash
 [[ -n "${FAKE_PRODUCER:-}" && "$*" == *runtime-images.yml/runs* ]] || exit 0
 read -r status conclusion <<<"$FAKE_PRODUCER"
-printf '{"display_title":"Build Runtime Images secure-pr-artifact pr-7 base-%s head-%s merge-%s mode-required","created_at":"2026-11-30T00:00:00Z","status":"%s","conclusion":"%s"}\n' \
+printf '{"display_title":"Build Runtime Images pr-7 base-%s head-%s merge-%s mode-required","created_at":"2026-11-30T00:00:00Z","status":"%s","conclusion":"%s"}\n' \
   "$(printf 'b%.0s' {1..40})" "$(printf 'c%.0s' {1..40})" "$(printf 'a%.0s' {1..40})" "$status" "$conclusion"
 SH
 chmod +x "$work/bin/curl" "$work/bin/gh"
