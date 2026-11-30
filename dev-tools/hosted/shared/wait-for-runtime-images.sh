@@ -17,20 +17,27 @@ fi
 export GHCR_USERNAME="${GHCR_USERNAME:-${PREVIEW_GHCR_USERNAME:-}}"
 export GHCR_TOKEN="${GHCR_TOKEN:-${PREVIEW_GHCR_TOKEN:-}}"
 
-for value in "$@"; do
-  if [[ ! "$value" =~ ^[0-9a-fA-F]{40}$ ]]; then
-    echo "arguments must be 40-character hexadecimal SHAs" >&2
+producer_query=""
+if [[ $# -eq 1 ]]; then
+  # dev-demo passes a develop SHA, or an explicit tag such as develop.
+  if [[ ! "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+    echo "image tag must be a valid container tag" >&2
     exit 1
   fi
-done
-
-if [[ $# -eq 1 ]]; then
-  image_tag="${1,,}"
-  # The one-SHA caller is dev-demo: only the develop branch build counts, never
-  # a main build of the same commit.
-  producer_query="event=workflow_run&head_sha=${image_tag}"
-  producer_title=" branch-develop sha-${image_tag}"
+  image_tag="$1"
+  if [[ "$1" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    image_tag="${1,,}"
+    # Only the develop branch build counts, never a main build of the same commit.
+    producer_query="event=workflow_run&head_sha=${image_tag}"
+    producer_title=" branch-develop sha-${image_tag}"
+  fi
 else
+  for value in "$@"; do
+    if [[ ! "$value" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      echo "arguments must be 40-character hexadecimal SHAs" >&2
+      exit 1
+    fi
+  done
   merge_sha="${1,,}"
   image_tag="pr-merge-${merge_sha}"
   # Typed refreshes run on the default branch, so match the exact tuple title.
@@ -68,40 +75,39 @@ newest_producer() {
   ' <<<"$runs"
 }
 
+# Fail fast only when the newest exact build failed, no publisher is still
+# running, and the registry positively lacks a tag. Each poll can overrun the
+# deadline by at most one registry sweep (30 s per request).
 while :; do
-  if all_images_exist; then
+  status=0
+  all_images_exist || status=$?
+  if (( status == 0 )); then
     echo "All runtime images for ${image_tag} exist in GHCR."
     exit 0
-  else
-    status=$?
-    if (( status == 2 )); then
-      echo "GHCR lookup failed; retrying." >&2
-    fi
-  fi
-  if producer="$(newest_producer)"; then
+  elif (( status == 2 )); then
+    echo "GHCR lookup failed; retrying." >&2
+  elif [[ -n "$producer_query" ]] && producer="$(newest_producer)"; then
     case "$producer" in
       "completed failure" | "completed cancelled" | "completed timed_out" | "completed startup_failure")
-        # The publisher can still be finishing a tag set from an older success,
-        # so recheck. Only positively missing tags end the wait; an unavailable
-        # registry keeps polling within the deadline.
-        recheck=0
-        all_images_exist || recheck=$?
-        if (( recheck == 0 )); then
-          echo "All runtime images for ${image_tag} exist in GHCR."
-          exit 0
-        elif (( recheck == 1 )); then
-          echo "::error title=Runtime images unavailable::The newest runtime-images run for ${image_tag} ended ${producer#completed } and the images are not published." >&2
-          exit 1
+        if ! workflow_run_active publish-pr-runtime-images.yml ""; then
+          # A publisher may have finished since the sweep; only a confirmed gap ends the wait.
+          recheck=0
+          all_images_exist || recheck=$?
+          if (( recheck == 0 )); then
+            echo "All runtime images for ${image_tag} exist in GHCR."
+            exit 0
+          elif (( recheck == 1 )); then
+            echo "::error title=Runtime images unavailable::The newest runtime-images run for ${image_tag} ended ${producer#completed } and the images are not published." >&2
+            exit 1
+          fi
         fi
-        echo "GHCR lookup failed; retrying." >&2
         ;;
     esac
-  else
-    echo "Unable to read runtime-images runs; continuing to poll GHCR." >&2
   fi
-  if (( SECONDS >= deadline )); then
+  remaining=$((deadline - SECONDS))
+  if (( remaining <= 0 )); then
     echo "::error title=Runtime images unavailable::Timed out after ${timeout_seconds}s waiting for ${image_tag} in GHCR." >&2
     exit 1
   fi
-  sleep "$sleep_seconds"
+  sleep "$(( sleep_seconds < remaining ? sleep_seconds : remaining ))"
 done

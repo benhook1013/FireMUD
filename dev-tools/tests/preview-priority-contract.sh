@@ -2559,11 +2559,25 @@ reconciler_foreign_pull_request_output="$TEMP_DIR/reconciler-foreign-pull-reques
     FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5255,"name":"PR Preview Environment","event":"pull_request","pull_requests":[{"number":902}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
-) > "$reconciler_foreign_pull_request_output" 2>&1 || true
-if grep -Fq "trusted consumer run 5255" "$reconciler_foreign_pull_request_output"; then
-  echo "a pull_request run bound to another PR suppressed PR #901 repair" >&2
-  exit 1
-fi
+) > "$reconciler_foreign_pull_request_output" 2>&1
+grep -Fq 'repos/example/FireMUD/dispatches -f event_type=preview-deploy' "$FAKE_DISPATCH_LOG"
+grep -Fq 'client_payload[pr_number]=901' "$FAKE_DISPATCH_LOG"
+
+reset_case
+# With an empty association, the native refs/pull path binds the run, as in the consumer.
+reconciler_native_path_output="$TEMP_DIR/reconciler-native-path.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 \
+    FAKE_PR_901_REQUESTED_HEAD=head-901 \
+    FAKE_PR_901_PROOF_COMPLETE=false \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5257,"name":"PR Preview Environment","event":"pull_request","pull_requests":[],"path":".github/workflows/preview.yml@refs/pull/901/merge","head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+PREVIEW_MAX_ACTIVE=2 \
+    bash "$RECONCILER_RUN"
+) > "$reconciler_native_path_output"
+grep -Fq "trusted consumer run 5257" "$reconciler_native_path_output"
+test ! -e "$FAKE_DISPATCH_LOG"
 
 reset_case
 reconciler_workflow_run_output="$TEMP_DIR/reconciler-workflow-run.out"

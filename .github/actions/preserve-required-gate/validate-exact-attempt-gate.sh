@@ -54,7 +54,7 @@ jq -e --argjson id "$run_id" --argjson attempt "$attempt" --argjson workflow "$w
   --arg path "$workflow_path" --arg title "$display_title" --arg branch "$head_branch" \
   --arg head "$head_sha" --arg base "$base_sha" --argjson pr "$pr_number" '
   .id == $id and .run_attempt == $attempt and .workflow_id == $workflow and
-  (.name == $name or .name == $title) and
+  (.name == $name or ((.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) and
   (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
   (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and .repository.full_name == $repo and
   .head_repository.full_name == $head_repo and
@@ -83,7 +83,7 @@ attempt_job="$(jq -cer --argjson run "$run_id" --argjson attempt "$attempt" --ar
        any($jobs[]; type != "object" or (.id | type) != "number" or .id < 1 or .id != (.id | floor)) or
        ([$jobs[].id] | unique | length) != $total or
        any($jobs[]; .run_id != $run or .run_attempt != $attempt or .head_sha != $head or .head_branch != $branch or
-         (.workflow_name != $name and .workflow_name != $title) or
+         (.workflow_name != $name and ((.workflow_name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) != ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) or
          ((.check_run_url // "") | startswith("https://api.github.com/repos/" + $repo + "/check-runs/") | not) or
          (((.check_run_url // "") | ltrimstr("https://api.github.com/repos/" + $repo + "/check-runs/")) |
            test("^[1-9][0-9]*$") | not)) then
@@ -98,7 +98,7 @@ attempt_job="$(jq -cer --argjson run "$run_id" --argjson attempt "$attempt" --ar
       | ($selected.html_url // "") as $html
       | ("https://github.com/" + $repo + "/actions/runs/" + ($run | tostring) + "/job/") as $prefix
       | if .name != $gate or .run_id != $run or .run_attempt != $attempt or .head_sha != $head or
-           (.workflow_name != $name and .workflow_name != $title) or
+           (.workflow_name != $name and ((.workflow_name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) != ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) or
            .check_run_url != ("https://api.github.com/repos/" + $repo + "/check-runs/" + ($check | tostring)) or
            (($html | startswith($prefix)) | not) or
            (($html | ltrimstr($prefix) | (try capture("^(?<id>[1-9][0-9]*)([?#].*)?$").id catch "")) != ($job | tostring)) or

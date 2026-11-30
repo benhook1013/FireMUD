@@ -319,8 +319,11 @@ classify_failure_body() {
         next
       }
       # A JAR-only failure may have only its owning wrapper and resolver root.
-      other_cause_lines++
-      if (other_cause_lines <= 11) cause_lines[other_cause_lines] = line
+      # The same-task cache summary entry is classified by its own rule below.
+      if (line !~ /^- Task /) {
+        other_cause_lines++
+        if (other_cause_lines <= 11) cause_lines[other_cause_lines] = line
+      }
 
       # buildSrc plugin resolution may wrap a pinned dependency HTTP 429 in
       # configuration, repository-disablement and parent-POM context. These

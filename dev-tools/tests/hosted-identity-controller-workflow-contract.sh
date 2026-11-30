@@ -186,8 +186,7 @@ smoke_scope_script = smoke_scope["with"]["script"]
 for required in (
     "let runtimeSmokeRequired = true;",
     "let controllerSmokeRequired = true;",
-    "github.rest.pulls.listFiles",
-    "expectedFileCount = pull.changed_files;",
+    "GET /repos/{owner}/{repo}/compare/{basehead}",
     "file.previous_filename",
     "services/hosted-environment-identity-controller/",
     "docker/base.Dockerfile",
@@ -196,7 +195,7 @@ for required in (
     ".python-version",
     "config/python/smoke-requirements.txt",
     "config/python/smoke-requirements.in",
-    "PR smoke scope detection was incomplete; running both local smokes.",
+    "incomplete immutable test-merge file comparison",
     "PR smoke scope detection failed; running both local smokes:",
     'core.setOutput("runtime_smoke_required", String(runtimeSmokeRequired))',
     'core.setOutput("controller_smoke_required", String(controllerSmokeRequired))',
@@ -244,13 +243,15 @@ const changedFiles = %s;
 const apiCalls = [];
 const warnings = [];
 const outputs = {};
+const base = "a".repeat(40);
 const github = {
-  paginate: async () => changedFiles,
-  rest: {
-    pulls: { listFiles: async () => undefined },
-    repos: {},
-  },
+  request: async () => ({ data: {
+    base_commit: { sha: base }, merge_base_commit: { sha: base },
+    status: %s ? "ahead" : "diverged", files: changedFiles,
+  } }),
 };
+process.env.VERIFIED_BASE_SHA = base;
+process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
 const context = {
   eventName: "pull_request",
   repo: { owner: "base-owner", repo: "base-repo" },
@@ -258,7 +259,6 @@ const context = {
     repository: { full_name: "base-owner/base-repo" },
     pull_request: {
       number: 2786,
-      changed_files: %s,
       base: { sha: "a".repeat(40) },
       head: { sha: "b".repeat(40), repo: { full_name: "fork-owner/fork-repo" } },
     },
@@ -279,11 +279,7 @@ process.stdout.write(JSON.stringify({ outputs, warnings, apiCalls }));
 """ % (
         json.dumps(smoke_scope_script),
         json.dumps([{"filename": path} for path in changed_paths]),
-        json.dumps(
-            len(changed_paths)
-            if changed_file_count is None
-            else changed_file_count
-        ),
+        json.dumps(changed_file_count is None),
     )
     result = subprocess.run(
         ["node", "--input-type=module", "-e", node_source],

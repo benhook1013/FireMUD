@@ -74,6 +74,11 @@ jobs:
               const { data: run } = await github.rest.actions.getWorkflowRun({
                 ...context.repo, run_id: sourceId,
               });
+              // A metadata-only edit completes its own run with no images to publish.
+              if (callback && typeof run.display_title === "string" && run.display_title.endsWith(" mode-metadata")) {
+                core.notice("Metadata-only source run; no runtime images to publish.");
+                return;
+              }
               const title = typeof run.display_title === "string" && run.display_title.match(titlePattern);
               if (run.id !== sourceId || run.workflow_id !== workflow.id ||
                   !isTrustedWorkflowPath(run.path) || !title ||
@@ -105,6 +110,13 @@ jobs:
                       step.name === "Known canonical transition PLAY failure with successful authenticated cleanup" &&
                       step.status === "completed" && step.conclusion === "success"))) {
                   core.notice("CI passed under the canonical PLAY transition exception; no runtime images are eligible for publication.");
+                  return;
+                }
+                // Docs-only PRs and refreshes of already published tags skip the build.
+                if (!jobs.some(job => /^PR Full-Stack Smoke \(runtime-required=(true|false)\)$/.test(job.name) &&
+                    (job.steps ?? []).some(step => step.name === "Upload preview image artifact" &&
+                      step.status === "completed" && step.conclusion === "success"))) {
+                  core.notice("Source run exported no runtime image archive; nothing to publish.");
                   return;
                 }
                 core.setOutput("source", JSON.stringify(run));

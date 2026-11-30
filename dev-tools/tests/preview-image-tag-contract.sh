@@ -226,7 +226,7 @@ grep -Fq 'const validFileEntries = changedFiles.every((file) =>' "$ROOT_DIR/.git
   echo "PR runtime smoke detection must validate every changed-file entry" >&2
   exit 1
 }
-grep -Fq '|| !validFileEntries' "$ROOT_DIR/.github/workflows/runtime-images.yml" || {
+grep -Fq 'if (!validFileEntries) {' "$ROOT_DIR/.github/workflows/runtime-images.yml" || {
   echo "malformed changed-file entries must require both PR smoke scopes" >&2
   exit 1
 }
@@ -279,7 +279,9 @@ elif mutation == "tag-only-smoke":
     del workflow["jobs"]["smoke-full"]["with"]["runtime_digests"]
 elif mutation == "smoke-not-required":
     job = workflow["jobs"]["publish-runtime-images"]
-    job["if"] = job["if"].replace(" && needs.smoke-full.result == 'success'", "")
+    mutated = job["if"].replace(" && needs.smoke-full.result == 'success'", "")
+    assert mutated != job["if"], "the smoke-success mutation must change the promotion condition"
+    job["if"] = mutated
 elif mutation == "unrelated-promotion-digests":
     workflow["jobs"]["publish-runtime-images"]["env"]["RUNTIME_DIGESTS"] = (
         "${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}"
@@ -635,6 +637,8 @@ run_resolver 'dev-tools/backups/pg-dump-s3-selection.shlib' "$runtime_image_tag"
 run_resolver 'dev-tools/backups/smoke-backup-verifier-image.sh' "$runtime_image_tag"
 run_resolver 'dev-tools/hosted/shared/check-kubectl-version-skew.sh' "$base_image_tag"
 run_resolver 'services/game-logic-service/src/main/Foo.kt' "$runtime_image_tag"
+# Markdown under services/ is docs-only for the native build too.
+run_resolver 'services/account-service/README.md' "$base_image_tag"
 run_resolver 'gradlew' "$runtime_image_tag"
 run_resolver 'gradlew.bat' "$runtime_image_tag"
 run_resolver 'dev-tools/validation/run-locked-gradle.sh' "$runtime_image_tag"

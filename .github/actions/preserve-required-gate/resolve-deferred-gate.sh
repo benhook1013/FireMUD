@@ -53,7 +53,7 @@ jq -e --argjson id "${source_run_id}" --argjson workflow_id "${workflow_id}" \
   --arg repository "${GITHUB_REPOSITORY}" --arg name "${workflow_name}" \
   --arg title "${source_title}" --arg path "${workflow_file}" --arg head "${head_sha}" '
   .id == $id and .workflow_id == $workflow_id and
-  (.name == $name or .name == $title) and
+  (.name == $name or ((.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) and
   (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
   .repository.full_name == $repository and .event == "pull_request" and
   .status == "completed" and .head_sha == $head' <<<"${source_json}" >/dev/null ||
@@ -160,7 +160,7 @@ if [[ "${resolution_phase}" == reconcile ]]; then
       .id == $id and .run_attempt == $attempt and .workflow_id == $workflow and
       .repository.full_name == $repo and .head_repository.full_name == $head_repo and
       .head_sha == $head and .head_branch == $branch and (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and
-      (.name == $name or .name == $title) and
+      (.name == $name or ((.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) and
       (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
       .event == "pull_request" and
       ((.status == "completed" and (.conclusion | type == "string" and length > 0)) or
@@ -242,7 +242,7 @@ if [[ "${resolution_phase}" == reconcile ]]; then
         .id == $id and .run_attempt == $attempt and .workflow_id == $workflow and
         .repository.full_name == $repo and .head_repository.full_name == $head_repo and
         .head_sha == $head and .head_branch == $branch and (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and
-        (.name == $name or .name == $title) and
+        (.name == $name or ((.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) and
         (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
         .event == "pull_request" and .status == "completed" and (.pull_requests | type == "array") and
         ((.pull_requests | length) == 0 or any(.pull_requests[]; .number == $pr))' <<<"${run}" >/dev/null || return 1
@@ -527,7 +527,7 @@ deferred_job_identity() {
     --arg name "${workflow_name}" --arg path "${workflow_file}" --argjson pr "${pr_number}" \
     --arg resolver_created "${current_resolver_created}" '
     .id == $id and .workflow_id == $workflow_id and
-    (.name == $name or .name == $title) and
+    (.name == $name or ((.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) and
     (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
     .repository.full_name == $repository and .head_repository.full_name == $head_repository and
     .head_sha == $head and .head_branch == $branch and (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and

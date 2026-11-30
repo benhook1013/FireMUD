@@ -349,7 +349,7 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
           ($run.workflow_id | type) == "number" and
           ($run.id == ($expected_id | tonumber)) and
           ($run.workflow_id == ($expected_workflow_id | tonumber)) and
-        ($run.name == $expected_name or $run.name == $expected_display_title) and
+        ($run.name == $expected_name or (($run.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title) and
         (
           $run.path == $expected_path or
           (
@@ -439,7 +439,7 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
           .run_id == ($expected_run_id | tonumber) and
           .name == $expected_gate_name and
           (.workflow_name == $expected_workflow_name or
-            .workflow_name == $expected_display_title) and
+            ((.workflow_name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title) and
           .head_sha == $expected_head and
           ((.check_run_url // "") | endswith("/check-runs/\($expected_check_run_id)"))
       then "true" else "false" end' \
