@@ -8,6 +8,22 @@ fi
 
 HELD_ADMISSION_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
+# The smoke mTLS profile enables pre-v1 gate waivers (ADR 0185): Gateway and TCP
+# Proxy then admit gameplay and cannot stay held. A held request, such as the
+# trusted default-branch refresh, runs the full baseline proof instead. Only the
+# diagnostics contract may keep exercising the held wrapper.
+apply_pre_v1_waived_admission_qualification() {
+  [[ "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-}" == "held" ]] || return 0
+  if [[ "${FIREMUD_SMOKE_TEST_MODE:-}" == "1" && "${SMOKE_TEST_HELD_IGNORES_WAIVERS:-}" == "true" ]]; then
+    return 0
+  fi
+  if grep -Eq '^[[:space:]]*FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED:[[:space:]]*"true"' \
+    "$HELD_ADMISSION_REPO_ROOT/docker/docker-compose.grpc-mtls.override.yml"; then
+    echo "Held admission is unattainable with pre-v1 gate waivers enabled; running the baseline proof." >&2
+    FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline
+  fi
+}
+
 run_held_admission_qualification() {
   local gateway_api_base="${SMOKE_GATEWAY_API_BASE:-http://localhost:8080}"
   local tcp_proxy_api_base="${SMOKE_TCP_PROXY_API_BASE:-http://localhost:8089}"
