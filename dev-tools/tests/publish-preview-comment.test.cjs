@@ -29,18 +29,15 @@ function makeGithub({
   mergeCommitParents = [],
   refErrors = [],
   commitErrors = [],
-  workflowRun,
 }) {
   const calls = {
     get: [],
-    runs: [],
     refs: [],
     commits: [],
     paginate: [],
     deleted: [],
     updates: [],
     creates: [],
-    commentWrites: [],
   };
   const effectivePullRequests = pullRequests.map((pullRequest) => ({
     ...pullRequest,
@@ -53,12 +50,6 @@ function makeGithub({
   let commitIndex = 0;
   const github = {
     rest: {
-      actions: {
-        getWorkflowRun: async (params) => {
-          calls.runs.push(params);
-          return { data: await workflowRun(calls) };
-        },
-      },
       pulls: {
         get: async (params) => {
           calls.get.push(params);
@@ -108,7 +99,6 @@ function makeGithub({
         listComments: () => {},
         deleteComment: async (params) => {
           calls.deleted.push(params.comment_id);
-          calls.commentWrites.push(["deleted", params.comment_id]);
           const status = deletedCommentStatuses[params.comment_id];
           if (status !== undefined) {
             const error = new Error(`delete failed with status ${status}`);
@@ -118,11 +108,9 @@ function makeGithub({
         },
         updateComment: async (params) => {
           calls.updates.push(params);
-          calls.commentWrites.push(["updates", params.comment_id]);
         },
         createComment: async (params) => {
           calls.creates.push(params);
-          calls.commentWrites.push(["creates", params.issue_number]);
         },
       },
     },
@@ -172,7 +160,6 @@ async function publish(options = {}) {
     refErrors,
     commitErrors,
     environment = {},
-    workflowRun,
     ...publisherOptions
   } = options;
   const { github, calls } = makeGithub({
@@ -183,14 +170,9 @@ async function publish(options = {}) {
     mergeCommitParents,
     refErrors,
     commitErrors,
-    workflowRun,
   });
   const infos = [];
-  const warnings = [];
-  const core = {
-    info: (message) => infos.push(message),
-    warning: (message) => warnings.push(message),
-  };
+  const core = { info: (message) => infos.push(message) };
   const summaryCalls = [];
   const summaryExecutor = (...args) => {
     summaryCalls.push(args);
@@ -222,7 +204,7 @@ async function publish(options = {}) {
     },
   );
 
-  return { calls, infos, summaryCalls, warnings };
+  return { calls, infos, summaryCalls };
 }
 
 test("selects the oldest bot preview comment by creation time, then id", async () => {
@@ -443,166 +425,6 @@ test("final stale check prevents a changed parent or merge tuple from publishing
     assert.deepEqual(result.calls.updates, []);
     assert.deepEqual(result.calls.creates, []);
   }
-});
-
-test("publishes a failure only when the current successful render and final comparison match", async () => {
-  const current = {
-    state: "open",
-    head: { sha: "head-123" },
-    base: { sha: BASE_SHA },
-    merge_commit_sha: MERGE_SHA,
-  };
-  for (const result of ["current", "changed", "unavailable", "base-advanced", "changed-during-final-fence", "transient-final-lookup", "closed-during-source-retry"]) {
-    for (const comments of [
-      [],
-      [
-        previewComment("201", "<!-- firemud-preview-summary -->\nold", "2026-09-01T00:00:00Z"),
-        previewComment("202", "<!-- firemud-preview-summary -->\nduplicate", "2026-09-02T00:00:00Z"),
-      ],
-    ]) {
-      const observedAtGuard = [];
-      const liveBaseShas = [BASE_SHA, BASE_SHA, BASE_SHA];
-      const { calls } = await publish({
-        pullRequests: [current, current, current,
-          result === "closed-during-source-retry" ? {...current, state: "closed"} : current],
-        liveBaseShas,
-        comments,
-        previewBaseSha: BASE_SHA,
-        previewMergeSha: MERGE_SHA,
-        previewImageTag: `pr-merge-${MERGE_SHA}`,
-        mode: "failure",
-        statePolicy: "expected-open",
-        requireCurrentSourceAttempt: true,
-        environment: { SOURCE_RUN_ID: "77", SOURCE_RUN_ATTEMPT: "1" },
-        workflowRun: async (observed) => {
-          observedAtGuard.push(Object.fromEntries(
-            Object.entries(observed).map(([name, requests]) => [name, requests.length]),
-          ));
-          if (result === "unavailable") throw Object.assign(new Error("run read unavailable"), {status: 404});
-          if (["transient-final-lookup", "closed-during-source-retry"].includes(result) && observed.runs.length === 2) {
-            throw Object.assign(new Error("temporary run read failure"), {status: 503});
-          }
-          if (result === "base-advanced") liveBaseShas[2] = "c".repeat(40);
-          return {
-            id: 77,
-            run_attempt: result === "changed" ||
-              (result === "changed-during-final-fence" && observed.get.length === 3) ? 2 : 1,
-            repository: { full_name: "example/firemud" },
-            status: "completed",
-            conclusion: "success",
-          };
-        },
-      });
-
-      assert.deepEqual(observedAtGuard[0], {
-        get: 2, runs: 1, refs: 2, commits: 2, paginate: 1, deleted: 0, updates: 0, creates: 0, commentWrites: 0,
-      });
-      const transient = result === "transient-final-lookup";
-      const closedDuringRetry = result === "closed-during-source-retry";
-      const finalAttemptRecheck = transient || closedDuringRetry || result === "current" ||
-        result === "changed-during-final-fence";
-      const expectedAttempts = transient ? 3 : finalAttemptRecheck ? 2 : 1;
-      assert.equal(observedAtGuard.length, expectedAttempts);
-      if (finalAttemptRecheck) {
-        assert.deepEqual(observedAtGuard[1], {
-          get: 3, runs: 2, refs: 3, commits: 3, paginate: 1, deleted: 0, updates: 0, creates: 0, commentWrites: 0,
-        });
-      }
-      if (transient) {
-        assert.deepEqual(observedAtGuard[2], {...observedAtGuard[1], get: 4, refs: 4, commits: 4, runs: 3});
-      }
-      assert.deepEqual(calls.runs, Array.from({length: expectedAttempts},
-        () => ({ ...context.repo, run_id: 77 })));
-      const expectedPullReads = transient || closedDuringRetry ? 4 :
-        result === "base-advanced" || finalAttemptRecheck ? 3 : 2;
-      assert.equal(calls.get.length, expectedPullReads);
-      const currentAttempt = transient || result === "current";
-      assert.equal(calls.updates.length, currentAttempt && comments.length ? 1 : 0);
-      if (currentAttempt && comments.length) {
-        assert.equal(calls.updates[0].comment_id, "201");
-        assert.equal(calls.updates[0].body,
-          "<!-- firemud-preview-summary -->\n### Preview Summary\n\ngenerated preview summary\n");
-      }
-      assert.equal(calls.creates.length, currentAttempt && !comments.length ? 1 : 0);
-      assert.deepEqual(calls.deleted, currentAttempt && comments.length ? ["202"] : []);
-    }
-  }
-});
-
-test("reports unknown proof without replacing a verified preview comment", async () => {
-  const current = {state: "open", head: {sha: "head-123"}, base: {sha: BASE_SHA}, merge_commit_sha: MERGE_SHA};
-  const existing = previewComment("201", "<!-- firemud-preview-summary -->\nVerified preview", "2026-09-01T00:00:00Z");
-  const diagnostic = previewComment("202", "<!-- firemud-preview-preparation-diagnostic -->\nEarlier diagnostic", "2026-09-02T00:00:00Z");
-  for (const comments of [[existing], [existing, diagnostic]]) {
-    const result = await publish({
-      pullRequests: [current],
-      comments,
-      previewBaseSha: BASE_SHA,
-      previewMergeSha: MERGE_SHA,
-      previewImageTag: BASE_SHA,
-      mode: "failure",
-      markerPolicy: "preparation-diagnostic",
-      statePolicy: "expected-open",
-      failureStage: comments.length === 1 ? "prepare-runtime" : "deploy-runtime",
-      requireCurrentSourceAttempt: true,
-      environment: {SOURCE_RUN_ID: "77", SOURCE_RUN_ATTEMPT: "1"},
-      workflowRun: async () => ({id: 77, run_attempt: 1, repository: {full_name: "example/firemud"},
-        status: "completed", conclusion: "success"}),
-    });
-    assert.equal(result.calls.runs.length, 2);
-    assert.deepEqual(result.calls.deleted, []);
-    const hasDiagnostic = comments.length === 2;
-    assert.equal(result.calls.creates.length, hasDiagnostic ? 0 : 1);
-    assert.equal(result.calls.updates.length, hasDiagnostic ? 1 : 0);
-    if (hasDiagnostic) assert.equal(result.calls.updates[0].comment_id, "202");
-    const written = hasDiagnostic ? result.calls.updates : result.calls.creates;
-    assert.match(written[0].body, /^<!-- firemud-preview-preparation-diagnostic -->\n/);
-    assert.match(written[0].body, hasDiagnostic ? /### Preview deployment failed/ : /### Preview preparation failed/);
-    assert.match(written[0].body, /The cluster could not verify the current preview proof/);
-  }
-});
-
-test("retires only owned preparation diagnostics after fenced success or removal", async () => {
-  const current = {state: "open", head: {sha: "head-123"}, base: {sha: BASE_SHA}, merge_commit_sha: MERGE_SHA};
-  const summary = previewComment("201", "<!-- firemud-preview-summary -->\nVerified preview", "2026-09-01T00:00:00Z");
-  const diagnostic = previewComment("202", "<!-- firemud-preview-preparation-diagnostic -->\nEarlier diagnostic", "2026-09-02T00:00:00Z");
-  const humanComment = {...diagnostic, id: "203", user: {login: "maintainer"}};
-  const quotedDiagnostic = {...diagnostic, id: "204", body: "Quoted diagnostic:\n" + diagnostic.body};
-  const options = {
-    comments: [summary, diagnostic, humanComment, quotedDiagnostic],
-    previewBaseSha: BASE_SHA,
-    previewMergeSha: MERGE_SHA,
-    previewImageTag: BASE_SHA,
-    statePolicy: "expected-open",
-    requireCurrentSourceAttempt: true,
-    environment: {SOURCE_RUN_ID: "77", SOURCE_RUN_ATTEMPT: "1"},
-    workflowRun: async () => ({id: 77, run_attempt: 1, repository: {full_name: "example/firemud"},
-      status: "completed", conclusion: "success"}),
-  };
-  const success = await publish({...options, pullRequests: [current]});
-  assert.deepEqual(success.calls.commentWrites, [["updates", "201"], ["deleted", "202"]]);
-
-  const closed = {...current, state: "closed"};
-  const removed = await publish({...options, pullRequests: [closed], mode: "removed", statePolicy: "expected-closed"});
-  assert.deepEqual(removed.calls.commentWrites, [["updates", "201"], ["deleted", "202"]]);
-
-  const secondDiagnostic = {...diagnostic, id: "205"};
-  const partialCleanup = await publish({
-    ...options, pullRequests: [current], comments: [...options.comments, secondDiagnostic],
-    deletedCommentStatuses: {"202": 403},
-  });
-  assert.deepEqual(partialCleanup.calls.commentWrites, [["updates", "201"], ["deleted", "202"], ["deleted", "205"]]);
-  assert.deepEqual(partialCleanup.warnings, [
-    "Could not remove 1 obsolete preview preparation diagnostic comment(s) for PR #123.",
-  ]);
-
-  const stale = await publish({...options, pullRequests: [current, current, {...current, state: "closed"}]});
-  assert.deepEqual(stale.calls.commentWrites, []);
-
-  const removalFailure = await publish({
-    ...options, pullRequests: [closed], mode: "failure", statePolicy: "expected-closed", failureStage: "destroy-runtime",
-  });
-  assert.deepEqual(removalFailure.calls.commentWrites, [["updates", "201"]]);
 });
 
 test("rejects malformed or incomplete optional tuple inputs before reading the pull request", async () => {

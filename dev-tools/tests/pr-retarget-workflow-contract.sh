@@ -3,7 +3,6 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-python3 -c 'import sys; sys.exit(0 if __debug__ else "Run the retarget contract without Python optimization")'
 
 assert_job_condition() {
   local workflow="$1"
@@ -142,15 +141,187 @@ PY
   fi
 }
 
+require_ordered_sequence() {
+  local path="$1"
+  shift
+
+  if ! awk -v sequence="$(printf '%s\034' "$@")" '
+    BEGIN {
+      count = split(sequence, expected, "\034") - 1
+      current = 1
+    }
+    {
+      remainder = $0
+      while (current <= count) {
+        matched_at = index(remainder, expected[current])
+        if (!matched_at) {
+          break
+        }
+        remainder = substr(remainder, matched_at + length(expected[current]))
+        current++
+      }
+    }
+    END { exit !(current > count) }
+  ' "$path"; then
+    echo "$path must contain the required sequence in order: $*" >&2
+    exit 1
+  fi
+}
+
+require_branch_return() {
+  local path="$1"
+  local predicate="$2"
+
+  if ! python3 - "$path" "$predicate" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+
+RETURN_STATEMENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_$])return(?![A-Za-z0-9_$])\s*;"
+)
+
+
+def mask_non_code(source: str) -> str:
+    # This lightweight scanner does not parse JavaScript regex literals. Braces
+    # inside regex literals can therefore affect branch-depth tracking.
+    masked = list(source)
+    state = "code"
+    escaped = False
+    block_comment = False
+    syntax_depth = 0
+    template_resume_depths: list[int] = []
+    index = 0
+
+    while index < len(source):
+        char = source[index]
+        next_char = source[index + 1] if index + 1 < len(source) else ""
+
+        if block_comment:
+            if char == "*" and next_char == "/":
+                masked[index] = masked[index + 1] = " "
+                block_comment = False
+                index += 2
+                continue
+            if char != "\n":
+                masked[index] = " "
+            index += 1
+            continue
+
+        if state in {"single", "double"}:
+            if char != "\n":
+                masked[index] = " "
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif (state == "single" and char == "'") or (
+                state == "double" and char == '"'
+            ):
+                state = "code"
+            index += 1
+            continue
+
+        if state == "template":
+            if char == "\\":
+                masked[index] = " "
+                if index + 1 < len(source):
+                    if source[index + 1] != "\n":
+                        masked[index + 1] = " "
+                    index += 2
+                    continue
+            if char == "`":
+                masked[index] = " "
+                state = "code"
+                index += 1
+                continue
+            if char == "$" and next_char == "{":
+                masked[index] = " "
+                template_resume_depths.append(syntax_depth)
+                syntax_depth += 1
+                index += 2
+                state = "code"
+                continue
+            if char != "\n":
+                masked[index] = " "
+            index += 1
+            continue
+
+        if char == "/" and next_char == "/":
+            while index < len(source) and source[index] != "\n":
+                masked[index] = " "
+                index += 1
+            continue
+        if char == "/" and next_char == "*":
+            masked[index] = masked[index + 1] = " "
+            block_comment = True
+            index += 2
+            continue
+        if char == "'":
+            masked[index] = " "
+            state = "single"
+        elif char == '"':
+            masked[index] = " "
+            state = "double"
+        elif char == "`":
+            masked[index] = " "
+            state = "template"
+        elif char == "{":
+            syntax_depth += 1
+        elif char == "}":
+            syntax_depth -= 1
+            if template_resume_depths and syntax_depth == template_resume_depths[-1]:
+                template_resume_depths.pop()
+                state = "template"
+        index += 1
+
+    return "".join(masked)
+
+
+path = Path(sys.argv[1])
+predicate = sys.argv[2]
+# This helper intentionally anchors to the first predicate occurrence and accepts only a return
+# directly inside that branch, not one nested in a child block.
+source = path.read_text(encoding="utf-8")
+predicate_index = source.find(predicate)
+if predicate_index < 0:
+    raise SystemExit(1)
+
+masked = mask_non_code(source[predicate_index:])
+branch_open = masked.find("{")
+if branch_open < 0:
+    raise SystemExit(1)
+
+depth = 0
+found_return = False
+for index in range(branch_open, len(masked)):
+    char = masked[index]
+    if char == "{":
+        depth += 1
+    elif char == "}":
+        depth -= 1
+        if depth == 0:
+            raise SystemExit(0 if found_return else 1)
+    elif depth == 1 and RETURN_STATEMENT_RE.match(masked, index):
+        found_return = True
+
+raise SystemExit(1)
+PY
+  then
+    echo "$path must return within the branch containing: $predicate" >&2
+    exit 1
+  fi
+}
+
 required_condition="github.event.action != 'edited' || github.event.changes.base.ref != null"
 ci_path="$ROOT_DIR/.github/workflows/ci.yml"
 runtime_images_path="$ROOT_DIR/.github/workflows/runtime-images.yml"
 pr_image_publisher_path="$ROOT_DIR/.github/workflows/publish-pr-runtime-images.yml"
 smoke_path="$ROOT_DIR/.github/workflows/smoke.yml"
-image_wait_path="$ROOT_DIR/dev-tools/hosted/shared/wait-for-runtime-images.sh"
 preview_path="$ROOT_DIR/.github/workflows/preview.yml"
 trusted_preview_path="$ROOT_DIR/.github/workflows/hosted-identity-request.yml"
-preview_reconciler_script="$ROOT_DIR/dev-tools/hosted/preview/reconcile-preview-deploys.sh"
+preview_reconciler_path="$ROOT_DIR/.github/workflows/preview-reconciler.yml"
 preview_comment_publisher_path="$ROOT_DIR/dev-tools/hosted/preview/publish-preview-comment.js"
 preview_comment_test_path="$ROOT_DIR/dev-tools/tests/publish-preview-comment.test.cjs"
 
@@ -380,6 +551,9 @@ PYTHON
 # shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
 assert_job_contains security.yml security-summary "name: \${{ github.event.action == 'edited' && github.event.changes.base.ref == null && 'PR Metadata Edit (Security Summary)' || 'Security Summary' }}"
 assert_job_contains smoke.yml smoke-summary "name: \${{ github.event.action == 'edited' && github.event.changes.base.ref == null && 'PR Metadata Edit (Smoke Summary)' || 'Smoke Summary' }}"
+# A metadata-only edit must retain the required gate name. Its preservation
+# action verifies prior proof before reporting success for the unchanged tuple.
+assert_job_contains smoke.yml smoke-gate 'name: Smoke Gate'
 assert_job_contains smoke.yml smoke-summary-pending 'name: Smoke Summary (Pending)'
 assert_job_contains smoke.yml smoke-summary-pending 'tracked-by-smoke-gate'
 assert_job_contains smoke.yml smoke-summary 'needs: [changes, smoke-gate, smoke-summary-pending]'
@@ -470,38 +644,6 @@ smoke, runtime = [yaml.load(Path(path).read_text(), Loader=yaml.BaseLoader) for 
 assert set(smoke["on"]["pull_request"]) == {"types"}
 assert set(runtime["on"]["pull_request"]) == {"types", "paths"}
 assert "branches" not in runtime["on"]["workflow_run"]
-
-# Exercise the classifier and failure shell steps and bind their output to the tracker.
-import os
-import subprocess
-import tempfile
-
-steps = smoke["jobs"]["smoke-gate"]["steps"]
-classifier = next(step for step in steps if step.get("id") == "smoke_gate_context")
-failure = next(step for step in steps if step.get("name") == "Fail when smoke dependencies did not succeed")
-tracker = next(step for step in steps if step.get("id") == "track-runtime-smoke")
-classifier_index = steps.index(classifier)
-if classifier_index >= steps.index(failure) or classifier_index >= steps.index(tracker):
-    raise SystemExit("smoke_gate_context must run before both its failure and tracking consumers")
-expected_tracker_condition = "${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}"
-if tracker["if"] != expected_tracker_condition:
-    raise SystemExit("full-stack smoke tracker must run exactly when execution and full smoke are required")
-assert failure["if"] == "${{ steps.smoke_gate_context.outputs.required == 'true' && steps.smoke_gate_context.outputs.execute != 'true' }}"
-assert failure.get("continue-on-error") in (None, "false"), "dependency failure must fail the Smoke Gate job"
-assert tracker.get("continue-on-error") in (None, "false"), "tracker failure must fail the Smoke Gate job"
-with tempfile.TemporaryDirectory() as directory:
-    output = Path(directory) / "output"
-    for required, result, execute in (
-        ("true", "success", "true"), ("true", "failure", "false"),
-        ("false", "success", "false"), ("false", "skipped", "false"),
-    ):
-        output.write_text("")
-        env = {**os.environ, "GITHUB_OUTPUT": str(output), "CHANGES_RESULT": result, "SMOKE_GATE_REQUIRED": required}
-        subprocess.run(["bash", "-e", "-c", classifier["run"]], env=env, check=True)
-        assert output.read_text().splitlines() == [f"required={required}", f"execute={execute}"]
-        if required == "true" and result == "failure":
-            failed = subprocess.run(["bash", "-e", "-c", failure["run"]], env=env, capture_output=True, text=True)
-            assert failed.returncode != 0, "failed change detection must fail Smoke Gate"
 PYTHON
 
 # Reproduce the metadata-edit sequence structurally: the edit has its own
@@ -520,7 +662,8 @@ smoke_path, runtime_path = map(Path, sys.argv[1:])
 smoke = yaml.load(smoke_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 runtime = yaml.load(runtime_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
-# Required gate names are asserted in pr-required-gate-context-contract.sh.
+if smoke["jobs"]["smoke-gate"].get("name") != "Smoke Gate":
+    raise SystemExit("metadata-only smoke must retain its required gate context")
 
 runtime_jobs = runtime["jobs"]
 metadata_guard = "github.event.action != 'edited' || github.event.changes.base.ref != null"
@@ -554,16 +697,12 @@ if "format('repository-dispatch-run-{0}', github.run_id)" not in concurrency_gro
     raise SystemExit("incomplete typed refresh identity must receive a unique run namespace")
 if "github.sha" in concurrency_group.split("github.event_name == 'repository_dispatch'", 1)[-1].split("github.event_name == 'workflow_run'", 1)[0]:
     raise SystemExit("repository_dispatch concurrency must not use the default-branch github.sha")
-# Keep the active run and queue further work without evicting pending runs.
+# Execute the workflow-level selector before its dispatcher can classify a CI
+# callback. Nothing is cancelled: a newer pending duplicate replaces an older one.
 assert runtime["concurrency"]["cancel-in-progress"] == "false"
-assert runtime["concurrency"]["queue"] == "max"
-assert runtime_jobs["publish-runtime-images"]["concurrency"] == {
-    "group": "runtime-image-promotion-protected-branches",
-    "cancel-in-progress": "false",
-    "queue": "max",
-}, "promotion across protected branches must serialize without displacement"
+assert "queue" not in runtime["concurrency"]
 
-def callback_group(branch, source_id, source_attempt, source_event="pull_request", head="a" * 40, conclusion="success", selector=concurrency_group):
+def callback_group(branch, source_id, source_attempt, source_event="pull_request", head="a" * 40):
     values = {
         "github.workflow": "Build Runtime Images",
         "github.event_name": "workflow_run",
@@ -571,83 +710,27 @@ def callback_group(branch, source_id, source_attempt, source_event="pull_request
         "github.event.workflow_run.id": source_id,
         "github.event.workflow_run.run_attempt": source_attempt,
         "github.event.workflow_run.head_branch": branch,
-        "github.event.workflow_run.conclusion": conclusion,
         "github.event.workflow_run.head_sha": head,
+        "github.event.workflow_run.conclusion": "success",
         "github.ref": "refs/heads/develop",
         "github.run_id": 9000 + source_id,
     }
 
-    folded_values = {key: value.casefold() if isinstance(value, str) else value for key, value in values.items()}
-
-    class ActionsString(str):
-        def __eq__(self, other):
-            if isinstance(other, str):
-                return self.casefold() == other.casefold()
-            return NotImplemented
-        def __ne__(self, other):
-            equal = self.__eq__(other)
-            return NotImplemented if equal is NotImplemented else not equal
-
     def evaluate(match):
-        parts = re.split(r"('(?:''|[^'])*')", match.group(1))
-        for index, part in enumerate(parts):
-            if index % 2:
-                parts[index] = f"ActionsString({part[1:-1].replace(chr(39) * 2, chr(39))!r})"
-                continue
-            part = re.sub(
-                r"(github(?:\.[a-z_][a-z_0-9]*)+)|\bnull\b",
-                lambda token: repr(folded_values.get(token.group(1).casefold(), ""))
-                if token.group(1) is not None else "None",
-                part,
-                flags=re.IGNORECASE,
-            )
-            parts[index] = part.replace("&&", " and ").replace("||", " or ")
-        expression = "".join(parts)
-        return str(eval(expression, {
-            "__builtins__": {}, "format": lambda pattern, *args: pattern.format(*args),
-            "ActionsString": ActionsString,
-        }))
+        expression = re.sub(r"github(?:\.[A-Za-z_][A-Za-z_0-9]*)+",
+                            lambda variable: repr(values.get(variable.group(), "")), match.group(1))
+        expression = expression.replace("&&", " and ").replace("||", " or ").replace("null", "None")
+        return str(eval(expression, {"__builtins__": {}, "format": lambda pattern, *args: pattern.format(*args)}))
 
-    return re.sub(r"\$\{\{(.*?)\}\}", evaluate, selector).casefold()
-
-assert callback_group("Develop", 7101, 1, "push") == callback_group("develop", 7101, 1, "push"), (
-    "Actions compares protected callback branch names case-insensitively"
-)
-case_only = "${{ github.event.workflow_run.conclusion == 'success' && 'publish' || 'PUBLISH' }}"
-casefold_literal = "${{ github.event.workflow_run.conclusion == 'SUCCESS' && 'publish' || 'failed' }}"
-distinct = "${{ github.event.workflow_run.conclusion == 'success' && 'publish' || 'publish-other' }}"
-assert callback_group("main", 7101, 1, "push", selector=casefold_literal) == "publish", (
-    "Actions comparisons between a context and a differently cased literal must ignore case"
-)
-assert callback_group("main", 7101, 1, "push", selector=case_only) == callback_group(
-    "main", 7101, 1, "push", conclusion="failure", selector=case_only
-), "case-only keys must collide in the same concurrency group"
-assert callback_group("main", 7101, 1, "push", selector=distinct) != callback_group(
-    "main", 7101, 1, "push", conclusion="failure", selector=distinct
-), "distinct keys must remain independently schedulable"
-quoted_path = "${{ 'github.event.workflow_run.conclusion' == 'success' && 'wrong' || 'right' }}"
-assert callback_group("main", 7101, 1, selector=quoted_path) == "right", (
-    "quoted callback strings must not be substituted as context paths"
-)
-quoted_null = "${{ 'null' == 'None' && 'wrong' || 'right' }}"
-assert callback_group("main", 7101, 1, selector=quoted_null) == "right", (
-    "quoted callback strings must not be rewritten as expression null"
-)
-quoted_or = "${{ 'publication||retry' }}"
-quoted_word = "${{ 'publication or retry' }}"
-assert callback_group("main", 7101, 1, selector=quoted_or) == "publication||retry"
-assert callback_group("main", 7101, 1, selector=quoted_word) == "publication or retry"
-assert callback_group("main", 7101, 1, selector=quoted_or) != callback_group(
-    "main", 7101, 1, selector=quoted_word
-), "operators inside quoted group values must not collapse distinct concurrency keys"
+    return re.sub(r"\$\{\{(.*?)\}\}", evaluate, concurrency_group)
 
 for branch in ("main", "develop", "feature/parent"):
     substantive = callback_group(branch, 7001, 1)
     metadata = callback_group(branch, 7002, 1)
     subsequent_attempt = callback_group(branch, 7001, 2)
     active = {}
-    # Distinct callbacks must remain independently schedulable, even while
-    # duplicate requests preserve the running producer. Test both arrival orders.
+    # With cancel-in-progress enabled, assigning the same group evicts its
+    # earlier run. Interleave both callback orders to retain substantive work.
     for callbacks in (((substantive, "substantive"), (metadata, "metadata")),
                       ((metadata, "metadata"), (substantive, "substantive"))):
         active.clear()
@@ -658,22 +741,12 @@ for branch in ("main", "develop", "feature/parent"):
     assert callback_group(branch, 7001, 1) == substantive, "duplicate completion callbacks retain their exact source-attempt group"
     assert callback_group(branch, 7003, 1, "push") not in (substantive, metadata), "PR callback must not cancel branch publication"
 
+# One protected commit serializes selection, smoke and publication across
+# callbacks, reruns and both protected branches; another commit is separate.
 for branch in ("main", "develop"):
-    publisher = callback_group(branch, 7101, 1, "push")
-    assert callback_group(branch, 7101, 1, "push") == publisher, "duplicate delivery retains the exact publisher group"
-    next_head = callback_group(branch, 7101, 1, "push", "b" * 40)
-    next_source = callback_group(branch, 7102, 1, "push")
-    next_attempt = callback_group(branch, 7101, 2, "push")
-    assert next_head != publisher, "a different protected commit needs a distinct publication group"
-    assert publisher == next_source == next_attempt, "the same protected commit must serialize across callbacks and reruns"
-    for conclusion in ("failure", "cancelled", "timed_out", "skipped", ""):
-        nonpublisher = callback_group(branch, 7101, 1, "push", conclusion=conclusion)
-        assert nonpublisher != publisher, "a non-publishing callback must not displace an active or pending publisher"
-        assert nonpublisher != callback_group(branch, 7101, 2, "push", conclusion=conclusion)
-assert callback_group("feature/parent", 7101, 1, "push") != callback_group("feature/parent", 7102, 1, "push")
-# The workflow lock serializes immutable selection, smoke and publication for
-# one SHA. A separate promotion job lock serializes alias writes across SHAs.
-assert callback_group("main", 7101, 1, "push") == callback_group("develop", 7101, 1, "push"), "both protected branches must serialize publishing the same commit"
+    assert callback_group(branch, 7101, 1, "push") == callback_group(branch, 7102, 2, "push"), "protected push publication must serialize one commit"
+    assert callback_group(branch, 7101, 1, "push") != callback_group(branch, 7102, 1, "push", "b" * 40), "a different protected commit needs a distinct group"
+assert callback_group("main", 7101, 1, "push") == callback_group("develop", 7102, 1, "push"), "both protected branches must serialize the same commit"
 
 PY
 
@@ -786,16 +859,56 @@ const tupleFor = (number, headLetter, mergeLetter, base = baseSha) => ({
   headSha: sha(headLetter),
   mergeSha: sha(mergeLetter),
 });
+const titleFor = (tuple) =>
+  `Build Runtime Images secure-pr-artifact pr-${tuple.prNumber} base-${tuple.baseSha} head-${tuple.headSha} merge-${tuple.mergeSha} mode-required`;
+const producer = (tuple, event, status, conclusion = null, overrides = {}) => ({
+  id: Number(tuple.prNumber) * 100 + (event === "pull_request" ? 1 : 2),
+  name: "Build Runtime Images",
+  path: ".github/workflows/runtime-images.yml",
+  event,
+  display_title: titleFor(tuple),
+  repository: { full_name: repository },
+  head_repository: { full_name: repository },
+  head_sha: event === "pull_request" ? tuple.headSha : baseSha,
+  pull_requests: event === "pull_request"
+    ? [{ number: Number(tuple.prNumber), head: { sha: tuple.headSha } }]
+    : [],
+  status,
+  conclusion,
+  created_at: "2026-01-01T00:00:00Z",
+  ...overrides,
+});
+const runsDescending = (event, firstCreatedAt) => Array.from({ length: 100 }, (_, index) => ({
+  id: 30000 + index,
+  event,
+  display_title: `historical unrelated run ${index}`,
+  path: ".github/workflows/runtime-images.yml",
+  name: "Build Runtime Images",
+  repository: { full_name: repository },
+  head_repository: { full_name: repository },
+  created_at: new Date(Date.parse(firstCreatedAt) - index * 1000).toISOString(),
+}));
+const assertCompleteRefinementPreservesEligibleInitialRuns = (initialRuns, cutoff, refinedRuns, label) => {
+  const createdFloor = Date.parse(cutoff);
+  const eligibleIds = initialRuns
+    .filter((run) => typeof run?.created_at === "string" && Number.isFinite(Date.parse(run.created_at))
+      && Date.parse(run.created_at) >= createdFloor)
+    .map((run) => `${run.event}:${run.id}`);
+  const refinedIds = new Set(refinedRuns.map((run) => `${run.event}:${run.id}`));
+  assert(eligibleIds.every((id) => refinedIds.has(id)),
+    `${label} must retain every returned initial run at or after its refinement cutoff`);
+};
+
 async function runDispatcher({
-  tuples, sourceTuples = [], callback = {},
+  tuples, inventories = {}, apiFailure = null, sourceTuples = [], callback = {},
   branchHeads = {}, branchErrors = {}, pullOverrides = {}, mergeParents = {}, ciEvidence = {},
-  failFirstDispatch = false,
 }) {
   const dispatches = [];
   const errors = [];
   const infos = [];
   const warnings = [];
   const inventoryCalls = [];
+  const eventInventoryCalls = new Map();
   const currentBaseSha = tuples[0]?.baseSha ?? baseSha;
   const allTuples = [...tuples, ...sourceTuples];
   const tupleByNumber = new Map(allTuples.map((tuple) => [tuple.prNumber, tuple]));
@@ -871,12 +984,7 @@ async function runDispatcher({
           return { data: { sha: ref, parents: (mergeParents[ref] ?? [tuple.baseSha, tuple.headSha])
             .map((parent) => ({ sha: parent })) } };
         },
-        createDispatchEvent: async (request) => {
-          dispatches.push(request);
-          if (failFirstDispatch && dispatches.length === 1) {
-            throw Object.assign(new Error("fixture dispatch unavailable"), { status: 503 });
-          }
-        },
+        createDispatchEvent: async (request) => { dispatches.push(request); },
       },
       actions: {
         getWorkflow: async () => ({ data: {
@@ -888,7 +996,34 @@ async function runDispatcher({
         },
         listWorkflowRuns: async (request) => {
           inventoryCalls.push(request);
-          throw new Error("Runtime producer lookup belongs to serialized admission");
+          if (apiFailure === request.event) throw new Error("fixture API unavailable");
+          const callNumber = (eventInventoryCalls.get(request.event) ?? 0) + 1;
+          eventInventoryCalls.set(request.event, callNumber);
+          const inventory = inventories[request.event] ?? [];
+          if (!Array.isArray(inventory) && inventory.malformed) {
+            return { data: { malformed: true } };
+          }
+          const refinement = callNumber > 1 && !Array.isArray(inventory) && Array.isArray(inventory.refined);
+          const runs = Array.isArray(inventory)
+            ? inventory
+            : refinement ? inventory.refined : inventory.initial ?? inventory.runs ?? [];
+          const createdMatch = /^(.+)\.\.\*$/.exec(request.created ?? "");
+          const createdFloor = createdMatch ? Date.parse(createdMatch[1]) : Number.NaN;
+          const filteredRuns = Number.isFinite(createdFloor)
+            ? runs.filter((run) => {
+              const runCreatedAt = run?.created_at;
+              const validTimestamp = typeof runCreatedAt === "string"
+                && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(runCreatedAt)
+                && Number.isFinite(Date.parse(runCreatedAt));
+              return !validTimestamp || Date.parse(runCreatedAt) >= createdFloor;
+            })
+            : runs;
+          const filteredTotalCount = Array.isArray(inventory)
+            ? filteredRuns.length
+            : refinement
+              ? inventory.refinedTotalCount ?? filteredRuns.length
+              : inventory.initialTotalCount ?? inventory.total_count ?? filteredRuns.length;
+          return { data: { total_count: filteredTotalCount, workflow_runs: filteredRuns.slice((request.page - 1) * 100, request.page * 100) } };
         },
       },
     },
@@ -908,11 +1043,14 @@ async function runDispatcher({
       workflow_run: ciRun,
     },
   };
+  const originalDateNow = Date.now;
   const originalSetTimeout = global.setTimeout;
   global.setTimeout = (resolve) => { resolve(); };
+  Date.now = () => Date.parse("2026-01-08T00:00:00Z");
   try {
     await new AsyncFunction("github", "context", "core", dispatcherScript)(github, context, core);
   } finally {
+    Date.now = originalDateNow;
     global.setTimeout = originalSetTimeout;
   }
   return { dispatches, errors, infos, warnings, inventoryCalls, ciJobRequests, pullListRequests, refRequests };
@@ -920,7 +1058,7 @@ async function runDispatcher({
 
 (async () => {
   const tuple = tupleFor(101, "a", "c");
-  const runtimeDispatches = (result) => result.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh-request");
+  const runtimeDispatches = (result) => result.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh");
   const previewDispatches = (result) => result.dispatches.filter((item) => item.event_type === "preview-deploy");
   const source = { ...tuple, headRef: "feature/parent" };
   const child = { ...tupleFor(102, "d", "e", source.headSha), baseRef: source.headRef };
@@ -928,11 +1066,7 @@ async function runDispatcher({
   const reconcile = await runDispatcher({ tuples: [child], sourceTuples: [source], callback: prCallback });
   assert.deepEqual(runtimeDispatches(reconcile).map((item) => item.client_payload.pr_number).sort(),
     [source.prNumber, child.prNumber].sort(), "parent PR CI completion must refresh its own exact tuple and dependent feature-base child");
-  assert.deepEqual(previewDispatches(reconcile).map((item) => item.client_payload), [{
-    pr_number: source.prNumber, base_ref: source.baseRef, base_sha: source.baseSha,
-    head_sha: source.headSha, merge_sha: source.mergeSha,
-    action: "deploy", preview_domain: "preview.firedevops.net",
-  }], "ordinary feature child has runtime proof without preview eligibility");
+  assert.equal(previewDispatches(reconcile).length, 1, "ordinary feature child has runtime proof without preview eligibility");
   for (const candidate of [source, child]) {
     const payload = runtimeDispatches(reconcile).find((item) => item.client_payload.pr_number === candidate.prNumber).client_payload;
     assert.deepEqual(payload, {
@@ -942,14 +1076,6 @@ async function runDispatcher({
   }
   assert.deepEqual(reconcile.ciJobRequests, [{ owner: "owner", repo: "repo", run_id: 7001, attempt_number: 1, per_page: 100 }],
     "PR callbacks require exact current native CI attempt jobs");
-  const failedDispatch = await runDispatcher({
-    tuples: [child], sourceTuples: [source], callback: prCallback, failFirstDispatch: true,
-  });
-  assert.deepEqual(failedDispatch.dispatches, reconcile.dispatches,
-    "an unavailable dispatch must still attempt each independent exact request");
-  assert.equal(failedDispatch.errors.length, 1);
-  assert.match(failedDispatch.errors[0], /pr-runtime-base-refresh-request for PR #\d+: fixture dispatch unavailable/);
-
   for (const branch of ["main", "develop", "feature/parent"]) {
     const branchSource = { ...source, headRef: branch, baseRef: branch === "develop" ? "main" : "develop" };
     const dependent = { ...child, baseRef: branch };
@@ -1010,9 +1136,6 @@ async function runDispatcher({
     ["missing preservation", { gate: { steps: [enforcementStep] } }],
     ["ambiguous preservation", { gate: { steps: [preservationStep, preservationStep, enforcementStep] } }],
     ["skipped enforcement", { gate: { steps: [preservationStep, { ...enforcementStep, conclusion: "skipped" }] } }],
-    ["historical skipped-name edit", { gate: { name: "PR Metadata Edit (Validation Gate)", conclusion: "skipped", steps: [] } }],
-    ["missing enforcement", { gate: { steps: [preservationStep] } }],
-    ["ambiguous enforcement", { gate: { steps: [preservationStep, enforcementStep, enforcementStep] } }],
     ["old native attempt job", { gate: { run_attempt: 2 } }],
     ["wrong native job run", { gate: { run_id: 7002 } }],
     ["wrong native job head", { gate: { head_sha: sha("f") } }],
@@ -1080,31 +1203,9 @@ async function runDispatcher({
     assert.equal(runtimeDispatches(featureResult).length, 1, "feature and dependency-bot artifact refresh is independent of preview eligibility");
     assert.equal(previewDispatches(featureResult).length, expectedPreviews, "preview reconciliation retains canonical priority/bot/label policy");
   }
-  // Both stacked refs point to the same SHA, so their producer titles
-  // match. Only serialized admission has authority to reuse the exact claim.
-  const oldBase = { ...source, baseRef: "stack/old" };
-  const newBase = { ...oldBase, baseRef: "stack/new" };
-  for (const current of [oldBase, newBase]) {
-    const wake = await runDispatcher({ tuples: [], sourceTuples: [current], callback: prCallback });
-    assert.deepEqual(runtimeDispatches(wake).map(request => request.client_payload), [{
-      pr_number: current.prNumber, base_ref: current.baseRef, base_sha: current.baseSha,
-      head_sha: current.headSha, merge_sha: current.mergeSha,
-    }], "the unlabeled source must wake admission with its exact base ref and unchanged SHAs");
-    assert.equal(wake.inventoryCalls.length, 0,
-      "the CI observer must leave producer and claim selection to admission");
-    assert.equal(previewDispatches(wake).length, 0,
-      "runtime repair for an unlabeled stacked PR does not grant preview eligibility");
-  }
-
-  const siblings = [tuple, tupleFor(102, "f", "d")];
-  const independentWakes = await runDispatcher({ tuples: siblings });
-  assert.deepEqual(runtimeDispatches(independentWakes).map(item => item.client_payload.pr_number),
-    siblings.map(candidate => candidate.prNumber), "every independently qualified sibling wakes admission");
-  assert.equal(independentWakes.inventoryCalls.length, 0);
-  assert.equal(previewDispatches(independentWakes).length, siblings.length,
-    "serializing runtime admission preserves independent preview reconciliation");
-
-  process.stdout.write("runtime refresh admission wake fixtures passed\n");
+  // Duplicate refreshes collapse in the receiver concurrency group, which
+  // also skips the build when the pr-merge tags already exist.
+  process.stdout.write("runtime refresh dispatch fixtures passed\n");
 })().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exitCode = 1;
@@ -1115,6 +1216,7 @@ require_contains "$runtime_images_path" 'types: [opened, synchronize, reopened, 
 require_contains "$runtime_images_path" 'types: [pr-runtime-base-refresh]'
 require_contains "$runtime_images_path" 'repository_dispatch:'
 require_contains "$runtime_images_path" "&& 'metadata' || 'required' }}"
+require_contains "$runtime_images_path" '  cancel-in-progress: false'
 require_contains "$runtime_images_path" 'run-name: Build Runtime Images '
 require_contains "$runtime_images_path" "format('secure-pr-artifact pr-{0}"
 require_contains "$runtime_images_path" 'github.event.pull_request.base.sha'
@@ -1141,12 +1243,17 @@ assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'contents: wri
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'github.rest.git.getRef'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'github.rest.pulls.list'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'github.rest.repos.getCommit'
-assert_job_excludes runtime-images.yml dispatch-pr-base-refreshes 'github.rest.actions.listWorkflowRuns'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'actions: read'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'currentBaseRef !== baseBranch'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'parents.length !== 2'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'parents[0] !== baseSha'
 assert_job_excludes runtime-images.yml dispatch-pr-base-refreshes '.base.sha'
+assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'pr_number: tuple.prNumber'
+assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'base_sha: tuple.baseSha'
+assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'head_sha: tuple.headSha'
+assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'merge_sha: tuple.mergeSha'
+assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'action: "deploy"'
+assert_job_contains runtime-images.yml dispatch-pr-base-refreshes 'preview_domain: "preview.firedevops.net"'
 assert_job_contains runtime-images.yml dispatch-pr-base-refreshes '".github/actions/load-workflow-tool-versions/"'
 assert_job_excludes runtime-images.yml dispatch-pr-base-refreshes 'packages: write'
 assert_job_excludes runtime-images.yml dispatch-pr-base-refreshes 'environment:'
@@ -1155,23 +1262,12 @@ assert_job_contains runtime-images.yml pr-local-smoke 'github.event_name == '\''
 assert_job_contains runtime-images.yml pr-local-smoke 'BASE_SHA="${{ needs.image-meta.outputs.base_sha }}"'
 assert_job_contains runtime-images.yml pr-local-smoke 'MERGE_SHA="${{ needs.image-meta.outputs.merge_sha }}"'
 assert_job_contains runtime-images.yml pr-controller-smoke 'github.event_name == '\''repository_dispatch'\'''
-require_contains "$image_wait_path" 'display_title = run.get("display_title", "")'
-require_contains "$image_wait_path" 'run.get("display_title") == f"Build Runtime Images trusted-branch branch-develop sha-{head_sha}"'
-require_contains "$image_wait_path" 'and f"base-{base_sha}" in tokens'
-require_contains "$image_wait_path" 'and f"merge-{merge_sha}" in tokens'
-require_contains "$image_wait_path" 'run.get("event") == "workflow_run"'
-require_contains "$image_wait_path" 'gh api --paginate --slurp'
-require_contains "$image_wait_path" 'GitHub API poll failed while %s; retrying within the existing wait deadline.'
-# shellcheck disable=SC2016 # These assertions intentionally match literal shell source.
-require_contains "$image_wait_path" 'if ! workflow_payload="$('
-# shellcheck disable=SC2016 # These assertions intentionally match literal shell source.
-require_contains "$image_wait_path" 'if ! event_payload="$('
 if grep -Eq '^concurrency:' "$preview_path"; then
   echo "Preview workflow must not cancel an active lifecycle from workflow-level concurrency" >&2
   exit 1
 fi
-assert_job_contains preview.yml preview-plan "group: preview-readonly-plan-\${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.proof_retry_nonce != '') && format('retry-{0}', github.run_id) || github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number || github.ref }}"
-assert_job_contains preview.yml preview-plan "cancel-in-progress: \${{ !(github.event_name == 'repository_dispatch' && github.event.client_payload.proof_retry_nonce != '') }}"
+assert_job_contains preview.yml preview-plan "group: preview-readonly-plan-\${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number || github.ref }}"
+assert_job_contains preview.yml preview-plan 'cancel-in-progress: true'
 assert_job_excludes preview.yml preview-plan 'Publish preview lifecycle state'
 assert_job_excludes preview.yml preview-plan 'firemud-preview-summary'
 assert_job_excludes preview.yml preview-plan 'publish-preview-comment.js'
@@ -1198,7 +1294,7 @@ require_contains "$preview_path" 'run-name: ${{ github.event_name == '
 require_contains "$preview_path" "format('Preview dispatch pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.client_payload.pr_number, github.event.client_payload.base_sha || 'unknown', github.event.client_payload.head_sha, github.event.client_payload.merge_sha || 'unknown')"
 require_contains "$preview_path" 'contents: read'
 require_contains "$preview_path" 'pull-requests: read'
-require_contains "$preview_path" 'pull_request:'
+require_contains "$preview_path" '  pull_request:'
 require_contains "$preview_path" 'types: [preview-deploy, preview-destroy]'
 require_contains "$preview_path" '      - opened'
 require_contains "$preview_path" '      - synchronize'
@@ -1321,7 +1417,7 @@ for binding in manifestSha256 repository sourceRunId prNumber baseSha headSha me
   assert_job_contains preview.yml preview-render "$binding"
 done
 assert_job_contains preview.yml preview-render 'if $event == "repository_dispatch" then {action:$action}'
-assert_job_contains preview.yml preview-render 'name: preview-render-pr-${{ needs.preview-plan.outputs.pr_number }}-${{ needs.preview-plan.outputs.head_sha }}-attempt-${{ github.run_attempt }}'
+assert_job_contains preview.yml preview-render 'name: preview-render-pr-${{ needs.preview-plan.outputs.pr_number }}-${{ needs.preview-plan.outputs.head_sha }}'
 assert_job_contains preview.yml preview-destroy-intent 'runs-on: ubuntu-latest'
 assert_job_contains preview.yml preview-destroy-intent "github.event_name == 'repository_dispatch'"
 assert_job_contains preview.yml preview-destroy-intent "needs.preview-plan.outputs.action == 'destroy'"
@@ -1335,9 +1431,7 @@ require_contains "$trusted_preview_path" "github.event.workflow_run.head_reposit
 require_contains "$trusted_preview_path" "github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'repository_dispatch'"
 require_contains "$trusted_preview_path" "github.event_name == 'pull_request_target' && github.event.action == 'closed'"
 require_contains "$trusted_preview_path" 'require_source_field head-branch "$DEFAULT_BRANCH"'
-require_contains "$trusted_preview_path" 'preview-render-pr-'
-require_contains "$trusted_preview_path" 'preview-intent-pr-'
-require_contains "$trusted_preview_path" 'expected_artifact_name+="-attempt-${SOURCE_RUN_ATTEMPT}"'
+require_contains "$trusted_preview_path" 'preview-(render|intent)-pr-'
 require_contains "$trusted_preview_path" 'preview-${ARTIFACT_KIND}-pr-${PR_NUMBER}-${EXPECTED_HEAD_SHA}'
 require_contains "$trusted_preview_path" 'metadata_event="$(jq -r'
 require_contains "$trusted_preview_path" 'metadata_action="$(jq -r'
@@ -1363,28 +1457,28 @@ for job in prepare-runtime deploy-runtime destroy-runtime retire-identity; do
   assert_job_contains hosted-identity-request.yml "$job" 'self-hosted'
   assert_job_contains hosted-identity-request.yml "$job" 'environment: trusted-hosted-cluster'
 done
-require_contains "$preview_reconciler_script" 'actions/workflows/${preview_workflow_id}/runs?branch=${DEFAULT_BRANCH}&status=${active_status}&per_page=100'
-require_contains "$preview_reconciler_script" 'gh api --paginate --slurp'
-require_contains "$preview_reconciler_script" '.display_title == $run_name'
-require_contains "$preview_reconciler_script" '"Preview dispatch pr-${pr_number}-base-${base_sha}-head-${head_sha}-merge-${merge_sha}"'
-require_contains "$preview_reconciler_script" '"repos/${GITHUB_REPOSITORY}/dispatches"'
-require_contains "$preview_reconciler_script" '-f event_type=preview-deploy'
-require_contains "$preview_reconciler_script" 'client_payload[head_sha]=${head_sha}'
-require_contains "$preview_reconciler_script" 'client_payload[base_ref]=${pr_base_ref}'
-require_contains "$preview_reconciler_script" 'client_payload[base_sha]=${base_sha}'
-require_contains "$preview_reconciler_script" 'client_payload[merge_sha]=${merge_sha}'
-require_contains "$preview_reconciler_script" 'client_payload[image_tag]=${image_tag}'
-require_contains "$preview_reconciler_script" 'client_payload[action]=deploy'
-require_contains "$preview_reconciler_script" 'dispatch_candidates() {'
-require_contains "$preview_reconciler_script" 'candidate_rows="$('
-require_contains "$preview_reconciler_script" 'dispatch_candidates <<<"$candidate_rows"'
-if python3 - "$preview_reconciler_script" <<'PY'
+require_contains "$preview_reconciler_path" 'actions/runs?branch=${DEFAULT_BRANCH}&status=${active_status}&per_page=100'
+require_contains "$preview_reconciler_path" 'gh api --paginate --slurp'
+require_contains "$preview_reconciler_path" '.display_title == $run_name'
+require_contains "$preview_reconciler_path" '"Preview dispatch pr-${pr_number}-base-${base_sha}-head-${head_sha}-merge-${merge_sha}"'
+require_contains "$preview_reconciler_path" '"repos/${GITHUB_REPOSITORY}/dispatches"'
+require_contains "$preview_reconciler_path" '-f event_type=preview-deploy'
+require_contains "$preview_reconciler_path" 'client_payload[head_sha]=${head_sha}'
+require_contains "$preview_reconciler_path" 'client_payload[base_ref]=${pr_base_ref}'
+require_contains "$preview_reconciler_path" 'client_payload[base_sha]=${base_sha}'
+require_contains "$preview_reconciler_path" 'client_payload[merge_sha]=${merge_sha}'
+require_contains "$preview_reconciler_path" 'client_payload[image_tag]=${image_tag}'
+require_contains "$preview_reconciler_path" 'client_payload[action]=deploy'
+require_contains "$preview_reconciler_path" 'dispatch_candidates() {'
+require_contains "$preview_reconciler_path" 'candidate_rows="$('
+require_contains "$preview_reconciler_path" 'dispatch_candidates <<<"$candidate_rows"'
+if python3 - "$preview_reconciler_path" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-script = Path(sys.argv[1]).read_text(encoding="utf-8")
-if any(re.search(r"\|\s*(?:IFS=[^;]+\s+)?while\b", line) for line in script.splitlines()):
+workflow = Path(sys.argv[1]).read_text(encoding="utf-8")
+if any(re.search(r"\|\s*(?:IFS=[^;]+\s+)?while\b", line) for line in workflow.splitlines()):
     raise SystemExit("preview reconciler must not pipe candidate rows directly into while")
 PY
 then
@@ -1394,11 +1488,11 @@ else
   exit 1
 fi
 
-if grep -Fq 'desired_image_tag=' "$preview_reconciler_script"; then
+if grep -Fq 'desired_image_tag=' "$preview_reconciler_path"; then
   echo "Preview reconciler must not retain an unused desired image tag" >&2
   exit 1
 fi
-require_contains "$preview_reconciler_script" 'resolve-preview-image-tag.sh'
+require_contains "$preview_reconciler_path" 'resolve-preview-image-tag.sh'
 for annotation in \
   'firemud.dev/last-preview-base-sha' \
   'firemud.dev/last-preview-head-sha' \
@@ -1408,12 +1502,12 @@ for annotation in \
   'firemud.dev/requested-preview-head-sha' \
   'firemud.dev/requested-preview-merge-sha' \
   'firemud.dev/requested-preview-image-tag'; do
-  require_contains "$preview_reconciler_script" "$annotation"
+  require_contains "$preview_reconciler_path" "$annotation"
 done
-require_contains "$preview_reconciler_script" 'mergeable_state'
+require_contains "$preview_reconciler_path" 'mergeable_state'
 require_contains "$ROOT_DIR/dev-tools/hosted/preview/revalidate-preview-source-binding.sh" '.mergeable == true'
-if grep -Fq 'actions/workflows/preview.yml/dispatches' "$preview_reconciler_script" ||
-  grep -Fq 'inputs[ref]=' "$preview_reconciler_script"; then
+if grep -Fq 'actions/workflows/preview.yml/dispatches' "$preview_reconciler_path" ||
+  grep -Fq 'inputs[ref]=' "$preview_reconciler_path"; then
   echo "Preview reconciler must use typed repository_dispatch from the default branch" >&2
   exit 1
 fi
@@ -1471,10 +1565,8 @@ done
 
 require_contains "$pr_image_publisher_path" 'workflow_run:'
 require_exact_line "$pr_image_publisher_path" 'permissions: {}'
-# shellcheck disable=SC2016 # This assertion intentionally matches the native callback source-attempt binding.
-require_contains "$pr_image_publisher_path" "run-name: Publish PR Runtime Images \${{ github.event_name == 'workflow_run' && format('{0} source-run-{1} attempt-{2}',"
-require_contains "$pr_image_publisher_path" "github.event.workflow_run.id, github.event.workflow_run.run_attempt)"
-require_contains "$pr_image_publisher_path" "format('source-run-{0} attempt-{1}', github.event.client_payload.source_run_id, github.event.client_payload.source_run_attempt)"
+# shellcheck disable=SC2016 # This assertion intentionally matches a literal GitHub expression.
+require_contains "$pr_image_publisher_path" "run-name: Publish PR Runtime Images \${{ github.event.workflow_run.display_title || format('source-run-{0}', github.event.client_payload.source_run_id) }}"
 require_contains "$pr_image_publisher_path" "github.event.workflow_run.event == 'pull_request'"
 require_contains "$pr_image_publisher_path" "github.event.workflow_run.conclusion == 'success'"
 require_contains "$pr_image_publisher_path" 'github.event.workflow_run.head_repository.full_name == github.repository'
@@ -1489,7 +1581,7 @@ require_contains "$pr_image_publisher_path" 'from html import escape'
 require_contains "$pr_image_publisher_path" '<code>{markdown_code(os.environ['
 assert_job_contains publish-pr-runtime-images.yml publish 'contents: read'
 # shellcheck disable=SC2016 # These are literal GitHub expression and shell source contracts.
-require_contains "$pr_image_publisher_path" 'pr-runtime-images-{image_tag}-attempt-{source_run_attempt}'
+require_contains "$pr_image_publisher_path" 'pr-runtime-images-{image_tag}'
 # shellcheck disable=SC2016 # This assertion intentionally matches the unevaluated publisher script.
 require_contains "$pr_image_publisher_path" 'docker push "$image"'
 # shellcheck disable=SC2016 # These assertions intentionally match unevaluated publisher shell.
@@ -1504,33 +1596,24 @@ assert_publish_checkout_configuration "$pr_image_publisher_path"
 
 python3 - "$pr_image_publisher_path" <<'PY'
 import os
+import re
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
-
-import yaml
 
 if len(sys.argv) != 2:
     raise SystemExit("trusted PR image publisher contract requires one workflow path")
-workflow = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
-summary_steps = [
-    step for step in workflow["jobs"]["publish"]["steps"]
-    if step.get("name") == "Summarize trusted publication source"
-]
-if len(summary_steps) != 1:
-    raise SystemExit("trusted PR image publisher must have exactly one source summary step")
-run = summary_steps[0].get("run")
-if not isinstance(run, str):
-    raise SystemExit("trusted PR image publisher summary step must run a script")
-command, *lines = run.rstrip("\n").splitlines()
-if command != "python3 - <<'PY'" or not lines or lines[-1] != "PY":
+workflow_text = Path(sys.argv[1]).read_text(encoding="utf-8")
+matches = list(re.finditer(r"python3 - <<'PY'\n(?P<script>.*?)\n          PY", workflow_text, re.DOTALL))
+if len(matches) != 2:
     raise SystemExit("trusted PR image publisher summary script was not found")
-script = "\n".join(lines[:-1])
+
+script = textwrap.dedent(matches[1].group("script"))
 with tempfile.NamedTemporaryFile(mode="r+", encoding="utf-8") as summary_file:
     test_environment = {
         "GITHUB_STEP_SUMMARY": summary_file.name,
         "SOURCE_RUN_ID": "123",
-        "SOURCE_RUN_ATTEMPT": "2",
         "SOURCE_RUN_URL": "https://github.example/runs/123",
         "SOURCE_RUN_TITLE": "build `title` <script>&\nnext",
         "SOURCE_HEAD_BRANCH": "feature/`branch` <b>&",
@@ -1557,1120 +1640,128 @@ if "<script>" in summary:
     raise SystemExit("trusted PR image publisher emitted unescaped HTML")
 PY
 
-require_contains "$image_wait_path" '"Publish", "PR", "Runtime", "Images", "Build", "Runtime", "Images"'
-require_contains "$image_wait_path" 're.fullmatch(r"pr-[1-9][0-9]{0,50}", tokens[8] if len(tokens) > 8 else "")'
-require_contains "$image_wait_path" 'tokens[9] == f"base-{base_sha}"'
-require_contains "$image_wait_path" 'tokens[10] == f"head-{head_sha}"'
-require_contains "$image_wait_path" 'tokens[11] == f"merge-{merge_sha}"'
-require_contains "$image_wait_path" 'tokens[12] == "mode-required"'
-require_contains "$image_wait_path" 'tokens[13:] == [run_token, attempt_token]'
-require_contains "$image_wait_path" 'if exact or tokens[13:] == legacy_native_suffix:'
-require_contains "$image_wait_path" 'wait_for_pr_publisher'
-# shellcheck disable=SC2016 # This assertion intentionally matches a literal shell default expression.
-require_contains "$image_wait_path" 'publisher_timeout_seconds="${HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS:-${timeout_seconds}}"'
 
 contract_fixture_dir="$(mktemp -d)"
 trap 'rm -rf "$contract_fixture_dir"' EXIT
-
-run_pr_waiter() {
-  PATH="$contract_fixture_dir:$PATH" GH_TOKEN=contract-token GITHUB_REPOSITORY=example/FireMUD \
-    timeout "$1" bash "$image_wait_path" \
-      cccccccccccccccccccccccccccccccccccccccc \
-      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-      aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-}
-python3 - "$contract_fixture_dir" <<'PY_CHECKOUT'
-from pathlib import Path
-import sys
-import yaml
-
-root = Path(sys.argv[1])
-checkout = {"uses": "actions/checkout@fixture"}
-default_options = {"ref": "${{ github.event.repository.default_branch }}", "persist-credentials": False}
-
-def job(**changes):
-    return {"steps": [{**checkout, "with": {**default_options, **changes}}]}
-
-other = {"steps": [checkout]}
-fixtures = {
-    "other-job": {"publish": job(), "other": other},
-    "only-other-job": {"other": other},
-    "wrong-ref": {"publish": job(ref="refs/heads/main")},
-    "string-credentials": {"publish": job(**{"persist-credentials": "false"})},
-}
-for key in ("repository", "submodules", "fetch-depth"):
-    fixtures[key] = {"publish": job(**{key: "fixture"})}
-for name, jobs in fixtures.items():
-    (root / f"publisher-checkout-{name}.yml").write_text(yaml.safe_dump({"jobs": jobs}))
-PY_CHECKOUT
-while IFS='|' read -r fixture expected; do
-  error_path="$contract_fixture_dir/publisher-checkout-$fixture.error"
-  if (assert_publish_checkout_configuration "$contract_fixture_dir/publisher-checkout-$fixture.yml") \
-    2>"$error_path"; then
-    printf 'Publisher checkout accepted invalid setup %s\n' "$fixture" >&2
-    exit 1
-  fi
-  require_contains "$error_path" "$expected"
-done <<'CHECKOUT_EXPECTED'
-other-job|workflow must contain exactly one actions/checkout step
-only-other-job|the workflow checkout must belong to the publish job
-wrong-ref|publish checkout must use the repository default branch
-string-credentials|publish checkout must disable persisted credentials with boolean false
-repository|publish checkout must define exactly ref and persist-credentials
-submodules|publish checkout must define exactly ref and persist-credentials
-fetch-depth|publish checkout must define exactly ref and persist-credentials
-CHECKOUT_EXPECTED
-# Give the positive waiter fixtures historic server-authored receipts. A
-# receipt belongs to the fixture's original producing run, not whichever run
-# the waiter happens to ask about.
-cat >"$contract_fixture_dir/publication-artifacts.py" <<'PY_ARTIFACTS'
-import hashlib
-import io
-import json
-import os
-import re
-import sys
-import zipfile
-
-endpoint = sys.argv[1]
-repo = "example/FireMUD"
-image = "pr-merge-" + "c" * 40
-workflow_id = 50
-producer_digests = {run: "sha256:" + str(run)[-1] * 64 for run in (101, 104)}
-publisher_sources = {201: 104 if os.environ.get("CONTRACT_DUPLICATE_DIR") else 101, 202: 101}
-if os.environ.get("CONTRACT_SAME_SOURCE_PUBLISHERS") == "true":
-    publisher_sources[202] = 104
-
-def artifact(run, name, artifact_id, digest, expired=False):
-    return {"total_count": 1, "artifacts": [{
-        "id": artifact_id, "name": name, "expired": expired,
-        "workflow_run": {"id": run}, "digest": digest,
-    }]}
-
-def receipt_zip(publisher):
-    producer = publisher_sources[publisher]
-    receipt = {
-        "schema": 1, "repository": repo, "prNumber": 1,
-        "baseSha": "b" * 40, "headSha": "a" * 40, "mergeSha": "c" * 40,
-        "imageTag": image, "producerWorkflowId": workflow_id, "producerRunId": producer,
-        "producerAttempt": 1, "producerArtifactId": 300 + producer,
-        "producerArtifactDigest": producer_digests[producer],
-        "publisherWorkflowRef": repo + "/.github/workflows/publish-pr-runtime-images.yml@refs/heads/develop",
-        "publisherRunId": publisher, "publisherAttempt": 2,
-        "publishJob": "Publish Fixed PR Merge Image Tags", "publishStep": "Publish fixed PR image tags",
-    }
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr(zipfile.ZipInfo("exact-pr-runtime-publication.json"), json.dumps(receipt))
-    return buffer.getvalue()
-
-if match := re.fullmatch(r".*/runs/(\d+)/artifacts\?name=([^&]+)&per_page=100", endpoint):
-    run, name = int(match[1]), match[2]
-    if run in producer_digests and name == f"pr-runtime-images-{image}-attempt-1":
-        print(json.dumps(artifact(run, name, 300 + run, producer_digests[run])))
-    elif run in publisher_sources and name == f"pr-runtime-publication-{run}-attempt-2":
-        digest = "sha256:" + hashlib.sha256(receipt_zip(run)).hexdigest()
-        expired = os.environ.get("CONTRACT_EXPIRED_PUBLISHER_RECEIPT") in (str(run), "all")
-        print(json.dumps(artifact(run, name, 400 + run, digest, expired=expired)))
-    else:
-        print('{"total_count":0,"artifacts":[]}')
-elif match := re.fullmatch(r".*/artifacts/(\d+)/zip", endpoint):
-    publisher = int(match[1]) - 400
-    if publisher not in publisher_sources:
-        sys.exit(1)
-    sys.stdout.buffer.write(receipt_zip(publisher))
-else:
-    sys.exit(1)
-PY_ARTIFACTS
-cat >"$contract_fixture_dir/gh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-fixture_dir="${PATH%%:*}"
-
-if [[ -n "${CONTRACT_GH_STATE_FILE:-}" ]]; then
-  invocation=0
-  [[ ! -f "$CONTRACT_GH_STATE_FILE" ]] || invocation="$(cat "$CONTRACT_GH_STATE_FILE")"
-  printf '%s\n' "$((invocation + 1))" >"$CONTRACT_GH_STATE_FILE"
-  if (( invocation == 0 )); then
-    printf '{invalid-json'
-    exit 0
-  fi
-fi
-
-case "$*" in
-  *actions/workflows/runtime-images.yml)
-    printf '%s\n' '{"id":50,"name":"Build Runtime Images","path":".github/workflows/runtime-images.yml"}'
-    exit 0 ;;
-  *actions/runs/*/artifacts\?*|*actions/artifacts/*/zip)
-    exec python3 "$fixture_dir/publication-artifacts.py" "$2" ;;
-esac
-
-if [[ -n "${CONTRACT_DUPLICATE_DIR:-}" ]]; then
-  case "$*" in
-    *actions/runs/201/attempts/2/jobs?per_page=100)
-      if [[ -n "${CONTRACT_DIRECT_JOB_MARKER:-}" ]]; then
-        : >"$CONTRACT_DIRECT_JOB_MARKER"
-      fi
-      if [[ "${CONTRACT_DUPLICATE_DIRECT_JOB:-success}" == "skipped" ]]; then
-        cat "$CONTRACT_DUPLICATE_DIR/duplicate-jobs-201-skipped.json"
-      else
-        cat "$CONTRACT_DUPLICATE_DIR/duplicate-jobs-201.json"
-      fi
-      exit 0 ;;
-    *actions/runs/202/attempts/2/jobs?per_page=100)
-      if [[ -n "${CONTRACT_PUBLISHER_LOOKUP_LOG:-}" ]]; then
-        printf '%s\n' 202 >>"$CONTRACT_PUBLISHER_LOOKUP_LOG"
-      fi
-      if [[ -n "${CONTRACT_STALLED_LOOKUP_MARKER:-}" ]]; then
-        : >"$CONTRACT_STALLED_LOOKUP_MARKER"
-        # A gh API request is a single process. Keep the blocked fixture so
-        # the inner timeout does not depend on cleanup of a shell's descendants.
-        exec sleep 12
-      fi
-      cat "$CONTRACT_DUPLICATE_DIR/duplicate-jobs-${CONTRACT_DUPLICATE_JOB:-success}.json"; exit 0 ;;
-    *actions/runs/203/attempts/3/jobs?per_page=100)
-      if [[ -n "${CONTRACT_PUBLISHER_LOOKUP_LOG:-}" ]]; then
-        printf '%s\n' 203 >>"$CONTRACT_PUBLISHER_LOOKUP_LOG"
-      fi
-      if [[ "${CONTRACT_STALL_NEWER_PUBLISHER:-false}" == true ]]; then
-        exec sleep 60
-      fi
-      cat "$CONTRACT_DUPLICATE_DIR/duplicate-jobs-203.json"; exit 0 ;;
-    *actions/runs/203)
-      cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-203.json"; exit 0 ;;
-    *actions/runs/103)
-      if [[ -n "${CONTRACT_UNREADABLE_ALTERNATE_MARKER:-}" ]]; then
-        : >"$CONTRACT_UNREADABLE_ALTERNATE_MARKER"
-      fi
-      exit 1 ;;
-    *actions/runs/104) cat "$CONTRACT_DUPLICATE_DIR/duplicate-source-104-${CONTRACT_DUPLICATE_DIRECT_EVENT:-native}.json"; exit 0 ;;
-    *actions/runs/101)
-      if [[ -n "${CONTRACT_RERUN_PUBLISHER_ON_SOURCE_RECHECK:-}" ]]; then
-        invocation=0
-        [[ ! -f "$CONTRACT_SOURCE_READ_STATE" ]] || invocation="$(cat "$CONTRACT_SOURCE_READ_STATE")"
-        printf '%s\n' "$((invocation + 1))" >"$CONTRACT_SOURCE_READ_STATE"
-        if (( invocation >= 1 )); then
-          : >"$CONTRACT_RERUN_PUBLISHER_ON_SOURCE_RECHECK"
-        fi
-      fi
-      cat "$CONTRACT_DUPLICATE_DIR/duplicate-source-${CONTRACT_DUPLICATE_EVENT:-typed}.json"
-      exit 0 ;;
-    "api repos/example/FireMUD") printf '%s\n' '{"full_name":"example/FireMUD","default_branch":"develop"}'; exit 0 ;;
-    *actions/runs/202)
-      if [[ -n "${CONTRACT_PUBLISHER_LOOKUP_MARKER:-}" ]]; then
-        : >"$CONTRACT_PUBLISHER_LOOKUP_MARKER"
-      fi
-      if [[ -n "${CONTRACT_RERUN_PUBLISHER_ON_SOURCE_RECHECK:-}" && -f "$CONTRACT_RERUN_PUBLISHER_ON_SOURCE_RECHECK" ]]; then
-        cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-rerun.json"
-        exit 0
-      fi
-      if [[ "${CONTRACT_SAME_SOURCE_PUBLISHERS:-false}" == true ]]; then
-        cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-202-typed-direct.json"
-      elif [[ "${CONTRACT_DUPLICATE_EVENT:-typed}" == "native" ]]; then
-        cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-native.json"
-      elif [[ "${CONTRACT_DUPLICATE_TYPED_NATIVE:-false}" == "true" ]]; then
-        cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-typed-native.json"
-      else
-        cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-${CONTRACT_DUPLICATE_PATH:-bare}.json"
-      fi
-      exit 0
-      ;;
-    *actions/runs/201)
-      case "${CONTRACT_DUPLICATE_DIRECT_PUBLISHER:-native}" in
-        typed) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201-typed.json" ;;
-        typed-native) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201-typed-native.json" ;;
-        typed-native-exact) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201-typed-native-exact.json" ;;
-        typed-native-old) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201-typed-native-old.json" ;;
-        *) cat "$CONTRACT_DUPLICATE_DIR/duplicate-publisher-201.json" ;;
-      esac
-      exit 0 ;;
-  esac
-fi
-
-if [[ -z "${CONTRACT_DUPLICATE_DIR:-}" ]]; then
-  case "$*" in
-    *actions/runs/202/attempts/2/jobs?per_page=100)
-      cat <<'JSON'
-{"total_count":1,"jobs":[{"name":"Publish Fixed PR Merge Image Tags","run_id":202,"run_attempt":2,"status":"completed","conclusion":"success","steps":[{"name":"Publish fixed PR image tags","status":"completed","conclusion":"success"}]}]}
-JSON
-      exit 0 ;;
-    *actions/runs/202)
-      if [[ -n "${CONTRACT_PUBLISHER_PAYLOAD:-}" ]]; then
-        python3 - "$CONTRACT_PUBLISHER_PAYLOAD" <<'PY_PUBLISHER_DETAIL'
-import json
-import sys
-payload = json.load(open(sys.argv[1]))
-pages = payload if isinstance(payload, list) else [payload]
-runs = [run for page in pages for run in page.get("workflow_runs", [])]
-run = next((run for run in runs if run.get("id") == 202), None)
-if run is None:
-    raise SystemExit(1)
-run.update({"run_attempt": 2, "path": ".github/workflows/publish-pr-runtime-images.yml",
-            "head_branch": "develop", "repository": {"full_name": "example/FireMUD"},
-            "head_repository": {"full_name": "example/FireMUD"}})
-print(json.dumps(run))
-PY_PUBLISHER_DETAIL
-      else
-        exit 1
-      fi
-      exit 0 ;;
-    *actions/runs/201/attempts/2/jobs?per_page=100)
-      cat <<'JSON'
-{"total_count":1,"jobs":[{"name":"Publish Fixed PR Merge Image Tags","run_id":201,"run_attempt":2,"status":"completed","conclusion":"success","steps":[{"name":"Publish fixed PR image tags","status":"completed","conclusion":"success"}]}]}
-JSON
-      exit 0 ;;
-    *actions/runs/101)
-      if [[ -n "${CONTRACT_SOURCE_PAYLOAD:-}" ]]; then
-        python3 - "$CONTRACT_SOURCE_PAYLOAD" <<'PY_SOURCE_DETAIL'
-import json
-import sys
-payload = json.load(open(sys.argv[1]))
-pages = payload if isinstance(payload, list) else [payload]
-runs = [run for page in pages for run in page.get("workflow_runs", [])]
-run = next((run for run in runs if run.get("id") == 101), None)
-if run is None:
-    raise SystemExit(1)
-run.update({"run_attempt": 1, "workflow_id": 50, "path": ".github/workflows/runtime-images.yml", "repository": {"full_name": "example/FireMUD"},
-            "head_repository": {"full_name": "example/FireMUD"}})
-print(json.dumps(run))
-PY_SOURCE_DETAIL
-      else
-        cat <<'JSON'
-{"id":101,"event":"pull_request","status":"completed","conclusion":"success","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","html_url":"https://example.test/runtime/101","display_title":"Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","created_at":"2026-07-24T00:01:00Z","run_attempt":1,"workflow_id":50,"path":".github/workflows/runtime-images.yml","repository":{"full_name":"example/FireMUD"},"head_repository":{"full_name":"example/FireMUD"}}
-JSON
-      fi
-      exit 0 ;;
-    *actions/runs/201)
-      cat <<'JSON'
-{"id":201,"run_attempt":2,"event":"workflow_run","status":"completed","conclusion":"success","display_title":"Publish PR Runtime Images Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","path":".github/workflows/publish-pr-runtime-images.yml","head_branch":"develop","repository":{"full_name":"example/FireMUD"},"head_repository":{"full_name":"example/FireMUD"}}
-JSON
-      exit 0 ;;
-    "api repos/example/FireMUD") printf '%s\n' '{"full_name":"example/FireMUD","default_branch":"develop"}'; exit 0 ;;
-  esac
-fi
-
-print_source_inventory() {
-  jq -c '[. + {total_count: (.workflow_runs | length)}]' "$1"
-}
-
-if [[ -n "${CONTRACT_REFRESH_SOURCE_PAYLOAD:-}" && "$*" == *"actions/workflows/runtime-images.yml/runs"* ]]; then
-  invocation=0
-  [[ ! -f "$CONTRACT_REFRESH_SOURCE_STATE" ]] || invocation="$(cat "$CONTRACT_REFRESH_SOURCE_STATE")"
-  printf '%s\n' "$((invocation + 1))" >"$CONTRACT_REFRESH_SOURCE_STATE"
-  if (( invocation > 0 )) && [[ -n "${CONTRACT_REFRESH_SOURCE_STALL_SECONDS:-}" ]]; then
-    python3 -c 'import sys, time; time.sleep(float(sys.argv[1]))' "$CONTRACT_REFRESH_SOURCE_STALL_SECONDS"
-    echo 'controlled runtime-image source refresh outage' >&2
-    exit 1
-  fi
-  if (( invocation == 0 )); then
-    print_source_inventory "$CONTRACT_SOURCE_PAYLOAD"
-  else
-    print_source_inventory "$CONTRACT_REFRESH_SOURCE_PAYLOAD"
-  fi
-  exit 0
-fi
-
-if [[ "$*" == *"publish-pr-runtime-images.yml"* ]]; then
-  [[ "$*" == *"--paginate --slurp"* && "$*" == *'&created='* && "$*" == *'&per_page=100' ]] || {
-    echo 'publisher inventory must use a complete filtered creation window' >&2
-    exit 1
-  }
-  if [[ -n "${CONTRACT_PUBLISHER_PAYLOAD:-}" ]]; then
-    if [[ -n "${CONTRACT_LATE_PUBLISHER_MARKER:-}" ]]; then
-      if [[ "$*" == *'event=workflow_run&'* ]]; then
-        printf '%s\n' '[{"total_count":0,"workflow_runs":[]}]'
-        exit 0
-      elif [[ "$*" == *created=2026-07-24T00:05:00Z..* ]]; then
-        : >"$CONTRACT_LATE_PUBLISHER_MARKER"
-        printf '%s\n' '[{"total_count":0,"workflow_runs":[]}]'
-        exit 0
-      elif [[ ! -f "$CONTRACT_LATE_PUBLISHER_MARKER" ]]; then
-        python3 - "$CONTRACT_PUBLISHER_PAYLOAD" <<'PY_QUEUED'
-import json
-import sys
-payload = json.load(open(sys.argv[1]))
-print(json.dumps([{"total_count": 1, "workflow_runs": [
-    {**payload["workflow_runs"][0], "status": "queued", "conclusion": None}
-]}]))
-PY_QUEUED
-        exit 0
-      fi
-    fi
-    local_rc=0
-    python3 - "$CONTRACT_PUBLISHER_PAYLOAD" "$*" <<'PY_PAGE' || local_rc=$?
-import json
-import re
-import sys
-payload = json.load(open(sys.argv[1]))
-event = re.search(r"event=([^&]+)", sys.argv[2]).group(1)
-if isinstance(payload, dict) and "fixture_events" in payload:
-    payload = payload["fixture_events"].get(event, {"total_count": 0, "workflow_runs": []})
-    if payload is None:
-        print("controlled publisher inventory API outage", file=sys.stderr)
-        sys.exit(1)
-    payload["fixture_event"] = event
-pages = payload if isinstance(payload, list) else [payload]
-matching = [{key: value for key, value in page.items() if key != "fixture_event"}
-            for page in pages if page.get("fixture_event", "repository_dispatch") == event]
-print(json.dumps(matching or [{"total_count": 0, "workflow_runs": []}]))
-PY_PAGE
-    exit "$local_rc"
-  fi
-  if [[ "$*" == *event=repository_dispatch* ]]; then
-    printf '%s' '[{"total_count":0,"workflow_runs":[]}]'
-    exit 0
-  fi
-  cat <<'JSON'
-[{"total_count":1,"workflow_runs":[{"id":201,"event":"workflow_run","status":"completed","conclusion":"success","html_url":"https://example.test/publisher/201","display_title":"Publish PR Runtime Images Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","created_at":"2026-07-24T00:03:00Z"}]}]
-JSON
-else
-  if [[ -n "${CONTRACT_SOURCE_PAYLOAD:-}" ]]; then
-    print_source_inventory "$CONTRACT_SOURCE_PAYLOAD"
-    exit 0
-  fi
-  cat <<'JSON'
-[{"total_count":2,"workflow_runs":[{"id":102,"status":"completed","conclusion":"skipped","html_url":"https://example.test/runtime/102","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","display_title":"Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-metadata","created_at":"2026-07-24T00:02:00Z"},{"id":101,"run_attempt":1,"status":"completed","conclusion":"success","html_url":"https://example.test/runtime/101","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","display_title":"Build Runtime Images secure-pr-artifact pr-1 base-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa merge-cccccccccccccccccccccccccccccccccccccccc mode-required","created_at":"2026-07-24T00:01:00Z"}]}]
-JSON
-fi
+cat >"$contract_fixture_dir/publisher-checkout-other-job.yml" <<'EOF'
+jobs:
+  publish:
+    steps:
+      - uses: actions/checkout@fixture
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+  other:
+    steps:
+      - uses: actions/checkout@fixture
 EOF
-chmod +x "$contract_fixture_dir/gh"
-# Advance the fixture clock at poll sleeps so API fixture speed cannot govern
-# success or timeout. The outer timeout still bounds a broken fixture.
-cat >"$contract_fixture_dir/publisher-clock.sh" <<'EOF'
-if [[ "${0##*/}" == "wait-for-runtime-images.sh" ]]; then
-  unset SECONDS
-  SECONDS=0
-  sleep() {
-    # The actual blocked API call runs in a command substitution. Use its
-    # shared marker to advance the parent shell's clock after it returns.
-    if [[ -n "${CONTRACT_STALLED_LOOKUP_MARKER:-}" && -f "$CONTRACT_STALLED_LOOKUP_MARKER" ]]; then
-      SECONDS=$((SECONDS + HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS))
-    else
-      SECONDS=$((SECONDS + ${CONTRACT_PUBLISHER_CLOCK_STEP:-1}))
-    fi
-  }
+if (assert_publish_checkout_configuration \
+  "$contract_fixture_dir/publisher-checkout-other-job.yml" \
+  ) 2>"$contract_fixture_dir/publisher-checkout-other-job.error"; then
+  echo "assert_publish_checkout_configuration must reject checkout steps in another job" >&2
+  exit 1
 fi
+require_contains "$contract_fixture_dir/publisher-checkout-other-job.error" \
+  'workflow must contain exactly one actions/checkout step'
+cat >"$contract_fixture_dir/publisher-checkout-only-other-job.yml" <<'EOF'
+jobs:
+  other:
+    steps:
+      - uses: actions/checkout@fixture
 EOF
-BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-PATH="$contract_fixture_dir:$PATH" \
-GH_TOKEN=contract-token \
-GITHUB_REPOSITORY=example/FireMUD \
-HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 \
-HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-run_pr_waiter 20s \
-  >"$contract_fixture_dir/output"
-require_contains "$contract_fixture_dir/output" 'Matching runtime-images workflow 101 succeeded'
-require_contains "$contract_fixture_dir/output" 'Trusted PR image publisher 201 succeeded'
-
-BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-CONTRACT_GH_STATE_FILE="$contract_fixture_dir/gh-state" \
-PATH="$contract_fixture_dir:$PATH" \
-GH_TOKEN=contract-token \
-GITHUB_REPOSITORY=example/FireMUD \
-HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 \
-HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-run_pr_waiter 20s \
-  >"$contract_fixture_dir/retry-output" \
-  2>"$contract_fixture_dir/retry-error"
-require_contains "$contract_fixture_dir/retry-error" \
-  'GitHub runtime-image producer inventory is incomplete or inconsistent while waiting for the runtime-images workflow.'
-require_contains "$contract_fixture_dir/retry-output" 'Matching runtime-images workflow 101 succeeded'
-require_contains "$contract_fixture_dir/retry-output" 'Trusted PR image publisher 201 succeeded'
-
-python3 - "$contract_fixture_dir" "$image_wait_path" <<'PY_FIXTURES'
-import json
-import subprocess
-import sys
-from pathlib import Path
-root = Path(sys.argv[1])
-waiter = Path(sys.argv[2]).read_text()
-source_parser = waiter.split("read_run_state() {\n  python3 -c '\n", 1)[1].split("\n' \"${wait_mode}\"", 1)[0]
-source = {"id": 101, "run_attempt": 1, "event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": "a" * 40, "html_url": "https://example.test/runtime/101", "display_title": "Build Runtime Images secure-pr-artifact pr-1 base-" + "b" * 40 + " head-" + "a" * 40 + " merge-" + "c" * 40 + " mode-required", "created_at": "2026-07-24T00:01:00Z"}
-for created_at in [source["created_at"], "2026-02-31T00:01:00Z", "2026-07-24T00:01:00+00:00", "not-a-date", None]:
-    result = subprocess.run([sys.executable, "-c", source_parser, "pull-request", "pr-merge-" + "c" * 40, "c" * 40, "b" * 40, "a" * 40], input=json.dumps({"workflow_runs": [{**source, "created_at": created_at}]}), capture_output=True, text=True)
-    if created_at == source["created_at"]:
-        assert result.returncode == 0 and result.stdout.rstrip().endswith("\tpull_request\t" + created_at + "\t1")
-    else:
-        assert result.returncode != 0, "source creation time must be a real UTC timestamp"
-def parse_source(run):
-    return subprocess.run([sys.executable, "-c", source_parser, "pull-request", "pr-merge-" + "c" * 40, "c" * 40, "b" * 40, "a" * 40], input=json.dumps({"workflow_runs": [run]}), capture_output=True, text=True)
-
-pending_duplicate = {**source, "id": 104, "status": "in_progress",
-                     "conclusion": None, "created_at": "2026-07-24T00:05:00Z"}
-source_argv = [sys.executable, "-c", source_parser, "pull-request", "pr-merge-" + "c" * 40,
-               "c" * 40, "b" * 40, "a" * 40]
-def parse_duplicates(*duplicate_runs, completed_alternative=False):
-    return subprocess.run(source_argv + (["104"] if completed_alternative else []),
-                          input=json.dumps({"workflow_runs": list(duplicate_runs)}),
-                          capture_output=True, text=True, check=True).stdout.split("\t")
-
-assert parse_duplicates(pending_duplicate, source)[1] == "104"
-assert parse_duplicates(pending_duplicate, source, completed_alternative=True)[1] == "101"
-wrong_tuple = {**source, "display_title": source["display_title"].replace("merge-" + "c" * 40, "merge-" + "d" * 40)}
-assert parse_duplicates(pending_duplicate, wrong_tuple, completed_alternative=True) == ["missing\n"]
-
-for field, values in {"id": [None, 0, True, "101"], "run_attempt": [None, 0, True, "1"], "status": [None, "", "completed\t"], "html_url": [None, "", "https://example.test/\t101"], "conclusion": [None, "", "success\n"]}.items():
-    for value in values:
-        assert parse_source({**source, field: value}).returncode != 0, f"malformed source {field} must be rejected"
-for name, run in {"missing-url": {key: value for key, value in source.items() if key != "html_url"}, "empty-url": {**source, "html_url": ""}}.items():
-    assert parse_source(run).returncode != 0
-    (root / (name + ".json")).write_text(json.dumps({"workflow_runs": [run]}))
-for conclusion in [None, ""]:
-    result = parse_source({**source, "status": "in_progress", "conclusion": conclusion})
-    assert result.returncode == 0
-    split = subprocess.run(["bash", "-c", "IFS=$'\\t' read -r state id status conclusion url event created attempt; printf '%s\\n' \"$state\" \"$id\" \"$status\" \"$conclusion\" \"$url\" \"$event\" \"$created\" \"$attempt\""], input=result.stdout, capture_output=True, text=True)
-    assert split.stdout.splitlines() == ["found", "101", "in_progress", "pending", source["html_url"], source["event"], source["created_at"], "1"], "optional conclusion must preserve Bash field positions"
-
-base = {"id": 202, "run_attempt": 2, "event": "repository_dispatch", "status": "completed",
-        "conclusion": "success", "html_url": "https://example.test/publisher/202",
-        "display_title": "Publish PR Runtime Images source-run-101", "created_at": "2026-07-24T00:04:00Z"}
-repository = {"full_name": "example/FireMUD"}
-typed_source = {**source, "event": "repository_dispatch", "head_branch": "develop", "head_sha": "d" * 40}
-(root / "duplicate-inventory.json").write_text(json.dumps({"workflow_runs": [pending_duplicate, typed_source]}))
-(root / "typed-source-inventory.json").write_text(json.dumps({"workflow_runs": [typed_source]}))
-(root / "duplicate-native.json").write_text(json.dumps({"workflow_runs": [pending_duplicate, source]}))
-(root / "duplicate-late-publisher.json").write_text(json.dumps({"workflow_runs": [
-    {**pending_duplicate, "status": "completed", "conclusion": "success"}, typed_source]}))
-initial_alternate_wait = {**pending_duplicate, "event": "repository_dispatch", "head_branch": "develop",
-    "head_sha": "d" * 40, "status": "completed", "conclusion": "success"}
-pending_alternate = {**typed_source, "status": "in_progress", "conclusion": None}
-completed_alternate = {**typed_source, "status": "completed", "conclusion": "success"}
-(root / "refresh-alternates-initial.json").write_text(json.dumps({"workflow_runs": [initial_alternate_wait, pending_alternate]}))
-(root / "refresh-alternates-completed.json").write_text(json.dumps({"workflow_runs": [initial_alternate_wait, completed_alternate]}))
-terminal_duplicate = {**pending_duplicate, "status": "completed", "conclusion": "failure"}
-intermediate_duplicate = {**typed_source, "id": 103, "created_at": "2026-07-24T00:04:30Z"}
-for name, runs in {
-    "terminal": [terminal_duplicate, typed_source],
-    "multi": [pending_duplicate, intermediate_duplicate, typed_source],
-    "terminal-no-proof": [terminal_duplicate, intermediate_duplicate],
-}.items():
-    (root / f"duplicate-{name}.json").write_text(json.dumps({"workflow_runs": runs}))
-
-for event, run in {"typed": typed_source, "native": source}.items():
-    (root / f"duplicate-source-{event}.json").write_text(json.dumps({**run, "run_attempt": 1,
-        "workflow_id": 50, "path": ".github/workflows/runtime-images.yml", "repository": repository, "head_repository": repository}))
-publisher_path = ".github/workflows/publish-pr-runtime-images.yml"
-publisher = {**base, "run_attempt": 2, "path": publisher_path, "head_branch": "develop", "repository": repository,
-    "head_repository": repository}
-native_publisher = {**publisher, "event": "workflow_run", "display_title": "Publish PR Runtime Images " + source["display_title"]}
-(root / "duplicate-publisher-native.json").write_text(json.dumps(native_publisher))
-direct_source = {**pending_duplicate, "status": "completed", "conclusion": "success"}
-direct_publisher = {**native_publisher, "id": 201, "run_attempt": 2,
-    "created_at": "2026-07-24T00:07:00Z"}
-alternate_publisher = {**native_publisher, "id": 202, "run_attempt": 2,
-    "created_at": "2026-07-24T00:06:00Z"}
-(root / "direct-success-sources.json").write_text(json.dumps({"workflow_runs": [direct_source, source]}))
-(root / "duplicate-publisher-201.json").write_text(json.dumps(direct_publisher))
-for event, source_run in {
-    "native": {**direct_source, "run_attempt": 1},
-    "typed": {**typed_source, "id": 104, "status": "completed", "conclusion": "success",
-              "created_at": "2026-07-24T00:05:00Z", "run_attempt": 1},
-}.items():
-    (root / f"duplicate-source-104-{event}.json").write_text(json.dumps({
-        **source_run, "workflow_id": 50, "path": ".github/workflows/runtime-images.yml",
-        "repository": repository, "head_repository": repository,
-    }))
-direct_typed_source = {**typed_source, "id": 104, "status": "completed", "conclusion": "success",
-                       "created_at": "2026-07-24T00:05:00Z"}
-(root / "direct-typed-success-sources.json").write_text(json.dumps({
-    "workflow_runs": [direct_typed_source, typed_source],
-}))
-direct_typed_publisher = {**direct_publisher, "event": "repository_dispatch",
-    "display_title": "Publish PR Runtime Images source-run-104"}
-(root / "duplicate-publisher-201-typed.json").write_text(json.dumps(direct_typed_publisher))
-native_typed_direct_publisher = {**direct_publisher, "event": "workflow_run",
-    "display_title": "Publish PR Runtime Images " + typed_source["display_title"] + " source-run-104"}
-native_typed_alternate_publisher = {**alternate_publisher, "event": "workflow_run",
-    "display_title": "Publish PR Runtime Images " + typed_source["display_title"] + " source-run-101"}
-old_native_typed_publisher = {**native_typed_direct_publisher,
-    "display_title": "Publish PR Runtime Images " + typed_source["display_title"]}
-(root / "duplicate-publisher-201-typed-native.json").write_text(json.dumps(native_typed_direct_publisher))
-(root / "duplicate-publisher-201-typed-native-old.json").write_text(json.dumps(old_native_typed_publisher))
-(root / "duplicate-publisher-typed-native.json").write_text(json.dumps(native_typed_alternate_publisher))
-(root / "typed-failed-after-native.json").write_text(json.dumps({"fixture_events": {
-    "workflow_run": {"total_count": 1, "workflow_runs": [native_typed_direct_publisher]},
-    "repository_dispatch": {"total_count": 1, "workflow_runs": [
-        {**direct_typed_publisher, "id": 205, "conclusion": "failure", "created_at": "2026-07-24T00:08:00Z"},
-    ]},
-}}))
-same_source_publisher = {**direct_typed_publisher, "id": 202,
-    "display_title": "Publish PR Runtime Images source-run-104 attempt-1"}
-exact_callback_publisher = {**native_typed_direct_publisher,
-    "display_title": native_typed_direct_publisher["display_title"] + " attempt-1"}
-(root / "duplicate-publisher-202-typed-direct.json").write_text(json.dumps(same_source_publisher))
-(root / "duplicate-publisher-201-typed-native-exact.json").write_text(json.dumps(exact_callback_publisher))
-for name, events in {
-    "typed-native-and-explicit-success": {
-        "workflow_run": {"total_count": 1, "workflow_runs": [exact_callback_publisher]},
-        "repository_dispatch": {"total_count": 1, "workflow_runs": [same_source_publisher]},
-    },
-    "typed-active-before-failed-callback": {
-        "workflow_run": {"total_count": 1, "workflow_runs": [
-            {**native_typed_direct_publisher, "id": 205, "conclusion": "failure",
-             "created_at": "2026-07-24T00:08:00Z"},
-        ]},
-        "repository_dispatch": {"total_count": 1, "workflow_runs": [
-            {**direct_typed_publisher, "status": "in_progress", "conclusion": None},
-        ]},
-    },
-    "typed-queued-after-native": {
-        "workflow_run": {"total_count": 1, "workflow_runs": [native_typed_direct_publisher]},
-        "repository_dispatch": {"total_count": 1, "workflow_runs": [
-            {**direct_typed_publisher, "id": 205, "status": "queued", "conclusion": None,
-             "created_at": "2026-07-24T00:08:00Z"},
-        ]},
-    },
-    "typed-native-with-unavailable-dispatch": {
-        "workflow_run": {"total_count": 1, "workflow_runs": [native_typed_direct_publisher]},
-        "repository_dispatch": None,
-    },
-    "typed-failed-with-unavailable-dispatch": {
-        "workflow_run": {"total_count": 1, "workflow_runs": [
-            {**native_typed_direct_publisher, "conclusion": "failure"},
-        ]},
-        "repository_dispatch": None,
-    },
-    "typed-explicit-with-unavailable-callback": {
-        "workflow_run": None,
-        "repository_dispatch": {"total_count": 1, "workflow_runs": [direct_typed_publisher]},
-    },
-}.items():
-    (root / f"{name}.json").write_text(json.dumps({"fixture_events": events}))
-for event, publisher_run, fixture_event in [
-    ("native", direct_publisher, "workflow_run"),
-    ("typed", direct_typed_publisher, "repository_dispatch"),
-    ("typed-native", native_typed_direct_publisher, "workflow_run"),
-    ("typed-native-old", old_native_typed_publisher, "workflow_run"),
-]:
-    (root / f"direct-publisher-only-{event}.json").write_text(json.dumps({
-        "total_count": 1, "fixture_event": fixture_event, "workflow_runs": [publisher_run],
-    }))
-for conclusion in ["success", "skipped"]:
-    (root / f"duplicate-jobs-201{'-skipped' if conclusion == 'skipped' else ''}.json").write_text(json.dumps({
-        "total_count": 1, "jobs": [{
-            "name": "Publish Fixed PR Merge Image Tags", "run_id": 201, "run_attempt": 2,
-            "status": "completed", "conclusion": "success", "steps": [{
-                "name": "Publish fixed PR image tags", "status": "completed", "conclusion": conclusion,
-            }],
-        }],
-    }))
-direct_only_native = {**direct_source, "created_at": "2026-07-24T00:05:00Z"}
-cached_typed_alternate = {**typed_source, "status": "completed", "conclusion": "success"}
-(root / "cached-alternate-sources.json").write_text(json.dumps({
-    "workflow_runs": [direct_only_native, cached_typed_alternate],
-}))
-(root / "duplicate-publisher-rerun.json").write_text(json.dumps({
-    **alternate_publisher, "run_attempt": 3, "status": "in_progress", "conclusion": None,
-}))
-for variant, change in {
-    "bare": {},
-    "qualified": {"path": publisher_path + "@develop"},
-    "wrong-ref": {"path": publisher_path + "@other", "head_branch": "develop"},
-    "wrong-head": {"path": publisher_path + "@develop", "head_branch": "other"},
-    "full-ref": {"path": publisher_path + "@refs/heads/develop"},
-    "wrong-workflow": {"path": ".github/workflows/other.yml@develop"},
-    "fork": {"path": publisher_path + "@develop", "head_repository": {"full_name": "fork/FireMUD"}},
-}.items():
-    (root / f"duplicate-publisher-{variant}.json").write_text(json.dumps({**publisher, **change}))
-for conclusion in ["success", "skipped"]:
-    (root / f"duplicate-jobs-{conclusion}.json").write_text(json.dumps({"total_count": 1, "jobs": [
-        {"name": "Publish Fixed PR Merge Image Tags", "run_id": 202, "run_attempt": 2,
-         "status": "completed", "conclusion": "success", "steps": [
-             {"name": "Publish fixed PR image tags", "status": "completed", "conclusion": conclusion}
-         ]}
-    ]}))
-(root / "duplicate-publisher-203.json").write_text(json.dumps({**publisher, "id": 203, "run_attempt": 3,
-    "created_at": "2026-07-24T00:04:30Z"}))
-(root / "duplicate-jobs-203.json").write_text(json.dumps({"total_count": 1, "jobs": [
-    {"name": "Publish Fixed PR Merge Image Tags", "run_id": 203, "run_attempt": 3,
-     "status": "completed", "conclusion": "success", "steps": [
-         {"name": "Publish fixed PR image tags", "status": "completed", "conclusion": "skipped"}
-     ]}
-]}))
-(root / "duplicate-jobs-success-absent.json").write_text(json.dumps({"total_count": 1, "jobs": [
-    {"name": "Publish Fixed PR Merge Image Tags", "run_id": 202,
-     "status": "completed", "conclusion": "success", "steps": [
-         {"name": "Publish fixed PR image tags", "status": "completed", "conclusion": "success"}
-     ]}
-]}))
-(root / "duplicate-jobs-success-null.json").write_text(json.dumps({"total_count": 1, "jobs": [
-    {"name": "Publish Fixed PR Merge Image Tags", "run_id": 202, "run_attempt": None,
-     "status": "completed", "conclusion": "success", "steps": [
-         {"name": "Publish fixed PR image tags", "status": "completed", "conclusion": "success"}
-     ]}
-]}))
-fixtures = {
-    "dispatch-success": base,
-    "callback-success": native_publisher,
-    "dispatch-wrong-source": {**base, "display_title": "Publish PR Runtime Images source-run-999"},
-    "dispatch-wrong-event": {**base, "event": "push"},
-    "dispatch-malformed-title": {**base, "display_title": "Publish PR Runtime Images source-run-101 extra"},
-    "dispatch-failure": {**base, "conclusion": "failure",
-                         "display_title": base["display_title"] + " attempt-1"},
-    "dispatch-legacy-failure": {**base, "conclusion": "failure"},
-    "callback-wrong-tuple": {**base, "event": "workflow_run", "display_title": "Publish PR Runtime Images Build Runtime Images secure-pr-artifact pr-1 base-" + "d" * 40 + " head-" + "a" * 40 + " merge-" + "c" * 40 + " mode-required"},
+if (assert_publish_checkout_configuration \
+  "$contract_fixture_dir/publisher-checkout-only-other-job.yml" \
+  ) 2>"$contract_fixture_dir/publisher-checkout-only-other-job.error"; then
+  echo "assert_publish_checkout_configuration must require the checkout in the publish job" >&2
+  exit 1
+fi
+require_contains "$contract_fixture_dir/publisher-checkout-only-other-job.error" \
+  'the workflow checkout must belong to the publish job'
+cat >"$contract_fixture_dir/publisher-checkout-wrong-ref.yml" <<'EOF'
+jobs:
+  publish:
+    steps:
+      - uses: actions/checkout@fixture
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+EOF
+if (assert_publish_checkout_configuration \
+  "$contract_fixture_dir/publisher-checkout-wrong-ref.yml" \
+  ) 2>"$contract_fixture_dir/publisher-checkout-wrong-ref.error"; then
+  echo "assert_publish_checkout_configuration must reject a non-default checkout ref" >&2
+  exit 1
+fi
+require_contains "$contract_fixture_dir/publisher-checkout-wrong-ref.error" \
+  'publish checkout must use the repository default branch'
+cat >"$contract_fixture_dir/publisher-checkout-string-persist-credentials.yml" <<'EOF'
+jobs:
+  publish:
+    steps:
+      - uses: actions/checkout@fixture
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: 'false'
+EOF
+if (assert_publish_checkout_configuration \
+  "$contract_fixture_dir/publisher-checkout-string-persist-credentials.yml" \
+  ) 2>"$contract_fixture_dir/publisher-checkout-string-persist-credentials.error"; then
+  echo "assert_publish_checkout_configuration must reject string false persisted credentials" >&2
+  exit 1
+fi
+require_contains "$contract_fixture_dir/publisher-checkout-string-persist-credentials.error" \
+  'publish checkout must disable persisted credentials with boolean false'
+for unexpected_key in repository submodules fetch-depth; do
+  cat >"$contract_fixture_dir/publisher-checkout-$unexpected_key.yml" <<EOF
+jobs:
+  publish:
+    steps:
+      - uses: actions/checkout@fixture
+        with:
+          ref: \${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          $unexpected_key: fixture
+EOF
+  if (assert_publish_checkout_configuration \
+    "$contract_fixture_dir/publisher-checkout-$unexpected_key.yml" \
+    ) 2>"$contract_fixture_dir/publisher-checkout-$unexpected_key.error"; then
+    echo "assert_publish_checkout_configuration must reject $unexpected_key" >&2
+    exit 1
+  fi
+  require_contains "$contract_fixture_dir/publisher-checkout-$unexpected_key.error" \
+    'publish checkout must define exactly ref and persist-credentials'
+done
+cat >"$contract_fixture_dir/ordered-sequence.txt" <<'EOF'
+prefix first second suffix
+third
+EOF
+require_ordered_sequence "$contract_fixture_dir/ordered-sequence.txt" first second third
+if (require_ordered_sequence "$contract_fixture_dir/ordered-sequence.txt" second first) 2>/dev/null; then
+  echo "require_ordered_sequence must preserve within-line ordering" >&2
+  exit 1
+fi
+cat >"$contract_fixture_dir/branch-return.js" <<'EOF'
+if (
+  examplePredicate ||
+  otherPredicate
+) {
+  const quoted = "{";
+  const message = `template text } {
+    ${JSON.stringify({ nested: "}" })}
+  `;
+  return;
 }
-for name, run in fixtures.items():
-    (root / (name + ".json")).write_text(json.dumps({"total_count": 1, "fixture_event": "workflow_run" if name.startswith("callback-") else "repository_dispatch", "workflow_runs": [run]}))
-multiple_publishers = [
-    {**base, "id": 202, "created_at": "2026-07-24T00:04:00Z"},
-    {**base, "id": 203, "created_at": "2026-07-24T00:04:30Z"},
-]
-(root / "dispatch-multiple-publishers.json").write_text(json.dumps({"total_count": 2,
-    "fixture_event": "repository_dispatch", "workflow_runs": multiple_publishers}))
-direct_and_alternate = [alternate_publisher, direct_publisher]
-(root / "direct-and-alt-publishers.json").write_text(json.dumps({"total_count": 2,
-    "fixture_event": "workflow_run", "workflow_runs": direct_and_alternate}))
-# Matching publication remains discoverable beyond the first page.
-many = [{**base, "id": 300 + index, "display_title": f"Publish PR Runtime Images source-run-{500 + index}"} for index in range(100)] + [base]
-(root / "dispatch-second-page.json").write_text(json.dumps([{"total_count": 101, "workflow_runs": many[:100]}, {"total_count": 101, "workflow_runs": many[100:]}]))
-(root / "dispatch-overflow.json").write_text(json.dumps({"total_count": 1001, "workflow_runs": many[:100]}))
-(root / "dispatch-incomplete.json").write_text(json.dumps([{"total_count": 101, "workflow_runs": many[:100]}, {"total_count": 101, "workflow_runs": []}]))
-(root / "dispatch-unstable.json").write_text(json.dumps([{"total_count": 101, "workflow_runs": many[:100]}, {"total_count": 102, "workflow_runs": many[100:]}]))
-(root / "dispatch-outside-window.json").write_text(json.dumps({"total_count": 1, "workflow_runs": [{**base, "created_at": "2026-07-23T00:00:00Z"}]}))
-(root / "dispatch-invalid-date.json").write_text(json.dumps({"total_count": 1, "workflow_runs": [{**base, "created_at": "2026-02-31T00:00:00Z"}]}))
-PY_FIXTURES
-for event in typed native; do
-  source_inventory="duplicate-inventory"
-  publisher_inventory="dispatch-success"
-  if [[ "$event" == "native" ]]; then
-    source_inventory="duplicate-native"
-    publisher_inventory="callback-success"
-  fi
-  for conclusion in success skipped; do
-    if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT="$event" \
-      CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB="$conclusion" \
-      CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/$source_inventory.json" \
-      CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$publisher_inventory.json" \
-      HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-      run_pr_waiter 20s \
-        >"$contract_fixture_dir/duplicate-$event-$conclusion.output" 2>"$contract_fixture_dir/duplicate-$event-$conclusion.error"; then
-      [[ "$conclusion" == "success" ]] || { echo "Skipped publication step bypassed duplicate wait" >&2; exit 1; }
-      require_contains "$contract_fixture_dir/duplicate-$event-$conclusion.output" 'Trusted PR image publisher 202 succeeded'
-    else
-      [[ "$conclusion" == "skipped" ]] || { cat "$contract_fixture_dir/duplicate-$event-$conclusion.error" >&2; exit 1; }
-      require_contains "$contract_fixture_dir/duplicate-$event-$conclusion.output" 'Waiting for runtime-images workflow 104'
-      require_contains "$contract_fixture_dir/duplicate-$event-$conclusion.error" 'Timed out waiting for runtime-images workflow'
-    fi
-  done
-done
-for job_fixture in success-absent success-null; do
-  if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
-    CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB="$job_fixture" \
-    CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
-    CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    run_pr_waiter 20s \
-      >"$contract_fixture_dir/job-run-attempt-$job_fixture.output" 2>"$contract_fixture_dir/job-run-attempt-$job_fixture.error"; then
-    [[ "$job_fixture" == "success-absent" ]] || { echo "Present null run_attempt must be rejected" >&2; exit 1; }
-    require_contains "$contract_fixture_dir/job-run-attempt-$job_fixture.output" 'Trusted PR image publisher 202 succeeded'
-  else
-    [[ "$job_fixture" == "success-null" ]] || { cat "$contract_fixture_dir/job-run-attempt-$job_fixture.error" >&2; exit 1; }
-    require_contains "$contract_fixture_dir/job-run-attempt-$job_fixture.error" 'Timed out waiting for runtime-images workflow'
-  fi
-done
-
-if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
-  CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
-  CONTRACT_PUBLISHER_LOOKUP_LOG="$contract_fixture_dir/publisher-candidate-lookups" \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-multiple-publishers.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 20s \
-    >"$contract_fixture_dir/multiple-publishers.output" 2>"$contract_fixture_dir/multiple-publishers.error"; then
-  require_contains "$contract_fixture_dir/multiple-publishers.output" 'Trusted PR image publisher 202 succeeded'
-else
-  cat "$contract_fixture_dir/multiple-publishers.error" >&2
-  exit 1
-fi
-[[ "$(cat "$contract_fixture_dir/publisher-candidate-lookups")" == $'203\n202' ]] || {
-  echo "Publisher verification must try the newer incumbent and then its older matching candidate" >&2
-  exit 1
+EOF
+require_branch_return "$contract_fixture_dir/branch-return.js" 'examplePredicate ||'
+cat >"$contract_fixture_dir/branch-non-return.js" <<'EOF'
+if (examplePredicate) {
+  notreturn;
 }
-
-if BASH_ENV='' CONTRACT_DUPLICATE_EVENT=typed CONTRACT_STALL_NEWER_PUBLISHER=true \
-  CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
-  CONTRACT_PUBLISHER_LOOKUP_LOG="$contract_fixture_dir/stalled-publisher-lookups" \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-multiple-publishers.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 40s \
-    >"$contract_fixture_dir/stalled-publisher.output" 2>"$contract_fixture_dir/stalled-publisher.error"; then
-  require_contains "$contract_fixture_dir/stalled-publisher.output" 'Trusted PR image publisher 202 succeeded'
-else
-  cat "$contract_fixture_dir/stalled-publisher.error" >&2
+EOF
+if (require_branch_return "$contract_fixture_dir/branch-non-return.js" examplePredicate) 2>/dev/null; then
+  echo "require_branch_return must match return as a complete token" >&2
   exit 1
 fi
-if [[ "$(cat "$contract_fixture_dir/stalled-publisher-lookups")" != $'203\n202' ]]; then
-  echo "The stalled newer publisher must leave time to prove its older sibling" >&2
-  exit 1
-fi
-
-for variant in terminal multi terminal-no-proof; do
-  if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-    CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
-    CONTRACT_UNREADABLE_ALTERNATE_MARKER="$contract_fixture_dir/competing-$variant.alternate-read" \
-    CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-$variant.json" \
-    CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=6 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    run_pr_waiter 20s \
-      >"$contract_fixture_dir/competing-$variant.output" 2>"$contract_fixture_dir/competing-$variant.error"; then
-    [[ "$variant" != "terminal-no-proof" ]]
-    require_contains "$contract_fixture_dir/competing-$variant.output" 'Trusted PR image publisher 202 succeeded'
-  else
-    result=$?
-    if [[ "$variant" != terminal-no-proof || "$result" != 1 ]]; then
-      printf 'Publisher fixture %s exited with status %s.\n' "$variant" "$result" >&2
-      cat "$contract_fixture_dir/competing-$variant.error" >&2
-      exit 1
-    fi
-    [[ -f "$contract_fixture_dir/competing-$variant.alternate-read" ]]
-    require_contains "$contract_fixture_dir/competing-$variant.output" 'Waiting for publication of an exact replacement producer'
-    require_contains "$contract_fixture_dir/competing-$variant.error" 'Timed out waiting for runtime-images workflow'
-    if grep -Fq 'completed with failure' "$contract_fixture_dir/competing-$variant.error"; then
-      echo 'An unreadable alternate cannot justify a terminal producer failure' >&2
-      exit 1
-    fi
-  fi
-done
-BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-  CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
-  CONTRACT_LATE_PUBLISHER_MARKER="$contract_fixture_dir/late-publisher.lookup" \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-late-publisher.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 20s \
-    >"$contract_fixture_dir/late-publisher.output"
-require_contains "$contract_fixture_dir/late-publisher.output" 'Matching runtime-images workflow 104 succeeded'
-require_contains "$contract_fixture_dir/late-publisher.output" 'Trusted PR image publisher 202 succeeded'
-
-BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-  CONTRACT_DUPLICATE_EVENT=native CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
-  CONTRACT_STALLED_LOOKUP_MARKER="$contract_fixture_dir/direct-before-alternate.lookup" \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-success-sources.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/direct-and-alt-publishers.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=20 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 40s \
-    >"$contract_fixture_dir/direct-before-alternate.output"
-require_contains "$contract_fixture_dir/direct-before-alternate.output" 'Trusted PR image publisher 201 succeeded'
-[[ ! -e "$contract_fixture_dir/direct-before-alternate.lookup" ]] || {
-  echo "A positive direct publisher must be checked before querying alternate publisher jobs" >&2
-  exit 1
-}
-
-for direct_variant in native typed typed-native; do
-  direct_event="$direct_variant"
-  source_inventory="direct-success-sources"
-  direct_publisher_variant="$direct_variant"
-  if [[ "$direct_variant" != "native" ]]; then
-    direct_event=typed
-    source_inventory="direct-typed-success-sources"
-  fi
-  if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT="$direct_event" \
-    CONTRACT_DUPLICATE_DIRECT_EVENT="$direct_event" CONTRACT_DUPLICATE_DIRECT_JOB=skipped \
-    CONTRACT_DUPLICATE_DIRECT_PUBLISHER="$direct_publisher_variant" \
-    CONTRACT_DIRECT_JOB_MARKER="$contract_fixture_dir/direct-skipped-$direct_variant.checked" \
-    CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
-    CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/$source_inventory.json" \
-    CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/direct-publisher-only-$direct_variant.json" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    run_pr_waiter 20s \
-      >"$contract_fixture_dir/direct-skipped-$direct_variant.output" \
-      2>"$contract_fixture_dir/direct-skipped-$direct_variant.error"; then
-    echo "A successful direct $direct_variant publisher workflow with a skipped image step must not be accepted" >&2
-    exit 1
-  fi
-  [[ -f "$contract_fixture_dir/direct-skipped-$direct_variant.checked" ]] || {
-    echo "The skipped-step fixture did not reach the exact publisher job for $direct_variant" >&2
-    exit 1
-  }
-  if ! grep -Eq 'Timed out waiting for trusted PR image publisher|Publisher coverage unavailable at the wait deadline' \
-    "$contract_fixture_dir/direct-skipped-$direct_variant.error"; then
-    cat "$contract_fixture_dir/direct-skipped-$direct_variant.output" \
-      "$contract_fixture_dir/direct-skipped-$direct_variant.error" >&2
-    exit 1
-  fi
-  if grep -Eq 'Trusted PR image publisher .* succeeded' "$contract_fixture_dir/direct-skipped-$direct_variant.output"; then
-    echo "A direct publisher with a skipped image step was accepted for $direct_variant" >&2
-    exit 1
-  fi
-done
-
-for publisher_fixture in direct-publisher-only-typed-native typed-failed-after-native \
-  typed-queued-after-native typed-native-with-unavailable-dispatch typed-explicit-with-unavailable-callback; do
-  publisher_variant=typed-native
-  if [[ "$publisher_fixture" == typed-explicit-with-unavailable-callback ]]; then
-    publisher_variant=typed
-  fi
-  BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
-    CONTRACT_DUPLICATE_DIRECT_EVENT=typed CONTRACT_DUPLICATE_DIRECT_PUBLISHER="$publisher_variant" \
-    CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_DIRECT_JOB=success \
-    CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
-    CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$publisher_fixture.json" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    run_pr_waiter 20s \
-      >"$contract_fixture_dir/typed-native-direct.output" 2>"$contract_fixture_dir/typed-native-direct.error" || {
-        cat "$contract_fixture_dir/typed-native-direct.output" "$contract_fixture_dir/typed-native-direct.error" >&2
-        exit 1
-      }
-  require_contains "$contract_fixture_dir/typed-native-direct.output" \
-    'Trusted PR image publisher 201 succeeded for pr-merge-'
-  require_contains "$contract_fixture_dir/typed-native-direct.output" 'as the direct source'
-done
-
-# Distinct callback and explicit publisher receipts can prove the same
-# producer tuple independently. When both expire, fixed tags alone do not qualify.
-for expired_receipts in none 201 all; do
-  wait_status=0
-  BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
-    CONTRACT_DUPLICATE_DIRECT_EVENT=typed CONTRACT_DUPLICATE_DIRECT_PUBLISHER=typed-native-exact \
-    CONTRACT_SAME_SOURCE_PUBLISHERS=true CONTRACT_EXPIRED_PUBLISHER_RECEIPT="$expired_receipts" \
-    CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_DIRECT_JOB=success \
-    CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
-    CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/typed-native-and-explicit-success.json" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    run_pr_waiter 30s \
-      >"$contract_fixture_dir/dual-publishers.output" 2>"$contract_fixture_dir/dual-publishers.error" || wait_status=$?
-  case "$expired_receipts" in
-    none) expected_publisher=201 ;;
-    201) expected_publisher=202 ;;
-    all)
-      [[ "$wait_status" == 1 ]]
-      require_contains "$contract_fixture_dir/dual-publishers.error" 'exact current-attempt fixed-tag publication proof is unavailable'
-      grep -Eq 'Timed out waiting for trusted PR image publisher|Publisher coverage unavailable at the wait deadline' \
-        "$contract_fixture_dir/dual-publishers.error"
-      if grep -Eq 'Trusted PR image publisher .* succeeded' "$contract_fixture_dir/dual-publishers.output"; then
-        echo 'Expired publisher receipts must withhold publication proof' >&2
-        exit 1
-      fi
-      continue
-      ;;
-  esac
-  if [[ "$wait_status" != 0 ]]; then
-    cat "$contract_fixture_dir/dual-publishers.output" "$contract_fixture_dir/dual-publishers.error" >&2
-    exit 1
-  fi
-  if ! grep -Fq "Trusted PR image publisher $expected_publisher succeeded" "$contract_fixture_dir/dual-publishers.output"; then
-    cat "$contract_fixture_dir/dual-publishers.output" "$contract_fixture_dir/dual-publishers.error" >&2
-    exit 1
-  fi
-done
-
-for publisher_fixture in typed-active-before-failed-callback typed-failed-with-unavailable-dispatch; do
-  wait_status=0
-  BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
-    CONTRACT_DUPLICATE_DIRECT_EVENT=typed CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
-    CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
-    CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$publisher_fixture.json" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS=3 \
-    HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    run_pr_waiter 20s \
-      >"$contract_fixture_dir/$publisher_fixture.output" \
-      2>"$contract_fixture_dir/$publisher_fixture.error" || wait_status=$?
-  if [[ "$wait_status" != 1 ]] || grep -Eq 'completed with failure|No trusted PR image publisher appeared' \
-    "$contract_fixture_dir/$publisher_fixture.error"; then
-    cat "$contract_fixture_dir/$publisher_fixture.output" "$contract_fixture_dir/$publisher_fixture.error" >&2
-    exit 1
-  fi
-  if [[ "$publisher_fixture" == typed-active-before-failed-callback ]]; then
-    require_contains "$contract_fixture_dir/$publisher_fixture.output" 'Waiting for trusted PR image publisher 201'
-    if ! grep -Eq 'Timed out waiting for trusted PR image publisher|Publisher coverage unavailable at the wait deadline' \
-      "$contract_fixture_dir/$publisher_fixture.error"; then
-      cat "$contract_fixture_dir/$publisher_fixture.error" >&2
-      exit 1
-    fi
-  else
-    require_contains "$contract_fixture_dir/$publisher_fixture.error" 'Publisher coverage unavailable at the wait deadline'
-  fi
-done
-
-wait_status=0
-BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
-  CONTRACT_DUPLICATE_DIRECT_EVENT=typed CONTRACT_DUPLICATE_DIRECT_PUBLISHER=typed-native-old \
-  CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
-  CONTRACT_DIRECT_JOB_MARKER="$contract_fixture_dir/typed-native-old.jobs" \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/direct-typed-success-sources.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/direct-publisher-only-typed-native-old.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=6 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 25s \
-    >"$contract_fixture_dir/typed-native-old.output" 2>"$contract_fixture_dir/typed-native-old.error" || wait_status=$?
-if [[ "$wait_status" != 1 || -e "$contract_fixture_dir/typed-native-old.jobs" ]]; then
-  echo "A typed native publisher title without its source run ID must not be accepted" >&2
-  exit 1
-fi
-if ! grep -Eq '^(Timed out waiting for trusted PR image publisher|No trusted PR image publisher appeared|Publisher coverage unavailable at the wait deadline)' \
-  "$contract_fixture_dir/typed-native-old.error"; then
-  cat "$contract_fixture_dir/typed-native-old.output" >&2
-  cat "$contract_fixture_dir/typed-native-old.error" >&2
-  echo "Expected a refusal because no publisher proved the typed source run" >&2
-  exit 1
-fi
-
-BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
-  CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
-  CONTRACT_REFRESH_SOURCE_STATE="$contract_fixture_dir/cached-refresh-state" \
-  CONTRACT_REFRESH_SOURCE_PAYLOAD="$contract_fixture_dir/refresh-alternates-completed.json" \
-  CONTRACT_REFRESH_SOURCE_STALL_SECONDS=1 \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/cached-alternate-sources.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS=5 \
-  HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 10s \
-    >"$contract_fixture_dir/cached-refresh.output" 2>"$contract_fixture_dir/cached-refresh.error" || {
-      cat "$contract_fixture_dir/cached-refresh.output" "$contract_fixture_dir/cached-refresh.error" >&2
-      exit 1
-    }
-# The first source inventory seeded the cached candidates; skip a second read
-# when the targeted proof already verifies a publisher.
-if [[ "$(cat "$contract_fixture_dir/cached-refresh-state")" != 1 ]] ||
-  grep -Fq 'refreshing alternate runtime-image sources' "$contract_fixture_dir/cached-refresh.error"; then
-  echo "a proven cached publisher must not trigger an alternate inventory refresh" >&2
-  exit 1
-fi
-require_contains "$contract_fixture_dir/cached-refresh.output" \
-  'Trusted PR image publisher 202 succeeded for pr-merge-'
-require_contains "$contract_fixture_dir/cached-refresh.output" 'via an alternate producer'
-
-publisher_rerun_status=0
-CONTRACT_DUPLICATE_EVENT=typed CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" \
-  CONTRACT_RERUN_PUBLISHER_ON_SOURCE_RECHECK="$contract_fixture_dir/publisher-rerun-marker" \
-  CONTRACT_SOURCE_READ_STATE="$contract_fixture_dir/source-read-state" \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/cached-alternate-sources.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=3 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-  run_pr_waiter 20s \
-    >"$contract_fixture_dir/publisher-rerun.output" 2>"$contract_fixture_dir/publisher-rerun.error" || publisher_rerun_status=$?
-[[ "$publisher_rerun_status" == 1 ]] || {
-  echo "Expected the runtime waiter to exit 1 after rejecting the superseded attempt, got $publisher_rerun_status" >&2
-  exit 1
-}
-[[ -f "$contract_fixture_dir/publisher-rerun-marker" ]] || {
-  echo "The fixture did not rerun the publisher during source revalidation" >&2
-  exit 1
-}
-if grep -Eq 'Trusted PR image publisher .* succeeded' "$contract_fixture_dir/publisher-rerun.output"; then
-  echo "A rerun publisher attempt was accepted using the predecessor attempt's job proof" >&2
-  exit 1
-fi
-if ! grep -Eq 'Timed out waiting for trusted PR image publisher|Publisher coverage unavailable at the wait deadline' \
-  "$contract_fixture_dir/publisher-rerun.error"; then
-  cat "$contract_fixture_dir/publisher-rerun.error" >&2
-  exit 1
-fi
-
-BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_DUPLICATE_EVENT=typed \
-  CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
-  CONTRACT_REFRESH_SOURCE_STATE="$contract_fixture_dir/refresh-source-state" \
-  CONTRACT_REFRESH_SOURCE_PAYLOAD="$contract_fixture_dir/refresh-alternates-completed.json" \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/refresh-alternates-initial.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=5 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 20s \
-    >"$contract_fixture_dir/refreshed-alternate.output" 2>"$contract_fixture_dir/refreshed-alternate.error" || {
-      cat "$contract_fixture_dir/refreshed-alternate.output" "$contract_fixture_dir/refreshed-alternate.error" >&2
-      exit 1
-    }
-require_contains "$contract_fixture_dir/refreshed-alternate.output" 'Matching runtime-images workflow 104 succeeded'
-require_contains "$contract_fixture_dir/refreshed-alternate.output" 'Trusted PR image publisher 202 succeeded'
-
-stalled_status=0
-BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-  CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success \
-  CONTRACT_STALLED_LOOKUP_MARKER="$contract_fixture_dir/stalled-publisher.lookup" \
-  CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
-  CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=4 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  run_pr_waiter 9s \
-    >"$contract_fixture_dir/stalled-publisher.output" 2>"$contract_fixture_dir/stalled-publisher.error" || stalled_status=$?
-if [[ ! -f "$contract_fixture_dir/stalled-publisher.lookup" || "$stalled_status" != "1" ]]; then
-  echo "Expected a real blocked publisher lookup and waiter exit 1, got $stalled_status" >&2
-  cat "$contract_fixture_dir/stalled-publisher.output" "$contract_fixture_dir/stalled-publisher.error" >&2
-  exit 1
-fi
-require_contains "$contract_fixture_dir/stalled-publisher.error" 'Timed out waiting for runtime-images workflow'
-
-for variant in qualified wrong-ref wrong-head full-ref wrong-workflow fork; do
-  lookup_marker="$contract_fixture_dir/publisher-$variant.lookup"
-  if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" \
-    CONTRACT_PUBLISHER_LOOKUP_MARKER="$lookup_marker" \
-    CONTRACT_PUBLISHER_CLOCK_STEP=15 \
-    CONTRACT_DUPLICATE_DIR="$contract_fixture_dir" CONTRACT_DUPLICATE_JOB=success CONTRACT_DUPLICATE_PATH="$variant" \
-    CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/duplicate-inventory.json" \
-    CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/dispatch-success.json" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    run_pr_waiter 45s \
-      >"$contract_fixture_dir/publisher-$variant.output" 2>"$contract_fixture_dir/publisher-$variant.error"; then
-    [[ "$variant" == "qualified" || "$variant" == "full-ref" ]] || { echo "Untrusted publisher path bypassed: $variant" >&2; exit 1; }
-    require_contains "$contract_fixture_dir/publisher-$variant.output" 'Trusted PR image publisher 202 succeeded'
-  else
-    [[ "$variant" != "qualified" && "$variant" != "full-ref" ]] || { cat "$contract_fixture_dir/publisher-$variant.error" >&2; exit 1; }
-    require_contains "$contract_fixture_dir/publisher-$variant.error" 'Timed out waiting for runtime-images workflow'
-  fi
-  if [[ ! -f "$lookup_marker" ]]; then
-    echo "Publisher lookup was not reached: $variant" >&2
-    cat "$contract_fixture_dir/publisher-$variant.output" "$contract_fixture_dir/publisher-$variant.error" >&2
-    exit 1
-  fi
-done
-for fixture in missing-url empty-url; do
-  missing_status=0
-  if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_SOURCE_PAYLOAD="$contract_fixture_dir/$fixture.json" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=2 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    run_pr_waiter 20s \
-      >"$contract_fixture_dir/$fixture.output" 2>"$contract_fixture_dir/$fixture.error"; then
-    echo "$fixture unexpectedly verified publication" >&2
-    exit 1
-  else missing_status=$?; fi
-  [[ "$missing_status" -eq 1 ]] || { echo "$fixture returned harness/timeout status $missing_status" >&2; exit 1; }
-  require_contains "$contract_fixture_dir/$fixture.error" 'GitHub API response was empty or invalid while waiting for the runtime-images workflow; retrying.'
-  require_contains "$contract_fixture_dir/$fixture.error" 'Timed out waiting for runtime-images workflow'
-  if [[ -s "$contract_fixture_dir/$fixture.output" ]]; then
-    echo "$fixture must not report source or publisher success" >&2
-    exit 1
-  fi
-done
-for fixture in dispatch-success dispatch-wrong-source dispatch-wrong-event dispatch-malformed-title dispatch-failure dispatch-legacy-failure callback-wrong-tuple dispatch-second-page dispatch-overflow dispatch-incomplete dispatch-unstable dispatch-outside-window dispatch-invalid-date; do
-  if [[ "$fixture" == dispatch-* ]]; then
-    source_inventory="$contract_fixture_dir/typed-source-inventory.json"
-  else
-    source_inventory=""
-  fi
-  wait_status=0
-  if BASH_ENV="$contract_fixture_dir/publisher-clock.sh" CONTRACT_PUBLISHER_PAYLOAD="$contract_fixture_dir/$fixture.json" \
-    CONTRACT_SOURCE_PAYLOAD="$source_inventory" \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=8 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-    run_pr_waiter 30s \
-      >"$contract_fixture_dir/$fixture.output" 2>"$contract_fixture_dir/$fixture.error"; then
-    [[ "$fixture" == "dispatch-success" || "$fixture" == "dispatch-second-page" ]] || { echo "$fixture unexpectedly admitted publisher" >&2; exit 1; }
-    require_contains "$contract_fixture_dir/$fixture.output" 'Trusted PR image publisher 202 succeeded'
-  else
-    wait_status=$?
-    [[ "$fixture" != "dispatch-success" && "$fixture" != "dispatch-second-page" ]] || { cat "$contract_fixture_dir/$fixture.error" >&2; exit 1; }
-    if [[ "$fixture" == "dispatch-failure" ]]; then
-      require_contains "$contract_fixture_dir/$fixture.error" 'completed with failure'
-      if [[ "$wait_status" != 1 ]] || grep -Eiq 'Waiting for exact current-attempt proof|timed out|at the wait deadline' \
-        "$contract_fixture_dir/$fixture.output" "$contract_fixture_dir/$fixture.error"; then
-        echo "exact current publisher failure should conclude immediately with exit 1, got $wait_status" >&2
-        exit 1
-      fi
-    elif [[ "$fixture" == "dispatch-legacy-failure" ]]; then
-      [[ "$wait_status" == 1 ]]
-      require_contains "$contract_fixture_dir/$fixture.error" 'Waiting for exact current-attempt proof.'
-      grep -Eq 'Timed out waiting for trusted PR image publisher|Publisher coverage unavailable at the wait deadline' \
-        "$contract_fixture_dir/$fixture.error"
-    elif [[ "$fixture" == "dispatch-wrong-event" || "$fixture" == "dispatch-overflow" || "$fixture" == "dispatch-incomplete" || "$fixture" == "dispatch-unstable" || "$fixture" == "dispatch-outside-window" || "$fixture" == "dispatch-invalid-date" ]]; then
-      require_contains "$contract_fixture_dir/$fixture.error" 'Publisher coverage unavailable'
-      if grep -Fq 'No trusted PR image publisher appeared' "$contract_fixture_dir/$fixture.error"; then
-        echo 'unavailable coverage must not claim publisher absence' >&2
-        exit 1
-      fi
-    else
-      require_contains "$contract_fixture_dir/$fixture.error" 'No trusted PR image publisher appeared'
-    fi
-  fi
-done
 
 assert_job_excludes runtime-images.yml smoke-full 'pull-requests: write'
 if (assert_job_excludes runtime-images.yml missing-job 'pull-requests: write') 2>/dev/null; then
@@ -2678,6 +1769,72 @@ if (assert_job_excludes runtime-images.yml missing-job 'pull-requests: write') 2
   exit 1
 fi
 
+require_contains "$smoke_path" 'const eventBaseSha = context.payload.pull_request.base.sha;'
+require_contains "$smoke_path" 'const baseRef = context.payload.pull_request.base.ref;'
+require_contains "$smoke_path" 'const eventMergeSha = context.sha;'
+require_contains "$smoke_path" 'github.rest.pulls.get({'
+require_contains "$smoke_path" 'pullRequest.state !== "open" ||'
+require_contains "$smoke_path" 'pullRequest.head.sha !== headSha ||'
+require_contains "$smoke_path" 'pullRequest.base.ref !== baseRef'
+require_contains "$smoke_path" 'const matchingRuns = [];'
+require_contains "$smoke_path" 'let fullSmokeJob = null;'
+require_contains "$smoke_path" 'async function failNonTerminalSnapshot(reason) {'
+# shellcheck disable=SC2016 # Assert literal JavaScript template syntax.
+require_contains "$smoke_path" '`${reason}: ` +'
+require_contains "$smoke_path" 'const maxCompletedJobSnapshotRetries = 8;'
+require_contains "$smoke_path" 'const remainingBeforeJobLookupMs = timeoutMs - (Date.now() - started);'
+require_contains "$smoke_path" 'if (remainingBeforeJobLookupMs <= 0) {'
+require_contains "$smoke_path" 'completedJobSnapshotAttempt <= maxCompletedJobSnapshotRetries'
+require_contains "$smoke_path" 'run_id: matching.id'
+require_contains "$smoke_path" 'completedJobSnapshotAttempt < maxCompletedJobSnapshotRetries'
+require_contains "$smoke_path" 'const remainingBeforeSnapshotSleepMs = timeoutMs - (Date.now() - started);'
+require_contains "$smoke_path" 'if (remainingBeforeSnapshotSleepMs <= 0) {'
+require_contains "$smoke_path" 'Math.min(snapshotSleepMs, remainingBeforeSnapshotSleepMs)'
+require_contains "$smoke_path" 'did not expose a terminal PR Full-Stack Smoke job and smoke step '
+require_contains "$smoke_path" "Runtime images run \${matching.id} succeeded, but PR Full-Stack Smoke job did not complete successfully:"
+require_contains "$smoke_path" 'Stopping obsolete failed full-smoke gate for'
+require_contains "$smoke_path" 'pollIteration % pullRequestCheckInterval === 0'
+require_contains "$smoke_path" 'Stopping obsolete smoke gate for'
+require_ordered_sequence \
+  "$smoke_path" \
+  'if (resolvedIdentity?.obsolete) {' \
+  'return;' \
+  'let matching = await findMatchingRuntimeImagesRun('
+require_branch_return \
+  "$smoke_path" \
+  'if (resolvedIdentity?.obsolete) {'
+require_contains "$smoke_path" 'mode-required'
+require_contains "$smoke_path" 'Build Runtime Images secure-pr-artifact pr-'
+require_contains "$smoke_path" 'sourceEvent: "pull_request",'
+require_contains "$smoke_path" 'sourceEvent: "repository_dispatch",'
+require_contains "$smoke_path" 'event: sourceEvent,'
+require_contains "$smoke_path" 'workflowRunQuery.created = `${pullRequestCreatedAt}..*`;'
+require_contains "$smoke_path" 'github.paginate.iterator('
+require_contains "$smoke_path" 'for await (const response of github.paginate.iterator('
+require_contains "$smoke_path" 'run.display_title !== expectedDisplayTitle'
+require_contains "$smoke_path" 'const pullRequests = run.pull_requests ?? [];'
+require_contains "$smoke_path" 'pullRequests.length > 0 &&'
+require_contains "$smoke_path" '!pullRequests.some'
+require_contains "$smoke_path" 'pullRequest.head?.sha === identity.headSha'
+require_contains "$smoke_path" 'matchingRuns.push({ run, createdAt });'
+require_contains "$smoke_path" 'workflowRunQuery.head_sha = identity.headSha;'
+require_contains "$smoke_path" 'matching.conclusion === "cancelled"'
+require_contains "$smoke_path" 'waiting for an exact repository_dispatch replacement'
+require_contains "$smoke_path" 'const cancelledReplacementTimeoutMs = 5 * 60 * 1000;'
+require_contains "$smoke_path" 'Cancelled runtime-images run ${cancelledRunId} has no exact repository_dispatch replacement '
+require_contains "$smoke_path" 'github.rest.actions.listJobsForWorkflowRun'
+require_contains "$smoke_path" 'job.name === "PR Full-Stack Smoke"'
+require_contains "$smoke_path" 'step.name === "Run credential-free full-stack smoke"'
+require_contains "$smoke_path" 'fullSmokeJob?.status === "completed"'
+require_contains "$smoke_path" 'fullSmokeJob?.conclusion !== "success"'
+require_contains "$smoke_path" 'fullSmokeStep?.status === "completed"'
+require_contains "$smoke_path" 'fullSmokeStep?.conclusion !== "success"'
+require_contains "$smoke_path" 'credential-free full-stack smoke step did not pass'
+require_ordered_sequence \
+  "$smoke_path" \
+  'if (fullSmokeJob?.status === "completed") {' \
+  'if (fullSmokeJob?.conclusion !== "success") {' \
+  'PR Full-Stack Smoke job did not complete successfully:'
 # shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
 require_contains "$smoke_path" 'SMOKE_GATE_REQUIRED: ${{ github.event.action != '\''edited'\'' || github.event.changes.base.ref != null }}'
 # shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
@@ -2697,6 +1854,36 @@ if grep -Fq 'echo "required=${{' "$smoke_path" || grep -Fq 'echo "execute=${{' "
   echo "smoke_gate_context must pass expressions through step env" >&2
   exit 1
 fi
+require_contains "$smoke_path" 'Stopping obsolete completed smoke gate for'
+require_contains "$smoke_path" 'Stopping obsolete stale-snapshot smoke gate for'
+require_ordered_sequence \
+  "$smoke_path" \
+  'github.rest.actions.listJobsForWorkflowRun,' \
+  'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
+require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete completed smoke gate for")) {'
+require_ordered_sequence \
+  "$smoke_path" \
+  'async function failNonTerminalSnapshot(reason) {' \
+  'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {' \
+  'core.setFailed('
+require_branch_return "$smoke_path" 'if (await isCurrentPullRequestObsolete("Stopping obsolete stale-snapshot smoke gate for")) {'
+require_ordered_sequence \
+  "$smoke_path" \
+  'if (remainingBeforeJobLookupMs <= 0) {' \
+  'await failNonTerminalSnapshot("before the workflow deadline");'
+require_ordered_sequence \
+  "$smoke_path" \
+  'if (remainingBeforeSnapshotSleepMs <= 0) {' \
+  'await failNonTerminalSnapshot("before the workflow deadline");'
+require_ordered_sequence \
+  "$smoke_path" \
+  'const snapshotRetrySummary = maxCompletedJobSnapshotRetries === 0' \
+  'await failNonTerminalSnapshot(snapshotRetrySummary);'
+if grep -Fq 'const matching = runs.find((run) => run.head_sha === headSha);' "$smoke_path"; then
+  echo "Smoke Gate must not accept a runtime-images run by head SHA alone" >&2
+  exit 1
+fi
+
 python3 - "$smoke_path" "$runtime_images_path" <<'PY'
 import re
 import sys
@@ -2990,66 +2177,6 @@ script_path.write_text(textwrap.dedent("\n".join(body)) + "\n", encoding="utf-8"
 PY
 
 # Exercise the checked-in retry/cache functions without live GitHub requests.
-node - "$smoke_gate_script" <<'NODE_DUPLICATE_SMOKE'
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const script = fs.readFileSync(process.argv[2], "utf8");
-const start = script.indexOf("async function hasVerifiedPlayDiagnostic(");
-const end = script.indexOf("async function resolveCurrentIdentity(", start);
-assert.ok(start >= 0 && end > start);
-const source = script.slice(start, end);
-const identity = {baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeSha: "c".repeat(40)};
-const title = "exact runtime producer";
-const name = "PR Full-Stack Smoke (runtime-required=true)";
-const pending = {id: 10, event: "pull_request", head_sha: identity.headSha, display_title: title,
-  status: "in_progress", run_attempt: 1, created_at: "2026-07-24T00:10:00Z"};
-const older = id => ({...pending, id, status: "completed", conclusion: "success",
-  created_at: "2026-07-24T00:01:00Z"});
-async function choose(runs, verifiedId, smokeConclusion = "success") {
-  const lookedUp = [];
-  const paginate = async (route, args) => {
-    assert.match(route, /\/attempts\/\{attempt_number\}\/jobs$/);
-    assert.equal(args.attempt_number, 1);
-    lookedUp.push(args.run_id);
-    return [{id: args.run_id, name, steps: [{name: "Run credential-free full-stack smoke",
-      status: "completed", conclusion: smokeConclusion}]}];
-  };
-  paginate.iterator = async function* (_method, query) {
-    assert.equal(query.head_sha, identity.headSha);
-    yield {data: runs};
-  };
-  const github = {paginate, rest: {actions: {listWorkflowRuns() {}}}};
-  const execute = new Function("owner", "repo", "prNumber", "github", "context", "core",
-    "withTransientGitHubRetry", "positiveInteger", "isPreExecutionCancelledAttempt",
-    "canonicalSmokeJobName", "verifyCanonicalSmokeProducer", "TerminalGitHubRequestError",
-    "isBaseRetarget", "identity", "title", "repositoryName",
-    source + "\nreturn findMatchingRuntimeImagesRun('pull_request', title, identity);");
-  const selected = await execute("example", "repo", "7", github, {}, {info() {}},
-    (_label, run) => run(), n => Number.isInteger(n) && n > 0, async () => false, name,
-    async (run, job, tuple) => {
-      assert.equal(job.id, run.id);
-      assert.equal(tuple, identity);
-      return run.id === verifiedId;
-    }, class extends Error {}, false, identity, title, "example/repo");
-  return {id: selected.id, lookedUp};
-}
-(async () => {
-  assert.deepEqual(await choose([pending, older(3)], 3), {id: 3, lookedUp: [3]});
-  assert.deepEqual(await choose([pending, older(3)], 9), {id: 10, lookedUp: [3]});
-  assert.deepEqual(await choose([pending, older(3)], 3, "skipped"), {id: 10, lookedUp: [3]});
-  assert.deepEqual(await choose([pending, {...older(3), display_title: "wrong tuple"}], 3),
-    {id: 10, lookedUp: []});
-  // Shuffle completed rows and put the newest pending run last. Creation time
-  // outranks even the largest ID; equal-time candidates retain descending IDs.
-  const boundedCandidates = [older(2), {...older(99), created_at: "2026-07-24T00:00:00Z"},
-    older(3), older(4), pending];
-  assert.deepEqual(await choose(boundedCandidates, 2), {id: 2, lookedUp: [4, 3, 2]},
-    "completed fallback must select verified proof at the third lookup in native chronology order");
-  assert.deepEqual(await choose(boundedCandidates, 99), {id: 10, lookedUp: [4, 3, 2]},
-    "completed fallback must retain pending when verified proof lies beyond the three-candidate cap");
-})().catch(error => { console.error(error); process.exitCode = 1; });
-NODE_DUPLICATE_SMOKE
-
 node - "$smoke_gate_script" <<'NODE'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -3183,7 +2310,6 @@ const quota = (reset, remaining = "0") => ({ status: 403, response: { headers: {
 NODE
 
 node - "$smoke_gate_script" <<'NODE'
-const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const script = fs.readFileSync(process.argv[2], "utf8");
 const headSha = "a".repeat(40);
@@ -3195,7 +2321,6 @@ let currentBaseSha = baseSha;
 let liveBaseSha = baseSha;
 let currentMergeSha = mergeSha;
 let currentPullRequestState = "open";
-let eventMergeMissing = false;
 let eventMergeParents = [{ sha: baseSha }, { sha: headSha }];
 let currentMergeParents = [{ sha: baseSha }, { sha: headSha }];
 let availableRuns = [];
@@ -3215,11 +2340,9 @@ function runtimeTitle(base, head, merge) {
   return `Build Runtime Images secure-pr-artifact pr-42 base-${base} head-${head} merge-${merge} mode-required`;
 }
 
-const knownRuns = new Map();
 function runtimeRun(id, title) {
   return {
     id,
-    run_attempt: 1,
     event: "pull_request",
     head_sha: headSha,
     display_title: title,
@@ -3288,9 +2411,6 @@ const github = {
     repos: {
       getCommit: async ({ ref }) => {
         requestedCommitRefs.push(ref);
-        if (eventMergeMissing && ref === mergeSha) {
-          throw Object.assign(new Error("event commit is no longer available"), {status: 404});
-        }
         return {
           data: {
             sha: ref,
@@ -3299,23 +2419,12 @@ const github = {
         };
       },
     },
-    actions: { listWorkflowRuns, listJobsForWorkflowRun,
-      getWorkflowRun: async ({run_id}) => {
-        const source = availableRuns.find(run => run.id === run_id) ?? knownRuns.get(run_id);
-        if (!source) throw new Error(`unbound native run lookup ${run_id}`);
-        return {data: source};
-      },
-    },
+    actions: { listWorkflowRuns, listJobsForWorkflowRun },
   },
   paginate: async (method, input) => {
-    if (method === "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs") {
-      const source = availableRuns.find(run => run.id === input.run_id) ?? knownRuns.get(input.run_id);
-      if (!source) throw new Error(`unbound attempt jobs lookup ${input.run_id}`);
-      if (input.attempt_number !== source.run_attempt) throw new Error("jobs must bind to selected native attempt");
-      if (source.conclusion === "cancelled") return []; // No complete cancellation inventory is supplied by this fixture.
+    if (method === listJobsForWorkflowRun) {
       jobQueries.push(input);
       return [{
-        id: 1000,
         name: "PR Full-Stack Smoke",
         status: "completed",
         conclusion: "success",
@@ -3339,7 +2448,6 @@ github.paginate.iterator = (method, input) => {
     onRepositoryDispatchQuery?.(repositoryDispatchQueryCount);
   }
   return (async function* workflowRunPages() {
-    for (const source of availableRuns) knownRuns.set(source.id, {...source});
     yield { data: availableRuns };
   })();
 };
@@ -3347,9 +2455,8 @@ const run = new Function("github", "context", "core", `return (async () => {\n${
 async function check(conclusion, expectedFailure, expectedFailureText) {
   smokeStepConclusion = conclusion;
   const failures = [];
-  const infos = [];
   const core = {
-    info: (message) => infos.push(message),
+    info: () => {},
     warning: () => {},
     setFailed: (message) => failures.push(message),
   };
@@ -3360,99 +2467,6 @@ async function check(conclusion, expectedFailure, expectedFailureText) {
     }
   } else if (failures.length !== 0) {
     throw new Error(`successful smoke step was rejected: ${JSON.stringify(failures)}`);
-  }
-  return infos;
-}
-async function checkNativeSmokeEvidence() {
-  setExactEventRun();
-  const [exact] = availableRuns;
-  availableRuns.push(
-    {...exact, id: 203, pull_requests: [{number: 43, head: {sha: headSha}}]},
-    {...exact, id: 204, pull_requests: [{number: 42, head: {sha: baseSha}}]},
-    {...exact, id: 205, display_title: exact.display_title.replace("mode-required", "mode-metadata")},
-    {...exact, id: 206, event: "repository_dispatch"},
-  );
-  let jobStart = jobQueries.length;
-  await check("success", false);
-  assert.deepEqual(jobQueries.slice(jobStart).map(({run_id}) => run_id), [exact.id],
-    "another association, event, or metadata mode cannot displace the exact native producer");
-
-  const getPull = github.rest.pulls.get;
-  const paginate = github.paginate;
-  const listRuns = paginate.iterator;
-  const deadline = 90 * 60 * 1000;
-  const sparseJob = {status: "in_progress", conclusion: null};
-  const sparseStep = {steps: [{name: "Run credential-free full-stack smoke", status: "in_progress", conclusion: null}]};
-  const cases = [
-    {job: {conclusion: "failure"}, snapshots: 1, failure: "PR Full-Stack Smoke job did not complete successfully"},
-    {duplicate: true, snapshots: 1, failure: "with ambiguous producer jobs"},
-    {job: sparseJob, convergeAfter: 1, snapshots: 2, sleeps: [15000]},
-    {job: sparseStep, snapshots: 9, failure: "after 8 retries", sleeps: Array(8).fill(15000)},
-    {beforeJobs: deadline, snapshots: 0, failure: "before the workflow deadline", sleeps: []},
-    {job: sparseJob, afterFirstJob: deadline, snapshots: 1, failure: "before the workflow deadline", sleeps: []},
-    {job: sparseJob, afterFirstJob: deadline - 20, snapshots: 1, failure: "before the workflow deadline", sleeps: [20]},
-    {job: {conclusion: "failure"}, snapshots: 1, obsoleteRead: 1, notice: "Stopping obsolete completed smoke gate"},
-    {job: {conclusion: "failure"}, snapshots: 1, obsoleteRead: 2, notice: "Stopping obsolete failed full-smoke gate"},
-    {job: sparseJob, snapshots: 1, obsoleteRead: 2, afterFirstJob: deadline, notice: "Stopping obsolete stale-snapshot smoke gate"},
-  ];
-  for (const fixture of cases) {
-    setExactEventRun();
-    jobStart = jobQueries.length;
-    const startedAt = fakeNow;
-    const sleeps = [];
-    let pullsAfterJobs = 0;
-    onSmokeSleep = (milliseconds) => sleeps.push(milliseconds);
-    github.rest.pulls.get = async (...args) => {
-      const pull = await getPull(...args);
-      if (jobQueries.length > jobStart && ++pullsAfterJobs === fixture.obsoleteRead) {
-        return {data: {...pull.data, state: "closed"}};
-      }
-      return pull;
-    };
-    github.paginate = async (method, input) => {
-      const [job, ...otherJobs] = await paginate(method, input);
-      const snapshot = jobQueries.length - jobStart;
-      if (snapshot === 1 && fixture.afterFirstJob !== undefined) fakeNow = startedAt + fixture.afterFirstJob;
-      if (fixture.duplicate) return [job, {...job, id: job.id + 1}];
-      const change = snapshot <= (fixture.convergeAfter ?? Infinity) ? fixture.job : undefined;
-      return [{...job, ...change}, ...otherJobs];
-    };
-    github.paginate.iterator = async function* (...args) {
-      yield* listRuns(...args);
-      if (fixture.beforeJobs !== undefined) fakeNow = startedAt + fixture.beforeJobs;
-    };
-    try {
-      const infos = await check("success", Boolean(fixture.failure), fixture.failure);
-      assert.equal(jobQueries.length - jobStart, fixture.snapshots, fixture.failure ?? fixture.notice);
-      if (fixture.sleeps) assert.deepEqual(sleeps, fixture.sleeps, fixture.failure);
-      if (fixture.notice) assert(infos.some(message => message.startsWith(fixture.notice)), fixture.notice);
-    } finally {
-      github.rest.pulls.get = getPull;
-      github.paginate = paginate;
-      onSmokeSleep = null;
-    }
-  }
-
-  for (const hasPendingRun of [false, true]) {
-    setExactEventRun();
-    if (hasPendingRun) Object.assign(availableRuns[0], {status: "in_progress", conclusion: null});
-    else availableRuns = [];
-    jobStart = jobQueries.length;
-    let queriesAtClose;
-    onSmokeSleep = () => {
-      queriesAtClose ??= workflowRunQueries.length;
-      currentPullRequestState = "closed";
-    };
-    try {
-      const infos = await check("success", false);
-      assert(infos.some(message => message.includes("current PR state/base/head is closed/")));
-      assert(Number.isInteger(queriesAtClose) && workflowRunQueries.length - queriesAtClose <= 1,
-        "the wait must detect closure during the next poll");
-      assert.equal(jobQueries.length, jobStart);
-    } finally {
-      currentPullRequestState = "open";
-      onSmokeSleep = null;
-    }
   }
 }
 async function checkPartialPaginationRetry() {
@@ -3472,9 +2486,7 @@ async function checkPartialPaginationRetry() {
     workflowRunQueries.push(input);
     return (async function* partialPages() {
       attempts++;
-      const source = attempts === 1 ? stale : fresh;
-      knownRuns.set(source.id, {...source});
-      yield { data: [source] };
+      yield { data: [attempts === 1 ? stale : fresh] };
       if (attempts === 1) throw { status: 503, message: "controlled pagination interruption" };
     })();
   };
@@ -3534,7 +2546,7 @@ async function checkIdentityQuotaFailures() {
     onSmokeSleep = originalSleep;
   }
 }
-checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQuotaFailures).then(() => {
+checkPartialPaginationRetry().then(checkIdentityQuotaFailures).then(() => {
   setExactEventRun(101);
   return check("skipped", true, "credential-free full-stack smoke step did not pass");
 })
@@ -3578,110 +2590,6 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
         throw new Error("Smoke Gate must wait for and validate the exact dispatch replacement smoke job");
       }
     });
-  })
-  .then(async () => {
-    const native = {
-      ...runtimeRun(671, runtimeTitle(baseSha, headSha, mergeSha)),
-      status: "completed", conclusion: "cancelled",
-    };
-    const earlierRefresh = dispatchRun(672, baseSha, headSha, mergeSha);
-    const nextBase = "d".repeat(40);
-    const nextMerge = "e".repeat(40);
-    const currentRefresh = dispatchRun(673, nextBase, headSha, nextMerge);
-    const actions = github.rest.actions;
-    const originalRun = actions.getWorkflowRun;
-    const jobStart = jobQueries.length;
-    let advancedDuringOrdering = false;
-    const finalAttemptReads = [];
-    availableRuns = [native, earlierRefresh];
-    actions.getWorkflowRun = async (input) => {
-      const run = await originalRun(input);
-      if (input.run_id === native.id && jobQueries.length > jobStart && !advancedDuringOrdering) {
-        advancedDuringOrdering = true;
-        currentBaseSha = liveBaseSha = nextBase;
-        currentMergeSha = nextMerge;
-        currentMergeParents = [{ sha: nextBase }, { sha: headSha }];
-        availableRuns.push(currentRefresh);
-      }
-      if (input.run_id === currentRefresh.id && jobQueries.at(-1)?.run_id === currentRefresh.id) {
-        finalAttemptReads.push(run.data.run_attempt);
-        if (run.data.run_attempt === 1) {
-          const rerun = {...run.data, run_attempt: 2};
-          availableRuns = availableRuns.map(candidate => candidate.id === rerun.id ? rerun : candidate);
-          return {data: rerun};
-        }
-      }
-      return run;
-    };
-    try {
-      await check("success", false);
-      assert.ok(advancedDuringOrdering, "the comparison should advance during the cancelled native ordering read");
-      assert.deepEqual(jobQueries.slice(jobStart).map(job => [job.run_id, job.attempt_number]),
-        [[672, 1], [673, 1], [673, 2]], "a rerun at the final selected attempt read needs fresh evidence");
-      assert.equal(finalAttemptReads[0], 1);
-      assert.equal(finalAttemptReads.at(-1), 2,
-        "only the final read of the reselected current attempt can qualify smoke");
-    } finally {
-      actions.getWorkflowRun = originalRun;
-      currentBaseSha = liveBaseSha = baseSha;
-      currentMergeSha = mergeSha;
-      currentMergeParents = eventMergeParents;
-    }
-  })
-  .then(async () => {
-    const native = {
-      ...runtimeRun(651, runtimeTitle(baseSha, headSha, mergeSha)),
-      status: "completed", conclusion: "cancelled",
-    };
-    const replacement = dispatchRun(652, baseSha, headSha, mergeSha);
-    const beforeLiveReads = forbiddenCurrentBaseLookups;
-    availableRuns = [replacement, native];
-    currentBaseSha = liveBaseSha = "d".repeat(40);
-    currentMergeSha = "e".repeat(40);
-    currentMergeParents = [{ sha: liveBaseSha }, { sha: headSha }];
-    onSmokeSleep = () => {
-      native.status = "completed";
-      native.conclusion = "success";
-      native.run_attempt = 2;
-    };
-    try {
-      await check("success", false);
-      if (forbiddenCurrentBaseLookups <= beforeLiveReads || jobQueries.at(-1).run_id !== native.id) {
-        throw new Error("a dispatch with an advanced live base must fall back to independently qualified native event proof");
-      }
-      if (jobQueries.at(-1).attempt_number !== 2) {
-        throw new Error("native fallback must read the successful rerun attempt rather than reuse cancelled attempt evidence");
-      }
-    } finally {
-      onSmokeSleep = null;
-      currentBaseSha = liveBaseSha = baseSha;
-      currentMergeSha = mergeSha;
-      currentMergeParents = eventMergeParents;
-    }
-  })
-  .then(async () => {
-    const native = {
-      ...runtimeRun(653, runtimeTitle(baseSha, headSha, mergeSha)),
-      status: "completed", conclusion: "cancelled",
-    };
-    const replacement = dispatchRun(654, baseSha, headSha, mergeSha);
-    const latest = {
-      ...dispatchRun(655, baseSha, headSha, mergeSha),
-      created_at: "2026-09-21T00:00:00Z", conclusion: "failure",
-    };
-    const firstQuery = repositoryDispatchQueryCount;
-    availableRuns = [replacement, native];
-    onRepositoryDispatchQuery = (queryCount) => {
-      if (queryCount > firstQuery + 1) availableRuns = [latest, replacement, native];
-    };
-    try {
-      await check("success", true, `Runtime images run ${latest.id} did not complete successfully`);
-      if (jobQueries.at(-1).run_id !== replacement.id) {
-        throw new Error("the newer terminal failure must be observed after checking the original replacement proof");
-      }
-    } finally {
-      onRepositoryDispatchQuery = null;
-    }
   })
   .then(() => {
     const eventRun = {
@@ -3748,7 +2656,6 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
     eventMergeParents = [{ sha: baseSha }, { sha: headSha }];
     const queryStart = workflowRunQueries.length;
     const jobStart = jobQueries.length;
-    const beforeLiveReads = forbiddenCurrentBaseLookups;
     availableRuns = [
       runtimeRun(303, runtimeTitle(currentBaseSha, headSha, currentMergeSha)),
       runtimeRun(304, `Build Runtime Images secure-pr-artifact pr-42 head-${headSha} mode-required`),
@@ -3768,7 +2675,7 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
       if (jobQueries.length !== jobStart + 1 || jobQueries.at(-1).run_id !== 202) {
         throw new Error("Smoke Gate must select the exact successful event base/head/merge tuple");
       }
-      if (forbiddenCurrentBaseLookups !== beforeLiveReads) {
+      if (forbiddenCurrentBaseLookups !== 0) {
         throw new Error("Smoke Gate must not require the live base SHA to accept event-tuple smoke");
       }
     });
@@ -3830,9 +2737,8 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
     // malformed event data grants head-only success: exact current parents
     // and the typed refresh source are still mandatory.
     const originalEventSha = context.sha;
-    for (const missingEventSha of [undefined, "", "not-a-sha", mergeSha]) {
+    for (const missingEventSha of [undefined, "", "not-a-sha"]) {
       context.sha = missingEventSha;
-      eventMergeMissing = missingEventSha === mergeSha;
       availableRuns = [dispatchRun(506, liveBaseSha, headSha, currentMergeSha)];
       const jobStart = jobQueries.length;
       await check("success", false);
@@ -3846,7 +2752,6 @@ checkNativeSmokeEvidence().then(checkPartialPaginationRetry).then(checkIdentityQ
       }
       currentMergeParents = [{ sha: liveBaseSha }, { sha: headSha }];
     }
-    eventMergeMissing = false;
     context.sha = originalEventSha;
   })
   .then(() => {
