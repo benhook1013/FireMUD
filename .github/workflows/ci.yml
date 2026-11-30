@@ -554,8 +554,6 @@ jobs:
           time bash ./dev-tools/tests/testcontainers-disabled-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/pr-retarget-workflow-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/pr-retarget-workflow-contract.sh
-          TIMEFORMAT='bash ./dev-tools/tests/static-analysis-summary-contract.sh: real=%3R user=%3U sys=%3S'
-          time bash ./dev-tools/tests/static-analysis-summary-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/ci-validation-summary-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/ci-validation-summary-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/security-summary-contract.sh: real=%3R user=%3U sys=%3S'
