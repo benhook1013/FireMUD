@@ -151,7 +151,7 @@ classify_failure_body() {
       sub(/[[:space:]]+$/, "", s)
       return s
     }
-    function is_disabled_processor_pom_429(   processor_module, version, pom_url) {
+    function is_disabled_processor_pom_429(   processor_module, coordinate, parts, pom_url) {
       if (invalid || jar_download_step || jar_downloads || cache_summary > 1 ||
           wrapped_resolution_causes != 1 || !wrapped_cache_cause || cache_cause != 1 ||
           resolver_roots != 1 || resolved_configuration != expected_wrapped_configuration ||
@@ -164,13 +164,19 @@ classify_failure_body() {
           cause_lines[3] !~ /^> Could not resolve org\.projectlombok:lombok:[0-9]+(\.[0-9]+)+\.$/ ||
           cause_lines[4] != "Required by:" || cause_lines[5] != "project " quote processor_module quote ||
           cause_lines[6] != "> Repository MavenRepo is disabled due to earlier error below:" ||
-          cause_lines[7] !~ /^> Could not resolve org\.springframework\.boot:spring-boot-starter-validation:[0-9]+(\.[0-9]+)+\.$/) {
+          cause_lines[7] !~ /^> Could not resolve [[:alnum:]_.-]+:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*\.$/) {
         return 0
       }
-      version = cause_lines[7]
-      sub(/^.*:/, "", version)
-      sub(/\.$/, "", version)
-      pom_url = "https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-starter-validation/" version "/spring-boot-starter-validation-" version ".pom"
+      # Any earlier POM (a starter or the Spring Boot BOM) may be the one
+      # throttled; the exact URL derived from it must carry the 429.
+      coordinate = cause_lines[7]
+      sub(/^> Could not resolve /, "", coordinate)
+      sub(/\.$/, "", coordinate)
+      if (split(coordinate, parts, ":") != 3) {
+        return 0
+      }
+      gsub(/\./, "/", parts[1])
+      pom_url = "https://repo.maven.apache.org/maven2/" parts[1] "/" parts[2] "/" parts[3] "/" parts[2] "-" parts[3] ".pom"
       return cause_lines[8] == "> Could not get resource " quote pom_url quote "." &&
         cause_lines[9] == "> Could not GET " quote pom_url quote "." &&
         cause_lines[10] == "> Received status code 429 from server: Too Many Requests" &&

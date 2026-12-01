@@ -683,13 +683,23 @@ done
 assert_rate_limit_delay
 assert_output_contains "with cached dependency metadata"
 
+# CI also throttles the Spring Boot BOM POM behind the same disabled repository.
+new_case annotation-processor-disabled-repository-429-bom
+write_disabled_processor_pom_429_cause
+sed -i 's/spring-boot-starter-validation/spring-boot-dependencies/g' "$CASE_DIR/cause.log"
+# shellcheck disable=SC2016
+write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
+run_case common-saga 0
+assert_call_count 2
+assert_output_contains "with cached dependency metadata"
+
 for mutation in wrong-resolver wrong-project other-coordinate wrong-origin wrong-pom incomplete-chain auth wrong-summary mixed-cause task-started; do
   new_case "annotation-processor-disabled-repository-429-$mutation"
   write_disabled_processor_pom_429_cause
   case "$mutation" in
     wrong-resolver) sed -i 's/:common-platform-core:annotationProcessor/:common-saga:annotationProcessor/' "$CASE_DIR/cause.log" ;;
     wrong-project) sed -i "/project '/s/:common-platform-core/:common-saga/" "$CASE_DIR/cause.log" ;;
-    other-coordinate) sed -i 's/spring-boot-starter-validation/spring-boot-starter-web/g' "$CASE_DIR/cause.log" ;;
+    other-coordinate) sed -i '/^ *> Could not resolve org.springframework/s/spring-boot-starter-validation/spring-boot-starter-web/' "$CASE_DIR/cause.log" ;;
     wrong-origin) sed -i 's/repo.maven.apache.org/repository.invalid/g' "$CASE_DIR/cause.log" ;;
     wrong-pom) sed -i '/Could not GET/s/-4\.2\.0\.pom/-4.2.1.pom/' "$CASE_DIR/cause.log" ;;
     incomplete-chain) sed -i '/Could not GET/d' "$CASE_DIR/cause.log" ;;
