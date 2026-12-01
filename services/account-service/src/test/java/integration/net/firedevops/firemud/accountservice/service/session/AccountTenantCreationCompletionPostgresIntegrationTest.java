@@ -639,7 +639,8 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
   }
 
   @Test
-  void firstRecoveryAfterStoredDeadlineFinalizesPositiveAndQuarantinesOtherReads() {
+  void firstRecoveryAfterStoredDeadlineFinalizesPositiveAndQuarantinesOtherReads()
+      throws Exception {
     var outcomes =
         List.of("positive", "negative", "indeterminate", "malformed", "unavailable", "late");
     var fixtures = outcomes.stream().map(ignored -> capacityPersistenceFixture()).toList();
@@ -697,6 +698,10 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             }
           };
       var calls = new java.util.concurrent.atomic.AtomicInteger();
+      var ownerObservation =
+          new java.util.concurrent.atomic.AtomicReference<
+              net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
+                  .Observation>();
       var recovery =
           new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
               f.owner,
@@ -721,6 +726,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                                 : net.firedevops.firemud.accountservice.service
                                     .AccountTenantCapacityRecoveryWorker.Disposition.COMMITTED;
                 var observation = capacityObservation(request, reservation, disposition);
+                ownerObservation.set(observation);
                 if (!outcome.equals("malformed")) return observation;
                 return new net.firedevops.firemud.accountservice.service
                     .AccountTenantCapacityRecoveryWorker.Observation(
@@ -771,14 +777,47 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
         assertThat(retained.get("admission_attempt_id", UUID.class))
             .isEqualTo(f.request.admissionAttemptId());
         assertThat(retained.get("outcome", String.class)).isEqualTo("COMMITTED");
-        assertThat(retained.get("canonical_readback", byte[].class)).isNotEmpty();
-        assertThat(retained.get("readback_digest", String.class)).isNotNull();
+        // The stored proof carries the exact attempt payload and the owner's readback, length
+        // prefixed, and its digest is the SHA-256 of those stored bytes.
+        byte[] proof = retained.get("canonical_readback", byte[].class);
+        assertThat(
+                contains(proof, lengthPrefixed(ownerObservation.get().canonicalAttemptPayload())))
+            .isTrue();
+        assertThat(
+                java.util.Arrays.equals(
+                    java.util.Arrays.copyOfRange(
+                        proof,
+                        proof.length
+                            - lengthPrefixed(ownerObservation.get().canonicalOwnerReadback())
+                                .length,
+                        proof.length),
+                    lengthPrefixed(ownerObservation.get().canonicalOwnerReadback())))
+            .isTrue();
+        assertThat(retained.get("readback_digest", String.class))
+            .isEqualTo(
+                java.util.HexFormat.of()
+                    .formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(proof)));
         continue;
       }
       assertThat(retained.get("outcome", String.class))
           .isEqualTo("QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION");
       assertThat(retained.get("canonical_readback")).isNull();
     }
+  }
+
+  private static byte[] lengthPrefixed(byte[] bytes) {
+    byte[] prefix = (bytes.length + ":").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    byte[] out = java.util.Arrays.copyOf(prefix, prefix.length + bytes.length);
+    System.arraycopy(bytes, 0, out, prefix.length, bytes.length);
+    return out;
+  }
+
+  private static boolean contains(byte[] haystack, byte[] needle) {
+    for (int start = 0; start + needle.length <= haystack.length; start++) {
+      if (java.util.Arrays.equals(haystack, start, start + needle.length, needle, 0, needle.length))
+        return true;
+    }
+    return false;
   }
 
   /** Genuine same-transaction fresh creation; controlled entitlement and owner execution source. */
@@ -858,10 +897,8 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
               net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository.at(
                   evidence.expiresAt()));
           return repository
-              .createIfQuotaAvailable(
-                  request,
-                  evidence.expiresAt(),
-                  Clock.fixed(evidence.evaluatedAt(), ZoneOffset.UTC))
+              .createWithLockedUsageIfQuotaAvailable(
+                  request, repository.usage(request), evidence.expiresAt())
               .orElseThrow(() -> new AssertionError("Controlled fixture must have capacity"));
         });
     var owner =

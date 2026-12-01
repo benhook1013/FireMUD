@@ -1010,11 +1010,13 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     args[10] = canonicalBytes(template);
     ScriptCase expiring = new ScriptCase(original.keys(), args);
     assertThat(redisTimeMillis()).isLessThan(expiresAt);
+    long beforeInstall = redisTimeMillis();
     long installed = eval(action(expiring, "INSTALL"));
-    // A scheduling stall past the reservation expiry is a missed window, not an INSTALL defect.
-    if (installed != 3L) {
+    // Only the expiry refusal (-1) for a call that started at or after expiry is a missed
+    // window; any other code, or -1 for a call that began in time, is a real failure.
+    if (installed == -1L) {
       org.junit.jupiter.api.Assumptions.assumeTrue(
-          redisTimeMillis() < expiresAt, "INSTALL reached Redis after the reservation expired");
+          beforeInstall < expiresAt, "INSTALL started after the reservation expired");
     }
     assertThat(installed).isEqualTo(3L);
     long stopWaiting = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);

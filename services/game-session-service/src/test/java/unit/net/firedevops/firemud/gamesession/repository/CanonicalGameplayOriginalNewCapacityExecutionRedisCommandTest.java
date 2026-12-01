@@ -153,9 +153,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
             eq(TimeUnit.MILLISECONDS));
   }
 
-  @Test
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   @org.junit.jupiter.api.Timeout(10)
-  void defaultOwnerBoundsSlowConnectAndDisposesLateConnectionWithoutCommands() throws Exception {
+  void defaultOwnerBoundsSlowConnectAndDisposesLateConnectionWithoutCommands(boolean deadlineDriven)
+      throws Exception {
     var fixture = new Fixture();
     var contextRef = new AtomicReference<io.grpc.Context.CancellableContext>();
     var entered = new java.util.concurrent.CountDownLatch(1);
@@ -164,7 +166,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     when(fixture.redis.connect(ByteArrayCodec.INSTANCE))
         .thenAnswer(ignored -> {
           entered.countDown();
-          contextRef.get().cancel(new TimeoutException("controlled connect-phase expiry"));
+          // The deadline-driven case leaves the context uncancelled; only its deadline expires.
+          if (!deadlineDriven) {
+            contextRef.get().cancel(new TimeoutException("controlled connect-phase expiry"));
+          }
           while (release.getCount() != 0) {
             try {
               release.await();
@@ -181,7 +186,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         });
     int priorOperations = operationPermits().availablePermits();
     var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
-    try (var context = io.grpc.Context.current().withDeadlineAfter(5, TimeUnit.SECONDS, timer)) {
+    try (var context =
+        io.grpc.Context.current()
+            .withDeadlineAfter(deadlineDriven ? 500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
       contextRef.set(context);
       var caller =
           CompletableFuture.runAsync(() -> {
@@ -219,9 +226,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     }
   }
 
-  @Test
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   @org.junit.jupiter.api.Timeout(10)
-  void defaultOwnerBoundsCloseWithoutReturningSuccessAfterUnknownDisposal() throws Exception {
+  void defaultOwnerBoundsCloseWithoutReturningSuccessAfterUnknownDisposal(boolean deadlineDriven)
+      throws Exception {
     var fixture = new Fixture();
     fixture.completeWhoami(() -> {});
     fixture.completeScriptLoad(() -> {});
@@ -240,7 +249,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     when(fixture.connection.closeAsync()).thenReturn(close);
     int priorOperations = operationPermits().availablePermits();
     var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
-    try (var context = io.grpc.Context.current().withDeadlineAfter(5, TimeUnit.SECONDS, timer)) {
+    try (var context =
+        io.grpc.Context.current()
+            .withDeadlineAfter(deadlineDriven ? 500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
       var caller =
           CompletableFuture.runAsync(() -> {
             var previous = context.attach();
@@ -263,7 +274,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         assertThat(fixture.evaluationSubmissions).hasValue(1);
         assertThat(close).isNotDone();
         assertThat(caller).isNotDone();
-        context.cancel(new TimeoutException("controlled close-phase expiry"));
+        if (!deadlineDriven) context.cancel(new TimeoutException("controlled close-phase expiry"));
         caller.get(2, TimeUnit.SECONDS);
         assertThat(close).isNotDone();
         verify(fixture.connection, never()).close();

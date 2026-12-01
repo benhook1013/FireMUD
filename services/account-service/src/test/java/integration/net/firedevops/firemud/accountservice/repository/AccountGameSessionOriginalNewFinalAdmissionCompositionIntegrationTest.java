@@ -1049,6 +1049,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       String accountBefore = session.capacityImage() + session.capacityDecisionImage();
       var gsBefore = withoutLeaseValues(session.gs.capacityStateImage());
+      var leaseOwnersBefore = session.gs.capacityLeaseOwnerImage();
       var fencesBefore = regionFenceImage(session);
       assertThat(fencesBefore).hasSize(1);
       String chargeSql =
@@ -1126,6 +1127,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             .isNotEqualTo(gsBefore.get(runtimeStatusKey));
         assertThat(withoutLeaseValues(session.gs.capacityStateImage()))
             .isEqualTo(expectedAfterDelivery);
+        // The stale settlement refusal also leaves the region lease key and owner token intact.
+        assertThat(session.gs.capacityLeaseOwnerImage()).isEqualTo(leaseOwnersBefore);
       } else {
         assertThat(regionFenceImage(session)).isEqualTo(fencesBefore);
         var settled = session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId());

@@ -118,7 +118,9 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                   + " AND ? = ANY(pg_blocking_pids(pid)))",
               blockerPid);
       probe.queryTimeout(2);
-      if (Boolean.TRUE.equals(probe.fetchSingle().get(0, Boolean.class))) return;
+      boolean waiting = Boolean.TRUE.equals(probe.fetchSingle().get(0, Boolean.class));
+      // A probe (connection borrow included) that answers after the window does not count.
+      if (waiting && System.nanoTime() < deadline) return;
       Thread.sleep(10);
     } while (System.nanoTime() < deadline);
     throw new AssertionError("The competing transaction did not wait on the held PostgreSQL row");

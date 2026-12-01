@@ -98,6 +98,15 @@ public final class CanonicalGameplaySessionRedisKeys {
     }
   }
 
+  /** The shard-local original-NEW capacity execution record for one admission attempt. */
+  static String capacityExecution(String tenantGameplayTag, java.util.UUID admissionAttemptId) {
+    CanonicalGameplayTenantGameplayTagRepository.requireCanonicalTag(tenantGameplayTag);
+    return "session:game:capacity-execution:{"
+        + tenantGameplayTag
+        + "}:"
+        + java.util.Objects.requireNonNull(admissionAttemptId, "admissionAttemptId");
+  }
+
   private static String tag(CanonicalGameplayTenantGameplayTagRepository.Assignment assignment) {
     String tag = assignment.tenantGameplayTag();
     CanonicalGameplayTenantGameplayTagRepository.requireCanonicalTag(tag);

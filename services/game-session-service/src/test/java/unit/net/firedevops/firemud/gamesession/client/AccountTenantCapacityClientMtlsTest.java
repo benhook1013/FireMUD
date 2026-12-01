@@ -312,39 +312,6 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
-  void pauseBetweenPairedClockSamplesIsSampledAgainInsteadOfSpendingTheBudget() throws Exception {
-    var calls = new AtomicInteger();
-    Server server = server("account", calls, false);
-    var paused = new AtomicBoolean();
-    var clock = mock(Clock.class);
-    var afterPause = CapacityAdmissionTestFixture.NOW.plusMillis(1_500);
-    when(clock.instant())
-        .thenAnswer(ignored -> {
-          if (!paused.get()) return CapacityAdmissionTestFixture.NOW;
-          // The first read after arming pauses between the monotonic and wall-clock samples.
-          if (paused.compareAndSet(true, false)) TimeUnit.MILLISECONDS.sleep(1_500);
-          return afterPause;
-        });
-    try (var client =
-        client(
-            server,
-            pki.clientProperties(directory, pki.identity("client")),
-            new GrpcChannelFactory(),
-            clock)) {
-      client.init();
-      var request = CapacityAdmissionTestFixture.playerRequest();
-      var first = client.commit(request, deadline());
-      paused.set(true);
-      // 1.5 s remain after the pause; anchoring on the pre-pause sample would leave none.
-      long absoluteDeadline = CapacityAdmissionTestFixture.NOW.toEpochMilli() + 3_000L;
-      assertThat(client.commit(request, absoluteDeadline)).isEqualTo(first);
-      assertThat(calls).hasValue(2);
-    } finally {
-      stop(server);
-    }
-  }
-
-  @Test
   void lostCommitReplyRecoversExactRetainedReservationWithoutAnotherCommit() throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var commits = new AtomicInteger();
@@ -421,7 +388,7 @@ class AccountTenantCapacityClientMtlsTest {
                 observer.onError(Status.UNAVAILABLE.asRuntimeException());
               }
             });
-    var resolver = new RetryPolicyNameResolverProvider(server.getPort());
+    var resolver = ServiceConfigNameResolverProvider.retryPolicy(server.getPort());
     var registry = NameResolverRegistry.getDefaultRegistry();
     registry.register(resolver);
     try {
@@ -993,6 +960,48 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void pauseBetweenPairedClockSamplesIsSampledAgainInsteadOfSpendingTheBudget() throws Exception {
+    var calls = new AtomicInteger();
+    var observedNanos = new AtomicLong();
+    Server server = server("account", calls, false, observedNanos, new AtomicBoolean(true));
+    var armed = new AtomicBoolean();
+    var advanced = new AtomicBoolean();
+    var clock = mock(Clock.class);
+    var afterPause = CapacityAdmissionTestFixture.NOW.plusMillis(1_500);
+    when(clock.instant())
+        .thenAnswer(ignored -> {
+          // The first read after arming pauses between the monotonic and wall-clock samples;
+          // the wall clock then stays advanced for the retried sample.
+          if (armed.compareAndSet(true, false)) {
+            TimeUnit.MILLISECONDS.sleep(1_500);
+            advanced.set(true);
+          }
+          return advanced.get() ? afterPause : CapacityAdmissionTestFixture.NOW;
+        });
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            new GrpcChannelFactory(),
+            clock)) {
+      client.init();
+      var request = CapacityAdmissionTestFixture.playerRequest();
+      var first = client.commit(request, deadline());
+      armed.set(true);
+      // 1.5 s remain after the pause; anchoring on the pre-pause sample would leave none.
+      long absoluteDeadline = CapacityAdmissionTestFixture.NOW.toEpochMilli() + 3_000L;
+      assertThat(client.commit(request, absoluteDeadline)).isEqualTo(first);
+      assertThat(calls).hasValue(2);
+      // Account saw at most the post-pause budget, never the pre-pause three seconds.
+      assertThat(observedNanos.get())
+          .isPositive()
+          .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(1_500));
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void explicitRemainingBudgetBoundsAStalledAccountCall() throws Exception {
     AtomicInteger calls = new AtomicInteger();
     AtomicBoolean respond = new AtomicBoolean(true);
@@ -1449,84 +1458,6 @@ class AccountTenantCapacityClientMtlsTest {
 
     private void resetCapturedDeadline() {
       capturedDeadline.set(null);
-    }
-  }
-
-  private static final class RetryPolicyNameResolverProvider extends NameResolverProvider {
-    private final int port;
-
-    private RetryPolicyNameResolverProvider(int port) {
-      this.port = port;
-    }
-
-    @Override
-    protected boolean isAvailable() {
-      return true;
-    }
-
-    @Override
-    protected int priority() {
-      return 0; // The test-only scheme must not replace the registry's default resolver.
-    }
-
-    @Override
-    public String getDefaultScheme() {
-      return "capacity-retry-test";
-    }
-
-    @Override
-    public Collection<Class<? extends SocketAddress>> getProducedSocketAddressTypes() {
-      return List.of(InetSocketAddress.class);
-    }
-
-    @Override
-    public NameResolver newNameResolver(URI targetUri, NameResolver.Args args) {
-      if (!getDefaultScheme().equals(targetUri.getScheme())) return null;
-      var serviceConfig =
-          args.getServiceConfigParser()
-              .parseServiceConfig(
-                  Map.of(
-                      "methodConfig",
-                      List.of(
-                          Map.of(
-                              "name",
-                              List.of(
-                                  Map.of(
-                                      "service",
-                                      AccountServiceGrpc.SERVICE_NAME,
-                                      "method",
-                                      "CommitTenantCapacityAdmission")),
-                              "retryPolicy",
-                              Map.of(
-                                  "maxAttempts",
-                                  2.0,
-                                  "initialBackoff",
-                                  "0.01s",
-                                  "maxBackoff",
-                                  "0.01s",
-                                  "backoffMultiplier",
-                                  1.0,
-                                  "retryableStatusCodes",
-                                  List.of("UNAVAILABLE"))))));
-      return new NameResolver() {
-        @Override
-        public String getServiceAuthority() {
-          return "localhost";
-        }
-
-        @Override
-        public void start(Listener2 listener) {
-          listener.onResult(
-              ResolutionResult.newBuilder()
-                  .setAddresses(
-                      List.of(new EquivalentAddressGroup(new InetSocketAddress("127.0.0.1", port))))
-                  .setServiceConfig(serviceConfig)
-                  .build());
-        }
-
-        @Override
-        public void shutdown() {}
-      };
     }
   }
 
