@@ -244,15 +244,23 @@ public final class AccountTenantCapacityOwner {
       // PostgreSQL time at commit.
       if (capacity.retainedEvaluationExpired(next.evidence()))
         throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-      Instant scopeExpiresAt = current(next, clock.instant());
+      var parsed = currentMembership(next);
+      boolean delegationElapsed = false;
+      try {
+        currentDelegation(next, clock.instant());
+      } catch (CommittedCandidateExpiredException elapsed) {
+        delegationElapsed = true;
+      }
+      Instant scopeExpiresAt = exactScopeExpiry(next, parsed);
       requireSupportedShape(next);
       // Match the fresh reservation/refusal path before arbitrating the attempt UUID.
       capacity.usage(next);
-      // Same decision-point sample as commit; the deferred guard rechecks the evaluation.
+      // Same decision-point order as commit: expiry first, then an elapsed exact source. The
+      // deferred guard rechecks the evaluation at commit.
       var lifetime = capacity.lifetime(next.evidence(), scopeExpiresAt);
       if (lifetime.evaluationExpired())
         throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-      if (lifetime.scopeElapsed()) throw unavailable();
+      if (delegationElapsed || lifetime.scopeElapsed()) throw unavailable();
       originDecisions.accept(next);
       requireClaim(row, recoveryOwner, claimFence, clock.instant());
       int history =
@@ -293,17 +301,6 @@ public final class AccountTenantCapacityOwner {
       // Reservation identity and both usage columns are deliberately untouched.
       return capacity.exact(next, Objects.requireNonNull(capacity.find(next.identity())));
     });
-  }
-
-  /** Qualifies the live sources and returns the exact connect scope's expiry. */
-  private Instant current(Request request, Instant now) {
-    var parsed = currentMembership(request);
-    try {
-      currentDelegation(request, now);
-    } catch (CommittedCandidateExpiredException expired) {
-      throw unavailable();
-    }
-    return exactScopeExpiry(request, parsed);
   }
 
   private RuntimePlayerAdmissionEntitlementEvidence currentMembership(Request request) {

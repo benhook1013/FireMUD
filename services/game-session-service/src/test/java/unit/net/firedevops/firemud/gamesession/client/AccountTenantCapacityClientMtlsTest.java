@@ -897,16 +897,21 @@ class AccountTenantCapacityClientMtlsTest {
   @Test
   void pauseBetweenPairedClockSamplesIsSampledAgainInsteadOfSpendingTheBudget() throws Exception {
     var calls = new AtomicInteger();
-    Server server = server("account", calls, false);
-    var paused = new AtomicBoolean();
+    var observedNanos = new AtomicLong();
+    Server server = server("account", calls, false, observedNanos, new AtomicBoolean(true));
+    var armed = new AtomicBoolean();
+    var advanced = new AtomicBoolean();
     var clock = mock(Clock.class);
     var afterPause = CapacityAdmissionTestFixture.NOW.plusMillis(1_500);
     when(clock.instant())
         .thenAnswer(ignored -> {
-          if (!paused.get()) return CapacityAdmissionTestFixture.NOW;
-          // The first read after arming pauses between the monotonic and wall-clock samples.
-          if (paused.compareAndSet(true, false)) TimeUnit.MILLISECONDS.sleep(1_500);
-          return afterPause;
+          // The first read after arming pauses between the monotonic and wall-clock samples;
+          // the wall clock then stays advanced for the retried sample.
+          if (armed.compareAndSet(true, false)) {
+            TimeUnit.MILLISECONDS.sleep(1_500);
+            advanced.set(true);
+          }
+          return advanced.get() ? afterPause : CapacityAdmissionTestFixture.NOW;
         });
     try (var client =
         client(
@@ -917,11 +922,15 @@ class AccountTenantCapacityClientMtlsTest {
       client.init();
       var request = CapacityAdmissionTestFixture.playerRequest();
       var first = client.commit(request, deadline());
-      paused.set(true);
+      armed.set(true);
       // 1.5 s remain after the pause; anchoring on the pre-pause sample would leave none.
       long absoluteDeadline = CapacityAdmissionTestFixture.NOW.toEpochMilli() + 3_000L;
       assertThat(client.commit(request, absoluteDeadline)).isEqualTo(first);
       assertThat(calls).hasValue(2);
+      // Account saw at most the post-pause budget, never the pre-pause three seconds.
+      assertThat(observedNanos.get())
+          .isPositive()
+          .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(1_500));
     } finally {
       stop(server);
     }

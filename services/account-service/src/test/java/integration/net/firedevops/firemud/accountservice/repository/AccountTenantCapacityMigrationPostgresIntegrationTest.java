@@ -127,6 +127,53 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
   }
 
   @Test
+  void bootstrapClaimedBeforeCapacitySchemaIsNotBackfilledByTheUpgrade() {
+    String schema = "capacity_upgrade_" + UUID.randomUUID().toString().replace("-", "");
+    new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
+    var data = POSTGRES.dataSource(schema);
+    try {
+      capacityMigrations(data, schema).target("1038").load().migrate();
+      var dsl = DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES);
+      var transaction = new TransactionTemplate(new DataSourceTransactionManager(data));
+      var repository = new FreshTenantIdentityAssociationRepository(dsl, "prod");
+      var operations = new AccountTenantCreationBootstrapOperationRepository(dsl);
+      var existing = source();
+      var historical =
+          Objects.requireNonNull(
+              transaction.execute(status -> {
+                repository.importVerified(existing);
+                return AccountTenantCreatorBootstrapIntegrationFixture.claimBootstrap(
+                    operations, new AccountRepository(dsl).save(creator()), existing);
+              }));
+      assertThat(historical.status()).isEqualTo("IN_PROGRESS");
+      capacityMigrations(data, schema).load().migrate();
+      // The upgrade must not stamp an association that predates the capacity schema.
+      assertThat(
+              Objects.requireNonNull(
+                      dsl.fetchOne(
+                          "SELECT capacity_birth_transaction FROM"
+                              + " account_fresh_tenant_identity_associations WHERE"
+                              + " canonical_tenant_id = ?",
+                          existing.canonicalTenantId()))
+                  .get("capacity_birth_transaction"))
+          .isNull();
+      var completed =
+          Objects.requireNonNull(
+              transaction.execute(status -> {
+                var operation = operations.findForUpdate(historical.requestId()).orElseThrow();
+                return operations.complete(
+                    operation.requestId(),
+                    AccountTenantCreatorBootstrapIntegrationFixture.completion(operation));
+              }));
+      assertThat(completed.status()).isEqualTo("COMMITTED");
+      assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_usage"))).isZero();
+      assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_reservations"))).isZero();
+    } finally {
+      new JdbcTemplate(POSTGRES.dataSource()).execute("DROP SCHEMA " + schema + " CASCADE");
+    }
+  }
+
+  @Test
   void lateBootstrapCompletionAndPlainNewImportCannotInitializeCapacity() {
     String schema = "capacity_migration_" + UUID.randomUUID().toString().replace("-", "");
     new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);

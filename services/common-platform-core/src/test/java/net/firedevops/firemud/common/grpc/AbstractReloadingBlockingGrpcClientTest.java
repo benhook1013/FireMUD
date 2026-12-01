@@ -197,8 +197,9 @@ class AbstractReloadingBlockingGrpcClientTest {
                               assertThat(stub.getChannel()).isSameAs(previous);
                               selected.countDown();
                               try {
-                                // The second call also waits for stub selection and the first RPC.
-                                assertThat(ready.await(30, TimeUnit.SECONDS))
+                                // The second call waits through selection (15 s), the lifecycle
+                                // call (10 s) and the first RPC (10 s), so it outlasts them all.
+                                assertThat(ready.await(60, TimeUnit.SECONDS))
                                     .as(
                                         "the selected call must be released before its bounded wait")
                                     .isTrue();
