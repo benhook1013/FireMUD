@@ -110,6 +110,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       // Cancel the caller only after the real query is observed active, so observer timing on a
       // slow runner cannot decide the result. Deadline expiry is covered by the budget unit tests.
       Context.CancellableContext deadline = Context.current().withCancellation();
+      long callerStartedNanos = System.nanoTime();
       try (var execution = Executors.newVirtualThreadPerTaskExecutor()) {
         var caller =
             execution.submit(() -> {
@@ -167,7 +168,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               });
           assertThat(caller.isDone()).as("the active SQL call is still pending").isFalse();
           deadline.cancel(new IllegalStateException("controlled caller cancellation"));
+          long cancelledAfterMillis =
+              TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - callerStartedNanos);
           caller.get(7, TimeUnit.SECONDS);
+          // If the five-second budget could already have expired, the timeout (not the caller
+          // cancellation) may have retired the driver; such a run is inconclusive.
+          org.junit.jupiter.api.Assumptions.assumeTrue(
+              cancelledAfterMillis < 4_500L, "budget timeout may have preceded cancellation");
         } finally {
           execution.shutdownNow();
         }

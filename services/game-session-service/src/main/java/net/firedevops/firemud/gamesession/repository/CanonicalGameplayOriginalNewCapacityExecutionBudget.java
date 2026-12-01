@@ -396,10 +396,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       try {
         Thread.ofVirtual().name("original-new-capacity-resource").start(resource);
       } catch (RuntimeException | Error startupFailure) {
-        if (onLogicalFinish != null) onLogicalFinish.run();
-        synchronized (budget.lifecycle) {
-          budget.workerDone = true;
-          budget.releaseIfFinished();
+        // No worker started: always finish the lifecycle, and keep the startup failure primary.
+        try {
+          if (onLogicalFinish != null) onLogicalFinish.run();
+        } catch (RuntimeException | Error notificationFailure) {
+          startupFailure.addSuppressed(notificationFailure);
+        } finally {
+          synchronized (budget.lifecycle) {
+            budget.workerDone = true;
+            budget.releaseIfFinished();
+          }
         }
         throw startupFailure;
       }
@@ -727,7 +733,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       OPERATIONS.release();
       if (background) BACKGROUND_OPERATIONS.release();
       physicallyReleased.complete(null);
-      if (onPhysicalRelease != null) onPhysicalRelease.run();
+      // A notification failure must not keep the worker from publishing its result.
+      if (onPhysicalRelease != null) {
+        try {
+          onPhysicalRelease.run();
+        } catch (RuntimeException notificationFailure) {
+          LOG.warn(
+              "Original NEW physical-release notification failed (category={})",
+              notificationFailure.getClass().getSimpleName());
+        }
+      }
     }
   }
 
