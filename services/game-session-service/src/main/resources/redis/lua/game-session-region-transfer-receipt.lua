@@ -30,19 +30,15 @@ if #digest~=71 or string.sub(digest,1,7)~='sha256:' or not string.match(string.s
  or #incarnation~=71 or string.sub(incarnation,1,7)~='sha256:'
  or not string.match(string.sub(incarnation,8),'^[0-9a-f]+$')
  or #dispatch~=36 or not string.match(dispatch,'^[0-9a-f%-]+$') then return -2 end
--- Sample Redis TIME at each mutation boundary: atomicity does not stop the clock.
-local function nowMillis()
- local time=redis.call('TIME')
- local seconds,micros=tonumber(time[1]),tonumber(time[2])
- if not seconds or not micros or seconds<=0 or micros<0 or micros>=1000000
-  or seconds>math.floor((9007199254740991-999)/1000) then return nil end
- return seconds*1000+math.floor(micros/1000)
-end
-local function expired()
- local now=nowMillis()
- return not now or now>=mutateUntil
-end
-if not nowMillis() then return -1 end
+-- The cutoff applies at script start: Redis serves TIME from the time cached when the script
+-- began, and the script runs atomically, so a mutation is admitted only if it started before
+-- the cutoff.
+local time=redis.call('TIME')
+local seconds,micros=tonumber(time[1]),tonumber(time[2])
+if not seconds or not micros or seconds<=0 or micros<0 or micros>=1000000
+ or seconds>math.floor((9007199254740991-999)/1000) then return -1 end
+local startedAt=seconds*1000+math.floor(micros/1000)
+local function expired() return startedAt>=mutateUntil end
 local capacity = decode(binding, 1048576)
 if not capacity or capacity.schema ~= 'gs-original-new-capacity-execution/v1'
  or not uuid(capacity.admissionAttemptId) or not uuid(capacity.tenantId)

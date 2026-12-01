@@ -935,7 +935,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void postgresSerializesTheLastEvidenceChargeAcrossConcurrentAttempts() throws Exception {
-    try (var proof = withCapacityBudget(2, 2_097_152L);
+    // Three retained rows, so only the two active slots can refuse the losing attempt.
+    try (var proof = new TransferSqlProof(2, 2_097_152L, 3);
         var callers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
       var first = proof.newIndependentControlledOriginExecution();
       var second = proof.newIndependentControlledOriginExecution();
@@ -1476,7 +1477,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             wall.set(before.expiresAtEpochMillis());
             assertThat(wall.get()).isLessThan(deadline);
             if (prepareBeforeExpiry) {
-              assertThatThrownBy(() -> dispatch.claimApply(Long.MAX_VALUE))
+              assertThatThrownBy(
+                      () -> dispatch.claimApply(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)))
                   .isInstanceOf(IllegalStateException.class);
             } else {
               assertThatThrownBy(dispatch::issuePreparation)
@@ -1530,12 +1532,16 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 .isEqualTo(
                     CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
                         .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
-            assertThat(wireDeadlines)
-                .containsOnly(
-                    org.assertj.core.api.Assertions.entry(
-                        ReceiptAction.PREPARE, before.expiresAtEpochMillis()),
-                    org.assertj.core.api.Assertions.entry(
-                        ReceiptAction.APPLY, before.expiresAtEpochMillis()));
+            // The wire cutoff is the observation expiry translated into Redis time: Redis TIME
+            // plus the local budget left after that sample. It can be earlier than the expiry by
+            // the sampling delay, and never later (both clocks share this host).
+            assertThat(wireDeadlines).containsOnlyKeys(ReceiptAction.PREPARE, ReceiptAction.APPLY);
+            assertThat(wireDeadlines.values())
+                .allSatisfy(cutoff ->
+                    assertThat(cutoff)
+                        .isBetween(
+                            before.expiresAtEpochMillis() - 2_000L,
+                            before.expiresAtEpochMillis() + 5L));
             return null;
           });
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();

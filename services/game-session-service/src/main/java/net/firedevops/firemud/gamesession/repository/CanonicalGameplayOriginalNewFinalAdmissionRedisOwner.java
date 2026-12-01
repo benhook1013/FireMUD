@@ -571,7 +571,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       // Translate the local mutation budget into Redis's clock on this exact connection before any
       // SQL claim is consumed. The Redis sample precedes the local reading, so the cutoff is
       // conservative whichever way the two clocks differ.
-      long localBeforeSample = clock.millis();
+      // Monotonic anchor taken before the Redis sample bounds the SQL claim below.
+      long monotonicBeforeSample = System.nanoTime();
       long redisNow = redisTimeMillis(awaitCommand(commands::time));
       long localAfterSample = clock.millis();
       long mutationDeadline = Math.min(deadline, operationDeadlineMillis);
@@ -583,8 +584,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         remaining = Math.min(remaining, remainingCommandMillis.getAsLong());
       // Refuse before consuming a single-use SQL claim that Redis could no longer honour.
       if (mayMutate && remaining <= 0) throw unavailable();
-      // Earliest local instant at which the Redis cutoff can pass: the SQL claim must precede it.
-      long claimCutoff = remaining <= 0 ? localBeforeSample : localBeforeSample + remaining;
+      // Earliest monotonic instant at which the Redis cutoff can pass: the SQL claim must precede
+      // it, independent of wall-clock steps.
+      long claimCutoffNanos =
+          monotonicBeforeSample + TimeUnit.MILLISECONDS.toNanos(Math.max(0, remaining));
       String actualAction = action;
       UUID nonce;
       if ("PREPARE".equals(action)) {
@@ -599,7 +602,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       } else {
         nonce = dispatch.sealedNonce();
         if ("APPLY_ONCE".equals(action))
-          actualAction = dispatch.claimApply(claimCutoff) ? "APPLY" : "OBSERVE";
+          actualAction = dispatch.claimApply(claimCutoffNanos) ? "APPLY" : "OBSERVE";
       }
       final String submittedAction = actualAction;
       final long submittedDeadline = remaining <= 0 ? redisNow : Math.addExact(redisNow, remaining);

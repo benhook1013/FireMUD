@@ -2278,12 +2278,15 @@ public final class CanonicalGameplayBindingInventoryRepository {
         throw conflict("Only the exact PROVISIONAL first-NEW transition may abort");
       }
       // Only the PROVISIONAL source can settle an exact Account denial, so a charge with neither
-      // a denial nor an execution keeps the transition PROVISIONAL until it settles.
+      // a denial nor an execution keeps the transition PROVISIONAL until it settles. A charge
+      // released unsent was never sent; once aborted, the transition can never send it.
       if (transaction.fetchExists(
           DSL.selectOne()
               .from(DSL.table("game_session_capacity_evidence_charge").as("c"))
               .where(DSL.field("c.admission_id", UUID.class).eq(transitionId))
               .and(DSL.field("c.account_denial_id").isNull())
+              .and(
+                  DSL.field("c.account_send_state", String.class).isDistinctFrom("RELEASED_UNSENT"))
               .andNotExists(
                   DSL.selectOne()
                       .from(DSL.table("game_session_original_new_capacity_execution").as("e"))

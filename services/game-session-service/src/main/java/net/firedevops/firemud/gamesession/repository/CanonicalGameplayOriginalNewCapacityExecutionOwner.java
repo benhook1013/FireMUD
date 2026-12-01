@@ -360,6 +360,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
+          // The send-state trigger requires READ COMMITTED; never inherit a stricter default.
+          tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           requireSelectedOwner(tx, candidate, selected);
           return CanonicalGameplayCapacityEvidenceBudget.authorizeAccountSend(
               tx, request, source.candidateDigest(), selected, assignment.tenantGameplayTag());

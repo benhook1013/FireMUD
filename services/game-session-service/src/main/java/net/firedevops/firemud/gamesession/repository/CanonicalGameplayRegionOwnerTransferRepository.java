@@ -566,7 +566,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     dispatch.sealedNonce = receipt.nonce();
   }
 
-  private boolean claimApply(FenceDispatch dispatch, long claimCutoff) {
+  private boolean claimApply(FenceDispatch dispatch, long claimCutoffNanos) {
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
@@ -575,9 +575,9 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           if (!dispatch.sealedNonce().equals(row.get("fence_prepare_seal", UUID.class)))
             throw unavailable();
           if (Boolean.TRUE.equals(row.get("fence_apply_issued", Boolean.class))) return false;
-          // Recheck after the locks: a claim that Redis could no longer honour stays unissued.
-          if (clock.millis() >= Math.min(dispatch.observationExpiry(), claimCutoff))
-            throw unavailable();
+          // Recheck after the locks and again after the write, before commit: a claim that Redis
+          // could no longer honour stays unissued. Only commit latency remains.
+          requireBeforeApplyCutoff(dispatch, claimCutoffNanos);
           if (tx.execute(
                   "UPDATE "
                       + ITEM
@@ -585,10 +585,16 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   dispatch.item.transferId(),
                   dispatch.item.ordinal())
               != 1) throw unavailable();
+          requireBeforeApplyCutoff(dispatch, claimCutoffNanos);
           // Only the acknowledged issuer may submit APPLY. Every reconstructed owner observes
           // only.
           return true;
         });
+  }
+
+  private void requireBeforeApplyCutoff(FenceDispatch dispatch, long claimCutoffNanos) {
+    if (clock.millis() >= dispatch.observationExpiry() || System.nanoTime() - claimCutoffNanos >= 0)
+      throw unavailable();
   }
 
   void retainFence(
@@ -1431,11 +1437,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       repository.sealDispatch(this, proof);
     }
 
-    synchronized boolean claimApply(long claimCutoff) {
+    synchronized boolean claimApply(long claimCutoffNanos) {
       if (repository == null || !sealed()) throw unavailable();
       if (submitted) return false;
       submitted = true;
-      return repository.claimApply(this, claimCutoff);
+      return repository.claimApply(this, claimCutoffNanos);
     }
 
     synchronized UUID takeSubmission(Item expected) {

@@ -530,12 +530,17 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       return runWithinRetainedPermit(operation, new CompletableFuture<>());
     }
 
-    /** Completes {@code workLifetime} only after the companion worker has actually exited. */
+    /**
+     * Completes {@code exitObserver} only after the companion worker has actually exited. The
+     * budget tracks its own lifetime, so a caller completing the observer cannot release it.
+     */
     <T> T runWithinRetainedPermit(
         Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
-        CompletableFuture<Void> workLifetime) {
+        CompletableFuture<Void> exitObserver) {
       Objects.requireNonNull(operation, "operation");
-      Objects.requireNonNull(workLifetime, "workLifetime");
+      Objects.requireNonNull(exitObserver, "exitObserver");
+      CompletableFuture<Void> workLifetime = new CompletableFuture<>();
+      workLifetime.whenComplete((ignored, failure) -> exitObserver.complete(null));
       CanonicalGameplayOriginalNewCapacityExecutionBudget retainedBudget;
       boolean ownsRetainedWork = false;
       try {
