@@ -32,6 +32,7 @@ This is the always-on guidance for AI agents working in FireMUD. It states inten
 - Do not ask for approval just because work is cross-service, breaking, or large when the design is clear. Stop for genuine design ambiguity, competing target states, or a change to a consequential accepted decision.
 - Once the human picks a workstream, keep going through its clear next steps (implementation, validation, PR publication, review fixes) without checking in at each step. An explicit pause or stop wins: finish only the in-progress step, or the boundary the human states, and start nothing new (including pushes, PR publication and review requests) until resumed; an immediate stop finishes nothing more.
 - Match process to risk. Do not build ledgers, audit suites, or extra review machinery for small changes.
+- Add a test only for behaviour no existing test covers, and prefer extending an existing (often table-driven) test over a near-copy. Keep new tests fast, and say so in the PR when one is slow.
 - Triage every review finding as Fix now, Route, or Reject under [PR lifecycle](design/developer-workflows/pr-lifecycle.md#finding-triage).
 
 ## Documentation
