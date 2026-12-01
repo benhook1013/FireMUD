@@ -159,13 +159,16 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               capacityClient.readRetainedReservationOrDenial(
                   capacityRequest, absoluteDeadlineMillis);
         } catch (CapacityRefusedException refusal) {
-          // Settlement is deadline-bounded and best effort; the authenticated denial is kept.
-          settleAuthenticatedDenial(
-              source,
-              capacityRequest,
-              selectedOwner,
-              new Refusal(refusal.code(), refusal.durableDenialId()),
-              absoluteDeadlineMillis);
+          // Settlement is deadline-bounded and best effort; the authenticated refusal is kept.
+          // Only a durable denial can settle the charge; any other refusal is rethrown as is.
+          if (refusal.code().supportsDurableDenial() && refusal.durableDenialId() != null) {
+            settleAuthenticatedDenial(
+                source,
+                capacityRequest,
+                selectedOwner,
+                new Refusal(refusal.code(), refusal.durableDenialId()),
+                absoluteDeadlineMillis);
+          }
           throw refusal;
         }
         requireDeadline(absoluteDeadlineMillis);

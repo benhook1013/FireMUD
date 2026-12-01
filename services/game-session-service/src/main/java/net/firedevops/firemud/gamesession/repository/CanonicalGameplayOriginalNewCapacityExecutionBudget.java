@@ -498,6 +498,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   /** Releases the resource permit only after the registered Redis disposal succeeds. */
   void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt) {
+    retainUntilAsyncClose(closeAttempt, true);
+  }
+
+  /**
+   * Registers permit custody for a disposal. A disposal registered before its close starts (the
+   * connection is still in use) passes {@code closeStarted = false} and calls {@link
+   * #watchAsyncClose} when the close actually starts, so an in-use connection is never reported as
+   * a failed close.
+   */
+  void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt, boolean closeStarted) {
     Objects.requireNonNull(closeAttempt);
     synchronized (lifecycle) {
       outstandingAsyncCloses++;
@@ -516,6 +526,11 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         releaseIfFinished();
       }
     });
+    if (closeStarted) watchAsyncClose(closeAttempt);
+  }
+
+  /** Reports a started close still pending at the effective cutoff, even with no waiter. */
+  void watchAsyncClose(CompletableFuture<Void> closeAttempt) {
     // Report a close still pending at the effective operation cutoff (monotonic or wall-clock,
     // whichever ends first) even when no caller awaits it.
     long effectiveRemainingNanos;

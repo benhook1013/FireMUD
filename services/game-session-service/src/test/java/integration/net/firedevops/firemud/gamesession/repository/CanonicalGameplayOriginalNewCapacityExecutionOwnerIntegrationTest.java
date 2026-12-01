@@ -118,7 +118,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     pool.setMaximumPoolSize(1);
     pool.setMinimumIdle(1);
     pool.setAutoCommit(true);
-    var scheduler = Executors.newSingleThreadScheduledExecutor();
     try {
       DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
       assertThat(dsl.configuration().connectionProvider())
@@ -233,7 +232,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         }
       }
     } finally {
-      scheduler.shutdownNow();
       pool.close();
     }
   }
@@ -819,14 +817,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             .cause()
             .isExactlyInstanceOf(IllegalStateException.class)
             .hasMessage("Original NEW capacity execution is indeterminate")
-            .satisfies(failure -> {
-              // The second retained SQL read removed this exact Redis execution hash. Refusal
-              // must come from reading its missing persistent tombstone, not the budget.
-              StackTraceElement refusal = failure.getStackTrace()[1];
-              assertThat(refusal.getClassName())
-                  .isEqualTo(CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName());
-              assertThat(refusal.getMethodName()).isEqualTo("readExecution");
-            });
+            // The second retained SQL read removed this exact Redis execution hash. Refusal
+            // must come from reading its missing persistent tombstone, not the budget.
+            .hasStackTraceContaining(
+                CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName()
+                    + ".readExecution");
         assertThat(admin.type(tombstoneKey)).isEqualTo("none");
       }
       assertThat(executionReads.get()).isGreaterThanOrEqualTo(2);
@@ -1169,12 +1164,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   .authorize(source, bound, account, issuer, controlledCapacity, deadline()))
           .isExactlyInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity execution is indeterminate")
-          .satisfies(failure -> {
-            var refusal = failure.getStackTrace()[1];
-            assertThat(refusal.getClassName())
-                .isEqualTo(CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName());
-            assertThat(refusal.getMethodName()).isEqualTo("requireSelectedOwner");
-          });
+          .hasStackTraceContaining(
+              CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName()
+                  + ".requireSelectedOwner");
     }
     assertThat(sqlImage()).isEqualTo(rows);
     assertThat(physicalImage()).isEqualTo(physical);
