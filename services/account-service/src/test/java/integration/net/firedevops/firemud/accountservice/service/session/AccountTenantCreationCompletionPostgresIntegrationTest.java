@@ -639,59 +639,47 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
   }
 
   @Test
-  void firstRecoveryAfterDeadlineFinalizesAnExactPositiveOnce() {
-    var f = capacityPersistenceFixture(true);
-    assertThat(Instant.now()).isAfter(f.initial.expiresAt().plusSeconds(60));
-    var calls = new java.util.concurrent.atomic.AtomicInteger();
-    var recovery =
-        new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
-            f.owner,
-            f.context.dsl,
-            (request, reservation, deadline) -> {
-              calls.incrementAndGet();
-              assertThat(deadline).isAfter(Instant.now());
-              assertThat(deadline).isBeforeOrEqualTo(Instant.now().plusSeconds(5));
-              return capacityObservation(
-                  request,
-                  reservation,
-                  net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
-                      .Disposition.COMMITTED);
-            },
-            java.time.Clock.systemUTC());
-    var result =
-        recovery.reconcile(
-            f.request,
-            net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
-                .NoCommitAction.RELEASE);
-    assertThat(result.state())
-        .isEqualTo(
-            net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State.FINALIZED);
-    assertThat(result.reservationId()).isEqualTo(f.initial.reservationId());
-    assertThat(result.reservationFence()).isEqualTo(f.initial.reservationFence());
+  void firstRecoveryAfterStoredDeadlineFinalizesPositiveAndQuarantinesOtherReads()
+      throws Exception {
+    var outcomes =
+        List.of("positive", "negative", "indeterminate", "malformed", "unavailable", "late");
+    var fixtures = outcomes.stream().map(ignored -> capacityPersistenceFixture()).toList();
+    // All fixtures share one PostgreSQL clock: one bounded sleep covers every stored deadline.
+    var latestDeadline =
+        fixtures.stream()
+            .map(f ->
+                f.context
+                    .dsl
+                    .fetchSingle(
+                        "SELECT reconcile_deadline FROM account_tenant_capacity_reservations")
+                    .get(0, java.time.OffsetDateTime.class))
+            .max(java.util.Comparator.naturalOrder())
+            .orElseThrow();
+    var waiterContext = fixtures.getFirst().context;
+    var waiter = waiterContext.dsl;
     assertThat(
-            recovery.reconcile(
-                f.request,
-                net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
-                    .NoCommitAction.RELEASE))
-        .isEqualTo(result);
-    assertThat(calls).hasValue(1);
-    var usage =
-        f.context.dsl.fetchSingle(
-            "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'world-management-service'",
-            f.request.identity().tenantId());
-    assertThat(usage.get("held_units", Long.class)).isZero();
-    assertThat(usage.get("used_units", Long.class)).isEqualTo(17);
-    assertThat(f.context.dsl.fetchCount(DSL.table("account_tenant_capacity_recovery_evidence")))
-        .isEqualTo(1);
-  }
-
-  @Test
-  void firstLateNegativeMalformedUnavailableAndOverBudgetReadsQuarantineWithoutReleasing() {
-    for (String outcome :
-        List.of("negative", "indeterminate", "malformed", "unavailable", "late")) {
-      var f = capacityPersistenceFixture(true);
-      assertThat(Instant.now()).isAfter(f.initial.expiresAt().plusSeconds(60));
-      var now = new java.util.concurrent.atomic.AtomicReference<>(Instant.now());
+            waiter
+                .fetchSingle(
+                    "SELECT ?::timestamptz - clock_timestamp() < interval '90 seconds'",
+                    latestDeadline)
+                .get(0, Boolean.class))
+        .isTrue();
+    // The timeout and the sleep share one transaction, so a database clock step cannot stall it.
+    waiterContext.tx(() -> {
+      waiter.execute("SET LOCAL statement_timeout = '100s'");
+      return waiter.execute("SELECT pg_sleep_until(?::timestamptz)", latestDeadline);
+    });
+    for (int index = 0; index < outcomes.size(); index++) {
+      String outcome = outcomes.get(index);
+      boolean positive = outcome.equals("positive");
+      var f = fixtures.get(index);
+      var observed =
+          f.context
+              .dsl
+              .fetchSingle("SELECT clock_timestamp()")
+              .get(0, java.time.OffsetDateTime.class)
+              .toInstant();
+      var now = new java.util.concurrent.atomic.AtomicReference<>(observed);
       var recoveryClock =
           new java.time.Clock() {
             @Override
@@ -710,6 +698,10 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             }
           };
       var calls = new java.util.concurrent.atomic.AtomicInteger();
+      var ownerObservation =
+          new java.util.concurrent.atomic.AtomicReference<
+              net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
+                  .Observation>();
       var recovery =
           new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
               f.owner,
@@ -721,16 +713,20 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                   throw new IllegalStateException("Controlled source unavailable");
                 if (outcome.equals("late")) now.set(deadline);
                 var disposition =
-                    outcome.equals("negative")
+                    positive
                         ? net.firedevops.firemud.accountservice.service
-                            .AccountTenantCapacityRecoveryWorker.Disposition
-                            .NOT_EXECUTED_AFTER_AUTHORIZATION
-                        : outcome.equals("indeterminate")
+                            .AccountTenantCapacityRecoveryWorker.Disposition.COMMITTED
+                        : outcome.equals("negative")
                             ? net.firedevops.firemud.accountservice.service
-                                .AccountTenantCapacityRecoveryWorker.Disposition.INDETERMINATE
-                            : net.firedevops.firemud.accountservice.service
-                                .AccountTenantCapacityRecoveryWorker.Disposition.COMMITTED;
+                                .AccountTenantCapacityRecoveryWorker.Disposition
+                                .NOT_EXECUTED_AFTER_AUTHORIZATION
+                            : outcome.equals("indeterminate")
+                                ? net.firedevops.firemud.accountservice.service
+                                    .AccountTenantCapacityRecoveryWorker.Disposition.INDETERMINATE
+                                : net.firedevops.firemud.accountservice.service
+                                    .AccountTenantCapacityRecoveryWorker.Disposition.COMMITTED;
                 var observation = capacityObservation(request, reservation, disposition);
+                ownerObservation.set(observation);
                 if (!outcome.equals("malformed")) return observation;
                 return new net.firedevops.firemud.accountservice.service
                     .AccountTenantCapacityRecoveryWorker.Observation(
@@ -752,8 +748,11 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
       assertThat(result.state())
           .as(outcome)
           .isEqualTo(
-              net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State
-                  .QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION);
+              positive
+                  ? net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State
+                      .FINALIZED
+                  : net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State
+                      .QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION);
       assertThat(result.reservationId()).isEqualTo(f.initial.reservationId());
       assertThat(result.reservationFence()).isEqualTo(f.initial.reservationFence());
       assertThat(
@@ -767,23 +766,71 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
           f.context.dsl.fetchSingle(
               "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'world-management-service'",
               f.request.identity().tenantId());
-      assertThat(usage.get("held_units", Long.class)).isEqualTo(17);
-      assertThat(usage.get("used_units", Long.class)).isZero();
+      assertThat(usage.get("held_units", Long.class)).isEqualTo(positive ? 0 : 17);
+      assertThat(usage.get("used_units", Long.class)).isEqualTo(positive ? 17 : 0);
       var retained =
           f.context.dsl.fetchSingle(
-              "SELECT outcome, canonical_readback FROM account_tenant_capacity_recovery_evidence");
+              "SELECT admission_attempt_id, outcome, canonical_readback, readback_digest"
+                  + " FROM account_tenant_capacity_recovery_evidence");
+      if (positive) {
+        // The late positive keeps its owner proof bound to the original attempt.
+        assertThat(retained.get("admission_attempt_id", UUID.class))
+            .isEqualTo(f.request.admissionAttemptId());
+        assertThat(retained.get("outcome", String.class)).isEqualTo("COMMITTED");
+        // Decode the stored v1 proof field by field and bind every field to the observation.
+        byte[] proof = retained.get("canonical_readback", byte[].class);
+        var expected = ownerObservation.get();
+        var ascii = java.nio.charset.StandardCharsets.US_ASCII;
+        var fields = lengthPrefixedFields(proof);
+        assertThat(fields).hasSize(10);
+        assertThat(new String(fields.get(0), ascii))
+            .isEqualTo("account-capacity-owner-readback/v1");
+        assertThat(fields.get(1)).isEqualTo(expected.canonicalAttemptPayload());
+        assertThat(new String(fields.get(2), ascii))
+            .isEqualTo(expected.reservation().reservationId().toString());
+        assertThat(new String(fields.get(3), ascii))
+            .isEqualTo(Long.toString(expected.reservation().reservationFence()));
+        assertThat(new String(fields.get(4), ascii))
+            .isEqualTo(expected.authenticatedOwnerWorkload());
+        assertThat(new String(fields.get(5), ascii)).isEqualTo(expected.disposition().name());
+        assertThat(new String(fields.get(6), ascii)).isEqualTo(expected.proofId().toString());
+        assertThat(new String(fields.get(7), ascii))
+            .isEqualTo(Long.toString(expected.currentOwnerFence()));
+        assertThat(new String(fields.get(8), ascii)).isEqualTo(expected.authoritativeStateDigest());
+        assertThat(fields.get(9)).isEqualTo(expected.canonicalOwnerReadback());
+        // Separately, the stored digest is SHA-256 of the stored proof bytes.
+        assertThat(retained.get("readback_digest", String.class))
+            .isEqualTo(
+                java.util.HexFormat.of()
+                    .formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(proof)));
+        continue;
+      }
       assertThat(retained.get("outcome", String.class))
           .isEqualTo("QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION");
       assertThat(retained.get("canonical_readback")).isNull();
     }
   }
 
-  /** Genuine same-transaction fresh creation; controlled entitlement and owner execution source. */
-  private static CapacityPersistenceFixture capacityPersistenceFixture() {
-    return capacityPersistenceFixture(false);
+  /** Splits a proof of {@code <decimal length>:<bytes>} fields, failing on any trailing data. */
+  private static List<byte[]> lengthPrefixedFields(byte[] proof) {
+    var fields = new java.util.ArrayList<byte[]>();
+    int position = 0;
+    while (position < proof.length) {
+      int colon = position;
+      while (proof[colon] != ':') colon++;
+      int length =
+          Integer.parseInt(
+              new String(
+                  proof, position, colon - position, java.nio.charset.StandardCharsets.US_ASCII));
+      fields.add(java.util.Arrays.copyOfRange(proof, colon + 1, colon + 1 + length));
+      position = colon + 1 + length;
+    }
+    assertThat(position).isEqualTo(proof.length);
+    return fields;
   }
 
-  private static CapacityPersistenceFixture capacityPersistenceFixture(boolean expired) {
+  /** Genuine same-transaction fresh creation; controlled entitlement and owner execution source. */
+  private static CapacityPersistenceFixture capacityPersistenceFixture() {
     StorageContext c = storageContext();
     var fixture = storageFixture(c);
     var assembled = assembleStoredOwner(c, fixture, new AccountAuditOutboxRepository(c.dsl));
@@ -796,12 +843,12 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     var base =
         net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture.worldRequest(
             17L);
-    // A retained historical reservation is inserted through the same controlled source fixture.
-    // No live producer accepts stale evidence, and no immutable row or database clock is changed.
+    // The deferred guard checks PostgreSQL time, so the evaluation starts from a database sample.
     var now =
-        java.time.Instant.now()
-            .minusSeconds(expired ? 120 : 0)
-            .truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        c.dsl
+            .fetchSingle("SELECT clock_timestamp()")
+            .get(0, java.time.OffsetDateTime.class)
+            .toInstant();
     String json =
         new String(base.evidence().canonicalBytes(), java.nio.charset.StandardCharsets.UTF_8)
             .replace(base.identity().tenantId().toString(), tenant.toString())
@@ -858,8 +905,10 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                   evidence.evaluatedAt()),
               net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository.at(
                   evidence.expiresAt()));
-          return repository.create(
-              request, evidence.expiresAt(), Clock.fixed(evidence.evaluatedAt(), ZoneOffset.UTC));
+          return repository
+              .createWithLockedUsageIfQuotaAvailable(
+                  request, repository.usage(request), evidence.expiresAt())
+              .orElseThrow(() -> new AssertionError("Controlled fixture must have capacity"));
         });
     var owner =
         new net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner(
@@ -1751,14 +1800,14 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
         new DriverManagerDataSource(
             postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
     source.setSchema(schema);
-    Flyway.configure()
-        .dataSource(source)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    var migrations =
+        Flyway.configure()
+            .dataSource(source)
+            .schemas(schema)
+            .defaultSchema(schema)
+            .placeholders(Map.of("serviceSchema", schema))
+            .locations("classpath:db/migration");
+    migrations.load().migrate();
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var manager = new DataSourceTransactionManager(source);
     var transaction = new TransactionTemplate(manager);

@@ -8,24 +8,30 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
+import java.util.Objects;
 import java.util.Set;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Owner;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 
 /** Sole producer of the receiver's private exact-method TLS caller assertion. */
 public final class AccountTenantCapacityWorkloadGuard implements ServerInterceptor {
   private final Context.Key<String> caller = Context.key("tenant-capacity-authenticated-peer");
+  private final Context.Key<String> admissionDenialReader =
+      Context.key("tenant-capacity-denial-reader");
+  private final String gameSession;
   private final Set<String> allowed;
 
   public AccountTenantCapacityWorkloadGuard(String namespace) {
     if (!GrpcPeerIdentity.isValidNamespace(namespace))
       throw new IllegalArgumentException("Namespace required");
+    gameSession = TenantCapacityAdmission.expectedWorkload(namespace, Owner.GAME_SESSION);
     allowed =
         Set.of(
-            TenantCapacityAdmission.expectedWorkload(namespace, Owner.GAME_SESSION),
+            gameSession,
             TenantCapacityAdmission.expectedWorkload(namespace, Owner.WORLD_MANAGEMENT));
   }
 
@@ -36,20 +42,36 @@ public final class AccountTenantCapacityWorkloadGuard implements ServerIntercept
     return value;
   }
 
+  public String requireAdmissionDenialReader() {
+    String value = admissionDenialReader.get();
+    if (!gameSession.equals(value) || ambient()) throw Status.UNAUTHENTICATED.asRuntimeException();
+    return value;
+  }
+
   @Override
   public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
       ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
     var peer =
         GrpcPeerIdentity.fromSslSession(call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION));
-    if (peer.isEmpty()) return deny(call, Status.UNAUTHENTICATED);
-    if (ambient()
-        || !allowed.contains(peer.orElseThrow().uri())
-        || !AccountServiceGrpc.getCommitTenantCapacityAdmissionMethod()
+    if (peer.isEmpty()) return deny(call, Failure.AUTH_UNAVAILABLE);
+    if (ambient()) return deny(call, Failure.PERMISSION_DENIED);
+    String method = call.getMethodDescriptor().getFullMethodName();
+    String workload = peer.orElseThrow().uri();
+    if (AccountServiceGrpc.getCommitTenantCapacityAdmissionMethod()
             .getFullMethodName()
-            .equals(call.getMethodDescriptor().getFullMethodName()))
-      return deny(call, Status.PERMISSION_DENIED);
-    return Contexts.interceptCall(
-        Context.current().withValue(caller, peer.orElseThrow().uri()), call, headers, next);
+            .equals(method)
+        && allowed.contains(workload)) {
+      return Contexts.interceptCall(
+          Context.current().withValue(caller, workload), call, headers, next);
+    }
+    if (AccountServiceGrpc.getReadTenantCapacityAdmissionDenialMethod()
+            .getFullMethodName()
+            .equals(method)
+        && gameSession.equals(workload)) {
+      return Contexts.interceptCall(
+          Context.current().withValue(admissionDenialReader, workload), call, headers, next);
+    }
+    return deny(call, Failure.PERMISSION_DENIED);
   }
 
   private static boolean ambient() {
@@ -60,10 +82,10 @@ public final class AccountTenantCapacityWorkloadGuard implements ServerIntercept
   }
 
   private static <ReqT, RespT> ServerCall.Listener<ReqT> deny(
-      ServerCall<ReqT, RespT> call, Status status) {
-    call.close(
-        status.withDescription("Exact capacity owner workload and method required"),
-        new Metadata());
+      ServerCall<ReqT, RespT> call, Failure failure) {
+    // Close with the bounded capacity detail; the RPC is never dispatched.
+    var denied = failure.toStatusException();
+    call.close(denied.getStatus(), Objects.requireNonNull(denied.getTrailers()));
     return new ServerCall.Listener<>() {};
   }
 }
