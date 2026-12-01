@@ -32,7 +32,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    if: ${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) }}
+    # Runs for every event except a metadata-only PR edit: a skipped ancestor
+    # would also skip later jobs whose conditions lack a status function.
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null }}
     outputs:
       run_smoke_full: ${{ steps.compute.outputs.run_smoke_full }}
     steps:
@@ -46,6 +48,11 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
+            // Non-PR events classify nothing here; their own jobs decide scope.
+            if (context.eventName !== "pull_request") {
+              core.setOutput("run_smoke_full", "true");
+              return;
+            }
             // Classify the exact test merge this run builds. The live PR file list
             // can already describe a later head.
             const base = context.payload.pull_request.base.sha;
@@ -112,6 +119,7 @@ jobs:
               ".github/actions/setup-python/",
               ".github/actions/setup-gh/",
               ".env.sample",
+              "dev-tools/certs/ensure-dev-certs.sh",
               "dev-tools/smoke/",
               "dev-tools/minio/",
             ];
@@ -529,6 +537,7 @@ jobs:
                     ".github/actions/setup-python/",
                     ".github/actions/setup-gh/",
                     ".env.sample",
+                    "dev-tools/certs/ensure-dev-certs.sh",
                   ];
                   const workflowToolAuthorityPath = "config/workflow-tool-versions.env";
                   const runtimeFiles = new Set([
@@ -639,6 +648,7 @@ jobs:
               ".github/actions/setup-python/",
               ".github/actions/setup-gh/",
               ".env.sample",
+              "dev-tools/certs/ensure-dev-certs.sh",
             ];
             const runtimeFiles = new Set([
               ".dockerignore",

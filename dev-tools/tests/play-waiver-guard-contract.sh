@@ -16,6 +16,9 @@ import yaml
 workflow = yaml.load(Path(sys.argv[1]).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 steps = workflow["jobs"]["pr-local-smoke"]["steps"]
 guard, = (s for s in steps if s.get("name") == "Require successful runtime smoke and authenticated cleanup")
+# The terminal guard always runs and its failure fails the job.
+assert guard.get("if") in ("always()", "${{ always() }}"), guard.get("if")
+assert str(guard.get("continue-on-error", "false")).lower() == "false"
 marker, = (s for s in steps if s.get("id") == "canonical-play-transition")
 Path(sys.argv[2], "guard.js").write_text(guard["with"]["script"])
 Path(sys.argv[2], "marker.txt").write_text(marker["if"])

@@ -188,8 +188,9 @@ with tempfile.TemporaryDirectory(prefix="preview-cleanup-proof-contract-") as tm
     assert result.returncode == 0, (result.stdout,result.stderr)
     options=json.loads((state/"delete-options").read_text())
     assert options["preconditions"] == {"uid":"uid-original","resourceVersion":"7"}
-    result,_=scenario("marker-changed-before-delete",delete={"MOCK_LIVE_RESOURCE_VERSION":"8"},should_delete=True)
+    result,conflict=scenario("marker-changed-before-delete",delete={"MOCK_LIVE_RESOURCE_VERSION":"8"},should_delete=True)
     assert result.returncode != 0, "an update after the proof marker read must fail the delete"
+    assert not (conflict/"deleted").exists() or (conflict/"deleted").read_text() != "yes", "a rejected DELETE must leave the namespace"
     assert (state/"deleted").read_text() == "yes"
 
 print("Isolated preview cleanup proof workflow contract passed.")

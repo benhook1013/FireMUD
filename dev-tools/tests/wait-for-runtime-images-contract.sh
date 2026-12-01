@@ -24,7 +24,7 @@ case "$url" in
     [[ -z "${FAKE_EXPECT_TAG:-}" || "${url##*/manifests/}" == "$FAKE_EXPECT_TAG" ]] || exit 7
     if [[ -n "${FAKE_LATE_SERVICE:-}" && "$service" == "$FAKE_LATE_SERVICE" && ! -e "$FAKE_LATE_MARKER" ]]; then
       : >"$FAKE_LATE_MARKER"
-      printf 404
+      printf '%s' "${FAKE_LATE_STATUS:-404}"
     elif [[ -n "${FAKE_PRESENT_SERVICES:-}" ]]; then
       if [[ " $FAKE_PRESENT_SERVICES " == *" $service "* ]]; then printf 200; else printf 404; fi
     else
@@ -79,6 +79,16 @@ if ! FAKE_MANIFEST_STATUS=200 FAKE_LATE_SERVICE=world-management-service FAKE_LA
   fail "a set completed on a later poll must pass"
 fi
 [[ -e "$work/late" ]] || fail "the late image was never looked up"
+
+# A rejected registry token is retried with a fresh exchange on a later poll.
+rm -f "$work/late"
+if ! FAKE_MANIFEST_STATUS=200 FAKE_LATE_SERVICE=account-service FAKE_LATE_STATUS=401 FAKE_LATE_MARKER="$work/late" \
+  PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD GHCR_USERNAME=u GHCR_TOKEN=t \
+  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 timeout 20 \
+  bash "$WAIT" "$merge" "$base" "$head" >"$work/out" 2>&1; then
+  fail "a wait must recover after one rejected token"
+fi
+grep -Fq "GHCR lookup failed; retrying." "$work/out" || fail "the rejected token must be retried"
 
 # The one-SHA develop wait reads the plain SHA tag for the 11 services only.
 run_develop_wait() {

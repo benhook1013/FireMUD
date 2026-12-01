@@ -1672,7 +1672,7 @@ async function smokeFull(parents) {
     assert.equal(args.ref, merge);
     return {data: {parents: parents.map(sha => ({sha}))}};
   }};
-  await compute(github, {repo: {owner: "o", repo: "r"}, sha: merge,
+  await compute(github, {eventName: "pull_request", repo: {owner: "o", repo: "r"}, sha: merge,
     payload: {pull_request: {number: 7, base: {sha: base}, head: {sha: head}}}},
     {setOutput: (k, v) => { outputs[k] = v; }, warning() {}});
   return outputs.run_smoke_full;
@@ -1680,6 +1680,11 @@ async function smokeFull(parents) {
 (async () => {
   assert.equal(await smokeFull([base, head]), "false", "an exact docs-only merge skips smoke");
   assert.equal(await smokeFull(["e".repeat(40), head]), "true", "a stale event merge runs smoke");
+  // Non-PR events report full scope so later jobs are never skipped by a skipped detector.
+  const pushOutputs = {};
+  await compute({}, {eventName: "workflow_run", repo: {owner: "o", repo: "r"}, payload: {}},
+    {setOutput: (k, v) => { pushOutputs[k] = v; }, warning() {}});
+  assert.equal(pushOutputs.run_smoke_full, "true");
 })().catch(error => { console.error(error); process.exitCode = 1; });
 NODE
 

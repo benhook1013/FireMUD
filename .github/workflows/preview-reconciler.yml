@@ -550,7 +550,9 @@ jobs:
                             # YAML; only the GitHub association (or, when it is empty, the
                             # native refs/pull path) binds such a run to this PR, and only a
                             # run of the current head can render it.
-                            and (.event != "pull_request" or (.head_sha == $head_sha and (
+                            # The run must also be the canonical preview workflow file.
+                            and (.event != "pull_request" or (.head_sha == $head_sha
+                              and ((.path // "") | startswith(".github/workflows/preview.yml")) and (
                               ((.pull_requests // []) | any(.number == $pr))
                               or ((.pull_requests // []) == [] and .path == ".github/workflows/preview.yml@refs/pull/\($pr)/merge"))))
                             and (

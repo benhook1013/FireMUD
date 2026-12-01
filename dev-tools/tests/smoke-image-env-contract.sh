@@ -404,7 +404,10 @@ import yaml
 
 workflow = yaml.safe_load(Path(sys.argv[1]).read_text())
 steps = (step for job in workflow["jobs"].values() for step in job["steps"])
-print(next(step["run"] for step in steps if step.get("name") == "🧹 Stop Smoke Stack"))
+stop = next(step for step in steps if step.get("name") == "🧹 Stop Smoke Stack")
+# Teardown must run after a failure too.
+assert stop.get("if") in ("always()", "${{ always() }}"), stop.get("if")
+print(stop["run"])
 PY_STOP
   local retained_run_id="$TEST_RUN_ID-deliberate-keep"
   local check_stop_config=true

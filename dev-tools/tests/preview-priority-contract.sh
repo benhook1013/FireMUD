@@ -2549,7 +2549,7 @@ reconciler_pull_request_target_output="$TEMP_DIR/reconciler-pull-request-target.
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD=head-901 \
     FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5254,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5254,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/preview.yml","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
 ) > "$reconciler_pull_request_target_output"
@@ -2591,6 +2591,21 @@ PREVIEW_MAX_ACTIVE=2 \
 ) > "$reconciler_native_path_output"
 grep -Fq "trusted consumer run 5257" "$reconciler_native_path_output"
 test ! -e "$FAKE_DISPATCH_LOG"
+
+reset_case
+# A same-named run from another workflow file cannot defer repair.
+reconciler_other_workflow_output="$TEMP_DIR/reconciler-other-workflow.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 \
+    FAKE_PR_901_REQUESTED_HEAD=head-901 \
+    FAKE_PR_901_PROOF_COMPLETE=false \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5259,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/other.yml","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+PREVIEW_MAX_ACTIVE=2 \
+    bash "$RECONCILER_RUN"
+) > "$reconciler_other_workflow_output" 2>&1
+grep -Fq 'client_payload[pr_number]=901' "$FAKE_DISPATCH_LOG"
 
 reset_case
 # A queued run of an older head cannot render the current one, so repair proceeds.
@@ -3239,6 +3254,7 @@ prune_step = next(
 )
 prune_run = prune_step["run"]
 assert "HOSTED_IDENTITY_REQUESTER_CREDENTIALS_AVAILABLE" in prune_step["env"]
+assert prune_step["env"]["HOSTED_IDENTITY_MODE"] == "${{ steps.certificate-identity.outputs.mode }}"
 assert "--retire-terminal-identities" in prune_run
 assert "prune-stale-preview-namespaces.sh --apply" in prune_run
 assert "HOSTED_IDENTITY_REQUESTER_CREDENTIALS_AVAILABLE\" == true" in prune_run
