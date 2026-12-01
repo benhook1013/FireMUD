@@ -12,6 +12,10 @@ BEGIN
         RAISE EXCEPTION 'Capacity evidence requires a fresh unclaimed charge and READ COMMITTED' USING ERRCODE='23514';
     END IF;
     PERFORM require_gs_capacity_send_owner(NEW.tenant_id,NEW.admission_id,NEW.selected_owner_id,NEW.selected_owner_fence);
+    -- Lock the transition before the budget (region -> transition -> budget) so a concurrent
+    -- abort cannot commit ABORTED between this PROVISIONAL check and the insert.
+    PERFORM 1 FROM game_session_canonical_binding_transition
+        WHERE transition_id=NEW.admission_id FOR SHARE;
     SELECT * INTO limits FROM game_session_capacity_evidence_budget
         WHERE tenant_id=NEW.tenant_id FOR UPDATE;
     IF NOT FOUND OR limits.maximum_retained_records IS NULL THEN
@@ -135,7 +139,6 @@ LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
         ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
         ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
         ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql'),
-        ('1065.0.16','V1065.0.16__retain_exact_initial_timeline_no_write_release.sql'),
         ('1065.0.17','V1065.0.17__retain_capacity_send_boundary.sql'),
         ('1065.0.18','V1065.0.18__require_exact_region_transfer_receipt_custody.sql'),
         ('1065.0.19','V1065.0.19__bind_region_transfer_workload_namespace.sql'),

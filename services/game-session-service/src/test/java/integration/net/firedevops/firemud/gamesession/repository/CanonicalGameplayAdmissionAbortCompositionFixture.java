@@ -193,22 +193,6 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         MigrationVersion.LATEST);
   }
 
-  static CanonicalGameplayAdmissionAbortCompositionFixture atMigrationFrontier(
-      DriverManagerDataSource accountDataSource,
-      Candidate accountCandidate,
-      RedisClient issuerRedisClient,
-      MigrationVersion migrationTarget) {
-    return new CanonicalGameplayAdmissionAbortCompositionFixture(
-        accountDataSource,
-        accountCandidate,
-        issuerRedisClient,
-        0,
-        Objects.requireNonNull(migrationTarget, "migrationTarget"),
-        (data, intent) -> {},
-        false,
-        null);
-  }
-
   private CanonicalGameplayAdmissionAbortCompositionFixture(
       DriverManagerDataSource accountDataSource,
       Candidate accountCandidate,

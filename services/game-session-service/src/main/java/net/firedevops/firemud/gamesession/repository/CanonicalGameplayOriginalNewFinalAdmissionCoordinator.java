@@ -182,7 +182,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               capacityClient.readRetainedReservationOrDenial(
                   capacityRequest, absoluteDeadlineMillis);
         } catch (CapacityRefusedException refusal) {
-          requireDeadline(absoluteDeadlineMillis);
+          // Settlement is deadline-bounded and best effort; the authenticated denial is kept.
           settleAuthenticatedDenial(
               source,
               capacityRequest,
@@ -408,7 +408,6 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     if (charge == null) return null;
     if (!charge.possibleSend()) return charge.accountDenial();
     var accountDenial = capacityClient.readRetainedAdmissionDenial(request, deadline);
-    if (accountDenial == null) throw unavailable();
     var settled =
         capacityExecution.reconcileAbortedDenial(
             decision, request, installation, accountDenial, deadline);

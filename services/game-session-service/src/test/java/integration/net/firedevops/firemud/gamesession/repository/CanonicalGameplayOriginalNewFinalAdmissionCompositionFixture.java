@@ -811,28 +811,6 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       long deadline,
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
-          capacityRequest) {
-    return complete(
-        admission,
-        installation,
-        account,
-        jwks,
-        originalLoginJwt,
-        deadline,
-        capacityClient,
-        capacityRequest,
-        CLOCK);
-  }
-
-  private Receipt complete(
-      CanonicalGameplayAdmissionDecision admission,
-      CanonicalGameplayRegionLeaseOwner.Installation installation,
-      AccountGameplayAdmissionLeaseClient account,
-      AccountPublicJwksCache jwks,
-      String originalLoginJwt,
-      long deadline,
-      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
-      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest,
       Clock coordinatorClock) {
     // Recreate the coordinator and its SQL/INITIAL/issuer/final owners on every invocation.

@@ -66,7 +66,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         ExecutorService executor = Executors.newSingleThreadExecutor();
         var blocker =
             java.sql.DriverManager.getConnection(
-                postgresContainer().getJdbcUrl(),
+                rawWorkerUrl(),
                 postgresContainer().getUsername(),
                 postgresContainer().getPassword())) {
       var dispatched = proof.newIndependentControlledOriginExecution();
@@ -206,7 +206,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   }
 
   @Test
-  void selectedOwnerSettlesExactDenialAfterRecordedAccountAbort() throws Exception {
+  void accountAbortWaitsUntilTheSelectedOwnerSettlesTheExactDenial() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
       var original = proof.execution;
       var selected =
@@ -215,12 +215,29 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
       proof.authorizeAccountSend(original);
       assertThat(proof.executionState(original)).isNull();
-      assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
+      // The PROVISIONAL source is the only one that can settle the denial, so abort waits for it.
+      assertThatThrownBy(() -> proof.fixture.recordOriginalAccountAbort())
+          .hasMessageContaining("waits for its undispatched capacity charge to settle");
 
       proof
           .capacity(proof.sql)
           .settleDeniedCharge(
               proof.admission, original.request(), selected, denial, transferDeadline());
+      assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
+      CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
+          proof.sql, original.transitionId());
+      // Once ABORTED commits, the locked PROVISIONAL check refuses any new charge for it.
+      var afterAbort = proof.newIndependentControlledOriginExecution();
+      assertThatThrownBy(() -> proof.precharge(afterAbort)).isInstanceOf(RuntimeException.class);
+      assertThat(
+              proof.sql.fetchCount(
+                  org.jooq.impl.DSL.table("game_session_capacity_evidence_charge"),
+                  org.jooq
+                      .impl
+                      .DSL
+                      .field("admission_attempt_id")
+                      .eq(afterAbort.request().admissionAttemptId())))
+          .isZero();
 
       String chargeSql =
           "SELECT account_denial_id,account_denial_kind FROM game_session_capacity_evidence_charge"
@@ -677,41 +694,33 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   }
 
   @Test
-  void freezeHoldingRegionRowMakesActualAuthorizationWaitThenRefuseBeforeDispatch()
-      throws Exception {
+  void freezeHoldingRegionRowMakesALateChargeWaitThenRefuse() throws Exception {
     try (var proof = new TransferSqlProof();
-        var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(
-                proof.admission.candidate(), Clock.systemUTC());
-        var raw = credential.template();
-        var template = raw.bindCapacityExecution(proof.execution);
         var gate = new RegionRowLockGate();
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
-      var seeded = proof.newIndependentControlledOriginExecution();
-      proof.seedUndeliveredDispatch(seeded);
-      var account = proof.controlledAccountOpen();
-      var issuer = proof.issuerOpen();
-      proof.authorizeAccountSend(proof.execution);
-      var freezing = proof.transfers(gate.attach(proof.sql));
+      // The original charge is dispatched first, so the freeze may proceed.
+      proof.seedUndeliveredDispatch(proof.execution);
+      var late = proof.newIndependentControlledOriginExecution();
       Future<UUID> freeze =
           executor.submit(() ->
-              freezing.within(
-                  transferDeadline(), ignored -> freezing.begin(proof.scope, proof.prior)));
+              gate.attach(proof.sql)
+                  .transactionResult(configuration -> {
+                    DSLContext transaction = DSL.using(configuration);
+                    transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                    transaction.fetchSingle(
+                        "SELECT 1 FROM game_session_region_runtime_status"
+                            + " WHERE tenant_id=? AND game_instance_id=? AND region_id=?"
+                            + " FOR UPDATE",
+                        proof.scope.tenantId(),
+                        proof.scope.gameInstanceId(),
+                        proof.scope.regionId());
+                    return proof.insertRawFrozenTransfer(transaction);
+                  }));
       gate.awaitLock();
       Future<?> refused =
           executor.submit(() -> {
-            assertThatThrownBy(() ->
-                    proof
-                        .capacity(proof.sql)
-                        .authorize(
-                            proof.admission,
-                            template,
-                            account,
-                            issuer,
-                            proof.execution,
-                            transferDeadline()))
+            assertThatThrownBy(() -> proof.precharge(late))
                 .isExactlyInstanceOf(IllegalStateException.class)
-                .hasMessage("Original NEW capacity execution is indeterminate")
                 .hasStackTraceContaining(
                     "CanonicalGameplayOriginalNewCapacityExecutionOwner.requireSelectedOwner");
           });
@@ -723,92 +732,69 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       }
       UUID id = freeze.get(10, TimeUnit.SECONDS);
       refused.get(10, TimeUnit.SECONDS);
-      assertThat(proof.executionState(proof.execution)).isNull();
-      assertThat(proof.executionState(seeded)).isEqualTo("INSTALL_DISPATCHED");
-      assertThat(proof.physicalExecutionExists(proof.execution)).isFalse();
-      // The INSERT trigger independently takes the same row lock and rejects raw late dispatch.
-      assertSqlGuard(
-          () -> proof.insertExecution(proof.sql, proof.execution, "INSTALL_DISPATCHED", null));
-      List<CanonicalGameplayRegionOwnerTransferRepository.Item> captured =
-          proof.transfers.within(transferDeadline(), ignored -> proof.transfers.capture(id));
-      assertThat(captured)
-          .extracting(item -> item.execution().digest())
-          .containsExactly(seeded.digest());
+      assertThat(
+              proof.sql.fetchOne(
+                  "SELECT 1 FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                  late.request().admissionAttemptId()))
+          .isNull();
+      proof.insertRawTransferItem(proof.sql, id, 0);
+      assertThat(proof.transferExecutionDigests(id)).containsExactly(proof.execution.digest());
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
     }
   }
 
   @Test
-  void rawFrozenTransferInsertLocksExactCurrentRegionBeforeLateCapacityDispatch() throws Exception {
+  void freezeWaitsForAConcurrentPrechargeThenRefusesItsUndispatchedCharge() throws Exception {
     try (var proof = new TransferSqlProof();
-        var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(
-                proof.admission.candidate(), Clock.systemUTC());
-        var raw = credential.template();
-        var template = raw.bindCapacityExecution(proof.execution);
+        var gate = new RegionRowLockGate();
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
-      var account = proof.controlledAccountOpen();
-      var issuer = proof.issuerOpen();
-      var inserted = new CountDownLatch(1);
-      var release = new CountDownLatch(1);
-      var blockerPid = new AtomicInteger();
+      proof.seedUndeliveredDispatch(proof.execution);
+      var late = proof.newIndependentControlledOriginExecution();
+      Future<?> charge =
+          executor.submit(() ->
+              proof
+                  .capacity(gate.attach(proof.sql))
+                  .precharge(
+                      proof.admission,
+                      late.request(),
+                      new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                          late.selectedOwnerId(), late.selectedOwnerFence()),
+                      transferDeadline()));
+      gate.awaitLock();
       String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
-      Future<UUID> freeze =
+      Future<?> freeze =
           executor.submit(() -> {
             try (var connection =
                 java.sql.DriverManager.getConnection(
-                    postgresContainer().getJdbcUrl(),
+                    rawWorkerUrl(),
                     postgresContainer().getUsername(),
                     postgresContainer().getPassword())) {
               connection.setSchema(schema);
               connection.setAutoCommit(false);
               DSLContext rawSql = DSL.using(connection, SQLDialect.POSTGRES);
               rawSql.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-              UUID transferId = proof.insertRawFrozenTransfer(rawSql);
-              blockerPid.set(rawSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-              inserted.countDown();
-              if (!release.await(4, TimeUnit.SECONDS))
-                throw new AssertionError("Raw frozen-insert gate was not released");
-              connection.commit();
-              return transferId;
+              assertThatThrownBy(() -> proof.insertRawFrozenTransfer(rawSql))
+                  .hasMessageContaining(
+                      "Undispatched capacity charge blocks region transfer freeze");
+              connection.rollback();
             }
-          });
-      awaitGate(inserted, freeze, "Raw frozen insert did not reach its transaction gate");
-      Future<?> refused =
-          executor.submit(() -> {
-            assertThatThrownBy(() ->
-                    proof
-                        .capacity(proof.sql)
-                        .authorize(
-                            proof.admission,
-                            template,
-                            account,
-                            issuer,
-                            proof.execution,
-                            transferDeadline()))
-                .isExactlyInstanceOf(IllegalStateException.class)
-                .hasMessage("Original NEW capacity execution is indeterminate")
-                .hasStackTraceContaining(
-                    "CanonicalGameplayOriginalNewCapacityExecutionOwner.requireSelectedOwner");
+            return null;
           });
       try {
-        assertDatabaseWaitsFor(proof.sql, blockerPid.get());
-        assertThat(refused.isDone()).isFalse();
+        assertDatabaseWaitsFor(proof.sql, gate.backendPid());
+        assertThat(freeze.isDone()).isFalse();
       } finally {
-        release.countDown();
+        gate.release();
       }
-      UUID transferId = freeze.get(10, TimeUnit.SECONDS);
-      refused.get(10, TimeUnit.SECONDS);
-      assertThat(proof.executionState(proof.execution)).isNull();
-      assertThat(proof.physicalExecutionExists(proof.execution)).isFalse();
+      charge.get(10, TimeUnit.SECONDS);
+      freeze.get(10, TimeUnit.SECONDS);
       assertThat(
               proof
                   .sql
-                  .fetchSingle(
-                      "SELECT state FROM game_session_region_owner_transfer WHERE transfer_id=?",
-                      transferId)
-                  .get(0, String.class))
-          .isEqualTo("FROZEN");
+                  .fetchSingle("SELECT count(*) FROM game_session_region_owner_transfer")
+                  .get(0, Long.class))
+          .isZero();
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
     }
   }
 
@@ -842,7 +828,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           executor.submit(() -> {
             try (var connection =
                 java.sql.DriverManager.getConnection(
-                    postgresContainer().getJdbcUrl(),
+                    rawWorkerUrl(),
                     postgresContainer().getUsername(),
                     postgresContainer().getPassword())) {
               connection.setSchema(schema);
@@ -920,7 +906,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
       try (var connection =
           java.sql.DriverManager.getConnection(
-              postgresContainer().getJdbcUrl(),
+              rawWorkerUrl(),
               postgresContainer().getUsername(),
               postgresContainer().getPassword())) {
         connection.setSchema(schema);
@@ -1151,7 +1137,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           executor.submit(() -> {
             try (var connection =
                 java.sql.DriverManager.getConnection(
-                    postgresContainer().getJdbcUrl(),
+                    rawWorkerUrl(),
                     postgresContainer().getUsername(),
                     postgresContainer().getPassword())) {
               connection.setSchema(schema);
@@ -1196,14 +1182,16 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       }
       itemInsert.get(10, TimeUnit.SECONDS);
       assertThat(oldSnapshotCompletion.get(10, TimeUnit.SECONDS)).isEqualTo("40001");
-      assertSqlGuard(() ->
-          proof.sql.execute(
-              "UPDATE game_session_region_owner_transfer SET state='COMPLETED',"
-                  + "new_owner_id='sql-proof-successor',new_owner_fence=?,new_lease_correlation=?"
-                  + " WHERE transfer_id=?",
-              proof.prior.executorFence().longValueExact() + 1,
-              "e".repeat(64),
-              transferId));
+      // The READ COMMITTED control must fail on the captured child itself.
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer SET state='COMPLETED',"
+                      + "new_owner_id='sql-proof-successor',new_owner_fence=?,new_lease_correlation=?"
+                      + " WHERE transfer_id=?",
+                  proof.prior.executorFence().longValueExact() + 1,
+                  "e".repeat(64),
+                  transferId))
+          .hasMessageContaining("Captured region transfer requires complete current verification");
       assertThat(
               proof
                   .sql
@@ -1517,7 +1505,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           executor.submit(() -> {
             try (var connection =
                 java.sql.DriverManager.getConnection(
-                    postgresContainer().getJdbcUrl(),
+                    rawWorkerUrl(),
                     postgresContainer().getUsername(),
                     postgresContainer().getPassword())) {
               connection.setSchema(schema);
@@ -1567,6 +1555,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   void transferCompletionRequiresQualifiedSuccessorAtCommit(boolean installPausedSuccessor)
       throws Exception {
     try (var proof = new TransferSqlProof()) {
+      // Settle the fixture's precharge so only successor qualification blocks completion.
+      proof.settle(proof.execution, UUID.randomUUID());
       UUID transfer = proof.insertRawFrozenTransfer(proof.sql);
       String frozen = proof.transferImage(transfer);
       String successor = "sql-proof-successor";
@@ -1723,5 +1713,90 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           .containsExactly(firstDispatch.receiptId(), secondDispatch.receiptId());
       assertThat(proof.transferImage(transfer)).isEqualTo(pinned);
     }
+  }
+
+  @Test
+  void undispatchedChargeRefusesTheFreezeSoItsDenialStillSettlesBeforeHandoff() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      var original = proof.execution;
+      proof.precharge(original);
+      // The freeze is refused first, so the region never reaches the state where settlement
+      // (which needs an unfrozen selected owner) and transfer completion block each other.
+      assertThatThrownBy(() -> proof.insertRawFrozenTransfer(proof.sql))
+          .hasMessageContaining("Undispatched capacity charge blocks region transfer freeze");
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle("SELECT count(*) FROM game_session_region_owner_transfer")
+                  .get(0, Long.class))
+          .isZero();
+      var selected =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+              original.selectedOwnerId(), original.selectedOwnerFence());
+      var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
+      proof
+          .capacity(proof.sql)
+          .settleDeniedCharge(
+              proof.admission, original.request(), selected, denial, transferDeadline());
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT account_denial_id FROM game_session_capacity_evidence_charge"
+                          + " WHERE admission_attempt_id=?",
+                      original.request().admissionAttemptId())
+                  .get(0, UUID.class))
+          .isEqualTo(denial.durableDenialId());
+      UUID transfer = proof.insertRawFrozenTransfer(proof.sql);
+      assertThat(
+              proof
+                  .rawCompleteAndInstall(transfer, "charge-successor", "e".repeat(64), false)
+                  .ownerInstanceId())
+          .isEqualTo("charge-successor");
+    }
+  }
+
+  @Test
+  void firstFenceReceiptNeedsRecordedDispatchButExactReceiptCarriesForward() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      String receiptSql =
+          "UPDATE game_session_region_owner_transfer_item SET fence_readback=?,"
+              + "incarnation_digest=?,before_payload_digest=?,after_payload_digest=?"
+              + " WHERE transfer_id=?";
+      String digest = "sha256:" + "a".repeat(64);
+      byte[] readback = ascii("controlled-readback");
+      UUID first = proof.insertRawFrozenTransfer(proof.sql);
+      proof.insertRawTransferItem(proof.sql, first, 0);
+      String undispatched = proof.itemImage(first);
+      assertThatThrownBy(
+              () -> proof.sql.execute(receiptSql, readback, digest, digest, digest, first))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      assertThat(proof.itemImage(first)).isEqualTo(undispatched);
+
+      proof.retainControlledTransferReceipt(first);
+      var installed = proof.rawCompleteAndInstall(first, "carry-successor", "e".repeat(64), false);
+      UUID second = proof.insertRawFrozenTransfer(proof.sql, proof.scope, installed);
+      proof.insertRawTransferItem(proof.sql, second, 0);
+      byte[] other = ascii("other-readback");
+      assertThatThrownBy(() -> proof.sql.execute(receiptSql, other, digest, digest, digest, second))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      // The same receipt under a different storage incarnation is not a carry-forward.
+      String otherIncarnation = "sha256:" + "b".repeat(64);
+      assertThatThrownBy(() ->
+              proof.sql.execute(receiptSql, readback, otherIncarnation, digest, digest, second))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      assertThat(proof.sql.execute(receiptSql, readback, digest, digest, digest, second))
+          .isEqualTo(1);
+    }
+  }
+
+  /** Raw worker connections get finite timeouts so a stalled reply cannot hang the test. */
+  private String rawWorkerUrl() {
+    String url = postgresContainer().getJdbcUrl();
+    return url + (url.contains("?") ? "&" : "?") + "connectTimeout=3&socketTimeout=30";
   }
 }

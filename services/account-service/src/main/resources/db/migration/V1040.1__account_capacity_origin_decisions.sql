@@ -8,10 +8,13 @@ CREATE TABLE account_capacity_origin_decisions (
   mutation_digest text NOT NULL CHECK (mutation_digest ~ '^[0-9a-f]{64}$'),
   canonical_payload bytea NOT NULL CHECK (octet_length(canonical_payload) BETWEEN 1 AND 524288),
   refusal_code text,
+  evaluation_identity varchar(71) REFERENCES account_tenant_capacity_evaluations(evaluation_identity),
   decision text NOT NULL CHECK (decision IN ('ACCEPTED', 'NO_ACCEPT')),
   decision_id uuid NOT NULL UNIQUE CHECK (decision_id <> '00000000-0000-0000-0000-000000000000'),
   PRIMARY KEY (tenant_uuid, request_id, admission_id, capacity_rearm_fence),
   CHECK (decision <> 'NO_ACCEPT' OR capacity_rearm_fence = 1),
+  CONSTRAINT account_capacity_origin_evaluation_required
+      CHECK (decision <> 'ACCEPTED' OR evaluation_identity IS NOT NULL),
   CONSTRAINT account_capacity_origin_refusal_code_check CHECK (
       refusal_code IS NULL OR (
           decision = 'NO_ACCEPT'
@@ -59,6 +62,7 @@ CREATE FUNCTION account_capacity_origin_reservation_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
   -- Existing reservation recovery does not need invented historical origin evidence.
+  -- The reservation state guard independently keeps the evaluation immutable within an attempt.
   IF TG_OP = 'UPDATE' AND NEW.tenant_uuid = OLD.tenant_uuid
       AND NEW.request_id = OLD.request_id AND NEW.admission_id = OLD.admission_id
       AND NEW.mutation_digest = OLD.mutation_digest
@@ -80,7 +84,8 @@ BEGIN
         AND d.capacity_rearm_fence = NEW.capacity_rearm_fence
         AND d.admission_attempt_id = NEW.admission_attempt_id
         AND d.mutation_digest = NEW.mutation_digest
-        AND d.canonical_payload = NEW.canonical_payload AND d.decision = 'ACCEPTED') THEN
+        AND d.canonical_payload = NEW.canonical_payload
+        AND d.evaluation_identity = NEW.evaluation_identity AND d.decision = 'ACCEPTED') THEN
     RAISE EXCEPTION 'Exact Account ACCEPTED origin decision required';
   END IF;
   RETURN NEW;
@@ -100,7 +105,8 @@ BEGIN
         AND r.capacity_rearm_fence = NEW.capacity_rearm_fence
         AND r.admission_attempt_id = NEW.admission_attempt_id
         AND r.mutation_digest = NEW.mutation_digest
-        AND r.canonical_payload = NEW.canonical_payload) THEN
+        AND r.canonical_payload = NEW.canonical_payload
+        AND r.evaluation_identity = NEW.evaluation_identity) THEN
     RAISE EXCEPTION 'ACCEPTED origin decision must commit with exact reservation';
   END IF;
   IF NEW.decision = 'NO_ACCEPT' AND EXISTS (
@@ -197,7 +203,7 @@ CREATE TRIGGER account_capacity_origin_refusal_budget_required
     FOR EACH ROW EXECUTE FUNCTION require_account_capacity_origin_refusal_budget();
 
 CREATE OR REPLACE FUNCTION account_tenant_capacity_exact_usage() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-DECLARE held NUMERIC; used NUMERIC; actual account_tenant_capacity_usage%ROWTYPE;
+DECLARE held NUMERIC; used NUMERIC; actual account_tenant_capacity_usage%ROWTYPE; observed TIMESTAMPTZ;
 BEGIN
     SELECT * INTO actual FROM account_tenant_capacity_usage
         WHERE tenant_uuid = NEW.tenant_uuid AND owner_service = NEW.owner_service FOR UPDATE;
@@ -208,16 +214,29 @@ BEGIN
     IF actual.tenant_uuid IS NULL OR held <> actual.held_units OR used <> actual.used_units THEN
         RAISE EXCEPTION 'Capacity usage differs from its complete durable reservation inventory' USING ERRCODE = '23514';
     END IF;
-    -- This runs after inventory validation for a new reservation attempt. Later
-    -- recovery or settlement of the same retained attempt may occur after expiry.
+    -- This runs after inventory validation for a new reservation attempt. PostgreSQL time
+    -- is the sole lifetime authority. Later recovery or settlement of the same retained
+    -- attempt may occur after expiry.
     IF TG_TABLE_NAME = 'account_tenant_capacity_reservations' THEN
         IF TG_OP = 'INSERT' OR NEW.admission_attempt_id IS DISTINCT FROM OLD.admission_attempt_id THEN
+            observed := clock_timestamp();
             IF NOT EXISTS (
-                SELECT 1 FROM account_tenant_capacity_evaluations evaluation
-                WHERE evaluation.evaluation_identity = NEW.evaluation_identity
-                  AND evaluation.expires_at > clock_timestamp()
+                SELECT 1 FROM account_capacity_origin_decisions origin
+                JOIN account_tenant_capacity_evaluations evaluation
+                  ON evaluation.evaluation_identity = origin.evaluation_identity
+                WHERE origin.tenant_uuid = NEW.tenant_uuid AND origin.request_id = NEW.request_id
+                  AND origin.admission_id = NEW.admission_id
+                  AND origin.capacity_rearm_fence = NEW.capacity_rearm_fence
+                  AND origin.admission_attempt_id = NEW.admission_attempt_id
+                  AND origin.mutation_digest = NEW.mutation_digest
+                  AND origin.canonical_payload = NEW.canonical_payload
+                  AND origin.decision = 'ACCEPTED'
+                  AND origin.evaluation_identity = NEW.evaluation_identity
+                  AND evaluation.evaluated_at <= observed AND observed < evaluation.expires_at
+                  AND NEW.expires_at > evaluation.evaluated_at
+                  AND NEW.expires_at <= evaluation.expires_at
             ) THEN
-                RAISE EXCEPTION 'Retained capacity evaluation expired before deferred reservation validation'
+                RAISE EXCEPTION 'Retained capacity evaluation is outside its lifetime at deferred reservation validation'
                     USING ERRCODE = 'P1040';
             END IF;
         END IF;

@@ -1227,7 +1227,11 @@ class AccountGameplayAdmissionProtectedEntryPrototypeIntegrationTest {
                 .transaction()
                 .execute(status ->
                     repository.confirmFinalAdmission(
-                        committed, databaseNow - 2L, databaseNow - 1L, authenticatedReadback)))
+                        // A window that ended well before the sample, robust to clock steps.
+                        committed,
+                        databaseNow - 120_000L,
+                        databaseNow - 60_000L,
+                        authenticatedReadback)))
         .hasMessageContaining("Original-new bound gameplay issuance is unavailable");
     var unconfirmed =
         context.transaction().execute(status -> repository.readByLease(committed.leaseId()));

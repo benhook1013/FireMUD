@@ -374,7 +374,7 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     byte[] servingSessionKey = ascii(installation.sessionKey());
     byte[] servingSession = admin.get(servingSessionKey);
     assertThat(servingSession).containsExactly(committed);
-    admin.del(servingSessionKey);
+    assertThat(admin.pexpire(servingSessionKey, 0)).isTrue();
     try {
       assertThatThrownBy(this::actualTransferHandoff)
           .isInstanceOf(IllegalStateException.class)

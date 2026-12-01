@@ -7,6 +7,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -58,6 +59,9 @@ public final class AccountTenantCapacityClient
     this.expectedPeer = "spiffe://firemud/ns/" + namespace + "/sa/account-service";
     this.clock = Objects.requireNonNull(clock);
   }
+
+  private static final long MAX_CLOCK_BRACKET_MILLIS = 50;
+  private static final int MAX_CLOCK_BRACKETS = 3;
 
   public void init() throws IOException {
     requireNoAmbientSql("Capacity client initialization requires no SQL transaction");
@@ -152,13 +156,24 @@ public final class AccountTenantCapacityClient
     }
   }
 
-  /** Reads the exact original outcome without granting a second commit. */
+  /**
+   * Reads the exact original outcome without granting a second commit. Recovery usually follows an
+   * expired or cancelled admission call, so the read runs in a forked Context bounded only by its
+   * own absolute deadline and the five-second cap.
+   */
   public Result readRetainedAdmissionOutcome(Request request, long absoluteDeadlineMillis) {
-    var response =
-        invoke(
-            request,
-            absoluteDeadlineMillis,
-            AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome);
+    Context recovery = Context.current().fork();
+    Context previous = recovery.attach();
+    final CommitTenantCapacityAdmissionResponse response;
+    try {
+      response =
+          invoke(
+              request,
+              absoluteDeadlineMillis,
+              AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome);
+    } finally {
+      recovery.detach(previous);
+    }
     return readRetainedOutcome(request, response);
   }
 
@@ -199,10 +214,18 @@ public final class AccountTenantCapacityClient
         TimeUnit.SECONDS.toMillis(TenantCapacityAdmissionGrpcCodec.CALL_DEADLINE_SECONDS);
     Deadline maximum = Deadline.after(maximumMillis, TimeUnit.MILLISECONDS);
     requireNoAmbientSql("Capacity request requires no ambient SQL");
-    // Anchor conversion near the wall-clock sample, not at invocation entry. A pause
-    // during sampling can only shorten the bound; it must never extend the caller budget.
-    Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
-    Instant sampledInstant = clock.instant();
+    // Bracket the wall-clock read with monotonic samples and anchor on the earlier edge, so the
+    // conversion can only shorten the caller budget. A bracket widened by a pause would waste
+    // that pause, so it is sampled again while the invocation cap still allows.
+    Deadline sampledAt;
+    Instant sampledInstant;
+    int brackets = 0;
+    do {
+      sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+      sampledInstant = clock.instant();
+    } while (bracketWastesBudget(sampledAt, sampledInstant, absoluteDeadlineMillis)
+        && ++brackets < MAX_CLOCK_BRACKETS
+        && !maximum.isExpired());
     var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
     if (request.context().owner() != TenantCapacityAdmission.Owner.GAME_SESSION
         || !namespace.equals(request.targetNamespace()))
@@ -230,6 +253,18 @@ public final class AccountTenantCapacityClient
     } catch (StatusRuntimeException failure) {
       throw TenantCapacityAdmissionGrpcCodec.validateFailure(failure);
     }
+  }
+
+  /**
+   * A bracket is retried when it is wide, or when the pause inside it already used up a budget that
+   * the wall sample still shows as positive.
+   */
+  private static boolean bracketWastesBudget(
+      Deadline sampledAt, Instant sampledInstant, long absoluteDeadlineMillis) {
+    long bracketMillis = -sampledAt.timeRemaining(TimeUnit.MILLISECONDS);
+    long wallRemainingMillis = absoluteDeadlineMillis - sampledInstant.toEpochMilli();
+    return bracketMillis > MAX_CLOCK_BRACKET_MILLIS
+        || (wallRemainingMillis > 0 && bracketMillis >= wallRemainingMillis);
   }
 
   /** Converts paired clock samples without resetting the invocation or incoming cap. */
@@ -288,13 +323,28 @@ public final class AccountTenantCapacityClient
     if (target == null || target.isBlank()) {
       return null;
     }
-    boolean resolverTarget = target.contains("://");
-    // Non-DNS resolvers own their socket addresses, including the port.
-    if (resolverTarget && !target.regionMatches(true, 0, "dns://", 0, 6)) {
-      return target;
-    }
-    String endpoint = resolverTarget ? target.substring(target.lastIndexOf('/') + 1) : target;
+    // Supported targets are a plain host:port or dns:///host:port. Any other resolver scheme
+    // fails the address checks below and is refused.
+    boolean dnsTarget = target.regionMatches(true, 0, "dns:/", 0, 5);
+    // The gRPC DNS provider accepts only the lowercase scheme. A single-slash path has no
+    // authority, so write it in the canonical empty-authority form.
+    if (dnsTarget) target = "dns:" + (target.startsWith("//", 4) ? "" : "//") + target.substring(4);
     try {
+      String endpoint = target;
+      if (dnsTarget) {
+        URI resolver = URI.create(target);
+        String path = resolver.getPath();
+        // The pinned gRPC DNS provider ignores a resolver authority, so refuse one.
+        if (resolver.getRawAuthority() != null
+            || path == null
+            || path.length() <= 1
+            || path.indexOf('/', 1) >= 0
+            || resolver.getRawQuery() != null
+            || resolver.getRawFragment() != null) {
+          return null;
+        }
+        endpoint = path.substring(1);
+      }
       URI address = URI.create("grpc://" + endpoint);
       int port = address.getPort();
       if (address.getHost() != null
@@ -304,9 +354,14 @@ public final class AccountTenantCapacityClient
           && address.getRawFragment() == null
           && port > 0
           && port <= 65535) {
+        // Give every bare address an explicit DNS target: the shared builder splits bare targets
+        // on colons (IPv6), and a host named like a scheme (dns:7443) would read as one.
+        if (!dnsTarget) {
+          return new URI("dns", "", "/" + endpoint, null).toASCIIString();
+        }
         return target;
       }
-    } catch (IllegalArgumentException ignored) {
+    } catch (IllegalArgumentException | URISyntaxException ignored) {
       // Treat a malformed address as an absent explicit target.
     }
     return null;

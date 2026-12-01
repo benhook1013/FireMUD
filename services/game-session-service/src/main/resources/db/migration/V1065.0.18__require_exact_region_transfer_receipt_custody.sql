@@ -134,6 +134,17 @@ BEGIN
               AND NEW.verification_complete)) THEN
         RAISE EXCEPTION 'Unresolved original lacks complete current transfer custody' USING ERRCODE='23514';
     END IF;
+    -- A charge without an execution is settled only under its selected owner, so keep that
+    -- owner current until Account's exact denial is retained.
+    IF NEW.state='COMPLETED' AND EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=NEW.tenant_id AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
+          AND c.account_denial_id IS NULL AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id)) THEN
+        RAISE EXCEPTION 'Unsettled capacity charge blocks region transfer completion' USING ERRCODE='23514';
+    END IF;
     RETURN NEW;
 END;
 $$;
@@ -186,7 +197,6 @@ LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
         ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
         ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
         ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql'),
-        ('1065.0.16','V1065.0.16__retain_exact_initial_timeline_no_write_release.sql'),
         ('1065.0.17','V1065.0.17__retain_capacity_send_boundary.sql'),
         ('1065.0.18','V1065.0.18__require_exact_region_transfer_receipt_custody.sql');
 $$;

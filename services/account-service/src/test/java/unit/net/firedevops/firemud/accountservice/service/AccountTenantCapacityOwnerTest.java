@@ -13,6 +13,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
@@ -27,6 +28,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepository;
@@ -75,6 +77,8 @@ class AccountTenantCapacityOwnerTest {
     assertThat(resource).isNotNull();
     try (resource) {
       var corpus = JsonMapper.builder().build().readTree(resource);
+      assertThat(corpus.path("rejectedUsage").isArray()).isTrue();
+      assertThat(corpus.path("rejectedUsage").size()).isPositive();
       for (var vector : corpus.path("rejectedUsage")) {
         DSLContext dsl = mock(DSLContext.class);
         Record usage = mock(Record.class);
@@ -89,12 +93,10 @@ class AccountTenantCapacityOwnerTest {
         request.requireCommittable();
         TransactionSynchronizationManager.setActualTransactionActive(true);
         try {
+          var repository = new AccountTenantCapacityRepository(dsl);
           assertThat(
-                  new AccountTenantCapacityRepository(dsl)
-                      .createIfQuotaAvailable(
-                          request,
-                          request.evidence().expiresAt(),
-                          Clock.fixed(request.evidence().evaluatedAt(), ZoneOffset.UTC)))
+                  repository.createWithLockedUsageIfQuotaAvailable(
+                      request, repository.usage(request), request.evidence().expiresAt()))
               .as(vector.path("name").asText())
               .isEmpty();
           verify(dsl, never()).execute(anyString(), any(Object[].class));
@@ -106,35 +108,15 @@ class AccountTenantCapacityOwnerTest {
   }
 
   @Test
-  void expiryWhileWaitingForUsageDoesNotReserveCapacity() {
-    var request = CapacityAdmissionTestFixture.playerRequest();
-    DSLContext dsl = mock(DSLContext.class);
-    Clock clock = mock(Clock.class);
-    when(clock.instant()).thenThrow(new AssertionError("read before acquiring usage row"));
-    when(dsl.fetchOne(anyString(), any(Object[].class)))
-        .thenAnswer(invocation -> {
-          org.mockito.Mockito.doReturn(request.evidence().expiresAt()).when(clock).instant();
-          return mock(Record.class);
-        });
-    TransactionSynchronizationManager.setActualTransactionActive(true);
-
-    assertThatThrownBy(() ->
-            new AccountTenantCapacityRepository(dsl)
-                .createIfQuotaAvailable(request, request.evidence().expiresAt(), clock))
-        .isInstanceOfSatisfying(
-            AccountTenantCapacityRepository.CapacityException.class,
-            failure -> assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE));
-    verify(dsl, never()).execute(anyString(), any(Object[].class));
-  }
-
-  @Test
   void exactReplayPrecedesFreshnessCurrentSourcesAndUsageEvenAfterOriginalExpiry()
       throws Exception {
     var f = new Fixture(true);
+    f.databaseExpired = true;
     var result = f.owner.commit(f.request, f.request.evidence().callerWorkload());
     assertThat(result.reservationId()).isEqualTo(f.reservation);
     assertThat(f.owner.commit(f.request, f.request.evidence().callerWorkload())).isEqualTo(result);
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
+    verify(f.dsl, never()).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
@@ -169,13 +151,13 @@ class AccountTenantCapacityOwnerTest {
 
   private enum InitialDenialPath {
     QUOTA,
-    EXPIRES_AT_MEMBERSHIP_OBSERVATION,
+    EXPIRES_DURING_MEMBERSHIP_READ,
     SCOPE_ALREADY_ELAPSED,
     DELEGATION_ALREADY_ELAPSED,
     EXPIRES_DURING_SCOPE_QUALIFICATION,
-    EXPIRES_ACROSS_SCOPE_CLOCK_SAMPLES,
     EXPIRES_DURING_DELEGATION_READ,
-    EXPIRES_DURING_USAGE_LOCK
+    EXPIRES_DURING_USAGE_LOCK,
+    EXACT_SCOPE_EXPIRES_WITH_EVALUATION
   }
 
   @ParameterizedTest
@@ -186,14 +168,19 @@ class AccountTenantCapacityOwnerTest {
         path == InitialDenialPath.QUOTA
             ? Failure.CAPACITY_QUOTA_EXCEEDED
             : Failure.CAPACITY_EVALUATION_EXPIRED;
-    var f = new Fixture(false, qualifiedRequest(true));
+    var f =
+        new Fixture(
+            false,
+            path == InitialDenialPath.EXACT_SCOPE_EXPIRES_WITH_EVALUATION
+                ? qualifiedRequestWithScopeAtEvaluationExpiry(true)
+                : qualifiedRequest(true));
     f.existing = false;
     Record genericRefusal = mock(Record.class);
     UUID decisionId = UUID.randomUUID();
     String originLookupSql =
         "SELECT * FROM account_capacity_origin_decisions WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND capacity_rearm_fence = ?";
     String originInsertSql =
-        "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload, decision, decision_id, refusal_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING";
+        "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload, decision, decision_id, refusal_code, evaluation_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING";
     Object[] originKey = {
       f.request.identity().tenantId(),
       f.request.identity().requestId(),
@@ -234,7 +221,7 @@ class AccountTenantCapacityOwnerTest {
     doAnswer(
             invocation -> {
               Object[] arguments = (Object[]) invocation.getRawArguments()[1];
-              assertThat(arguments).hasSize(10);
+              assertThat(arguments).hasSize(11);
               assertThat(arguments[0]).isEqualTo(f.request.identity().tenantId());
               assertThat(arguments[1]).isEqualTo(f.request.identity().requestId());
               assertThat(arguments[2]).isEqualTo(f.request.identity().admissionId());
@@ -248,6 +235,7 @@ class AccountTenantCapacityOwnerTest {
               assertThat(arguments[7]).isEqualTo("NO_ACCEPT");
               assertThat(arguments[8]).isInstanceOf(UUID.class);
               assertThat(arguments[9]).isEqualTo(cause.name());
+              assertThat(arguments[10]).isNull();
               when(genericRefusal.get("decision_id", UUID.class)).thenReturn((UUID) arguments[8]);
               f.pendingOriginDecision = genericRefusal;
               return 1;
@@ -263,7 +251,15 @@ class AccountTenantCapacityOwnerTest {
         };
     switch (path) {
       case QUOTA -> {}
-      case EXPIRES_AT_MEMBERSHIP_OBSERVATION -> f.onDatabaseObservation = expire;
+      case EXPIRES_DURING_MEMBERSHIP_READ -> {
+        var player = (TenantCapacityAdmission.PlayerContext) f.request.context();
+        var membership = f.memberships.readCurrent(player.accountId(), player.tenantId());
+        when(f.memberships.readCurrent(player.accountId(), player.tenantId()))
+            .thenAnswer(ignored -> {
+              expire.run();
+              return membership;
+            });
+      }
       case SCOPE_ALREADY_ELAPSED -> {
         f.databaseExpired = true;
         var scopeExpiry = Instant.parse(exactSources.scope().connectScopeExpiresAt());
@@ -276,21 +272,25 @@ class AccountTenantCapacityOwnerTest {
               .thenAnswer(ignored -> {
                 throw markDelegationExpired(f, exactSources.delegation());
               });
-      case EXPIRES_ACROSS_SCOPE_CLOCK_SAMPLES ->
-          when(f.scopes.findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request)))
-              .thenAnswer(ignored -> {
-                when(f.clock.instant()).thenReturn(f.request.evidence().expiresAt());
-                var observations = new AtomicInteger();
-                f.onDatabaseObservation =
-                    () -> f.databaseExpired = observations.incrementAndGet() >= 2;
-                return Optional.of(exactSources.scope());
-              });
       case EXPIRES_DURING_SCOPE_QUALIFICATION ->
           when(f.scopes.findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request)))
               .thenAnswer(ignored -> {
                 expire.run();
                 return Optional.of(exactSources.scope());
               });
+      case EXACT_SCOPE_EXPIRES_WITH_EVALUATION -> {
+        // The scope and evaluation share one deadline; one PostgreSQL sample at that instant,
+        // taken at the decision point, shows both expired.
+        f.databaseNow = CapacityAdmissionTestFixture.NOW.plusSeconds(1);
+        doAnswer(
+                ignored -> {
+                  f.databaseNow = f.request.evidence().expiresAt();
+                  return usage;
+                })
+            .when(f.dsl)
+            .fetchOne(
+                startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+      }
       case EXPIRES_DURING_USAGE_LOCK ->
           doAnswer(
                   ignored -> {
@@ -313,7 +313,7 @@ class AccountTenantCapacityOwnerTest {
     assertThat(f.originDecision).isSameAs(genericRefusal);
     assertThat(f.pendingOriginDecision).isNull();
     UUID committedId = genericRefusal.get("decision_id", UUID.class);
-    if (path == InitialDenialPath.EXPIRES_AT_MEMBERSHIP_OBSERVATION
+    if (path == InitialDenialPath.EXPIRES_DURING_MEMBERSHIP_READ
         || path == InitialDenialPath.SCOPE_ALREADY_ELAPSED
         || path == InitialDenialPath.DELEGATION_ALREADY_ELAPSED) {
       verifyNoInteractions(f.issuances, f.scopes);
@@ -322,7 +322,9 @@ class AccountTenantCapacityOwnerTest {
           .readCurrentCommittedCandidateByJti(CapacityAdmissionTestFixture.DELEGATION_JTI);
       verify(f.scopes).findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request));
     }
-    if (path != InitialDenialPath.QUOTA && path != InitialDenialPath.EXPIRES_DURING_USAGE_LOCK) {
+    if (path == InitialDenialPath.EXPIRES_DURING_MEMBERSHIP_READ
+        || path == InitialDenialPath.SCOPE_ALREADY_ELAPSED
+        || path == InitialDenialPath.DELEGATION_ALREADY_ELAPSED) {
       verify(f.dsl, never())
           .fetchOne(
               startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
@@ -348,10 +350,57 @@ class AccountTenantCapacityOwnerTest {
               });
     }
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
+    // Replay reads only the reservation and the retained origin decision; no evaluation lookup.
+    verify(f.dsl, times(2))
+        .fetchOne(
+            startsWith("SELECT * FROM account_tenant_capacity_reservations "), any(Object[].class));
     verify(f.dsl, times(2)).fetchOne(eq(originLookupSql), aryEq(originKey));
-    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
-    verify(f.dsl, never())
+    verify(f.dsl, times(2)).connection(any(ConnectionRunnable.class));
+    verifyNoMoreInteractions(f.dsl);
+  }
+
+  @Test
+  void mismatchedScopeWithLiveDatabaseEvaluationIsUnavailableWithoutWrites() throws Exception {
+    var f = new Fixture(false, qualifiedRequest(true));
+    f.existing = false;
+    f.retained = true;
+    var scope = qualifySources(f).scope();
+    // The evaluation is live; only the qualified scope differs from the retained one.
+    when(scope.scopeDigest()).thenReturn("sha256:" + "f".repeat(64));
+    Record usage = mock(Record.class);
+    org.mockito.Mockito.doReturn(usage)
+        .when(f.dsl)
         .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> {
+              assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE);
+              assertThat(failure.durableDenialId()).isNull();
+            });
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
+  void nonCreatingEvidenceWhoseExactScopeExpiresWithItIsStale() throws Exception {
+    var f = new Fixture(false, qualifiedRequestWithScopeAtEvaluationExpiry(false));
+    f.existing = false;
+    f.retained = true;
+    var scope = qualifySources(f).scope();
+    // Fresh at the first sample; the shared scope and evaluation deadline then passes.
+    f.databaseNow = CapacityAdmissionTestFixture.NOW.plusSeconds(1);
+    when(f.scopes.findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request)))
+        .thenAnswer(ignored -> {
+          f.databaseNow = f.request.evidence().expiresAt();
+          return Optional.of(scope);
+        });
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE));
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
   @Test
@@ -439,101 +488,24 @@ class AccountTenantCapacityOwnerTest {
   }
 
   @Test
-  void localExpiryWithoutPostgresExpiryDoesNotRetainDenial() throws Exception {
+  void notYetValidExactEvaluationDoesNotRetainDenial() throws Exception {
     var f = new Fixture(false, qualifiedRequest(true));
     f.existing = false;
     f.retained = true;
+    f.databaseEarly = true;
     qualifySources(f);
-    when(f.clock.instant()).thenReturn(f.request.evidence().expiresAt());
 
     assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
-        .isInstanceOfSatisfying(
-            AccountTenantCapacityRepository.CapacityException.class,
-            failure -> {
-              assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE);
-              assertThat(failure.durableDenialId()).isNull();
-            });
-    verify(f.dsl, times(2))
-        .fetchOne(
-            eq("SELECT clock_timestamp() >= ?::timestamptz AS expired"),
-            eq(AccountTenantCapacityRepository.at(f.request.evidence().expiresAt())));
+        .hasMessage("CAPACITY_ADMISSION_STALE");
+    verify(f.dsl).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
     verifyNoInteractions(f.issuances, f.scopes);
   }
 
   @Test
-  void notYetValidExactEvaluationDoesNotRetainDenial() throws Exception {
+  void expiryAtDeferredValidationRollsBackReservationAndDoesNotSupplyDenial() throws Exception {
     var f = new Fixture(false, qualifiedRequest(true));
-    f.existing = false;
-    f.retained = true;
-    when(f.clock.instant()).thenReturn(f.request.evidence().evaluatedAt().minusMillis(1));
-
-    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
-        .hasMessage("CAPACITY_ADMISSION_STALE");
-    verify(f.dsl, never()).fetchOne(startsWith("SELECT clock_timestamp()"), any(Object[].class));
-    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
-    verifyNoInteractions(f.memberships, f.issuances, f.scopes);
-  }
-
-  private enum ExpiryDuringOriginWrite {
-    ACCOUNT_AFTER_ACCEPTANCE,
-    ACCOUNT_AFTER_QUOTA_DENIAL,
-    POSTGRES_AFTER_QUOTA_DENIAL
-  }
-
-  @ParameterizedTest
-  @EnumSource(ExpiryDuringOriginWrite.class)
-  void expiryDuringOriginRetentionRollsBackAcceptanceAndRefusal(ExpiryDuringOriginWrite expiry)
-      throws Exception {
-    boolean quotaFull = expiry != ExpiryDuringOriginWrite.ACCOUNT_AFTER_ACCEPTANCE;
-    var f = new Fixture(false, qualifiedRequest(true));
-    f.existing = false;
-    f.retained = true;
-    qualifySources(f);
-    Record usage = mock(Record.class);
-    when(usage.get("held_units", Long.class))
-        .thenReturn(quotaFull ? f.request.evidence().quota() : 0L);
-    when(usage.get("used_units", Long.class)).thenReturn(0L);
-    org.mockito.Mockito.doReturn(usage)
-        .when(f.dsl)
-        .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
-    retainOriginThen(
-        f,
-        f.request,
-        quotaFull ? "NO_ACCEPT" : "ACCEPTED",
-        () -> {
-          if (expiry == ExpiryDuringOriginWrite.POSTGRES_AFTER_QUOTA_DENIAL) {
-            f.databaseExpired = true;
-          } else {
-            when(f.clock.instant()).thenReturn(f.request.evidence().expiresAt());
-          }
-        });
-
-    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
-        .isInstanceOfSatisfying(
-            AccountTenantCapacityRepository.CapacityException.class,
-            failure -> {
-              assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE);
-              assertThat(failure.durableDenialId()).isNull();
-            });
-    verify(f.dsl)
-        .execute(startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
-    verify(f.dsl, never())
-        .execute(startsWith("UPDATE account_tenant_capacity_usage "), any(Object[].class));
-    verify(f.dsl, never())
-        .execute(
-            startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class));
-    assertThat(f.transactionEvents).containsExactly("begin", "rollback");
-    assertThat(f.originDecision).isNull();
-    assertThat(f.pendingOriginDecision).isNull();
-  }
-
-  @ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-  void expiryAfterReservationWriteRollsBackAndDoesNotSupplyDenial(boolean databaseRejectsCommit)
-      throws Exception {
-    var f = new Fixture(false, qualifiedRequest(true));
-    f.databaseRejectsDeferredCommit = databaseRejectsCommit;
+    f.databaseRejectsDeferredCommit = true;
     f.existing = false;
     f.retained = true;
     qualifySources(f);
@@ -551,9 +523,6 @@ class AccountTenantCapacityOwnerTest {
             startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class)))
         .thenAnswer(ignored -> {
           f.pendingReservation = true;
-          if (!databaseRejectsCommit) {
-            when(f.clock.instant()).thenReturn(f.request.evidence().expiresAt());
-          }
           return 1;
         });
 
@@ -568,17 +537,14 @@ class AccountTenantCapacityOwnerTest {
     verify(f.dsl)
         .execute(
             startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class));
-    assertThat(f.transactionEvents)
-        .containsExactlyElementsOf(
-            databaseRejectsCommit
-                ? List.of("begin", "deferred-commit", "rollback")
-                : List.of("begin", "rollback"));
+    assertThat(f.transactionEvents).containsExactly("begin", "deferred-commit", "rollback");
     assertThat(f.originDecision).isNull();
     assertThat(f.pendingReservation).isFalse();
   }
 
   private enum RearmExpiry {
-    EVALUATION_AFTER_USAGE_LOCK,
+    EVALUATION_BEFORE_SOURCES,
+    DELEGATION_WITH_EVALUATION_DURING_QUALIFICATION,
     CLAIM_AFTER_ACCEPTANCE,
     CLAIM_DURING_HISTORY_INSERT
   }
@@ -586,10 +552,13 @@ class AccountTenantCapacityOwnerTest {
   @ParameterizedTest
   @EnumSource(RearmExpiry.class)
   void expiryDuringRearmRollsBackBeforeFenceMutation(RearmExpiry expiry) throws Exception {
-    boolean evaluationExpires = expiry == RearmExpiry.EVALUATION_AFTER_USAGE_LOCK;
+    boolean evaluationExpires = expiry == RearmExpiry.EVALUATION_BEFORE_SOURCES;
+    boolean delegationExpires =
+        expiry == RearmExpiry.DELEGATION_WITH_EVALUATION_DURING_QUALIFICATION;
+    boolean stale = evaluationExpires || delegationExpires;
     var f = new Fixture(false, qualifiedRequest(true));
     f.retained = true;
-    qualifySources(f);
+    var exactSources = qualifySources(f);
     var next =
         new Request(
                 f.request.identity(),
@@ -609,8 +578,8 @@ class AccountTenantCapacityOwnerTest {
             f.dsl.fetchOne("SELECT * FROM account_tenant_capacity_reservations ", new Object[0]));
     UUID claimOwner = UUID.randomUUID();
     var claimExpiry =
-        evaluationExpires
-            ? next.evidence().expiresAt().plusSeconds(1)
+        stale
+            ? sourceTokenExpiry(next).plusSeconds(1)
             : next.evidence().expiresAt().minusSeconds(1);
     when(row.get("recovery_owner", UUID.class)).thenReturn(claimOwner);
     when(row.get("recovery_claim_fence", Long.class)).thenReturn(7L);
@@ -621,17 +590,20 @@ class AccountTenantCapacityOwnerTest {
     String usageLock =
         "SELECT * FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = ? FOR UPDATE";
     Record usage = mock(Record.class);
-    doAnswer(
-            invocation -> {
-              if (evaluationExpires) {
-                f.databaseExpired = true;
-                when(f.clock.instant()).thenReturn(next.evidence().expiresAt());
-              }
-              return usage;
-            })
+    org.mockito.Mockito.doReturn(usage)
         .when(f.dsl)
         .fetchOne(startsWith(usageLock), any(Object[].class));
-    if (!evaluationExpires) {
+    // Expiry during source qualification is left to the deferred PostgreSQL guard.
+    f.databaseExpired = evaluationExpires;
+    if (delegationExpires) {
+      // The exact delegation and its evaluation expire during qualification: still stale.
+      when(f.issuances.readCurrentCommittedCandidateByJti(
+              CapacityAdmissionTestFixture.DELEGATION_JTI))
+          .thenAnswer(ignored -> {
+            throw markDelegationExpired(f, exactSources.delegation());
+          });
+    }
+    if (!stale) {
       retainOriginThen(
           f,
           next,
@@ -662,14 +634,26 @@ class AccountTenantCapacityOwnerTest {
             failure ->
                 assertThat(failure.code())
                     .isEqualTo(
-                        evaluationExpires
-                            ? Failure.CAPACITY_ADMISSION_STALE
-                            : Failure.IDEMPOTENCY_CONFLICT));
+                        stale ? Failure.CAPACITY_ADMISSION_STALE : Failure.IDEMPOTENCY_CONFLICT));
     var lockOrder = org.mockito.Mockito.inOrder(f.dsl);
-    lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
-    lockOrder
-        .verify(f.dsl, times(evaluationExpires ? 0 : 1))
-        .execute(startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
+    if (evaluationExpires) {
+      verify(f.dsl, never()).fetchOne(startsWith(usageLock), any(Object[].class));
+      verifyNoInteractions(f.memberships, f.issuances, f.scopes);
+      verify(f.dsl, never())
+          .execute(
+              startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
+    } else if (delegationExpires) {
+      verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
+      verify(f.dsl, never())
+          .execute(
+              startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
+    } else {
+      lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
+      lockOrder
+          .verify(f.dsl)
+          .execute(
+              startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
+    }
     verify(f.dsl, times(expiry == RearmExpiry.CLAIM_DURING_HISTORY_INSERT ? 1 : 0))
         .execute(
             startsWith("INSERT INTO account_tenant_capacity_attempt_history "),
@@ -689,6 +673,8 @@ class AccountTenantCapacityOwnerTest {
     when(retained.get("canonical_payload", byte[].class))
         .thenReturn(CapacityAdmissionDigest.preimage(request));
     when(retained.get("decision", String.class)).thenReturn(decision);
+    when(retained.get("evaluation_identity", String.class))
+        .thenReturn("ACCEPTED".equals(decision) ? request.evidence().evaluationIdentity() : null);
     when(retained.get("decision_id", UUID.class)).thenReturn(UUID.randomUUID());
     when(retained.get("refusal_code", String.class))
         .thenReturn("NO_ACCEPT".equals(decision) ? "CAPACITY_QUOTA_EXCEEDED" : null);
@@ -797,6 +783,46 @@ class AccountTenantCapacityOwnerTest {
     }
     verify(f.accounts).findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT);
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
+  void retryAttemptsShareTheIncomingDeadlineBudget() throws Exception {
+    var f = new Fixture(true);
+    f.existing = false;
+    var aborted = serializationFailure();
+    var elapsed = new AtomicLong();
+    var ticker =
+        new io.grpc.Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    // Each aborted attempt spends one controlled second of the caller's 1.9 s budget.
+    when(f.accounts.findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT))
+        .thenAnswer(ignored -> {
+          elapsed.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
+          throw aborted;
+        });
+    // The cancellation callback never runs; only the controlled deadline ends the retries.
+    var scheduler = mock(java.util.concurrent.ScheduledExecutorService.class);
+    org.mockito.Mockito.doReturn(mock(java.util.concurrent.ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
+    try (var caller =
+        Context.current()
+            .withDeadline(
+                io.grpc.Deadline.after(1900, java.util.concurrent.TimeUnit.MILLISECONDS, ticker),
+                scheduler)) {
+      caller.run(() ->
+          assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+              .isSameAs(aborted));
+    }
+    // PostgreSQL bounds each attempt by the exact remaining milliseconds; Spring's whole-second
+    // timeout is only a backstop. No transaction starts once the budget is spent.
+    assertThat(f.statementTimeouts)
+        .containsExactly("SET LOCAL statement_timeout = 1900", "SET LOCAL statement_timeout = 900");
+    assertThat(f.timeouts).containsExactly(2, 1);
   }
 
   private static org.jooq.exception.DataAccessException serializationFailure() {
@@ -954,12 +980,14 @@ class AccountTenantCapacityOwnerTest {
 
   @Test
   void exactRetainedNonCreatingEvidenceOutsideWindowIsStale() throws Exception {
-    var f = new Fixture(true, CapacityAdmissionTestFixture.playerRequest(false));
+    var f = new Fixture(true, qualifiedRequest(false));
     f.existing = false;
     f.retained = true;
+    f.databaseExpired = true;
+    qualifySources(f);
     assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
         .hasMessage("CAPACITY_ADMISSION_STALE");
-    verifyNoInteractions(f.memberships, f.issuances, f.scopes);
+    verifyNoInteractions(f.issuances, f.scopes);
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
@@ -1028,6 +1056,9 @@ class AccountTenantCapacityOwnerTest {
               assertThat(failure.code()).isEqualTo(Failure.TENANT_BILLING_BLOCKED);
               assertThat(failure.durableDenialId()).isNull();
             });
+    verify(f.issuances)
+        .readCurrentCommittedCandidateByJti(CapacityAdmissionTestFixture.DELEGATION_JTI);
+    verify(f.scopes).findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
@@ -1099,12 +1130,14 @@ class AccountTenantCapacityOwnerTest {
               expired
                   ? f.request.evidence().expiresAt()
                   : CapacityAdmissionTestFixture.NOW.plusSeconds(1));
+      f.databaseExpired = expired;
       stubRetainedAttemptConflict(f);
       assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
           .isInstanceOfSatisfying(
               AccountTenantCapacityRepository.CapacityException.class,
               failure -> assertThat(failure.code()).isEqualTo(Failure.IDEMPOTENCY_CONFLICT));
       verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+      verify(f.dsl, never()).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
       verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
     }
   }
@@ -1160,6 +1193,34 @@ class AccountTenantCapacityOwnerTest {
         target,
         CapacityAdmissionTestFixture.NOW,
         creating);
+  }
+
+  /** The exact connect scope expires at the same instant as the capacity evaluation. */
+  @SuppressWarnings("unchecked")
+  private static Request qualifiedRequestWithScopeAtEvaluationExpiry(boolean creating) {
+    var original = CapacityAdmissionTestFixture.playerRequest();
+    var player = (TenantCapacityAdmission.PlayerContext) original.context();
+    var target =
+        new java.util.HashMap<String, Object>(
+            (Map<String, Object>) original.evidence().fields().get("target"));
+    target.put(
+        "connectScopeExpiresAt", qualifiedRequest(creating).evidence().expiresAt().toString());
+    var request =
+        CapacityAdmissionTestFixture.playerRequestFor(
+            player,
+            original.identity().admissionId(),
+            original.admissionAttemptId(),
+            "prod",
+            target,
+            CapacityAdmissionTestFixture.NOW,
+            creating);
+    assertThat(
+            Instant.parse(
+                (String)
+                    ((Map<?, ?>) request.evidence().fields().get("target"))
+                        .get("connectScopeExpiresAt")))
+        .isEqualTo(request.evidence().expiresAt());
+    return request;
   }
 
   private static Instant sourceTokenExpiry(Request request) {
@@ -1222,6 +1283,8 @@ class AccountTenantCapacityOwnerTest {
 
   private static final class Fixture {
     private final List<String> transactionEvents = new ArrayList<>();
+    private final List<Integer> timeouts = new ArrayList<>();
+    private final List<String> statementTimeouts = new ArrayList<>();
     private final DSLContext dsl = mock(DSLContext.class);
     private final AccountRepository accounts = mock(AccountRepository.class);
     private final AccountCanonicalRuntimeMembershipSnapshotRepository memberships =
@@ -1235,9 +1298,11 @@ class AccountTenantCapacityOwnerTest {
     private final AccountTenantCapacityOwner owner;
     private boolean existing = true;
     private boolean retained;
+    private boolean databaseEarly;
+    // When set, each PostgreSQL sample derives all flags from this one instant and its bounds.
+    private Instant databaseNow;
     private boolean databaseExpired;
     private boolean databaseRejectsDeferredCommit;
-    private Runnable onDatabaseObservation = () -> {};
     private boolean pendingReservation;
     private Record originDecision;
     private Record pendingOriginDecision;
@@ -1256,7 +1321,22 @@ class AccountTenantCapacityOwnerTest {
           .thenReturn(CapacityAdmissionTestFixture.NOW.plusSeconds(expired ? 60 : 1));
       when(accounts.findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT))
           .thenReturn(Optional.of(new Account()));
-      Connection connection = mock(Connection.class);
+      // Statement handling is answered by the mocks, so the test opens no JDBC resource.
+      java.sql.Statement statement =
+          mock(
+              java.sql.Statement.class,
+              invocation -> {
+                if (invocation.getMethod().getName().equals("execute"))
+                  statementTimeouts.add(invocation.getArgument(0));
+                return org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation);
+              });
+      Connection connection =
+          mock(
+              Connection.class,
+              invocation ->
+                  invocation.getMethod().getName().equals("createStatement")
+                      ? statement
+                      : org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation));
       when(connection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_SERIALIZABLE);
       doAnswer(
               invocation -> {
@@ -1296,9 +1376,6 @@ class AccountTenantCapacityOwnerTest {
           .thenReturn(AccountTenantCapacityRepository.at(evidence.evaluatedAt()));
       when(evaluation.get("expires_at", java.time.OffsetDateTime.class))
           .thenReturn(AccountTenantCapacityRepository.at(evidence.expiresAt()));
-      Record databaseObservation = mock(Record.class);
-      when(databaseObservation.get("expired", Boolean.class))
-          .thenAnswer(ignored -> databaseExpired);
       when(dsl.fetchOne(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             String sql = invocation.getArgument(0, String.class);
@@ -1312,9 +1389,34 @@ class AccountTenantCapacityOwnerTest {
               return evaluation;
             if (sql.startsWith("SELECT * FROM account_tenant_capacity_evaluations "))
               return retained ? evaluation : null;
-            if (sql.startsWith("SELECT clock_timestamp()")) {
-              onDatabaseObservation.run();
-              return databaseObservation;
+            if (sql.startsWith("SELECT observed < ?")) {
+              // One PostgreSQL sample; scope expiry is observable only when a bound is passed.
+              Object[] bounds = (Object[]) invocation.getRawArguments()[1];
+              boolean scopeBound = bounds.length > 2 && bounds[2] != null;
+              Instant sample = databaseNow;
+              boolean early =
+                  sample == null
+                      ? databaseEarly
+                      : sample.isBefore(((java.time.OffsetDateTime) bounds[0]).toInstant());
+              boolean lifetimeExpired =
+                  sample == null
+                      ? databaseExpired
+                      : !sample.isBefore(((java.time.OffsetDateTime) bounds[1]).toInstant());
+              boolean scope =
+                  scopeBound
+                      && sample != null
+                      && !sample.isBefore(((java.time.OffsetDateTime) bounds[2]).toInstant());
+              return mock(
+                  Record.class,
+                  read ->
+                      read.getArguments().length == 0
+                          ? null
+                          : switch (read.getArguments()[0].toString()) {
+                            case "early" -> early;
+                            case "expired" -> lifetimeExpired;
+                            case "scope_elapsed" -> scope;
+                            default -> throw new AssertionError(read.getArgument(0));
+                          });
             }
             throw new AssertionError(sql);
           });
@@ -1346,7 +1448,8 @@ class AccountTenantCapacityOwnerTest {
           .isEqualTo(TransactionDefinition.ISOLATION_SERIALIZABLE);
       assertThat(definition.getPropagationBehavior())
           .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-      assertThat(definition.getTimeout()).isEqualTo(5);
+      assertThat(definition.getTimeout()).isBetween(1, 5);
+      fixture.timeouts.add(definition.getTimeout());
       assertThat(definition.isReadOnly()).isFalse();
       fixture.transactionEvents.add("begin");
       fixture.pendingOriginDecision = null;

@@ -154,6 +154,17 @@ BEGIN
               AND NEW.verification_complete)) THEN
         RAISE EXCEPTION 'Unresolved original lacks complete current transfer custody' USING ERRCODE='23514';
     END IF;
+    -- A charge without an execution is settled only under its selected owner, so keep that
+    -- owner current until Account's exact denial is retained.
+    IF NEW.state='COMPLETED' AND EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=NEW.tenant_id AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
+          AND c.account_denial_id IS NULL AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id)) THEN
+        RAISE EXCEPTION 'Unsettled capacity charge blocks region transfer completion' USING ERRCODE='23514';
+    END IF;
     RETURN NEW;
 END;
 $$;
@@ -283,6 +294,18 @@ BEGIN
         OR current_owner.owner_service IS DISTINCT FROM 'game-session-service'
         OR current_owner.paused IS DISTINCT FROM false THEN
         RAISE EXCEPTION 'Region transfer freeze requires the exact current owner' USING ERRCODE='23514';
+    END IF;
+    -- Settlement needs the selected owner unfrozen, so a charge that has neither a dispatch nor a
+    -- denial must settle or dispatch first. Precharge holds this region row lock, so none can
+    -- start until this freeze commits or rolls back.
+    IF EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=NEW.tenant_id AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
+          AND c.account_denial_id IS NULL AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id)) THEN
+        RAISE EXCEPTION 'Undispatched capacity charge blocks region transfer freeze' USING ERRCODE='23514';
     END IF;
     RETURN NEW;
 END;
@@ -455,6 +478,18 @@ CREATE TRIGGER gs_region_transfer_dispatch_incarnation
 CREATE FUNCTION preserve_gs_region_fence_dispatch() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE parent game_session_region_owner_transfer%ROWTYPE;
 BEGIN
+    -- A first receipt follows this item's already recorded dispatch. Without one, only an
+    -- earlier transfer's exact receipt for the same execution may be carried forward.
+    IF NEW.fence_readback IS NOT NULL
+       AND (TG_OP='INSERT' OR (OLD.fence_readback IS NULL AND OLD.fence_dispatch_id IS NULL))
+       AND NOT EXISTS (SELECT 1 FROM game_session_region_owner_transfer_item i
+           WHERE i.execution_digest=NEW.execution_digest AND i.transfer_id<>NEW.transfer_id
+             AND i.fence_readback=NEW.fence_readback
+             AND i.incarnation_digest=NEW.incarnation_digest
+             AND i.before_payload_digest=NEW.before_payload_digest
+             AND i.after_payload_digest=NEW.after_payload_digest) THEN
+        RAISE EXCEPTION 'Region fence receipt requires a recorded dispatch or an earlier exact receipt' USING ERRCODE='23514';
+    END IF;
     IF TG_OP='INSERT' THEN
         IF NEW.fence_dispatch_id IS NOT NULL THEN
             RAISE EXCEPTION 'Region fence dispatch requires a retained item' USING ERRCODE='23514';

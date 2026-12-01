@@ -117,16 +117,32 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
   static void assertDatabaseWaitsFor(DSLContext sql, int blockerPid) throws Exception {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-    do {
-      if (Boolean.TRUE.equals(
-          sql.fetchSingle(
-                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
-                      + " WHERE datname=current_database() AND wait_event_type='Lock'"
-                      + " AND ? = ANY(pg_blocking_pids(pid)))",
-                  blockerPid)
-              .get(0, Boolean.class))) return;
-      Thread.sleep(10);
-    } while (System.nanoTime() < deadline);
+    // One deadline bounds the whole probe, connection acquisition included, so the caller can
+    // always release its blocker when the observation window ends.
+    var probes = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    try {
+      do {
+        var probe =
+            probes.submit(() ->
+                sql.fetchSingle(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
+                            + " WHERE datname=current_database() AND wait_event_type='Lock'"
+                            + " AND ? = ANY(pg_blocking_pids(pid)))",
+                        blockerPid)
+                    .get(0, Boolean.class));
+        long remaining = deadline - System.nanoTime();
+        try {
+          if (Boolean.TRUE.equals(probe.get(Math.max(1, remaining), TimeUnit.NANOSECONDS))) return;
+        } catch (java.util.concurrent.TimeoutException expired) {
+          probe.cancel(true);
+          break;
+        }
+        Thread.sleep(10);
+      } while (System.nanoTime() < deadline);
+    } finally {
+      // Never wait for a stalled probe; it cannot hold the caller's blocker.
+      probes.shutdownNow();
+    }
     throw new AssertionError("The competing transaction did not wait on the held PostgreSQL row");
   }
 
@@ -340,10 +356,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           new DefaultExecuteListener(),
           TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
           TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
-          TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
-          TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS,
-          TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
-          migrationTarget);
+          TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS);
     }
 
     TransferSqlProof(int maximumRecords, long maximumBindingBytes, int maximumRetainedRecords)
@@ -508,11 +521,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                 BigInteger.ONE,
                 BigInteger.valueOf(128));
         fixture =
-            migrationTarget == null
-                ? new CanonicalGameplayAdmissionAbortCompositionFixture(
-                    dataSource, candidate, redis)
-                : CanonicalGameplayAdmissionAbortCompositionFixture.atMigrationFrontier(
-                    dataSource, candidate, redis, migrationTarget);
+            new CanonicalGameplayAdmissionAbortCompositionFixture(dataSource, candidate, redis);
         acquiredFixture = fixture;
         sql =
             DSL.using(
@@ -980,6 +989,14 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       return transferId;
     }
 
+    List<String> transferExecutionDigests(UUID id) {
+      return sql.fetch(
+              "SELECT execution_digest FROM game_session_region_owner_transfer_item"
+                  + " WHERE transfer_id=? ORDER BY target_ordinal",
+              id)
+          .getValues(0, String.class);
+    }
+
     void insertRawTransferItem(DSLContext context, UUID transferId, long ordinal) {
       insertRawTransferItem(context, transferId, ordinal, execution);
     }
@@ -1199,6 +1216,49 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           scope.tenantId(),
           scope.gameInstanceId(),
           scope.regionId());
+    }
+
+    // Seeds the fields guarded by the SQL completion boundary. It provides no physical proof.
+    void retainControlledTransferReceipt(UUID id) {
+      String digest = "sha256:" + "a".repeat(64);
+      UUID round = UUID.randomUUID();
+      sql.transaction(configuration -> {
+        DSLContext transaction = DSL.using(configuration);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer"
+                        + " SET incarnation_digest=?,verification_round=? WHERE transfer_id=?",
+                    digest,
+                    round,
+                    id))
+            .isEqualTo(1);
+        // The first receipt follows a recorded dispatch; keep one the test already recorded.
+        transaction.execute(
+            "UPDATE game_session_region_owner_transfer_item"
+                + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
+                + " WHERE transfer_id=? AND fence_dispatch_id IS NULL",
+            UUID.randomUUID(),
+            digest,
+            id);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer_item"
+                        + " SET fence_readback=?,incarnation_digest=?,before_payload_digest=?,"
+                        + " after_payload_digest=?,verified_round=? WHERE transfer_id=?",
+                    ascii("controlled-readback"),
+                    digest,
+                    digest,
+                    digest,
+                    round,
+                    id))
+            .isEqualTo(1);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer"
+                        + " SET verification_cursor=0,verification_complete=true WHERE transfer_id=?",
+                    id))
+            .isEqualTo(1);
+      });
     }
 
     CanonicalGameplayRegionRuntimeStatus rawCompleteAndInstall(

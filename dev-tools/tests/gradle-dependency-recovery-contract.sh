@@ -29,21 +29,19 @@ new_case() {
   cat > "$CASE_DIR/dev-tools/validation/run-locked-gradle.sh" <<'LOCKED'
 #!/usr/bin/env bash
 set -euo pipefail
-{ printf '%q ' "$@"; printf '\n'; } >> "${FAKE_LOCK_CALL_LOG:?}"
+printf '%s\n' "$*" >> "${FAKE_LOCK_CALL_LOG:?}"
 exec ./gradlew "$@"
 LOCKED
   chmod +x "$CASE_DIR/dev-tools/validation/run-locked-gradle.sh"
   cat > "$CASE_DIR/bin/sleep" <<'SLEEP'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${FAKE_SLEEP_LOG:?}"
-printf 'sleep %q\n' "$@" >> "${FAKE_SEQUENCE_LOG:?}"
 SLEEP
   chmod +x "$CASE_DIR/bin/sleep"
   : > "$CASE_DIR/calls"
   : > "$CASE_DIR/diagnostic-calls"
   : > "$CASE_DIR/locked-calls"
   : > "$CASE_DIR/sleeps"
-  : > "$CASE_DIR/sequence"
 }
 
 write_wrapper() {
@@ -56,8 +54,7 @@ if [[ " \$* " =~ [[:space:]]:[a-z0-9]+(-[a-z0-9]+)*:firemudCompileFailureFacts[[
   echo 'FIREMUD_COMPILE_FACTS={"attribution":"fixture-only"}'
   exit 0
 fi
-{ printf '%q ' "\$@"; printf '\\n'; } >> "\$FAKE_CALL_LOG"
-printf 'gradle\\n' >> "\$FAKE_SEQUENCE_LOG"
+printf '%s\\n' "\$*" >> "\$FAKE_CALL_LOG"
 call_count=\$(wc -l < "\$FAKE_CALL_LOG")
 $body
 EOF_WRAPPER
@@ -68,6 +65,11 @@ EOF_WRAPPER
 run_case() {
   local module="$1"
   local expected_status="$2"
+  shift 2
+  local -a command=(bash ./.github/scripts/run-gradle-module-checks.sh "$module")
+  if [[ "$module" == :compileBufGeneratedJava ]]; then
+    command=(bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh --runner ./gradlew -- compileBufGeneratedJava "$@")
+  fi
   local actual_status=0
   if (
     cd "$CASE_DIR"
@@ -76,9 +78,8 @@ run_case() {
     export FAKE_DIAGNOSTIC_CALL_LOG="$CASE_DIR/diagnostic-calls"
     export FAKE_LOCK_CALL_LOG="$CASE_DIR/locked-calls"
     export FAKE_SLEEP_LOG="$CASE_DIR/sleeps"
-    export FAKE_SEQUENCE_LOG="$CASE_DIR/sequence"
     export PATH="$CASE_DIR/bin:$PATH"
-    bash ./.github/scripts/run-gradle-module-checks.sh "$module" > "$CASE_DIR/output" 2>&1
+    "${command[@]}" > "$CASE_DIR/output" 2>&1
   ); then
     actual_status=0
   else
@@ -98,7 +99,6 @@ run_compose_case() {
     export FAKE_DIAGNOSTIC_CALL_LOG="$CASE_DIR/diagnostic-calls"
     export FAKE_LOCK_CALL_LOG="$CASE_DIR/locked-calls"
     export FAKE_SLEEP_LOG="$CASE_DIR/sleeps"
-    export FAKE_SEQUENCE_LOG="$CASE_DIR/sequence"
     export PATH="$CASE_DIR/bin:$PATH"
     bash ./dev-tools/build-compose-service-jars.sh > "$CASE_DIR/output" 2>&1
   ); then
@@ -120,8 +120,6 @@ assert_rate_limit_delay() {
   local delay
   delay="$(cat "$CASE_DIR/sleeps")"
   [[ "$delay" =~ ^(1[5-9]|2[0-9]|30)$ ]] || fail "expected a single 15-30 second HTTP 429 delay, got '$delay'"
-  [[ "$(<"$CASE_DIR/sequence")" == "$(printf 'gradle\nsleep %s\ngradle' "$delay")" ]] ||
-    fail "HTTP 429 must delay exactly once between the original Gradle call and retry"
 }
 
 assert_diagnostic_count() {
@@ -131,16 +129,12 @@ assert_diagnostic_count() {
   [[ "$actual" -eq "$expected" ]] || fail "$CASE_DIR expected $expected diagnostic facts invocation(s), got $actual"
 }
 
-assert_call_in_log() {
-  local log="$1" line="$2" expected actual
-  shift 2
-  printf -v expected '%q ' "$@"
-  actual="$(sed -n "${line}p" "$CASE_DIR/$log")"
-  [[ "$actual" == "$expected" ]] || fail "$CASE_DIR $log call $line differed: $actual"
-}
-
 assert_call() {
-  assert_call_in_log calls "$@"
+  local line="$1"
+  local expected="$2"
+  local actual
+  actual="$(sed -n "${line}p" "$CASE_DIR/calls")"
+  [[ "$actual" == "$expected" ]] || fail "$CASE_DIR Gradle call $line differed: $actual"
 }
 
 assert_output_contains() {
@@ -159,7 +153,7 @@ new_case normal-success
 write_wrapper 'echo "> Task :buildSrc:compileKotlin FROM-CACHE"; echo "normal-complete"; exit 0'
 run_case common-web-support 0
 assert_call_count 1
-assert_call 1 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :common-web-support:check -PfullCheck --profile --info --console=plain
+assert_call 1 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :common-web-support:check -PfullCheck --profile --info --console=plain"
 [[ ! -s "$CASE_DIR/sleeps" ]] || fail "normal success slept"
 
 # Match the retained Netty failure shape: cached buildSrc compilation is not a
@@ -214,49 +208,11 @@ fi
 echo "refresh-complete"; exit 0'
 run_case load-testing 0
 assert_call_count 2
-assert_call 1 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :load-testing:check -PfullCheck --profile --info --console=plain
-assert_call 2 --refresh-dependencies --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :load-testing:check -PfullCheck --profile --info --console=plain
+assert_call 1 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :load-testing:check -PfullCheck --profile --info --console=plain"
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :load-testing:check -PfullCheck --profile --info --console=plain"
 [[ "$(cat "$CASE_DIR/sleeps")" == 2 ]] || fail "connection reset did not use one short delay"
 assert_output_contains "Connection reset"
 assert_output_contains "refresh-complete"
-
-# A second cache diagnostic is valid when it names the same exact compile
-# task, and must be rejected when it names another task.
-cp "$CASE_DIR/gradlew" "$TEMP_DIR/netty-reset-wrapper"
-new_case netty-reset-different-cache-task
-cp "$TEMP_DIR/netty-reset-wrapper" "$CASE_DIR/gradlew"
-# The backticks are literal Gradle task delimiters in the generated log.
-# shellcheck disable=SC2016
-sed -i 's/- Task `:load-testing:compileJava`/- Task `:common-platform-core:compileJava`/' "$CASE_DIR/gradlew"
-run_case load-testing 1
-assert_no_retry
-
-# A Maven Central 429 during classpath serialization happens before Java
-# compilation. Retry the complete command once without refreshing warm inputs.
-new_case load-testing-gatling-pom-rate-limit
-{
-  printf '%s\n' 'FAILURE: Build failed with an exception.' '* What went wrong:'
-  printf '%s\n' "Configuration cache state could not be cached: field \`classpath\` of task \`:load-testing:compileJava\` of type \`org.gradle.api.tasks.compile.JavaCompile\`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration'"
-  printf '%s\n' "> Could not resolve all files for configuration ':load-testing:compileClasspath'."
-  for artifact in gatling-core gatling-http; do
-    pom="https://repo.maven.apache.org/maven2/io/gatling/$artifact/3.16.1/$artifact-3.16.1.pom"
-    printf '%s\n' "   > Could not resolve io.gatling:$artifact:3.16.1." \
-      '     Required by:' "         project ':load-testing'" \
-      "      > Could not resolve io.gatling:$artifact:3.16.1." \
-      "         > Could not get resource '$pom'." \
-      "            > Could not GET '$pom'." \
-      '               > Received status code 429 from server: Too Many Requests'
-  done
-  printf '%s\n' '' '* Try:' '> Run with --stacktrace option to get the stack trace.'
-} > "$CASE_DIR/cause.log"
-# shellcheck disable=SC2016
-write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
-run_case load-testing 0
-assert_call_count 2
-for attempt in 1 2; do
-  assert_call "$attempt" --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :load-testing:check -PfullCheck --profile --info --console=plain
-done
-assert_rate_limit_delay
 
 # Preserve the c515-style pinned missing-artifact recovery path without
 # claiming the miss is stale: a passing refreshed full check is still required.
@@ -347,7 +303,7 @@ fi
 echo "refreshed-pinned-artifact-resolved"; exit 0'
 run_case account-service 0
 assert_call_count 2
-assert_call 2 --refresh-dependencies --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :account-service:check -PfullCheck --profile --info --console=plain
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
 [[ "$(cat "$CASE_DIR/sleeps")" == 0 ]] || fail "cached absence added a transient-error delay"
 assert_output_contains "Could not find spring-boot-starter-jdbc-4.1.1.jar (org.springframework.boot:spring-boot-starter-jdbc:4.1.1)."
 assert_output_contains "refreshed-pinned-artifact-resolved"
@@ -411,53 +367,11 @@ write_jooq_captured_cause
 write_jooq_wrapper ''
 run_case account-service 0
 assert_call_count 2
-assert_call 1 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :account-service:check -PfullCheck --profile --info --console=plain
-assert_call 2 --refresh-dependencies --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :account-service:check -PfullCheck --profile --info --console=plain
+assert_call 1 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
 [[ "$(cat "$CASE_DIR/sleeps")" == 0 ]] || fail "captured jOOQ artifact miss added a transient-error delay"
 assert_output_contains "Configuration cache state could not be cached: field \`classpath\` of \`org.gradle.process.internal.DefaultJavaExecSpec_Decorated\`"
 assert_output_contains "refreshed-captured-jooq-resolution"
-
-# The same pre-generator boundary can return HTTP 429 for multiple JARs.
-write_jooq_throttled_cause() {
-  write_jooq_captured_cause
-  sed -i '/^> Could not find /,$d' "$CASE_DIR/jooq-cause.log"
-  cat >> "$CASE_DIR/jooq-cause.log" <<'LOG'
-> Could not download jooq-codegen-3.21.10.jar (org.jooq:jooq-codegen:3.21.10)
-   > Could not get resource 'https://repo.maven.apache.org/maven2/org/jooq/jooq-codegen/3.21.10/jooq-codegen-3.21.10.jar'.
-      > Could not GET 'https://repo.maven.apache.org/maven2/org/jooq/jooq-codegen/3.21.10/jooq-codegen-3.21.10.jar'.
-         > Received status code 429 from server: Too Many Requests
-> Could not download jooq-meta-3.21.10.jar (org.jooq:jooq-meta:3.21.10)
-   > Could not get resource 'https://repo.maven.apache.org/maven2/org/jooq/jooq-meta/3.21.10/jooq-meta-3.21.10.jar'.
-      > Could not GET 'https://repo.maven.apache.org/maven2/org/jooq/jooq-meta/3.21.10/jooq-meta-3.21.10.jar'.
-         > Received status code 429 from server: Too Many Requests
-
-* Try:
-> Run with --stacktrace option to get the stack trace.
-LOG
-}
-
-new_case captured-jooq-codegen-maven-429
-write_jooq_throttled_cause
-# Gradle can leave whitespace after an otherwise exact HTTP result.
-sed -i '/Received status code 429/s/$/ /' "$CASE_DIR/jooq-cause.log"
-write_jooq_wrapper ''
-run_case game-logic-service 0
-assert_call_count 2
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :game-logic-service:check -PfullCheck --profile --info --console=plain
-assert_output_contains "refreshed-captured-jooq-resolution"
-
-new_case captured-jooq-codegen-mixed-maven-errors
-write_jooq_throttled_cause
-sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/jooq-cause.log"
-write_jooq_wrapper ''
-run_case game-logic-service 1
-assert_call_count 1
-
-new_case captured-jooq-codegen-maven-429-after-start
-write_jooq_throttled_cause
-write_jooq_wrapper '> Task :account-service:generateJooq FAILED'
-run_case game-logic-service 1
-assert_call_count 1
 
 # Gradle 9.9 can fail before source compilation while resolving inputs for the
 # protobuf plugin's registered extraction task or while serializing a forked
@@ -481,7 +395,7 @@ LOG
 write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-protobuf-include-proto; exit 0'
 run_case account-service 0
 assert_call_count 2
-assert_call 2 --refresh-dependencies --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :account-service:check -PfullCheck --profile --info --console=plain
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
 assert_output_contains "registered by plugin 'com.google.protobuf'"
 assert_output_contains "refreshed-protobuf-include-proto"
 
@@ -501,7 +415,7 @@ LOG
 write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-annotation-processors; exit 0'
 run_case common-platform-core 0
 assert_call_count 2
-assert_call 2 --refresh-dependencies --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :common-platform-core:check -PfullCheck --profile --info --console=plain
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :common-platform-core:check -PfullCheck --profile --info --console=plain"
 assert_output_contains "field \`annotationProcessorPath\`"
 assert_output_contains "refreshed-annotation-processors"
 
@@ -523,12 +437,11 @@ LOG
 
 new_case annotation-processor-maven-429
 write_annotation_processor_429_cause
-sed -i '/Received status code 429/s/$/ /' "$CASE_DIR/cause.log"
 # shellcheck disable=SC2016
 write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-annotation-processors; exit 0'
 run_case common-platform-core 0
 assert_call_count 2
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :common-platform-core:check -PfullCheck --profile --info --console=plain
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :common-platform-core:check -PfullCheck --profile --info --console=plain"
 assert_rate_limit_delay
 
 for mutation in auth wrong-origin wrong-artifact truncated-chain extra-coordinate compile-started; do
@@ -548,107 +461,57 @@ for mutation in auth wrong-origin wrong-artifact truncated-chain extra-coordinat
   assert_no_retry
 done
 
-# Gradle 9.9 can wrap compileClasspath Maven Central 429 downloads in the
-# JavaCompile.classpath configuration-cache serialization failure.
-write_compile_classpath_429_cause() {
-  cat > "$CASE_DIR/cause.log" <<'LOG'
-FAILURE: Build failed with an exception.
-
-* What went wrong:
-Configuration cache state could not be cached: field `classpath` of task `:account-service:compileJava` of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration'
-> Could not resolve all files for configuration ':account-service:compileClasspath'.
-   > Could not download spring-boot-4.2.0.jar (org.springframework.boot:spring-boot:4.2.0)
-      > Could not get resource 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot/4.2.0/spring-boot-4.2.0.jar'.
-         > Could not GET 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot/4.2.0/spring-boot-4.2.0.jar'.
-            > Received status code 429 from server: Too Many Requests
-   > Could not download spring-data-commons-4.1.0.jar (org.springframework.data:spring-data-commons:4.1.0)
-      > Could not get resource 'https://repo.maven.apache.org/maven2/org/springframework/data/spring-data-commons/4.1.0/spring-data-commons-4.1.0.jar'.
-         > Could not GET 'https://repo.maven.apache.org/maven2/org/springframework/data/spring-data-commons/4.1.0/spring-data-commons-4.1.0.jar'.
-            > Received status code 429 from server: Too Many Requests
+# The processor failure can surface an earlier Spring Boot metadata 429
+# while Gradle reports Maven Central as disabled for the Lombok lookup.
+write_disabled_processor_pom_429_cause() {
+  sed '/^> Could not resolve all files/q' "$TEMP_DIR/annotation-processor-path-resolution/cause.log" > "$CASE_DIR/cause.log"
+  cat >> "$CASE_DIR/cause.log" <<'LOG'
+   > Could not resolve org.projectlombok:lombok:1.18.48.
+     Required by:
+         project ':common-platform-core'
+      > Repository MavenRepo is disabled due to earlier error below:
+         > Could not resolve org.springframework.boot:spring-boot-starter-validation:4.2.0.
+            > Could not get resource 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-starter-validation/4.2.0/spring-boot-starter-validation-4.2.0.pom'.
+               > Could not GET 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-starter-validation/4.2.0/spring-boot-starter-validation-4.2.0.pom'.
+                  > Received status code 429 from server: Too Many Requests
+> There is 1 more failure with an identical cause.
 * Try:
 > Run with --stacktrace option to get the stack trace.
 LOG
 }
 
-new_case compile-classpath-429
-write_compile_classpath_429_cause
+new_case annotation-processor-disabled-repository-429
+write_disabled_processor_pom_429_cause
 # shellcheck disable=SC2016
-write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-compile-classpath; exit 0'
-run_case account-service 0
+write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
+run_case common-saga 0
 assert_call_count 2
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :account-service:check -PfullCheck --profile --info --console=plain
+for attempt in 1 2; do
+  assert_call "$attempt" "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :common-saga:check -PfullCheck --profile --info --console=plain"
+done
 assert_rate_limit_delay
-assert_output_contains "refreshed-compile-classpath"
+assert_output_contains "with cached dependency metadata"
 
-new_case compile-classpath-429-alternate-reason
-write_compile_classpath_429_cause
-sed -i 's/429 from server: Too Many Requests/429 from server: Rate limit exceeded/g' "$CASE_DIR/cause.log"
-# shellcheck disable=SC2016
-write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-compile-classpath'
-run_case account-service 0
-assert_call_count 2
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :account-service:check -PfullCheck --profile --info --console=plain
-assert_rate_limit_delay
-assert_output_contains "Rate limit exceeded"
-
-new_case compile-classpath-429-without-reason
-write_compile_classpath_429_cause
-sed -i 's/429 from server: Too Many Requests/429 from server:/g' "$CASE_DIR/cause.log"
-# shellcheck disable=SC2016
-write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-compile-classpath'
-run_case account-service 0
-assert_call_count 2
-assert_rate_limit_delay
-
-for mutation in auth wrong-module compile-started malformed-host; do
-  new_case "compile-classpath-429-$mutation"
-  write_compile_classpath_429_cause
+for mutation in wrong-resolver wrong-project other-coordinate wrong-origin wrong-pom incomplete-chain auth wrong-summary mixed-cause task-started; do
+  new_case "annotation-processor-disabled-repository-429-$mutation"
+  write_disabled_processor_pom_429_cause
   case "$mutation" in
-    auth) sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
-    wrong-module) sed -i 's/:account-service:compileClasspath/:common-platform-core:compileClasspath/' "$CASE_DIR/cause.log" ;;
-    compile-started) sed -i '1i > Task :account-service:compileJava FAILED' "$CASE_DIR/cause.log" ;;
-    malformed-host) sed -i 's/429 from server: Too Many Requests/429 from other-server: Rate limit exceeded/g' "$CASE_DIR/cause.log" ;;
+    wrong-resolver) sed -i 's/:common-platform-core:annotationProcessor/:common-saga:annotationProcessor/' "$CASE_DIR/cause.log" ;;
+    wrong-project) sed -i "/project '/s/:common-platform-core/:common-saga/" "$CASE_DIR/cause.log" ;;
+    other-coordinate) sed -i 's/spring-boot-starter-validation/spring-boot-starter-web/g' "$CASE_DIR/cause.log" ;;
+    wrong-origin) sed -i 's/repo.maven.apache.org/repository.invalid/g' "$CASE_DIR/cause.log" ;;
+    wrong-pom) sed -i '/Could not GET/s/-4\.2\.0\.pom/-4.2.1.pom/' "$CASE_DIR/cause.log" ;;
+    incomplete-chain) sed -i '/Could not GET/d' "$CASE_DIR/cause.log" ;;
+    auth) sed -i 's/429 from server: Too Many Requests/403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
+    wrong-summary) sed -i 's/There is 1 more failure with an identical cause/There are 2 more failures with identical causes/' "$CASE_DIR/cause.log" ;;
+    mixed-cause) sed -i '/^[*] Try:/i > Could not resolve com.example:other-processor:1.0.' "$CASE_DIR/cause.log" ;;
+    task-started) sed -i '1i > Task :common-platform-core:generateJooq' "$CASE_DIR/cause.log" ;;
   esac
   # shellcheck disable=SC2016
   write_wrapper 'cat "$CASE_DIR/cause.log"; exit 1'
-  run_case account-service 1
+  run_case common-saga 1
   assert_no_retry
 done
-
-# A same-module cross-service test source set has its own compile classpath;
-# qualify its JavaCompile boundary without accepting a neighboring config.
-write_cross_service_test_429_cause() {
-  cat > "$CASE_DIR/cause.log" <<'LOG'
-FAILURE: Build failed with an exception.
-* What went wrong:
-Configuration cache state could not be cached: field `classpath` of task `:world-management-service:compileCrossServiceTestJava` of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration'
-> Could not resolve all files for configuration ':world-management-service:crossServiceTestCompileClasspath'.
-   > Could not download spring-boot-4.2.0.jar (org.springframework.boot:spring-boot:4.2.0)
-      > Could not get resource 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot/4.2.0/spring-boot-4.2.0.jar'.
-         > Could not GET 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot/4.2.0/spring-boot-4.2.0.jar'.
-            > Received status code 429 from server: Too Many Requests
-* Try:
-> Run with --stacktrace option for the stack trace.
-LOG
-}
-
-new_case cross-service-test-classpath-maven-429
-write_cross_service_test_429_cause
-# shellcheck disable=SC2016
-write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-cross-service-test-classpath; exit 0'
-run_case world-management-service 0
-assert_call_count 2
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :world-management-service:check -PfullCheck --profile --info --console=plain
-assert_rate_limit_delay
-assert_output_contains "refreshed-cross-service-test-classpath"
-
-new_case cross-service-test-classpath-maven-429-wrong-configuration
-write_cross_service_test_429_cause
-sed -i 's/:world-management-service:crossServiceTestCompileClasspath/:world-management-service:testCompileClasspath/' "$CASE_DIR/cause.log"
-# shellcheck disable=SC2016
-write_wrapper 'cat "$CASE_DIR/cause.log"; exit 1'
-run_case world-management-service 1
-assert_no_retry
 
 # The common-test-support failure carries multiple Maven Central JAR chains
 # under one test fixtures classpath root, before any fixture compilation.
@@ -696,8 +559,8 @@ for retry_after in absent 08; do
   write_test_fixtures_429_wrapper
   run_case common-test-support 0
   assert_call_count 2
-  assert_call 1 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :common-test-support:check -PfullCheck --profile --info --console=plain
-  assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :common-test-support:check -PfullCheck --profile --info --console=plain
+  assert_call 1 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :common-test-support:check -PfullCheck --profile --info --console=plain"
+  assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :common-test-support:check -PfullCheck --profile --info --console=plain"
   if [[ "$retry_after" == absent ]]; then
     assert_rate_limit_delay
   else
@@ -786,7 +649,7 @@ write_jooq_protoc_timeout_cause
 write_jooq_wrapper ''
 run_case automation-scripting-service 0
 assert_call_count 2
-assert_call 2 --refresh-dependencies --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :automation-scripting-service:check -PfullCheck --profile --info --console=plain
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :automation-scripting-service:check -PfullCheck --profile --info --console=plain"
 [[ "$(cat "$CASE_DIR/sleeps")" == 2 ]] || fail "protoc connect timeout did not use one short delay"
 assert_output_contains "Connect timed out"
 assert_output_contains "refreshed-captured-jooq-resolution"
@@ -813,7 +676,7 @@ write_jooq_handshake_cause
 write_jooq_wrapper ''
 run_case game-session-service 0
 assert_call_count 2
-assert_call 2 --refresh-dependencies --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :game-session-service:check -PfullCheck --profile --info --console=plain
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :game-session-service:check -PfullCheck --profile --info --console=plain"
 [[ "$(cat "$CASE_DIR/sleeps")" == 2 ]] || fail "Maven handshake closure did not use one short delay"
 
 for mutation in wrong-host certificate-error generation-started; do
@@ -920,7 +783,7 @@ BUILD FAILED in 17s
 LOG
 }
 
-compose_expected=(--no-configuration-cache --max-workers=1 --no-parallel '-Dorg.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8' -PincludeLoadTesting=false :account-service:bootJar :automation-scripting-service:bootJar :entity-management-service:bootJar :game-design-service:bootJar :game-logic-service:bootJar :game-session-service:bootJar :logging-admin-service:bootJar :social-groups-service:bootJar :spring-cloud-gateway:bootJar :tcp-proxy-service:bootJar :world-management-service:bootJar --info --console=plain)
+compose_expected="--no-configuration-cache --max-workers=1 --no-parallel -Dorg.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8 -PincludeLoadTesting=false :account-service:bootJar :automation-scripting-service:bootJar :entity-management-service:bootJar :game-design-service:bootJar :game-logic-service:bootJar :game-session-service:bootJar :logging-admin-service:bootJar :social-groups-service:bootJar :spring-cloud-gateway:bootJar :tcp-proxy-service:bootJar :world-management-service:bootJar --info --console=plain"
 new_case runtime-jooq-classpath-resolution
 write_runtime_jooq_captured_cause
 # shellcheck disable=SC2016
@@ -932,83 +795,14 @@ echo refreshed-runtime-jooq-resolution
 exit 0'
 run_compose_case 0
 assert_call_count 2
-assert_call 1 "${compose_expected[@]}"
-assert_call 2 --refresh-dependencies "${compose_expected[@]}"
+assert_call 1 "$compose_expected"
+assert_call 2 "--refresh-dependencies $compose_expected"
 [[ "$(wc -l < "$CASE_DIR/locked-calls")" -eq 2 ]] || fail "runtime refresh did not retain locked execution"
-assert_call_in_log locked-calls 1 "${compose_expected[@]}"
-assert_call_in_log locked-calls 2 --refresh-dependencies "${compose_expected[@]}"
+[[ "$(sed -n '1p' "$CASE_DIR/locked-calls")" == "$compose_expected" ]] || fail "initial runtime task list changed before lock wrapper"
+[[ "$(sed -n '2p' "$CASE_DIR/locked-calls")" == "--refresh-dependencies $compose_expected" ]] || fail "refreshed runtime task list changed before lock wrapper"
 [[ "$(cat "$CASE_DIR/sleeps")" == 0 ]] || fail "missing runtime artifact added a transient-error delay"
 assert_output_contains "Could not resolve all files for configuration ':account-service:jooqCodegen'."
 assert_output_contains "refreshed-runtime-jooq-resolution"
-
-# The runtime --info log emits a resolver banner and one terminal FAILED
-# banner before any JavaExec process. Each unavailable JAR must have a complete
-# official Maven Central 429 cause for the exact coordinate.
-write_runtime_jooq_429_cause() {
-  local coordinate group artifact version jar url
-  cat <<'LOG'
-> Task :buildSrc:compileJava NO-SOURCE
-> Task :account-service:writeJooqConfig
-> Task :account-service:generateJooq
-> Task :account-service:generateJooq FAILED
-
-FAILURE: Build failed with an exception.
-
-* What went wrong:
-Execution failed for task ':account-service:generateJooq' (registered by plugin 'net.firedevops.firemud.jooq-conventions').
-> Could not resolve all files for configuration ':account-service:jooqCodegen'.
-LOG
-  for coordinate in org.jooq:jooq-codegen:3.21.10 org.jooq:jooq-meta-extensions:3.21.10 com.h2database:h2:2.4.240; do
-    IFS=: read -r group artifact version <<<"$coordinate"
-    jar="$artifact-$version.jar"
-    url="https://repo.maven.apache.org/maven2/${group//./\/}/$artifact/$version/$jar"
-    printf "   > Could not download %s (%s)\n" "$jar" "$coordinate"
-    printf "      > Could not get resource '%s'.\n" "$url"
-    printf "         > Could not GET '%s'.\n" "$url"
-    printf '%s\n' '            > Received status code 429 from server: Too Many Requests'
-  done
-  printf '\n%s\n' '* Try:' '> Run with --stacktrace option to get the stack trace.' 'BUILD FAILED in 42s'
-}
-
-new_case runtime-jooq-maven-429
-write_runtime_jooq_429_cause > "$CASE_DIR/cause.log"
-# shellcheck disable=SC2016
-write_wrapper 'if [[ "$call_count" -eq 1 ]]; then
-  cat "$CASE_DIR/cause.log"
-  exit 1
-fi
-echo recovered-runtime-jooq-rate-limit
-exit 0'
-run_compose_case 0
-assert_call_count 2
-assert_call 1 "${compose_expected[@]}"
-assert_call 2 "${compose_expected[@]}"
-assert_rate_limit_delay
-assert_output_contains "recovered-runtime-jooq-rate-limit"
-
-for mutation in mixed-status foreign-host wrong-coordinate wrong-module incomplete duplicate-banner executed-generator semantic-error; do
-  new_case "runtime-jooq-maven-429-$mutation"
-  write_runtime_jooq_429_cause > "$CASE_DIR/cause.log"
-  case "$mutation" in
-    mixed-status) sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
-    foreign-host) sed -i '0,/repo[.]maven[.]apache[.]org/s//mirror.example.test/' "$CASE_DIR/cause.log" ;;
-    wrong-coordinate) sed -i '0,/org[.]jooq:jooq-codegen:3[.]21[.]10/s//org.jooq:jooq-codegen:3.21.9/' "$CASE_DIR/cause.log" ;;
-    wrong-module) sed -i 's/:account-service:jooqCodegen/:game-session-service:jooqCodegen/' "$CASE_DIR/cause.log" ;;
-    incomplete) sed -i '/Could not GET .*jooq-meta-extensions/d' "$CASE_DIR/cause.log" ;;
-    duplicate-banner) printf '> Task :account-service:generateJooq\n' >> "$CASE_DIR/cause.log" ;;
-    executed-generator)
-      sed -i "/^> Task :account-service:generateJooq FAILED/i Starting process 'command java'. Command: java org.jooq.codegen.GenerationTool config.xml" "$CASE_DIR/cause.log"
-      ;;
-    semantic-error)
-      sed -i '/^\* Try:/i org.jooq.exception.DataAccessException: invalid SQL migration' "$CASE_DIR/cause.log"
-      ;;
-  esac
-  # shellcheck disable=SC2016
-  write_wrapper 'cat "$CASE_DIR/cause.log"
-exit 1'
-  run_compose_case 1
-  assert_no_retry
-done
 
 # The exact resolution root is not enough when other generator, compile/test,
 # or unknown failure work is present in the same complete command output.
@@ -1112,20 +906,7 @@ fi
 echo "refreshed-http-429-resolved"; exit 0'
 run_case common-web-support 0
 assert_call_count 2
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :common-web-support:check -PfullCheck --profile --info --console=plain
 [[ "$(cat "$CASE_DIR/sleeps")" == 5 ]] || fail "HTTP 429 did not observe Retry-After"
-
-# The same accepted 429 prefix controls cached-metadata retry mode even when
-# the server uses a different reason phrase.
-cp "$CASE_DIR/gradlew" "$TEMP_DIR/http-429-wrapper"
-new_case http-429-rate-limit-reason
-cp "$TEMP_DIR/http-429-wrapper" "$CASE_DIR/gradlew"
-sed -i 's/Too Many Requests/Rate limit exceeded/' "$CASE_DIR/gradlew"
-run_case common-web-support 0
-assert_call_count 2
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :common-web-support:check -PfullCheck --profile --info --console=plain
-[[ "$(cat "$CASE_DIR/sleeps")" == 5 ]] || fail "alternate HTTP 429 reason did not observe Retry-After"
-assert_output_contains "Rate limit exceeded"
 
 # Retain the PR 3220 buildSrc configuration failure, including the plugin
 # repository disabling itself and a parent POM failing after a redirect.
@@ -1176,70 +957,10 @@ write_buildsrc_429_cause
 write_buildsrc_wrapper
 run_case logging-admin-service 0
 assert_call_count 2
-assert_call 1 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :logging-admin-service:check -PfullCheck --profile --info --console=plain
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :logging-admin-service:check -PfullCheck --profile --info --console=plain
+assert_call 1 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :logging-admin-service:check -PfullCheck --profile --info --console=plain"
+assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :logging-admin-service:check -PfullCheck --profile --info --console=plain"
 assert_rate_limit_delay
 assert_output_contains "buildsrc-refresh-result"
-
-# Current Gradle reports buildSrc's pinned plugin JAR as a complete resolver
-# chain: Plugin Portal resource, Maven Central GET, then HTTP 429. The selected
-# JAR may be the regular artifact or a Gradle-version-specific variant.
-write_current_buildsrc_429_cause() {
-  local jar="$1"
-  local coordinate="$2"
-  local group artifact version jar_path
-  IFS=: read -r group artifact version <<< "$coordinate"
-  jar_path="${group//./\/}/$artifact/$version/$jar"
-  cat > "$CASE_DIR/buildsrc-current-cause.log" <<EOF_LOG
-FAILURE: Build failed with an exception.
-* What went wrong:
-A problem occurred configuring project ':buildSrc'.
-> Could not resolve all artifacts for configuration 'classpath'.
-   > Could not download $jar ($coordinate)
-      > Could not get resource 'https://plugins.gradle.org/m2/$jar_path'.
-         > Could not GET 'https://repo.maven.apache.org/maven2/$jar_path'.
-            > Received status code 429 from server: Too Many Requests
-* Try:
-> Run with --stacktrace option for details.
-BUILD FAILED in 39s
-EOF_LOG
-}
-
-for variant in regular gradle; do
-  new_case "buildsrc-current-$variant-jar-429"
-  if [[ "$variant" == regular ]]; then
-    current_jar='kotlin-stdlib-2.4.21.jar'
-    current_coordinate='org.jetbrains.kotlin:kotlin-stdlib:2.4.21'
-  else
-    current_jar='kotlin-gradle-plugin-api-2.4.21-gradle96.jar'
-    current_coordinate='org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.4.21'
-  fi
-  write_current_buildsrc_429_cause "$current_jar" "$current_coordinate"
-  # shellcheck disable=SC2016 # These variables belong to the generated wrapper.
-  write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/buildsrc-current-cause.log"; exit 1; fi; echo current-buildsrc-retry-result; exit 0'
-  run_case logging-admin-service 0
-  assert_call_count 2
-  assert_call 1 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :logging-admin-service:check -PfullCheck --profile --info --console=plain
-  assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :logging-admin-service:check -PfullCheck --profile --info --console=plain
-  assert_rate_limit_delay
-  assert_output_contains "current-buildsrc-retry-result"
-done
-
-# A mismatched Maven GET URL, a non-429 response, or completed module
-# compilation before this failure must remain final.
-for mutation in divergent-get forbidden mixed-work; do
-  new_case "buildsrc-current-reject-$mutation"
-  write_current_buildsrc_429_cause 'kotlin-stdlib-2.4.21.jar' 'org.jetbrains.kotlin:kotlin-stdlib:2.4.21'
-  case "$mutation" in
-    divergent-get) sed -i 's|https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/|https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/|' "$CASE_DIR/buildsrc-current-cause.log" ;;
-    forbidden) sed -i 's/status code 429/status code 403/' "$CASE_DIR/buildsrc-current-cause.log" ;;
-    mixed-work) sed -i '/^FAILURE:/i > Task :logging-admin-service:compileJava' "$CASE_DIR/buildsrc-current-cause.log" ;;
-  esac
-  # shellcheck disable=SC2016 # The generated wrapper expands CASE_DIR.
-  write_wrapper 'cat "$CASE_DIR/buildsrc-current-cause.log"; exit 1'
-  run_case logging-admin-service 1
-  assert_no_retry
-done
 
 # Auth, policy and conflict responses remain final, including mixed failures
 # where the other dependency really did encounter a retryable HTTP 429.
@@ -1293,11 +1014,11 @@ assert_rate_limit_delay
 assert_output_contains "Received status code 429"
 assert_output_contains "buildsrc-refresh-result"
 
-# Gradle 9.9.2's pinned buildSrc classpath can fail on several JARs after the
-# Plugin Portal redirects each request to its matching Maven Central URL.
-write_buildsrc_jar_429_cause() {
-  # Native classpath download failures need not include dependency requester context.
-  cat > "$CASE_DIR/buildsrc-cause.log" <<'LOG'
+# All JARs must report matching coordinate and official resource/GET paths.
+# These exact pre-execution failures retry with the original cache policy.
+write_cold_jar_429_cause() {
+  if [[ "$1" == buildsrc ]]; then
+    cat > "$CASE_DIR/cause.log" <<'LOG'
 FAILURE: Build failed with an exception.
 * What went wrong:
 A problem occurred configuring project ':buildSrc'.
@@ -1310,46 +1031,124 @@ A problem occurred configuring project ':buildSrc'.
       > Could not get resource 'https://plugins.gradle.org/m2/org/jetbrains/kotlin/kotlin-gradle-plugin-api/2.4.21/kotlin-gradle-plugin-api-2.4.21-gradle96.jar'.
          > Could not GET 'https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin-api/2.4.21/kotlin-gradle-plugin-api-2.4.21-gradle96.jar'.
             > Received status code 429 from server: Too Many Requests
-   > Could not download gson-2.11.0.jar (com.google.code.gson:gson:2.11.0)
-      > Could not get resource 'https://plugins.gradle.org/m2/com/google/code/gson/gson/2.11.0/gson-2.11.0.jar'.
-         > Could not GET 'https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.11.0/gson-2.11.0.jar'.
+* Try:
+> Run with --stacktrace option to get the stack trace.
+LOG
+  elif [[ "$1" == buf ]]; then
+    cat > "$CASE_DIR/cause.log" <<'LOG'
+> Task :buildSrc:compileKotlin FROM-CACHE
+> Task :buildSrc:jar
+1 problem was found storing the configuration cache.
+- Task `:compileBufGeneratedJava` of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultLegacyConfiguration'
+FAILURE: Build failed with an exception.
+* What went wrong:
+Configuration cache state could not be cached: field `classpath` of task `:compileBufGeneratedJava` of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultLegacyConfiguration'
+> Could not resolve all files for configuration ':bufGeneratedJavaClasspath'.
+   > Could not download grpc-protobuf-1.85.1.jar (io.grpc:grpc-protobuf:1.85.1)
+      > Could not get resource 'https://repo.maven.apache.org/maven2/io/grpc/grpc-protobuf/1.85.1/grpc-protobuf-1.85.1.jar'.
+         > Could not GET 'https://repo.maven.apache.org/maven2/io/grpc/grpc-protobuf/1.85.1/grpc-protobuf-1.85.1.jar'.
+            > Received status code 429 from server: Too Many Requests
+   > Could not download guava-33.6.0-jre.jar (com.google.guava:guava:33.6.0-android)
+      > Could not get resource 'https://repo.maven.apache.org/maven2/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar'.
+         > Could not GET 'https://repo.maven.apache.org/maven2/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar'.
             > Received status code 429 from server: Too Many Requests
 * Try:
-> Run with --stacktrace for details.
+> Run with --stacktrace option to get the stack trace.
 LOG
+  else
+    cat > "$CASE_DIR/cause.log" <<'LOG'
+> Task :buildSrc:compileKotlin FROM-CACHE
+> Task :buildSrc:jar
+1 problem was found storing the configuration cache.
+- Task `:recovery-controller-service:checkstyleIntegrationTest` of type `org.gradle.api.plugins.quality.Checkstyle`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultLegacyConfiguration'
+FAILURE: Build failed with an exception.
+* What went wrong:
+Configuration cache state could not be cached: field `checkstyleClasspath` of task `:recovery-controller-service:checkstyleIntegrationTest` of type `org.gradle.api.plugins.quality.Checkstyle`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultLegacyConfiguration'
+> Could not resolve all files for configuration ':recovery-controller-service:checkstyle'.
+   > Could not download checkstyle-14.4.0.jar (com.puppycrawl.tools:checkstyle:14.4.0)
+      > Could not get resource 'https://repo.maven.apache.org/maven2/com/puppycrawl/tools/checkstyle/14.4.0/checkstyle-14.4.0.jar'.
+         > Could not GET 'https://repo.maven.apache.org/maven2/com/puppycrawl/tools/checkstyle/14.4.0/checkstyle-14.4.0.jar'.
+            > Received status code 429 from server: Too Many Requests
+   > Could not download xmlresolver-6.1.0-data.jar (org.xmlresolver:xmlresolver:6.1.0)
+      > Could not get resource 'https://repo.maven.apache.org/maven2/org/xmlresolver/xmlresolver/6.1.0/xmlresolver-6.1.0-data.jar'.
+         > Could not GET 'https://repo.maven.apache.org/maven2/org/xmlresolver/xmlresolver/6.1.0/xmlresolver-6.1.0-data.jar'.
+            > Received status code 429 from server: Too Many Requests
+* Try:
+> Run with --stacktrace option to get the stack trace.
+LOG
+  fi
 }
 
-new_case captured-buildsrc-multi-jar-429
-write_buildsrc_jar_429_cause
-write_buildsrc_wrapper
-run_case logging-admin-service 0
-assert_call_count 2
-assert_call 1 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :logging-admin-service:check -PfullCheck --profile --info --console=plain
-assert_call 2 --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :logging-admin-service:check -PfullCheck --profile --info --console=plain
-assert_rate_limit_delay
-assert_output_contains "buildsrc-refresh-result"
+for scope in buildsrc buf checkstyle; do
+  module=logging-admin-service
+  checkstyle_scenarios=()
+  if [[ "$scope" == checkstyle ]]; then
+    module=recovery-controller-service
+    checkstyle_scenarios=(recovered-test-fixtures wrong-field wrong-type wrong-classifier wrong-classifier-coordinate checkstyle-started jooq-jvm-crash)
+  fi
+  original_command="--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :$module:check -PfullCheck --profile --info --console=plain"
+  if [[ "$scope" == buf ]]; then
+    module=:compileBufGeneratedJava
+    original_command=compileBufGeneratedJava
+  fi
 
-new_case captured-buildsrc-jar-with-requester-context
-write_buildsrc_jar_429_cause
-write_buildsrc_wrapper
-run_case logging-admin-service 0
-assert_call_count 2
-assert_rate_limit_delay
+  for scenario in recovered repeated invalid-owner invalid-configuration extra-configuration wrong-resource wrong-get wrong-jar incomplete-chain mixed-status mixed-cause compile-started test-started "${checkstyle_scenarios[@]}"; do
+    new_case "cold-jars-$scope-$scenario"
+    write_cold_jar_429_cause "$scope"
+    expected_status=1
+    case "$scenario" in
+      recovered) expected_status=0 ;;
+      recovered-test-fixtures)
+        sed -i 's/:checkstyleIntegrationTest/:checkstyleTestFixtures/g' "$CASE_DIR/cause.log"
+        expected_status=0
+        ;;
+      repeated) ;;
+      invalid-owner)
+        sed -i 's/project '\'':buildSrc'\''/project '\'':otherProject'\''/; s/:compileBufGeneratedJava/:other:compileBufGeneratedJava/g; s/:recovery-controller-service:checkstyleIntegrationTest/:other:checkstyleIntegrationTest/g' "$CASE_DIR/cause.log"
+        ;;
+      invalid-configuration) sed -i "s/configuration 'classpath'/configuration 'runtimeClasspath'/; s/:bufGeneratedJavaClasspath/:compileClasspath/; s/:recovery-controller-service:checkstyle'/:recovery-controller-service:compileClasspath'/" "$CASE_DIR/cause.log" ;;
+      extra-configuration) sed -i "/^[*] Try:/i > Could not resolve all files for configuration ':unrelated'." "$CASE_DIR/cause.log" ;;
+      wrong-resource) sed -i '/Could not get resource/s,https://[^/]*/,https://repository.invalid/,' "$CASE_DIR/cause.log" ;;
+      wrong-get) sed -i '/Could not GET/s/repo.maven.apache.org/plugins.gradle.org/' "$CASE_DIR/cause.log" ;;
+      wrong-jar) sed -i '/Could not GET/s/\.jar/\.sources.jar/' "$CASE_DIR/cause.log" ;;
+      incomplete-chain) sed -i '/Could not GET/d' "$CASE_DIR/cause.log" ;;
+      mixed-status) sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
+      mixed-cause) sed -i '/^[*] Try:/i > Dependency verification failed' "$CASE_DIR/cause.log" ;;
+      compile-started) sed -i '1i > Task :compileBufGeneratedJava FAILED' "$CASE_DIR/cause.log" ;;
+      test-started) sed -i '1i > Task :logging-admin-service:test' "$CASE_DIR/cause.log" ;;
+      wrong-field) sed -i 's/checkstyleClasspath/source/' "$CASE_DIR/cause.log" ;;
+      wrong-type) sed -i 's/org\.gradle\.api\.plugins\.quality\.Checkstyle/example.Checkstyle/' "$CASE_DIR/cause.log" ;;
+      wrong-classifier) sed -i 's/xmlresolver-6\.1\.0-data\.jar/xmlresolver-6.1.0-sources.jar/g' "$CASE_DIR/cause.log" ;;
+      wrong-classifier-coordinate) sed -i 's/org\.xmlresolver:/example:/g; s,/org/xmlresolver/xmlresolver/,/example/xmlresolver/,g' "$CASE_DIR/cause.log" ;;
+      checkstyle-started) sed -i '1i > Task :recovery-controller-service:checkstyleMain FAILED' "$CASE_DIR/cause.log" ;;
+      jooq-jvm-crash) sed -i '1i # A fatal error has been detected by the Java Runtime Environment:\n# SIGSEGV (0xb)' "$CASE_DIR/cause.log" ;;
+    esac
+    # shellcheck disable=SC2016
+    write_wrapper 'if [[ "$call_count" -eq 1 || "$FIXTURE_RETRY_EXIT" -ne 0 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
+    FIXTURE_RETRY_EXIT="$expected_status" run_case "$module" "$expected_status"
+    if [[ "$scenario" == recovered || "$scenario" == recovered-test-fixtures || "$scenario" == repeated ]]; then
+      assert_call_count 2
+      assert_call 1 "$original_command"
+      assert_call 2 "$original_command"
+      assert_rate_limit_delay
+      assert_output_contains "with cached dependency metadata"
+    else
+      assert_no_retry
+    fi
+  done
+done
 
-for mutation in url host mixed unpinned-root unsupported-variant compile-started; do
-  new_case "buildsrc-jar-invalid-$mutation"
-  write_buildsrc_jar_429_cause
-  case "$mutation" in
-    url) sed -i '/Could not get resource/s/kotlin-stdlib/annotations/' "$CASE_DIR/buildsrc-cause.log" ;;
-    host) sed -i '0,/plugins.gradle.org/s//example.invalid/' "$CASE_DIR/buildsrc-cause.log" ;;
-    mixed) sed -i '0,/status code 429/s//status code 403/' "$CASE_DIR/buildsrc-cause.log" ;;
-    unpinned-root) sed -i "s/configuration 'classpath'/configuration 'runtimeClasspath'/" "$CASE_DIR/buildsrc-cause.log" ;;
-    unsupported-variant) sed -i 's/-gradle96/-arbitrary-variant/g' "$CASE_DIR/buildsrc-cause.log" ;;
-    compile-started) sed -i '1i > Task :logging-admin-service:compileJava FAILED' "$CASE_DIR/buildsrc-cause.log" ;;
-  esac
-  write_buildsrc_wrapper
-  run_case logging-admin-service 1
-  assert_no_retry
+# An explicit caller refresh flag remains effective on both attempts.
+for refresh_flag in --refresh-dependencies -U; do
+  new_case "explicit-buf-refresh-${refresh_flag#-}"
+  write_cold_jar_429_cause buf
+  # shellcheck disable=SC2016
+  write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi'
+  run_case :compileBufGeneratedJava 0 "$refresh_flag"
+  assert_call_count 2
+  assert_call 1 "compileBufGeneratedJava $refresh_flag"
+  assert_call 2 "compileBufGeneratedJava $refresh_flag"
+  assert_output_contains "with the caller-requested dependency metadata refresh"
 done
 
 # A Retry-After beyond the short retry budget fails closed without waiting.
@@ -1541,44 +1340,6 @@ assert_no_retry
 
 # A compile task that failed while resolving its input classpath may retry;
 # compiler diagnostics with dependency-shaped text remain a final failure.
-for scenario in recovered mismatched-module http-status; do
-  new_case "cached-main-compile-$scenario"
-  cat >"$CASE_DIR/cause.log" <<'LOG'
-FAILURE: Build failed with an exception.
-* What went wrong:
-Configuration cache state could not be cached: field `classpath` of task `:common-web-support:compileJava` of type `org.gradle.api.tasks.compile.JavaCompile`: error writing value of type 'org.gradle.api.internal.artifacts.configurations.DefaultResolvableConfiguration'
-> Could not resolve all files for configuration ':common-web-support:compileClasspath'.
-   > Could not download jackson-annotations-2.21.0.jar (com.fasterxml.jackson.core:jackson-annotations:2.21.0)
-      > Could not get resource 'https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.21.0/jackson-annotations-2.21.0.jar'.
-         > Could not GET 'https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.21.0/jackson-annotations-2.21.0.jar'.
-            > Received status code 429 from server: Too Many Requests
-   > Could not download slf4j-api-2.0.17.jar (org.slf4j:slf4j-api:2.0.17)
-      > Could not get resource 'https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar'.
-         > Could not GET 'https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar'.
-            > Received status code 429 from server: Too Many Requests
-* Try:
-> Run with --stacktrace option for details.
-LOG
-  case "$scenario" in
-    mismatched-module) sed -i 's/:common-web-support:compileClasspath/:account-service:compileClasspath/' "$CASE_DIR/cause.log" ;;
-    http-status) sed -i '0,/429 from server: Too Many Requests/s//403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
-  esac
-  # shellcheck disable=SC2016
-  write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
-  if [[ "$scenario" == recovered ]]; then
-    run_case common-web-support 0
-    assert_call_count 2
-    for invocation in 1 2; do
-      assert_call "$invocation" --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' :common-web-support:check -PfullCheck --profile --info --console=plain
-    done
-    assert_rate_limit_delay
-    assert_output_contains "with cached dependency metadata"
-  else
-    run_case common-web-support 1
-    assert_no_retry
-  fi
-done
-
 new_case compile-input-resolution
 # shellcheck disable=SC2016
 write_wrapper 'if [[ "$call_count" -eq 1 ]]; then

@@ -398,6 +398,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           var tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           requireSelectedOwner(tx, candidate, selected);
+          // Region -> transition -> budget: hold the PROVISIONAL transition so a concurrent
+          // Account abort either sees this charge or commits first and refuses it.
+          if (tx.fetchOne(
+                  "SELECT 1 FROM game_session_canonical_binding_transition"
+                      + " WHERE transition_id = ? AND status = 'PROVISIONAL' FOR SHARE",
+                  candidate.bindingDecisionId())
+              == null) throw unavailable();
           return CanonicalGameplayCapacityEvidenceBudget.precharge(
               tx,
               request,
@@ -1418,10 +1425,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       String tag) {
     byte[] key =
         bytes(
-            "session:game:capacity-execution:{"
-                + tag
-                + "}:"
-                + execution.request().admissionAttemptId());
+            CanonicalGameplaySessionRedisKeys.capacityExecution(
+                tag, execution.request().admissionAttemptId()));
     if (!persistent(commands, key, "hash")) throw unavailable();
     Map<byte[], byte[]> raw = await(() -> commands.hgetall(key));
     Map<String, byte[]> result = new LinkedHashMap<>();

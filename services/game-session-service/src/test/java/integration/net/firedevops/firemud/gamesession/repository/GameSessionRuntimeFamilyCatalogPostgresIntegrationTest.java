@@ -88,7 +88,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(19);
+      assertThat(catalog.catalogEpoch()).isEqualTo(18);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -182,11 +182,6 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   && fact.identity()
                       .equals(
                           "game_session_region_owner_transfer.gs_region_transfer_exact_successor"))
-          .anyMatch(fact ->
-              fact.kind() == FactKind.TRIGGER
-                  && fact.identity()
-                      .equals(
-                          "game_session_region_timeline_preparation.gs_timeline_no_write_release_guard"))
           .anyMatch(fact -> fact.kind() == FactKind.SEQUENCE);
       assertThat(
               catalog.schemaFacts().stream()
@@ -206,7 +201,6 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.0.13",
               "catalog-installation:1065.0.14",
               "catalog-installation:1065.0.15",
-              "catalog-installation:1065.0.16",
               "catalog-installation:1065.0.17",
               "catalog-installation:1065.0.18",
               "catalog-installation:1065.0.19",
@@ -226,7 +220,6 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.0.13:")
                   || identity.contains(":1065.0.14:")
                   || identity.contains(":1065.0.15:")
-                  || identity.contains(":1065.0.16:")
                   || identity.contains(":1065.0.17:")
                   || identity.contains(":1065.0.18:")
                   || identity.contains(":1065.0.19:")
@@ -769,7 +762,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(19);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(18);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -926,7 +919,6 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.0.13",
               "1065.0.14",
               "1065.0.15",
-              "1065.0.16",
               "1065.0.17",
               "1065.0.18",
               "1065.0.19",
@@ -977,7 +969,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(19);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(18);
     }
   }
 
@@ -1520,6 +1512,37 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             .isInstanceOf(org.jooq.exception.DataAccessException.class)
             .hasMessageContaining("Region owner transfer custody is retained");
       }
+      // The parent guard alone rejects TRUNCATE: disable the item guard in a rolled-back
+      // transaction so the item's error cannot satisfy the parent check.
+      f.dsl.connection(connection -> {
+        connection.setAutoCommit(false);
+        try {
+          var tx = org.jooq.impl.DSL.using(connection, org.jooq.SQLDialect.POSTGRES);
+          tx.execute(
+              "ALTER TABLE game_session_region_owner_transfer_item"
+                  + " DISABLE TRIGGER gs_region_owner_transfer_item_no_truncate");
+          assertThatThrownBy(
+                  () -> tx.execute("TRUNCATE game_session_region_owner_transfer CASCADE"))
+              .hasMessageContaining("Region owner transfer custody is retained");
+        } finally {
+          connection.rollback();
+          connection.setAutoCommit(true);
+        }
+      });
+      // CASCADE also fires the item guard, so check each table's own enabled BEFORE TRUNCATE guard.
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid"
+                          + " JOIN pg_namespace n ON n.oid=c.relnamespace"
+                          + " WHERE n.nspname=? AND t.tgenabled='O'"
+                          + " AND t.tgtype::integer=34 AND (c.relname,t.tgname) IN ("
+                          + "('game_session_region_owner_transfer','gs_region_owner_transfer_no_truncate'),"
+                          + "('game_session_region_owner_transfer_item',"
+                          + "'gs_region_owner_transfer_item_no_truncate'))",
+                      f.schema)
+                  .get(0, Integer.class))
+          .isEqualTo(2);
       migration(f.source, f.schema, f.history, "1065").validate();
     }
   }
@@ -1532,18 +1555,32 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String receiptBinding =
           constraints.get(
               "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation");
-      // Normalize PostgreSQL's implicit varchar-to-text casts and grouping parentheses.
-      assertThat(
-              receiptBinding
-                  .replaceAll("[()\\s]+", "")
-                  .replaceAll("(incarnation_digest|fence_dispatch_incarnation)::text", "$1"))
-          .isEqualTo(
-              ("CHECK(fence_dispatch_id IS NULL OR ("
-                      + "fence_dispatch_id <> '00000000-0000-0000-0000-000000000000'::uuid"
-                      + " AND (fence_readback IS NULL OR (incarnation_digest IS NOT NULL"
-                      + " AND fence_dispatch_incarnation IS NOT NULL"
-                      + " AND incarnation_digest = fence_dispatch_incarnation)))):true")
-                  .replaceAll("[()\\s]+", ""));
+      // Let PostgreSQL render the expected predicate on the same column types, so casts are
+      // normalized identically while predicate grouping stays significant.
+      String expectedReceiptBinding =
+          f.dsl.connectionResult(connection -> {
+            var session = org.jooq.impl.DSL.using(connection, org.jooq.SQLDialect.POSTGRES);
+            session.execute(
+                "CREATE TEMP TABLE expected_receipt_binding (fence_dispatch_id UUID,"
+                    + " fence_readback BYTEA, incarnation_digest VARCHAR(71),"
+                    + " fence_dispatch_incarnation VARCHAR(71),"
+                    + " CONSTRAINT expected_receipt_binding CHECK ("
+                    + "fence_dispatch_id IS NULL OR ("
+                    + "fence_dispatch_id <> '00000000-0000-0000-0000-000000000000'::uuid"
+                    + " AND (fence_readback IS NULL OR (incarnation_digest IS NOT NULL"
+                    + " AND fence_dispatch_incarnation IS NOT NULL"
+                    + " AND incarnation_digest = fence_dispatch_incarnation)))))");
+            try {
+              return session
+                  .fetchSingle(
+                      "SELECT pg_get_constraintdef(oid,true) FROM pg_constraint"
+                          + " WHERE conname='expected_receipt_binding'")
+                  .get(0, String.class);
+            } finally {
+              session.execute("DROP TABLE expected_receipt_binding");
+            }
+          });
+      assertThat(receiptBinding).isEqualTo(expectedReceiptBinding + ":true");
       assertThat(constraints)
           .hasEntrySatisfying(
               "game_session_original_new_capacity_execution.gs_capacity_execution_record_bytes",
@@ -1597,7 +1634,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       var triggerFacts =
           f.dsl.fetch(
               "SELECT c.relname||'.'||t.tgname AS identity,t.tgtype::integer AS event_mask,"
-                  + " t.tgdeferrable,t.tginitdeferred,"
+                  + " t.tgenabled::text AS enabled,t.tgdeferrable,t.tginitdeferred,"
                   + " 'sha256:'||encode(sha256(convert_to(jsonb_build_array("
                   + " pg_get_triggerdef(t.oid,true),t.tgenabled,t.tgtype,t.tgdeferrable,t.tginitdeferred"
                   + " )::text,'UTF8')),'hex') AS digest"
@@ -1613,6 +1650,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 .orElseThrow();
         boolean deferred = identity.endsWith(".gs_region_transfer_successor_installation");
         assertThat(trigger.get("event_mask", Integer.class)).isEqualTo(eventMask);
+        assertThat(trigger.get("enabled", String.class)).isEqualTo("O");
         assertThat(trigger.get("tgdeferrable", Boolean.class)).isEqualTo(deferred);
         assertThat(trigger.get("tginitdeferred", Boolean.class)).isEqualTo(deferred);
         assertThat(current.catalog().schemaFacts())
@@ -1672,19 +1710,19 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void genuineV1065Point0Point16UpgradeRetainsCatalogAndSealsCapacitySendBoundary() {
-    try (Fixture f = fixture("1065.0.16")) {
+  void genuineV1065Point0Point15UpgradeRetainsCatalogAndSealsCapacitySendBoundary() {
+    try (Fixture f = fixture("1065.0.15")) {
       f.populatePredecessor();
       var original = f.owner().capture(request());
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(12);
       // The SQL generator projects the installed schema and migration inventory.
       // Reconstruct each frontier while its matching generator is installed.
       assertThat(
               f.dsl
                   .fetchSingle(
-                      "SELECT catalog_bytes=gs_runtime_family_catalog_bytes(13) FROM "
+                      "SELECT catalog_bytes=gs_runtime_family_catalog_bytes(12) FROM "
                           + EPOCHS
-                          + " WHERE catalog_epoch=13")
+                          + " WHERE catalog_epoch=12")
                   .get(0, Boolean.class))
           .isTrue();
       var rowsBefore = f.rows(f.tables());
@@ -1717,7 +1755,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   .fetch(
                       "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
                           + EPOCHS
-                          + " e WHERE catalog_epoch<=13 ORDER BY catalog_epoch")
+                          + " e WHERE catalog_epoch<=12 ORDER BY catalog_epoch")
                   .getValues(0, String.class))
           .isEqualTo(epochsBefore);
       assertThat(
@@ -1768,14 +1806,14 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .contains("Execution custody prevents capacity evidence charge changes");
 
       var current = f.owner().capture(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(14);
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(13);
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       assertThat(
               f.dsl
                   .fetchSingle(
-                      "SELECT catalog_bytes=gs_runtime_family_catalog_bytes(14) FROM "
+                      "SELECT catalog_bytes=gs_runtime_family_catalog_bytes(13) FROM "
                           + EPOCHS
-                          + " WHERE catalog_epoch=14")
+                          + " WHERE catalog_epoch=13")
                   .get(0, Boolean.class))
           .isTrue();
       migration(f.source, f.schema, f.history, "1065.0.17").validate();
@@ -1788,7 +1826,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertCapacityCatalogGuardUpgrade(
           f,
           "1065.0.18",
-          14,
+          13,
           "V1065.0.18__require_exact_region_transfer_receipt_custody.sql",
           Map.of(
               "guard_gs_region_owner_transfer_item()",
@@ -1811,7 +1849,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertCapacityCatalogGuardUpgrade(
           f,
           "1065.0.19",
-          15,
+          14,
           "V1065.0.19__bind_region_transfer_workload_namespace.sql",
           Map.of(
               "guard_gs_region_owner_transfer_item()",
@@ -1828,7 +1866,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertCapacityCatalogGuardUpgrade(
           f,
           "1065.0.20",
-          16,
+          15,
           "V1065.0.20__combine_typed_capacity_denial_and_send_custody.sql",
           Map.of(
               "settle_gs_capacity_evidence_charge()",
@@ -1849,7 +1887,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertCapacityCatalogGuardUpgrade(
           f,
           "1065.0.21",
-          17,
+          16,
           "V1065.0.21__bind_capacity_evidence_charge_request.sql",
           Map.of(
               "guard_gs_capacity_evidence_charge()",
@@ -1866,7 +1904,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertCapacityCatalogGuardUpgrade(
           f,
           "1065.0.22",
-          18,
+          17,
           "V1065.0.22__settle_exact_capacity_denial_after_region_handoff.sql",
           Map.of(
               "require_gs_capacity_denial_successor(p_tenant uuid, p_request uuid, p_admission uuid, p_candidate text, p_original_fence bigint, p_owner text, p_fence bigint, p_correlation text)",

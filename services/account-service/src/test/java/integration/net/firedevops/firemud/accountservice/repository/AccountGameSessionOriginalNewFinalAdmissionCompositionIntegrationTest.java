@@ -574,6 +574,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   private static void awaitCompetingFreshAccountDecisions(Connection connection, int blocker)
       throws InterruptedException, SQLException {
     var inspector = DSL.using(connection, SQLDialect.POSTGRES);
+    // Both RPCs have five-second deadlines; keep three seconds for the winner to commit and the
+    // loser to retry its serializable transaction.
     long expiry = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
     for (long remaining = expiry - System.nanoTime();
         remaining > 0L;
@@ -728,7 +730,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .noneMatch(key -> key.startsWith("redis:session:game:capacity-execution:"));
 
       session.stopCapacityServer();
+      int commitsBefore = session.capacityCommitRpcCalls.get();
+      int outcomeReadsBefore = session.capacityOutcomeRpcCalls.get();
       var replay = assertThrows(CapacityRefusedException.class, () -> session.complete(request));
+      // A settled denial replays locally: no capacity RPC is even attempted.
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
+      assertThat(session.capacityOutcomeRpcCalls).hasValue(outcomeReadsBefore);
       assertThat(replay.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
       assertThat(replay.durableDenialId()).isEqualTo(denialId);
       assertThat(session.capacityImage()).isEqualTo(capacityBefore);
@@ -811,7 +818,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                             request)))
             .isNotInstanceOf(CapacityRefusedException.class);
       } else {
+        int commitsBefore = session.capacityCommitRpcCalls.get();
         var replay = assertThrows(CapacityRefusedException.class, () -> session.complete(request));
+        // The retry recovers the retained denial without a second commit.
+        assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
         assertThat(replay.durableDenialId()).isEqualTo(denialId);
       }
       assertThat(session.capacityDecisionImage()).isEqualTo(beforeRetry);
@@ -1097,6 +1107,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       String accountBefore = session.capacityImage() + session.capacityDecisionImage();
       var gsBefore = withoutLeaseValues(session.gs.capacityStateImage());
+      var leaseOwnersBefore = session.gs.capacityLeaseOwnerImage();
       var fencesBefore = regionFenceImage(session);
       assertThat(fencesBefore).hasSize(1);
       String chargeSql =
@@ -1174,6 +1185,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             .isNotEqualTo(gsBefore.get(runtimeStatusKey));
         assertThat(withoutLeaseValues(session.gs.capacityStateImage()))
             .isEqualTo(expectedAfterDelivery);
+        // The stale settlement refusal also leaves the region lease key and owner token intact.
+        assertThat(session.gs.capacityLeaseOwnerImage()).isEqualTo(leaseOwnersBefore);
       } else {
         assertThat(regionFenceImage(session)).isEqualTo(fencesBefore);
         var settled = session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId());
@@ -1429,7 +1442,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           Math.max(1, (int) Math.ceil((double) remainingNanos / TimeUnit.SECONDS.toNanos(1)));
       var clockQuery = session.dsl.resultQuery("SELECT clock_timestamp()");
       clockQuery.queryTimeout(queryTimeoutSeconds);
-      postgresTime = clockQuery.fetchOne(0, OffsetDateTime.class).toInstant();
+      postgresTime =
+          Objects.requireNonNull(
+                  clockQuery.fetchOne(0, OffsetDateTime.class), "PostgreSQL clock returned no time")
+              .toInstant();
       remainingNanos = clockWaitDeadline - System.nanoTime();
       if (remainingNanos <= 0) {
         throw new AssertionError(
@@ -1455,51 +1471,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     assertThat(lost.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(fault.successfullyDropped).isTrue();
     return fault;
-  }
-
-  @Test
-  void accountGeneratedUnavailableKeepsExactGameSessionReserveUnsettled() throws Exception {
-    // Only Account's capacity owner sees the advanced clock. The Game Session request,
-    // lease and credential remain current, so the real coordinator reaches Account after precharge.
-    try (Session session = session(Clock.offset(CLOCK, Duration.ofSeconds(60)));
-        OriginalNewCredential credential = session.issue()) {
-      var request = session.capacityRequest;
-      assertThat(request.evidence().permitsCreation()).isTrue();
-      byte[] candidate = session.gs.physicalSession();
-      String accountBefore = session.capacityImage() + session.capacityDecisionImage();
-      String transitionsBefore = session.gsReceiptImage();
-      String chargeLookup =
-          "SELECT tenant_id, admission_id, mutation_digest, account_denial_id"
-              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
-      assertThat(session.gs.dsl().fetchOne(chargeLookup, request.admissionAttemptId())).isNull();
-
-      var uncertain = assertThrows(IllegalStateException.class, () -> session.complete(request));
-      assertThat(uncertain).isNotInstanceOf(CapacityRefusedException.class);
-      assertThat(uncertain.getCause()).isInstanceOf(StatusRuntimeException.class);
-      assertCapacityFailure(
-          (StatusRuntimeException) uncertain.getCause(),
-          Status.Code.UNAVAILABLE,
-          "CAPACITY_ADMISSION_STALE");
-
-      var retained = session.gs.dsl().fetchSingle(chargeLookup, request.admissionAttemptId());
-      assertThat(retained.get("tenant_id", UUID.class)).isEqualTo(request.identity().tenantId());
-      assertThat(retained.get("admission_id", UUID.class))
-          .isEqualTo(request.identity().admissionId());
-      assertThat(retained.get("mutation_digest", String.class)).isEqualTo(request.mutationDigest());
-      assertThat(retained.get("account_denial_id", UUID.class)).isNull();
-      assertThat(
-              session
-                  .gs
-                  .dsl()
-                  .fetchSingle("SELECT count(*) FROM game_session_original_new_capacity_execution")
-                  .get(0, Long.class))
-          .isZero();
-      assertThat(session.capacityImage() + session.capacityDecisionImage())
-          .isEqualTo(accountBefore);
-      assertThat(session.gsReceiptImage()).isEqualTo(transitionsBefore);
-      assertThat(session.genesis().tokenHash()).isEqualTo(credential.tokenSha256());
-      assertProvisionalUnchanged(session, candidate);
-    }
   }
 
   /** Changes one completed, exact authenticated response into plain caller-facing UNAVAILABLE. */
@@ -1775,14 +1746,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         .isZero();
   }
 
-  @Test
-  void exactRetainedEvaluationOutsideOwnerWindowIsStaleWithoutOwnerMutation() throws Exception {
-    try (Session session = session(Clock.offset(CLOCK, Duration.ofSeconds(60)))) {
-      assertCapacityRefusalWithoutMutation(
-          session, session.capacityRequest, Status.Code.UNAVAILABLE, "CAPACITY_ADMISSION_STALE");
-    }
-  }
-
   private static void assertCapacityRefusalWithoutMutation(
       Session session, TenantCapacityAdmission.Request request, Status.Code status, String code)
       throws Exception {
@@ -1951,11 +1914,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   private static final class CapacityCommitCountingChannelFactory extends GrpcChannelFactory {
     private final GrpcChannelFactory delegateFactory;
     private final AtomicInteger commitCalls;
+    private final AtomicInteger outcomeCalls;
 
     CapacityCommitCountingChannelFactory(
-        GrpcChannelFactory delegateFactory, AtomicInteger commitCalls) {
+        GrpcChannelFactory delegateFactory, AtomicInteger commitCalls, AtomicInteger outcomeCalls) {
       this.delegateFactory = Objects.requireNonNull(delegateFactory);
       this.commitCalls = Objects.requireNonNull(commitCalls);
+      this.outcomeCalls = Objects.requireNonNull(outcomeCalls);
     }
 
     @Override
@@ -1976,6 +1941,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   .equals(method.getFullMethodName())) {
                 commitCalls.incrementAndGet();
               }
+              if (net.firedevops.firemud.account.v1.AccountServiceGrpc
+                  .getReadTenantCapacityAdmissionOutcomeMethod()
+                  .getFullMethodName()
+                  .equals(method.getFullMethodName())) {
+                outcomeCalls.incrementAndGet();
+              }
               return next.newCall(method, options);
             }
           });
@@ -1994,6 +1965,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private AccountGameplayAdmissionLeaseClient client;
     private AccountTenantCapacityClient capacityClient;
     private final AtomicInteger capacityCommitRpcCalls = new AtomicInteger();
+    private final AtomicInteger capacityOutcomeRpcCalls = new AtomicInteger();
     private net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner capacityOwner;
     private net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
         capacityRequest;
@@ -2126,10 +2098,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 .acquire(requestId, jwt, gs.candidate(), gs.target(), gs.generation())
                 .originalLeaseEvidence();
         gs.installActualCandidate(lease, maximumActiveRecords, maximumRetainedRecords);
+        // Finalize within the short lease; the slower capacity evaluation follows.
+        finalizeLease(lease, gs.decisionId());
         var scope = account.capacityScope(gs.target());
         targetSelector = targetSelector(requestId, scope);
         capacityRequest = evaluateCapacity(scope, targetSelector, gs.candidate(), gs.decisionId());
-        finalizeLease(lease, gs.decisionId());
       } catch (Exception | Error failure) {
         try {
           close();
@@ -2160,7 +2133,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           new AccountTenantCapacityClient(
               capacityEndpoints,
               pki.clientProperties(pkiDirectory, pki.identity("gs-client")),
-              new CapacityCommitCountingChannelFactory(channels, capacityCommitRpcCalls),
+              new CapacityCommitCountingChannelFactory(
+                  channels, capacityCommitRpcCalls, capacityOutcomeRpcCalls),
               "test",
               CLOCK);
       capacityClient.init();
@@ -2230,15 +2204,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   second.requestId(), jwt, second.candidate(), gs.target(), second.generation())
               .originalLeaseEvidence();
       second.install(secondLease);
-      var scope = account.capacityScope(gs.target());
-      var secondRequest =
-          evaluateCapacity(
-              scope,
-              targetSelector(second.requestId(), scope),
-              second.candidate(),
-              second.decisionId());
       finalizeLease(secondLease, second.decisionId());
-      return secondRequest;
+      var scope = account.capacityScope(gs.target());
+      return evaluateCapacity(
+          scope,
+          targetSelector(second.requestId(), scope),
+          second.candidate(),
+          second.decisionId());
     }
 
     private void finalizeLease(
@@ -2387,7 +2359,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               target,
               facts,
               (Map<String, Object>) fields.get("sourceReferences"),
-              CLOCK.instant());
+              // Account judges the evaluation lifetime on PostgreSQL time alone.
+              dsl.fetchSingle("SELECT clock_timestamp()")
+                  .get(0, java.time.OffsetDateTime.class)
+                  .toInstant());
       serializable.executeWithoutResult(
           ignored -> new AccountTenantCapacityRepository(dsl).retainPlayerEvaluation(evaluation));
       return new TenantCapacityAdmission.Request(

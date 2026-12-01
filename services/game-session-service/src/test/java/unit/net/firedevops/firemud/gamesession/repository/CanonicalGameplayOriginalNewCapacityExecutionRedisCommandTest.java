@@ -58,7 +58,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
             owner.closeCapacityExecutionOnce(
                 fixture.execution, fixture.candidate, fixture.assignment, Long.MAX_VALUE))
         .isEqualTo(4);
-    assertThat(fixture.evaluationDeadlineMillis.get()).isEqualTo(fixture.deadline - 100 + 5000L);
+    // The five-second cap is an upper bound; elapsed monotonic time may shorten it.
+    assertThat(fixture.evaluationDeadlineMillis.get())
+        .isBetween(fixture.deadline - 100 + 1L, fixture.deadline - 100 + 5_000L);
     verify(fixture.whoami)
         .get(
             org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 5000),
@@ -80,21 +82,37 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
       when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
       fixture.completeWhoami(() -> now.addAndGet(30));
       fixture.completeScriptLoad(() -> now.addAndGet(50));
-      fixture.completeEvaluation();
+      when(fixture.evaluation.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+          .thenReturn(
+              CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
+                  .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
       var owner =
           new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
               fixture.redis, fixture.catalog, clock, mock());
+      UUID dispatchId = UUID.randomUUID();
 
-      owner.fenceCapacityExecutionOnce(
-          fixture.execution,
-          fixture.candidate,
-          fixture.assignment,
-          UUID.randomUUID(),
-          start + callerBudget);
+      assertThat(
+              owner.fenceCapacityExecutionOnce(
+                  fixture.execution,
+                  fixture.candidate,
+                  fixture.assignment,
+                  dispatchId,
+                  start + callerBudget))
+          .isEqualTo(
+              CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
+                  .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
+      assertThat(fixture.evaluationAction).hasValue("FENCE");
+      assertThat(fixture.evaluationPayload).hasValue(dispatchId.toString());
 
       long expectedBudget = Math.min(callerBudget, 5_000L);
       assertThat(fixture.evaluationSubmissions).hasValue(1);
-      assertThat(fixture.evaluationDeadlineMillis).hasValue(start + expectedBudget);
+      // An explicit shorter deadline is exact; the five-second cap is only an upper bound.
+      if (callerBudget < 5_000L) {
+        assertThat(fixture.evaluationDeadlineMillis).hasValue(start + expectedBudget);
+      } else {
+        assertThat(fixture.evaluationDeadlineMillis.get())
+            .isBetween(start + 1L, start + expectedBudget);
+      }
       verify(fixture.evaluation)
           .get(
               org.mockito.ArgumentMatchers.longThat(
@@ -135,9 +153,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
             eq(TimeUnit.MILLISECONDS));
   }
 
-  @Test
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   @org.junit.jupiter.api.Timeout(10)
-  void defaultOwnerBoundsSlowConnectAndDisposesLateConnectionWithoutCommands() throws Exception {
+  void defaultOwnerBoundsSlowConnectAndDisposesLateConnectionWithoutCommands(boolean deadlineDriven)
+      throws Exception {
     var fixture = new Fixture();
     var contextRef = new AtomicReference<io.grpc.Context.CancellableContext>();
     var entered = new java.util.concurrent.CountDownLatch(1);
@@ -146,7 +166,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     when(fixture.redis.connect(ByteArrayCodec.INSTANCE))
         .thenAnswer(ignored -> {
           entered.countDown();
-          contextRef.get().cancel(new TimeoutException("controlled connect-phase expiry"));
+          // The deadline-driven case leaves the context uncancelled; only its deadline expires.
+          if (!deadlineDriven) {
+            contextRef.get().cancel(new TimeoutException("controlled connect-phase expiry"));
+          }
           while (release.getCount() != 0) {
             try {
               release.await();
@@ -161,8 +184,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
           disposed.countDown();
           return CompletableFuture.completedFuture(null);
         });
+    int priorOperations = operationPermits().availablePermits();
     var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
-    try (var context = io.grpc.Context.current().withDeadlineAfter(5, TimeUnit.SECONDS, timer)) {
+    try (var context =
+        io.grpc.Context.current()
+            .withDeadlineAfter(deadlineDriven ? 1_500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
       contextRef.set(context);
       var caller =
           CompletableFuture.runAsync(() -> {
@@ -191,6 +217,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         caller.get(2, TimeUnit.SECONDS);
       }
       assertThat(disposed.await(2, TimeUnit.SECONDS)).isTrue();
+      awaitOperationPermits(priorOperations);
       verify(fixture.connection, never()).async();
       verify(fixture.connection, never()).close();
     } finally {
@@ -199,9 +226,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     }
   }
 
-  @Test
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   @org.junit.jupiter.api.Timeout(10)
-  void defaultOwnerBoundsCloseWithoutReturningSuccessAfterUnknownDisposal() throws Exception {
+  void defaultOwnerBoundsCloseWithoutReturningSuccessAfterUnknownDisposal(boolean deadlineDriven)
+      throws Exception {
     var fixture = new Fixture();
     fixture.completeWhoami(() -> {});
     fixture.completeScriptLoad(() -> {});
@@ -218,8 +247,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
           }
         };
     when(fixture.connection.closeAsync()).thenReturn(close);
+    int priorOperations = operationPermits().availablePermits();
     var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
-    try (var context = io.grpc.Context.current().withDeadlineAfter(5, TimeUnit.SECONDS, timer)) {
+    try (var context =
+        io.grpc.Context.current()
+            .withDeadlineAfter(deadlineDriven ? 1_500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
       var caller =
           CompletableFuture.runAsync(() -> {
             var previous = context.attach();
@@ -241,8 +273,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         assertThat(waitingForClose.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(fixture.evaluationSubmissions).hasValue(1);
         assertThat(close).isNotDone();
-        assertThat(caller).isNotDone();
-        context.cancel(new TimeoutException("controlled close-phase expiry"));
+        // A deadline-driven caller may already have failed by the time this thread resumes.
+        if (!deadlineDriven) {
+          assertThat(caller).isNotDone();
+          context.cancel(new TimeoutException("controlled close-phase expiry"));
+        }
         caller.get(2, TimeUnit.SECONDS);
         assertThat(close).isNotDone();
         verify(fixture.connection, never()).close();
@@ -250,6 +285,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         close.complete(null);
         caller.get(2, TimeUnit.SECONDS);
       }
+      awaitOperationPermits(priorOperations);
     } finally {
       close.complete(null);
       timer.shutdownNow();
@@ -389,6 +425,20 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     };
   }
 
+  private static java.util.concurrent.Semaphore operationPermits() {
+    return (java.util.concurrent.Semaphore)
+        java.util.Objects.requireNonNull(
+            org.springframework.test.util.ReflectionTestUtils.getField(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+  }
+
+  /** The resource worker returns its permit only after physical disposal has finished. */
+  private static void awaitOperationPermits(int expected) {
+    org.awaitility.Awaitility.await()
+        .atMost(2, TimeUnit.SECONDS)
+        .until(() -> operationPermits().availablePermits() == expected);
+  }
+
   private static final class Fixture {
     final RedisClient redis = mock();
     final StatefulRedisConnection<byte[], byte[]> connection = mock();
@@ -398,6 +448,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     final AtomicLong scriptSubmissions = new AtomicLong();
     final AtomicLong evaluationSubmissions = new AtomicLong();
     final AtomicLong evaluationDeadlineMillis = new AtomicLong();
+    final java.util.concurrent.atomic.AtomicReference<String> evaluationAction =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    final java.util.concurrent.atomic.AtomicReference<String> evaluationPayload =
+        new java.util.concurrent.atomic.AtomicReference<>();
     final CanonicalGameplayOriginalNewCandidate candidate = mock();
     final OriginalNewCapacityExecution execution = mock();
     final CanonicalGameplayTenantGameplayTagRepository.Assignment assignment = mock();
@@ -481,6 +535,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
                     var arguments = (byte[][]) invocation.getRawArguments()[3];
                     evaluationDeadlineMillis.set(
                         Long.parseLong(new String(arguments[14], StandardCharsets.US_ASCII)));
+                    evaluationPayload.set(new String(arguments[15], StandardCharsets.US_ASCII));
+                    evaluationAction.set(new String(arguments[17], StandardCharsets.US_ASCII));
                     yield evaluation;
                   }
                   default -> org.mockito.Answers.RETURNS_DEFAULTS.answer(invocation);

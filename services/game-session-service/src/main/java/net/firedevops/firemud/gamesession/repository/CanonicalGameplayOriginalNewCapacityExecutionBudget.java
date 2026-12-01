@@ -28,7 +28,6 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -86,8 +85,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private final AtomicBoolean retireFailureRecorded = new AtomicBoolean();
   private boolean redisCloseFailureRecorded;
   private final AtomicInteger outstandingConnections = new AtomicInteger();
-  private final AtomicLong jdbcCommitInvocations = new AtomicLong();
-  private final AtomicLong jdbcConfirmedRollbacks = new AtomicLong();
   private final Context caller;
   private final Clock clock;
   private final Deadline deadline;
@@ -138,11 +135,17 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       nanos = Math.min(nanos, explicitNanos);
       local = local.minimum(Deadline.after(explicitNanos, TimeUnit.NANOSECONDS));
     }
-    if (nanos <= 0 || caller.isCancelled()) throw unavailable();
+    // Bound the exported Redis cutoff by what remains of the entry budget after the wall sample,
+    // so a stall before the sample cannot push it past the local cap. Round to the nearest
+    // millisecond so an unstalled operation still exports the full five seconds.
+    long entryMillis = (entryDeadline.timeRemaining(TimeUnit.NANOSECONDS) + 500_000L) / 1_000_000L;
+    if (nanos <= 0 || entryMillis <= 0 || caller.isCancelled()) throw unavailable();
     try {
       absoluteDeadlineMillis =
           Math.min(
-              explicitDeadline, Math.addExact(startedMillis, TimeUnit.NANOSECONDS.toMillis(nanos)));
+              explicitDeadline,
+              Math.addExact(
+                  startedMillis, Math.min(TimeUnit.NANOSECONDS.toMillis(nanos), entryMillis)));
     } catch (ArithmeticException invalid) {
       throw unavailable();
     }
@@ -477,7 +480,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   Deadline operationDeadline() {
     check();
-    return deadline;
+    // Snapshot the wall-clock bound too, so an exported RPC deadline never outlives the budget.
+    return deadline.minimum(Deadline.after(remainingNanos(), TimeUnit.NANOSECONDS));
   }
 
   long absoluteDeadlineMillis() {
@@ -487,14 +491,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   void check() {
     remainingNanos();
-  }
-
-  long jdbcCommitInvocations() {
-    return jdbcCommitInvocations.get();
-  }
-
-  long jdbcConfirmedRollbacks() {
-    return jdbcConfirmedRollbacks.get();
   }
 
   /** Releases the resource permit only after the registered Redis disposal succeeds. */
@@ -517,6 +513,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         releaseIfFinished();
       }
     });
+    // Report a close still pending at the operation deadline even when no caller awaits it.
+    CompletableFuture.runAsync(
+        () -> {
+          if (!closeAttempt.isDone()) recordRedisCloseRetained("timeout");
+        },
+        CompletableFuture.delayedExecutor(
+            Math.max(0L, deadline.timeRemaining(TimeUnit.NANOSECONDS)), TimeUnit.NANOSECONDS));
   }
 
   /** Keeps this operation's permits until borrowed work has actually exited. */
@@ -563,6 +566,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       closeAttempt.get(remainingNanos(), TimeUnit.NANOSECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
+      // The permit stays held until the pending close completes; report it like a timeout.
+      if (!closeAttempt.isDone()) recordRedisCloseRetained("interrupted");
       throw unavailable();
     } catch (java.util.concurrent.ExecutionException
         | java.util.concurrent.CancellationException failedClose) {
@@ -856,13 +861,15 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                         return invoke(raw, method, args);
                       }
                     }
-                    check();
+                    // Admit the driver call under the same monitor cancellation uses, so a
+                    // cancelled or retired connection cannot start a new COMMIT. The blocking
+                    // call itself stays outside so cancellation can still abort it.
                     synchronized (resources) {
-                      if (releaseAttempted) {
+                      check();
+                      if (releaseAttempted || retired || retirementFailed) {
                         throw new java.sql.SQLException("Connection is no longer owned");
                       }
                     }
-                    if (method.getName().equals("commit")) jdbcCommitInvocations.incrementAndGet();
                     Object value = invoke(raw, method, args);
                     if (value instanceof Statement statement) {
                       try {
@@ -888,10 +895,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       // The resource worker still owns pool return. Cancellation can abort this exact connection
       // while the driver is waiting for rollback to finish.
       try {
-        Object result = invoke(raw, method, args);
-        // A savepoint rollback does not settle the enclosing transaction.
-        if (method.getParameterCount() == 0) jdbcConfirmedRollbacks.incrementAndGet();
-        return result;
+        return invoke(raw, method, args);
       } catch (Throwable failure) {
         synchronized (resources) {
           rollbackFailed = true;
@@ -952,8 +956,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         try {
           provider.release(raw);
         } catch (RuntimeException | Error uncertainReturn) {
-          if (releaseFailureRecorded.compareAndSet(false, true))
+          if (releaseFailureRecorded.compareAndSet(false, true)) {
             RELEASE_FAILURE_RETAINED_OPERATIONS.incrementAndGet();
+            // The caller may already have timed out; keep a redacted record for the runbook.
+            LOG.warn(
+                "Original NEW SQL provider release failed; operation permit retained (category={})",
+                uncertainReturn.getClass().getSimpleName());
+          }
           throw uncertainReturn;
         }
         returned = true;

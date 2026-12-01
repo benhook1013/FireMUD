@@ -90,12 +90,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThatThrownBy(() ->
             capacityOwner()
                 .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage("Original NEW capacity execution is indeterminate");
     assertThatThrownBy(() ->
             capacityOwner()
                 .closeOriginalAttempt(
                     controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage("Original NEW capacity execution is indeterminate");
     assertThat(
             fixture
                 .dsl()
@@ -171,9 +173,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     .isInstanceOf(
                         CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable
                             .class);
-                assertThat(deadline.getDeadline().isExpired())
-                    .as("the active SQL call remained pending through the caller deadline")
-                    .isTrue();
+                // The wall-clock cutoff is truncated to whole milliseconds, so allow the gRPC
+                // deadline its last sub-millisecond before asserting that it expired.
+                org.awaitility.Awaitility.await()
+                    .pollInterval(1, TimeUnit.MILLISECONDS)
+                    .atMost(100, TimeUnit.MILLISECONDS)
+                    .untilAsserted(() ->
+                        assertThat(deadline.getDeadline().isExpired())
+                            .as("the active SQL call remained pending through the caller deadline")
+                            .isTrue());
               } finally {
                 deadline.detach(previous);
               }

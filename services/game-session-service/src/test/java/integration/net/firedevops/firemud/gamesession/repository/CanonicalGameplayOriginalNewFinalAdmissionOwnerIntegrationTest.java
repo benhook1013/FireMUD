@@ -268,7 +268,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         var template = credential.template();
         var boundTemplate = template.bindCapacityExecution(controlledCapacity)) {
       var originalOpen = controlledAccountOpen();
-      long openExpiry = Math.addExact(CLOCK.millis(), 2_500L);
+      // Redis also receives this real cutoff, so keep it well beyond a slow first FINAL; the
+      // owner clock still jumps to it exactly at the readback close.
+      long openExpiry = Math.addExact(CLOCK.millis(), 30_000L);
       var accountOpen =
           new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
               originalOpen.initializerId(),
@@ -327,6 +329,20 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         assertThat(receipt.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
         assertThat(receipt.admissionAtMillis()).isEqualTo(actual.admissionAtMillis());
 
+        // Control: the same committed replay succeeds with a current OPEN proof, so the refusal
+        // below is caused by the expired OPEN alone.
+        try (var replay =
+            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                    ownerClient, catalog, CLOCK, tags)
+                .finalizeOriginalNewOnce(
+                    committed,
+                    boundTemplate,
+                    originalOpen,
+                    issuerOpen,
+                    controlledCapacity,
+                    CLOCK.millis() + 5_000L)) {
+          assertThat(replay.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+        }
         assertThatThrownBy(() ->
                 owner.finalizeOriginalNewOnce(
                     committed,
@@ -851,9 +867,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               .dsl()
               .fetchSingle(
                   "SELECT original_new_final_session_sha256, original_new_admission_at_ms,"
-                      + " original_new_continuity_expires_at_ms, original_new_session_duration_ms"
+                      + " original_new_continuity_expires_at_ms, original_new_session_duration_ms,"
+                      + " original_new_capacity_execution_digest"
                       + " FROM game_session_canonical_binding_transition WHERE transition_id = ?",
                   fixture.transitionId());
+      assertThat(persistedReceipt.get("original_new_capacity_execution_digest", String.class))
+          .isEqualTo(controlledCapacity.digest());
       assertThat(persistedReceipt.get("original_new_final_session_sha256", String.class))
           .isEqualTo(actual.finalSessionSha256());
       assertThat(persistedReceipt.get("original_new_admission_at_ms", Long.class))
@@ -893,7 +912,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               "original_new_final_session_sha256",
               "original_new_admission_at_ms",
               "original_new_continuity_expires_at_ms",
-              "original_new_session_duration_ms")) {
+              "original_new_session_duration_ms",
+              "original_new_capacity_execution_digest")) {
         assertThat(capturedTransition.hasNonNull(field))
             .as("material final receipt field %s", field)
             .isTrue();
@@ -1337,7 +1357,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
 
     @Override
     public long millis() {
-      return expired ? openExpiryMillis : CLOCK.millis();
+      // Stay before the cutoff until the readback close, however slow the run is.
+      return expired ? openExpiryMillis : Math.min(CLOCK.millis(), openExpiryMillis - 1);
     }
 
     @Override

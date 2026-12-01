@@ -763,10 +763,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             new DefaultExecuteListener() {
               @Override
               public void executeStart(ExecuteContext context) {
-                if (context.sql() != null
-                    && context
-                        .sql()
-                        .startsWith("INSERT INTO game_session_region_owner_transfer_item ")
+                String sql = context.sql();
+                if (sql != null
+                    && sql.startsWith("INSERT INTO game_session_region_owner_transfer_item ")
                     && inserted.compareAndSet(false, true)) {
                   // Census selection has finished; the insert has not locked the execution yet.
                   fixture

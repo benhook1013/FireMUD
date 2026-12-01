@@ -49,10 +49,9 @@ CREATE TABLE game_session_capacity_evidence_charge (
     account_denial_id UUID UNIQUE CHECK (account_denial_id <> '00000000-0000-0000-0000-000000000000'),
     account_denial_kind VARCHAR(40),
     CONSTRAINT gs_capacity_evidence_charge_account_denial_kind CHECK (
-        account_denial_kind IS NULL OR (
-            account_denial_id IS NOT NULL
-            AND account_denial_kind IN ('CAPACITY_QUOTA_EXCEEDED', 'CAPACITY_EVALUATION_EXPIRED')
-        )
+        (account_denial_kind IS NULL) = (account_denial_id IS NULL)
+        AND (account_denial_kind IS NULL
+            OR account_denial_kind IN ('CAPACITY_QUOTA_EXCEEDED', 'CAPACITY_EVALUATION_EXPIRED'))
     )
 );
 
@@ -62,6 +61,13 @@ CREATE INDEX gs_capacity_evidence_execution_tenant
     ON game_session_original_new_capacity_execution(tenant_id, admission_attempt_id);
 CREATE INDEX gs_capacity_evidence_charge_active
     ON game_session_capacity_evidence_charge(tenant_id, admission_attempt_id)
+    WHERE account_denial_id IS NULL;
+-- One charge per Account origin and rearm fence; this also makes the precharge origin lookup exact.
+CREATE UNIQUE INDEX gs_capacity_evidence_charge_origin
+    ON game_session_capacity_evidence_charge(tenant_id, request_id, admission_id, capacity_rearm_fence);
+-- Binding cleanup and region transfer completion look up unsettled charges by transition.
+CREATE INDEX gs_capacity_evidence_charge_active_admission
+    ON game_session_capacity_evidence_charge(admission_id)
     WHERE account_denial_id IS NULL;
 
 -- A retained INITIALIZING row without a claim generation supplies no exact local no-dispatch proof.
@@ -126,6 +132,10 @@ BEGIN
         OR NEW.reserved_binding_bytes IS DISTINCT FROM 1048576 THEN
         RAISE EXCEPTION 'Capacity evidence charge requires READ COMMITTED and the fixed record reservation' USING ERRCODE='23514';
     END IF;
+    -- Lock the transition before the budget (region -> transition -> budget) so a concurrent
+    -- abort cannot commit ABORTED between this PROVISIONAL check and the insert.
+    PERFORM 1 FROM game_session_canonical_binding_transition
+        WHERE transition_id=NEW.admission_id FOR SHARE;
     SELECT * INTO limits FROM game_session_capacity_evidence_budget
         WHERE tenant_id=NEW.tenant_id FOR UPDATE;
     IF NOT FOUND THEN

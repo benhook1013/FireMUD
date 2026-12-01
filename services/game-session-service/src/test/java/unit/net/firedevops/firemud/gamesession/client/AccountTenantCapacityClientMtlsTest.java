@@ -97,6 +97,13 @@ class AccountTenantCapacityClientMtlsTest {
         " \t ",
         "account.internal",
         "dns:///account.internal",
+        "dns:///account.internal/extra:7443",
+        "dns:///account.internal%2Fextra:7443",
+        "dns:///account.internal:7443?alternate=1",
+        "dns://resolver.internal/account.internal:7443",
+        "account.internal:7443/path://ignored",
+        "test:///account",
+        "capacity-retry-test:/account",
         "account.internal:0",
         "account.internal:65536"
       })
@@ -132,11 +139,19 @@ class AccountTenantCapacityClientMtlsTest {
                 "wrong", "spiffe://firemud/ns/prod/sa/world-management-service", true));
   }
 
-  @Test
-  void explicitAccountEndpointIsPreserved() throws Exception {
+  @ParameterizedTest
+  @CsvSource({
+    "account.internal:7443, dns:///account.internal:7443",
+    "dns:7443, dns:///dns:7443",
+    "dns:///account.internal:7443, dns:///account.internal:7443",
+    "DNS:///account.internal:7443, dns:///account.internal:7443",
+    "dns:/account.internal:7443, dns:///account.internal:7443",
+    "[::1]:7443, dns:///%5B::1%5D:7443"
+  })
+  void channelFactoryReceivesValidatedAccountEndpoint(String configured, String target)
+      throws Exception {
     var endpoints = new ServiceEndpointsProperties();
-    String target = "account.internal:7443";
-    endpoints.setAccountService(target);
+    endpoints.setAccountService(configured);
     var factory = mock(GrpcChannelFactory.class);
     when(factory.buildChannelWithoutRetries(eq(target), anyInt(), any(), anyBoolean()))
         .thenReturn(mock(ManagedChannel.class));
@@ -149,6 +164,28 @@ class AccountTenantCapacityClientMtlsTest {
             Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC))) {
       client.init();
       verify(factory).buildChannelWithoutRetries(eq(target), anyInt(), any(), anyBoolean());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "[::1]:7443",
+        "dns:///%5B::1%5D:7443",
+        "dns:///account.internal:7443",
+        "DNS:///account.internal:7443"
+      })
+  void resolverEndpointBuildsARealNettyChannel(String target) throws Exception {
+    var endpoints = new ServiceEndpointsProperties();
+    endpoints.setAccountService(target);
+    try (var client =
+        new AccountTenantCapacityClient(
+            endpoints,
+            pki.clientProperties(directory, pki.identity("client")),
+            new GrpcChannelFactory(),
+            "prod",
+            Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC))) {
+      client.init();
     }
   }
 
@@ -208,6 +245,94 @@ class AccountTenantCapacityClientMtlsTest {
                   assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
       assertThat(calls).hasValue(1);
     } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void resolverMethodTimeoutShortensStandardTlsChannelButNotCapacityChannel() throws Exception {
+    var observedMillis = new AtomicLong(-1);
+    var releaseStalled = new CountDownLatch(1);
+    Server server =
+        startServer(
+            "account",
+            new AccountServiceGrpc.AccountServiceImplBase() {
+              @Override
+              public void commitTenantCapacityAdmission(
+                  CommitTenantCapacityAdmissionRequest request,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                long remaining =
+                    Objects.requireNonNull(Context.current().getDeadline())
+                        .timeRemaining(TimeUnit.MILLISECONDS);
+                observedMillis.set(remaining);
+                if (remaining < 1_000) {
+                  // Stall a short-deadline call so only its deadline can end it.
+                  try {
+                    if (!releaseStalled.await(10, TimeUnit.SECONDS)) {
+                      observer.onError(Status.ABORTED.asRuntimeException());
+                      return;
+                    }
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                  }
+                }
+                // A recognizable response, distinct from a client-side timeout.
+                observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+              }
+            });
+    var resolver =
+        new ServiceConfigNameResolverProvider(
+            server.getPort(), "capacity-timeout-test", Map.of("timeout", "0.05s"));
+    var registry = NameResolverRegistry.getDefaultRegistry();
+    registry.register(resolver);
+    try {
+      String target = resolver.getDefaultScheme() + ":///account";
+      var tls = pki.clientProperties(directory, pki.identity("client"));
+      var factory = new GrpcChannelFactory();
+      var wire =
+          TenantCapacityAdmissionGrpcCodec.toRequest(CapacityAdmissionTestFixture.playerRequest());
+      for (boolean dedicated : new boolean[] {false, true}) {
+        var channel =
+            dedicated
+                ? factory.buildChannelWithoutRetries(target, 6565, tls, true)
+                : factory.buildChannel(target, 6565, tls, true);
+        try {
+          var stub = AccountServiceGrpc.newBlockingStub(channel);
+          // Warm the channel with an RPC that has no resolver method timeout.
+          assertThatThrownBy(() ->
+                  stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+                      .getProfile(
+                          net.firedevops.firemud.account.v1.GetProfileRequest.getDefaultInstance()))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure ->
+                      assertThat(failure.getStatus().getCode())
+                          .isNotEqualTo(Status.Code.DEADLINE_EXCEEDED));
+          observedMillis.set(-1);
+          assertThatThrownBy(() ->
+                  stub.withDeadlineAfter(5, TimeUnit.SECONDS).commitTenantCapacityAdmission(wire))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure ->
+                      assertThat(failure.getStatus().getCode())
+                          .isEqualTo(
+                              dedicated
+                                  ? Status.Code.FAILED_PRECONDITION
+                                  : Status.Code.DEADLINE_EXCEEDED));
+          // The deadline Account saw shows which bound applied to each channel.
+          if (dedicated) {
+            assertThat(observedMillis.get()).isGreaterThan(1_000);
+          } else {
+            assertThat(observedMillis.get()).isBetween(0L, 50L);
+          }
+        } finally {
+          channel.shutdownNow();
+          assertThat(channel.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+      }
+    } finally {
+      releaseStalled.countDown();
+      registry.deregister(resolver);
       stop(server);
     }
   }
@@ -289,7 +414,7 @@ class AccountTenantCapacityClientMtlsTest {
                 observer.onError(Status.UNAVAILABLE.asRuntimeException());
               }
             });
-    var resolver = new RetryPolicyNameResolverProvider(server.getPort());
+    var resolver = ServiceConfigNameResolverProvider.retryPolicy(server.getPort());
     var registry = NameResolverRegistry.getDefaultRegistry();
     registry.register(resolver);
     try {
@@ -314,22 +439,22 @@ class AccountTenantCapacityClientMtlsTest {
         standard.shutdownNow();
         assertThat(standard.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
       }
-      var endpoints = new ServiceEndpointsProperties();
-      endpoints.setAccountService(target);
-      try (var client =
-          new AccountTenantCapacityClient(
-              endpoints,
-              tls,
-              factory,
-              "prod",
-              Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC))) {
-        client.init();
-        assertThatThrownBy(() -> client.commit(request, deadline()))
+      // The client accepts only address targets, so prove the dedicated channel directly.
+      var dedicated = factory.buildChannelWithoutRetries(target, 6565, tls, true);
+      try {
+        assertThatThrownBy(() ->
+                AccountServiceGrpc.newBlockingStub(dedicated)
+                    .withDeadlineAfter(5, TimeUnit.SECONDS)
+                    .commitTenantCapacityAdmission(
+                        TenantCapacityAdmissionGrpcCodec.toRequest(request)))
             .isInstanceOfSatisfying(
                 StatusRuntimeException.class,
                 failure ->
                     assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
         assertThat(calls).hasValue(3); // Exactly one additional transport attempt, not two.
+      } finally {
+        dedicated.shutdownNow();
+        assertThat(dedicated.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
       }
     } finally {
       registry.deregister(resolver);
@@ -361,13 +486,11 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void quotaRefusalExposesAReceiptOnlyWhenTheAuthenticatedAccountSuppliesOne(boolean retained)
-      throws Exception {
+  void quotaRefusalRequiresTheAuthenticatedAccountReceipt(boolean retained) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
-    UUID decisionId = retained ? UUID.randomUUID() : null;
-    var response =
-        TenantCapacityAdmissionGrpcCodec.toRefusal(
-            request, TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED, decisionId);
+    UUID decisionId = UUID.randomUUID();
+    var response = denialResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED, decisionId, retained);
+    var capturedRequest = new AtomicReference<CommitTenantCapacityAdmissionRequest>();
     Server server =
         startServer(
             "account",
@@ -376,24 +499,46 @@ class AccountTenantCapacityClientMtlsTest {
               public void commitTenantCapacityAdmission(
                   CommitTenantCapacityAdmissionRequest wire,
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
-                assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
+                capturedRequest.set(wire);
                 observer.onNext(response);
                 observer.onCompleted();
               }
             });
     try (var client = client(server)) {
       client.init();
-      assertThatThrownBy(() -> client.commit(request, deadline()))
-          .isInstanceOfSatisfying(
-              AccountTenantCapacityClient.CapacityRefusedException.class,
-              refusal -> {
-                assertThat(refusal.code())
-                    .isEqualTo(TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED);
-                assertThat(refusal.durableDenialId()).isEqualTo(decisionId);
-              });
+      if (retained) {
+        assertThatThrownBy(() -> client.commit(request, deadline()))
+            .isInstanceOfSatisfying(
+                AccountTenantCapacityClient.CapacityRefusedException.class,
+                refusal -> {
+                  assertThat(refusal.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+                  assertThat(refusal.durableDenialId()).isEqualTo(decisionId);
+                });
+      } else {
+        assertThatThrownBy(() -> client.commit(request, deadline()))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure -> {
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNKNOWN);
+                  assertThat(failure.getStatus().getDescription())
+                      .isEqualTo("Account capacity commitment response was inexact");
+                });
+      }
+      assertThat(capturedRequest.get())
+          .isEqualTo(TenantCapacityAdmissionGrpcCodec.toRequest(request));
     } finally {
       stop(server);
     }
+  }
+
+  private static CommitTenantCapacityAdmissionResponse denialResponse(
+      TenantCapacityAdmission.Request request, Failure code, UUID decisionId, boolean retained) {
+    var response = TenantCapacityAdmissionGrpcCodec.toRefusal(request, code, decisionId);
+    return retained
+        ? response
+        : response.toBuilder()
+            .setRefusal(0, response.getRefusal(0).toBuilder().clearDurableDenialId())
+            .build();
   }
 
   @Test
@@ -432,21 +577,48 @@ class AccountTenantCapacityClientMtlsTest {
         Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.UNAVAILABLE, false);
   }
 
+  @Test
+  void restartedClientRejectsCommitmentOnTheDenialReadAndDoesNotCommitAgain() throws Exception {
+    assertOriginalDenialRecovery(Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.COMMITMENT, false);
+  }
+
+  @Test
+  void restartedClientRejectsReceiptlessBillingRefusalOnTheDenialRead() throws Exception {
+    assertOriginalDenialRecovery(
+        Failure.TENANT_BILLING_BLOCKED, DenialReadback.BILLING_REFUSAL, false);
+  }
+
   private enum DenialReadback {
     RECOVERED,
     MISSING_RECEIPT,
     DIFFERENT_ATTEMPT,
-    UNAVAILABLE
+    UNAVAILABLE,
+    // Valid commit outcomes that are not a durable denial.
+    COMMITMENT,
+    BILLING_REFUSAL
+  }
+
+  @Test
+  void recoveryReadIgnoresTheExpiredAdmissionCallContext() throws Exception {
+    assertOriginalDenialRecovery(
+        Failure.CAPACITY_QUOTA_EXCEEDED, DenialReadback.RECOVERED, true, true);
   }
 
   private void assertOriginalDenialRecovery(Failure code, DenialReadback readback, boolean timeOut)
+      throws Exception {
+    assertOriginalDenialRecovery(code, readback, timeOut, false);
+  }
+
+  private void assertOriginalDenialRecovery(
+      Failure code, DenialReadback readback, boolean timeOut, boolean expiredCaller)
       throws Exception {
     var clock = mock(Clock.class);
     var now = new AtomicReference<>(CapacityAdmissionTestFixture.NOW);
     when(clock.instant()).thenAnswer(ignored -> now.get());
     long originalDeadline = deadline();
     var tls = pki.clientProperties(directory, pki.identity("client"));
-    var request = CapacityAdmissionTestFixture.playerRequest();
+    var request =
+        CapacityAdmissionTestFixture.playerRequest(readback != DenialReadback.BILLING_REFUSAL);
     var denialRequest =
         readback == DenialReadback.DIFFERENT_ATTEMPT
             ? new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request(
@@ -494,8 +666,35 @@ class AccountTenantCapacityClientMtlsTest {
                   observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
                   return;
                 }
+                if (readback == DenialReadback.COMMITMENT) {
+                  observer.onNext(
+                      TenantCapacityAdmissionGrpcCodec.toResponse(
+                          request,
+                          new TenantCapacityAdmission.Result(
+                              request.identity(),
+                              request.admissionAttemptId(),
+                              request.capacityRearmFence(),
+                              request.mutationDigest(),
+                              UUID.randomUUID(),
+                              1,
+                              request.evidence().expiresAt(),
+                              TenantCapacityAdmission.State.RESERVED,
+                              request.evidence().snapshotIdentity(),
+                              request.evidence().evaluationIdentity())));
+                  observer.onCompleted();
+                  return;
+                }
+                if (readback == DenialReadback.BILLING_REFUSAL) {
+                  observer.onNext(TenantCapacityAdmissionGrpcCodec.toRefusal(request, code, null));
+                  observer.onCompleted();
+                  return;
+                }
                 observer.onNext(
-                    TenantCapacityAdmissionGrpcCodec.toRefusal(denialRequest, code, denialId));
+                    denialResponse(
+                        denialRequest,
+                        code,
+                        denialId == null ? UUID.randomUUID() : denialId,
+                        denialId != null));
                 observer.onCompleted();
               }
             });
@@ -515,28 +714,44 @@ class AccountTenantCapacityClientMtlsTest {
       long readDeadline = now.get().plusSeconds(5).toEpochMilli();
       try (var restarted = client(server, tls, new GrpcChannelFactory(), clock)) {
         restarted.init();
-        if (readback == DenialReadback.RECOVERED) {
+        if (readback == DenialReadback.RECOVERED && expiredCaller) {
+          // The admission call that timed out has an expired Context; recovery must still read.
+          var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+          try (var expired =
+              io.grpc.Context.current().withDeadlineAfter(0, TimeUnit.NANOSECONDS, scheduler)) {
+            assertThat(expired.isCancelled()).isTrue();
+            assertThat(
+                    expired.call(
+                        () -> restarted.readRetainedAdmissionDenial(request, readDeadline)))
+                .isEqualTo(new Refusal(code, denialId));
+          } finally {
+            scheduler.shutdownNow();
+          }
+        } else if (readback == DenialReadback.RECOVERED) {
           assertThat(restarted.readRetainedAdmissionDenial(request, readDeadline))
               .isEqualTo(new Refusal(code, denialId));
         } else if (readback == DenialReadback.UNAVAILABLE) {
           assertThatThrownBy(() -> restarted.readRetainedAdmissionDenial(request, readDeadline))
               .isInstanceOfSatisfying(
                   StatusRuntimeException.class,
-                  failure -> {
-                    var expected =
-                        Status.fromThrowable(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
-                    assertThat(failure.getStatus().getCode()).isEqualTo(expected.getCode());
-                    assertThat(failure.getStatus().getDescription())
-                        .isEqualTo(expected.getDescription());
-                  });
+                  failure ->
+                      // The detail, not only the status, distinguishes it from a stale admission.
+                      assertThat(io.grpc.protobuf.StatusProto.fromThrowable(failure))
+                          .isEqualTo(
+                              io.grpc.protobuf.StatusProto.fromThrowable(
+                                  Failure.ENTITLEMENT_UNAVAILABLE.toStatusException())));
         } else {
           assertThatThrownBy(() -> restarted.readRetainedAdmissionDenial(request, readDeadline))
               .isInstanceOfSatisfying(
                   StatusRuntimeException.class,
                   failure -> {
                     assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNKNOWN);
+                    // A valid commitment is a proven outcome, just not a denial.
                     assertThat(failure.getStatus().getDescription())
-                        .isEqualTo("Account retained admission outcome was not proven");
+                        .isEqualTo(
+                            readback == DenialReadback.COMMITMENT
+                                ? "Account retained admission denial was not proven"
+                                : "Account retained admission outcome was not proven");
                   });
         }
       }
@@ -555,12 +770,15 @@ class AccountTenantCapacityClientMtlsTest {
     assertThat(replay.code())
         .isEqualTo(TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED);
     assertThat(replay.durableDenialId()).isEqualTo(denialId);
+    var receiptless = new Refusal(Failure.TENANT_BILLING_BLOCKED, null);
+    var created = new AtomicReference<RuntimeException>();
     assertThatThrownBy(() ->
-            assertThat(
-                    AccountTenantCapacityClient.CapacityRefusedException.retainedAdmissionDenial(
-                        new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, null)))
-                .isNotNull())
-        .isInstanceOf(IllegalArgumentException.class);
+            created.set(
+                AccountTenantCapacityClient.CapacityRefusedException.retainedAdmissionDenial(
+                    receiptless)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("A retained capacity denial requires its decision ID");
+    assertThat(created.get()).isNull();
   }
 
   @Test
@@ -768,6 +986,48 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void pauseBetweenPairedClockSamplesIsSampledAgainInsteadOfSpendingTheBudget() throws Exception {
+    var calls = new AtomicInteger();
+    var observedNanos = new AtomicLong();
+    Server server = server("account", calls, false, observedNanos, new AtomicBoolean(true));
+    var armed = new AtomicBoolean();
+    var advanced = new AtomicBoolean();
+    var clock = mock(Clock.class);
+    var afterPause = CapacityAdmissionTestFixture.NOW.plusMillis(1_500);
+    when(clock.instant())
+        .thenAnswer(ignored -> {
+          // The first read after arming pauses between the monotonic and wall-clock samples;
+          // the wall clock then stays advanced for the retried sample.
+          if (armed.compareAndSet(true, false)) {
+            TimeUnit.MILLISECONDS.sleep(1_500);
+            advanced.set(true);
+          }
+          return advanced.get() ? afterPause : CapacityAdmissionTestFixture.NOW;
+        });
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            new GrpcChannelFactory(),
+            clock)) {
+      client.init();
+      var request = CapacityAdmissionTestFixture.playerRequest();
+      var first = client.commit(request, deadline());
+      armed.set(true);
+      // 1.5 s remain after the pause; anchoring on the pre-pause sample would leave none.
+      long absoluteDeadline = CapacityAdmissionTestFixture.NOW.toEpochMilli() + 3_000L;
+      assertThat(client.commit(request, absoluteDeadline)).isEqualTo(first);
+      assertThat(calls).hasValue(2);
+      // Account saw at most the post-pause budget, never the pre-pause three seconds.
+      assertThat(observedNanos.get())
+          .isPositive()
+          .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(1_500));
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void explicitRemainingBudgetBoundsAStalledAccountCall() throws Exception {
     AtomicInteger calls = new AtomicInteger();
     AtomicBoolean respond = new AtomicBoolean(true);
@@ -806,9 +1066,9 @@ class AccountTenantCapacityClientMtlsTest {
       var measuredSecondInvocationEntered = new CountDownLatch(1);
       var tls = pki.clientProperties(directory, pki.identity("client"));
       var factory = new BlockingReloadChannelFactory();
+      var observedNanos = new AtomicLong();
       var server =
-          server(
-              "account", calls, false, new AtomicLong(), respond, measuredSecondInvocationEntered);
+          server("account", calls, false, observedNanos, respond, measuredSecondInvocationEntered);
       try (AutoCloseable stopServer = () -> stop(server)) {
         var client = client(server, tls, factory);
         var executor = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
@@ -845,6 +1105,8 @@ class AccountTenantCapacityClientMtlsTest {
             timedOut.get(4, TimeUnit.SECONDS);
             assertThat(factory.releaseReload.getCount()).isEqualTo(1);
             assertThat(calls).hasValue(2);
+            // The deadline Account observed is the three-second budget, not the five-second cap.
+            assertThat(observedNanos.get()).isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(3));
           } finally {
             factory.releaseReload.countDown();
           }
@@ -1225,84 +1487,6 @@ class AccountTenantCapacityClientMtlsTest {
     }
   }
 
-  private static final class RetryPolicyNameResolverProvider extends NameResolverProvider {
-    private final int port;
-
-    private RetryPolicyNameResolverProvider(int port) {
-      this.port = port;
-    }
-
-    @Override
-    protected boolean isAvailable() {
-      return true;
-    }
-
-    @Override
-    protected int priority() {
-      return 0; // The test-only scheme must not replace the registry's default resolver.
-    }
-
-    @Override
-    public String getDefaultScheme() {
-      return "capacity-retry-test";
-    }
-
-    @Override
-    public Collection<Class<? extends SocketAddress>> getProducedSocketAddressTypes() {
-      return List.of(InetSocketAddress.class);
-    }
-
-    @Override
-    public NameResolver newNameResolver(URI targetUri, NameResolver.Args args) {
-      if (!getDefaultScheme().equals(targetUri.getScheme())) return null;
-      var serviceConfig =
-          args.getServiceConfigParser()
-              .parseServiceConfig(
-                  Map.of(
-                      "methodConfig",
-                      List.of(
-                          Map.of(
-                              "name",
-                              List.of(
-                                  Map.of(
-                                      "service",
-                                      AccountServiceGrpc.SERVICE_NAME,
-                                      "method",
-                                      "CommitTenantCapacityAdmission")),
-                              "retryPolicy",
-                              Map.of(
-                                  "maxAttempts",
-                                  2.0,
-                                  "initialBackoff",
-                                  "0.01s",
-                                  "maxBackoff",
-                                  "0.01s",
-                                  "backoffMultiplier",
-                                  1.0,
-                                  "retryableStatusCodes",
-                                  List.of("UNAVAILABLE"))))));
-      return new NameResolver() {
-        @Override
-        public String getServiceAuthority() {
-          return "localhost";
-        }
-
-        @Override
-        public void start(Listener2 listener) {
-          listener.onResult(
-              ResolutionResult.newBuilder()
-                  .setAddresses(
-                      List.of(new EquivalentAddressGroup(new InetSocketAddress("127.0.0.1", port))))
-                  .setServiceConfig(serviceConfig)
-                  .build());
-        }
-
-        @Override
-        public void shutdown() {}
-      };
-    }
-  }
-
   private static final class CallOptionsCapturingManagedChannel extends ManagedChannel {
     private final ManagedChannel delegate;
     private final CallOptionsCapturingChannelFactory capture;
@@ -1371,6 +1555,97 @@ class AccountTenantCapacityClientMtlsTest {
     @Override
     public void enterIdle() {
       delegate.enterIdle();
+    }
+  }
+
+  /** Test-only resolver that supplies one Account commit method config. */
+  private static final class ServiceConfigNameResolverProvider extends NameResolverProvider {
+    private final int port;
+    private final String scheme;
+    private final Map<String, ?> methodSettings;
+
+    private static ServiceConfigNameResolverProvider retryPolicy(int port) {
+      return new ServiceConfigNameResolverProvider(
+          port,
+          "capacity-retry-test",
+          Map.of(
+              "retryPolicy",
+              Map.of(
+                  "maxAttempts",
+                  2.0,
+                  "initialBackoff",
+                  "0.01s",
+                  "maxBackoff",
+                  "0.01s",
+                  "backoffMultiplier",
+                  1.0,
+                  "retryableStatusCodes",
+                  List.of("UNAVAILABLE"))));
+    }
+
+    private ServiceConfigNameResolverProvider(
+        int port, String scheme, Map<String, ?> methodSettings) {
+      this.port = port;
+      this.scheme = scheme;
+      this.methodSettings = methodSettings;
+    }
+
+    @Override
+    protected boolean isAvailable() {
+      return true;
+    }
+
+    @Override
+    protected int priority() {
+      return 0; // The test-only scheme must not replace the registry's default resolver.
+    }
+
+    @Override
+    public String getDefaultScheme() {
+      return scheme;
+    }
+
+    @Override
+    public Collection<Class<? extends SocketAddress>> getProducedSocketAddressTypes() {
+      return List.of(InetSocketAddress.class);
+    }
+
+    @Override
+    public NameResolver newNameResolver(URI targetUri, NameResolver.Args args) {
+      if (!getDefaultScheme().equals(targetUri.getScheme())) return null;
+      var methodConfig =
+          new java.util.HashMap<String, Object>(
+              Map.of(
+                  "name",
+                  List.of(
+                      Map.of(
+                          "service",
+                          AccountServiceGrpc.SERVICE_NAME,
+                          "method",
+                          "CommitTenantCapacityAdmission"))));
+      methodConfig.putAll(methodSettings);
+      var serviceConfig =
+          args.getServiceConfigParser()
+              .parseServiceConfig(Map.of("methodConfig", List.of(methodConfig)));
+      return new NameResolver() {
+        @Override
+        public String getServiceAuthority() {
+          return "localhost";
+        }
+
+        @Override
+        public void start(Listener2 listener) {
+          listener.onResult(
+              ResolutionResult.newBuilder()
+                  .setAddresses(
+                      List.of(new EquivalentAddressGroup(new InetSocketAddress("127.0.0.1", port))))
+                  .setServiceConfig(serviceConfig)
+                  .build());
+        }
+
+        @Override
+        public void shutdown() {}
+      };
     }
   }
 }
