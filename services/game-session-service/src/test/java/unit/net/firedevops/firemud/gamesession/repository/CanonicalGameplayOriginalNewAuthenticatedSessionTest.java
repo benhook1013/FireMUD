@@ -103,6 +103,11 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
       try (var bound = template.bindCapacityExecution(execution)) {
         long admissionAt = CLOCK.millis() + 100L;
         byte[] boundBytes = bound.finalCasTemplateBytes();
+        // The capacity-bound template still carries unresolved time slots, so it is not readback.
+        assertThatThrownBy(() ->
+                CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(boundBytes, CLOCK))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
         byte[] finalBytes = finalizeTemplate(boundBytes, admissionAt, SESSION_DURATION_MILLIS);
         try (var finalized = bound.requireFinalizedReadback(finalBytes)) {
           assertThat(finalized.originalCandidate().bindingDecisionId())

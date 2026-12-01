@@ -822,9 +822,17 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var observed = new DropFirstCapacityCommitResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED);
       session.startCapacityClient(observed.channels());
 
-      assertThatThrownBy(() -> session.complete(request)).isInstanceOf(IllegalStateException.class);
+      // Account has no decision yet: the outcome read is unavailable, not a typed denial.
+      var absent = assertThrows(IllegalStateException.class, () -> session.complete(request));
+      assertThat(absent).isNotInstanceOf(CapacityRefusedException.class);
+      assertThat(absent.getCause()).isInstanceOf(StatusRuntimeException.class);
+      assertCapacityFailure(
+          (StatusRuntimeException) absent.getCause(),
+          Status.Code.UNAVAILABLE,
+          "ENTITLEMENT_UNAVAILABLE");
       assertThat(observed.calls.get()).isZero();
       assertThat(observed.outcomeReads.get()).isOne();
+      assertThat(session.gs.capacityStateImage()).isEqualTo(held);
       assertProvisionalUnchanged(session, candidate);
 
       // Deliver the original request whose precharge the fixture retained.
@@ -909,6 +917,20 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(fault.calls.get()).isOne();
       assertThat(fault.outcomeReads.get()).isOne();
       assertThat(recoveredReservation.get()).isEqualTo(reservation);
+      // Game Session retained the recovered reservation, not only Account's reply.
+      var execution =
+          session
+              .gs
+              .dsl()
+              .fetchSingle(
+                  "SELECT reservation_id, reservation_fence"
+                      + " FROM game_session_original_new_capacity_execution"
+                      + " WHERE admission_attempt_id=?",
+                  request.admissionAttemptId());
+      assertThat(execution.get("reservation_id", UUID.class))
+          .isEqualTo(reservation.reservationId());
+      assertThat(execution.get("reservation_fence", Long.class))
+          .isEqualTo(reservation.reservationFence());
       assertThat(session.capacityDecisionImage()).isEqualTo(retainedOrigin);
       assertThat(session.capacityImage()).isEqualTo(retainedReservation);
     }
@@ -1165,38 +1187,45 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       long clockWaitDeadline =
           System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(untilExpiryMillis + 5_000L);
       Instant postgresTime = Instant.MIN;
-      while (CLOCK.instant().isBefore(expiry) || postgresTime.isBefore(expiry)) {
-        long remainingNanos = clockWaitDeadline - System.nanoTime();
-        if (remainingNanos <= 0) {
-          throw new AssertionError(
-              "JVM and PostgreSQL clocks did not both reach capacity evidence expiry"
-                  + " (jvmTime="
-                  + CLOCK.instant()
-                  + ", postgresTime="
-                  + postgresTime
-                  + ")");
-        }
-        int queryTimeoutSeconds =
-            Math.max(1, (int) Math.ceil((double) remainingNanos / TimeUnit.SECONDS.toNanos(1)));
-        var clockQuery = session.dsl.resultQuery("SELECT clock_timestamp()");
-        clockQuery.queryTimeout(queryTimeoutSeconds);
-        postgresTime =
-            Objects.requireNonNull(
-                    clockQuery.fetchOne(0, OffsetDateTime.class),
-                    "PostgreSQL clock returned no time")
-                .toInstant();
-        remainingNanos = clockWaitDeadline - System.nanoTime();
-        if (remainingNanos <= 0) {
-          throw new AssertionError(
-              "PostgreSQL clock poll exceeded the shared expiry wait deadline"
-                  + " (jvmTime="
-                  + CLOCK.instant()
-                  + ", postgresTime="
-                  + postgresTime
-                  + ")");
-        }
-        if (CLOCK.instant().isBefore(expiry) || postgresTime.isBefore(expiry)) {
-          TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(10), remainingNanos));
+      // One dedicated connection, acquired before the deadline matters; each poll is then bounded
+      // by the remaining time, including its network wait.
+      try (var pollConnection = session.account.dataSource.getConnection()) {
+        var pollSql = DSL.using(pollConnection, SQLDialect.POSTGRES);
+        while (CLOCK.instant().isBefore(expiry) || postgresTime.isBefore(expiry)) {
+          long remainingNanos = clockWaitDeadline - System.nanoTime();
+          if (remainingNanos <= 0) {
+            throw new AssertionError(
+                "JVM and PostgreSQL clocks did not both reach capacity evidence expiry"
+                    + " (jvmTime="
+                    + CLOCK.instant()
+                    + ", postgresTime="
+                    + postgresTime
+                    + ")");
+          }
+          int queryTimeoutSeconds =
+              Math.max(1, (int) Math.ceil((double) remainingNanos / TimeUnit.SECONDS.toNanos(1)));
+          pollConnection.setNetworkTimeout(
+              Runnable::run, (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+          var clockQuery = pollSql.resultQuery("SELECT clock_timestamp()");
+          clockQuery.queryTimeout(queryTimeoutSeconds);
+          postgresTime =
+              Objects.requireNonNull(
+                      clockQuery.fetchOne(0, OffsetDateTime.class),
+                      "PostgreSQL clock returned no time")
+                  .toInstant();
+          remainingNanos = clockWaitDeadline - System.nanoTime();
+          if (remainingNanos <= 0) {
+            throw new AssertionError(
+                "PostgreSQL clock poll exceeded the shared expiry wait deadline"
+                    + " (jvmTime="
+                    + CLOCK.instant()
+                    + ", postgresTime="
+                    + postgresTime
+                    + ")");
+          }
+          if (CLOCK.instant().isBefore(expiry) || postgresTime.isBefore(expiry)) {
+            TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(10), remainingNanos));
+          }
         }
       }
       assertThat(CLOCK.instant()).isAfterOrEqualTo(expiry);

@@ -945,7 +945,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var commands = administration.sync();
     for (byte[] key : commands.keys("*")) {
       result.put(
-          "redis:" + new String(key, StandardCharsets.UTF_8),
+          // ISO-8859-1 maps each byte to one char, so distinct non-UTF-8 keys stay distinct.
+          "redis:" + new String(key, StandardCharsets.ISO_8859_1),
           net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution.sha256(
               CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(commands, key)));
     }
@@ -961,7 +962,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       if (token == null)
         throw new IllegalStateException("Region lease disappeared during owner readback");
       result.put(
-          new String(key, StandardCharsets.UTF_8), new String(token, StandardCharsets.US_ASCII));
+          new String(key, StandardCharsets.ISO_8859_1),
+          new String(token, StandardCharsets.US_ASCII));
     }
     return java.util.Map.copyOf(result);
   }

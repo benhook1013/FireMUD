@@ -1029,10 +1029,17 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
       observedTime = redisTimeMillis();
     }
     assertThat(observedTime).isBetween(expiresAt, operationDeadline - 1000L);
-    assertThat(eval(expiring)).isEqualTo(-1L);
+    long finalResult = eval(expiring);
+    // A FINAL that ran past the operation deadline refuses for that reason instead.
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        redisTimeMillis() < operationDeadline, "FINAL may have run after the operation deadline");
+    assertThat(finalResult).isEqualTo(-1L);
     assertThat(admin.hget(ascii(original.keys()[6]), ascii("state")))
         .containsExactly(ascii("AUTHORIZED"));
-    assertThat(eval(action(expiring, "CLOSE"))).isEqualTo(4L);
+    // CLOSE gets a fresh operation deadline but keeps the same expired reservation.
+    byte[][] closeArgs = args.clone();
+    closeArgs[14] = ascii(Long.toString(redisTimeMillis() + 20000L));
+    assertThat(eval(action(new ScriptCase(original.keys(), closeArgs), "CLOSE"))).isEqualTo(4L);
   }
 
   private long redisTimeMillis() {

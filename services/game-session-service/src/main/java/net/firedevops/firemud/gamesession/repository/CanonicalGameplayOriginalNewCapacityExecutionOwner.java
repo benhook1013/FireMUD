@@ -444,6 +444,12 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                         execution.selectedOwnerFence(),
                         assignment.tenantGameplayTag());
                 if (inserted != 1) throw unavailable();
+                // The INSERT can wait on the tenant budget lock; roll the marker back if that
+                // wait consumed the dispatch window, so no marker exists without a sendable
+                // INSTALL.
+                prepared.requireReady();
+                if (!clock.instant().isBefore(execution.reservation().expiresAt()))
+                  throw unavailable();
                 return true;
               });
       // A lost SQL commit reply intentionally loses dispatch permission; retries only inspect.

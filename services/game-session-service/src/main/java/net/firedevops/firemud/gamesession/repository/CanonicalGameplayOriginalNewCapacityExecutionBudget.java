@@ -880,8 +880,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                   active = null;
                   activeConnection = null;
                 }
-                return invoke(rawStatement, method, args);
               }
+              // Close outside the lock so a stalled driver close cannot block retirement.
+              return invoke(rawStatement, method, args);
             }
             if (name.startsWith("execute")) {
               synchronized (resources) {

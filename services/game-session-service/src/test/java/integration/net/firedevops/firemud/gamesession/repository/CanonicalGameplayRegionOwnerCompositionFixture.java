@@ -874,6 +874,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
               && regionRedisAfterAcknowledgement.equals(
                   snapshotRegionBridgeRedisState(
                       redis, bridgeAfterRetry, regionBridge.runtimeEntityId()))
+              && leaseExpiresAtBefore == redis.admin().pexpiretime(regionLeaseKey(bridgeAfterRetry))
               && accountMembersAfter.equals(
                   snapshotAccountMembers(redis, acknowledgement.accountId()));
       if (!sharedRevisionPropagated
