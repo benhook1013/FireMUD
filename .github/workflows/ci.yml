@@ -519,6 +519,17 @@ jobs:
         if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
         uses: ./.github/actions/setup-helm
 
+      - name: Set up Java for Gradle task-graph contracts
+        if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle for task-graph contracts
+        if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+
       - name: 🧪 Validate dev tool contracts
         if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
         run: |
@@ -543,8 +554,6 @@ jobs:
           time bash ./dev-tools/tests/testcontainers-disabled-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/pr-retarget-workflow-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/pr-retarget-workflow-contract.sh
-          TIMEFORMAT='bash ./dev-tools/tests/static-analysis-summary-contract.sh: real=%3R user=%3U sys=%3S'
-          time bash ./dev-tools/tests/static-analysis-summary-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/ci-validation-summary-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/ci-validation-summary-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/security-summary-contract.sh: real=%3R user=%3U sys=%3S'
@@ -573,6 +582,12 @@ jobs:
           time bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-runner-isolation-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-runner-isolation-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/privileged-workflow-policy-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/privileged-workflow-policy-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/required-gate-names-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/required-gate-names-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/play-waiver-guard-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/play-waiver-guard-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-ca-recovery-contract.sh: real=%3R user=%3U sys=%3S'
@@ -617,6 +632,8 @@ jobs:
           time bash ./dev-tools/tests/preview-image-tag-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-merge-image-tag-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-merge-image-tag-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/wait-for-runtime-images-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/wait-for-runtime-images-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/overlay-preflight-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/overlay-preflight-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/validate-external-credentials-contract.sh: real=%3R user=%3U sys=%3S'

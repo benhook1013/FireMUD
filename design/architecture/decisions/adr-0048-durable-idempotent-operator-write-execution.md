@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-This ADR is partially implemented. Existing operator intent and forwarding paths do not yet prove durable owner idempotency, owner-result recovery, or lease-fenced reconciliation for every supported action family. The separate moderation policy-input/audit path is an unavailable/gated implementation path: Account authorization-reference issuance and Logging & Admin receiving-boundary validation/redemption are not complete, it is not a shipped operator mutation, and domain-owner moderation enforcement remains target-state work. The WorldLifecycle path has deterministic workflow identity and bounded lifecycle state handling, but does not yet prove this ADR's full request-tuple idempotency, durable outcome recovery, or domain-snapshot/Temporal-status equivalence.
+Partially implemented: no operator action family yet proves durable owner idempotency, owner-result recovery, lease-fenced reconciliation, or durable outcome recovery. Status and proof: [Platform Operations and Delivery tracker](../../project-management/implementation-tracking/platform-operations-and-delivery.md).
 
 ## Decision Record
 

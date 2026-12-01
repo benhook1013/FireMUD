@@ -2,7 +2,7 @@ name: Resolve Required Gates
 
 on:
   workflow_run:
-    workflows: ['CI — Validation', Security Gate, CodeQL Analysis, License Gate, PR Smoke Gate]
+    workflows: ['CI — Validation', Security Gate, CodeQL Analysis, License Gate, Build Runtime Images]
     types: [completed]
 
 run-name: Resolve Required Gates workflow-${{ github.event.workflow_run.workflow_id }} head-${{ github.event.workflow_run.head_sha }} source-${{ github.event.workflow_run.id }}
@@ -49,7 +49,7 @@ jobs:
               ['.github/workflows/security.yml', 'Security Gate'],
               ['.github/workflows/codeql.yml', 'CodeQL Analysis'],
               ['.github/workflows/license-scan.yml', 'License Gate'],
-              ['.github/workflows/smoke.yml', 'PR Smoke Gate'],
+              ['.github/workflows/runtime-images.yml', 'Build Runtime Images'],
             ]);
             const terminalConclusions = new Set([
               'action_required', 'cancelled', 'failure', 'neutral', 'skipped', 'stale',
@@ -68,7 +68,8 @@ jobs:
             const [association] = source.pull_requests;
             const [workflowPath] = source.path.split('@', 1);
             const workflowName = workflowNames.get(workflowPath);
-            const title = /^(.*) pr-([1-9][0-9]*) base-([0-9a-fA-F]{40}) head-([0-9a-fA-F]{40})$/.exec(source.display_title);
+            // Build Runtime Images titles also carry the merge and mode they built.
+            const title = /^(.*) pr-([1-9][0-9]*) base-([0-9a-fA-F]{40}) head-([0-9a-fA-F]{40})(?: merge-[0-9a-fA-F]{40} mode-(?:required|metadata))?$/.exec(source.display_title);
             if (!workflowName || source.path === `${workflowPath}@` ||
                 (source.name !== workflowName && source.name !== source.display_title) ||
                 title?.[1] !== workflowName || title[4] !== source.head_sha ||
