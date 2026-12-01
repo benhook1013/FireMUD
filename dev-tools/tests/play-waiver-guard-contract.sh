@@ -10,6 +10,9 @@ trap 'rm -rf -- "$work"' EXIT
 
 python3 - "$ROOT_DIR/.github/workflows/runtime-images.yml" "$work" <<'PY'
 import sys
+# The wiring checks below are assertions; optimized Python would drop them.
+if sys.flags.optimize:
+    raise SystemExit("play-waiver guard contract must not run with PYTHONOPTIMIZE")
 from pathlib import Path
 import yaml
 

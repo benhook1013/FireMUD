@@ -298,6 +298,9 @@ def check_preview_source_permissions(job_name: str, job: dict[str, Any]) -> None
                 "preview-runtime-base-refresh must have exactly contents:write and pull-requests:read"
             )
         return
+    # An omitted block at both levels inherits the repository default token.
+    if job_permissions is None and preview.get("permissions") is None:
+        raise AssertionError(f"preview source job {job_name} has no explicit permissions")
     job_permissions_list = permissions(job_permissions)
     if any(permission.endswith(": write") for permission in job_permissions_list):
         raise AssertionError(
