@@ -777,22 +777,28 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
         assertThat(retained.get("admission_attempt_id", UUID.class))
             .isEqualTo(f.request.admissionAttemptId());
         assertThat(retained.get("outcome", String.class)).isEqualTo("COMMITTED");
-        // The stored proof carries the exact attempt payload and the owner's readback, length
-        // prefixed, and its digest is the SHA-256 of those stored bytes.
+        // Decode the stored v1 proof field by field and bind every field to the observation.
         byte[] proof = retained.get("canonical_readback", byte[].class);
-        assertThat(
-                contains(proof, lengthPrefixed(ownerObservation.get().canonicalAttemptPayload())))
-            .isTrue();
-        assertThat(
-                java.util.Arrays.equals(
-                    java.util.Arrays.copyOfRange(
-                        proof,
-                        proof.length
-                            - lengthPrefixed(ownerObservation.get().canonicalOwnerReadback())
-                                .length,
-                        proof.length),
-                    lengthPrefixed(ownerObservation.get().canonicalOwnerReadback())))
-            .isTrue();
+        var expected = ownerObservation.get();
+        var ascii = java.nio.charset.StandardCharsets.US_ASCII;
+        var fields = lengthPrefixedFields(proof);
+        assertThat(fields).hasSize(10);
+        assertThat(new String(fields.get(0), ascii))
+            .isEqualTo("account-capacity-owner-readback/v1");
+        assertThat(fields.get(1)).isEqualTo(expected.canonicalAttemptPayload());
+        assertThat(new String(fields.get(2), ascii))
+            .isEqualTo(expected.reservation().reservationId().toString());
+        assertThat(new String(fields.get(3), ascii))
+            .isEqualTo(Long.toString(expected.reservation().reservationFence()));
+        assertThat(new String(fields.get(4), ascii))
+            .isEqualTo(expected.authenticatedOwnerWorkload());
+        assertThat(new String(fields.get(5), ascii)).isEqualTo(expected.disposition().name());
+        assertThat(new String(fields.get(6), ascii)).isEqualTo(expected.proofId().toString());
+        assertThat(new String(fields.get(7), ascii))
+            .isEqualTo(Long.toString(expected.currentOwnerFence()));
+        assertThat(new String(fields.get(8), ascii)).isEqualTo(expected.authoritativeStateDigest());
+        assertThat(fields.get(9)).isEqualTo(expected.canonicalOwnerReadback());
+        // Separately, the stored digest is SHA-256 of the stored proof bytes.
         assertThat(retained.get("readback_digest", String.class))
             .isEqualTo(
                 java.util.HexFormat.of()
@@ -805,19 +811,22 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     }
   }
 
-  private static byte[] lengthPrefixed(byte[] bytes) {
-    byte[] prefix = (bytes.length + ":").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-    byte[] out = java.util.Arrays.copyOf(prefix, prefix.length + bytes.length);
-    System.arraycopy(bytes, 0, out, prefix.length, bytes.length);
-    return out;
-  }
-
-  private static boolean contains(byte[] haystack, byte[] needle) {
-    for (int start = 0; start + needle.length <= haystack.length; start++) {
-      if (java.util.Arrays.equals(haystack, start, start + needle.length, needle, 0, needle.length))
-        return true;
+  /** Splits a proof of {@code <decimal length>:<bytes>} fields, failing on any trailing data. */
+  private static List<byte[]> lengthPrefixedFields(byte[] proof) {
+    var fields = new java.util.ArrayList<byte[]>();
+    int position = 0;
+    while (position < proof.length) {
+      int colon = position;
+      while (proof[colon] != ':') colon++;
+      int length =
+          Integer.parseInt(
+              new String(
+                  proof, position, colon - position, java.nio.charset.StandardCharsets.US_ASCII));
+      fields.add(java.util.Arrays.copyOfRange(proof, colon + 1, colon + 1 + length));
+      position = colon + 1 + length;
     }
-    return false;
+    assertThat(position).isEqualTo(proof.length);
+    return fields;
   }
 
   /** Genuine same-transaction fresh creation; controlled entitlement and owner execution source. */

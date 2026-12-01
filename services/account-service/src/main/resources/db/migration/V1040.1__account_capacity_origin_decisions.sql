@@ -233,6 +233,8 @@ BEGIN
                   AND origin.decision = 'ACCEPTED'
                   AND origin.evaluation_identity = NEW.evaluation_identity
                   AND evaluation.evaluated_at <= observed AND observed < evaluation.expires_at
+                  AND NEW.expires_at > evaluation.evaluated_at
+                  AND NEW.expires_at <= evaluation.expires_at
             ) THEN
                 RAISE EXCEPTION 'Retained capacity evaluation is outside its lifetime at deferred reservation validation'
                     USING ERRCODE = 'P1040';
