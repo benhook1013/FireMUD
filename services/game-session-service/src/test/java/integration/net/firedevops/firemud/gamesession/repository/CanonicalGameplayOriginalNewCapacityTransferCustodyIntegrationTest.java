@@ -973,8 +973,30 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
               proof.rawCompleteAndInstall(transfer, "charge-successor", "e".repeat(64), false))
           .hasMessageContaining("Unsettled capacity charge blocks region transfer completion");
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
-      // The still-current selected owner settles the exact Account denial; handoff then proceeds.
-      proof.settle(original, UUID.randomUUID());
+      // The production settlement path refuses while the region is FROZEN (requireSelectedOwner),
+      // so this front cannot settle the charge itself; see the routed freeze decision.
+      var selected =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+              original.selectedOwnerId(), original.selectedOwnerFence());
+      var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
+      assertThatThrownBy(() ->
+              proof
+                  .capacity(proof.sql)
+                  .settleDeniedCharge(
+                      proof.admission, original.request(), selected, denial, transferDeadline()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT account_denial_id FROM game_session_capacity_evidence_charge"
+                          + " WHERE admission_attempt_id=?",
+                      original.request().admissionAttemptId())
+                  .get(0, UUID.class))
+          .isNull();
+      // SQL-only control: once the denial is stored, completion is storage-consistent. This is
+      // not a claim that this front supports handoff.
+      proof.settle(original, denial.durableDenialId());
       assertThat(
               proof
                   .rawCompleteAndInstall(transfer, "charge-successor", "e".repeat(64), false)
@@ -1416,7 +1438,8 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
       var installed = proof.rawCompleteAndInstall(id, "sql-proof-successor", "e".repeat(64), false);
       String completed = proof.transferImage(id);
       assertSqlGuard(() -> proof.rawReplaceOwner("different-successor", "f".repeat(64)));
-      var lateExecution = proof.newControlledExecution();
+      // A distinct origin: the unique origin index allows one charge per origin and fence.
+      var lateExecution = proof.newIndependentControlledOriginExecution();
       proof.retainExactChargeForControlledSeed(lateExecution);
       assertThatThrownBy(() -> proof.seedUndeliveredDispatch(lateExecution))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)

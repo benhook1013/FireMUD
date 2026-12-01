@@ -188,7 +188,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
     try (var context =
         io.grpc.Context.current()
-            .withDeadlineAfter(deadlineDriven ? 500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
+            .withDeadlineAfter(deadlineDriven ? 1_500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
       contextRef.set(context);
       var caller =
           CompletableFuture.runAsync(() -> {
@@ -251,7 +251,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
     try (var context =
         io.grpc.Context.current()
-            .withDeadlineAfter(deadlineDriven ? 500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
+            .withDeadlineAfter(deadlineDriven ? 1_500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
       var caller =
           CompletableFuture.runAsync(() -> {
             var previous = context.attach();

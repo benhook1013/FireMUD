@@ -63,6 +63,9 @@ CREATE INDEX gs_capacity_evidence_execution_tenant
 CREATE INDEX gs_capacity_evidence_charge_active
     ON game_session_capacity_evidence_charge(tenant_id, admission_attempt_id)
     WHERE account_denial_id IS NULL;
+-- One charge per Account origin and rearm fence; this also makes the precharge origin lookup exact.
+CREATE UNIQUE INDEX gs_capacity_evidence_charge_origin
+    ON game_session_capacity_evidence_charge(tenant_id, request_id, admission_id, capacity_rearm_fence);
 -- Binding cleanup and region transfer completion look up unsettled charges by transition.
 CREATE INDEX gs_capacity_evidence_charge_active_admission
     ON game_session_capacity_evidence_charge(admission_id)

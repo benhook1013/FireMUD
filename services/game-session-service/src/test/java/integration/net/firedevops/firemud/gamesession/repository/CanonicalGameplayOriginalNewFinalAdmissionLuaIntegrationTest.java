@@ -1010,13 +1010,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     args[10] = canonicalBytes(template);
     ScriptCase expiring = new ScriptCase(original.keys(), args);
     assertThat(redisTimeMillis()).isLessThan(expiresAt);
-    long beforeInstall = redisTimeMillis();
     long installed = eval(action(expiring, "INSTALL"));
-    // Only the expiry refusal (-1) for a call that started at or after expiry is a missed
-    // window; any other code, or -1 for a call that began in time, is a real failure.
+    long afterInstall = redisTimeMillis();
+    // Lua checks TIME when it runs. An expiry refusal (-1) whose call ended after the expiry
+    // may have executed past it, so it is inconclusive; -1 that ended before expiry, or any
+    // other code, is a real failure.
     if (installed == -1L) {
       org.junit.jupiter.api.Assumptions.assumeTrue(
-          beforeInstall < expiresAt, "INSTALL started after the reservation expired");
+          afterInstall < expiresAt, "INSTALL may have executed after the reservation expired");
     }
     assertThat(installed).isEqualTo(3L);
     long stopWaiting = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);

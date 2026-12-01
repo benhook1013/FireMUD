@@ -109,20 +109,32 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
   static void assertDatabaseWaitsFor(DSLContext sql, int blockerPid) throws Exception {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-    do {
-      // Bound each probe so a stalled connection cannot outlive the observation window.
-      var probe =
-          sql.resultQuery(
-              "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
-                  + " WHERE datname=current_database() AND wait_event_type='Lock'"
-                  + " AND ? = ANY(pg_blocking_pids(pid)))",
-              blockerPid);
-      probe.queryTimeout(2);
-      boolean waiting = Boolean.TRUE.equals(probe.fetchSingle().get(0, Boolean.class));
-      // A probe (connection borrow included) that answers after the window does not count.
-      if (waiting && System.nanoTime() < deadline) return;
-      Thread.sleep(10);
-    } while (System.nanoTime() < deadline);
+    // One deadline bounds the whole probe, connection acquisition included, so the caller can
+    // always release its blocker when the observation window ends.
+    var probes = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    try {
+      do {
+        var probe =
+            probes.submit(() ->
+                sql.fetchSingle(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
+                            + " WHERE datname=current_database() AND wait_event_type='Lock'"
+                            + " AND ? = ANY(pg_blocking_pids(pid)))",
+                        blockerPid)
+                    .get(0, Boolean.class));
+        long remaining = deadline - System.nanoTime();
+        try {
+          if (Boolean.TRUE.equals(probe.get(Math.max(1, remaining), TimeUnit.NANOSECONDS))) return;
+        } catch (java.util.concurrent.TimeoutException expired) {
+          probe.cancel(true);
+          break;
+        }
+        Thread.sleep(10);
+      } while (System.nanoTime() < deadline);
+    } finally {
+      // Never wait for a stalled probe; it cannot hold the caller's blocker.
+      probes.shutdownNow();
+    }
     throw new AssertionError("The competing transaction did not wait on the held PostgreSQL row");
   }
 

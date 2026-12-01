@@ -822,30 +822,20 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
   @Test
   void exactRetainedOutcomeReplaysOnlyTheCurrentProofBackedRearmedAttempt() throws Exception {
     Fixture f = fixture(true, true);
-    var original = capacityRequest(f);
+    var entitlementRequest = f.request();
+    var original = capacityRequest(f, entitlementRequest);
     var initial = f.capacityOwner.commit(original, PEER);
-    var next =
-        new TenantCapacityAdmission.Request(
-                original.identity(),
-                UUID.randomUUID(),
-                original.capacityRearmFence() + 1,
-                original.targetNamespace(),
-                original.context(),
-                original.operation(),
-                original.priorShape(),
-                original.requestedShape(),
-                original.evidence(),
-                original.capacityDelta(),
-                null)
-            .withDigest();
+    var recovery = capacityRecoveryWithControlledNoExecution(f);
+    recovery.reconcile(
+        original, AccountTenantCapacityRecoveryWorker.NoCommitAction.RETAIN_FOR_REARM);
+    // Build the rearm attempt from fresh evidence after reconciliation, so the evaluation
+    // window cannot elapse before rearm.
+    var next = freshRearmRequest(f, entitlementRequest, original);
 
     assertThatThrownBy(() -> f.capacityOwner.readRetainedAdmissionOutcome(next, PEER))
         .isInstanceOfSatisfying(
             CapacityException.class,
             failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
-    var recovery = capacityRecoveryWithControlledNoExecution(f);
-    recovery.reconcile(
-        original, AccountTenantCapacityRecoveryWorker.NoCommitAction.RETAIN_FOR_REARM);
     var rearmed = recovery.rearm(original, next);
     assertThat(rearmed.reservationId()).isEqualTo(initial.reservationId());
     assertThat(rearmed.reservationFence()).isEqualTo(initial.reservationFence() + 1);

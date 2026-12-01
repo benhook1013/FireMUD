@@ -28,7 +28,6 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -86,7 +85,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private final AtomicBoolean retireFailureRecorded = new AtomicBoolean();
   private boolean redisCloseFailureRecorded;
   private final AtomicInteger outstandingConnections = new AtomicInteger();
-  private final AtomicLong jdbcCommitInvocations = new AtomicLong();
   private final Context caller;
   private final Clock clock;
   private final Deadline deadline;
@@ -493,10 +491,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     remainingNanos();
   }
 
-  long jdbcCommitInvocations() {
-    return jdbcCommitInvocations.get();
-  }
-
   /** Releases the resource permit only after the registered Redis disposal succeeds. */
   void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt) {
     Objects.requireNonNull(closeAttempt);
@@ -833,7 +827,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                         throw new java.sql.SQLException("Connection is no longer owned");
                       }
                     }
-                    if (method.getName().equals("commit")) jdbcCommitInvocations.incrementAndGet();
                     Object value = invoke(raw, method, args);
                     if (value instanceof Statement statement) {
                       try {
@@ -920,8 +913,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         try {
           provider.release(raw);
         } catch (RuntimeException | Error uncertainReturn) {
-          if (releaseFailureRecorded.compareAndSet(false, true))
+          if (releaseFailureRecorded.compareAndSet(false, true)) {
             RELEASE_FAILURE_RETAINED_OPERATIONS.incrementAndGet();
+            // The caller may already have timed out; keep a redacted record for the runbook.
+            LOG.warn(
+                "Original NEW SQL provider release failed; operation permit retained (category={})",
+                uncertainReturn.getClass().getSimpleName());
+          }
           throw uncertainReturn;
         }
         returned = true;
