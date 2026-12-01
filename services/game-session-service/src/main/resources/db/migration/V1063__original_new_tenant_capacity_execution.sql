@@ -141,15 +141,12 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Capacity evidence budget is unavailable' USING ERRCODE='23514';
     END IF;
+    -- Every execution already has its exact charge: execution insert requires one and charges
+    -- are never deleted, so no per-precharge scan of retained executions is needed.
     IF NOT EXISTS (SELECT 1 FROM game_session_canonical_binding_transition t
         WHERE t.transition_id=NEW.admission_id AND t.tenant_id=NEW.tenant_id
-            AND t.status='PROVISIONAL' AND t.original_new_candidate_digest=NEW.candidate_digest)
-        OR EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
-        WHERE e.tenant_id=NEW.tenant_id AND NOT EXISTS (
-            SELECT 1 FROM game_session_capacity_evidence_charge c
-            WHERE c.admission_attempt_id=e.admission_attempt_id)) THEN
-        RAISE EXCEPTION 'Capacity evidence source or predecessor coverage is unavailable'
-            USING ERRCODE='23514';
+            AND t.status='PROVISIONAL' AND t.original_new_candidate_digest=NEW.candidate_digest) THEN
+        RAISE EXCEPTION 'Capacity evidence source is unavailable' USING ERRCODE='23514';
     END IF;
     record_limit := least(limits.maximum_records, limits.maximum_binding_bytes / NEW.reserved_binding_bytes);
     SELECT count(*) INTO used_records FROM (

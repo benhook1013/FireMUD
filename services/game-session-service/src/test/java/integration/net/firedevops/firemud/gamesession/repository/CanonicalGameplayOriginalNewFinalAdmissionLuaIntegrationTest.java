@@ -1034,14 +1034,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
         observedTime < operationDeadline - 1000L, "FINAL window missed before dispatch");
     Map<String, byte[]> beforeFinal = physicalImage(original);
     long finalResult = eval(expiring);
-    // Only -1 can come from the operation deadline; any other reply fails outright.
-    if (finalResult == -1L) {
-      org.junit.jupiter.api.Assumptions.assumeTrue(
-          redisTimeMillis() < operationDeadline, "FINAL may have run after the operation deadline");
-    }
+    // Any refusal, whatever its cause, must leave all seven keys unchanged; check that first.
     assertThat(finalResult).isEqualTo(-1L);
-    // The refusal leaves all seven keys unchanged, including both barriers.
     assertPhysicalImage(original, beforeFinal, 7);
+    // Only then qualify whether this run isolated reservation expiry from the operation deadline.
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        redisTimeMillis() < operationDeadline, "FINAL may have run after the operation deadline");
     assertThat(admin.hget(ascii(original.keys()[6]), ascii("state")))
         .containsExactly(ascii("AUTHORIZED"));
     // CLOSE gets a fresh operation deadline but keeps the same expired reservation.

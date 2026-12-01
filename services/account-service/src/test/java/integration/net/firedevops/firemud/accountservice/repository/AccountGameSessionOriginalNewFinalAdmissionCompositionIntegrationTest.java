@@ -550,7 +550,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       byte[] candidate = session.gs.physicalSession();
       session.gs.removeInitialBarrierForFault();
       String beforeRows = session.durableImage();
+      String beforeCapacity = session.capacityImage();
+      int commitsBefore = session.capacityCommitRpcCalls.get();
       assertThatThrownBy(session::complete).isInstanceOf(IllegalStateException.class);
+      // No capacity side effect either: no commit RPC and unchanged Account capacity state.
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
+      assertThat(session.capacityImage()).isEqualTo(beforeCapacity);
       assertThat(session.gs.initialBarrierAbsent()).isTrue();
       assertThat(MessageDigest.isEqual(session.gs.physicalSession(), candidate)).isTrue();
       assertThat(session.durableImage()).isEqualTo(beforeRows);
