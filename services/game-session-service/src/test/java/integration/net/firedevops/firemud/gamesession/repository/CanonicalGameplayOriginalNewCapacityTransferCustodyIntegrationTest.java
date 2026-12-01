@@ -1327,7 +1327,9 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
               proof.scope.regionId()));
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       UUID id = proof.insertRawFrozenTransfer(proof.sql);
-      assertSqlGuard(() -> proof.rawReplaceOwner("frozen-successor", "e".repeat(64)));
+      // Require the frozen-region refusal itself; the unresolved-execution guard shares 23514.
+      assertThatThrownBy(() -> proof.rawReplaceOwner("frozen-successor", "e".repeat(64)))
+          .hasMessageContaining("Region transfer must complete with owner installation");
       proof.insertRawTransferItem(proof.sql, id, 0);
       assertSqlGuard(() ->
           proof.sql.execute(

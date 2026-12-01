@@ -166,8 +166,30 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         var regionFences = regionFenceImage(session);
         session.stopCapacityServer();
         session.restartAccount();
+        int confirmationsBefore = session.confirmations.size();
         var retry = session.complete();
         assertThat(retry).isEqualTo(first);
+        // Replay requalifies against the exact retained attempt and reservation at Account.
+        var replayed =
+            session.confirmations.subList(confirmationsBefore, session.confirmations.size());
+        assertThat(replayed).isNotEmpty();
+        var selector =
+            net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec
+                .parseConfirmOriginalNewGameplayAdmissionRequest(replayed.get(replayed.size() - 1))
+                .committedCapacityRequest();
+        assertThat(selector).isNotNull();
+        var retained =
+            session
+                .gs
+                .dsl()
+                .fetchSingle(
+                    "SELECT admission_attempt_id, reservation_id, reservation_fence"
+                        + " FROM game_session_original_new_capacity_execution");
+        assertThat(selector.attempt().admissionAttemptId())
+            .isEqualTo(retained.get("admission_attempt_id", UUID.class));
+        assertThat(selector.reservationId()).isEqualTo(retained.get("reservation_id", UUID.class));
+        assertThat(selector.reservationFence())
+            .isEqualTo(retained.get("reservation_fence", Long.class));
         assertThat(MessageDigest.isEqual(session.gs.physicalSession(), sessionBytes)).isTrue();
         assertThat(session.durableImage()).isEqualTo(rows);
         assertThat(session.capacityImage()).isEqualTo(capacity);
@@ -1788,6 +1810,62 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
+  /** Records each Account confirmation request the Game Session lease client sends. */
+  private static final class ConfirmationCapturingChannelFactory extends GrpcChannelFactory {
+    private final java.util.List<
+            net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest>
+        confirmations;
+
+    ConfirmationCapturingChannelFactory(
+        java.util.List<net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest>
+            confirmations) {
+      this.confirmations = Objects.requireNonNull(confirmations);
+    }
+
+    @Override
+    public ManagedChannel buildChannel(
+        String target,
+        int defaultPort,
+        CommonGrpcClientProperties properties,
+        boolean keepAlive,
+        net.firedevops.firemud.common.grpc.ResolvedGrpcTlsMaterial tlsMaterial)
+        throws javax.net.ssl.SSLException {
+      return capturing(super.buildChannel(target, defaultPort, properties, keepAlive, tlsMaterial));
+    }
+
+    @Override
+    public ManagedChannel buildChannelWithoutRetries(
+        String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
+        throws javax.net.ssl.SSLException {
+      return capturing(
+          super.buildChannelWithoutRetries(target, defaultPort, properties, keepAlive));
+    }
+
+    private ManagedChannel capturing(ManagedChannel channel) {
+      return withCapacityInterceptor(
+          channel,
+          new ClientInterceptor() {
+            @Override
+            public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
+              return new io.grpc.ForwardingClientCall.SimpleForwardingClientCall<>(
+                  next.newCall(method, options)) {
+                @Override
+                public void sendMessage(ReqT message) {
+                  if (message
+                      instanceof
+                      net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest
+                          confirmation) {
+                    confirmations.add(confirmation);
+                  }
+                  super.sendMessage(message);
+                }
+              };
+            }
+          });
+    }
+  }
+
   private final class Session implements AutoCloseable {
     private final AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.PhysicalRedisFixture
         redis =
@@ -1798,6 +1876,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private CanonicalGameplayAdmissionDecisionReadClient reverse;
     private AccountOriginalNewFinalAdmissionGrpcReadClient finalRead;
     private AccountGameplayAdmissionLeaseClient client;
+    private final java.util.List<
+            net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest>
+        confirmations = new java.util.concurrent.CopyOnWriteArrayList<>();
     private AccountTenantCapacityClient capacityClient;
     private final AtomicInteger capacityCommitRpcCalls = new AtomicInteger();
     private final AtomicInteger capacityOutcomeRpcCalls = new AtomicInteger();
@@ -2081,7 +2162,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           new AccountGameplayAdmissionLeaseClient(
               endpoints,
               pki.clientProperties(pkiDirectory, pki.identity("gs-client")),
-              new GrpcChannelFactory(),
+              new ConfirmationCapturingChannelFactory(confirmations),
               "test");
       client.init();
     }

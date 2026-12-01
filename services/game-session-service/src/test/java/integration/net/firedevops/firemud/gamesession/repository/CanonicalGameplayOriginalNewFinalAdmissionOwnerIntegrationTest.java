@@ -117,13 +117,25 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         assertThat(invocationCompletedAt.get())
             .as("the time captured when the submitted FINAL invocation completed")
             .isGreaterThanOrEqualTo(acquisitionDeadline - 25L)
-            .as("the supplied 1.5 second deadline, not the five second fallback, ended the call")
-            .isLessThan(invocationStartedAt + 5_000L);
+            .as("the supplied 1.5 second deadline, not a fixed 3 or 5 second timeout, ended it")
+            .isLessThan(acquisitionDeadline + 1_000L);
       } finally {
         allowAcquisition.countDown();
       }
       assertThat(returnedConnection.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
     }
+    // The worker returns its operation permit after the caller fails; wait so the next test
+    // starts with every permit free.
+    var operations =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    org.awaitility.Awaitility.await()
+        .atMost(3, java.util.concurrent.TimeUnit.SECONDS)
+        .until(() ->
+            operations.availablePermits()
+                == CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS);
     assertThat(sqlImage()).isEqualTo(initialSql);
     assertThat(physicalImage()).isEqualTo(initialRedis);
   }

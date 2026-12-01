@@ -38,8 +38,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionHandoffTest {
                       return result;
                     },
                     ignored -> {});
-            // The permit must already be back when the readback is handed to the caller.
-            permitsAtHandoff.set(operations.availablePermits());
             return owned;
           });
       try {
@@ -74,6 +72,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionHandoffTest {
                   .as("caller is blocked in the physical-release completion wait")
                   .isTrue();
             });
+        // Sample the permit synchronously when physical release is signalled, so it must
+        // already be back before the caller can be handed the readback.
+        ((CompletableFuture<?>)
+                java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils.getField(
+                        captured.get(), "physicallyReleased")))
+            .thenRun(() -> permitsAtHandoff.set(operations.availablePermits()));
       } finally {
         cleanup.complete(null);
       }

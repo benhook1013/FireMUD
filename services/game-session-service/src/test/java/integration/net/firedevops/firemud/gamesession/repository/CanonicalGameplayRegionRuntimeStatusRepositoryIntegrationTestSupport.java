@@ -876,14 +876,12 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     @Override
     public void close() throws Exception {
-      try {
-        upstream.close();
-      } finally {
-        try {
-          fixture.close();
-        } finally {
-          redis.shutdown(Duration.ZERO, Duration.ofSeconds(2));
-        }
+      // Resources close in reverse order (upstream, fixture, Redis); the first failure is kept
+      // and later ones are attached as suppressed.
+      try (AutoCloseable redisClose = () -> redis.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+          var fixtureClose = fixture;
+          var upstreamClose = upstream) {
+        // Close only.
       }
     }
   }

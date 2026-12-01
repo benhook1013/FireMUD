@@ -1072,9 +1072,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     } finally {
       release.countDown();
       executor.shutdownNow();
-      verify(provider, timeout(2000).times(maximum)).release(connection);
-      awaitResourceAndCancellationWorkerCleanup();
     }
+    // Verified only after every caller is known to have entered acquire().
+    verify(provider, timeout(2000).times(maximum)).release(connection);
+    awaitResourceAndCancellationWorkerCleanup();
   }
 
   @Test
@@ -1151,8 +1152,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     } finally {
       release.countDown();
       executor.shutdownNow();
-      verify(provider, timeout(2000).times(maximum)).release(connection);
     }
+    // Verified only after every caller is known to have entered acquire().
+    verify(provider, timeout(2000).times(maximum)).release(connection);
   }
 
   private static void assertPromptBudgetRefusal(ExecutorService executor, Runnable extra)
