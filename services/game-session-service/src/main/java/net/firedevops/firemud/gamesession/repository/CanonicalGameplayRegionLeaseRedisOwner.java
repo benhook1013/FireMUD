@@ -221,7 +221,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     if (installationBudget != null) {
       var session =
           prepareTimelineInitialization(preparation, leaseTtl, identity, installationBudget);
-      installationBudget.retainUntilAsyncClose(session.disposal);
+      // The connection stays in use until the close starts; see closeBoundedConnection.
+      installationBudget.retainUntilAsyncClose(session.disposal, false);
       return session;
     }
     if (handoffClock == null) {
@@ -239,7 +240,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           budget -> {
             PreparedTimelineInitialization session =
                 prepareTimelineInitialization(preparation, leaseTtl, identity, budget);
-            budget.retainUntilAsyncClose(session.disposal);
+            budget.retainUntilAsyncClose(session.disposal, false);
             synchronized (handoffLock) {
               prepared.set(session);
               if (!callerAbandoned[0]) return session;
@@ -344,11 +345,9 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           budget,
           redisCutoffNanos);
     } catch (RuntimeException failure) {
-      if (connection != null) {
-        budget.awaitAsyncClose(
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
-      }
-      throw unavailable(failure);
+      RuntimeException primary = unavailable(failure);
+      if (connection != null) closeAfter(connection, budget, primary);
+      throw primary;
     }
   }
 
@@ -385,6 +384,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     StatefulRedisConnection<byte[], byte[]> connection = null;
     byte[] tokenBytes = null;
+    RuntimeException primary = null;
     try {
       connection = openConnection(budget);
       var commands = connection.async();
@@ -407,15 +407,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       if (!grant.tokenCorrelation().equals(status.leaseTokenCorrelation())) throw unavailable();
       return grant;
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      primary = unavailable(failure);
+      throw primary;
     } finally {
       if (tokenBytes != null) Arrays.fill(tokenBytes, (byte) 0);
-      if (connection != null) {
-        if (budget == null) connection.close();
-        else
-          budget.awaitAsyncClose(
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
-      }
+      if (connection != null) closeAfter(connection, budget, primary);
     }
   }
 
@@ -605,6 +601,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           if (failure == null) disposal.complete(null);
           else disposal.completeExceptionally(failure);
         });
+        // Only now is the close actually running, so only now can it be reported as late.
+        budget.watchAsyncClose(disposal);
       }
       return boundedClose;
     }
@@ -862,6 +860,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     if (budget != null) budget.check();
     StatefulRedisConnection<byte[], byte[]> connection = openConnection(budget);
+    RuntimeException primary = null;
     try {
       if (hasDeadlineArgument) requireStableConnection(connection);
       RedisAsyncCommands<byte[], byte[]> commands = connection.async();
@@ -878,12 +877,30 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       if (result == null) throw unavailable();
       return result;
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      primary = unavailable(failure);
+      throw primary;
     } finally {
+      closeAfter(connection, budget, primary);
+    }
+  }
+
+  /**
+   * Closes an owned connection after an operation. A disposal failure fails a successful
+   * operation (its permit stays retained), but never replaces an operation failure: that stays
+   * primary and the disposal failure is attached as suppressed.
+   */
+  private static void closeAfter(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      RuntimeException primary) {
+    try {
       if (budget == null) connection.close();
       else
         budget.awaitAsyncClose(
             CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+    } catch (RuntimeException disposalFailure) {
+      if (primary == null) throw disposalFailure;
+      if (primary != disposalFailure) primary.addSuppressed(disposalFailure);
     }
   }
 
