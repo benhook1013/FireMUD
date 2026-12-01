@@ -2569,7 +2569,7 @@ reconciler_foreign_pull_request_output="$TEMP_DIR/reconciler-foreign-pull-reques
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD=head-901 \
     FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5255,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pull_requests":[{"number":902}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5255,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/preview.yml","pull_requests":[{"number":902}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
 ) > "$reconciler_foreign_pull_request_output" 2>&1
@@ -2616,7 +2616,7 @@ reconciler_stale_head_output="$TEMP_DIR/reconciler-stale-head.out"
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD=head-901 \
     FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5258,"name":"PR Preview Environment","event":"pull_request","head_sha":"ffffffffffffffffffffffffffffffffffffffff","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5258,"name":"PR Preview Environment","event":"pull_request","head_sha":"ffffffffffffffffffffffffffffffffffffffff","path":".github/workflows/preview.yml","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
 ) > "$reconciler_stale_head_output" 2>&1
@@ -3729,7 +3729,7 @@ grep -Fq -- '! jq -e '\''type == "array"'\'' <<<"$labels_json" >/dev/null' \
 
 # A mistyped proof flag must not silently disable cleanup proof.
 for flag in True 1 yes 'true '; do
-  if PREVIEW_REQUIRE_CLEANUP_PROOF="$flag" bash "$DELETE_HOSTED_NAMESPACE" pr-901 firemud-pr-901 \
+  if PREVIEW_REQUIRE_CLEANUP_PROOF="$flag" bash "$DELETE_HOSTED_NAMESPACE" pr-901 pr-901 \
     >"$TEMP_DIR/proof-flag.out" 2>&1; then
     echo "cleanup proof flag ${flag} was accepted" >&2
     exit 1

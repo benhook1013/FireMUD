@@ -22,6 +22,13 @@ guard, = (s for s in steps if s.get("name") == "Require successful runtime smoke
 # The terminal guard always runs and its failure fails the job.
 assert guard.get("if") in ("always()", "${{ always() }}"), guard.get("if")
 assert str(guard.get("continue-on-error", "false")).lower() == "false"
+assert guard["env"] == {
+    "RUNTIME_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.runtime_smoke_required }}",
+    "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
+    "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
+    "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
+    "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",
+}, guard["env"]
 marker, = (s for s in steps if s.get("id") == "canonical-play-transition")
 Path(sys.argv[2], "guard.js").write_text(guard["with"]["script"])
 Path(sys.argv[2], "marker.txt").write_text(marker["if"])

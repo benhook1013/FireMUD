@@ -14,8 +14,19 @@ cat >"$work/bin/curl" <<'SH'
 #!/usr/bin/env bash
 url="${*: -1}"
 [[ -z "${CURL_LOG:-}" ]] || printf '%s\n' "$url" >>"$CURL_LOG"
+bearer=""
+for arg in "$@"; do [[ "$arg" != "Authorization: Bearer "* ]] || bearer="${arg#Authorization: Bearer }"; done
 case "$url" in
-  https://ghcr.io/token) printf '{"token":"fake"}\n' ;;
+  https://ghcr.io/token)
+    # Each exchange can issue a fresh bearer when FAKE_TOKEN_COUNTER is set.
+    if [[ -n "${FAKE_TOKEN_COUNTER:-}" ]]; then
+      count=$(( $(cat "$FAKE_TOKEN_COUNTER" 2>/dev/null || echo 0) + 1 ))
+      printf '%s' "$count" >"$FAKE_TOKEN_COUNTER"
+      printf '{"token":"fake-%s"}\n' "$count"
+    else
+      printf '{"token":"fake"}\n'
+    fi
+    ;;
   */tags/list*) repo="${url#https://ghcr.io/v2/}"; printf '{"name":"%s","tags":[]}\n' "${repo%/tags/list*}" ;;
   */manifests/*)
     service="${url#https://ghcr.io/v2/benhook1013/}"
@@ -23,8 +34,11 @@ case "$url" in
     # Every lookup must ask for the exact merge tag.
     [[ -z "${FAKE_EXPECT_TAG:-}" || "${url##*/manifests/}" == "$FAKE_EXPECT_TAG" ]] || exit 7
     if [[ -n "${FAKE_LATE_SERVICE:-}" && "$service" == "$FAKE_LATE_SERVICE" && ! -e "$FAKE_LATE_MARKER" ]]; then
-      : >"$FAKE_LATE_MARKER"
+      # Record the bearer the late answer rejected.
+      printf '%s' "$bearer" >"$FAKE_LATE_MARKER"
       printf '%s' "${FAKE_LATE_STATUS:-404}"
+    elif [[ "${FAKE_LATE_STATUS:-}" == 401 && "$service" == "${FAKE_LATE_SERVICE:-}" && "$bearer" == "$(cat "$FAKE_LATE_MARKER")" ]]; then
+      printf 401
     elif [[ -n "${FAKE_PRESENT_SERVICES:-}" ]]; then
       if [[ " $FAKE_PRESENT_SERVICES " == *" $service "* ]]; then printf 200; else printf 404; fi
     else
@@ -83,12 +97,14 @@ fi
 # A rejected registry token is retried with a fresh exchange on a later poll.
 rm -f "$work/late"
 if ! FAKE_MANIFEST_STATUS=200 FAKE_LATE_SERVICE=account-service FAKE_LATE_STATUS=401 FAKE_LATE_MARKER="$work/late" \
+  FAKE_TOKEN_COUNTER="$work/token-count" \
   PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD GHCR_USERNAME=u GHCR_TOKEN=t \
   HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=30 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 timeout 20 \
   bash "$WAIT" "$merge" "$base" "$head" >"$work/out" 2>&1; then
   fail "a wait must recover after one rejected token"
 fi
 grep -Fq "GHCR lookup failed; retrying." "$work/out" || fail "the rejected token must be retried"
+[[ "$(cat "$work/token-count")" -ge 2 ]] || fail "a rejected bearer must be replaced by a fresh exchange"
 
 # The one-SHA develop wait reads the plain SHA tag for the 11 services only.
 run_develop_wait() {

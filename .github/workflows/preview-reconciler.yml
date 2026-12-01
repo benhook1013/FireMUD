@@ -552,7 +552,7 @@ jobs:
                             # run of the current head can render it.
                             # The run must also be the canonical preview workflow file.
                             and (.event != "pull_request" or (.head_sha == $head_sha
-                              and ((.path // "") | startswith(".github/workflows/preview.yml")) and (
+                              and ((.path // "") | (. == ".github/workflows/preview.yml" or startswith(".github/workflows/preview.yml@"))) and (
                               ((.pull_requests // []) | any(.number == $pr))
                               or ((.pull_requests // []) == [] and .path == ".github/workflows/preview.yml@refs/pull/\($pr)/merge"))))
                             and (

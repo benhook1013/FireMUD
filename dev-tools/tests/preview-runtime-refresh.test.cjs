@@ -93,6 +93,7 @@ test("an empty association without a PR path looks the PR up by head branch", as
 test("never dispatches for a stale merge, an ineligible or closed PR, base images or a fork", async () => {
   for (const options of [
     { parents: [sha("e"), sha("c")] },
+    { parents: [sha("b"), sha("e")] },
     { eligible: false },
     { pull: { state: "closed" } },
     { pull: { mergeable: null } },

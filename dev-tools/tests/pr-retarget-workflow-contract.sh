@@ -1157,8 +1157,8 @@ async function runDispatcher({
     assert.equal(runtimeDispatches(featureResult).length, 1, "feature and dependency-bot artifact refresh is independent of preview eligibility");
     assert.equal(previewDispatches(featureResult).length, expectedPreviews, "preview reconciliation retains canonical priority/bot/label policy");
   }
-  // Duplicate refreshes collapse in the receiver concurrency group, which
-  // also skips the build when the pr-merge tags already exist.
+  // Duplicate refreshes queue behind each other in the receiver's group (they
+  // are serialized, not dropped); each skips its build once pr-merge tags exist.
   process.stdout.write("runtime refresh dispatch fixtures passed\n");
 })().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
