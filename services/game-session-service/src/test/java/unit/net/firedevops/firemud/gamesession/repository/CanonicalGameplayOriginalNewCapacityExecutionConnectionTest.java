@@ -327,7 +327,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
   }
 
   @Test
-  void failedLateCloseIsNotRetriedAndRetainsItsPermit() {
+  void failedDisposalOfRejectedReconnectingConnectionRetainsItsPermit() {
     RedisClient redis = mock();
     StatefulRedisConnection<byte[], byte[]> asyncFailure = mock();
     StatefulRedisConnection<byte[], byte[]> syncFailure = mock();

@@ -39,7 +39,7 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     // Match Account's durable timestamp precision. Historical exact charges above don't use
     // current evidence, and a stale uncharged request cannot consume a new slot.
     var now = clock.instant();
-    if (now.isBefore(request.evidence().evaluatedAt())
+    if (now.isBefore(request.evidence().evaluatedAt().truncatedTo(ChronoUnit.MICROS))
         || !now.isBefore(request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS)))
       throw unavailable();
     try {

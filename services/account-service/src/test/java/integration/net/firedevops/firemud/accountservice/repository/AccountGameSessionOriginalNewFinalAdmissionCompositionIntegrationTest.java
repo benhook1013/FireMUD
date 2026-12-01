@@ -2147,7 +2147,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               target,
               facts,
               (Map<String, Object>) fields.get("sourceReferences"),
-              CLOCK.instant());
+              // Account judges the evaluation lifetime on PostgreSQL time alone.
+              dsl.fetchSingle("SELECT clock_timestamp()")
+                  .get(0, java.time.OffsetDateTime.class)
+                  .toInstant());
       serializable.executeWithoutResult(
           ignored -> new AccountTenantCapacityRepository(dsl).retainPlayerEvaluation(evaluation));
       return new TenantCapacityAdmission.Request(
