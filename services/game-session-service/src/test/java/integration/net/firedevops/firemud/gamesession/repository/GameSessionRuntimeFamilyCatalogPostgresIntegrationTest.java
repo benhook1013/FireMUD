@@ -88,7 +88,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(18);
+      assertThat(catalog.catalogEpoch()).isEqualTo(17);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -205,8 +205,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.0.18",
               "catalog-installation:1065.0.19",
               "catalog-installation:1065.0.20",
-              "catalog-installation:1065.0.21",
-              "catalog-installation:1065.0.22")
+              "catalog-installation:1065.0.21")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -224,8 +223,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.0.18:")
                   || identity.contains(":1065.0.19:")
                   || identity.contains(":1065.0.20:")
-                  || identity.contains(":1065.0.21:")
-                  || identity.contains(":1065.0.22:"));
+                  || identity.contains(":1065.0.21:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -762,7 +760,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(18);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(17);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -923,8 +921,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.0.18",
               "1065.0.19",
               "1065.0.20",
-              "1065.0.21",
-              "1065.0.22")) {
+              "1065.0.21")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -969,7 +966,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(18);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(17);
     }
   }
 
@@ -1894,31 +1891,6 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               List.of("t.admission_request_id=NEW.request_id"),
               "settle_gs_capacity_evidence_charge()",
               List.of("t.admission_request_id=OLD.request_id")),
-          Map.of());
-    }
-  }
-
-  @Test
-  void exactSuccessorDenialUpgradePreservesPopulatedCatalog() {
-    try (Fixture f = fixture("1065.0.21")) {
-      assertCapacityCatalogGuardUpgrade(
-          f,
-          "1065.0.22",
-          17,
-          "V1065.0.22__settle_exact_capacity_denial_after_region_handoff.sql",
-          Map.of(
-              "require_gs_capacity_denial_successor(p_tenant uuid, p_request uuid, p_admission uuid, p_candidate text, p_original_fence bigint, p_owner text, p_fence bigint, p_correlation text)",
-              List.of(
-                  "t.admission_orphan_cleanup_id IS NOT NULL",
-                  "t.original_new_capacity_execution_digest IS NULL"),
-              "settle_gs_capacity_evidence_charge()",
-              List.of(
-                  "Successor can settle only an exact denial of a possible send",
-                  "Successor denial requires a charge without execution custody")),
-          Map.of(),
-          Map.of(
-              "game_session_capacity_evidence_charge.chk_gs_capacity_denial_successor",
-              List.of("denial_settlement_owner_fence > selected_owner_fence")),
           Map.of());
     }
   }

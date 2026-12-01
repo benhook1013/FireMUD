@@ -749,7 +749,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
               admission, clock, UUID.randomUUID()));
     }
 
-    private CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource sourceFor(
+    CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource sourceFor(
         OriginalNewCapacityExecution original) {
       return independentAdmissions.getOrDefault(original.transitionId(), admission);
     }

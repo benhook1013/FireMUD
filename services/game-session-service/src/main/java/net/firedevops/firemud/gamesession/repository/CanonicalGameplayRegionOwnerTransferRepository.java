@@ -633,14 +633,33 @@ final class CanonicalGameplayRegionOwnerTransferRepository
               item.execution().digest(),
               actual.canonicalReadback(),
               after.incarnationDigest())) throw unavailable();
+          String beforePayload = before.payloadDigest();
+          String afterPayload = after.payloadDigest();
+          if (dispatchId == null && prior == null) {
+            // Without this item's own dispatch, only an earlier transfer's identical receipt for
+            // the same execution carries forward; otherwise a fresh dispatch must come first.
+            Record earlier =
+                tx.fetchOne(
+                    "SELECT before_payload_digest,after_payload_digest FROM "
+                        + ITEM
+                        + " WHERE execution_digest=? AND transfer_id<>? AND fence_readback=?"
+                        + " AND incarnation_digest=? ORDER BY transfer_id LIMIT 1",
+                    item.execution().digest(),
+                    item.transferId(),
+                    actual.canonicalReadback(),
+                    after.incarnationDigest());
+            if (earlier == null) throw unavailable();
+            beforePayload = earlier.get("before_payload_digest", String.class);
+            afterPayload = earlier.get("after_payload_digest", String.class);
+          }
           tx.execute(
               "UPDATE "
                   + ITEM
                   + " SET fence_readback=?,incarnation_digest=?,before_payload_digest=?,after_payload_digest=? WHERE transfer_id=? AND target_ordinal=? AND fence_readback IS NULL",
               actual.canonicalReadback(),
               after.incarnationDigest(),
-              before.payloadDigest(),
-              after.payloadDigest(),
+              beforePayload,
+              afterPayload,
               item.transferId(),
               item.ordinal());
         });

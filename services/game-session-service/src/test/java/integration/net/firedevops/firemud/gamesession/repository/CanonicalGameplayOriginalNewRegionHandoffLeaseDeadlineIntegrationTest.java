@@ -417,10 +417,11 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var original = regionBinding.installation();
     var leases = new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog);
     String rows = sqlImage();
-    Map<String, String> physical = physicalImage();
     String key = capacityKey(tags.assignmentForTransition(fixture.transitionId()));
     for (int attempt = 0; attempt < 2; attempt++) {
       leases.renew(original.grant, Duration.ofSeconds(30));
+      // The image includes the lease's absolute expiry, which each renewal moves.
+      Map<String, String> physical = physicalImage();
       assertThatThrownBy(this::actualTransferHandoff).isInstanceOf(IllegalStateException.class);
       leases.requireCurrent(original.grant);
       assertThat(sqlImage()).isEqualTo(rows);

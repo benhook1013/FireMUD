@@ -216,6 +216,18 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       proof.authorizeAccountSend(original);
       assertThat(proof.executionState(original)).isNull();
       // The PROVISIONAL source is the only one that can settle the denial, so abort waits for it.
+      System.err.println(
+          "DBG charges="
+              + proof.sql.fetch(
+                  "SELECT admission_id,admission_attempt_id,account_denial_id,account_send_state FROM game_session_capacity_evidence_charge")
+              + " execs="
+              + proof.sql.fetch(
+                  "SELECT transition_id,admission_attempt_id,status FROM game_session_original_new_capacity_execution")
+              + " transition="
+              + proof.fixture.transitionId()
+              + " status="
+              + proof.sql.fetch(
+                  "SELECT transition_id,status FROM game_session_canonical_binding_transition"));
       assertThatThrownBy(() -> proof.fixture.recordOriginalAccountAbort())
           .hasMessageContaining("waits for its undispatched capacity charge to settle");
 
@@ -227,7 +239,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
           proof.sql, original.transitionId());
       // Once ABORTED commits, the locked PROVISIONAL check refuses any new charge for it.
-      var afterAbort = proof.newIndependentControlledOriginExecution();
+      var afterAbort = proof.newControlledExecution();
       assertThatThrownBy(() -> proof.precharge(afterAbort)).isInstanceOf(RuntimeException.class);
       assertThat(
               proof.sql.fetchCount(
@@ -755,7 +767,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               proof
                   .capacity(gate.attach(proof.sql))
                   .precharge(
-                      proof.admission,
+                      proof.sourceFor(late),
                       late.request(),
                       new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
                           late.selectedOwnerId(), late.selectedOwnerFence()),

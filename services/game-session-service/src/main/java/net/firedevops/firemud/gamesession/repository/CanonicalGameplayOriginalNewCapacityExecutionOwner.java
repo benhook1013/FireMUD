@@ -34,7 +34,6 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.St
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
-import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -182,58 +181,6 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
             candidate.leaseEvidence().carrier().get("authorityTuple"))) throw unavailable();
   }
 
-  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge reconcileSuccessorDenial(
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
-      Request request,
-      CanonicalGameplayRegionLeaseOwner.Installation installation,
-      Refusal denial,
-      long deadline) {
-    return within(
-        deadline,
-        owner -> {
-          requireExactRequest(source.candidate(), request);
-          OriginalNewCapacityExecution.requireOriginalNewRequest(request);
-          var successor = installation.status;
-          var original = source.regionAcknowledgement();
-          if (source.transitionStatus()
-                  != CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL
-              || !request.evidence().permitsCreation()
-              || !original.tenantId().equals(successor.tenantId())
-              || !original.gameInstanceId().equals(successor.gameInstanceId())
-              || !original.regionId().equals(successor.regionId())
-              || original.regionEpoch().longValueExact() != successor.regionEpoch()
-              || successor.executorFence().compareTo(original.executorFence()) <= 0) {
-            throw unavailable();
-          }
-          var assignment =
-              owner.scopedTags().assignmentForTransition(request.identity().admissionId());
-          return owner
-              .sql()
-              .transactionResult(configuration -> {
-                var tx = DSL.using(configuration);
-                tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-                tx.fetch(
-                    "SELECT require_gs_capacity_denial_successor(?,?,?,?,?,?,?,?)",
-                    request.identity().tenantId(),
-                    request.identity().requestId(),
-                    request.identity().admissionId(),
-                    source.candidateDigest(),
-                    original.executorFence().longValueExact(),
-                    successor.ownerInstanceId(),
-                    successor.executorFence().longValueExact(),
-                    successor.leaseTokenCorrelation());
-                return CanonicalGameplayCapacityEvidenceBudget.reconcileSuccessorDenial(
-                    tx,
-                    request,
-                    source.candidateDigest(),
-                    assignment.tenantGameplayTag(),
-                    original.executorFence().longValueExact(),
-                    successor,
-                    denial);
-              });
-        });
-  }
-
   /** The retained abort only permits reading or settling one possible-send charge. */
   CanonicalGameplayCapacityEvidenceBudget.RetainedCharge reconcileAbortedDenial(
       CanonicalGameplayAdmissionDecision decision,
@@ -283,23 +230,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                           .readAssignmentForRetainedCapacityExecution(
                               tx, decision.bindingDecisionId());
                   if (selected.fence() > originalFence) {
-                    tx.fetch(
-                        "SELECT require_gs_capacity_denial_successor(?,?,?,?,?,?,?,?)",
-                        request.identity().tenantId(),
-                        request.identity().requestId(),
-                        request.identity().admissionId(),
-                        source.candidateDigest(),
-                        originalFence,
-                        selected.instanceId(),
-                        selected.fence(),
-                        installed.leaseTokenCorrelation());
-                    return CanonicalGameplayCapacityEvidenceBudget.reconcileSuccessorDenial(
+                    // Decision A: a charge with neither execution nor denial blocks the freeze,
+                    // so a successor can only replay a denial its original owner retained.
+                    return CanonicalGameplayCapacityEvidenceBudget.readRetainedDenial(
                         tx,
                         request,
                         source.candidateDigest(),
                         assignment.tenantGameplayTag(),
                         originalFence,
-                        installed,
                         denial);
                   }
 

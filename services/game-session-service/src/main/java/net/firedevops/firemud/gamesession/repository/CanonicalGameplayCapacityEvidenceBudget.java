@@ -10,7 +10,6 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Re
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
-import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
@@ -200,42 +199,23 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     return new RetainedCharge(denial, false);
   }
 
-  static RetainedCharge reconcileSuccessorDenial(
+  /** Replays only a denial already retained by the original selected owner. */
+  static RetainedCharge readRetainedDenial(
       DSLContext tx,
       Request request,
       String candidateDigest,
       String tag,
       long originalFence,
-      CanonicalGameplayRegionRuntimeStatus successor,
       Refusal denial) {
     lockBudget(tx, request, tag);
     var charge = exactChargeIdentity(tx, request, candidateDigest, tag);
-    requirePossibleSendWithoutExecution(tx, request, charge);
-    if (!Long.valueOf(originalFence).equals(charge.get("selected_owner_fence", Long.class))) {
+    if (charge == null
+        || !Long.valueOf(originalFence).equals(charge.get("selected_owner_fence", Long.class))) {
       throw unavailable();
     }
     var retained = retainedDenial(charge);
-    if (retained != null) {
-      if (denial != null && !retained.equals(denial)) throw unavailable();
-      return new RetainedCharge(retained, false);
-    }
-    if (denial == null) return new RetainedCharge(null, true);
-    if (!denial.code().supportsDurableDenial() || denial.durableDenialId() == null) {
-      throw unavailable();
-    }
-    if (tx.execute(
-            "UPDATE game_session_capacity_evidence_charge SET account_denial_id=?,"
-                + " account_denial_kind=?,denial_settlement_owner_id=?,"
-                + " denial_settlement_owner_fence=?,denial_settlement_lease_correlation=?"
-                + " WHERE admission_attempt_id=? AND account_denial_id IS NULL",
-            denial.durableDenialId(),
-            denial.code().name(),
-            successor.ownerInstanceId(),
-            successor.executorFence().longValueExact(),
-            successor.leaseTokenCorrelation(),
-            request.admissionAttemptId())
-        != 1) throw unavailable();
-    return new RetainedCharge(denial, false);
+    if (retained == null || denial != null && !retained.equals(denial)) throw unavailable();
+    return new RetainedCharge(retained, false);
   }
 
   private static void requirePossibleSendWithoutExecution(
