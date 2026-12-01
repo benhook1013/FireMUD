@@ -130,6 +130,10 @@ BEGIN
         OR NEW.reserved_binding_bytes IS DISTINCT FROM 1048576 THEN
         RAISE EXCEPTION 'Capacity evidence charge requires READ COMMITTED and the fixed record reservation' USING ERRCODE='23514';
     END IF;
+    -- Lock the transition before the budget (region -> transition -> budget) so a concurrent
+    -- abort cannot commit ABORTED between this PROVISIONAL check and the insert.
+    PERFORM 1 FROM game_session_canonical_binding_transition
+        WHERE transition_id=NEW.admission_id FOR SHARE;
     SELECT * INTO limits FROM game_session_capacity_evidence_budget
         WHERE tenant_id=NEW.tenant_id FOR UPDATE;
     IF NOT FOUND THEN

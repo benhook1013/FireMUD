@@ -1154,15 +1154,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     long beforeSubmission = commandWaitMillis();
     RedisFuture<T> future = command.get();
     if (future == null) throw unavailable();
+    T result = null;
+    boolean handedOff = false;
     try {
-      T result = future.get(Math.min(beforeSubmission, commandWaitMillis()), TimeUnit.MILLISECONDS);
-      try {
-        commandWaitMillis();
-      } catch (RuntimeException expired) {
-        // A read that returns after the deadline must not leak its bytes (for example a session).
-        if (result instanceof byte[] bytes) Arrays.fill(bytes, (byte) 0);
-        throw expired;
-      }
+      result = future.get(Math.min(beforeSubmission, commandWaitMillis()), TimeUnit.MILLISECONDS);
+      commandWaitMillis();
+      handedOff = true;
       return result;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
@@ -1170,7 +1167,16 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     } catch (ExecutionException | TimeoutException failure) {
       // A submitted write is indeterminate. Neither a timeout nor cleanup permits a retry.
       throw unavailable();
+    } finally {
+      // A result not handed to the caller (for example a session read that misses its
+      // deadline) is wiped now or whenever it completes.
+      if (!handedOff)
+        future.thenAccept(CanonicalGameplayOriginalNewFinalAdmissionRedisOwner::wipeAbandoned);
     }
+  }
+
+  private static void wipeAbandoned(Object abandoned) {
+    if (abandoned instanceof byte[] bytes) Arrays.fill(bytes, (byte) 0);
   }
 
   private byte[] readExactPostimages(

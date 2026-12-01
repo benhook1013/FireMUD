@@ -47,7 +47,7 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
         ExecutorService executor = Executors.newSingleThreadExecutor();
         var blocker =
             java.sql.DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+                rawWorkerUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
       var dispatched = proof.newIndependentControlledOriginExecution();
       String tag =
           CanonicalGameplayRegionRedisKeys.tenantRegionTag(
@@ -195,6 +195,18 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
       assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
       CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
           proof.sql, original.transitionId());
+      // Once ABORTED commits, the locked PROVISIONAL check refuses any new charge for it.
+      var afterAbort = proof.newIndependentControlledOriginExecution();
+      assertThatThrownBy(() -> proof.precharge(afterAbort)).isInstanceOf(RuntimeException.class);
+      assertThat(
+              proof.sql.fetchCount(
+                  org.jooq.impl.DSL.table("game_session_capacity_evidence_charge"),
+                  org.jooq
+                      .impl
+                      .DSL
+                      .field("admission_attempt_id")
+                      .eq(afterAbort.request().admissionAttemptId())))
+          .isZero();
 
       String chargeSql =
           "SELECT account_denial_id,account_denial_kind FROM game_session_capacity_evidence_charge"
@@ -565,7 +577,7 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
           executor.submit(() -> {
             try (var connection =
                 java.sql.DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+                    rawWorkerUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
               connection.setSchema(schema);
               connection.setAutoCommit(false);
               DSLContext rawSql = DSL.using(connection, SQLDialect.POSTGRES);
@@ -647,7 +659,7 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
           executor.submit(() -> {
             try (var connection =
                 java.sql.DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+                    rawWorkerUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
               connection.setSchema(schema);
               connection.setAutoCommit(false);
               DSLContext rawSql = DSL.using(connection, SQLDialect.POSTGRES);
@@ -720,7 +732,7 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
       String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
       try (var connection =
           java.sql.DriverManager.getConnection(
-              POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+              rawWorkerUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
         connection.setSchema(schema);
         connection.setAutoCommit(false);
         DSLContext tx = DSL.using(connection, SQLDialect.POSTGRES);
@@ -764,7 +776,7 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
           executor.submit(() -> {
             try (var connection =
                 java.sql.DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+                    rawWorkerUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
               connection.setSchema(schema);
               connection.setAutoCommit(false);
               DSLContext rawSql = DSL.using(connection, SQLDialect.POSTGRES);
@@ -907,7 +919,7 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
           executor.submit(() -> {
             try (var connection =
                 java.sql.DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+                    rawWorkerUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
               connection.setSchema(schema);
               connection.setAutoCommit(false);
               DSLContext rawSql = DSL.using(connection, SQLDialect.POSTGRES);
@@ -1413,5 +1425,11 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
       assertThat(proof.transferImage(id)).isEqualTo(completed);
       assertThat(proof.originalImage()).isEqualTo(original);
     }
+  }
+
+  /** Raw worker connections get finite timeouts so a stalled reply cannot hang the test. */
+  private static String rawWorkerUrl() {
+    String url = POSTGRES.getJdbcUrl();
+    return url + (url.contains("?") ? "&" : "?") + "connectTimeout=3&socketTimeout=30";
   }
 }
