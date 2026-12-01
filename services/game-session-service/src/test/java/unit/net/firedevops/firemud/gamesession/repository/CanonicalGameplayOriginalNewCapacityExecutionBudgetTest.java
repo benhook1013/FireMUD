@@ -761,9 +761,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             "controlled-image");
     var permitConstructor =
         CanonicalGameplayRegionRuntimeStatusRepository.InitialInitializationPermit.class
-            .getDeclaredConstructor(UUID.class, String.class, long.class);
+            .getDeclaredConstructor(UUID.class, String.class);
     permitConstructor.setAccessible(true);
-    var permit = permitConstructor.newInstance(operationId, sourceDigest, 1L);
+    var permit = permitConstructor.newInstance(operationId, sourceDigest);
     Semaphore operations =
         (Semaphore)
             java.util.Objects.requireNonNull(
