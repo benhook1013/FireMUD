@@ -80,6 +80,18 @@ if ! FAKE_MANIFEST_STATUS=200 FAKE_LATE_SERVICE=world-management-service FAKE_LA
 fi
 [[ -e "$work/late" ]] || fail "the late image was never looked up"
 
+# The one-SHA develop wait reads the plain SHA tag for the 11 services only.
+run_develop_wait() {
+  PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD FAKE_EXPECT_TAG="$base" \
+    GHCR_USERNAME=u GHCR_TOKEN=t HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=0 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
+    bash "$WAIT" "$base" >"$work/out" 2>&1
+}
+FAKE_PRESENT_SERVICES="${all_services% backup-verifier}" run_develop_wait || fail "a develop set without backup-verifier must pass"
+grep -Fq "All runtime images for ${base} exist" "$work/out" || fail "missing develop success message"
+if FAKE_PRESENT_SERVICES="${all_services/world-management-service/}" run_develop_wait; then
+  fail "a develop set missing a service must not pass"
+fi
+
 # Missing credentials fail at once instead of polling to the timeout.
 if PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD GHCR_USERNAME='' GHCR_TOKEN='' \
   PREVIEW_GHCR_USERNAME='' PREVIEW_GHCR_TOKEN='' timeout 10 bash "$WAIT" "$merge" "$base" "$head" >"$work/out" 2>&1; then

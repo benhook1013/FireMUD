@@ -20,6 +20,9 @@ marker, = (s for s in steps if s.get("id") == "canonical-play-transition")
 Path(sys.argv[2], "guard.js").write_text(guard["with"]["script"])
 Path(sys.argv[2], "marker.txt").write_text(marker["if"])
 gate, = (s for s in workflow["jobs"]["smoke-gate"]["steps"] if s.get("name") == "Require this run's runtime smoke")
+# The enforcement runs whenever the gate executes for a runtime-scoped change.
+assert gate["if"] == "${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}", gate["if"]
+assert str(gate.get("continue-on-error", "false")).lower() == "false"
 Path(sys.argv[2], "gate.sh").write_text(gate["run"])
 PY
 
