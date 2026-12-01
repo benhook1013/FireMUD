@@ -480,7 +480,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   Deadline operationDeadline() {
     check();
     // Snapshot the wall-clock bound too, so an exported RPC deadline never outlives the budget.
-    return deadline.minimum(Deadline.after(remainingNanos(), TimeUnit.NANOSECONDS));
+    // Anchor before sampling, so a pause after the sample cannot extend the exported cap.
+    Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+    return deadline.minimum(sampledAt.offset(remainingNanos(), TimeUnit.NANOSECONDS));
   }
 
   long absoluteDeadlineMillis() {

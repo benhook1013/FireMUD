@@ -625,7 +625,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   void installationDeadlineDuringSourceRecheckLeavesPreparedPermission() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
-    try (RedisFixture redis = RedisFixture.open()) {
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(testSchema)) {
       var claims = new java.util.concurrent.atomic.AtomicInteger();
       var claimObserver =
           new org.jooq.impl.DefaultExecuteListener() {
@@ -640,8 +641,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var statusRepository =
           new CanonicalGameplayRegionRuntimeStatusRepository(
               DSL.using(
-                  testSchema
-                      .dsl()
+                  DSL.using(pool, SQLDialect.POSTGRES)
                       .configuration()
                       .derive(new org.jooq.impl.DefaultExecuteListenerProvider(claimObserver))));
       var redisOwner = redis.owner();
@@ -721,8 +721,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   void installationHoldsTheClaimAfterAPhysicalRedisDeadlineRefusal() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
-    try (RedisFixture redis = RedisFixture.open()) {
-      var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(testSchema.dsl());
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(testSchema)) {
+      var statusRepository =
+          new CanonicalGameplayRegionRuntimeStatusRepository(DSL.using(pool, SQLDialect.POSTGRES));
       var redisOwner = redis.owner();
       WorldFixture world = WorldFixture.open();
       var incarnationSource = new ControlledStableIncarnationSource();

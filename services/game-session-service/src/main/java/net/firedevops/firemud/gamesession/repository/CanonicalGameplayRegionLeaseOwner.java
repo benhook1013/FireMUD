@@ -189,7 +189,12 @@ final class CanonicalGameplayRegionLeaseOwner {
               incarnation)
           || preparation.phase()
               == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                  .INSTALLED) {
+                  .INSTALLED
+          // Redis initialized but no owner row committed: held. Lost-completion recovery
+          // needs the owner row, and a fresh grant could never match the original token.
+          || preparation.phase()
+              == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
+                  .REDIS_INITIALIZED) {
         throw unavailable();
       }
       try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization session =
@@ -216,7 +221,11 @@ final class CanonicalGameplayRegionLeaseOwner {
         Optional<CanonicalGameplayRegionRuntimeStatusRepository.InitialInitializationPermit>
             permit =
                 statusRepository.beginInitialTimeline(
-                    preparation, clock.instant(), bindingInventory, beforeClaimEvidence);
+                    preparation,
+                    clock.instant(),
+                    bindingInventory,
+                    beforeClaimEvidence,
+                    session::requireBeforeRedisCutoff);
         grant = session.initialize(permit.orElse(null));
       }
       redisOwner.verifyInitializedTimeline(grant, preparation);

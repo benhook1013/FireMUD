@@ -205,8 +205,11 @@ class CanonicalInitialPlayerLocationClientTest {
         .hasMessageContaining("incomplete or stale");
   }
 
-  @Test
-  void defaultRegionReadUsesTwentySecondOptionsOnTheActualCall() throws Exception {
+  // A longer caller deadline (60 s) cannot extend the RPC past the client's 20-second cap.
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(longs = {0L, 60L})
+  void defaultRegionReadUsesTwentySecondOptionsOnTheActualCall(long callerDeadlineSeconds)
+      throws Exception {
     var request = request();
     var region = regionResponse(request);
     var channel = mock(ManagedChannel.class);
@@ -238,8 +241,10 @@ class CanonicalInitialPlayerLocationClientTest {
     var client = newClient();
     client.init();
 
+    Deadline callerDeadline =
+        callerDeadlineSeconds == 0L ? null : Deadline.after(callerDeadlineSeconds, TimeUnit.SECONDS);
     Deadline earliest = Deadline.after(20L, TimeUnit.SECONDS);
-    assertThat(client.readInitialPlayerLocationRegion(request)).isEqualTo(region);
+    assertThat(client.readInitialPlayerLocationRegion(request, callerDeadline)).isEqualTo(region);
     Deadline latest = Deadline.after(20L, TimeUnit.SECONDS);
 
     var optionsCaptor = org.mockito.ArgumentCaptor.forClass(CallOptions.class);

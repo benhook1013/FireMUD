@@ -1565,7 +1565,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       replacementRefused = false;
       refusalMessage = null;
     } catch (IllegalStateException expected) {
-      replacementRefused = true;
+      // Count only the owner's replacement refusal, not an earlier World or budget failure.
+      replacementRefused = causedByReplacementRefusal(expected);
       refusalMessage = expected.getMessage();
     }
 
@@ -2153,6 +2154,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     return new RegionRedisState(
         redis.admin().type(leaseKey),
         asciiString(redis.admin().get(leaseKey)),
+        redis.admin().pexpiretime(leaseKey),
         Map.copyOf(metadata),
         redis.admin().pttl(ascii(metaKey)));
   }
@@ -2207,6 +2209,16 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         redis.admin().pexpiretime(ascii(metaKey)),
         Map.copyOf(sessionBinding),
         redis.admin().pexpiretime(sessionBindingKey));
+  }
+
+  private static boolean causedByReplacementRefusal(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause
+          instanceof CanonicalGameplayRegionRuntimeStatusRepository.ExistingOwnerReplacementRefused) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static byte[] regionLeaseKey(Record bridgeRow) {
@@ -2290,7 +2302,11 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
 
   // Absolute lease expiry detects a renewal without failing on elapsed time.
   private record RegionRedisState(
-      String leaseType, String leaseValue, Map<String, String> metadata, long metadataTtlMillis) {}
+      String leaseType,
+      String leaseValue,
+      long leaseExpiresAt,
+      Map<String, String> metadata,
+      long metadataTtlMillis) {}
 
   private record RegionBridgeRedisState(
       String leaseValue,

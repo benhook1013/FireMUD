@@ -314,7 +314,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       String loadedSha = await(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
       // Keep one translated cutoff across the probe, source rechecks, SQL claim and dispatch.
+      // Locally, that cutoff is no later than the TIME send instant plus the remaining budget
+      // sampled after the reply, so a slow TIME reply only shortens the local claim window.
+      long timeSentNanos = System.nanoTime();
       arguments[arguments.length - 1] = redisDeadlineArgument(commands, budget);
+      long redisCutoffNanos = timeSentNanos + budget.remainingNanos();
       byte[][] probe = arguments.clone();
       probe[1] = ascii("PROBE");
       Long result =
@@ -327,7 +331,15 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                   == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
                       .PREPARED)) throw unavailable();
       return new PreparedTimelineInitialization(
-          connection, commands, loadedSha, keys, arguments, grant, preparation, budget);
+          connection,
+          commands,
+          loadedSha,
+          keys,
+          arguments,
+          grant,
+          preparation,
+          budget,
+          redisCutoffNanos);
     } catch (RuntimeException failure) {
       if (connection != null) {
         budget.awaitAsyncClose(
@@ -480,6 +492,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     private final LeaseGrant grant;
     private final CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation;
     private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
+    private final long redisCutoffNanos;
     private final CompletableFuture<Void> disposal = new CompletableFuture<>();
     private boolean initialized;
     private boolean closed;
@@ -494,7 +507,9 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         byte[][] arguments,
         LeaseGrant grant,
         CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
-        CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+        CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+        long redisCutoffNanos) {
+      this.redisCutoffNanos = redisCutoffNanos;
       this.connection = connection;
       this.commands = commands;
       this.loadedSha = loadedSha;
@@ -503,6 +518,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       this.grant = grant;
       this.preparation = preparation;
       this.budget = budget;
+    }
+
+    /** Refuses before the SQL claim if the frozen Redis cutoff may already have passed. */
+    void requireBeforeRedisCutoff() {
+      if (System.nanoTime() - redisCutoffNanos >= 0) throw unavailable();
     }
 
     LeaseGrant initialize(

@@ -293,11 +293,16 @@ public final class CanonicalGameplayBindingInventoryRepository {
   void lockInitialTimelineBindingScope(
       DSLContext transaction, CanonicalGameplayBindingProvisionalCasEvidence expected) {
     lockInventoryRevision(transaction);
-    lockLeaseBoundRuntimeBeforeTransition(
-        transaction,
-        expected.transition().transitionId(),
-        expected.candidate().bindingRef().bytes(),
-        null);
+    String runtimeStatus =
+        lockLeaseBoundRuntimeBeforeTransition(
+            transaction,
+            expected.transition().transitionId(),
+            expected.candidate().bindingRef().bytes(),
+            null);
+    // A stopped runtime cannot gain a new timeline claim.
+    if (!"RUNNING".equals(runtimeStatus)) {
+      throw conflict("Initial timeline claim requires the exact running runtime");
+    }
   }
 
   void requireCurrentInitialTimelineBinding(
