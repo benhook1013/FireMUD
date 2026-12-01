@@ -428,27 +428,36 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerTestSupport {
       CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.Readback readback) {
     var sql = fixture.dsl();
     // Model the old receipt-only writer while exercising the actual guarded receipt transaction.
-    sql.execute(
-        """
-        CREATE FUNCTION fixture_preserve_authorized_execution() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-          RETURN OLD;
-        END;
-        $$
-        """);
-    sql.execute(
-        """
-        CREATE TRIGGER aaa_fixture_preserve_authorized_execution
-        BEFORE UPDATE ON game_session_original_new_capacity_execution
-        FOR EACH ROW WHEN (OLD.status = 'AUTHORIZED' AND NEW.status = 'COMMITTED')
-        EXECUTE FUNCTION fixture_preserve_authorized_execution()
-        """);
+    boolean functionCreated = false;
+    boolean triggerCreated = false;
     try {
+      sql.execute(
+          """
+          CREATE FUNCTION fixture_preserve_authorized_execution() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            RETURN OLD;
+          END;
+          $$
+          """);
+      functionCreated = true;
+      sql.execute(
+          """
+          CREATE TRIGGER aaa_fixture_preserve_authorized_execution
+          BEFORE UPDATE ON game_session_original_new_capacity_execution
+          FOR EACH ROW WHEN (OLD.status = 'AUTHORIZED' AND NEW.status = 'COMMITTED')
+          EXECUTE FUNCTION fixture_preserve_authorized_execution()
+          """);
+      triggerCreated = true;
       inventory.commitOriginalNewFinalAdmission(readback);
     } finally {
-      sql.execute(
-          "DROP TRIGGER aaa_fixture_preserve_authorized_execution ON game_session_original_new_capacity_execution");
-      sql.execute("DROP FUNCTION fixture_preserve_authorized_execution()");
+      try {
+        if (triggerCreated) {
+          sql.execute(
+              "DROP TRIGGER aaa_fixture_preserve_authorized_execution ON game_session_original_new_capacity_execution");
+        }
+      } finally {
+        if (functionCreated) sql.execute("DROP FUNCTION fixture_preserve_authorized_execution()");
+      }
     }
     assertThat(
             inventory
@@ -578,8 +587,9 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerTestSupport {
 
   private void addPhysicalImage(Map<String, String> image, String pattern) {
     for (byte[] key : admin.keys(pattern)) {
+      // ISO-8859-1 maps each byte to one char, so distinct non-ASCII keys stay distinct.
       image.put(
-          new String(key, StandardCharsets.US_ASCII),
+          new String(key, StandardCharsets.ISO_8859_1),
           java.util.Base64.getEncoder()
               .encodeToString(
                   CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(

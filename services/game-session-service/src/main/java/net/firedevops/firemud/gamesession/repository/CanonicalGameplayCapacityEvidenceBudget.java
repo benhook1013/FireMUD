@@ -124,9 +124,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     UUID denialId = charge.get("account_denial_id", UUID.class);
     if (denialId == null) return null;
     String kind = charge.get("account_denial_kind", String.class);
-    // Only quota denials existed before the typed settlement migration.
-    var code = kind == null ? Failure.CAPACITY_QUOTA_EXCEEDED : Failure.valueOf(kind);
-    return new Refusal(code, denialId);
+    if (kind == null) throw unavailable();
+    return new Refusal(Failure.valueOf(kind), denialId);
   }
 
   private static void lockBudget(DSLContext tx, Request request, String tag) {

@@ -119,6 +119,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionHandoffTest {
                             budget, "workerDone"))
                     .isEqualTo(true);
               }
+              // The worker disposes an unclaimed result before it finishes, so a finished worker
+              // with no disposal proves the caller claimed the result and is in the release wait.
+              assertThat(disposals).hasValue(0);
               assertThat(handoff).isNotDone();
             });
         // The caller's deadline passes while release is pending: it fails without the result.

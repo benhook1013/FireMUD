@@ -726,9 +726,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               .dsl()
               .fetchSingle(
                   "SELECT original_new_final_session_sha256, original_new_admission_at_ms,"
-                      + " original_new_continuity_expires_at_ms, original_new_session_duration_ms"
+                      + " original_new_continuity_expires_at_ms, original_new_session_duration_ms,"
+                      + " original_new_capacity_execution_digest"
                       + " FROM game_session_canonical_binding_transition WHERE transition_id = ?",
                   fixture.transitionId());
+      assertThat(persistedReceipt.get("original_new_capacity_execution_digest", String.class))
+          .isEqualTo(controlledCapacity.digest());
       assertThat(persistedReceipt.get("original_new_final_session_sha256", String.class))
           .isEqualTo(actual.finalSessionSha256());
       assertThat(persistedReceipt.get("original_new_admission_at_ms", Long.class))
@@ -768,7 +771,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               "original_new_final_session_sha256",
               "original_new_admission_at_ms",
               "original_new_continuity_expires_at_ms",
-              "original_new_session_duration_ms")) {
+              "original_new_session_duration_ms",
+              "original_new_capacity_execution_digest")) {
         assertThat(capturedTransition.hasNonNull(field))
             .as("material final receipt field %s", field)
             .isTrue();

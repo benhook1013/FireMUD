@@ -295,6 +295,18 @@ BEGIN
         OR current_owner.paused IS DISTINCT FROM false THEN
         RAISE EXCEPTION 'Region transfer freeze requires the exact current owner' USING ERRCODE='23514';
     END IF;
+    -- Settlement needs the selected owner unfrozen, so a charge that has neither a dispatch nor a
+    -- denial must settle or dispatch first. Precharge holds this region row lock, so none can
+    -- start until this freeze commits or rolls back.
+    IF EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=NEW.tenant_id AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
+          AND c.account_denial_id IS NULL AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id)) THEN
+        RAISE EXCEPTION 'Undispatched capacity charge blocks region transfer freeze' USING ERRCODE='23514';
+    END IF;
     RETURN NEW;
 END;
 $$;

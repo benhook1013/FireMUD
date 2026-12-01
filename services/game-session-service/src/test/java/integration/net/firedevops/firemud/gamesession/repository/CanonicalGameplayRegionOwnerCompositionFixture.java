@@ -692,6 +692,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                           .toInstant());
       RegionBridgeRedisState regionRedisBefore =
           snapshotRegionBridgeRedisState(redis, bridgeBefore, regionBridge.runtimeEntityId());
+      // An exact bridge retry may renew the lease, but Account-member repair must not.
+      long leaseExpiresAtBefore = redis.admin().pexpiretime(regionLeaseKey(bridgeBefore));
       Set<String> accountMembersBefore =
           snapshotAccountMembers(redis, bridgeBefore.get("account_id", UUID.class));
       String accountControlImageBefore =
@@ -813,6 +815,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
               && "ACKNOWLEDGED".equals(bridgeAfter.get("status", String.class));
       boolean physicalBridgeEvidenceUnchanged =
           regionRedisBefore.equals(regionRedisAfterAcknowledgement)
+              && leaseExpiresAtBefore == redis.admin().pexpiretime(regionLeaseKey(bridgeAfter))
               && regionRedisBefore.leaseValue() != null
               && regionRedisBefore.metadata().size() == 5
               && regionRedisBefore.sessionBindingValue().size() == 2;
@@ -2039,7 +2042,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         redis.admin().type(leaseKey),
         asciiString(redis.admin().get(leaseKey)),
         redis.admin().pexpiretime(leaseKey),
-        Map.copyOf(metadata));
+        Map.copyOf(metadata),
+        redis.admin().pexpiretime(ascii(metaKey)));
   }
 
   private static RegionBridgeRedisState snapshotRegionBridgeRedisState(
@@ -2063,17 +2067,19 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         .hgetall(sessionBindingKey)
         .forEach((field, value) -> sessionBinding.put(asciiString(field), asciiString(value)));
     return new RegionBridgeRedisState(
-        asciiString(
-            redis
-                .admin()
-                .get(
-                    ascii(
-                        CanonicalGameplayRegionRedisKeys.lease(
-                            tenantId, gameInstanceId, regionId)))),
+        asciiString(redis.admin().get(regionLeaseKey(bridgeRow))),
         Map.copyOf(metadata),
         redis.admin().pexpiretime(ascii(metaKey)),
         Map.copyOf(sessionBinding),
         redis.admin().pexpiretime(sessionBindingKey));
+  }
+
+  private static byte[] regionLeaseKey(Record bridgeRow) {
+    return ascii(
+        CanonicalGameplayRegionRedisKeys.lease(
+            bridgeRow.get("tenant_id", UUID.class),
+            bridgeRow.get("game_instance_id", UUID.class),
+            bridgeRow.get("region_id", UUID.class)));
   }
 
   private static Set<String> snapshotAccountMembers(RegionRedis redis, UUID accountId) {
@@ -2139,7 +2145,11 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
 
   // Absolute lease expiry detects a renewal without failing on elapsed time.
   private record RegionRedisState(
-      String leaseType, String leaseValue, long leaseExpiresAt, Map<String, String> metadata) {}
+      String leaseType,
+      String leaseValue,
+      long leaseExpiresAt,
+      Map<String, String> metadata,
+      long metadataExpiresAt) {}
 
   private record RegionBridgeRedisState(
       String leaseValue,
