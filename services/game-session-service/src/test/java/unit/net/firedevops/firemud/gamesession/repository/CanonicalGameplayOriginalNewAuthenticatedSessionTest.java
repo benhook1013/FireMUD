@@ -135,6 +135,9 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
       try (var finalized = template.requireFinalizedReadback(finalBytes)) {
         assertThat(finalized.originalCandidate().bindingDecisionId())
             .isEqualTo(BINDING_DECISION_ID);
+        // The exact candidate (account, character, session), not only its decision ID.
+        assertThat(finalized.originalCandidate().canonicalBytes())
+            .containsExactly(fixture.candidate.canonicalBytes());
         assertThat(finalized.admissionAtMillis()).isEqualTo(admissionAt);
         assertThat(finalized.continuityBindingExpiresAtMillis())
             .isEqualTo(admissionAt + SESSION_DURATION_MILLIS);

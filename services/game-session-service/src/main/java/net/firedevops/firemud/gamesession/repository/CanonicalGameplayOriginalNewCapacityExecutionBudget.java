@@ -515,13 +515,19 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         releaseIfFinished();
       }
     });
-    // Report a close still pending at the operation deadline even when no caller awaits it.
+    // Report a close still pending at the effective operation cutoff (monotonic or wall-clock,
+    // whichever ends first) even when no caller awaits it.
+    long effectiveRemainingNanos;
+    try {
+      effectiveRemainingNanos = remainingNanos();
+    } catch (RuntimeException expired) {
+      effectiveRemainingNanos = 0L;
+    }
     CompletableFuture.runAsync(
         () -> {
           if (!closeAttempt.isDone()) recordRedisCloseRetained("timeout");
         },
-        CompletableFuture.delayedExecutor(
-            Math.max(0L, deadline.timeRemaining(TimeUnit.NANOSECONDS)), TimeUnit.NANOSECONDS));
+        CompletableFuture.delayedExecutor(effectiveRemainingNanos, TimeUnit.NANOSECONDS));
   }
 
   private void recordRedisCloseRetained(String category) {

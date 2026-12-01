@@ -510,13 +510,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         handshake.complete(connection);
         verify(connection, timeout(1000)).closeAsync();
         assertPermitRemainsHeld(permits, maximum);
-        verify(connection, never()).async();
       } finally {
         handshake.completeExceptionally(new IllegalStateException("test cleanup"));
         close.complete(null);
       }
       assertThat(permits.tryAcquire(maximum, 2, TimeUnit.SECONDS)).isTrue();
       permits.release(maximum);
+      // Checked after disposal and permit return, covering the late connection's whole lifetime.
+      verify(connection, never()).async();
     }
   }
 

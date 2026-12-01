@@ -314,11 +314,14 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       String loadedSha = await(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
       // Keep one translated cutoff across the probe, source rechecks, SQL claim and dispatch.
-      // Locally, that cutoff is no later than the TIME send instant plus the remaining budget
-      // sampled after the reply, so a slow TIME reply only shortens the local claim window.
+      // The local claim gate comes from the same whole-millisecond remainder sent to Redis,
+      // less 1 ms for the discarded TIME fraction, measured from the TIME send instant. So it
+      // is never later than the Redis cutoff, and a later clock step cannot extend it.
       long timeSentNanos = System.nanoTime();
-      arguments[arguments.length - 1] = redisDeadlineArgument(commands, budget);
-      long redisCutoffNanos = timeSentNanos + budget.remainingNanos();
+      long[] cutoff = redisCutoff(commands, budget);
+      arguments[arguments.length - 1] = ascii(Long.toString(cutoff[0]));
+      long redisCutoffNanos =
+          timeSentNanos + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, cutoff[1] - 1L));
       byte[][] probe = arguments.clone();
       probe[1] = ascii("PROBE");
       Long result =
@@ -1031,11 +1034,18 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   private static byte[] redisDeadlineArgument(
       RedisAsyncCommands<byte[], byte[]> commands,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return ascii(Long.toString(redisCutoff(commands, budget)[0]));
+  }
+
+  /** Returns {Redis cutoff millis, the one remaining-budget millis sample it was built from}. */
+  private static long[] redisCutoff(
+      RedisAsyncCommands<byte[], byte[]> commands,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     // Read the remaining budget after TIME returns so sampling latency cannot extend it.
     long redisNowMillis = redisTimeMillis(await(commands::time, budget));
     long remainingMillis = TimeUnit.NANOSECONDS.toMillis(budget.remainingNanos());
     if (remainingMillis <= 0) throw unavailable();
-    return ascii(Long.toString(Math.addExact(redisNowMillis, remainingMillis)));
+    return new long[] {Math.addExact(redisNowMillis, remainingMillis), remainingMillis};
   }
 
   private static long redisTimeMillis(List<byte[]> reply) {
