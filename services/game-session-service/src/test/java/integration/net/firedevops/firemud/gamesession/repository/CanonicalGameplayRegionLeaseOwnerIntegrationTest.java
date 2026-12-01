@@ -1069,12 +1069,34 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var deadline = initializationNow.toEpochMilli() + 10_000L;
       byte[] originalMetadata = redis.admin().dump(metaKey);
       assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
-      assertThatThrownBy(() ->
-              initializeTimelineWithoutCreationPermission(
-                  redisOwner.forHandoffDeadline(initializationClock, deadline),
-                  preparation,
-                  "replacement"))
-          .isInstanceOf(IllegalStateException.class);
+      // Use the claimed INITIALIZING row: a PREPARED object would be refused before INITIALIZE.
+      var initializing = repository.findTimelinePreparation(source).orElseThrow();
+      assertThat(initializing.phase())
+          .isEqualTo(
+              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INITIALIZING);
+      var evalshaResults = new java.util.concurrent.CopyOnWriteArrayList<Object>();
+      var evalshaObserver =
+          new CommandListener() {
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.EVALSHA) {
+                evalshaResults.add(event.getCommand().getOutput().get());
+              }
+            }
+          };
+      redis.ownerClient().addListener(evalshaObserver);
+      try {
+        assertThatThrownBy(() ->
+                initializeTimelineWithoutCreationPermission(
+                    redisOwner.forHandoffDeadline(initializationClock, deadline),
+                    initializing,
+                    "replacement"))
+            .isInstanceOf(IllegalStateException.class);
+      } finally {
+        redis.ownerClient().removeListener(evalshaObserver);
+      }
+      // PROBE, then the INITIALIZE itself, which refuses (0) without the original grant.
+      assertThat(evalshaResults).containsExactly(0L, 0L);
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
       assertThat(redis.admin().dump(metaKey)).containsExactly(originalMetadata);
       assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
