@@ -158,10 +158,6 @@ BEGIN
         AND t.game_instance_id=OLD.game_instance_id AND t.region_id=OLD.region_id AND t.state='FROZEN') THEN
         RAISE EXCEPTION 'Region transfer must complete with owner installation' USING ERRCODE='23514';
     END IF;
-    -- An ordinary replacement cannot strand a charge only its selected owner can settle.
-    IF gs_region_has_unsettled_capacity_charge(OLD.tenant_id,OLD.game_instance_id,OLD.region_id) THEN
-        RAISE EXCEPTION 'Unsettled capacity charge blocks region owner replacement' USING ERRCODE='23514';
-    END IF;
     IF EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
         JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=e.transition_id
         WHERE b.tenant_id=OLD.tenant_id AND b.game_instance_id=OLD.game_instance_id AND b.region_id=OLD.region_id

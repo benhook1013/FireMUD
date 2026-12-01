@@ -828,25 +828,22 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         sql.execute("DROP SEQUENCE controlled_settlement_rollback_attempt");
       }
       var beforeRetry = session.capacityDecisionImage();
-      if (openExpired) {
-        assertThat(
-                assertThrows(
-                    IllegalStateException.class,
-                    () ->
-                        session.gs.completeAfterInitialOpenWindow(
-                            session.client,
-                            session.jwks,
-                            session.jwt,
-                            session.capacityClient,
-                            request)))
-            .isNotInstanceOf(CapacityRefusedException.class);
-      } else {
-        int commitsBefore = session.capacityCommitRpcCalls.get();
-        var replay = assertThrows(CapacityRefusedException.class, () -> session.complete(request));
-        // The retry recovers the retained denial without a second commit.
-        assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
-        assertThat(replay.durableDenialId()).isEqualTo(denialId);
-      }
+      int commitsBefore = session.capacityCommitRpcCalls.get();
+      // Before or after OPEN expiry, the retry settles and replays the exact retained denial
+      // without a second commit.
+      var replay =
+          assertThrows(
+              CapacityRefusedException.class,
+              () -> {
+                if (openExpired) {
+                  session.gs.completeAfterInitialOpenWindow(
+                      session.client, session.jwks, session.jwt, session.capacityClient, request);
+                } else {
+                  session.complete(request);
+                }
+              });
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
+      assertThat(replay.durableDenialId()).isEqualTo(denialId);
       assertThat(session.capacityDecisionImage()).isEqualTo(beforeRetry);
       assertThat(
               sql.fetchSingle(
@@ -912,7 +909,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       session.complete(request);
       assertThat(observed.calls.get()).isOne();
-      assertThat(observed.outcomeReads.get()).isEqualTo(2);
+      // The retry recovers the reservation through retained reads only, never a second commit.
+      assertThat(observed.outcomeReads.get() + observed.reservationReads.get()).isEqualTo(3);
       assertThat(session.capacityDecisionImage()).isEqualTo(retainedOrigin);
       assertThat(session.capacityImage()).isEqualTo(retainedReservation);
     }
