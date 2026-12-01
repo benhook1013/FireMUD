@@ -81,7 +81,7 @@ def violations(name, workflow):
         # (dot or index form) counts, except the job's own GITHUB_TOKEN.
         # Any secrets reference inside an expression (dot, index or whole context)
         # counts, except the job's own GITHUB_TOKEN.
-        text = re.sub(r"secrets\.GITHUB_TOKEN\b", "", str(job) + str(workflow.get("env", "")))
+        text = re.sub(r"secrets(\.GITHUB_TOKEN\b|\[\s*'GITHUB_TOKEN'\s*\])", "", str(job) + str(workflow.get("env", "")))
         secrets = any(re.search(r"\bsecrets\b", expression) for expression in re.findall(r"\$\{\{(.*?)\}\}", text, re.S))
         for step in job.get("steps") or []:
             if not str(step.get("uses", "")).startswith("actions/checkout@"):
@@ -207,6 +207,10 @@ assert violations("fixture.yml", {"on": {"workflow_run": {}}, "jobs": {"build": 
     "env": {"ALL": "${{ toJSON(secrets) }}"},
     "steps": [{"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}), \
     "passing the whole secrets context reaches candidate checkouts"
+assert not violations("fixture.yml", {"on": {"workflow_run": {}}, "jobs": {"build": {"permissions": {"contents": "read"},
+    "env": {"GH_TOKEN": "${{ secrets['GITHUB_TOKEN'] }}"},
+    "steps": [{"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}), \
+    "the job's own token is exempt in index form too"
 assert self_hosted("fixture.yml", {"jobs": {"build": {"runs-on": {"group": "private"}}}}), \
     "a runner group must fail"
 print("privileged workflow policy contract passed")

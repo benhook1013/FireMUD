@@ -399,9 +399,8 @@ PY
     echo "$workflow concurrency group must remain scoped to the PR number" >&2
     exit 1
   fi
-  if ! grep -Fq '  cancel-in-progress: true' "$path" &&
-    ! { [[ "$workflow" == runtime-images.yml ]] &&
-      grep -Fq "      cancel-in-progress: \${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}" "$path"; }; then
+  # runtime-images never cancels: superseded comparisons skip smoke instead.
+  if ! grep -Fq '  cancel-in-progress: true' "$path" && [[ "$workflow" != runtime-images.yml ]]; then
     echo "$workflow must cancel only within its metadata/required concurrency namespace" >&2
     exit 1
   fi

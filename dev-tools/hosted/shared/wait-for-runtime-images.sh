@@ -22,6 +22,11 @@ fi
 
 export GHCR_USERNAME="${GHCR_USERNAME:-${PREVIEW_GHCR_USERNAME:-}}"
 export GHCR_TOKEN="${GHCR_TOKEN:-${PREVIEW_GHCR_TOKEN:-}}"
+# Missing credentials cannot succeed on a retry.
+if [[ -z "$GHCR_USERNAME" || -z "$GHCR_TOKEN" ]]; then
+  echo "GHCR_USERNAME and GHCR_TOKEN (or PREVIEW_GHCR_*) are required" >&2
+  exit 1
+fi
 
 # shellcheck source=dev-tools/hosted/shared/protected-runtime-image-registry.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/protected-runtime-image-registry.sh"

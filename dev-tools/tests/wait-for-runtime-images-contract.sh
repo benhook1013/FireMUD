@@ -80,10 +80,17 @@ if ! FAKE_MANIFEST_STATUS=200 FAKE_LATE_SERVICE=world-management-service FAKE_LA
 fi
 [[ -e "$work/late" ]] || fail "the late image was never looked up"
 
+# Missing credentials fail at once instead of polling to the timeout.
+if PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD GHCR_USERNAME='' GHCR_TOKEN='' \
+  PREVIEW_GHCR_USERNAME='' PREVIEW_GHCR_TOKEN='' timeout 10 bash "$WAIT" "$merge" "$base" "$head" >"$work/out" 2>&1; then
+  fail "missing credentials must fail"
+fi
+grep -Fq "GHCR_USERNAME and GHCR_TOKEN" "$work/out" || fail "missing credential diagnostic"
+
 # Mutable aliases such as develop are refused before any registry request.
 : >"$work/curl-calls"
 if FAKE_MANIFEST_STATUS=200 CURL_LOG="$work/curl-calls" PATH="$work/bin:$PATH" GH_TOKEN=x \
-  GITHUB_REPOSITORY=benhook1013/FireMUD GHCR_USERNAME=u GHCR_TOKEN=t timeout 10 bash "$WAIT" develop >"$work/out" 2>&1; then
+  GITHUB_REPOSITORY=benhook1013/FireMUD GHCR_USERNAME=u GHCR_TOKEN=t timeout 10 bash "$WAIT" develop "$base" "$head" >"$work/out" 2>&1; then
   fail "a mutable tag must be refused"
 fi
 grep -Fq "arguments must be 40-character hexadecimal SHAs" "$work/out" || fail "missing argument diagnostic"

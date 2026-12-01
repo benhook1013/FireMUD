@@ -633,14 +633,13 @@ pull_request_selector = "format('pr-{0}-run-{1}', github.event.pull_request.numb
 if pull_request_selector not in concurrency_group:
     raise SystemExit("pull_request runtime concurrency must be per PR run")
 for job_name in ("pr-local-smoke", "pr-controller-smoke"):
-    job_concurrency = runtime_jobs[job_name]["concurrency"]
-    if "format('pr-{0}', github.event.pull_request.number)" not in job_concurrency["group"] or \
-            "format('run-{0}-attempt-{1}', github.run_id, github.run_attempt)" not in job_concurrency["group"] or \
-            job_concurrency["cancel-in-progress"] != "${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}":
-        raise SystemExit(f"{job_name} must cancel the PR's older build, never a typed refresh or the current head from a re-run")
-    # A delayed run of a superseded head never enters the per-PR group.
+    # GitHub orders group cancellation by arrival, so a delayed older run could
+    # cancel the current one: smoke jobs have no cancelling group, and a
+    # superseded comparison skips smoke instead.
+    if "concurrency" in runtime_jobs[job_name]:
+        raise SystemExit(f"{job_name} must not join a cancelling concurrency group")
     if "needs.image-meta.outputs.head_current == 'true'" not in runtime_jobs[job_name]["if"]:
-        raise SystemExit(f"{job_name} must skip a superseded PR head before joining the cancellation group")
+        raise SystemExit(f"{job_name} must skip a superseded PR comparison")
 dispatch_fields = ("pr_number", "base_sha", "head_sha", "merge_sha")
 for field in dispatch_fields:
     if f"github.event.client_payload.{field} != ''" not in concurrency_group:
