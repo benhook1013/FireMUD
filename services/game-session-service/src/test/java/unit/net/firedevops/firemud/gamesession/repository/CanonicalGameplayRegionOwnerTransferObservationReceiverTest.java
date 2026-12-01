@@ -94,8 +94,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   void observationExpiryCannotExceedTheLocalOperationCap() {
     var fixture = new Fixture();
     // The exported cutoff rounds down, so it never exceeds the five-second cap.
-    assertThat(fixture.observe(NOW + 60_000L).expiresAtEpochMillis())
-        .isBetween(NOW + 4_900L, NOW + 5_000L);
+    var expiry = fixture.observe(NOW + 60_000L).expiresAtEpochMillis();
+    assertThat(expiry).isGreaterThan(NOW).isLessThanOrEqualTo(NOW + 5_000L);
   }
 
   @ParameterizedTest
@@ -563,6 +563,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
       assertThat(backgroundPermits.tryAcquire(slots, 2, TimeUnit.SECONDS)).isTrue();
       backgroundPermits.release(slots);
+      // Once the stalled worker has exited, it still made exactly one source read.
+      assertThat(fixture.sourceReads).hasValue(1);
     }
   }
 

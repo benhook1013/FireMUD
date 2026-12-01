@@ -877,6 +877,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
 
         close.complete(null);
         assertThat(initialization.get(2, TimeUnit.SECONDS)).isNotNull();
+        // Exactly PROBE and INITIALIZE, counted once initialization has finished.
+        verify(commands, org.mockito.Mockito.times(2))
+            .evalsha(any(), eq(ScriptOutputType.INTEGER), any(byte[][].class), any(byte[][].class));
         releaseOtherBackground.countDown();
         assertThat(otherBackground.get(2, TimeUnit.SECONDS)).isTrue();
         assertThat(operations.tryAcquire(operationMaximum, 2, TimeUnit.SECONDS)).isTrue();
@@ -1115,6 +1118,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               .as("bounded acquisition caller termination")
               .isTrue();
           verify(provider, timeout(2000)).release(connection);
+          // The budget worker is separate from the caller; drain it before the final check.
+          awaitResourceAndCancellationWorkerCleanup();
           verifyNoInteractions(connection);
         }) {
       var read =
@@ -1198,6 +1203,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               .as("bounded acquisition caller termination")
               .isTrue();
           verify(provider, timeout(2000)).release(connection);
+          // The budget worker is separate from the caller; drain it before the final check.
+          awaitResourceAndCancellationWorkerCleanup();
           verifyNoInteractions(connection);
         }) {
       var read =

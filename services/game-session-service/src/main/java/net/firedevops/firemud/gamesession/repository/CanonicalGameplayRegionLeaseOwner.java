@@ -168,6 +168,8 @@ final class CanonicalGameplayRegionLeaseOwner {
     Objects.requireNonNull(transitionId, "transitionId");
     Objects.requireNonNull(worldRequest, "worldRequest");
     // Freeze the existing five-second transfer budget once, not once per inventory read.
+    // Anchor the monotonic World deadline with the entry wall-clock sample.
+    Deadline enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
     long startedAt = clock.millis();
     long requestedDeadline = absoluteDeadlineMillis;
     if (transferOwner != null || deadlineBoundInstallation) {
@@ -183,7 +185,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         transferOwner == null && !deadlineBoundInstallation
             ? requestedDeadline
             : Math.min(requestedDeadline, Math.addExact(startedAt, 5_000L));
-    Deadline scopedWorldDeadline = worldDeadline(startedAt, handoffDeadline);
+    Deadline scopedWorldDeadline = worldDeadline(enteredAt, startedAt, handoffDeadline);
     Deadline worldDeadline =
         admittedDeadline == null
             ? scopedWorldDeadline
@@ -659,10 +661,12 @@ final class CanonicalGameplayRegionLeaseOwner {
     requireNoAmbientTransaction();
     var pending = Objects.requireNonNull(interrupted, "interrupted").pending;
     if (pending == null || pending.owner() != this) throw unavailable();
+    // Anchor the monotonic World deadline with the entry wall-clock sample.
+    Deadline enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
     long startedAt = clock.millis();
     long deadline = Math.min(absoluteDeadlineMillis, Math.addExact(startedAt, 5_000L));
     if (startedAt >= deadline) throw unavailable();
-    Deadline worldDeadline = worldDeadline(startedAt, deadline);
+    Deadline worldDeadline = worldDeadline(enteredAt, startedAt, deadline);
     CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner =
         redisOwner.forHandoffDeadline(clock, deadline);
     handoffRedisOwner.requireGrantScope(
@@ -1380,9 +1384,11 @@ final class CanonicalGameplayRegionLeaseOwner {
     return resolveExactBridgeSource(request, evidence.candidate().identity(), null);
   }
 
-  private static Deadline worldDeadline(long startedAt, long absoluteDeadlineMillis) {
+  private static Deadline worldDeadline(
+      Deadline enteredAt, long startedAt, long absoluteDeadlineMillis) {
     if (absoluteDeadlineMillis == Long.MAX_VALUE) return null;
-    return Deadline.after(
+    // Offset the entry anchor, so a pause after sampling cannot extend the World deadline.
+    return enteredAt.offset(
         absoluteDeadlineMillis <= startedAt ? 0 : absoluteDeadlineMillis - startedAt,
         TimeUnit.MILLISECONDS);
   }

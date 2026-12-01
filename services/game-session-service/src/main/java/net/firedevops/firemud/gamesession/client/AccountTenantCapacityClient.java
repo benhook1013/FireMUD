@@ -97,6 +97,11 @@ public final class AccountTenantCapacityClient
         request,
         absoluteDeadlineMillis,
         (stub, wire) -> {
+          // Never commit a send claim the call could no longer use; only the claim's own commit
+          // latency can separate it from the Account call.
+          if (stub.getCallOptions().getDeadline().isExpired()) {
+            throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+          }
           SendDisposition disposition = authorize.get();
           if (stub.getCallOptions().getDeadline().isExpired()) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();

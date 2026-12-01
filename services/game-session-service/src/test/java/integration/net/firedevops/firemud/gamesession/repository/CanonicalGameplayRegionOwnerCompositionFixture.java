@@ -1322,6 +1322,14 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             snapshotRegionOwnerSqlState(
                 dsl, identity.tenantId(), identity.gameInstanceId(), identity.regionId());
         var redisBeforeTakeover = snapshotRegionRedisState(redis, redisKey, initialMetaKey);
+        // Includes the second transition and its issuer reservation.
+        var bridgeSqlBeforeTakeover =
+            snapshotBridgeSqlState(
+                dsl,
+                identity.tenantId(),
+                identity.gameInstanceId(),
+                identity.regionId(),
+                secondTransitionId);
         byte[] firstBindingBeforeTakeover = redis.admin().dump(firstBindingKey);
         long firstBindingExpiryBeforeTakeover = redis.admin().pexpiretime(firstBindingKey);
         if (firstBindingBeforeTakeover == null) {
@@ -1336,6 +1344,13 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
               || !Arrays.equals(firstBindingBeforeTakeover, redis.admin().dump(firstBindingKey))
               || firstBindingExpiryBeforeTakeover != redis.admin().pexpiretime(firstBindingKey)
               || !beforeFenceSequence.equals(regionFenceSequence(dsl))
+              || !bridgeSqlBeforeTakeover.equals(
+                  snapshotBridgeSqlState(
+                      dsl,
+                      identity.tenantId(),
+                      identity.gameInstanceId(),
+                      identity.regionId(),
+                      secondTransitionId))
               || !beforeTakeover.equals(
                   snapshotRegionOwnerSqlState(
                       dsl, identity.tenantId(), identity.gameInstanceId(), identity.regionId()))) {

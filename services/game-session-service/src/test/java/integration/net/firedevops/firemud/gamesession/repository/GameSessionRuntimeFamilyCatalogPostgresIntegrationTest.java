@@ -177,11 +177,6 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   && fact.identity()
                       .equals(
                           "game_session_original_new_capacity_execution.gs_capacity_execution_initial_dispatch"))
-          .anyMatch(fact ->
-              fact.kind() == FactKind.TRIGGER
-                  && fact.identity()
-                      .equals(
-                          "game_session_region_owner_transfer.gs_region_transfer_exact_successor"))
           .anyMatch(fact -> fact.kind() == FactKind.SEQUENCE);
       assertThat(
               catalog.schemaFacts().stream()

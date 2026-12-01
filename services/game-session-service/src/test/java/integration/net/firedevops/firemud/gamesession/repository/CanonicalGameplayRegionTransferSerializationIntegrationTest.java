@@ -1623,7 +1623,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                 assertThat(failure.getServerErrorMessage()).isNotNull();
                 assertThat(failure.getServerErrorMessage().getMessage())
                     .isIn(
-                        "Region transfer completion requires its exact installed successor",
+                        "Region transfer completion lacks its exact installed successor",
                         "Region transfer completion lacks its exact installed successor");
               });
       assertThat(proof.transferImage(transfer)).isEqualTo(frozen);

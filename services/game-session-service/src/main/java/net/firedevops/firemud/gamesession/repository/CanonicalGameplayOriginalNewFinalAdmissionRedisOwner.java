@@ -571,13 +571,20 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       // Translate the local mutation budget into Redis's clock on this exact connection before any
       // SQL claim is consumed. The Redis sample precedes the local reading, so the cutoff is
       // conservative whichever way the two clocks differ.
+      long localBeforeSample = clock.millis();
       long redisNow = redisTimeMillis(awaitCommand(commands::time));
       long localAfterSample = clock.millis();
       long mutationDeadline = Math.min(deadline, operationDeadlineMillis);
       boolean mayMutate = "PREPARE".equals(action) || "APPLY_ONCE".equals(action);
       if (mayMutate) mutationDeadline = Math.min(mutationDeadline, dispatch.observationExpiry());
+      // The monotonic budget also caps the cutoff, so a wall-clock step cannot extend it.
+      long remaining = mutationDeadline - localAfterSample;
+      if (remainingCommandMillis != null)
+        remaining = Math.min(remaining, remainingCommandMillis.getAsLong());
       // Refuse before consuming a single-use SQL claim that Redis could no longer honour.
-      if (mayMutate && mutationDeadline <= localAfterSample) throw unavailable();
+      if (mayMutate && remaining <= 0) throw unavailable();
+      // Earliest local instant at which the Redis cutoff can pass: the SQL claim must precede it.
+      long claimCutoff = remaining <= 0 ? localBeforeSample : localBeforeSample + remaining;
       String actualAction = action;
       UUID nonce;
       if ("PREPARE".equals(action)) {
@@ -591,10 +598,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         }
       } else {
         nonce = dispatch.sealedNonce();
-        if ("APPLY_ONCE".equals(action)) actualAction = dispatch.claimApply() ? "APPLY" : "OBSERVE";
+        if ("APPLY_ONCE".equals(action))
+          actualAction = dispatch.claimApply(claimCutoff) ? "APPLY" : "OBSERVE";
       }
       final String submittedAction = actualAction;
-      long remaining = mutationDeadline - localAfterSample;
       final long submittedDeadline = remaining <= 0 ? redisNow : Math.addExact(redisNow, remaining);
       Object result =
           awaitCommand(() ->

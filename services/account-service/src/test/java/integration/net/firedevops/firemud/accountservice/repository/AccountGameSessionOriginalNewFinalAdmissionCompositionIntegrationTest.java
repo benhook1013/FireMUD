@@ -829,6 +829,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       }
       var beforeRetry = session.capacityDecisionImage();
       int commitsBefore = session.capacityCommitRpcCalls.get();
+      int outcomeReadsBefore = session.capacityOutcomeRpcCalls.get();
+      int reservationReadsBefore = session.capacityReservationRpcCalls.get();
       // Before or after OPEN expiry, the retry settles and replays the exact retained denial
       // without a second commit.
       var replay =
@@ -844,6 +846,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               });
       assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
       assertThat(replay.durableDenialId()).isEqualTo(denialId);
+      // Expired OPEN reads only the exact outcome; current OPEN tries the reservation first.
+      assertThat(session.capacityOutcomeRpcCalls).hasValue(outcomeReadsBefore + 1);
+      assertThat(session.capacityReservationRpcCalls)
+          .hasValue(reservationReadsBefore + (openExpired ? 0 : 1));
       assertThat(session.capacityDecisionImage()).isEqualTo(beforeRetry);
       assertThat(
               sql.fetchSingle(
@@ -1833,12 +1839,17 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private final GrpcChannelFactory delegateFactory;
     private final AtomicInteger commitCalls;
     private final AtomicInteger outcomeCalls;
+    private final AtomicInteger reservationCalls;
 
     CapacityCommitCountingChannelFactory(
-        GrpcChannelFactory delegateFactory, AtomicInteger commitCalls, AtomicInteger outcomeCalls) {
+        GrpcChannelFactory delegateFactory,
+        AtomicInteger commitCalls,
+        AtomicInteger outcomeCalls,
+        AtomicInteger reservationCalls) {
       this.delegateFactory = Objects.requireNonNull(delegateFactory);
       this.commitCalls = Objects.requireNonNull(commitCalls);
       this.outcomeCalls = Objects.requireNonNull(outcomeCalls);
+      this.reservationCalls = Objects.requireNonNull(reservationCalls);
     }
 
     @Override
@@ -1864,6 +1875,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   .getFullMethodName()
                   .equals(method.getFullMethodName())) {
                 outcomeCalls.incrementAndGet();
+              }
+              if (net.firedevops.firemud.account.v1.AccountServiceGrpc
+                  .getReadTenantCapacityAdmissionReservationMethod()
+                  .getFullMethodName()
+                  .equals(method.getFullMethodName())) {
+                reservationCalls.incrementAndGet();
               }
               return next.newCall(method, options);
             }
@@ -1943,6 +1960,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private AccountTenantCapacityClient capacityClient;
     private final AtomicInteger capacityCommitRpcCalls = new AtomicInteger();
     private final AtomicInteger capacityOutcomeRpcCalls = new AtomicInteger();
+    private final AtomicInteger capacityReservationRpcCalls = new AtomicInteger();
     private net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner capacityOwner;
     private net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
         capacityRequest;
@@ -2111,7 +2129,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               capacityEndpoints,
               pki.clientProperties(pkiDirectory, pki.identity("gs-client")),
               new CapacityCommitCountingChannelFactory(
-                  channels, capacityCommitRpcCalls, capacityOutcomeRpcCalls),
+                  channels,
+                  capacityCommitRpcCalls,
+                  capacityOutcomeRpcCalls,
+                  capacityReservationRpcCalls),
               "test",
               CLOCK);
       capacityClient.init();

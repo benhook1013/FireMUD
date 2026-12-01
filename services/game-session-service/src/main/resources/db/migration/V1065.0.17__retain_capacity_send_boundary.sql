@@ -220,16 +220,18 @@ BEGIN
 END;
 $$;
 -- A charge with neither an execution nor an Account denial stays with its selected owner, except
--- one released unsent at or after its expiry, which can never be sent.
+-- one never sent whose send window has closed: released at or after expiry, or still unsent once
+-- expiry passed. A frozen or replaced owner cannot start that send afterwards.
 CREATE FUNCTION gs_region_has_unsettled_capacity_charge(p_tenant UUID, p_game UUID, p_region UUID)
-RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$
     SELECT EXISTS (
         SELECT 1 FROM game_session_capacity_evidence_charge c
         JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
         WHERE b.tenant_id=p_tenant AND b.game_instance_id=p_game AND b.region_id=p_region
           AND c.account_denial_id IS NULL
-          AND NOT (c.account_send_state IS NOT DISTINCT FROM 'RELEASED_UNSENT'
-              AND c.account_unsent_released_at >= c.account_send_evidence_expires_at)
+          AND NOT (c.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
+              AND (c.account_send_evidence_expires_at <= clock_timestamp()
+                  OR c.account_unsent_released_at >= c.account_send_evidence_expires_at))
           AND NOT EXISTS (
             SELECT 1 FROM game_session_original_new_capacity_execution e
             WHERE e.admission_attempt_id=c.admission_attempt_id));

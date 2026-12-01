@@ -566,7 +566,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     dispatch.sealedNonce = receipt.nonce();
   }
 
-  private boolean claimApply(FenceDispatch dispatch) {
+  private boolean claimApply(FenceDispatch dispatch, long claimCutoff) {
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
@@ -575,7 +575,9 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           if (!dispatch.sealedNonce().equals(row.get("fence_prepare_seal", UUID.class)))
             throw unavailable();
           if (Boolean.TRUE.equals(row.get("fence_apply_issued", Boolean.class))) return false;
-          if (clock.millis() >= dispatch.observationExpiry()) throw unavailable();
+          // Recheck after the locks: a claim that Redis could no longer honour stays unissued.
+          if (clock.millis() >= Math.min(dispatch.observationExpiry(), claimCutoff))
+            throw unavailable();
           if (tx.execute(
                   "UPDATE "
                       + ITEM
@@ -1429,11 +1431,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       repository.sealDispatch(this, proof);
     }
 
-    synchronized boolean claimApply() {
+    synchronized boolean claimApply(long claimCutoff) {
       if (repository == null || !sealed()) throw unavailable();
       if (submitted) return false;
       submitted = true;
-      return repository.claimApply(this);
+      return repository.claimApply(this, claimCutoff);
     }
 
     synchronized UUID takeSubmission(Item expected) {

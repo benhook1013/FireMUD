@@ -27,27 +27,6 @@ BEGIN
 END;
 $$;
 
--- The owner writes completion first. Validate its exact installation at transaction end.
-CREATE FUNCTION require_gs_region_transfer_successor() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM game_session_region_runtime_status r
-        WHERE r.tenant_id=NEW.tenant_id AND r.game_instance_id=NEW.game_instance_id AND r.region_id=NEW.region_id
-          AND r.region_epoch=NEW.region_epoch AND r.owner_service='game-session-service'
-          AND r.owner_instance_id=NEW.new_owner_id AND r.executor_fence=NEW.new_owner_fence
-          AND r.lease_token_correlation=NEW.new_lease_correlation
-    ) THEN
-        RAISE EXCEPTION 'Region transfer completion requires its exact installed successor' USING ERRCODE='23514';
-    END IF;
-    RETURN NULL;
-END;
-$$;
-CREATE CONSTRAINT TRIGGER gs_region_transfer_exact_successor
-    AFTER UPDATE ON game_session_region_owner_transfer
-    DEFERRABLE INITIALLY DEFERRED
-    FOR EACH ROW WHEN (OLD.state='FROZEN' AND NEW.state='COMPLETED')
-    EXECUTE FUNCTION require_gs_region_transfer_successor();
-
 -- Existing dispatch and receipt tuples keep their historical recovery rules.
 CREATE OR REPLACE FUNCTION preserve_gs_region_fence_dispatch() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE parent game_session_region_owner_transfer%ROWTYPE;

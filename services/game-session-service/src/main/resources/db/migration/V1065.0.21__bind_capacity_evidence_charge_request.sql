@@ -75,7 +75,10 @@ BEGIN
         ) THEN
             RAISE EXCEPTION 'Execution custody prevents capacity evidence charge changes' USING ERRCODE='23514';
         END IF;
-        NEW.account_unsent_released_at := clock_timestamp();
+        -- Expiry established this release, so record it no earlier than that expiry even if the
+        -- clock moved back during the budget wait; the release then stays terminal.
+        NEW.account_unsent_released_at :=
+            greatest(clock_timestamp(), OLD.account_send_evidence_expires_at);
         RETURN NEW;
     END IF;
     PERFORM require_gs_capacity_send_owner(OLD.tenant_id,OLD.admission_id,OLD.selected_owner_id,OLD.selected_owner_fence);

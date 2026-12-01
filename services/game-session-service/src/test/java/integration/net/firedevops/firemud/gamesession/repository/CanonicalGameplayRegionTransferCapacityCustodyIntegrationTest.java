@@ -1476,7 +1476,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             wall.set(before.expiresAtEpochMillis());
             assertThat(wall.get()).isLessThan(deadline);
             if (prepareBeforeExpiry) {
-              assertThatThrownBy(dispatch::claimApply).isInstanceOf(IllegalStateException.class);
+              assertThatThrownBy(() -> dispatch.claimApply(Long.MAX_VALUE))
+                  .isInstanceOf(IllegalStateException.class);
             } else {
               assertThatThrownBy(dispatch::issuePreparation)
                   .isInstanceOf(IllegalStateException.class);
@@ -2045,7 +2046,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       lease)))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasStackTraceContaining(
-              "Region transfer completion requires its exact installed successor");
+              "Region transfer completion lacks its exact installed successor");
       assertThat(proof.transferImage(id)).isEqualTo(frozen);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
 
