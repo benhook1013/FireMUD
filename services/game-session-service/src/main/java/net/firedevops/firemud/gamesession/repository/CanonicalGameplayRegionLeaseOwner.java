@@ -329,10 +329,14 @@ final class CanonicalGameplayRegionLeaseOwner {
       try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization session =
           handoffRedisOwner.prepareTimelineInitialization(preparation, leaseTtl, runtimeIdentity)) {
         var initializationPreparation = preparation;
-        // The claim is single-use: any failure after it leaves INITIALIZING held.
-        Optional<CanonicalGameplayRegionRuntimeStatusRepository.InitialInitializationPermit>
-            permit =
-                session.runWithinRetainedPermit(budget -> {
+        // A transfer reuses the prepared session's permit for its pre-claim reads and claim;
+        // ordinary installation already runs inside its own admitted budget.
+        java.util.function.Function<
+                CanonicalGameplayOriginalNewCapacityExecutionBudget,
+                Optional<
+                    CanonicalGameplayRegionRuntimeStatusRepository.InitialInitializationPermit>>
+            claim =
+                budget -> {
                   CanonicalGameplayBindingProvisionalCasEvidence beforeClaimEvidence =
                       readInstallationInventory(
                           bindingInventory,
@@ -368,7 +372,10 @@ final class CanonicalGameplayRegionLeaseOwner {
                               clock.instant(),
                               bindingInventory,
                               beforeClaimEvidence));
-                });
+                };
+        // The claim is single-use: any failure after it leaves INITIALIZING held.
+        var permit =
+            transferOwner == null ? claim.apply(null) : session.runWithinRetainedPermit(claim);
         grant = session.initialize(permit.orElse(null));
       }
       handoffRedisOwner.verifyInitializedTimeline(grant, preparation);

@@ -1506,6 +1506,9 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
       var deadlineObservation = new PreparedTimelineDeadlineObservation(redis.ownerClient(), true);
       world.resetReads();
+      // The second source read occurs after Redis preflight, before the irreversible SQL claim.
+      world.setAfterRead(
+          2, () -> awaitRedisTimelineCutoff(redis.admin(), deadlineObservation.probeCutoff()));
       var owner =
           new CanonicalGameplayRegionLeaseOwner(
               inventory,

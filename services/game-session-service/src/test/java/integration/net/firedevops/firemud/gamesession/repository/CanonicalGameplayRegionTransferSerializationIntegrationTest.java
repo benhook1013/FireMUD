@@ -1719,7 +1719,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   void undispatchedChargeRefusesTheFreezeSoItsDenialStillSettlesBeforeHandoff() throws Exception {
     try (var proof = new TransferSqlProof()) {
       var original = proof.execution;
-      proof.precharge(original);
+      // This stack settles only an exact denial of a possible send.
+      proof.authorizeAccountSend(original);
       // The freeze is refused first, so the region never reaches the state where settlement
       // (which needs an unfrozen selected owner) and transfer completion block each other.
       assertThatThrownBy(() -> proof.insertRawFrozenTransfer(proof.sql))
@@ -1789,6 +1790,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               proof.sql.execute(receiptSql, readback, otherIncarnation, digest, digest, second))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      // This stack binds the parent incarnation before any item receipt is retained.
+      proof.sql.execute(
+          "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
+          digest,
+          second);
       assertThat(proof.sql.execute(receiptSql, readback, digest, digest, digest, second))
           .isEqualTo(1);
     }

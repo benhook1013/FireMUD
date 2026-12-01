@@ -89,7 +89,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     var runtimeIdentity =
         new RuntimeIdentity(
             "game-session-service",
-            "game-session/worker α",
+            "game-session.worker-a",
             "localhost",
             Instant.now(),
             "test",
