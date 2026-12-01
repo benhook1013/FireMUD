@@ -192,7 +192,8 @@ public final class AccountTenantCapacityGrpcService
     }
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
-      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+      observer.onError(
+          Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(Status.Code.FAILED_PRECONDITION));
       return;
     }
     final Request request;
@@ -225,14 +226,15 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     try {
       observer.onNext(result);
-      observer.onCompleted();
     } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
     }
+    observer.onCompleted();
   }
 }

@@ -1293,6 +1293,13 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       if (!"none".equals(redis.admin().type(secondBindingKey))) {
         throw new IllegalStateException("Fixture requires an unbridged second Redis binding");
       }
+      byte[] firstBindingKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.sessionBinding(
+                  identity.tenantId(),
+                  identity.gameInstanceId(),
+                  identity.regionId(),
+                  firstProof.runtimeEntityId()));
       if (secondBinding.freshGrant()) {
         // The first private handle is deliberately not reused. Expire only this test-owned lease.
         if (!redis.admin().pexpire(redisKey, 0L)) {
@@ -1315,12 +1322,19 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             snapshotRegionOwnerSqlState(
                 dsl, identity.tenantId(), identity.gameInstanceId(), identity.regionId());
         var redisBeforeTakeover = snapshotRegionRedisState(redis, redisKey, initialMetaKey);
+        byte[] firstBindingBeforeTakeover = redis.admin().dump(firstBindingKey);
+        long firstBindingExpiryBeforeTakeover = redis.admin().pexpiretime(firstBindingKey);
+        if (firstBindingBeforeTakeover == null) {
+          throw new IllegalStateException("Fixture requires the first actor's Redis binding");
+        }
         try {
           compatibilityOwner.installForTransition(secondTransitionId, secondBinding.worldRequest());
           throw new AssertionError("Compatibility takeover unexpectedly succeeded");
         } catch (IllegalStateException expected) {
           if (!redisBeforeTakeover.equals(snapshotRegionRedisState(redis, redisKey, initialMetaKey))
               || !"none".equals(redis.admin().type(secondBindingKey))
+              || !Arrays.equals(firstBindingBeforeTakeover, redis.admin().dump(firstBindingKey))
+              || firstBindingExpiryBeforeTakeover != redis.admin().pexpiretime(firstBindingKey)
               || !beforeFenceSequence.equals(regionFenceSequence(dsl))
               || !beforeTakeover.equals(
                   snapshotRegionOwnerSqlState(
@@ -1350,13 +1364,6 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             () -> snapshotRegionRedisState(redis, redisKey, initialMetaKey);
         var sqlBefore = readSql.get();
         var timelineBefore = readTimeline.get();
-        byte[] firstBindingKey =
-            ascii(
-                CanonicalGameplayRegionRedisKeys.sessionBinding(
-                    identity.tenantId(),
-                    identity.gameInstanceId(),
-                    identity.regionId(),
-                    firstProof.runtimeEntityId()));
         byte[] firstBindingBefore = redis.admin().dump(firstBindingKey);
         long firstBindingExpiryBefore = redis.admin().pexpiretime(firstBindingKey);
         if (timelineBefore.metadataTtlMillis() != -1L

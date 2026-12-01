@@ -240,7 +240,13 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           proof.sql, original.transitionId());
       // Once ABORTED commits, the locked PROVISIONAL check refuses any new charge for it.
       var afterAbort = proof.newControlledExecution();
-      assertThatThrownBy(() -> proof.precharge(afterAbort)).isInstanceOf(RuntimeException.class);
+      // The locked PROVISIONAL check refuses before the budget's retained-origin rule is reached.
+      assertThatThrownBy(() -> proof.precharge(afterAbort))
+          .isInstanceOf(RuntimeException.class)
+          .satisfies(refusal ->
+              assertThat(refusal.getStackTrace())
+                  .noneMatch(frame ->
+                      frame.getClassName().endsWith("CanonicalGameplayCapacityEvidenceBudget")));
       assertThat(
               proof.sql.fetchCount(
                   org.jooq.impl.DSL.table("game_session_capacity_evidence_charge"),
@@ -1225,7 +1231,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   }
 
   @Test
-  void lateTransferVerificationWaitsForParentCompletionThenIsRefused() throws Exception {
+  void lateTransferVerificationWaitsOnAlreadyCompletedLockedParentThenIsRefused() throws Exception {
     try (var proof = new TransferSqlProof();
         ExecutorService executor = Executors.newSingleThreadExecutor()) {
       proof.seedUndeliveredDispatch(proof.execution);

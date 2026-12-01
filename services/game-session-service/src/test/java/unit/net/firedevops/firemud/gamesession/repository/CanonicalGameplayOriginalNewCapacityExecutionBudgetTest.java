@@ -1219,6 +1219,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       throw new AssertionError(failure);
     }
     var original = source(provider);
+    var installedProvider = original.configuration().connectionProvider();
     var sharedTransactions = mock(org.jooq.TransactionProvider.class);
     original.configuration().set(sharedTransactions);
     var inventory = new CanonicalGameplayBindingInventoryRepository(original);
@@ -1233,7 +1234,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             scoped -> {
               var sql = (DSLContext) ReflectionTestUtils.getField(scoped, "dsl");
               assertThat(sql).isNotNull();
-              assertThat(sql.configuration().connectionProvider()).isNotSameAs(provider);
+              assertThat(sql.configuration().connectionProvider())
+                  .isNotSameAs(provider)
+                  .isNotSameAs(installedProvider);
               assertThat(sql.configuration().transactionProvider()).isNotSameAs(sharedTransactions);
               return sql.transactionResult(
                   transaction -> DSL.using(transaction).connectionResult(owned -> Boolean.TRUE));

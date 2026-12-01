@@ -382,6 +382,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   void executionAndTerminalReadbackShareOnePrechargedRecord() throws Exception {
     repairAccountMember();
     bridge(false, 1, 1048576);
+    // Execution custody requires the exact send claim before the record-size checks.
+    authorizeKnownAccountSend(inventory.readOriginalNewFinalAdmissionSource(decision));
     DSLContext sql = fixture.dsl();
     UUID attempt = controlledCapacity.request().admissionAttemptId();
     byte[] canonical = controlledCapacity.canonicalBytes();

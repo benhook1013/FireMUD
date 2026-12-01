@@ -298,6 +298,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
     final java.util.concurrent.CountDownLatch withheldReadEntered =
         new java.util.concurrent.CountDownLatch(1);
     volatile WorldRead withholdWorldRead = WorldRead.NONE;
+
+    /** Remaining server-side deadline the withheld World read received, in milliseconds. */
+    final java.util.concurrent.atomic.AtomicLong withheldReadDeadlineMillis =
+        new java.util.concurrent.atomic.AtomicLong(-1);
+
     final CanonicalInitialPlayerLocationRequest request;
     private final Map<String, Placement> placements = new ConcurrentHashMap<>();
     private final AtomicLong nextAdditionalRuntimeEntityId = new AtomicLong(7302L);
@@ -501,6 +506,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 return;
               }
               if (withholdWorldRead == WorldRead.PLACEMENT) {
+                var received = io.grpc.Context.current().getDeadline();
+                withheldReadDeadlineMillis.set(
+                    received == null
+                        ? Long.MAX_VALUE
+                        : received.timeRemaining(java.util.concurrent.TimeUnit.MILLISECONDS));
                 withheldReadEntered.countDown();
                 return;
               }
@@ -542,6 +552,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 return;
               }
               if (withholdWorldRead == WorldRead.LIFECYCLE) {
+                var received = io.grpc.Context.current().getDeadline();
+                withheldReadDeadlineMillis.set(
+                    received == null
+                        ? Long.MAX_VALUE
+                        : received.timeRemaining(java.util.concurrent.TimeUnit.MILLISECONDS));
                 withheldReadEntered.countDown();
                 return;
               }

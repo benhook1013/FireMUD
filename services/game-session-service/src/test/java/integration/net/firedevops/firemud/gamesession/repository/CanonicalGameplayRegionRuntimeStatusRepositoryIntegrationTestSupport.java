@@ -33,10 +33,8 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
-import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingRegionBridgeObligation;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
-import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteContext;
 import org.jooq.Record;
@@ -326,7 +324,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     final CanonicalGameplayRegionRuntimeStatusRepository.Source scope;
     final CanonicalGameplayRegionRuntimeStatus prior;
     final OriginalNewCapacityExecution execution;
-    private final boolean legacySendLedger;
     private final Map<
             UUID, CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource>
         independentAdmissions = new HashMap<>();
@@ -347,16 +344,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
           TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS,
           TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
-          null,
           useTypedCapacityLease);
-    }
-
-    TransferSqlProof(MigrationVersion migrationTarget) throws Exception {
-      this(
-          new DefaultExecuteListener(),
-          TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
-          TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
-          TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS);
     }
 
     TransferSqlProof(int maximumRecords, long maximumBindingBytes, int maximumRetainedRecords)
@@ -410,26 +398,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           maximumRetainedRecords,
           maximumTransfers,
           maximumItems,
-          null);
-    }
-
-    private TransferSqlProof(
-        DefaultExecuteListener listener,
-        int maximumRecords,
-        long maximumBindingBytes,
-        int maximumRetainedRecords,
-        int maximumTransfers,
-        int maximumItems,
-        MigrationVersion migrationTarget)
-        throws Exception {
-      this(
-          listener,
-          maximumRecords,
-          maximumBindingBytes,
-          maximumRetainedRecords,
-          maximumTransfers,
-          maximumItems,
-          migrationTarget,
           false);
     }
 
@@ -440,12 +408,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         int maximumRetainedRecords,
         int maximumTransfers,
         int maximumItems,
-        MigrationVersion migrationTarget,
         boolean useTypedCapacityLease)
         throws Exception {
-      legacySendLedger =
-          migrationTarget != null
-              && migrationTarget.compareTo(MigrationVersion.fromVersion("1065.0.17")) < 0;
       String password = UUID.randomUUID().toString();
       try (var administrator =
               RedisClient.create(
@@ -569,53 +533,21 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         CanonicalGameplayOriginalNewCandidateRedisOwnerFactory.create(
                 redis, scripts, inventory, tags)
             .installOnce(decision);
-        if (legacySendLedger) {
-          // The historical transfer ledger already retains the provisional bridge obligation.
-          // Seed its selected SQL owner without running the current Redis timeline protocol.
-          region = null;
-          var resolved = upstream.resolver.resolve(upstream.request);
-          var world = resolved.lifecycleAssignment();
-          var identity = decision.candidate();
-          scope =
-              new CanonicalGameplayRegionRuntimeStatusRepository.Source(
-                  identity.tenantId(),
-                  identity.gameInstanceId(),
-                  resolved.canonicalRegionInstanceId(),
-                  resolved.operationalRegionId(),
-                  world.lifecycleEpoch(),
-                  world.lifecycleRowVersion(),
-                  world.request(),
-                  world.captureId(),
-                  world.graphSha256(),
-                  world.preparationInputDigest());
-          prior =
-              new CanonicalGameplayRegionRuntimeStatusRepository(sql)
-                  .installOwner(
-                      scope,
-                      1L,
-                      null,
-                      "b".repeat(64),
-                      "game-session-service",
-                      "historical-transfer-fixture",
-                      clock.instant());
-          admission = controlledHistoricalCapacitySource(inventory, decision);
-        } else {
-          fixture.acknowledgeOriginalIssuer();
-          new CanonicalGameplayAccountMemberRepairOwner(sql, redis, scripts)
-              .repair(fixture.transitionId());
-          region =
-              CanonicalGameplayRegionOwnerCompositionFixture.installExistingOriginalCandidate(
-                  sql,
-                  redis,
-                  coordinationUri,
-                  fixture.transitionId(),
-                  upstream.request,
-                  upstream.resolver,
-                  upstream.entity);
-          admission = inventory.readOriginalNewFinalAdmissionSource(decision);
-          scope = region.installation().source;
-          prior = new CanonicalGameplayRegionRuntimeStatusRepository(sql).find(scope).orElseThrow();
-        }
+        fixture.acknowledgeOriginalIssuer();
+        new CanonicalGameplayAccountMemberRepairOwner(sql, redis, scripts)
+            .repair(fixture.transitionId());
+        region =
+            CanonicalGameplayRegionOwnerCompositionFixture.installExistingOriginalCandidate(
+                sql,
+                redis,
+                coordinationUri,
+                fixture.transitionId(),
+                upstream.request,
+                upstream.resolver,
+                upstream.entity);
+        admission = inventory.readOriginalNewFinalAdmissionSource(decision);
+        scope = region.installation().source;
+        prior = new CanonicalGameplayRegionRuntimeStatusRepository(sql).find(scope).orElseThrow();
         var assignment = tags.assignmentForTransition(decision.bindingDecisionId());
         sql.execute(
             "INSERT INTO game_session_capacity_evidence_budget"
@@ -643,9 +575,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                       execution.selectedOwnerId(), execution.selectedOwnerFence()));
         }
         precharge(execution);
-        if (!legacySendLedger) {
-          recreateTransferOwners();
-        }
+        recreateTransferOwners();
       } catch (Exception | Error setupFailure) {
         // A failed constructor never reaches its owner's try-with-resources.
         // Rethrowing inside this scope preserves the setup failure and suppresses close failures.
@@ -689,11 +619,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       fixture.projectOtherControllerNew(seed);
       CanonicalGameplayOriginalNewCandidateRedisOwnerFactory.create(redis, scripts, inventory, tags)
           .installOnce(decision);
-      if (legacySendLedger) {
-        return withSelectedOwner(
-            CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(
-                controlledHistoricalCapacitySource(inventory, decision), clock));
-      }
       new CanonicalGameplayAccountMemberRepairOwner(sql, redis, scripts)
           .repair(request.transitionId());
       var issuerReadback = fixture.projectOtherControllerNew(seed);
@@ -713,34 +638,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       return withSelectedOwner(
           CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(
               prepared, clock));
-    }
-
-    private CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
-        controlledHistoricalCapacitySource(
-            CanonicalGameplayBindingInventoryRepository inventory,
-            CanonicalGameplayAdmissionDecision decision) {
-      var candidate =
-          CanonicalGameplayOriginalNewCandidate.fromOriginalSources(
-              inventory.readProvisionalCasEvidence(decision.bindingDecisionId()), decision);
-      String retainedDigest =
-          sql.fetchSingle(
-                  "SELECT original_new_candidate_digest FROM game_session_canonical_binding_transition"
-                      + " WHERE transition_id=?",
-                  decision.bindingDecisionId())
-              .get(0, String.class);
-      assertThat(retainedDigest)
-          .isEqualTo(CanonicalGameplayIssuerMemberV2Codec.sha256(candidate.canonicalBytes()));
-      // The request builder needs these fields only. No final-admission or Redis bridge ACK
-      // is written or passed to a production owner on the historical fixture path.
-      var input =
-          org.mockito.Mockito.mock(
-              CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource.class);
-      var bridge = org.mockito.Mockito.mock(CanonicalGameplayBindingRegionBridgeObligation.class);
-      org.mockito.Mockito.when(input.candidate()).thenReturn(candidate);
-      org.mockito.Mockito.when(input.candidateDigest()).thenReturn(retainedDigest);
-      org.mockito.Mockito.when(input.regionAcknowledgement()).thenReturn(bridge);
-      org.mockito.Mockito.when(bridge.executorFence()).thenReturn(prior.executorFence());
-      return input;
     }
 
     OriginalNewCapacityExecution newMismatchedRequestExecution() {
@@ -841,26 +738,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
               "SELECT 1 FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
               original.request().admissionAttemptId())
           != null) return;
-      if (legacySendLedger) {
-        // This historical schema predates the positive Account send witness.
-        var request = original.request();
-        var identity = request.identity();
-        sql.execute(
-            "INSERT INTO game_session_capacity_evidence_charge"
-                + " (admission_attempt_id,tenant_id,request_id,admission_id,capacity_rearm_fence,"
-                + " mutation_digest,candidate_digest,selected_owner_id,selected_owner_fence,"
-                + " reserved_binding_bytes) VALUES (?,?,?,?,?,?,?,?,?,1048576)",
-            request.admissionAttemptId(),
-            identity.tenantId(),
-            identity.requestId(),
-            identity.admissionId(),
-            request.capacityRearmFence(),
-            request.mutationDigest(),
-            original.candidateDigest(),
-            original.selectedOwnerId(),
-            original.selectedOwnerFence());
-        return;
-      }
       capacity(sql)
           .precharge(
               sourceFor(original),
@@ -903,13 +780,11 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     void insertExecution(
         OriginalNewCapacityExecution original, String status, byte[] terminalReadback) {
-      if (!legacySendLedger) {
-        var disposition = authorizeAccountSend(original);
-        if (disposition
-            == net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
-                .EXPIRED_UNSENT)
-          throw new IllegalStateException("Controlled known send expired before its send witness");
-      }
+      var disposition = authorizeAccountSend(original);
+      if (disposition
+          == net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
+              .EXPIRED_UNSENT)
+        throw new IllegalStateException("Controlled known send expired before its send witness");
       insertExecution(sql, original, status, terminalReadback);
     }
 
@@ -918,9 +793,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         OriginalNewCapacityExecution original,
         String status,
         byte[] terminalReadback) {
-      if (!legacySendLedger) {
-        requireExactSendWitness(context, original);
-      }
+      requireExactSendWitness(context, original);
       context.execute(
           "INSERT INTO game_session_original_new_capacity_execution"
               + " (tenant_id,request_id,admission_id,admission_attempt_id,transition_id,capacity_rearm_fence,"

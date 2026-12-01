@@ -219,6 +219,58 @@ BEGIN
     RAISE EXCEPTION 'Invalid capacity evidence send transition' USING ERRCODE='23514';
 END;
 $$;
+-- A charge with neither an execution nor an Account denial stays with its selected owner, except
+-- one released unsent at or after its expiry, which can never be sent.
+CREATE FUNCTION gs_region_has_unsettled_capacity_charge(p_tenant UUID, p_game UUID, p_region UUID)
+RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=p_tenant AND b.game_instance_id=p_game AND b.region_id=p_region
+          AND c.account_denial_id IS NULL
+          AND NOT (c.account_send_state IS NOT DISTINCT FROM 'RELEASED_UNSENT'
+              AND c.account_unsent_released_at >= c.account_send_evidence_expires_at)
+          AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id));
+$$;
+
+CREATE OR REPLACE FUNCTION require_gs_frozen_region_owner_transfer_insert() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE current_owner RECORD;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Region transfer freeze requires READ COMMITTED owner fencing' USING ERRCODE='23514';
+    END IF;
+    IF NEW.state IS DISTINCT FROM 'FROZEN'
+        OR NEW.incarnation_digest IS NOT NULL OR NEW.verification_round IS NOT NULL
+        OR NEW.verification_cursor IS DISTINCT FROM -1
+        OR NEW.verification_complete IS DISTINCT FROM false
+        OR NEW.new_owner_id IS NOT NULL OR NEW.new_owner_fence IS NOT NULL
+        OR NEW.new_lease_correlation IS NOT NULL THEN
+        RAISE EXCEPTION 'Region transfer must start as a clean frozen intent' USING ERRCODE='23514';
+    END IF;
+    SELECT r.region_epoch,r.owner_instance_id,r.executor_fence,r.lease_token_correlation,r.owner_service,r.paused
+      INTO current_owner
+      FROM game_session_region_runtime_status r
+     WHERE r.tenant_id=NEW.tenant_id AND r.game_instance_id=NEW.game_instance_id AND r.region_id=NEW.region_id
+       FOR UPDATE;
+    IF NOT FOUND OR current_owner.region_epoch IS DISTINCT FROM NEW.region_epoch
+        OR current_owner.owner_instance_id IS DISTINCT FROM NEW.old_owner_id
+        OR current_owner.executor_fence IS DISTINCT FROM NEW.old_owner_fence
+        OR current_owner.lease_token_correlation IS DISTINCT FROM NEW.old_lease_correlation
+        OR current_owner.owner_service IS DISTINCT FROM 'game-session-service'
+        OR current_owner.paused IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'Region transfer freeze requires the exact current owner' USING ERRCODE='23514';
+    END IF;
+    -- Settlement needs the selected owner unfrozen, so a charge that has neither a dispatch nor a
+    -- denial must settle or dispatch first. Precharge holds this region row lock, so none can
+    -- start until this freeze commits or rolls back.
+    IF gs_region_has_unsettled_capacity_charge(NEW.tenant_id,NEW.game_instance_id,NEW.region_id) THEN
+        RAISE EXCEPTION 'Undispatched capacity charge blocks region transfer freeze' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
 -- [jooq ignore stop]
 
 -- Runtime-family catalog registration
@@ -235,7 +287,6 @@ LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
         ('1062','V1062__private_preparation_source_protection.sql'),
         ('1063','V1063__original_new_tenant_capacity_execution.sql'),
         ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
-        ('1065.0.12','V1065.0.12__align_capacity_runtime_owner_identity.sql'),
         ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
         ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
         ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql'),

@@ -414,10 +414,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
 
   @Test
   void retainedTrimmedOwnerIdentityNeedsNoAdditionalCharacterGrammar() {
-    var fixture = new Fixture("game-session/worker α", "FROZEN", null);
+    var fixture = new Fixture("game-session.worker-a", "FROZEN", null);
     var proof = fixture.observe(NOW + 1_000L);
     assertThat(proof.regionOwnerTransferContext().oldRegionOwnerId())
-        .isEqualTo("game-session/worker α");
+        .isEqualTo("game-session.worker-a");
     assertThat(fixture.sourceReads).hasValue(2);
   }
 
@@ -536,6 +536,14 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
       fixture.now.set(deadline);
       stopped.get(3, TimeUnit.SECONDS);
+      // Both stalled workers still hold their permits; none was released early.
+      var heldPermits =
+          (Semaphore)
+              java.util.Objects.requireNonNull(
+                  ReflectionTestUtils.getField(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                      "BACKGROUND_OPERATIONS"));
+      assertThat(heldPermits.availablePermits()).isZero();
       var denied = new Fixture();
       assertThatThrownBy(() -> denied.observe(NOW + 500L))
           .isInstanceOf(

@@ -103,7 +103,11 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     var expiry = charge.get("account_send_evidence_expires_at", OffsetDateTime.class);
     var sqlNow = tx.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
     if (expiry == null) throw unavailable();
-    if (!expiry.isAfter(sqlNow)) {
+    var released = charge.get("account_unsent_released_at", OffsetDateTime.class);
+    // A release made at or after expiry stays final even if the database clock steps back.
+    boolean releasedAfterExpiry =
+        "RELEASED_UNSENT".equals(state) && released != null && !released.isBefore(expiry);
+    if (releasedAfterExpiry || !expiry.isAfter(sqlNow)) {
       // The tenant and region owner locks serialize this still-unsent proof against first send.
       if ("UNCLAIMED".equals(state)) {
         transitionSendState(tx, request.admissionAttemptId(), state, "RELEASED_UNSENT");
@@ -246,7 +250,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
         tx.fetchOne(
             "SELECT c.tenant_id,c.request_id,c.admission_id,c.capacity_rearm_fence,c.mutation_digest,"
                 + " c.candidate_digest,c.selected_owner_id,c.selected_owner_fence,t.tenant_gameplay_tag,"
-                + " c.account_denial_id,c.account_denial_kind,c.account_send_state,c.account_send_evidence_expires_at"
+                + " c.account_denial_id,c.account_denial_kind,c.account_send_state,c.account_send_evidence_expires_at,"
+                + " c.account_unsent_released_at"
                 + " FROM game_session_capacity_evidence_charge c"
                 + " JOIN game_session_canonical_tenant_gameplay_tag t USING (tenant_id)"
                 + " WHERE c.admission_attempt_id=?",

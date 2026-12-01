@@ -622,8 +622,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         workerStarted = true;
         T value = result.get(retainedBudget.remainingNanos(), TimeUnit.NANOSECONDS);
         // SQL cleanup already completed before result publication; only context detachment and
-        // retained-state notification remain. Initialization must not race that notification.
-        readyForInitialization.join();
+        // retained-state notification remain. Initialization must not race that notification,
+        // and the wait stays inside the retained deadline. A late claim stays INITIALIZING held.
+        readyForInitialization.get(retainedBudget.remainingNanos(), TimeUnit.NANOSECONDS);
+        retainedBudget.check();
         return value;
       } catch (InterruptedException interrupted) {
         if (worker != null) worker.interrupt();

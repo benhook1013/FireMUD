@@ -568,6 +568,16 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           "{" + assignment.tenantGameplayTag() + "}:" + execution.request().admissionAttemptId();
       if (connection.getOptions() == null || connection.getOptions().isAutoReconnect())
         throw unavailable();
+      // Translate the local mutation budget into Redis's clock on this exact connection before any
+      // SQL claim is consumed. The Redis sample precedes the local reading, so the cutoff is
+      // conservative whichever way the two clocks differ.
+      long redisNow = redisTimeMillis(awaitCommand(commands::time));
+      long localAfterSample = clock.millis();
+      long mutationDeadline = Math.min(deadline, operationDeadlineMillis);
+      boolean mayMutate = "PREPARE".equals(action) || "APPLY_ONCE".equals(action);
+      if (mayMutate) mutationDeadline = Math.min(mutationDeadline, dispatch.observationExpiry());
+      // Refuse before consuming a single-use SQL claim that Redis could no longer honour.
+      if (mayMutate && mutationDeadline <= localAfterSample) throw unavailable();
       String actualAction = action;
       UUID nonce;
       if ("PREPARE".equals(action)) {
@@ -584,10 +594,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         if ("APPLY_ONCE".equals(action)) actualAction = dispatch.claimApply() ? "APPLY" : "OBSERVE";
       }
       final String submittedAction = actualAction;
-      long mutationDeadline = Math.min(deadline, operationDeadlineMillis);
-      if ("PREPARE".equals(submittedAction) || "APPLY".equals(submittedAction))
-        mutationDeadline = Math.min(mutationDeadline, dispatch.observationExpiry());
-      final long submittedDeadline = mutationDeadline;
+      long remaining = mutationDeadline - localAfterSample;
+      final long submittedDeadline = remaining <= 0 ? redisNow : Math.addExact(redisNow, remaining);
       Object result =
           awaitCommand(() ->
               commands.evalsha(
@@ -628,6 +636,20 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       if (connection != null && retainedConnection == null)
         scopedClose.accept(
             CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+    }
+  }
+
+  private static long redisTimeMillis(List<byte[]> reply) {
+    if (reply == null || reply.size() != 2 || reply.get(0) == null || reply.get(1) == null) {
+      throw unavailable();
+    }
+    try {
+      long seconds = Long.parseLong(new String(reply.get(0), StandardCharsets.US_ASCII));
+      long microseconds = Long.parseLong(new String(reply.get(1), StandardCharsets.US_ASCII));
+      if (seconds <= 0 || microseconds < 0 || microseconds >= 1_000_000L) throw unavailable();
+      return Math.addExact(Math.multiplyExact(seconds, 1_000L), microseconds / 1_000L);
+    } catch (NumberFormatException | ArithmeticException invalid) {
+      throw unavailable();
     }
   }
 

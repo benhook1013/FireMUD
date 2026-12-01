@@ -86,7 +86,6 @@ LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
         ('1062','V1062__private_preparation_source_protection.sql'),
         ('1063','V1063__original_new_tenant_capacity_execution.sql'),
         ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
-        ('1065.0.12','V1065.0.12__align_capacity_runtime_owner_identity.sql'),
         ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
         ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
         ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql'),

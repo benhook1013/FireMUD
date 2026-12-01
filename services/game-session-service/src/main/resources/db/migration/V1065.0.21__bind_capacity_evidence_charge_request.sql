@@ -105,7 +105,10 @@ BEGIN
         RETURN NEW;
     END IF;
     IF OLD.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT') AND NEW.account_send_state='MAY_HAVE_SENT' THEN
+        -- A release made at or after expiry is permanent, even if the clock later steps back.
         IF OLD.account_send_evidence_expires_at <= clock_timestamp()
+            OR (OLD.account_send_state='RELEASED_UNSENT'
+                AND OLD.account_unsent_released_at >= OLD.account_send_evidence_expires_at)
             OR NOT EXISTS (SELECT 1 FROM game_session_canonical_binding_transition t
             WHERE t.tenant_id=OLD.tenant_id AND t.transition_id=OLD.admission_id
                 AND t.admission_request_id=OLD.request_id
@@ -135,7 +138,6 @@ LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
         ('1062','V1062__private_preparation_source_protection.sql'),
         ('1063','V1063__original_new_tenant_capacity_execution.sql'),
         ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
-        ('1065.0.12','V1065.0.12__align_capacity_runtime_owner_identity.sql'),
         ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
         ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
         ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql'),

@@ -703,6 +703,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 assertThat(failure.getStatus().getCode())
                     .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
     assertThat(sources.withheldReadEntered.getCount()).isZero();
+    // The World read carries the incoming 1.5 s handoff deadline, never a longer one.
+    assertThat(sources.withheldReadDeadlineMillis.get()).isBetween(0L, 1500L);
+    // Watchdog only; the deadline assertion above is the bound.
     assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
         .isLessThan(3500);
     assertThat(sqlImage()).isEqualTo(beforeSql);

@@ -138,13 +138,8 @@ BEGIN
     END IF;
     -- A charge without an execution is settled only under its selected owner, so keep that
     -- owner current until Account's exact denial is retained.
-    IF NEW.state='COMPLETED' AND EXISTS (
-        SELECT 1 FROM game_session_capacity_evidence_charge c
-        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
-        WHERE b.tenant_id=NEW.tenant_id AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
-          AND c.account_denial_id IS NULL AND NOT EXISTS (
-            SELECT 1 FROM game_session_original_new_capacity_execution e
-            WHERE e.admission_attempt_id=c.admission_attempt_id)) THEN
+    IF NEW.state='COMPLETED'
+        AND gs_region_has_unsettled_capacity_charge(NEW.tenant_id,NEW.game_instance_id,NEW.region_id) THEN
         RAISE EXCEPTION 'Unsettled capacity charge blocks region transfer completion' USING ERRCODE='23514';
     END IF;
     RETURN NEW;
@@ -164,7 +159,6 @@ LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
         ('1062','V1062__private_preparation_source_protection.sql'),
         ('1063','V1063__original_new_tenant_capacity_execution.sql'),
         ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
-        ('1065.0.12','V1065.0.12__align_capacity_runtime_owner_identity.sql'),
         ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
         ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
         ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql'),

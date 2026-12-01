@@ -870,6 +870,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       session.gs.prechargeCapacityForControlledRecovery(request, CLOCK);
       assertThat(session.gs.capacityStateImage()).isEqualTo(held);
       session.gs.claimCapacitySendForControlledRecovery(request, CLOCK);
+      var claimed = session.gs.capacityStateImage();
 
       var observed = new DropFirstCapacityCommitResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED);
       session.startCapacityClient(observed.channels());
@@ -884,7 +885,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           "ENTITLEMENT_UNAVAILABLE");
       assertThat(observed.calls.get()).isZero();
       assertThat(observed.outcomeReads.get()).isOne();
-      assertThat(session.gs.capacityStateImage()).isEqualTo(held);
+      assertThat(session.gs.capacityStateImage()).isEqualTo(claimed);
       assertProvisionalUnchanged(session, candidate);
 
       // Deliver the original request whose precharge the fixture retained.
@@ -967,7 +968,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var recovered = session.complete(request);
       assertConfirmed(recovered, session.genesis());
       assertThat(fault.calls.get()).isOne();
-      assertThat(fault.outcomeReads.get()).isOne();
+      // The possible send recovers through exactly one retained read, never a second commit.
+      assertThat(fault.reservationReads.get()).isOne();
+      assertThat(fault.outcomeReads.get()).isZero();
       assertThat(recoveredReservation.get()).isEqualTo(reservation);
       // Game Session retained the recovered reservation, not only Account's reply.
       var execution =
@@ -1413,11 +1416,19 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
         MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
       var delegate = next.newCall(method, options);
-      if (net.firedevops.firemud.account.v1.AccountServiceGrpc
-          .getReadTenantCapacityAdmissionOutcomeMethod()
-          .getFullMethodName()
-          .equals(method.getFullMethodName())) {
-        outcomeReads.incrementAndGet();
+      boolean outcomeRead =
+          net.firedevops.firemud.account.v1.AccountServiceGrpc
+              .getReadTenantCapacityAdmissionOutcomeMethod()
+              .getFullMethodName()
+              .equals(method.getFullMethodName());
+      boolean reservationRead =
+          net.firedevops.firemud.account.v1.AccountServiceGrpc
+              .getReadTenantCapacityAdmissionReservationMethod()
+              .getFullMethodName()
+              .equals(method.getFullMethodName());
+      if (outcomeRead || reservationRead) {
+        (outcomeRead ? outcomeReads : reservationReads).incrementAndGet();
+        // Either retained read can return the original reservation to the recovering caller.
         var beforeDelivery = beforeOutcomeDelivery;
         if (beforeDelivery == null) return delegate;
         return new SimpleForwardingClientCall<ReqT, RespT>(delegate) {
@@ -1436,13 +1447,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 headers);
           }
         };
-      }
-      if (net.firedevops.firemud.account.v1.AccountServiceGrpc
-          .getReadTenantCapacityAdmissionReservationMethod()
-          .getFullMethodName()
-          .equals(method.getFullMethodName())) {
-        reservationReads.incrementAndGet();
-        return delegate;
       }
       if (!net.firedevops.firemud.account.v1.AccountServiceGrpc
               .getCommitTenantCapacityAdmissionMethod()

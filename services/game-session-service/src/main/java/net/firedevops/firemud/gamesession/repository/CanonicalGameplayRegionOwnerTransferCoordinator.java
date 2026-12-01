@@ -245,7 +245,9 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             repository.completedSuccessor(
                 transferId,
                 completed.status().ownerInstanceId(),
-                completed.status().leaseTokenCorrelation()))) {
+                completed.status().leaseTokenCorrelation()))
+        // The final observation must still be live when the successor is accepted.
+        || clock.millis() >= after.expiresAtEpochMillis()) {
       throw held();
     }
   }

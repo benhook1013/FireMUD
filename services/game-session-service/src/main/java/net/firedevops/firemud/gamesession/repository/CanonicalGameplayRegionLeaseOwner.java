@@ -616,7 +616,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                   : withTransferStatusRepository(
                       statusRepository,
                       transferOwner,
-                      pending == null ? handoffDeadline : installDeadline,
+                      installDeadline,
                       repository ->
                           repository.installOwner(
                               source,
@@ -626,13 +626,15 @@ final class CanonicalGameplayRegionLeaseOwner {
                               grant.ownerService(),
                               grant.ownerInstanceId(),
                               clock.instant()));
+      // A terminal (committed or aborted) source is topology only and carries no provisional
+      // evidence into the installation.
       return verifyInstallation(
           bindingInventory,
           statusRepository,
           redisOwner,
           transitionId,
           worldRequest,
-          evidence,
+          transferTopologyCandidate == null && transferSource == null ? evidence : null,
           source,
           incarnation,
           preparation,

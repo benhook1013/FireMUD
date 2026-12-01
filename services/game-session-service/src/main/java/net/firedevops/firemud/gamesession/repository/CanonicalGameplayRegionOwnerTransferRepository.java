@@ -652,6 +652,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             beforePayload = earlier.get("before_payload_digest", String.class);
             afterPayload = earlier.get("after_payload_digest", String.class);
           }
+          requireLiveAfterLocks(before, after);
           tx.execute(
               "UPDATE "
                   + ITEM
@@ -741,6 +742,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   item.ordinal());
           if (!Arrays.equals(actual.canonicalReadback(), row.get("fence_readback", byte[].class)))
             throw unavailable();
+          requireLiveAfterLocks(before, after);
           tx.execute(
               "UPDATE " + ITEM + " SET verified_round=? WHERE transfer_id=? AND target_ordinal=?",
               transfer.get("verification_round", UUID.class),
@@ -1138,6 +1140,15 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                 + fence
                 + "/"
                 + lease));
+  }
+
+  /** Proof that expired while this transaction waited for its locks authorizes no write. */
+  private void requireLiveAfterLocks(
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after) {
+    long now = clock.millis();
+    if (now >= before.expiresAtEpochMillis() || now >= after.expiresAtEpochMillis())
+      throw unavailable();
   }
 
   private void requireObservation(
