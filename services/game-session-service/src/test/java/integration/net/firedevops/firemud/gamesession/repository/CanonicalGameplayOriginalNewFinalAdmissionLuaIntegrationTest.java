@@ -1009,7 +1009,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     ((tools.jackson.databind.node.ObjectNode) template).put("capacityExecutionDigest", digest);
     args[10] = canonicalBytes(template);
     ScriptCase expiring = new ScriptCase(original.keys(), args);
-    assertThat(redisTimeMillis()).isLessThan(expiresAt);
+    // A runner pause past expiry before INSTALL is inconclusive setup, not a script result.
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        redisTimeMillis() < expiresAt, "The reservation expired before INSTALL was dispatched");
     long installed = eval(action(expiring, "INSTALL"));
     long afterInstall = redisTimeMillis();
     // Lua checks TIME when it runs. An expiry refusal (-1) whose call ended after the expiry

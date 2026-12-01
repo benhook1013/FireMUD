@@ -273,8 +273,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         assertThat(waitingForClose.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(fixture.evaluationSubmissions).hasValue(1);
         assertThat(close).isNotDone();
-        assertThat(caller).isNotDone();
-        if (!deadlineDriven) context.cancel(new TimeoutException("controlled close-phase expiry"));
+        // A deadline-driven caller may already have failed by the time this thread resumes.
+        if (!deadlineDriven) {
+          assertThat(caller).isNotDone();
+          context.cancel(new TimeoutException("controlled close-phase expiry"));
+        }
         caller.get(2, TimeUnit.SECONDS);
         assertThat(close).isNotDone();
         verify(fixture.connection, never()).close();

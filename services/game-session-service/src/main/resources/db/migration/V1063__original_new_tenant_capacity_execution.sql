@@ -49,10 +49,9 @@ CREATE TABLE game_session_capacity_evidence_charge (
     account_denial_id UUID UNIQUE CHECK (account_denial_id <> '00000000-0000-0000-0000-000000000000'),
     account_denial_kind VARCHAR(40),
     CONSTRAINT gs_capacity_evidence_charge_account_denial_kind CHECK (
-        account_denial_kind IS NULL OR (
-            account_denial_id IS NOT NULL
-            AND account_denial_kind IN ('CAPACITY_QUOTA_EXCEEDED', 'CAPACITY_EVALUATION_EXPIRED')
-        )
+        (account_denial_kind IS NULL) = (account_denial_id IS NULL)
+        AND (account_denial_kind IS NULL
+            OR account_denial_kind IN ('CAPACITY_QUOTA_EXCEEDED', 'CAPACITY_EVALUATION_EXPIRED'))
     )
 );
 

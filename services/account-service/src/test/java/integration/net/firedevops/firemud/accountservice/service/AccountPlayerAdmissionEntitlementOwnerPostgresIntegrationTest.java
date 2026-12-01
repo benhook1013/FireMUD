@@ -832,14 +832,6 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     // window cannot elapse before rearm.
     var next = freshRearmRequest(f, entitlementRequest, original);
 
-    assertThatThrownBy(() -> f.capacityOwner.readRetainedAdmissionOutcome(next, PEER))
-        .isInstanceOfSatisfying(
-            CapacityException.class,
-            failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
-    var rearmed = recovery.rearm(original, next);
-    assertThat(rearmed.reservationId()).isEqualTo(initial.reservationId());
-    assertThat(rearmed.reservationFence()).isEqualTo(initial.reservationFence() + 1);
-
     String imageSql =
         """
         SELECT (
@@ -864,6 +856,16 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             FROM account_tenant_capacity_recovery_evidence e
         )::text
         """;
+    var preRearm = f.dsl.fetchSingle(imageSql).intoList();
+    assertThatThrownBy(() -> f.capacityOwner.readRetainedAdmissionOutcome(next, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
+    assertThat(f.dsl.fetchSingle(imageSql).intoList()).isEqualTo(preRearm);
+    var rearmed = recovery.rearm(original, next);
+    assertThat(rearmed.reservationId()).isEqualTo(initial.reservationId());
+    assertThat(rearmed.reservationFence()).isEqualTo(initial.reservationFence() + 1);
+
     var before = f.dsl.fetchSingle(imageSql).intoList();
 
     var retained = f.capacityOwner.readRetainedAdmissionOutcome(next, PEER);
