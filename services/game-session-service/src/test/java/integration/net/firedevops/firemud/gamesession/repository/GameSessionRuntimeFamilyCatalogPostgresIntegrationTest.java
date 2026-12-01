@@ -1469,6 +1469,23 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             .isInstanceOf(org.jooq.exception.DataAccessException.class)
             .hasMessageContaining("Region owner transfer custody is retained");
       }
+      // The parent guard alone rejects TRUNCATE: disable the item guard in a rolled-back
+      // transaction so the item's error cannot satisfy the parent check.
+      f.dsl.connection(connection -> {
+        connection.setAutoCommit(false);
+        try {
+          var tx = org.jooq.impl.DSL.using(connection, org.jooq.SQLDialect.POSTGRES);
+          tx.execute(
+              "ALTER TABLE game_session_region_owner_transfer_item"
+                  + " DISABLE TRIGGER gs_region_owner_transfer_item_no_truncate");
+          assertThatThrownBy(
+                  () -> tx.execute("TRUNCATE game_session_region_owner_transfer CASCADE"))
+              .hasMessageContaining("Region owner transfer custody is retained");
+        } finally {
+          connection.rollback();
+          connection.setAutoCommit(true);
+        }
+      });
       // CASCADE also fires the item guard, so check each table's own enabled BEFORE TRUNCATE guard.
       assertThat(
               f.dsl

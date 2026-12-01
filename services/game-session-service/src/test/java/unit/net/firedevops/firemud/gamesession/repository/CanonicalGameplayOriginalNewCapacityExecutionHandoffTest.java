@@ -81,4 +81,55 @@ final class CanonicalGameplayOriginalNewCapacityExecutionHandoffTest {
       assertThat(permitsAtHandoff).hasValue(priorPermits);
     }
   }
+
+  @Test
+  void callerDeadlineDuringPhysicalReleaseWaitDisposesTheResultOnce() throws Exception {
+    var cleanup = new CompletableFuture<Void>();
+    var captured = new AtomicReference<CanonicalGameplayOriginalNewCapacityExecutionBudget>();
+    var disposals = new java.util.concurrent.atomic.AtomicInteger();
+    var result = new Object();
+    try (var caller = Executors.newVirtualThreadPerTaskExecutor()) {
+      long deadline = System.currentTimeMillis() + 1_500L;
+      var handoff =
+          caller.submit(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runOwned(
+                  Clock.systemUTC(),
+                  deadline,
+                  budget -> {
+                    captured.set(budget);
+                    budget.retainUntilAsyncClose(cleanup);
+                    return result;
+                  },
+                  disposed -> {
+                    if (disposed == result) disposals.incrementAndGet();
+                  }));
+      try {
+        Awaitility.await()
+            .atMost(2, TimeUnit.SECONDS)
+            .untilAsserted(() -> {
+              var budget = captured.get();
+              assertThat(budget).isNotNull();
+              var lifecycle =
+                  java.util.Objects.requireNonNull(
+                      org.springframework.test.util.ReflectionTestUtils.getField(
+                          budget, "lifecycle"));
+              synchronized (lifecycle) {
+                assertThat(
+                        org.springframework.test.util.ReflectionTestUtils.getField(
+                            budget, "workerDone"))
+                    .isEqualTo(true);
+              }
+              assertThat(handoff).isNotDone();
+            });
+        // The caller's deadline passes while release is pending: it fails without the result.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handoff.get(2, TimeUnit.SECONDS))
+            .hasCauseInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      } finally {
+        cleanup.complete(null);
+      }
+      Awaitility.await().atMost(2, TimeUnit.SECONDS).until(() -> disposals.get() == 1);
+      assertThat(disposals).hasValue(1);
+    }
+  }
 }
