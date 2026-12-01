@@ -784,7 +784,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
             }
             throw unavailable();
           }
-          // This parent keeps replacement held under the existing owner and scope locks.
+          // Replacement of an installed owner is held at this front: refuse and roll back.
           throw new ExistingOwnerReplacementRefused();
         } else if (prior != null || expectedRegionEpoch != 1L) {
           throw unavailable();

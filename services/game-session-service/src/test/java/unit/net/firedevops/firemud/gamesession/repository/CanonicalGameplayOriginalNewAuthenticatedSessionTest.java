@@ -118,6 +118,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
 
+<<<<<<< HEAD
       long admissionAt = CLOCK.millis() + 100L;
       byte[] finalBytes = finalizeTemplate(templateBytes, admissionAt, SESSION_DURATION_MILLIS);
       String wrongDigest =
@@ -148,6 +149,44 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
         byte[] returnedHandle = finalized.opaqueRebindHandle();
         try {
           assertThat(returnedHandle).containsExactly(HANDLE);
+=======
+      var execution = capacityExecution(fixture.candidate);
+      try (var bound = template.bindCapacityExecution(execution)) {
+        long admissionAt = CLOCK.millis() + 100L;
+        byte[] boundBytes = bound.finalCasTemplateBytes();
+        // The capacity-bound template still carries unresolved time slots, so it is not readback.
+        assertThatThrownBy(() ->
+                CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(boundBytes, CLOCK))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
+        byte[] finalBytes = finalizeTemplate(boundBytes, admissionAt, SESSION_DURATION_MILLIS);
+        try (var finalized = bound.requireFinalizedReadback(finalBytes)) {
+          assertThat(finalized.originalCandidate().bindingDecisionId())
+              .isEqualTo(BINDING_DECISION_ID);
+          assertThat(finalized.admissionAtMillis()).isEqualTo(admissionAt);
+          assertThat(finalized.continuityBindingExpiresAtMillis())
+              .isEqualTo(admissionAt + SESSION_DURATION_MILLIS);
+          assertThat(finalized.authTokenHash()).isEqualTo(hash(fixture.compactJwt));
+          assertThat(finalized.authTokenIssuedAt()).isEqualTo(NOW_SECONDS);
+          assertThat(finalized.authTokenExpiresAt()).isEqualTo(NOW_SECONDS + 240L);
+          assertThat(finalized.capacityExecutionDigest()).isEqualTo(execution.digest());
+          assertThat(finalized.tokenGeneration()).isEqualTo("1");
+          assertThat(finalized.issuanceFence()).isEqualTo(TOKEN_FENCE);
+          assertThat(finalized.canonicalSessionDurationMillis()).isEqualTo(SESSION_DURATION_MILLIS);
+          byte[] returnedHandle = finalized.opaqueRebindHandle();
+          try {
+            assertThat(returnedHandle).containsExactly(HANDLE);
+          } finally {
+            Arrays.fill(returnedHandle, (byte) 0);
+          }
+          byte[] exactBytes = finalized.canonicalBytes();
+          try {
+            assertThat(exactBytes).containsExactly(finalBytes);
+          } finally {
+            Arrays.fill(exactBytes, (byte) 0);
+          }
+          assertThat(finalized.toString()).doesNotContain(HANDLE_HEX, fixture.compactJwt);
+>>>>>>> ae7b384775f86407b7233100bab7c7649bc791d5
         } finally {
           Arrays.fill(returnedHandle, (byte) 0);
         }
