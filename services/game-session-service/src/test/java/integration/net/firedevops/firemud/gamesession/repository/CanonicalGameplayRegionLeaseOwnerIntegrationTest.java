@@ -718,7 +718,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  void installationHoldsTheClaimAfterAPhysicalRedisDeadlineRefusal() throws Exception {
+  void installationRefusesTheClaimOnceTheFrozenRedisCutoffHasPassed() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
     try (RedisFixture redis = RedisFixture.open();
@@ -789,23 +789,18 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         var failedInstall =
             catchThrowable(() -> owner.installForTransition(TRANSITION_ID, world.request()));
         assertThat(failedInstall).isInstanceOf(IllegalStateException.class);
+        // The frozen Redis cutoff passed before the SQL claim, so the single-use permission is
+        // never taken and no INITIALIZE is sent.
         assertThat(initialize.get())
-            .as("INITIALIZE after the committed SQL claim; install refusal: %s", failedInstall)
-            .isNotNull();
-        assertThat(timelineCommandCutoff(initialize.get()))
-            .isEqualTo(deadlineObservation.probeCutoff());
-        assertThat(completed.get(2, TimeUnit.SECONDS))
-            .as("physical Redis deadline refusal after dispatch, not local pre-dispatch expiry")
-            .isEqualTo(-3L);
+            .as("no INITIALIZE after a pre-claim Redis cutoff; install refusal: %s", failedInstall)
+            .isNull();
+        assertThat(completed).isNotDone();
       } finally {
         redis.ownerClient().removeListener(observedOwnerCommand);
       }
       world.setAfterRead(2, () -> {});
-      // A definitive -3 after the single-use claim still leaves the scope held.
-      assertHeldWithoutRedisWrites(testSchema.dsl(), statusRepository, redis, source, preparation);
-      assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
-          .isInstanceOf(IllegalStateException.class);
-      assertHeldWithoutRedisWrites(testSchema.dsl(), statusRepository, redis, source, preparation);
+      assertPreparedTimelineUnchanged(
+          testSchema.dsl(), statusRepository, redis, source, preparation);
     } finally {
       dropSchema(testSchema.schema());
     }
@@ -1556,8 +1551,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  // The replacement is refused for its missing installation handle, before any lease check;
-  // the expired lease does not decide the outcome.
+  // Without an installation handle the retry can only recover the original grant, and the
+  // foreign identity is refused there; the expired lease does not decide the outcome.
   void acknowledgedRegionBridgeSurvivesRefusedHandlelessReplacement() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();

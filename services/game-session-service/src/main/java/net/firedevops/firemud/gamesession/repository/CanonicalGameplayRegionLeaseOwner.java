@@ -188,8 +188,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               source,
               incarnation)
           || preparation.phase()
-              == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                  .INSTALLED
+              == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED
           // Redis initialized but no owner row committed: held. Lost-completion recovery
           // needs the owner row, and a fresh grant could never match the original token.
           || preparation.phase()

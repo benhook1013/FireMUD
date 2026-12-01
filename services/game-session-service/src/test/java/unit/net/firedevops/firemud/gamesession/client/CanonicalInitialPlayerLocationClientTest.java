@@ -242,7 +242,9 @@ class CanonicalInitialPlayerLocationClientTest {
     client.init();
 
     Deadline callerDeadline =
-        callerDeadlineSeconds == 0L ? null : Deadline.after(callerDeadlineSeconds, TimeUnit.SECONDS);
+        callerDeadlineSeconds == 0L
+            ? null
+            : Deadline.after(callerDeadlineSeconds, TimeUnit.SECONDS);
     Deadline earliest = Deadline.after(20L, TimeUnit.SECONDS);
     assertThat(client.readInitialPlayerLocationRegion(request, callerDeadline)).isEqualTo(region);
     Deadline latest = Deadline.after(20L, TimeUnit.SECONDS);

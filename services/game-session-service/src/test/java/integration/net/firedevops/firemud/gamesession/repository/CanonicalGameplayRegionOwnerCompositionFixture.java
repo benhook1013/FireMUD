@@ -1565,8 +1565,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       replacementRefused = false;
       refusalMessage = null;
     } catch (IllegalStateException expected) {
-      // Count only the owner's replacement refusal, not an earlier World or budget failure.
-      replacementRefused = causedByReplacementRefusal(expected);
+      // Count only the retained-grant identity refusal for the foreign owner, not an earlier
+      // World or budget failure.
+      replacementRefused = failedRedisGrantCheck(expected, "readRetainedInitialGrant");
       refusalMessage = expected.getMessage();
     }
 
@@ -2209,16 +2210,6 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         redis.admin().pexpiretime(ascii(metaKey)),
         Map.copyOf(sessionBinding),
         redis.admin().pexpiretime(sessionBindingKey));
-  }
-
-  private static boolean causedByReplacementRefusal(Throwable failure) {
-    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-      if (cause
-          instanceof CanonicalGameplayRegionRuntimeStatusRepository.ExistingOwnerReplacementRefused) {
-        return true;
-      }
-    }
-    return false;
   }
 
   private static byte[] regionLeaseKey(Record bridgeRow) {

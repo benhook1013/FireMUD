@@ -299,8 +299,9 @@ public final class CanonicalGameplayBindingInventoryRepository {
             expected.transition().transitionId(),
             expected.candidate().bindingRef().bytes(),
             null);
-    // A stopped runtime cannot gain a new timeline claim.
-    if (!"RUNNING".equals(runtimeStatus)) {
+    // A stopped runtime cannot gain a new timeline claim. A missing launch link is refused by
+    // the exact-binding check that follows.
+    if (runtimeStatus != null && !"RUNNING".equals(runtimeStatus)) {
       throw conflict("Initial timeline claim requires the exact running runtime");
     }
   }
