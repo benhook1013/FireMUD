@@ -506,7 +506,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         // margin well below the four-second waits this test uses elsewhere.
         assertThat(callerReturned.get())
             .isGreaterThanOrEqualTo(earliestDeadlineReturn.get())
-            .isLessThanOrEqualTo(earliestDeadlineReturn.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
+            .isLessThanOrEqualTo(
+                earliestDeadlineReturn.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
         assertThat(handshake.isDone()).isFalse();
         assertPermitRemainsHeld(permits, maximum);
         assertThat(lateCleanupEntered.await(2, TimeUnit.SECONDS)).isTrue();

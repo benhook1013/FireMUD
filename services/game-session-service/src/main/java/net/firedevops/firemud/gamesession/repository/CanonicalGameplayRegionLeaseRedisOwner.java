@@ -885,9 +885,9 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   }
 
   /**
-   * Closes an owned connection after an operation. A disposal failure fails a successful
-   * operation (its permit stays retained), but never replaces an operation failure: that stays
-   * primary and the disposal failure is attached as suppressed.
+   * Closes an owned connection after an operation. A disposal failure fails a successful operation
+   * (its permit stays retained), but never replaces an operation failure: that stays primary and
+   * the disposal failure is attached as suppressed.
    */
   private static void closeAfter(
       StatefulRedisConnection<byte[], byte[]> connection,

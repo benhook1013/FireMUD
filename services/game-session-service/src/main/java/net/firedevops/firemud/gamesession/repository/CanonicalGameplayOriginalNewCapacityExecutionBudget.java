@@ -501,10 +501,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   }
 
   /**
-   * Registers permit custody for a disposal. A disposal registered before its close starts
-   * (the connection is still in use) passes {@code closeStarted = false} and calls {@link
-   * #watchAsyncClose} when the close actually starts, so an in-use connection is never reported
-   * as a failed close.
+   * Registers permit custody for a disposal. A disposal registered before its close starts (the
+   * connection is still in use) passes {@code closeStarted = false} and calls {@link
+   * #watchAsyncClose} when the close actually starts, so an in-use connection is never reported as
+   * a failed close.
    */
   void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt, boolean closeStarted) {
     Objects.requireNonNull(closeAttempt);
