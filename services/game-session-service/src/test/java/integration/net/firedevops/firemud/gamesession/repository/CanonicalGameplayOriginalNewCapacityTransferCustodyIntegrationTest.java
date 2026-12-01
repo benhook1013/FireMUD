@@ -176,7 +176,7 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
   }
 
   @Test
-  void selectedOwnerSettlesExactDenialAfterRecordedAccountAbort() throws Exception {
+  void accountAbortWaitsUntilTheSelectedOwnerSettlesTheExactDenial() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
       var original = proof.execution;
       var selected =
@@ -184,17 +184,15 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
               original.selectedOwnerId(), original.selectedOwnerFence());
       var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
       assertThat(proof.executionState(original)).isNull();
-      assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
-      // Abandonment cleanup cannot terminalize the binding while its charge is unsettled.
-      assertThatThrownBy(() ->
-              CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
-                  proof.sql, original.transitionId()))
-          .hasMessageContaining("waits for its capacity charge to settle");
+      // The PROVISIONAL source is the only one that can settle the denial, so abort waits for it.
+      assertThatThrownBy(() -> proof.fixture.recordOriginalAccountAbort())
+          .hasMessageContaining("waits for its undispatched capacity charge to settle");
 
       proof
           .capacity(proof.sql)
           .settleDeniedCharge(
               proof.admission, original.request(), selected, denial, transferDeadline());
+      assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
       CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
           proof.sql, original.transitionId());
 
@@ -807,14 +805,16 @@ class CanonicalGameplayOriginalNewCapacityTransferCustodyIntegrationTest
       }
       itemInsert.get(10, TimeUnit.SECONDS);
       assertThat(oldSnapshotCompletion.get(10, TimeUnit.SECONDS)).isEqualTo("40001");
-      assertSqlGuard(() ->
-          proof.sql.execute(
-              "UPDATE game_session_region_owner_transfer SET state='COMPLETED',"
-                  + "new_owner_id='sql-proof-successor',new_owner_fence=?,new_lease_correlation=?"
-                  + " WHERE transfer_id=?",
-              proof.prior.executorFence().longValueExact() + 1,
-              "e".repeat(64),
-              transferId));
+      // The READ COMMITTED control must fail on the captured child itself.
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer SET state='COMPLETED',"
+                      + "new_owner_id='sql-proof-successor',new_owner_fence=?,new_lease_correlation=?"
+                      + " WHERE transfer_id=?",
+                  proof.prior.executorFence().longValueExact() + 1,
+                  "e".repeat(64),
+                  transferId))
+          .hasMessageContaining("Captured region transfer requires complete current verification");
       assertThat(
               proof
                   .sql

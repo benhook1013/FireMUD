@@ -1852,6 +1852,21 @@ public final class CanonicalGameplayBindingInventoryRepository {
           != CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL) {
         throw conflict("Only the exact PROVISIONAL first-NEW transition may abort");
       }
+      // Only the PROVISIONAL source can settle an exact Account denial, so a charge with neither
+      // a denial nor an execution keeps the transition PROVISIONAL until it settles.
+      if (transaction.fetchExists(
+          DSL.selectOne()
+              .from(DSL.table("game_session_capacity_evidence_charge").as("c"))
+              .where(DSL.field("c.admission_id", UUID.class).eq(transitionId))
+              .and(DSL.field("c.account_denial_id").isNull())
+              .andNotExists(
+                  DSL.selectOne()
+                      .from(DSL.table("game_session_original_new_capacity_execution").as("e"))
+                      .where(
+                          DSL.field("e.admission_attempt_id")
+                              .eq(DSL.field("c.admission_attempt_id")))))) {
+        throw conflict("Original NEW abort waits for its undispatched capacity charge to settle");
+      }
 
       BigInteger priorRevision = current.transition().inventoryRevision();
       BigInteger nextRevision = currentRevision.add(BigInteger.ONE);

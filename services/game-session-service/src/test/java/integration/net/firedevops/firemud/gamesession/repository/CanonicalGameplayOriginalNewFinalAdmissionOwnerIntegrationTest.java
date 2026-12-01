@@ -202,6 +202,20 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         assertThat(receipt.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
         assertThat(receipt.admissionAtMillis()).isEqualTo(actual.admissionAtMillis());
 
+        // Control: the same committed replay succeeds with a current OPEN proof, so the refusal
+        // below is caused by the expired OPEN alone.
+        try (var replay =
+            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                    ownerClient, catalog, CLOCK, tags)
+                .finalizeOriginalNewOnce(
+                    committed,
+                    boundTemplate,
+                    originalOpen,
+                    issuerOpen,
+                    controlledCapacity,
+                    CLOCK.millis() + 5_000L)) {
+          assertThat(replay.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+        }
         assertThatThrownBy(() ->
                 owner.finalizeOriginalNewOnce(
                     committed,

@@ -286,6 +286,12 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
         byte[] otherExecution =
             mutate(
                 complete, root -> root.put("capacityExecutionDigest", "sha256:" + "0".repeat(64)));
+        // The alternate digest is well formed, so only the bound template comparison rejects it.
+        try (var parsed =
+            CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(
+                otherExecution.clone(), CLOCK)) {
+          assertThat(parsed.capacityExecutionDigest()).isEqualTo("sha256:" + "0".repeat(64));
+        }
         assertThatThrownBy(() -> template.requireFinalizedReadback(otherExecution))
             .isInstanceOf(IllegalArgumentException.class);
         assertDenied(mutate(complete, root -> root.remove("rebindHandle")));

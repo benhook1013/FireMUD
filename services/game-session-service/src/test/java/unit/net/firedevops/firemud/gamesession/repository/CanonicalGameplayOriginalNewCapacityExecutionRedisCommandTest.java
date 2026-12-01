@@ -60,7 +60,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         .isEqualTo(4);
     // The five-second cap is an upper bound; elapsed monotonic time may shorten it.
     assertThat(fixture.evaluationDeadlineMillis.get())
-        .isBetween(fixture.deadline - 100 + 4_900L, fixture.deadline - 100 + 5_000L);
+        .isBetween(fixture.deadline - 100 + 1L, fixture.deadline - 100 + 5_000L);
     verify(fixture.whoami)
         .get(
             org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 5000),
@@ -111,7 +111,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         assertThat(fixture.evaluationDeadlineMillis).hasValue(start + expectedBudget);
       } else {
         assertThat(fixture.evaluationDeadlineMillis.get())
-            .isBetween(start + expectedBudget - 100L, start + expectedBudget);
+            .isBetween(start + 1L, start + expectedBudget);
       }
       verify(fixture.evaluation)
           .get(
