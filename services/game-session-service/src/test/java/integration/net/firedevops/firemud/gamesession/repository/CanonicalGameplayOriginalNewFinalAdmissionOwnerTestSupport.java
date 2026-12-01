@@ -584,6 +584,11 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerTestSupport {
                   source.tenantId(), source.gameInstanceId(), source.regionId())
               + "}:*");
       addPhysicalImage(image, regionBinding.installation().grant.key());
+    } else {
+      // Before the bridge, include every region timeline and lease key, so an unexpected write
+      // to the candidate's region keys is still detected.
+      addPhysicalImage(image, "tick:*");
+      addPhysicalImage(image, "tick-executor-lease:*");
     }
     return image;
   }
