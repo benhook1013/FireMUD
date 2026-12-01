@@ -1166,6 +1166,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           redis.admin().hget(ascii(initialMetaKey), ascii("first_timeline_operation_id"));
       byte[] firstMetaDigest =
           redis.admin().hget(ascii(initialMetaKey), ascii("first_timeline_source_digest"));
+      Map<String, String> firstMetadata = metadataImage(redis, initialMetaKey);
 
       UUID secondTransitionId = UUID.randomUUID();
       UUID secondSessionId = UUID.randomUUID();
@@ -1315,6 +1316,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           redis.admin().hget(ascii(initialMetaKey), ascii("first_timeline_operation_id"));
       byte[] secondMetaDigest =
           redis.admin().hget(ascii(initialMetaKey), ascii("first_timeline_source_digest"));
+      Map<String, String> secondMetadata = metadataImage(redis, initialMetaKey);
       byte[] secondMetaRegionEpoch =
           redis.admin().hget(ascii(initialMetaKey), ascii("region_epoch"));
       byte[] secondMetaTickId = redis.admin().hget(ascii(initialMetaKey), ascii("current_tick_id"));
@@ -1472,8 +1474,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           secondProof,
           firstAbort,
           unchangedTimeline,
-          Arrays.equals(firstMetaOperation, secondMetaOperation)
-              && Arrays.equals(firstMetaDigest, secondMetaDigest),
+          // The complete metadata hash, not only its provenance fields, stays unchanged.
+          firstMetadata.equals(secondMetadata),
           regionLeaseStillLive,
           foreignOwnerCapabilityRejectedWithoutStateChange,
           expiredGrantRejectedWithoutStateChange);
@@ -2128,6 +2130,15 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     throw new IllegalStateException("Expired grant passed " + expectedOwnerMethod);
   }
 
+  private static Map<String, String> metadataImage(RegionRedis redis, String metaKey) {
+    Map<String, String> metadata = new java.util.TreeMap<>();
+    redis
+        .admin()
+        .hgetall(ascii(metaKey))
+        .forEach((field, value) -> metadata.put(asciiString(field), asciiString(value)));
+    return metadata;
+  }
+
   private static RegionRedisState snapshotRegionRedisState(
       RegionRedis redis, byte[] leaseKey, String metaKey) {
     Map<String, String> metadata = new LinkedHashMap<>();
@@ -2195,6 +2206,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                         CanonicalGameplayRegionRedisKeys.lease(
                             tenantId, gameInstanceId, regionId)))),
         Map.copyOf(metadata),
+        redis.admin().pexpiretime(ascii(metaKey)),
         Map.copyOf(sessionBinding),
         redis.admin().pexpiretime(sessionBindingKey));
   }
@@ -2277,6 +2289,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
   private record RegionBridgeRedisState(
       String leaseValue,
       Map<String, String> metadata,
+      long metadataExpiresAt,
       Map<String, String> sessionBindingValue,
       long sessionBindingExpiresAt) {}
 

@@ -1158,7 +1158,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     if (future == null) throw unavailable();
     try {
       T result = future.get(Math.min(beforeSubmission, commandWaitMillis()), TimeUnit.MILLISECONDS);
-      commandWaitMillis();
+      try {
+        commandWaitMillis();
+      } catch (RuntimeException expired) {
+        // A read that returns after the deadline must not leak its bytes (for example a session).
+        if (result instanceof byte[] bytes) Arrays.fill(bytes, (byte) 0);
+        throw expired;
+      }
       return result;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();

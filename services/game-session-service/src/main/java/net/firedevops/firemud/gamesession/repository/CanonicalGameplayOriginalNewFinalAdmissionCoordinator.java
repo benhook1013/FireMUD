@@ -133,7 +133,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 capacityClient.readRetainedAdmissionOutcome(
                     capacityRequest, absoluteDeadlineMillis);
           } catch (CapacityRefusedException refusal) {
-            requireDeadline(absoluteDeadlineMillis);
+            // Settlement is deadline-bounded and best effort; the authenticated denial is kept.
             settleAuthenticatedDenial(
                 source,
                 capacityRequest,

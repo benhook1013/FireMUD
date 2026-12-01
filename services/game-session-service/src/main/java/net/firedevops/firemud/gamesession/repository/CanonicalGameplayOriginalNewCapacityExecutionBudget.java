@@ -846,9 +846,12 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                         return invoke(raw, method, args);
                       }
                     }
-                    check();
+                    // Admit the driver call under the same monitor cancellation uses, so a
+                    // cancelled or retired connection cannot start a new COMMIT. The blocking
+                    // call itself stays outside so cancellation can still abort it.
                     synchronized (resources) {
-                      if (releaseAttempted) {
+                      check();
+                      if (releaseAttempted || retired || retirementFailed) {
                         throw new java.sql.SQLException("Connection is no longer owned");
                       }
                     }
