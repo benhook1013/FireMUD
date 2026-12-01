@@ -44,6 +44,9 @@ for name, expected_file in PROTECTED.items():
         f"{name} must report for every PR, not be skipped: {condition!r}"
     assert not {"paths", "paths-ignore", "branches", "branches-ignore"} & set(pr_trigger), \
         f"{name}'s workflow must not filter PR paths or branches"
+    # A required gate's steps cannot swallow a failure.
+    assert not any(str(step.get("continue-on-error", "false")).lower() != "false" for step in job.get("steps", [])), \
+        f"{name} steps must not continue on error"
     # Omitted types exclude edited, so a retarget would never report the gate.
     types = pr_trigger.get("types", [])
     types = [types] if isinstance(types, str) else types

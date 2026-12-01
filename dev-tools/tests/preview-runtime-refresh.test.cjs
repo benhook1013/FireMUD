@@ -11,7 +11,7 @@ const sha = (c) => c.repeat(40);
 const repo = { owner: "owner", repo: "repo" };
 const full = "owner/repo";
 
-function fixture({ run = {}, pull = {}, baseSha = sha("b"), parents, eligible = true, tag } = {}) {
+function fixture({ run = {}, pull = {}, pulls, baseSha = sha("b"), parents, eligible = true, tag, refError } = {}) {
   const livePull = {
     number: 7, state: "open", mergeable: true, merge_commit_sha: sha("d"),
     head: { sha: sha("c"), repo: { full_name: full } },
@@ -22,10 +22,18 @@ function fixture({ run = {}, pull = {}, baseSha = sha("b"), parents, eligible = 
   const github = {
     rest: {
       pulls: {
-        get: async ({ pull_number }) => { calls.pullsGet.push(pull_number); return { data: { ...livePull, number: pull_number } }; },
+        get: async ({ pull_number }) => {
+          calls.pullsGet.push(pull_number);
+          const next = pulls?.shift() ?? {};
+          return { data: { ...livePull, ...next, number: pull_number } };
+        },
         list: async (args) => { calls.pullsList.push(args.head); return { data: [{ number: 7 }] }; },
       },
-      git: { getRef: async ({ ref }) => { calls.refs.push(ref); return { data: { object: { sha: baseSha } } }; } },
+      git: { getRef: async ({ ref }) => {
+        calls.refs.push(ref);
+        if (refError) throw Object.assign(new Error("ref"), { status: refError });
+        return { data: { object: { sha: baseSha } } };
+      } },
       repos: {
         getCommit: async ({ ref }) => calls.commits.push(ref) && ({ data: { sha: sha("d"), parents: (parents ?? [baseSha, sha("c")]).map((s) => ({ sha: s })) } }),
         createDispatchEvent: async (args) => { calls.dispatches.push(args); },
@@ -44,7 +52,7 @@ function fixture({ run = {}, pull = {}, baseSha = sha("b"), parents, eligible = 
   const core = { info: () => {} };
   return {
     calls,
-    run: () => observe({ github, context, core, isEligible: () => eligible, imageTag: tag ?? ((merge) => `pr-merge-${merge}`) }),
+    run: () => observe({ github, context, core, isEligible: () => eligible, imageTag: tag ?? ((merge) => `pr-merge-${merge}`), wait: async () => {} }),
   };
 }
 
@@ -95,4 +103,18 @@ test("never dispatches for a stale merge, an ineligible or closed PR, base image
     await f.run();
     assert.equal(f.calls.dispatches.length, 0, JSON.stringify(options));
   }
+});
+
+test("retries pending mergeability before deciding", async () => {
+  const f = fixture({ pulls: [{ mergeable: null }, { mergeable: null }] });
+  await f.run();
+  assert.deepEqual(f.calls.pullsGet, [7, 7, 7]);
+  assert.equal(f.calls.dispatches.length, 1);
+});
+
+test("a deleted base branch skips the candidate; other ref errors stay fatal", async () => {
+  const missing = fixture({ refError: 404 });
+  await missing.run();
+  assert.equal(missing.calls.dispatches.length, 0);
+  await assert.rejects(fixture({ refError: 503 }).run());
 });

@@ -20,6 +20,8 @@ case "$url" in
   */manifests/*)
     service="${url#https://ghcr.io/v2/benhook1013/}"
     service="${service%%/*}"
+    # Every lookup must ask for the exact merge tag.
+    [[ -z "${FAKE_EXPECT_TAG:-}" || "${url##*/manifests/}" == "$FAKE_EXPECT_TAG" ]] || exit 7
     if [[ -n "${FAKE_LATE_SERVICE:-}" && "$service" == "$FAKE_LATE_SERVICE" && ! -e "$FAKE_LATE_MARKER" ]]; then
       : >"$FAKE_LATE_MARKER"
       printf 404
@@ -43,6 +45,7 @@ chmod +x "$work/bin/curl" "$work/bin/gh"
 merge="$(printf 'a%.0s' {1..40})"
 base="$(printf 'b%.0s' {1..40})"
 head="$(printf 'c%.0s' {1..40})"
+export FAKE_EXPECT_TAG="pr-merge-${merge}"
 run_wait() {
   PATH="$work/bin:$PATH" GH_TOKEN=x GITHUB_REPOSITORY=benhook1013/FireMUD \
     GHCR_USERNAME=u GHCR_TOKEN=t HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=0 HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \

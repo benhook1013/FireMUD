@@ -124,6 +124,11 @@ jobs:
                   throw new Error(`${artifactName} has expired; publish from a fresh source run (or follow the partial-set manual hold if tags exist).`);
                 }
                 if (exact.length === 0) {
+                  // An upload that succeeded but left no archive means it was deleted.
+                  if (jobs.some(job => (job.steps ?? []).some(step => step.name === "Upload preview image artifact" &&
+                      step.conclusion === "success"))) {
+                    throw new Error(`${artifactName} was uploaded but is gone; publish from a fresh source run.`);
+                  }
                   core.notice(`Source run exported no ${artifactName} archive; nothing to publish.`);
                   return;
                 }

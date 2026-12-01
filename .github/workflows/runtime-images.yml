@@ -110,6 +110,7 @@ jobs:
               "services/",
               ".github/actions/load-workflow-tool-versions/",
               ".github/actions/setup-python/",
+              ".github/actions/setup-gh/",
               "dev-tools/smoke/",
               "dev-tools/minio/",
             ];
@@ -380,15 +381,17 @@ jobs:
             fi
           fi
 
-          # A delayed run of a superseded head must not enter the per-PR smoke
-          # groups, where it would cancel the current head's smoke. An unreadable
-          # PR counts as current so the gate still gets proof.
+          # A delayed run of a superseded comparison (older head, or base before a
+          # retarget) must not enter the per-PR smoke groups, where it would cancel
+          # the current comparison's smoke. An unreadable PR counts as current so
+          # the gate still gets proof.
           HEAD_CURRENT=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            live_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha // ""')" || live_head=""
-            if [[ -n "$live_head" && "$live_head" != "$HEAD_SHA" ]]; then
+            live_pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '"\(.head.sha // "") \(.base.ref // "")"')" || live_pr=""
+            read -r live_head live_base_ref <<<"$live_pr" || true
+            if [[ -n "${live_head:-}" && ( "$live_head" != "$HEAD_SHA" || "${live_base_ref:-}" != "$BASE_REF" ) ]]; then
               HEAD_CURRENT=false
-              echo "::notice::PR head moved to ${live_head}; skipping smoke for superseded head ${HEAD_SHA}."
+              echo "::notice::PR now compares ${live_head} against ${live_base_ref}; skipping smoke for superseded ${HEAD_SHA} against ${BASE_REF}."
             fi
           fi
 
@@ -523,6 +526,7 @@ jobs:
                     "protos/",
                     ".github/actions/load-workflow-tool-versions/",
                     ".github/actions/setup-python/",
+                    ".github/actions/setup-gh/",
                   ];
                   const workflowToolAuthorityPath = "config/workflow-tool-versions.env";
                   const runtimeFiles = new Set([
@@ -631,6 +635,7 @@ jobs:
               "protos/",
               ".github/actions/load-workflow-tool-versions/",
               ".github/actions/setup-python/",
+              ".github/actions/setup-gh/",
             ];
             const runtimeFiles = new Set([
               ".dockerignore",
