@@ -142,7 +142,7 @@ public final class AccountTenantCapacityClient
     do {
       sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
       sampledInstant = clock.instant();
-    } while (-sampledAt.timeRemaining(TimeUnit.MILLISECONDS) > MAX_CLOCK_BRACKET_MILLIS
+    } while (bracketWastesBudget(sampledAt, sampledInstant, absoluteDeadlineMillis)
         && ++brackets < MAX_CLOCK_BRACKETS
         && !maximum.isExpired());
     var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
@@ -172,6 +172,18 @@ public final class AccountTenantCapacityClient
     } catch (StatusRuntimeException failure) {
       throw TenantCapacityAdmissionGrpcCodec.validateFailure(failure);
     }
+  }
+
+  /**
+   * A bracket is retried when it is wide, or when the pause inside it already used up a budget that
+   * the wall sample still shows as positive.
+   */
+  private static boolean bracketWastesBudget(
+      Deadline sampledAt, Instant sampledInstant, long absoluteDeadlineMillis) {
+    long bracketMillis = -sampledAt.timeRemaining(TimeUnit.MILLISECONDS);
+    long wallRemainingMillis = absoluteDeadlineMillis - sampledInstant.toEpochMilli();
+    return bracketMillis > MAX_CLOCK_BRACKET_MILLIS
+        || (wallRemainingMillis > 0 && bracketMillis >= wallRemainingMillis);
   }
 
   /** Converts paired clock samples without resetting the invocation or incoming cap. */

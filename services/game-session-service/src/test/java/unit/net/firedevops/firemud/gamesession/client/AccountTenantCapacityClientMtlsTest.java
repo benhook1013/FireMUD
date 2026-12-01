@@ -251,7 +251,8 @@ class AccountTenantCapacityClientMtlsTest {
 
   @Test
   void resolverMethodTimeoutShortensStandardTlsChannelButNotCapacityChannel() throws Exception {
-    AtomicInteger calls = new AtomicInteger();
+    var observedMillis = new AtomicLong(-1);
+    var releaseStalled = new CountDownLatch(1);
     Server server =
         startServer(
             "account",
@@ -260,13 +261,22 @@ class AccountTenantCapacityClientMtlsTest {
               public void commitTenantCapacityAdmission(
                   CommitTenantCapacityAdmissionRequest request,
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
-                calls.incrementAndGet();
-                try {
-                  TimeUnit.MILLISECONDS.sleep(300);
-                } catch (InterruptedException interrupted) {
-                  Thread.currentThread().interrupt();
+                long remaining =
+                    Objects.requireNonNull(Context.current().getDeadline())
+                        .timeRemaining(TimeUnit.MILLISECONDS);
+                observedMillis.set(remaining);
+                if (remaining < 1_000) {
+                  // Stall a short-deadline call so only its deadline can end it.
+                  try {
+                    if (!releaseStalled.await(10, TimeUnit.SECONDS)) {
+                      observer.onError(Status.ABORTED.asRuntimeException());
+                      return;
+                    }
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                  }
                 }
-                // A recognizable delayed response, distinct from a client-side timeout.
+                // A recognizable response, distinct from a client-side timeout.
                 observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
               }
             });
@@ -287,10 +297,20 @@ class AccountTenantCapacityClientMtlsTest {
                 ? factory.buildChannelWithoutRetries(target, 6565, tls, true)
                 : factory.buildChannel(target, 6565, tls, true);
         try {
+          var stub = AccountServiceGrpc.newBlockingStub(channel);
+          // Warm the channel with an RPC that has no resolver method timeout.
           assertThatThrownBy(() ->
-                  AccountServiceGrpc.newBlockingStub(channel)
-                      .withDeadlineAfter(5, TimeUnit.SECONDS)
-                      .commitTenantCapacityAdmission(wire))
+                  stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+                      .getProfile(
+                          net.firedevops.firemud.account.v1.GetProfileRequest.getDefaultInstance()))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure ->
+                      assertThat(failure.getStatus().getCode())
+                          .isNotEqualTo(Status.Code.DEADLINE_EXCEEDED));
+          observedMillis.set(-1);
+          assertThatThrownBy(() ->
+                  stub.withDeadlineAfter(5, TimeUnit.SECONDS).commitTenantCapacityAdmission(wire))
               .isInstanceOfSatisfying(
                   StatusRuntimeException.class,
                   failure ->
@@ -299,13 +319,19 @@ class AccountTenantCapacityClientMtlsTest {
                               dedicated
                                   ? Status.Code.FAILED_PRECONDITION
                                   : Status.Code.DEADLINE_EXCEEDED));
+          // The deadline Account saw shows which bound applied to each channel.
+          if (dedicated) {
+            assertThat(observedMillis.get()).isGreaterThan(1_000);
+          } else {
+            assertThat(observedMillis.get()).isBetween(0L, 50L);
+          }
         } finally {
           channel.shutdownNow();
           assertThat(channel.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         }
       }
-      assertThat(calls).hasPositiveValue();
     } finally {
+      releaseStalled.countDown();
       registry.deregister(resolver);
       stop(server);
     }

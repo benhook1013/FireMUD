@@ -54,6 +54,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /** Controlled handler and owner SQL-path tests, not physical database or mTLS proof. */
 class AccountTenantCapacityGrpcServiceTest {
+  /** A fixed attempt ID that differs from {@link CapacityAdmissionTestFixture#ATTEMPT}. */
+  private static final UUID WRONG_ATTEMPT_ID =
+      UUID.fromString("5a5a5a5a-5a5a-4a5a-8a5a-5a5a5a5a5a5a");
+
   private enum RetainedEvidence {
     EXACT_QUOTA_DENIAL,
     EXACT_EXPIRY_DENIAL,
@@ -287,7 +291,7 @@ class AccountTenantCapacityGrpcServiceTest {
       when(row.get("admission_attempt_id", UUID.class))
           .thenReturn(
               evidence == RetainedEvidence.WRONG_ATTEMPT
-                  ? UUID.randomUUID()
+                  ? WRONG_ATTEMPT_ID
                   : request.admissionAttemptId());
       when(row.get("mutation_digest", String.class))
           .thenReturn(

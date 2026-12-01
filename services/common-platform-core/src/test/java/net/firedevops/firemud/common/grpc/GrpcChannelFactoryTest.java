@@ -29,6 +29,9 @@ class GrpcChannelFactoryTest {
 
   @Test
   void dedicatedChannelIgnoresResolverMethodTimeouts() throws Exception {
+    // A call carrying the resolver's short deadline (the control) is held until cleanup, so only
+    // a timeout can end it; the dedicated call answers after a delay longer than 50 ms.
+    var releaseControl = new java.util.concurrent.CountDownLatch(1);
     var server =
         NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
             .addService(
@@ -36,7 +39,15 @@ class GrpcChannelFactoryTest {
                   @Override
                   public void ping(PingRequest request, StreamObserver<PingResponse> observer) {
                     try {
-                      TimeUnit.MILLISECONDS.sleep(300);
+                      var deadline = io.grpc.Context.current().getDeadline();
+                      if (deadline != null && deadline.timeRemaining(TimeUnit.SECONDS) < 1) {
+                        if (!releaseControl.await(10, TimeUnit.SECONDS)) {
+                          observer.onError(Status.ABORTED.asRuntimeException());
+                          return;
+                        }
+                      } else {
+                        TimeUnit.MILLISECONDS.sleep(300);
+                      }
                     } catch (InterruptedException interrupted) {
                       Thread.currentThread().interrupt();
                     }
@@ -52,7 +63,8 @@ class GrpcChannelFactoryTest {
     var target = SCHEME + ":///capacity";
     // Each resource is released by the scope opened right after it is acquired.
     try (AutoCloseable stopServer =
-        () -> assertThat(server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)).isTrue()) {
+            () -> assertThat(server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        AutoCloseable release = releaseControl::countDown) {
       var provider = new ShortTimeoutResolverProvider(server.getPort());
       NameResolverRegistry.getDefaultRegistry().register(provider);
       try (AutoCloseable unregister =
@@ -77,6 +89,7 @@ class GrpcChannelFactoryTest {
                     failure ->
                         assertThat(failure.getStatus().getCode())
                             .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+            assertThat(releaseControl.getCount()).as("control response still held").isOne();
             assertThat(ping(dedicated)).isEqualTo(PingResponse.getDefaultInstance());
           }
         }
