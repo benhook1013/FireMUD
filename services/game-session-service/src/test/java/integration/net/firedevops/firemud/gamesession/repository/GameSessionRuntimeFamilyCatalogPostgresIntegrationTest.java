@@ -1556,7 +1556,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(f.indexes())
           .hasEntrySatisfying(
               "gs_region_fence_dispatch_execution",
-              sql -> assertThat(sql).contains("UNIQUE", "fence_dispatch_id IS NOT NULL"))
+              // Keyed by execution_digest alone: one dispatch per execution across transfers.
+              sql ->
+                  assertThat(sql)
+                      .contains("UNIQUE", "(execution_digest)")
+                      .endsWith("WHERE (fence_dispatch_id IS NOT NULL)"))
           .hasEntrySatisfying(
               "gs_region_fence_receipt_execution",
               sql -> assertThat(sql).contains("fence_readback IS NOT NULL"))

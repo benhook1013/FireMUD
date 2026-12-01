@@ -1556,7 +1556,9 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  void acknowledgedRegionBridgeSurvivesRefusedExpiredGrantReplacement() throws Exception {
+  // The replacement is refused for its missing installation handle, before any lease check;
+  // the expired lease does not decide the outcome.
+  void acknowledgedRegionBridgeSurvivesRefusedHandlelessReplacement() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
     try (var compositionPool = newCompositionPool(testSchema)) {

@@ -327,7 +327,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
 
     assertThatThrownBy(() ->
             fixture
-                .scoped(checked(remaining))
+                .scoped(remaining::get)
                 .closeCapacityExecutionOnce(
                     fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
         .isInstanceOf(IllegalStateException.class);
@@ -348,7 +348,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
 
     assertThatThrownBy(() ->
             fixture
-                .scoped(checked(remaining))
+                .scoped(remaining::get)
                 .closeCapacityExecutionOnce(
                     fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
         .isInstanceOf(IllegalStateException.class);
@@ -415,14 +415,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
             eq(TimeUnit.MILLISECONDS));
     verify(fixture.connection).closeAsync();
     verify(fixture.connection, never()).close();
-  }
-
-  private static LongSupplier checked(AtomicLong remaining) {
-    return () -> {
-      long value = remaining.get();
-      if (value <= 0) throw new IllegalStateException("Controlled expired operation");
-      return value;
-    };
   }
 
   private static java.util.concurrent.Semaphore operationPermits() {
