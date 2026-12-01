@@ -1509,8 +1509,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var deadlineObservation = new PreparedTimelineDeadlineObservation(redis.ownerClient(), true);
       world.resetReads();
       // The second source read occurs after Redis preflight, before the irreversible SQL claim.
+      // Record on the test thread that the cutoff was really crossed before the claim.
+      var observedAfterCutoff = new java.util.concurrent.atomic.AtomicLong();
       world.setAfterRead(
-          2, () -> awaitRedisTimelineCutoff(redis.admin(), deadlineObservation.probeCutoff()));
+          2,
+          () -> {
+            awaitRedisTimelineCutoff(redis.admin(), deadlineObservation.probeCutoff());
+            observedAfterCutoff.set(redisTimeMillis(redis.admin()));
+          });
       var owner =
           new CanonicalGameplayRegionLeaseOwner(
               inventory,
@@ -1526,6 +1532,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       // claim was visible outside its transaction. The earlier Redis PROBE sees PREPARED.
       var initialize = new AtomicReference<RedisCommand<Object, Object, Object>>();
       var completed = new CompletableFuture<Object>();
+      var probeResults = new java.util.concurrent.CopyOnWriteArrayList<Object>();
       var observedOwnerCommand =
           new CommandListener() {
             @Override
@@ -1553,6 +1560,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
             @Override
             public void commandSucceeded(CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.EVALSHA
+                  && event.getCommand() != initialize.get()) {
+                probeResults.add(event.getCommand().getOutput().get());
+              }
               if (event.getCommand() != initialize.get()) return;
               completed.complete(event.getCommand().getOutput().get());
             }
@@ -1568,6 +1579,11 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             .as("no INITIALIZE after a pre-claim Redis cutoff; install refusal: %s", failedInstall)
             .isNull();
         assertThat(completed).isNotDone();
+        // PROBE succeeded, Redis time had passed the cutoff, and the SQL gate refused.
+        assertThat(probeResults).containsExactly(1L);
+        assertThat(observedAfterCutoff.get())
+            .isGreaterThanOrEqualTo(deadlineObservation.probeCutoff());
+        assertThat(failedInstall).hasStackTraceContaining("requireBeforeRedisCutoff");
       } finally {
         redis.ownerClient().removeListener(observedOwnerCommand);
       }

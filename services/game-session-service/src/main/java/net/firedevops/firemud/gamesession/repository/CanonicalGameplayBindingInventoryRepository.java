@@ -320,9 +320,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
             expected.transition().transitionId(),
             expected.candidate().bindingRef().bytes(),
             null);
-    // A stopped runtime cannot gain a new timeline claim. A missing launch link is refused by
-    // the exact-binding check that follows.
-    if (runtimeStatus != null && !"RUNNING".equals(runtimeStatus)) {
+    // A stopped runtime, or a binding with no locked launch row, cannot gain a timeline claim.
+    if (runtimeStatus == null
+        && findTransition(transaction, expected.transition().transitionId()) == null) {
+      throw conflict("Durable binding transition does not exist");
+    }
+    if (!"RUNNING".equals(runtimeStatus)) {
       throw conflict("Initial timeline claim requires the exact running runtime");
     }
   }

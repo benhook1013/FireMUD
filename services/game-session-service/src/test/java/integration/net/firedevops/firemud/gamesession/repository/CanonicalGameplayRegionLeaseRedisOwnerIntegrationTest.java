@@ -241,19 +241,56 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       var boundedOwner =
           owner.forHandoffDeadline(applicationClock, applicationClock.millis() + handoffMillis);
 
-      var grant = boundedOwner.acquire(source, 7L, Duration.ofSeconds(30), identity("bounded"));
-      long remainingLeaseMillis = redis.admin().pttl(leaseKey);
-      assertThat(remainingLeaseMillis).isPositive().isLessThanOrEqualTo(handoffMillis);
-      byte[] token = redis.admin().get(leaseKey);
-      assertThat(token).isNotNull();
+      // Record the deadline argument (last ARGV) of each owner EVALSHA.
+      var cutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      io.lettuce.core.event.command.CommandListener cutoffRecorder =
+          new io.lettuce.core.event.command.CommandListener() {
+            @Override
+            public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
+              if (event.getCommand().getType() != CommandType.EVALSHA) return;
+              String arguments = event.getCommand().getArgs().toCommandString();
+              String last = arguments.substring(arguments.lastIndexOf(' ') + 1);
+              cutoffs.add(
+                  last.matches("value<[0-9]+>")
+                      ? Long.parseLong(last.substring("value<".length(), last.length() - 1))
+                      : -1L);
+            }
+          };
+      redis.ownerClient().addListener(cutoffRecorder);
+      try {
+        long redisBefore = redisTimeMillis(redis.admin());
+        var grant = boundedOwner.acquire(source, 7L, Duration.ofSeconds(30), identity("bounded"));
+        long remainingLeaseMillis = redis.admin().pttl(leaseKey);
+        assertThat(remainingLeaseMillis).isPositive().isLessThanOrEqualTo(handoffMillis);
+        // The acquired lease never outlives the cutoff sent with acquisition.
+        long acquireCutoff = cutoffs.get(cutoffs.size() - 1);
+        // Millisecond truncation of TIME and the remaining budget can shift it by a few ms.
+        assertThat(acquireCutoff).isBetween(redisBefore + 1, redisBefore + handoffMillis + 5);
+        assertThat(redis.admin().pexpiretime(leaseKey)).isLessThanOrEqualTo(acquireCutoff);
+        byte[] token = redis.admin().get(leaseKey);
+        assertThat(token).isNotNull();
 
-      boundedOwner.requireCurrent(grant);
-      boundedOwner.renew(grant, Duration.ofSeconds(30));
-      assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(handoffMillis);
-      boundedOwner.renew(grant, Duration.ofSeconds(60));
-      assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(30_000);
-      assertThat(redis.admin().get(leaseKey)).containsExactly(token);
+        boundedOwner.requireCurrent(grant);
+        int beforeRenewals = cutoffs.size();
+        boundedOwner.renew(grant, Duration.ofSeconds(30));
+        assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(handoffMillis);
+        boundedOwner.renew(grant, Duration.ofSeconds(60));
+        assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(30_000);
+        assertThat(redis.admin().get(leaseKey)).containsExactly(token);
+        // Each bounded renewal sends a positive cutoff derived from Redis time, never 0.
+        assertThat(cutoffs.subList(beforeRenewals, cutoffs.size()))
+            .hasSize(2)
+            .allSatisfy(cutoff -> assertThat(cutoff).isBetween(redisBefore + 1, acquireCutoff + 5));
+      } finally {
+        redis.ownerClient().removeListener(cutoffRecorder);
+      }
     }
+  }
+
+  private static long redisTimeMillis(RedisCommands<byte[], byte[]> admin) {
+    var time = admin.time();
+    return Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)) * 1000L
+        + Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII)) / 1000L;
   }
 
   @Test
