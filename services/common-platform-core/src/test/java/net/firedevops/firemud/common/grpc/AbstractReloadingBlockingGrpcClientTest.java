@@ -210,12 +210,20 @@ class AbstractReloadingBlockingGrpcClientTest {
                               return stub.withDeadlineAfter(5, TimeUnit.SECONDS)
                                   .ping(PingRequest.getDefaultInstance());
                             }));
-            try {
+            // Releases both calls before the bounded wait; as a resource, a cleanup failure is
+            // suppressed under a body failure instead of replacing it.
+            try (AutoCloseable stopExecutor =
+                () -> {
+                  startFirst.countDown();
+                  startSecond.countDown();
+                  executor.shutdownNow();
+                  assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+                }) {
               var first = submitCall.apply(startFirst);
               var second = submitCall.apply(startSecond);
               assertThat(selected.await(15, TimeUnit.SECONDS)).isTrue();
               // Bound the lifecycle call: if it waited for the selected calls, the latches would
-              // never be released. A timeout fails here and the finally block releases them.
+              // never be released. A timeout fails here and the executor cleanup releases them.
               var lifecycle =
                   Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
               try {
@@ -246,11 +254,6 @@ class AbstractReloadingBlockingGrpcClientTest {
               assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
               assertThat(calls).hasValue(2);
               assertThat(previous.isShutdown()).isTrue();
-            } finally {
-              startFirst.countDown();
-              startSecond.countDown();
-              executor.shutdownNow();
-              assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
             }
           }
         }

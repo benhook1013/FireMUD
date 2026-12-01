@@ -994,6 +994,19 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
 
+      // A reservation may not be stored to outlive its retained evaluation.
+      Instant evaluatedNow = databaseNow(dsl);
+      var outlivesEvaluation =
+          acceptedAttempt(evaluatedNow, evaluatedNow.plusSeconds(60), evaluatedNow.plusSeconds(90));
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(
+                  status -> insertAcceptedCapacityAttempt(dsl, tenantId, outlivesEvaluation, 1, 2)))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              java.sql.SQLException.class,
+              failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"));
+      assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
+
       var fresh = freshAcceptedAttempt(dsl);
       transaction.executeWithoutResult(
           status -> insertAcceptedCapacityAttempt(dsl, tenantId, fresh, 1, 2));
@@ -1114,7 +1127,6 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       AcceptedCapacityAttempt attempt,
       long expectedHeldUnits,
       long newHeldUnits) {
-    assertThat(attempt.reservationExpiresAt()).isBefore(attempt.evaluationExpiresAt());
     String callerWorkload = "controlled-capacity-fixture";
     dsl.execute(
         "INSERT INTO account_tenant_capacity_evaluations (evaluation_identity, snapshot_identity,"
