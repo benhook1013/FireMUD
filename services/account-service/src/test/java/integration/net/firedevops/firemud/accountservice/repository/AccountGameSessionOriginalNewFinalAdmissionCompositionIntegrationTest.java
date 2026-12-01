@@ -879,7 +879,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String retainedReservation = session.capacityImage();
       String retainedOrigin = session.capacityDecisionImage();
 
-      session.complete(request);
+      // The delayed commitment completes admission: physical COMPLETE session and confirmed
+      // Account issuance for this attempt.
+      var receipt = session.complete(request);
+      assertConfirmed(receipt, session.genesis());
+      assertPhysicalSession(session.gs.physicalSession(), receipt);
       assertThat(observed.calls.get()).isOne();
       assertThat(observed.outcomeReads.get()).isEqualTo(2);
       assertThat(session.capacityDecisionImage()).isEqualTo(retainedOrigin);

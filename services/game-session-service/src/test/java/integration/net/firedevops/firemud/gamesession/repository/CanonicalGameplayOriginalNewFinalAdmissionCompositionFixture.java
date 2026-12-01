@@ -677,6 +677,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         secondCandidateInstallation;
 
     private SecondAdmission() {
+      // Request and transition IDs must be high-entropy UUIDv4 values; name-based (v3) seed IDs
+      // are refused by the admission contract, so they stay random here.
       binding.prepareOtherControllerNew(
           SECOND_ADMISSION_SEED, UUID.randomUUID(), UUID.randomUUID());
       operation = binding.otherOperation(SECOND_ADMISSION_SEED);
