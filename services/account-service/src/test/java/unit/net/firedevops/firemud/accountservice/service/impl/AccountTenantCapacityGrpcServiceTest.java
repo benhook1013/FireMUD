@@ -567,6 +567,10 @@ class AccountTenantCapacityGrpcServiceTest {
                       .setMessage(status.getMessage())
                       .build()));
     }
+    if (expected == Failure.INTERNAL) {
+      // Pin the transport code independently of the shared codec's mapping.
+      assertThat(Status.fromThrowable(error.getValue()).getCode()).isEqualTo(Status.Code.INTERNAL);
+    }
     assertThat(Status.fromThrowable(error.getValue()).getCode())
         .isEqualTo(expectedFailure.getStatus().getCode());
     // The transport description stays fixed too, so no exception text leaks there.

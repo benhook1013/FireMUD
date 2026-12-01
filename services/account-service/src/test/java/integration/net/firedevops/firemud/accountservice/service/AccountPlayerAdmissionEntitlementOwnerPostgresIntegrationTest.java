@@ -567,7 +567,11 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     var originalUsage = f.dsl.fetchSingle(usage, f.tenantId).intoMap();
 
     // PostgreSQL already shows the evaluation expired, so the owner denies before it reads the
-    // delegation or connect scope; their lifetimes do not affect this outcome.
+    // delegation or connect scope. Live sources are read delegation first, so a delegation
+    // read here would mean the denial no longer precedes source qualification.
+    f.onCapacitySourceRead.set(candidate -> {
+      throw new AssertionError("Expired evaluation must not read live sources");
+    });
     var decisionId = new AtomicReference<UUID>();
     assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
         .isInstanceOfSatisfying(
@@ -578,6 +582,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
               decisionId.set(error.durableDenialId());
             });
 
+    assertThat(f.onCapacitySourceRead.getAndSet(null)).as("no live source read").isNotNull();
     var retained = f.capacityOwner.readRetainedAdmissionOutcome(request, PEER).denial();
     assertThat(retained.code()).isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
     assertThat(retained.durableDenialId()).isEqualTo(decisionId.get());
