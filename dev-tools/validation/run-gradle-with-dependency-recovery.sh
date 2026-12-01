@@ -176,11 +176,65 @@ classify_failure_body() {
         cause_lines[10] == "> Received status code 429 from server: Too Many Requests" &&
         cause_lines[11] == "> There is 1 more failure with an identical cause."
     }
+    # Observe this narrow POM failure independently of the older cases.
+    function observe_pom_429(line,   coordinate, pom_coordinate, pom_url) {
+      if (pom_candidate && line == "> Received status code 429 from server: Too Many Requests") {
+        pom_candidate_429 = 1
+      }
+      if (pom_download_step) {
+        if (pom_download_step == 3 && !pom_chain_disabled &&
+            line == "> Repository MavenRepo is disabled due to earlier error below:") {
+          pom_chain_disabled = 1
+          return
+        }
+        # Gradle lists one requester per dependency path. Every path must
+        # start from the same module before the nested POM failure begins.
+        if ((pom_download_step == 2 || pom_download_step == 3 && !pom_chain_disabled) &&
+            index(line, pom_chain[2]) == 1 &&
+            substr(line, length(pom_chain[2]) + 1) ~ /^( > [[:alnum:]_.-]+:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*)*$/) {
+          if (pom_download_step == 3) pom_additional_requesters++
+          pom_download_step = 3
+          return
+        }
+        if (line != pom_chain[pom_download_step]) {
+          pom_mismatch = 1
+          pom_download_step = 0
+        } else if (pom_download_step == 7 || (pom_download_step == 6 && !pom_chain_disabled)) {
+          pom_downloads++
+          pom_disabled_downloads += pom_chain_disabled
+          pom_download_step = 0
+        } else {
+          pom_download_step++
+        }
+        return
+      }
+      if (compile_classpath_wrapper == 1 && resolved_configuration == expected_compile_configuration &&
+          line ~ /^> Could not resolve [[:alnum:]_-]+(\.[[:alnum:]_-]+)*:[[:alnum:]_-][[:alnum:]_.-]*:[0-9][[:alnum:]_.-]*\.$/) {
+        coordinate = line
+        sub(/^> Could not resolve /, "", coordinate)
+        sub(/\.$/, "", coordinate)
+        split(coordinate, pom_coordinate, ":")
+        gsub(/\./, "/", pom_coordinate[1])
+        pom_url = "https://repo.maven.apache.org/maven2/" pom_coordinate[1] "/" pom_coordinate[2] "/" pom_coordinate[3] "/" pom_coordinate[2] "-" pom_coordinate[3] ".pom"
+        pom_chain[1] = "Required by:"
+        pom_chain[2] = "project " quote compile_classpath_module quote
+        pom_chain[3] = line
+        pom_chain[4] = "> Could not get resource " quote pom_url quote "."
+        pom_chain[5] = "> Could not GET " quote pom_url quote "."
+        pom_chain[6] = "> Received status code 429 from server: Too Many Requests"
+        pom_chain[7] = "> There is 1 more failure with an identical cause."
+        pom_chain_disabled = 0
+        pom_download_step = 1
+        pom_candidate = 1
+      }
+    }
     {
       line = trim($0)
       if (line == "" || line == "* What went wrong:") {
         next
       }
+
+      observe_pom_429(line)
 
       # Require the complete matching coordinate, repository path and 429 chain.
       if (jar_download_step) {
@@ -201,7 +255,8 @@ classify_failure_body() {
         next
       }
       if ((buildsrc_jar_resolver || cache_jar_resolver || fixtures_resolver ||
-           (wrapped_cache_cause && resolved_configuration == expected_wrapped_configuration)) &&
+           (wrapped_cache_cause && resolved_configuration == expected_wrapped_configuration) ||
+           (compile_classpath_wrapper && resolved_configuration == expected_compile_configuration)) &&
           line ~ /^> Could not download [[:alnum:]_.-]+\.jar \([[:alnum:]_-]+(\.[[:alnum:]_-]+)*:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*\)$/) {
         artifact_coordinate = line
         sub(/^.*\(/, "", artifact_coordinate)
@@ -213,7 +268,8 @@ classify_failure_body() {
         jar_version = jar_coordinate[3]
         # Gradle may report the requested Guava Android coordinate while
         # the JVM variant resolves its matching JRE artifact and URL.
-        if ((fixtures_resolver || (cache_jar_resolver && !checkstyle_configuration)) &&
+        if ((fixtures_resolver || (cache_jar_resolver && !checkstyle_configuration) ||
+             (compile_classpath_wrapper && resolved_configuration == expected_compile_configuration)) &&
             jar_coordinate[1] == "com.google.guava" &&
             jar_coordinate[2] == "guava" && jar_version ~ /-android$/) {
           jre_version = jar_version
@@ -263,8 +319,11 @@ classify_failure_body() {
         next
       }
       # A JAR-only failure may have only its owning wrapper and resolver root.
-      other_cause_lines++
-      if (other_cause_lines <= 11) cause_lines[other_cause_lines] = line
+      # The same-task cache summary entry is classified by its own rule below.
+      if (line !~ /^- Task /) {
+        other_cause_lines++
+        if (other_cause_lines <= 11) cause_lines[other_cause_lines] = line
+      }
 
       # buildSrc plugin resolution may wrap a pinned dependency HTTP 429 in
       # configuration, repository-disablement and parent-POM context. These
@@ -294,7 +353,7 @@ classify_failure_body() {
         mavenrepo_disabled++
         next
       }
-      if (wrapped_cache_cause && mavenrepo_disabled == 1 &&
+      if ((wrapped_cache_cause || pom_disabled_downloads == 1) && mavenrepo_disabled == 1 &&
           line == "> There is 1 more failure with an identical cause.") {
         next
       }
@@ -338,6 +397,21 @@ classify_failure_body() {
         }
         jooq_wrapper_causes++
         cache_cause++
+        next
+      }
+      # Gradle 9.9 can surface compileClasspath downloads while serializing
+      # JavaCompile.classpath. Admit only this typed, same-module wrapper.
+      if (line ~ /^Configuration cache state could not be cached: field `classpath` of task `:[[:alnum:]-]+:compileJava` of type `org\.gradle\.api\.tasks\.compile\.JavaCompile`: error writing value of type \047org\.gradle\.api\.internal\.artifacts\.configurations\.DefaultResolvableConfiguration\047$/) {
+        module = line
+        sub(/^.* of task `/, "", module)
+        sub(/:compileJava`.*$/, "", module)
+        task_reference = "`" module ":compileJava`"
+        if (cache_task != "" && cache_task != task_reference) invalid++
+        cache_task = task_reference
+        if (compile_classpath_module != "" && compile_classpath_module != module) invalid++
+        compile_classpath_module = module
+        expected_compile_configuration = module ":compileClasspath"
+        compile_classpath_wrapper++
         next
       }
       if (line ~ /^Execution failed for task \047:[[:alnum:]-]+:generateJooq\047 \(registered by plugin \047net\.firedevops\.firemud\.jooq-conventions\047\)\.$/) {
@@ -432,9 +506,14 @@ classify_failure_body() {
         sub(/[.]$/, "", configuration_name)
         quote = sprintf("%c", 39)
         if (substr(configuration_name, 1, 1) == quote) {
+          if (length(configuration_name) < 3 || substr(configuration_name, length(configuration_name)) != quote) {
+            invalid++
+            next
+          }
           configuration_name = substr(configuration_name, 2, length(configuration_name) - 2)
         }
         resolved_configuration = configuration_name
+        if (compile_classpath_wrapper && configuration_name != expected_compile_configuration) invalid++
         if (configuration_name == "classpath") buildsrc_classpath++
         if (configuration_name ~ /^:[[:alnum:]-]+:jooqCodegen$/) {
           jooq_codegen_roots++
@@ -506,10 +585,29 @@ classify_failure_body() {
       invalid++
     }
     END {
+      # A POM 429 chain that did not match its exact coordinate, requester,
+      # and repository response must not fall through to generic retry rules.
+      if (pom_candidate_429 && (pom_mismatch || pom_download_step)) {
+        exit 1
+      }
       if (is_disabled_processor_pom_429()) {
         print "before-compile-cached-configuration-only"
         exit 0
       }
+      # Repository disablement can wrap one matching POM failure with one
+      # exact duplicate-cause summary. Keep it distinct from mixed chains.
+      valid_pom_shape = !mavenrepo_disabled ||
+        (mavenrepo_disabled == 1 && pom_disabled_downloads == 1 && pom_downloads == 1)
+      if (pom_downloads && valid_pom_shape && !invalid && !pom_mismatch && !pom_download_step &&
+          !jar_downloads && !jar_download_step &&
+          compile_classpath_wrapper == 1 && resolved_configuration == expected_compile_configuration &&
+          resolver_roots == 1 &&
+          other_cause_lines == 2 + 7 * pom_downloads + 2 * pom_disabled_downloads + pom_additional_requesters &&
+          cache_summary <= 1) {
+        print "before-compile-cached-configuration-only"
+        exit 0
+      }
+      if (pom_candidate_429) exit 1
       if (invalid || jar_download_step || resolver_roots == 0 || coordinates == 0 ||
           (jar_downloads &&
             (coordinates != jar_downloads || transient != jar_downloads ||
@@ -531,12 +629,22 @@ classify_failure_body() {
              jooq_jar_resource != 1 || jooq_jar_get != 1 ||
              coordinates != 1 || repository_requests != 2 || searched ||
              jooq_wrapper_causes != 1)) ||
+          (compile_classpath_wrapper && jar_downloads &&
+            (compile_classpath_wrapper != 1 || compile_classpath_module == "" ||
+             resolver_roots != 1 || resolved_configuration != expected_compile_configuration ||
+             cache_cause > 1 || compile_task_failure || jar_downloads == 0 ||
+             coordinates != jar_downloads || transient != jar_downloads ||
+             repository_requests != 2 * jar_downloads || searched || repository_urls ||
+             other_cause_lines != 2 ||
+             buildsrc_configuration || buildsrc_context || buildsrc_repository || buildsrc_pom ||
+             mavenrepo_disabled || protoc_connect_timeout || jooq_wrapper_causes || jooq_execution_causes ||
+             wrapped_resolution_causes || fixtures_resolver)) ||
           (!buildsrc_jar_downloads &&
             (buildsrc_configuration || buildsrc_context || buildsrc_repository || buildsrc_pom || buildsrc_http_429) &&
             (buildsrc_configuration != 1 || buildsrc_context == 0 ||
              resolver_roots != 1 || buildsrc_classpath != 1 || buildsrc_http_429 == 0 ||
              cache_cause || compile_task_failure || searched)) ||
-          (cache_summary && (cache_cause == 0 || cache_cause > 2)) ||
+          (cache_summary && ((cache_cause == 0 && !compile_classpath_wrapper) || cache_cause > 2)) ||
           (compile_task_failure && compile_classpath_roots == 0) ||
           (wrapped_resolution_causes &&
             (wrapped_resolution_causes != 1 || resolver_roots != 1 ||
@@ -555,7 +663,7 @@ classify_failure_body() {
       }
       if (checkstyle_configuration) print "before-compile-cached-configuration-only"
       else if (buildsrc_jar_downloads || cache_jar_resolver) print "before-compile-cached"
-      else if (wrapped_resolution_causes || (fixtures_resolver && jar_downloads)) print "before-compile"
+      else if (wrapped_resolution_causes || ((compile_classpath_wrapper || fixtures_resolver) && jar_downloads)) print "before-compile"
       exit 0
     }
   ' "$log_path"
@@ -842,7 +950,7 @@ fi
 retry_refresh=true
 retry_description="with dependency metadata refresh"
 if [[ "$RESOLUTION_BOUNDARY" == before-compile-cached* ]]; then
-  # Avoid revalidating the entire cache after these all-JAR throttling failures.
+  # Preserve usable cached metadata when the failing reads are precisely known.
   retry_refresh=false
   retry_description="with cached dependency metadata"
   for gradle_argument in "${GRADLE_ARGS[@]}"; do

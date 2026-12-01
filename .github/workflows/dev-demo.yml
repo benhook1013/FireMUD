@@ -82,10 +82,13 @@ jobs:
           if [ -z "$IMAGE_TAG" ]; then
             IMAGE_TAG="${HEAD_SHA}"
           fi
-          if [[ -z "$IMAGE_TAG" || ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo "::error title=Invalid dev-demo image tag::Expected a non-empty tag of at most 128 safe characters." >&2
+          # Mutable aliases can point at another commit's images, so a deploy
+          # accepts only the exact head's immutable SHA tag. Destroy ignores it.
+          if [[ "$ACTION" == "deploy" && "${IMAGE_TAG,,}" != "$HEAD_SHA" ]]; then
+            echo "::error title=Invalid dev-demo image tag::The image tag must be the deploy head SHA." >&2
             exit 1
           fi
+          IMAGE_TAG="$HEAD_SHA"
           if [[ "$HOSTNAME" != "dev.preview.firedevops.net" ]]; then
             echo "::error title=Invalid dev-demo hostname::Expected the canonical dev.preview.firedevops.net hostname." >&2
             exit 1
@@ -222,6 +225,17 @@ jobs:
           echo "::error title=Missing Hosted identity requester credentials::Dev-demo deploy requires TRUSTED_HOSTED_IDENTITY_REQUESTER_KUBECONFIG when hosted-controller mode is enabled." >&2
           exit 1
 
+      # Wait for the exact image set before resetting, so a failed registry
+      # lookup leaves the working deployment in place.
+      - name: Wait for develop runtime images
+        if: ${{ steps.cluster-access.outputs.available == 'true' }}
+        env:
+          PREVIEW_GHCR_USERNAME: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_USERNAME }}
+          PREVIEW_GHCR_TOKEN: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_TOKEN }}
+        run: |
+          echo "DEV_DEMO_STAGE=wait-for-images" >> "$GITHUB_ENV"
+          bash ./dev-tools/hosted/shared/wait-for-runtime-images.sh "${{ needs.dev-demo-plan.outputs.image_tag }}"
+
       - name: Reset dev-demo namespace for clean deploy
         if: ${{ steps.cluster-access.outputs.available == 'true' && steps.v2-migration-mode.outputs.activation != 'true' }}
         env:
@@ -324,14 +338,6 @@ jobs:
           PREVIEW_GHCR_TOKEN: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_TOKEN }}
         run: |
           bash ./dev-tools/hosted/shared/ensure-ghcr-pull-secret.sh "${{ needs.dev-demo-plan.outputs.namespace }}"
-
-      - name: Wait for develop runtime images
-        if: ${{ steps.cluster-access.outputs.available == 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "DEV_DEMO_STAGE=wait-for-images" >> "$GITHUB_ENV"
-          bash ./dev-tools/hosted/shared/wait-for-runtime-images.sh "${{ needs.dev-demo-plan.outputs.image_tag }}"
 
       - name: Prepare dev-demo shared gRPC TLS secret
         if: ${{ steps.cluster-access.outputs.available == 'true' && steps.certificate-identity.outputs.mode == 'standalone' }}

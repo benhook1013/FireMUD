@@ -5,7 +5,7 @@ Use this guide when selecting or reporting formatting, checks, documentation val
 ## Code And Documentation
 
 - Java 25 is the build/test toolchain and compile target, matching the production JRE major. Java 25 bytecode is not a Java 21 compatibility target, and compiler and focused-test proof do not replace fresh-image runtime qualification.
-- The lane orchestrator selects required proof by changed boundary. Use focused affected formatting and tests for quick feedback on an implementation or fix, and an appropriate broader integration or merge gate when contract or runtime impact requires it. Independent lanes and helper handoffs alone do not broaden proof.
+- The orchestrator selects required proof by changed boundary. Use focused affected formatting and tests for quick feedback on an implementation or fix, and an appropriate broader integration or merge gate when contract or runtime impact requires it. Independent lanes and helper handoffs alone do not broaden proof.
 - Use canonical commands as relevant: `spotlessApply` with the relevant `spotlessCheck -PfullCheck` or `spotlessJavaCheck -PfullCheck` for formatting-sensitive files (these check tasks are disabled unless `fullCheck` is enabled), and `:<service>:check -PfullCheck` or `check` for a broader gate, through the [local Gradle wrapper](#local-gradle-execution) for heavy local checks.
 - Do not launch separate Gradle processes concurrently when tasks may share generated-source dependencies; use one combined Gradle invocation or the wrapper's serialized path. Independent read-only checks such as script linting may still run in parallel.
 - For focused shell-script checks, from the repository root run `shellcheck -x <scripts>` so sourced repository helpers are followed.
