@@ -280,8 +280,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         // Each bounded renewal sends a positive cutoff derived from Redis time, never 0.
         assertThat(cutoffs.subList(beforeRenewals, cutoffs.size()))
             .hasSize(2)
-            .allSatisfy(
-                cutoff -> assertThat(cutoff).isBetween(redisBefore + 1, acquireCutoff + 5));
+            .allSatisfy(cutoff -> assertThat(cutoff).isBetween(redisBefore + 1, acquireCutoff + 5));
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }
