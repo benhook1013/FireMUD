@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The current implementation substantially persists replay-eligible structured entries in ordered `resume_transcript_entry` rows and uses Redis only as a best-effort cache. Existing proof covers significant durable retention and replay behavior, but it does not prove oversized-entry omission or omission-marker behavior; the current runtime may retain an oversized entry. It does not yet implement this decision completely: durable context is keyed by `gameInstanceId` rather than `playableStateNamespaceId`, the distinct durable `resumeContextGeneration` episode fence is not persisted or enforced, and a first-party explicit logout path can leave private context replayable. Previous documentation contradicted the implemented oversized-entry behavior; this decision resolves the target in favor of a strict ceiling without claiming complete envelope-accounting and marker proof.
+Namespace keying, the durable `resumeContextGeneration` fence, logout invalidation, and strict hard-ceiling and omission-marker behavior are not yet implemented or proved. Status and proof: [Player experience tracker](../../project-management/implementation-tracking/player-experience-commands-and-communication.md).
 
 ## Decision Record
 
