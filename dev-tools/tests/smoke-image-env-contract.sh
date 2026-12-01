@@ -613,6 +613,21 @@ PY_EXPORT
   [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-config.up" ]]
   [[ ! -e "$TEST_OWNERSHIP_DIR/disallowed-compose-operations" ]]
 
+  # Tag-only smoke ignores a leftover source-root override and uses its own
+  # checkout, so it never stages or deletes .env files elsewhere.
+  if ! (
+    GITHUB_ACTIONS=true GITHUB_RUN_ID="$TEST_RUN_ID-tag-root" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$TEST_RUN_ID-tag-root-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      SMOKE_IMAGE_TAG=contract-smoke-tag SMOKE_COMPOSE_CONFIG_ONLY=true \
+      FIREMUD_SMOKE_SOURCE_ROOT="$TEST_OWNERSHIP_DIR/not-a-checkout" \
+      bash "$ROOT_DIR/dev-tools/verify-smoke-images.sh"
+  ) >"$OUT_FILE" 2>"$ERR_FILE"; then
+    cat "$OUT_FILE" "$ERR_FILE" >&2
+    return 1
+  fi
+  [[ ! -e "$TEST_OWNERSHIP_DIR/not-a-checkout" ]]
+
   local invalid_digest_map
   invalid_digest_map="$(jq -c '.postgres = ."world-management-service" | del(."world-management-service")' <<<"$digest_map")"
   FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$invalid_digest_map" \

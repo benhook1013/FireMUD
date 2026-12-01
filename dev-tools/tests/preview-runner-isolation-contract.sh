@@ -391,7 +391,8 @@ else:
 # The plan's local actions and scripts must come from the default branch; the
 # render's PR checkout is exact, unprivileged, and bound to the planned merge.
 plan_checkouts = checkouts(preview_jobs["preview-plan"])
-if len(plan_checkouts) != 1 or plan_checkouts[0].get("with", {}).get("ref") != "${{ github.event.repository.default_branch }}":
+if len(plan_checkouts) != 1 or plan_checkouts[0].get("with", {}).get("ref") != "${{ github.event.repository.default_branch }}" or \
+        plan_checkouts[0].get("with", {}).get("path", ".") not in (".", ""):
     raise AssertionError("preview plan must check out the trusted default branch")
 render_checkouts = checkouts(preview_jobs["preview-render"])
 if [checkout.get("with", {}).get("ref") for checkout in render_checkouts] != [

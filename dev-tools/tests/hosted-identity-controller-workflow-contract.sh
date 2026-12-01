@@ -245,10 +245,13 @@ const warnings = [];
 const outputs = {};
 const base = "a".repeat(40);
 const github = {
-  request: async () => ({ data: {
+  request: async (route, args) => {
+    apiCalls.push([route, args.basehead]);
+    return { data: {
     base_commit: { sha: base }, merge_base_commit: { sha: base },
     status: %s ? "ahead" : "diverged", files: changedFiles,
-  } }),
+  } };
+  },
 };
 process.env.VERIFIED_BASE_SHA = base;
 process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
@@ -298,7 +301,9 @@ assert authority_change["outputs"] == {
     "runtime_smoke_required": "true",
     "controller_smoke_required": "false",
 }
-assert authority_change["apiCalls"] == []
+assert authority_change["apiCalls"] == [
+    ["GET /repos/{owner}/{repo}/compare/{basehead}", "a" * 40 + "..." + "c" * 40]
+]
 
 incomplete_file_list = run_scope([authority_path], changed_file_count=2)
 assert incomplete_file_list["outputs"] == {
@@ -6840,6 +6845,11 @@ grep -Fxq "artifact_name=${canonical_artifact_name}" "$TEMP_DIR/deploy-target-di
 # With an empty association, only the native refs/pull path binds the artifact's PR.
 FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml@refs/pull/900/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
   run_deploy_target_fixture path-bound 0 'action=deploy'
+# With distinct head and merge SHAs, a source run carrying the merge SHA is not the head.
+FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","path":".github/workflows/preview.yml@refs/pull/900/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+FAKE_FIXTURE_WORKFLOW_RUN_HEAD_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee \
+FAKE_FIXTURE_METADATA_MERGE_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee \
+  run_deploy_target_fixture path-merge-as-head 0 'Ignoring artifact not bound to the source run pull request and head.'
 FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml@refs/pull/901/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
   run_deploy_target_fixture path-other-pr 0 'Ignoring artifact not bound to the source path pull request.'
 if grep -Fxq 'action=deploy' "$TEMP_DIR/deploy-target-path-other-pr.output"; then

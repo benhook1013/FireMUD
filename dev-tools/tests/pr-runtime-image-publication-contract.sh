@@ -229,10 +229,10 @@ const runtimeSelector = refreshSelector(
   {repo: {}, payload: {}},
   {warning: () => {}},
 );
-async function refreshDecision(paths) {
+async function refreshDecision(paths, baseRef = "develop") {
   refreshEntries.splice(0, refreshEntries.length, ...paths.map(filename => ({filename})));
   const hasRuntimeChange = await runtimeSelector;
-  return hasRuntimeChange({number: 42, changed_files: refreshEntries.length});
+  return hasRuntimeChange({number: 42, changed_files: refreshEntries.length, base: {ref: baseRef}});
 }
 const handoffCondition = runtimeWorkflow.split("  dispatch-pr-runtime-publication:\n")[1].match(/^    if: \$\{\{ (.*) \}\}$/m)[1]
   .replace(/needs\.([a-z-]+)/g, (_, key) => `needs[${JSON.stringify(key)}]`);
@@ -261,6 +261,10 @@ for (const publishable of ["false", "", undefined]) {
   }
   assert.equal(await smokeDecision(diagnosticPaths), "false", "diagnostics-only changes must not require runtime smoke");
   assert.equal(await refreshDecision(diagnosticPaths), false, "diagnostics-only changes must not select a runtime refresh");
+  // Unpackaged Markdown on main/develop deploys base images; stacked PRs still refresh.
+  assert.equal(await refreshDecision(["services/account-service/README.md"]), false);
+  assert.equal(await refreshDecision(["services/account-service/README.md"], "feature/stack"), true);
+  assert.equal(await refreshDecision(["services/account-service/src/main/resources/runtime.md"]), true);
   for (const path of ["services/game-session-service/Dockerfile", "dev-tools/build-local-smoke-images.sh"]) {
     assert.equal(await smokeDecision([path]), "true", `${path} must continue to require runtime smoke`);
     assert.equal(await refreshDecision([path]), true, `${path} must continue to select a runtime refresh`);
@@ -595,7 +599,7 @@ assert "steps.runtime-images-build.outputs.runtime_compile_failure_path" in evid
 assert evidence["with"]["if-no-files-found"] == "warn"
 assert evidence["with"]["retention-days"] == "3"
 # Every PR runs the workflow; the changes job selects whether images build.
-assert "paths" not in workflow["on"]["pull_request"]
+assert not {"paths", "paths-ignore"} & set(workflow["on"]["pull_request"]), "the native run must start for every PR"
 
 source_tree = fixture / "stacked-source"
 (source_tree / "dev-tools/validation").mkdir(parents=True)

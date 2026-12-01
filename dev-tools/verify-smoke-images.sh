@@ -4,7 +4,12 @@ set -euo pipefail
 # Protected digest qualification uses the trusted workflow's entrypoint with
 # the source commit's Compose files, local fixtures and transport probes.
 SMOKE_TOOLS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ROOT_DIR="${FIREMUD_SMOKE_SOURCE_ROOT:-$SMOKE_TOOLS_ROOT}"
+# The source-root override applies only to protected digest runs; tag-only
+# smoke always uses its own checkout so it never stages files elsewhere.
+ROOT_DIR="$SMOKE_TOOLS_ROOT"
+if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+  ROOT_DIR="${FIREMUD_SMOKE_SOURCE_ROOT:-$SMOKE_TOOLS_ROOT}"
+fi
 DOCKER_DIR="$ROOT_DIR/docker"
 ROOT_ENV_FILE="$ROOT_DIR/.env"
 ROOT_ENV_SAMPLE="$ROOT_DIR/.env.sample"

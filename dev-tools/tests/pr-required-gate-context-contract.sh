@@ -992,6 +992,9 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
         for action, base_ref in (("edited", retarget_change), ("opened", None), ("synchronize", None), ("reopened", None)):
             if not detector_condition or not evaluate(detector_condition, action, base_ref):
                 raise SystemExit(f"CodeQL detector must run for {action} (base change={base_ref})")
+        # Protected pushes rely on the same detector to start analysis.
+        if not evaluate(detector_condition, None, None, event="push"):
+            raise SystemExit("CodeQL detector must run on protected pushes")
         step = result_steps[0]
         if step["env"].get("SHOULD_RUN") != "${{ needs.changes.outputs.should_run }}" or \
            step["env"].get("ANALYZE_RESULT") != "${{ needs.analyze.result }}":

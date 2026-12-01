@@ -93,7 +93,8 @@ def violations(name, workflow):
             # A default or trusted ref is trusted only in this repository.
             if ref in TRUSTED_REFS and options.get("repository") in (None, "${{ github.repository }}"):
                 continue
-            if (name, job_name) in PROTECTED_BRANCH_JOBS:
+            # pull_request_target runs carry PR refs, so no publication exception applies.
+            if (name, job_name) in PROTECTED_BRANCH_JOBS and "pull_request_target" not in triggers(workflow):
                 guard = PROTECTED_BRANCH_JOBS[(name, job_name)]
                 if guard and not guarded(str(job.get("if", "")), guard):
                     found.append(f"{name}:{job_name} publication job can run for PR or dispatch events")
@@ -174,6 +175,8 @@ protected_only = {"on": {"repository_dispatch": {}}, "jobs": {"build-runtime-ima
     "permissions": {"packages": "write"},
     "steps": [{"uses": "actions/checkout@x", "with": {"ref": "x", "persist-credentials": "false"}}]}}}
 assert not violations("runtime-images.yml", protected_only), "a conjunctive protected guard is allowed"
+assert violations("runtime-images.yml", {**protected_only, "on": {"pull_request_target": {}}}), \
+    "a publication exception never covers pull_request_target"
 workflow_secret = {"on": {"workflow_run": {}}, "env": {"TOKEN": "${{ secrets.DEPLOY_TOKEN }}"},
     "jobs": {"build": {"permissions": {"contents": "read"}, "steps": [
         {"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}

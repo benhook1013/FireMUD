@@ -698,10 +698,15 @@ jobs:
                 core.warning(`PR #${pullRequest.number} changed-file metadata was incomplete; refreshing its runtime images.`);
                 return true;
               }
+              // A main/develop PR deploys base images for unpackaged Markdown, as the
+              // preview resolver decides; stacked PRs always need their merge images.
+              const protectedBase = ["main", "develop"].includes(pullRequest.base?.ref);
               return files.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean)).some((path) =>
-                runtimeFiles.has(path) ||
-                runtimePrefixes.some((prefix) => path.startsWith(prefix)) ||
-                path.startsWith("services/")
+                !(protectedBase && path.endsWith(".md") && !path.includes("/src/main/")) && (
+                  runtimeFiles.has(path) ||
+                  runtimePrefixes.some((prefix) => path.startsWith(prefix)) ||
+                  path.startsWith("services/")
+                )
               );
             };
 

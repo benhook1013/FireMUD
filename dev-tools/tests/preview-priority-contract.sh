@@ -3711,4 +3711,14 @@ grep -Fq -- '[[ -z "$labels_json" ]] ||' "$reconciler_workflow"
 grep -Fq -- '! jq -e '\''type == "array"'\'' <<<"$labels_json" >/dev/null' \
   "$reconciler_workflow"
 
+# A mistyped proof flag must not silently disable cleanup proof.
+for flag in True 1 yes 'true '; do
+  if PREVIEW_REQUIRE_CLEANUP_PROOF="$flag" bash "$DELETE_HOSTED_NAMESPACE" pr-901 firemud-pr-901 \
+    >"$TEMP_DIR/proof-flag.out" 2>&1; then
+    echo "cleanup proof flag ${flag} was accepted" >&2
+    exit 1
+  fi
+  grep -Fq 'PREVIEW_REQUIRE_CLEANUP_PROOF must be true or false' "$TEMP_DIR/proof-flag.out"
+done
+
 echo "preview priority contract checks passed"

@@ -126,6 +126,8 @@ FAKE_PRESENT_SERVICES=none-present run_published || fail "absent tag set must bu
 grep -Fxq skip_build=false "$work/output" || fail "absent tag set must build"
 FAKE_PRESENT_SERVICES="$all_services" run_published || fail "complete tag set must skip cleanly"
 grep -Fxq skip_build=true "$work/output" || fail "complete tag set must skip the build"
+grep -Fq "already exist; skipping the rebuild" "$work/out" || fail "complete tag set must report completion"
+if grep -Fq "Partial PR runtime publication" "$work/out"; then fail "a complete tag set is not partial"; fi
 for present in "${all_services% backup-verifier}" "account-service tcp-proxy-service"; do
   FAKE_PRESENT_SERVICES="$present" run_published || fail "a partial set must not fail the refresh"
   grep -Fxq skip_build=true "$work/output" || fail "a rebuild cannot complete a partial set"

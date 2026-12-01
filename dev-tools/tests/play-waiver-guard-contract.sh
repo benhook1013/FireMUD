@@ -23,6 +23,12 @@ gate, = (s for s in workflow["jobs"]["smoke-gate"]["steps"] if s.get("name") == 
 # The enforcement runs whenever the gate executes for a runtime-scoped change.
 assert gate["if"] == "${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}", gate["if"]
 assert str(gate.get("continue-on-error", "false")).lower() == "false"
+assert gate["env"] == {
+    "IMAGE_META_RESULT": "${{ needs.image-meta.result }}",
+    "LOCAL_SMOKE_RESULT": "${{ needs.pr-local-smoke.result }}",
+    "CONTROLLER_SMOKE_RESULT": "${{ needs.pr-controller-smoke.result }}",
+    "CONTROLLER_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.controller_smoke_required }}",
+}, gate["env"]
 Path(sys.argv[2], "gate.sh").write_text(gate["run"])
 PY
 

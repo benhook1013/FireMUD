@@ -11,6 +11,11 @@ release_name="$2"
 wait_seconds="${PREVIEW_NAMESPACE_DELETE_TIMEOUT_SECONDS:-180}"
 expected_namespace_uid="${PREVIEW_EXPECTED_NAMESPACE_UID:-}"
 require_cleanup_proof="${PREVIEW_REQUIRE_CLEANUP_PROOF:-false}"
+# Any value other than exactly true or false would silently disable proof mode.
+if [[ "$require_cleanup_proof" != true && "$require_cleanup_proof" != false ]]; then
+  echo "PREVIEW_REQUIRE_CLEANUP_PROOF must be true or false" >&2
+  exit 2
+fi
 
 if [[ "$namespace" == "dev" ]]; then
   if [[ "$release_name" != "dev" ]]; then
