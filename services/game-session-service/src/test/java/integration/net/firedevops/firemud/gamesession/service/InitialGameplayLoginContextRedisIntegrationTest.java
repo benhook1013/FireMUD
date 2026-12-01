@@ -656,8 +656,8 @@ class InitialGameplayLoginContextRedisIntegrationTest {
       throws Exception {
     var authority = new ControlledAuthority();
     var provider = new TracedProvider(writer);
-    // Positive composition requires replica fsync under shared-runner load.
-    // Keep insufficient-acknowledgement tests on their separate short failure deadline.
+    // This successful replica-AOF composition allows fsync under shared-runner load.
+    // Short acknowledgement deadlines remain covered by the uncertain-closure cases.
     var contexts =
         client(provider, authority, new AcknowledgementPolicy(Profile.REPLICATED, 1, 1, 3_000));
     var account = mock(CanonicalGameplayLoginAccountClient.class);
@@ -714,7 +714,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
     ownedKeys.add(InitialGameplayLoginContextRedisKeys.contextKey(original.callerContextId()));
 
     assertThat(outcome.status())
-        .as("physical original composition observations: %s", provider.traces)
+        .as("original LOGIN physical observations: %s", provider.traces)
         .isEqualTo(InitialGameplayLoginOwner.Status.INSTALLED_NON_ADMITTING);
     assertThat(original.expectedAttemptFence()).isEqualTo(1L);
     assertThat(original.requestId().version()).isEqualTo(4);

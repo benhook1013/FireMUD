@@ -14,7 +14,7 @@ Thank you for your interest in improving the FireMUD Game Platform! This documen
 
 If you're setting up the project for the first time, follow these steps:
 
-1. Review prerequisites in [**Developer Setup**](DEVELOPER_SETUP.md) and install Java 21, Docker, Node.js, and other tools.
+1. Review prerequisites in [**Developer Setup**](DEVELOPER_SETUP.md) and install Java, Docker, Node.js, and other tools.
 2. Clone the repository and confirm the root Gradle wrapper works with `./gradlew help`.
 3. If you want to customize local Docker Compose settings, copy `.env.sample` to `.env` and adjust values as needed.
 4. Start the local stack with `./gradlew devUp` when you need the full source-built environment.
@@ -37,7 +37,7 @@ Work authored by Benjamin James Hook in his current rights-holder capacity does 
 - Follow the repository guidance in [AGENTS.md](./AGENTS.md), with conditional procedures indexed in [developer workflows](./design/developer-workflows/README.md).
 - Use four spaces for indentation and avoid trailing whitespace.
 - Favor immutable data structures, clear method names, and concise classes.
-- Backend code targets Java 21+ with Spring Boot 4.x; frontend code follows standard React/TypeScript conventions.
+- Backend code targets Java 25 with Spring Boot 4.x; frontend code follows standard React/TypeScript conventions.
 - Document public methods and classes with brief Javadoc comments.
 - Install the repository pre-commit hooks with `pre-commit install` if you want lightweight local formatting and file-scoped lint checks on commit.
 

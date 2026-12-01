@@ -6,10 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The target sequence remains incomplete. Current Account responses emit membership lifecycle and authority generation, and text `PLAY` consumes them after fresh entitlement evaluation, before membership/grant and later actor/binding checks. Gameplay requires a coherent membership result and `ACTIVE` admitting membership; public repair is limited to missing or `INACTIVE` membership when the joining policy permits it. The current connect-token endpoint fails closed with `AUTH_UNAVAILABLE` before cached replay or membership, entitlement, grant, and routing-authority reads, so it does not currently validate those authorities. Explicit text `JOIN` remains unavailable. Full caller-target/atomic Account authority, `allowNewGameplayBindings`, grant lifecycle/expiry, and lease-commit behavior remain absent or held. Current implementation and proof limits are recorded in [Account Runtime and Data](../microservices/account-service/runtime-and-data.md#connect-token-issuance-persistence-and-retention) and the [Player Access and Session tracker](../../project-management/implementation-tracking/player-access-and-session.md#capability-status); this record does not upgrade runtime proof.
-
-The current `GameplayHandshakeFilter` accepts one cookie or header, rejects simultaneous carriers, and consumes an untagged replay marker through the generic Cache-bound client, but does not implement ADR 0029's tagged Coordination Redis readiness/fence and quarantine contract. Target player-facing admission remains quarantined until that cutover and proof complete.
-That current parser support does not establish public non-browser issuance or an accepted target non-first-party route/carrier.
+Explicit `JOIN`, connect-token authority validation, full atomic Account authority, `allowNewGameplayBindings`, grant lifecycle, lease commit, and ADR 0029 tagged handshake readiness are not yet implemented; player-facing admission stays quarantined. Status and proof: [Player access and session tracker](../../project-management/implementation-tracking/player-access-and-session.md).
 
 ## Decision Record
 
