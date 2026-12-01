@@ -396,8 +396,10 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerTestSupport {
           tx.execute("SAVEPOINT guarded_region_replacement");
           assertThat(
                   tx.execute(
+                      // A test-only higher fence: nextval would advance the sequence even though
+                      // this probe rolls back.
                       "UPDATE game_session_region_runtime_status SET owner_instance_id=?,"
-                          + "executor_fence=nextval('game_session_region_executor_fence_seq'),"
+                          + "executor_fence=executor_fence+1,"
                           + "lease_token_correlation=? WHERE tenant_id=? AND game_instance_id=? AND region_id=?",
                       successor,
                       "a".repeat(64),

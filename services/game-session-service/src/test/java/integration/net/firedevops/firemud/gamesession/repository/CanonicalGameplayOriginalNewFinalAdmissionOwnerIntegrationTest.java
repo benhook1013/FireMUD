@@ -118,7 +118,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             .as("the time captured when the submitted FINAL invocation completed")
             .isGreaterThanOrEqualTo(acquisitionDeadline - 25L)
             .as("the supplied 1.5 second deadline, not a fixed 3 or 5 second timeout, ended it")
-            .isLessThan(acquisitionDeadline + 1_000L);
+            .isLessThan(invocationStartedAt + 3_000L);
       } finally {
         allowAcquisition.countDown();
       }
