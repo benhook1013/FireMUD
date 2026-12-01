@@ -603,7 +603,8 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
             "game_session_capacity_evidence_budget",
             "game_session_capacity_evidence_charge",
             "game_session_region_owner_transfer",
-            "game_session_region_owner_transfer_item")) {
+            "game_session_region_owner_transfer_item",
+            "game_session_region_transfer_history_budget")) {
       rows.put(
           table,
           fixture

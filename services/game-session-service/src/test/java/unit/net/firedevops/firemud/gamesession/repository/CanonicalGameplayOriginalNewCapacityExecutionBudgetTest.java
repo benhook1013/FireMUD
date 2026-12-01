@@ -893,7 +893,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     ClientOptions options = ClientOptions.builder().autoReconnect(false).build();
     RedisAsyncCommands<byte[], byte[]> commands = mock();
     RedisFuture<String> principal = mock();
-    CompletableFuture<Void> close = new CompletableFuture<>();
+    var closeWaitEntered = new CountDownLatch(1);
+    CompletableFuture<Void> close =
+        new CompletableFuture<>() {
+          @Override
+          public Void get(long timeout, TimeUnit unit)
+              throws InterruptedException,
+                  java.util.concurrent.ExecutionException,
+                  java.util.concurrent.TimeoutException {
+            closeWaitEntered.countDown();
+            return super.get(timeout, unit);
+          }
+        };
     when(redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(connection);
     when(connection.isOpen()).thenReturn(true);
     when(connection.getOptions()).thenReturn(options);
@@ -951,6 +962,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       try {
         assertThat(readbackReturned.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(closeStarted.await(2, TimeUnit.SECONDS)).isTrue();
+        // The worker is in the timed close wait, not merely registering the close.
+        assertThat(closeWaitEntered.await(2, TimeUnit.SECONDS)).isTrue();
         assertPermitRemainsHeld(operations, operationMaximum);
         assertPermitRemainsHeld(background, backgroundMaximum);
         assertThat(close).isNotDone();
