@@ -1010,10 +1010,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       String tag) {
     byte[] key =
         bytes(
-            "session:game:capacity-execution:{"
-                + tag
-                + "}:"
-                + execution.request().admissionAttemptId());
+            CanonicalGameplaySessionRedisKeys.capacityExecution(
+                tag, execution.request().admissionAttemptId()));
     if (!persistent(commands, key, "hash")) throw unavailable();
     Map<byte[], byte[]> raw = await(() -> commands.hgetall(key));
     Map<String, byte[]> result = new LinkedHashMap<>();

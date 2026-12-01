@@ -776,10 +776,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         tenant,
         exactAccountOpenKey,
         issuerBarrier,
-        "session:game:capacity-execution:{"
-            + assignment.tenantGameplayTag()
-            + "}:"
-            + execution.request().admissionAttemptId());
+        CanonicalGameplaySessionRedisKeys.capacityExecution(
+            assignment.tenantGameplayTag(), execution.request().admissionAttemptId()));
   }
 
   private static void requireAccountOpen(

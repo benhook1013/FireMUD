@@ -17,19 +17,30 @@ final class CanonicalGameplayOriginalNewCapacityExecutionHandoffTest {
     var captured = new AtomicReference<CanonicalGameplayOriginalNewCapacityExecutionBudget>();
     var callerThread = new AtomicReference<Thread>();
     var result = new Object();
+    var operations =
+        (java.util.concurrent.Semaphore)
+            java.util.Objects.requireNonNull(
+                org.springframework.test.util.ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    int priorPermits = operations.availablePermits();
+    var permitsAtHandoff = new java.util.concurrent.atomic.AtomicInteger(-1);
     try (var caller = Executors.newVirtualThreadPerTaskExecutor()) {
       var handoff =
           caller.submit(() -> {
             callerThread.set(Thread.currentThread());
-            return CanonicalGameplayOriginalNewCapacityExecutionBudget.runOwned(
-                Clock.systemUTC(),
-                Long.MAX_VALUE,
-                budget -> {
-                  captured.set(budget);
-                  budget.retainUntilAsyncClose(cleanup);
-                  return result;
-                },
-                ignored -> {});
+            var owned =
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.runOwned(
+                    Clock.systemUTC(),
+                    Long.MAX_VALUE,
+                    budget -> {
+                      captured.set(budget);
+                      budget.retainUntilAsyncClose(cleanup);
+                      return result;
+                    },
+                    ignored -> {});
+            // The permit must already be back when the readback is handed to the caller.
+            permitsAtHandoff.set(operations.availablePermits());
+            return owned;
           });
       try {
         Awaitility.await()
@@ -67,6 +78,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionHandoffTest {
         cleanup.complete(null);
       }
       assertThat(handoff.get(2, TimeUnit.SECONDS)).isSameAs(result);
+      assertThat(permitsAtHandoff).hasValue(priorPermits);
     }
   }
 }

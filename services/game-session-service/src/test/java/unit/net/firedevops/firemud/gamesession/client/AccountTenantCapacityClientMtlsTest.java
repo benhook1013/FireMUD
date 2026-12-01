@@ -421,7 +421,7 @@ class AccountTenantCapacityClientMtlsTest {
                 observer.onError(Status.UNAVAILABLE.asRuntimeException());
               }
             });
-    var resolver = new RetryPolicyNameResolverProvider(server.getPort());
+    var resolver = ServiceConfigNameResolverProvider.retryPolicy(server.getPort());
     var registry = NameResolverRegistry.getDefaultRegistry();
     registry.register(resolver);
     try {
@@ -1449,84 +1449,6 @@ class AccountTenantCapacityClientMtlsTest {
 
     private void resetCapturedDeadline() {
       capturedDeadline.set(null);
-    }
-  }
-
-  private static final class RetryPolicyNameResolverProvider extends NameResolverProvider {
-    private final int port;
-
-    private RetryPolicyNameResolverProvider(int port) {
-      this.port = port;
-    }
-
-    @Override
-    protected boolean isAvailable() {
-      return true;
-    }
-
-    @Override
-    protected int priority() {
-      return 0; // The test-only scheme must not replace the registry's default resolver.
-    }
-
-    @Override
-    public String getDefaultScheme() {
-      return "capacity-retry-test";
-    }
-
-    @Override
-    public Collection<Class<? extends SocketAddress>> getProducedSocketAddressTypes() {
-      return List.of(InetSocketAddress.class);
-    }
-
-    @Override
-    public NameResolver newNameResolver(URI targetUri, NameResolver.Args args) {
-      if (!getDefaultScheme().equals(targetUri.getScheme())) return null;
-      var serviceConfig =
-          args.getServiceConfigParser()
-              .parseServiceConfig(
-                  Map.of(
-                      "methodConfig",
-                      List.of(
-                          Map.of(
-                              "name",
-                              List.of(
-                                  Map.of(
-                                      "service",
-                                      AccountServiceGrpc.SERVICE_NAME,
-                                      "method",
-                                      "CommitTenantCapacityAdmission")),
-                              "retryPolicy",
-                              Map.of(
-                                  "maxAttempts",
-                                  2.0,
-                                  "initialBackoff",
-                                  "0.01s",
-                                  "maxBackoff",
-                                  "0.01s",
-                                  "backoffMultiplier",
-                                  1.0,
-                                  "retryableStatusCodes",
-                                  List.of("UNAVAILABLE"))))));
-      return new NameResolver() {
-        @Override
-        public String getServiceAuthority() {
-          return "localhost";
-        }
-
-        @Override
-        public void start(Listener2 listener) {
-          listener.onResult(
-              ResolutionResult.newBuilder()
-                  .setAddresses(
-                      List.of(new EquivalentAddressGroup(new InetSocketAddress("127.0.0.1", port))))
-                  .setServiceConfig(serviceConfig)
-                  .build());
-        }
-
-        @Override
-        public void shutdown() {}
-      };
     }
   }
 
