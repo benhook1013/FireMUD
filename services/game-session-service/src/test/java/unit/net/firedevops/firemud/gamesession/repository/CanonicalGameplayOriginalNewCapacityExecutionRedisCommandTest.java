@@ -280,6 +280,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         }
         caller.get(2, TimeUnit.SECONDS);
         assertThat(close).isNotDone();
+        // Pending disposal still holds the operation permit after the caller has failed.
+        assertThat(operationPermits().availablePermits()).isEqualTo(priorOperations - 1);
         verify(fixture.connection, never()).close();
       } finally {
         close.complete(null);
