@@ -15,11 +15,6 @@ for value in "$@"; do
   fi
 done
 
-if [[ -z "${GH_TOKEN:-}" || -z "${GITHUB_REPOSITORY:-}" ]]; then
-  echo "GH_TOKEN and GITHUB_REPOSITORY are required" >&2
-  exit 1
-fi
-
 export GHCR_USERNAME="${GHCR_USERNAME:-${PREVIEW_GHCR_USERNAME:-}}"
 export GHCR_TOKEN="${GHCR_TOKEN:-${PREVIEW_GHCR_TOKEN:-}}"
 # Missing credentials cannot succeed on a retry.

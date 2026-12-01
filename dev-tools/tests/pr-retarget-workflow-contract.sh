@@ -1343,6 +1343,10 @@ if refresh_required("repository_dispatch", "feature/parent") != "true":
     )
 if refresh_required("repository_dispatch", "develop") != "false":
     raise SystemExit("ordinary develop previews must continue reusing base images")
+if refresh_required("pull_request", "feature/parent") != "true":
+    raise SystemExit("a native PR run on a stacked base must refresh its merge images")
+if refresh_required("pull_request", "develop") != "false":
+    raise SystemExit("a native PR run on develop must not request a refresh")
 if refresh_required(
     "repository_dispatch", "develop", "a" * 40, "base-image"
 ) != "true":

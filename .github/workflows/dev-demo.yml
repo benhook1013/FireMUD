@@ -230,7 +230,6 @@ jobs:
       - name: Wait for develop runtime images
         if: ${{ steps.cluster-access.outputs.available == 'true' }}
         env:
-          GH_TOKEN: ${{ github.token }}
           PREVIEW_GHCR_USERNAME: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_USERNAME }}
           PREVIEW_GHCR_TOKEN: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_TOKEN }}
         run: |

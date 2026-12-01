@@ -33,6 +33,9 @@ marker, = (s for s in steps if s.get("id") == "canonical-play-transition")
 Path(sys.argv[2], "guard.js").write_text(guard["with"]["script"])
 Path(sys.argv[2], "marker.txt").write_text(marker["if"])
 gate, = (s for s in workflow["jobs"]["smoke-gate"]["steps"] if s.get("name") == "Require this run's runtime smoke")
+# GitHub supplies needs.<job>.result only for direct dependencies.
+if set(workflow["jobs"]["smoke-gate"]["needs"]) != {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}:
+    raise SystemExit("Smoke Gate must directly need changes, image-meta and both smoke jobs")
 # The enforcement runs whenever the gate executes for a runtime-scoped change.
 assert gate["if"] == "${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}", gate["if"]
 assert str(gate.get("continue-on-error", "false")).lower() == "false"
@@ -68,7 +71,7 @@ gate() {
 gate success success success true || { echo "Smoke Gate must pass on successful smoke" >&2; exit 1; }
 gate success success skipped false || { echo "Smoke Gate must pass without required controller smoke" >&2; exit 1; }
 for args in "success failure success true" "success success skipped true" "failure success success true" \
-  "success cancelled skipped false"; do
+  "success cancelled skipped false" "success success failure false"; do
   # shellcheck disable=SC2086
   if gate $args; then echo "Smoke Gate must fail for: $args" >&2; exit 1; fi
 done

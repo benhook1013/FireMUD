@@ -82,7 +82,9 @@ def violations(name, workflow):
         # Any secrets reference inside an expression (dot, index or whole context)
         # counts, except the job's own GITHUB_TOKEN.
         text = re.sub(r"secrets(\.GITHUB_TOKEN\b|\[\s*'GITHUB_TOKEN'\s*\])", "", str(job) + str(workflow.get("env", "")))
-        secrets = any(re.search(r"\bsecrets\b", expression) for expression in re.findall(r"\$\{\{(.*?)\}\}", text, re.S))
+        # Quoted string literals inside an expression read no context.
+        secrets = any(re.search(r"\bsecrets\b", re.sub(r"'[^']*'", "", expression))
+                      for expression in re.findall(r"\$\{\{(.*?)\}\}", text, re.S))
         for step in job.get("steps") or []:
             if not str(step.get("uses", "")).startswith("actions/checkout@"):
                 continue
@@ -210,6 +212,10 @@ assert violations("fixture.yml", {"on": {"workflow_run": {}}, "jobs": {"build": 
     "env": {"ALL": "${{ toJSON(secrets) }}"},
     "steps": [{"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}), \
     "passing the whole secrets context reaches candidate checkouts"
+assert not violations("fixture.yml", {"on": {"workflow_run": {}}, "jobs": {"build": {"permissions": {"contents": "read"},
+    "env": {"LABEL": "${{ 'secrets' }}"},
+    "steps": [{"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}), \
+    "a quoted 'secrets' literal is not a secret reference"
 assert not violations("fixture.yml", {"on": {"workflow_run": {}}, "jobs": {"build": {"permissions": {"contents": "read"},
     "env": {"GH_TOKEN": "${{ secrets['GITHUB_TOKEN'] }}"},
     "steps": [{"uses": "actions/checkout@x", "with": {"ref": "refs/pull/1/merge", "persist-credentials": "false"}}]}}}), \

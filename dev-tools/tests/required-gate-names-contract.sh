@@ -7,6 +7,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 python3 - "$ROOT_DIR" <<'PY'
 import sys
+# The owner checks are assertions; optimized Python would drop them.
+if sys.flags.optimize:
+    raise SystemExit("required gate names contract must not run with PYTHONOPTIMIZE")
 from pathlib import Path
 
 import yaml

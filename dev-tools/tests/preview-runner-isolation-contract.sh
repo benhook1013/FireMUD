@@ -108,8 +108,9 @@ if not isinstance(preview_jobs, dict) or not preview_jobs:
     raise AssertionError("preview.yml must define source jobs")
 if not isinstance(trusted_jobs, dict) or not trusted_jobs:
     raise AssertionError("hosted-identity-request.yml must define trusted jobs")
-# pull_request runs PR-authored YAML with a read-only token; trusted work
-# happens only in default-branch workflow_run and repository_dispatch consumers.
+# pull_request runs PR-authored YAML; the reviewed workflow requests read-only
+# permissions (checked below), and trusted work happens only in default-branch
+# workflow_run and repository_dispatch consumers that treat PR artifacts as untrusted.
 if set(preview_triggers) != {"pull_request", "repository_dispatch"}:
     raise AssertionError(
         "preview.yml must use only pull_request and typed repository_dispatch triggers"
