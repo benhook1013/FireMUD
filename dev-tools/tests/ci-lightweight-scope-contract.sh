@@ -149,6 +149,7 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
     [[{filename: "dev-tools/validation/another_test.py", status: "renamed",
       previous_filename: "dev-tools/validation/test_validate_preview_artifact.py"}], true, true, false, true],
     [[{filename: "dev-tools/validation/gradle-run-supervisor.py"}], false],
+    [[{filename: "services/account-service/src/main/java/Example.java"}], false],
     [[{filename: "services/recovery-controller-service/src/main/java/Example.java"}], false],
     [[{filename: "README.md", status: "renamed", previous_filename: "services/new-service/Main.java"}], false],
     [[{filename: "services/new-service/README.md"}], false],
@@ -584,7 +585,6 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/gradle-proof-tooling-contract.sh',
     'bash ./dev-tools/tests/testcontainers-disabled-contract.sh',
     'bash ./dev-tools/tests/pr-retarget-workflow-contract.sh',
-    'bash ./dev-tools/tests/static-analysis-summary-contract.sh',
     'bash ./dev-tools/tests/ci-validation-summary-contract.sh',
     'bash ./dev-tools/tests/security-summary-contract.sh',
     'bash ./dev-tools/tests/pr-runtime-image-publication-contract.sh',
@@ -599,6 +599,9 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/hosted-gateway-bridge-contract.sh',
     'bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh',
     'bash ./dev-tools/tests/preview-runner-isolation-contract.sh',
+    'bash ./dev-tools/tests/privileged-workflow-policy-contract.sh',
+    'bash ./dev-tools/tests/required-gate-names-contract.sh',
+    'bash ./dev-tools/tests/play-waiver-guard-contract.sh',
     'bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh',
     'bash ./dev-tools/tests/preview-ca-recovery-contract.sh',
     'bash ./dev-tools/tests/trust-bootstrap-rbac-contract.sh',
@@ -621,6 +624,7 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/account-workload-namespace-contract.sh',
     'bash ./dev-tools/tests/preview-image-tag-contract.sh',
     'bash ./dev-tools/tests/preview-merge-image-tag-contract.sh',
+    'bash ./dev-tools/tests/wait-for-runtime-images-contract.sh',
     'bash ./dev-tools/tests/overlay-preflight-contract.sh',
     'bash ./dev-tools/tests/validate-external-credentials-contract.sh',
     'bash ./dev-tools/tests/observability-validator-contract.sh',
@@ -2359,7 +2363,7 @@ for path_item in (
 ):
     require_list_item(
         preview,
-        ("on", "pull_request_target", "paths-ignore"),
+        ("on", "pull_request", "paths-ignore"),
         path_item,
         "preview workflow",
     )

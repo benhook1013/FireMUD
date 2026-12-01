@@ -1,6 +1,6 @@
 # Recurring Code Review Sweeps
 
-This is the standing guide for repeated review patterns found by CodeRabbit, human, or AI review. It identifies reusable sweep families; it is not permission for speculative repo-wide churn. [AGENTS.md](../../AGENTS.md) owns always-on process and safety rules; [AI delegation and review](../developer-workflows/ai-delegation-and-review.md) and [validation and runtime proof](../developer-workflows/validation-and-runtime-proof.md) own their conditional procedures. [review-checklists.md](./review-checklists.md) and [testing-focus-areas.md](./testing-focus-areas.md) supply broader completion and regression-risk context.
+This is the standing guide for repeated review patterns found by CodeRabbit, human, or AI review. It identifies reusable sweep families; it is not permission for speculative repo-wide churn. [AGENTS.md](../../AGENTS.md) states always-on intent and safety; [PR lifecycle](../developer-workflows/pr-lifecycle.md#finding-triage), [AI delegation and review](../developer-workflows/ai-delegation-and-review.md), and [validation and runtime proof](../developer-workflows/validation-and-runtime-proof.md) own the procedures. [review-checklists.md](./review-checklists.md) and [testing-focus-areas.md](./testing-focus-areas.md) supply broader completion and regression-risk context.
 
 ## 1. Evidence and Execution Rules
 
@@ -35,7 +35,7 @@ This is the standing guide for repeated review patterns found by CodeRabbit, hum
 
 1. The orchestrator selects one cluster or invariant seam, reads its authoritative architecture/service docs, and records the candidate pattern, boundary, exclusions, mode, and expected proof.
 2. The investigator inventories occurrences with the appendix commands and returns a coverage ledger that distinguishes confirmed instances from search noise.
-3. The implementer receives a disjoint scope and explicit success conditions. The orchestrator retains design decisions, integration, and all `Needs proof` ownership. Select and supervise roles according to [AI delegation and review](../developer-workflows/ai-delegation-and-review.md).
+3. The implementer receives a disjoint scope and explicit success conditions. The orchestrator retains design decisions, integration, and all `Needs proof` ownership. Roles follow [AGENTS.md](../../AGENTS.md#roles), delegation follows [AI delegation and review](../developer-workflows/ai-delegation-and-review.md), and model choice follows [model routing](../developer-workflows/model-routing.md).
 4. The verifier checks the exact public contract, implementation, and focused proof. For runtime, schema, routing, authentication, or packaging changes, it requires the relevant canonical fresh proof rather than stale local state.
 5. The orchestrator records completed validation and exclusions, then either converges every in-scope adopter or leaves a narrowly described follow-up; do not claim a broad sweep from partial coverage.
 
