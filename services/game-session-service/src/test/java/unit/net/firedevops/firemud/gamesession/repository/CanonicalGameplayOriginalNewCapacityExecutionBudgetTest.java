@@ -456,8 +456,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     var owner =
         new CanonicalGameplayRegionLeaseRedisOwner(
             redis, uri, RedisScriptCatalog.fromContributions(List.of()));
+    // Signals when the timed-out worker registers its late-cleanup handler on the handshake.
+    CountDownLatch lateCleanupEntered = new CountDownLatch(1);
     CompletableFuture<StatefulRedisConnection<byte[], byte[]>> handshake =
-        new CompletableFuture<>();
+        new CompletableFuture<>() {
+          @Override
+          public <U> CompletableFuture<U> handle(
+              java.util.function.BiFunction<
+                      ? super StatefulRedisConnection<byte[], byte[]>, Throwable, ? extends U>
+                  fn) {
+            lateCleanupEntered.countDown();
+            return super.handle(fn);
+          }
+        };
     StatefulRedisConnection<byte[], byte[]> connection = mock();
     CompletableFuture<Void> close = new CompletableFuture<>();
     CountDownLatch connected = new CountDownLatch(1);
@@ -497,6 +508,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         assertThat(callerReturned.get()).isGreaterThanOrEqualTo(earliestDeadlineReturn.get());
         assertThat(handshake.isDone()).isFalse();
         assertPermitRemainsHeld(permits, maximum);
+        assertThat(lateCleanupEntered.await(2, TimeUnit.SECONDS)).isTrue();
 
         handshake.complete(connection);
         verify(connection, timeout(1000)).closeAsync();
@@ -1870,9 +1882,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     } finally {
       release.countDown();
       executor.shutdownNow();
-      verify(provider, timeout(2000).times(maximum)).release(connection);
-      awaitResourceAndCancellationWorkerCleanup();
     }
+    // Verified only after every caller is known to have entered acquire().
+    verify(provider, timeout(2000).times(maximum)).release(connection);
+    awaitResourceAndCancellationWorkerCleanup();
   }
 
   @Test
@@ -1949,8 +1962,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     } finally {
       release.countDown();
       executor.shutdownNow();
-      verify(provider, timeout(2000).times(maximum)).release(connection);
     }
+    // Verified only after every caller is known to have entered acquire().
+    verify(provider, timeout(2000).times(maximum)).release(connection);
   }
 
   private static void assertPromptBudgetRefusal(ExecutorService executor, Runnable extra)

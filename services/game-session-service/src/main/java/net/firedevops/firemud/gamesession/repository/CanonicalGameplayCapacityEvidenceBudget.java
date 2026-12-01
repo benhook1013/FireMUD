@@ -179,34 +179,9 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     if (settled != 1) throw unavailable();
   }
 
-  static RetainedCharge reconcileSelectedDenial(
-      DSLContext tx,
-      Request request,
-      String candidateDigest,
-      CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selected,
-      String tag,
-      Refusal denial) {
-    lockBudget(tx, request, tag);
-    var charge = exactCharge(tx, request, candidateDigest, selected, tag);
-    requirePossibleSendWithoutExecution(tx, request, charge);
-    var retained = retainedDenial(charge);
-    if (retained != null) {
-      if (denial != null && !retained.equals(denial)) throw unavailable();
-      return new RetainedCharge(retained, false);
-    }
-    if (denial == null) return new RetainedCharge(null, true);
-    settleDenied(tx, request, candidateDigest, selected, tag, denial);
-    return new RetainedCharge(denial, false);
-  }
-
   /** Replays only a denial already retained by the original selected owner. */
   static RetainedCharge readRetainedDenial(
-      DSLContext tx,
-      Request request,
-      String candidateDigest,
-      String tag,
-      long originalFence,
-      Refusal denial) {
+      DSLContext tx, Request request, String candidateDigest, String tag, long originalFence) {
     lockBudget(tx, request, tag);
     var charge = exactChargeIdentity(tx, request, candidateDigest, tag);
     if (charge == null
@@ -214,21 +189,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
       throw unavailable();
     }
     var retained = retainedDenial(charge);
-    if (retained == null || denial != null && !retained.equals(denial)) throw unavailable();
+    if (retained == null) throw unavailable();
     return new RetainedCharge(retained, false);
-  }
-
-  private static void requirePossibleSendWithoutExecution(
-      DSLContext tx, Request request, Record charge) {
-    if (charge == null
-        || tx.fetchOne(
-                "SELECT 1 FROM game_session_original_new_capacity_execution"
-                    + " WHERE admission_attempt_id=? OR transition_id=? LIMIT 1",
-                request.admissionAttemptId(),
-                request.identity().admissionId())
-            != null) throw unavailable();
-    String state = charge.get("account_send_state", String.class);
-    if (state != null && !"MAY_HAVE_SENT".equals(state)) throw unavailable();
   }
 
   static void requireCharge(DSLContext tx, OriginalNewCapacityExecution execution, String tag) {

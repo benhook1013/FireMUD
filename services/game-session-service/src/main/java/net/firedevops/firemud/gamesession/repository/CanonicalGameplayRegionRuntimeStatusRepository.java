@@ -284,29 +284,32 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
   /** The durable PREPARED-to-INITIALIZING transition grants the sole permission to create meta. */
   Optional<InitialInitializationPermit> beginInitialTimeline(
       TimelinePreparation preparation, Instant now) {
-    return claimInitialTimeline(preparation, now, null, null);
+    return claimInitialTimeline(preparation, now, null, null, () -> {});
   }
 
   Optional<InitialInitializationPermit> beginInitialTimeline(
       TimelinePreparation preparation,
       Instant now,
       CanonicalGameplayBindingInventoryRepository bindingInventory,
-      CanonicalGameplayBindingProvisionalCasEvidence expectedBinding) {
+      CanonicalGameplayBindingProvisionalCasEvidence expectedBinding,
+      Runnable beforeClaim) {
     Objects.requireNonNull(bindingInventory, "bindingInventory");
     Objects.requireNonNull(expectedBinding, "expectedBinding");
+    Objects.requireNonNull(beforeClaim, "beforeClaim");
     if (!preparation.transitionId.equals(expectedBinding.transition().transitionId())
         || !Arrays.equals(preparation.bindingRef, expectedBinding.candidate().bindingRef().bytes())
         || !preparation.bindingGeneration.equals(expectedBinding.candidate().bindingGeneration())) {
       throw unavailable();
     }
-    return claimInitialTimeline(preparation, now, bindingInventory, expectedBinding);
+    return claimInitialTimeline(preparation, now, bindingInventory, expectedBinding, beforeClaim);
   }
 
   private Optional<InitialInitializationPermit> claimInitialTimeline(
       TimelinePreparation preparation,
       Instant now,
       CanonicalGameplayBindingInventoryRepository bindingInventory,
-      CanonicalGameplayBindingProvisionalCasEvidence expectedBinding) {
+      CanonicalGameplayBindingProvisionalCasEvidence expectedBinding,
+      Runnable beforeClaim) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(preparation, "preparation");
     Objects.requireNonNull(now, "now");
@@ -344,6 +347,8 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       // Lock waits and source checks cannot consume the installation deadline and still
       // grant irreversible permission to create Redis meta.
       if (installationBudget != null) installationBudget.check();
+      // The frozen Redis cutoff can precede the local budget by the TIME reply latency.
+      beforeClaim.run();
       var permit = new InitialInitializationPermit(current.operationId, current.sourceDigest());
       int updated =
           transaction.execute(

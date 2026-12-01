@@ -141,8 +141,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           new AtomicReference<CanonicalGameplayOriginalNewCapacityExecutionBudget>();
       var executingDriver = new AtomicReference<PgConnection>();
       var backendPid = new java.util.concurrent.atomic.AtomicInteger();
-      // Use a caller deadline shorter than the owner's five-second ceiling.
-      Context deadline = Context.current().withDeadlineAfter(4, TimeUnit.SECONDS, scheduler);
+      // Cancel the caller only after the real query is observed active, so observer timing on a
+      // slow runner cannot decide the result. Deadline expiry is covered by the budget unit tests.
+      Context.CancellableContext deadline = Context.current().withCancellation();
       try (var execution = Executors.newVirtualThreadPerTaskExecutor()) {
         var caller =
             execution.submit(() -> {
@@ -173,22 +174,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     .isInstanceOf(
                         CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable
                             .class);
-                // The wall-clock cutoff is truncated to whole milliseconds, so allow the gRPC
-                // deadline its last sub-millisecond before asserting that it expired.
-                org.awaitility.Awaitility.await()
-                    .pollInterval(1, TimeUnit.MILLISECONDS)
-                    .atMost(100, TimeUnit.MILLISECONDS)
-                    .untilAsserted(() ->
-                        assertThat(deadline.getDeadline().isExpired())
-                            .as("the active SQL call remained pending through the caller deadline")
-                            .isTrue());
               } finally {
                 deadline.detach(previous);
               }
             });
         try {
+          // Observe within the budget's own five-second ceiling, then cancel.
           org.awaitility.Awaitility.await()
-              .atMost(3, TimeUnit.SECONDS)
+              .atMost(4, TimeUnit.SECONDS)
               .untilAsserted(() -> {
                 int pid = backendPid.get();
                 assertThat(pid).isPositive();
@@ -206,6 +199,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   }
                 }
               });
+          assertThat(caller.isDone()).as("the active SQL call is still pending").isFalse();
+          deadline.cancel(new IllegalStateException("controlled caller cancellation"));
           caller.get(7, TimeUnit.SECONDS);
         } finally {
           execution.shutdownNow();
@@ -854,16 +849,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               issuerOpen(),
               controlledCapacity,
               deadline());
-      assertThat(
-              finalOwner()
-                  .finalizeOriginalNewOnce(
-                      source,
-                      template,
-                      controlledAccountOpen(),
-                      issuerOpen(),
-                      controlledCapacity,
-                      deadline()))
-          .isNotNull();
+      // The caller owns the readback; close it so its session bytes and handle are wiped.
+      try (var readback =
+          finalOwner()
+              .finalizeOriginalNewOnce(
+                  source,
+                  template,
+                  controlledAccountOpen(),
+                  issuerOpen(),
+                  controlledCapacity,
+                  deadline())) {
+        assertThat(readback).isNotNull();
+      }
     }
   }
 

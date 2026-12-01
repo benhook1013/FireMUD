@@ -136,9 +136,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       local = local.minimum(Deadline.after(explicitNanos, TimeUnit.NANOSECONDS));
     }
     // Bound the exported Redis cutoff by what remains of the entry budget after the wall sample,
-    // so a stall before the sample cannot push it past the local cap. Round to the nearest
-    // millisecond so an unstalled operation still exports the full five seconds.
-    long entryMillis = (entryDeadline.timeRemaining(TimeUnit.NANOSECONDS) + 500_000L) / 1_000_000L;
+    // so a stall before the sample cannot push it past the local cap. Round down: rounding up
+    // could let Redis accept a dispatched mutation after the monotonic budget expires.
+    long entryMillis =
+        TimeUnit.NANOSECONDS.toMillis(entryDeadline.timeRemaining(TimeUnit.NANOSECONDS));
     if (nanos <= 0 || entryMillis <= 0 || caller.isCancelled()) throw unavailable();
     try {
       absoluteDeadlineMillis =
@@ -481,7 +482,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   Deadline operationDeadline() {
     check();
     // Snapshot the wall-clock bound too, so an exported RPC deadline never outlives the budget.
-    return deadline.minimum(Deadline.after(remainingNanos(), TimeUnit.NANOSECONDS));
+    // Anchor before sampling, so a pause after the sample cannot extend the exported cap.
+    Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+    return deadline.minimum(sampledAt.offset(remainingNanos(), TimeUnit.NANOSECONDS));
   }
 
   long absoluteDeadlineMillis() {
@@ -876,9 +879,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                         check();
                         return statement(statement);
                       } catch (RuntimeException expired) {
-                        synchronized (resources) {
-                          statement.close();
-                        }
+                        // Close outside the lock so it cannot hold up connection retirement.
+                        statement.close();
                         throw expired;
                       }
                     }

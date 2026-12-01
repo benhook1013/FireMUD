@@ -196,6 +196,9 @@ BEGIN
         PERFORM 1 FROM game_session_original_new_capacity_execution e
         JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=e.transition_id
         JOIN game_session_canonical_binding_transition t ON t.transition_id=e.transition_id
+        -- Reject an allocation version that completion would refuse, so it never takes the slot.
+        JOIN game_session_canonical_tenant_gameplay_tag a ON a.tenant_id=e.tenant_id
+          AND a.tenant_gameplay_tag=NEW.tenant_gameplay_tag AND a.allocation_version=NEW.allocation_version
         WHERE e.execution_digest=NEW.execution_digest AND e.canonical_execution=NEW.canonical_execution
           AND e.tenant_gameplay_tag=NEW.tenant_gameplay_tag AND t.original_new_candidate_digest=NEW.candidate_digest
           AND b.tenant_id=parent.tenant_id AND b.game_instance_id=parent.game_instance_id AND b.region_id=parent.region_id

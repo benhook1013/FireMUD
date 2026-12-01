@@ -2272,6 +2272,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     return new RegionRedisState(
         redis.admin().type(leaseKey),
         asciiString(redis.admin().get(leaseKey)),
+        redis.admin().pexpiretime(leaseKey),
         Map.copyOf(metadata),
         redis.admin().pttl(ascii(metaKey)));
   }
@@ -2410,7 +2411,11 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
 
   // Absolute lease expiry detects a renewal without failing on elapsed time.
   private record RegionRedisState(
-      String leaseType, String leaseValue, Map<String, String> metadata, long metadataTtlMillis) {}
+      String leaseType,
+      String leaseValue,
+      long leaseExpiresAt,
+      Map<String, String> metadata,
+      long metadataTtlMillis) {}
 
   private record RegionBridgeRedisState(
       String leaseValue,

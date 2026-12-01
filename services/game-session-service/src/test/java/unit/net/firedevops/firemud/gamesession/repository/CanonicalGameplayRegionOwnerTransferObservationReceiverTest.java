@@ -93,7 +93,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void observationExpiryCannotExceedTheLocalOperationCap() {
     var fixture = new Fixture();
-    assertThat(fixture.observe(NOW + 60_000L).expiresAtEpochMillis()).isEqualTo(NOW + 5_000L);
+    // The exported cutoff rounds down, so it never exceeds the five-second cap.
+    assertThat(fixture.observe(NOW + 60_000L).expiresAtEpochMillis())
+        .isBetween(NOW + 4_900L, NOW + 5_000L);
   }
 
   @ParameterizedTest

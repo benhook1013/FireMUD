@@ -181,12 +181,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
             candidate.leaseEvidence().carrier().get("authorityTuple"))) throw unavailable();
   }
 
-  /** The retained abort only permits reading or settling one possible-send charge. */
+  /** The retained abort only replays the denial its original owner settled before abort. */
   CanonicalGameplayCapacityEvidenceBudget.RetainedCharge reconcileAbortedDenial(
       CanonicalGameplayAdmissionDecision decision,
       Request request,
       CanonicalGameplayRegionLeaseOwner.Installation installation,
-      Refusal denial,
       long deadline) {
     OriginalNewCapacityExecution.requireOriginalNewRequest(request);
     var installed = installation.status;
@@ -229,30 +228,21 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                           .scopedTags()
                           .readAssignmentForRetainedCapacityExecution(
                               tx, decision.bindingDecisionId());
-                  if (selected.fence() > originalFence) {
-                    // Decision A: a charge with neither execution nor denial blocks the freeze,
-                    // so a successor can only replay a denial its original owner retained.
-                    return CanonicalGameplayCapacityEvidenceBudget.readRetainedDenial(
-                        tx,
-                        request,
-                        source.candidateDigest(),
-                        assignment.tenantGameplayTag(),
-                        originalFence,
-                        denial);
+                  if (selected.fence() == originalFence) {
+                    if (!original
+                        .leaseTokenCorrelation()
+                        .equals(installed.leaseTokenCorrelation())) {
+                      throw unavailable();
+                    }
+                    CanonicalGameplayBindingInventoryRepository.requireCurrentRegionOwner(
+                        tx, installed, false);
                   }
-
-                  if (!original.leaseTokenCorrelation().equals(installed.leaseTokenCorrelation())) {
-                    throw unavailable();
-                  }
-                  CanonicalGameplayBindingInventoryRepository.requireCurrentRegionOwner(
-                      tx, installed, false);
-                  return CanonicalGameplayCapacityEvidenceBudget.reconcileSelectedDenial(
+                  return CanonicalGameplayCapacityEvidenceBudget.readRetainedDenial(
                       tx,
                       request,
                       source.candidateDigest(),
-                      selected,
                       assignment.tenantGameplayTag(),
-                      denial);
+                      originalFence);
                 }));
   }
 

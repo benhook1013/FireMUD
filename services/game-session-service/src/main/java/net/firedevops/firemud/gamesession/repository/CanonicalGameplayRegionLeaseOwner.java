@@ -322,8 +322,12 @@ final class CanonicalGameplayRegionLeaseOwner {
               source,
               incarnation)
           || preparation.phase()
+              == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED
+          // Redis initialized but no owner row committed: held. Lost-completion recovery
+          // needs the owner row, and a fresh grant could never match the original token.
+          || preparation.phase()
               == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                  .INSTALLED) {
+                  .REDIS_INITIALIZED) {
         throw unavailable();
       }
       try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization session =
@@ -371,7 +375,8 @@ final class CanonicalGameplayRegionLeaseOwner {
                               initializationPreparation,
                               clock.instant(),
                               bindingInventory,
-                              beforeClaimEvidence));
+                              beforeClaimEvidence,
+                              session::requireBeforeRedisCutoff));
                 };
         // The claim is single-use: any failure after it leaves INITIALIZING held.
         var permit =

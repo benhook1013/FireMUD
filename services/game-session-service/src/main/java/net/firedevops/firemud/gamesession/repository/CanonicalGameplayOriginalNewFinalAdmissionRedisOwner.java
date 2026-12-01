@@ -1326,21 +1326,38 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       java.util.function.Function<CanonicalGameplayOriginalNewFinalAdmissionRedisOwner, T>
           operation) {
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+        clock, Math.min(operationDeadlineMillis, deadline), budget -> scopedTo(budget, operation));
+  }
+
+  /** Like withinConnectionBudget, but disposes a result the caller never receives. */
+  private <T> T withinConnectionBudget(
+      long deadline,
+      java.util.function.Function<CanonicalGameplayOriginalNewFinalAdmissionRedisOwner, T>
+          operation,
+      java.util.function.Consumer<T> disposeAbandoned) {
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runOwned(
         clock,
         Math.min(operationDeadlineMillis, deadline),
-        budget ->
-            operation.apply(
-                new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                    redisClient,
-                    catalog,
-                    clock,
-                    tenantTags,
-                    () ->
-                        CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
-                            redisClient, budget),
-                    budget::remainingMillis,
-                    budget::awaitAsyncClose,
-                    budget.absoluteDeadlineMillis())));
+        budget -> scopedTo(budget, operation),
+        disposeAbandoned);
+  }
+
+  private <T> T scopedTo(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      java.util.function.Function<CanonicalGameplayOriginalNewFinalAdmissionRedisOwner, T>
+          operation) {
+    return operation.apply(
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+            redisClient,
+            catalog,
+            clock,
+            tenantTags,
+            () ->
+                CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
+                    redisClient, budget),
+            budget::remainingMillis,
+            budget::awaitAsyncClose,
+            budget.absoluteDeadlineMillis()));
   }
 
   private CanonicalGameplayOriginalNewFinalAdmissionRedisOwner withDeadline(long deadline) {
@@ -1412,11 +1429,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       OriginalNewCapacityExecution execution) {
     requireNoAmbientTransaction();
     if (scopedConnection == null) {
+      // The finalized session copy is wiped if the caller never receives it.
       return withinConnectionBudget(
           operationDeadlineMillis,
           owner ->
               owner.readExactPostimages(
-                  keys, candidate, accountOpen, issuerOpen, expectedCharacter, execution));
+                  keys, candidate, accountOpen, issuerOpen, expectedCharacter, execution),
+          (byte[] abandoned) -> wipe(abandoned));
     }
     byte[] sessionKey = ascii(keys.session());
     byte[] characterKey = ascii(keys.characterIndex());

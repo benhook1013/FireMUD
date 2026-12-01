@@ -1371,7 +1371,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   void installationDeadlineDuringSourceRecheckLeavesPreparedPermission() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
-    try (RedisFixture redis = RedisFixture.open()) {
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(testSchema)) {
       var claims = new java.util.concurrent.atomic.AtomicInteger();
       var claimObserver =
           new org.jooq.impl.DefaultExecuteListener() {
@@ -1386,8 +1387,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var statusRepository =
           new CanonicalGameplayRegionRuntimeStatusRepository(
               DSL.using(
-                  testSchema
-                      .dsl()
+                  DSL.using(pool, SQLDialect.POSTGRES)
                       .configuration()
                       .derive(new org.jooq.impl.DefaultExecuteListenerProvider(claimObserver))));
       var redisOwner = redis.owner();
@@ -1475,11 +1475,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  void installationHoldsTheClaimAfterAPhysicalRedisDeadlineRefusal() throws Exception {
+  void installationRefusesTheClaimOnceTheFrozenRedisCutoffHasPassed() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
-    try (RedisFixture redis = RedisFixture.open()) {
-      var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(testSchema.dsl());
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(testSchema)) {
+      var statusRepository =
+          new CanonicalGameplayRegionRuntimeStatusRepository(DSL.using(pool, SQLDialect.POSTGRES));
       var redisOwner = redis.owner();
       WorldFixture world = WorldFixture.open();
       var incarnationSource = new ControlledStableIncarnationSource();
@@ -1560,23 +1562,18 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         var failedInstall =
             catchThrowable(() -> owner.installForTransition(TRANSITION_ID, world.request()));
         assertThat(failedInstall).isInstanceOf(IllegalStateException.class);
+        // The frozen Redis cutoff passed before the SQL claim, so the single-use permission is
+        // never taken and no INITIALIZE is sent.
         assertThat(initialize.get())
-            .as("INITIALIZE after the committed SQL claim; install refusal: %s", failedInstall)
-            .isNotNull();
-        assertThat(timelineCommandCutoff(initialize.get()))
-            .isEqualTo(deadlineObservation.probeCutoff());
-        assertThat(completed.get(2, TimeUnit.SECONDS))
-            .as("physical Redis deadline refusal after dispatch, not local pre-dispatch expiry")
-            .isEqualTo(-3L);
+            .as("no INITIALIZE after a pre-claim Redis cutoff; install refusal: %s", failedInstall)
+            .isNull();
+        assertThat(completed).isNotDone();
       } finally {
         redis.ownerClient().removeListener(observedOwnerCommand);
       }
       world.setAfterRead(2, () -> {});
-      // A definitive -3 after the single-use claim still leaves the scope held.
-      assertHeldWithoutRedisWrites(testSchema.dsl(), statusRepository, redis, source, preparation);
-      assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
-          .isInstanceOf(IllegalStateException.class);
-      assertHeldWithoutRedisWrites(testSchema.dsl(), statusRepository, redis, source, preparation);
+      assertPreparedTimelineUnchanged(
+          testSchema.dsl(), statusRepository, redis, source, preparation);
     } finally {
       dropSchema(testSchema.schema());
     }
@@ -1856,12 +1853,34 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var deadline = initializationNow.toEpochMilli() + 10_000L;
       byte[] originalMetadata = redis.admin().dump(metaKey);
       assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
-      assertThatThrownBy(() ->
-              initializeTimelineWithoutCreationPermission(
-                  redisOwner.forHandoffDeadline(initializationClock, deadline),
-                  preparation,
-                  "replacement"))
-          .isInstanceOf(IllegalStateException.class);
+      // Use the claimed INITIALIZING row: a PREPARED object would be refused before INITIALIZE.
+      var initializing = repository.findTimelinePreparation(source).orElseThrow();
+      assertThat(initializing.phase())
+          .isEqualTo(
+              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INITIALIZING);
+      var evalshaResults = new java.util.concurrent.CopyOnWriteArrayList<Object>();
+      var evalshaObserver =
+          new CommandListener() {
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.EVALSHA) {
+                evalshaResults.add(event.getCommand().getOutput().get());
+              }
+            }
+          };
+      redis.ownerClient().addListener(evalshaObserver);
+      try {
+        assertThatThrownBy(() ->
+                initializeTimelineWithoutCreationPermission(
+                    redisOwner.forHandoffDeadline(initializationClock, deadline),
+                    initializing,
+                    "replacement"))
+            .isInstanceOf(IllegalStateException.class);
+      } finally {
+        redis.ownerClient().removeListener(evalshaObserver);
+      }
+      // PROBE, then the INITIALIZE itself, which refuses (0) without the original grant.
+      assertThat(evalshaResults).containsExactly(0L, 0L);
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
       assertThat(redis.admin().dump(metaKey)).containsExactly(originalMetadata);
       assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
