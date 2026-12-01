@@ -229,7 +229,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     Objects.requireNonNull(grant, "grant");
     Objects.requireNonNull(source, "source");
     Objects.requireNonNull(identity, "runtimeIdentity");
-    if (!grant.source.equals(source)
+    if (!CanonicalGameplayRegionRuntimeStatusRepository.sameRegionSource(grant.source, source)
         || grant.regionEpoch != regionEpoch
         || !grant.ownerService.equals(requireOwnerService(identity))
         || !grant.ownerInstanceId.equals(requireOwnerInstance(identity))) {
@@ -667,9 +667,9 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
 
   private static String requireOwnerInstance(RuntimeIdentity identity) {
     String value = identity.serviceInstanceId();
-    if (value == null || value.isBlank() || !value.equals(value.trim()) || value.length() > 120) {
-      throw unavailable();
-    }
+    // Same owner-id shape as the capacity execution selected_owner_id, so an installed owner can
+    // always be selected for capacity execution.
+    if (value == null || !value.matches("[A-Za-z0-9._:-]{1,120}")) throw unavailable();
     return value;
   }
 

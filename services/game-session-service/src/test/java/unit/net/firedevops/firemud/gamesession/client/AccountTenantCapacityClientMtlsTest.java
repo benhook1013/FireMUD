@@ -338,6 +338,67 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void lostCommitReplyRecoversExactRetainedReservationWithoutAnotherCommit() throws Exception {
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var commits = new AtomicInteger();
+    var reads = new AtomicInteger();
+    var retainedResponse = new AtomicReference<CommitTenantCapacityAdmissionResponse>();
+    var retainedResult =
+        new TenantCapacityAdmission.Result(
+            request.identity(),
+            request.admissionAttemptId(),
+            request.capacityRearmFence(),
+            request.mutationDigest(),
+            UUID.randomUUID(),
+            1,
+            request.evidence().expiresAt(),
+            TenantCapacityAdmission.State.RESERVED,
+            request.evidence().snapshotIdentity(),
+            request.evidence().evaluationIdentity());
+    Server server =
+        startServer(
+            "account",
+            new AccountServiceGrpc.AccountServiceImplBase() {
+              @Override
+              public void commitTenantCapacityAdmission(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                commits.incrementAndGet();
+                var exactRequest = TenantCapacityAdmissionGrpcCodec.parseRequest(wire);
+                assertThat(exactRequest).isEqualTo(request);
+                retainedResponse.set(
+                    TenantCapacityAdmissionGrpcCodec.toResponse(exactRequest, retainedResult));
+                observer.onError(
+                    Status.UNAVAILABLE.withDescription("Reply lost").asRuntimeException());
+              }
+
+              @Override
+              public void readTenantCapacityAdmissionOutcome(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                reads.incrementAndGet();
+                assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
+                observer.onNext(Objects.requireNonNull(retainedResponse.get()));
+                observer.onCompleted();
+              }
+            });
+    try (var client = client(server)) {
+      client.init();
+      assertThatThrownBy(() -> client.commit(request, deadline()))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      assertThat(client.readRetainedAdmissionOutcome(request, deadline()))
+          .isEqualTo(retainedResult);
+      assertThat(commits).hasValue(1);
+      assertThat(reads).hasValue(1);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void resolverRetryPolicyRetriesStandardChannelButNotCapacityCommit() throws Exception {
     AtomicInteger calls = new AtomicInteger();
     Server server =
@@ -596,7 +657,7 @@ class AccountTenantCapacityClientMtlsTest {
               }
 
               @Override
-              public void readTenantCapacityAdmissionDenial(
+              public void readTenantCapacityAdmissionOutcome(
                   CommitTenantCapacityAdmissionRequest wire,
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
                 reads.incrementAndGet();
@@ -685,8 +746,12 @@ class AccountTenantCapacityClientMtlsTest {
                   StatusRuntimeException.class,
                   failure -> {
                     assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNKNOWN);
+                    // A valid commitment is a proven outcome, just not a denial.
                     assertThat(failure.getStatus().getDescription())
-                        .isEqualTo("Account retained admission denial was not proven");
+                        .isEqualTo(
+                            readback == DenialReadback.COMMITMENT
+                                ? "Account retained admission denial was not proven"
+                                : "Account retained admission outcome was not proven");
                   });
         }
       }
@@ -1422,6 +1487,77 @@ class AccountTenantCapacityClientMtlsTest {
     }
   }
 
+  private static final class CallOptionsCapturingManagedChannel extends ManagedChannel {
+    private final ManagedChannel delegate;
+    private final CallOptionsCapturingChannelFactory capture;
+
+    private CallOptionsCapturingManagedChannel(
+        ManagedChannel delegate, CallOptionsCapturingChannelFactory capture) {
+      this.delegate = delegate;
+      this.capture = capture;
+    }
+
+    @Override
+    public <RequestT, ResponseT> ClientCall<RequestT, ResponseT> newCall(
+        MethodDescriptor<RequestT, ResponseT> methodDescriptor, CallOptions callOptions) {
+      capture.callsCreated.incrementAndGet();
+      capture.capturedDeadline.set(callOptions.getDeadline());
+      return delegate.newCall(methodDescriptor, callOptions);
+    }
+
+    @Override
+    public String authority() {
+      return delegate.authority();
+    }
+
+    @Override
+    public ManagedChannel shutdown() {
+      assertThat(delegate.shutdown()).isNotNull();
+      return this;
+    }
+
+    @Override
+    public boolean isShutdown() {
+      return delegate.isShutdown();
+    }
+
+    @Override
+    public boolean isTerminated() {
+      return delegate.isTerminated();
+    }
+
+    @Override
+    public ManagedChannel shutdownNow() {
+      assertThat(delegate.shutdownNow()).isNotNull();
+      return this;
+    }
+
+    @Override
+    public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+      return delegate.awaitTermination(timeout, unit);
+    }
+
+    @Override
+    public ConnectivityState getState(boolean requestConnection) {
+      return delegate.getState(requestConnection);
+    }
+
+    @Override
+    public void notifyWhenStateChanged(ConnectivityState source, Runnable callback) {
+      delegate.notifyWhenStateChanged(source, callback);
+    }
+
+    @Override
+    public void resetConnectBackoff() {
+      delegate.resetConnectBackoff();
+    }
+
+    @Override
+    public void enterIdle() {
+      delegate.enterIdle();
+    }
+  }
+
   /** Test-only resolver that supplies one Account commit method config. */
   private static final class ServiceConfigNameResolverProvider extends NameResolverProvider {
     private final int port;
@@ -1510,77 +1646,6 @@ class AccountTenantCapacityClientMtlsTest {
         @Override
         public void shutdown() {}
       };
-    }
-  }
-
-  private static final class CallOptionsCapturingManagedChannel extends ManagedChannel {
-    private final ManagedChannel delegate;
-    private final CallOptionsCapturingChannelFactory capture;
-
-    private CallOptionsCapturingManagedChannel(
-        ManagedChannel delegate, CallOptionsCapturingChannelFactory capture) {
-      this.delegate = delegate;
-      this.capture = capture;
-    }
-
-    @Override
-    public <RequestT, ResponseT> ClientCall<RequestT, ResponseT> newCall(
-        MethodDescriptor<RequestT, ResponseT> methodDescriptor, CallOptions callOptions) {
-      capture.callsCreated.incrementAndGet();
-      capture.capturedDeadline.set(callOptions.getDeadline());
-      return delegate.newCall(methodDescriptor, callOptions);
-    }
-
-    @Override
-    public String authority() {
-      return delegate.authority();
-    }
-
-    @Override
-    public ManagedChannel shutdown() {
-      assertThat(delegate.shutdown()).isNotNull();
-      return this;
-    }
-
-    @Override
-    public boolean isShutdown() {
-      return delegate.isShutdown();
-    }
-
-    @Override
-    public boolean isTerminated() {
-      return delegate.isTerminated();
-    }
-
-    @Override
-    public ManagedChannel shutdownNow() {
-      assertThat(delegate.shutdownNow()).isNotNull();
-      return this;
-    }
-
-    @Override
-    public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
-      return delegate.awaitTermination(timeout, unit);
-    }
-
-    @Override
-    public ConnectivityState getState(boolean requestConnection) {
-      return delegate.getState(requestConnection);
-    }
-
-    @Override
-    public void notifyWhenStateChanged(ConnectivityState source, Runnable callback) {
-      delegate.notifyWhenStateChanged(source, callback);
-    }
-
-    @Override
-    public void resetConnectBackoff() {
-      delegate.resetConnectBackoff();
-    }
-
-    @Override
-    public void enterIdle() {
-      delegate.enterIdle();
     }
   }
 }

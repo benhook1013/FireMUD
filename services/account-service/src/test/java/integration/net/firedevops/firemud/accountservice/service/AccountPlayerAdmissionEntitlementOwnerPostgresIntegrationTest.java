@@ -392,8 +392,11 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     assertThat(firstReservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
     for (long used = 1; used < quota; used++) {
       var occupying = capacityRequest(f);
-      assertThat(f.capacityOwner.commit(occupying, PEER).state())
-          .isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      var reserved = f.capacityOwner.commit(occupying, PEER);
+      assertThat(reserved.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      var retained = f.capacityOwner.readRetainedAdmissionOutcome(occupying, PEER);
+      assertThat(retained.reservation()).isEqualTo(reserved);
+      assertThat(retained.denial()).isNull();
     }
     String readUsage =
         "SELECT held_units, used_units, usage_revision FROM account_tenant_capacity_usage"
@@ -449,24 +452,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             + " WHERE tenant_uuid=? AND request_id=? AND admission_id=?";
     assertThat(f.dsl.fetchSingle(countDeniedReservations, identity).get("n", Long.class)).isZero();
 
-    // The external no-execution observation is controlled; all Account storage mutations are real.
-    var recovery =
-        new AccountTenantCapacityRecoveryWorker(
-            f.capacityOwner,
-            f.dsl,
-            (occupying, reservation, deadline) ->
-                new AccountTenantCapacityRecoveryWorker.Observation(
-                    PEER,
-                    reservation,
-                    net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(
-                        occupying),
-                    AccountTenantCapacityRecoveryWorker.Disposition
-                        .NOT_EXECUTED_AFTER_AUTHORIZATION,
-                    occupying.admissionAttemptId(),
-                    7,
-                    "sha256:" + "e".repeat(64),
-                    "controlled-owner-no-execution".getBytes(StandardCharsets.US_ASCII)),
-            databaseClock(f.dsl));
+    var recovery = capacityRecoveryWithControlledNoExecution(f);
     Instant evaluationExpiresAt = request.evidence().expiresAt();
     assertThat(f.clock.instant()).isBefore(evaluationExpiresAt);
     f.clock.setInstant(evaluationExpiresAt.plus(1, ChronoUnit.MICROS));
@@ -597,7 +583,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             });
 
     assertThat(f.onCapacitySourceRead.getAndSet(null)).as("no live source read").isNotNull();
-    var retained = f.capacityOwner.readRetainedAdmissionDenial(request, PEER);
+    var retained = f.capacityOwner.readRetainedAdmissionOutcome(request, PEER).denial();
     assertThat(retained.code()).isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
     assertThat(retained.durableDenialId()).isEqualTo(decisionId.get());
     assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
@@ -647,8 +633,9 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
               decisionId.set(error.durableDenialId());
             });
     assertThat(f.onCapacitySourceRead).hasValue(null);
-    assertThat(f.capacityOwner.readRetainedAdmissionDenial(request, PEER).durableDenialId())
-        .isEqualTo(decisionId.get());
+    var retained = f.capacityOwner.readRetainedAdmissionOutcome(request, PEER);
+    assertThat(retained.reservation()).isNull();
+    assertThat(retained.denial().durableDenialId()).isEqualTo(decisionId.get());
     assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isOne();
     assertThat(capacityRows(f.dsl).get("usage")).isEqualTo(original.get("usage"));
     assertThat(capacityRows(f.dsl).get("reservations")).isEmpty();
@@ -765,8 +752,9 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                 assertThat(error.durableDenialId()).isNotNull();
                 decision.set(error.durableDenialId());
               });
-      assertThat(f.capacityOwner.readRetainedAdmissionDenial(attempt, PEER).durableDenialId())
-          .isEqualTo(decision.get());
+      var retained = f.capacityOwner.readRetainedAdmissionOutcome(attempt, PEER);
+      assertThat(retained.reservation()).isNull();
+      assertThat(retained.denial().durableDenialId()).isEqualTo(decision.get());
       assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isOne();
     } else {
       var fresh = freshRearmRequest(f, entitlementRequest, prior);
@@ -829,6 +817,85 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
 
   private static Instant databaseNow(DSLContext dsl) {
     return dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+  }
+
+  @Test
+  void exactRetainedOutcomeReplaysOnlyTheCurrentProofBackedRearmedAttempt() throws Exception {
+    Fixture f = fixture(true, true);
+    var entitlementRequest = f.request();
+    var original = capacityRequest(f, entitlementRequest);
+    var initial = f.capacityOwner.commit(original, PEER);
+    var recovery = capacityRecoveryWithControlledNoExecution(f);
+    recovery.reconcile(
+        original, AccountTenantCapacityRecoveryWorker.NoCommitAction.RETAIN_FOR_REARM);
+    // Build the rearm attempt from fresh evidence after reconciliation, so the evaluation
+    // window cannot elapse before rearm.
+    var next = freshRearmRequest(f, entitlementRequest, original);
+
+    String imageSql =
+        """
+        SELECT (
+            SELECT jsonb_agg(to_jsonb(r) || jsonb_build_object('xmin', r.xmin::text)
+                ORDER BY r.reservation_id)
+            FROM account_tenant_capacity_reservations r
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(d) || jsonb_build_object('xmin', d.xmin::text)
+                ORDER BY d.decision_id)
+            FROM account_capacity_origin_decisions d
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(u) || jsonb_build_object('xmin', u.xmin::text)
+                ORDER BY u.tenant_uuid, u.owner_service)
+            FROM account_tenant_capacity_usage u
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(h) || jsonb_build_object('xmin', h.xmin::text)
+                ORDER BY to_jsonb(h)::text)
+            FROM account_tenant_capacity_attempt_history h
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(e) || jsonb_build_object('xmin', e.xmin::text)
+                ORDER BY to_jsonb(e)::text)
+            FROM account_tenant_capacity_recovery_evidence e
+        )::text
+        """;
+    var preRearm = f.dsl.fetchSingle(imageSql).intoList();
+    assertThatThrownBy(() -> f.capacityOwner.readRetainedAdmissionOutcome(next, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
+    assertThat(f.dsl.fetchSingle(imageSql).intoList()).isEqualTo(preRearm);
+    var rearmed = recovery.rearm(original, next);
+    assertThat(rearmed.reservationId()).isEqualTo(initial.reservationId());
+    assertThat(rearmed.reservationFence()).isEqualTo(initial.reservationFence() + 1);
+
+    var before = f.dsl.fetchSingle(imageSql).intoList();
+
+    var retained = f.capacityOwner.readRetainedAdmissionOutcome(next, PEER);
+    assertThat(retained.reservation()).isEqualTo(rearmed);
+    assertThat(retained.denial()).isNull();
+    assertThatThrownBy(() -> f.capacityOwner.readRetainedAdmissionOutcome(original, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
+    assertThat(f.dsl.fetchSingle(imageSql).intoList()).isEqualTo(before);
+  }
+
+  private static AccountTenantCapacityRecoveryWorker capacityRecoveryWithControlledNoExecution(
+      Fixture f) {
+    // The external no-execution observation is controlled; all Account storage mutations are real.
+    return new AccountTenantCapacityRecoveryWorker(
+        f.capacityOwner,
+        f.dsl,
+        (occupying, reservation, deadline) ->
+            new AccountTenantCapacityRecoveryWorker.Observation(
+                PEER,
+                reservation,
+                net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(
+                    occupying),
+                AccountTenantCapacityRecoveryWorker.Disposition.NOT_EXECUTED_AFTER_AUTHORIZATION,
+                occupying.admissionAttemptId(),
+                7,
+                "sha256:" + "e".repeat(64),
+                "controlled-owner-no-execution".getBytes(StandardCharsets.US_ASCII)),
+        databaseClock(f.dsl));
   }
 
   private static Clock databaseClock(DSLContext dsl) {

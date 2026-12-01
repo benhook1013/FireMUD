@@ -93,11 +93,11 @@ public final class AccountTenantCapacityClient
   }
 
   /**
-   * Recovers an exact immutable denial while the caller owns the original held attempt. Recovery
-   * usually follows an expired or cancelled admission call, so the read runs in a forked Context
-   * bounded only by its own absolute deadline and the five-second cap.
+   * Reads the exact original outcome without granting a second commit. Recovery usually follows an
+   * expired or cancelled admission call, so the read runs in a forked Context bounded only by its
+   * own absolute deadline and the five-second cap.
    */
-  public Refusal readRetainedAdmissionDenial(Request request, long absoluteDeadlineMillis) {
+  public Result readRetainedAdmissionOutcome(Request request, long absoluteDeadlineMillis) {
     Context recovery = Context.current().fork();
     Context previous = recovery.attach();
     final CommitTenantCapacityAdmissionResponse response;
@@ -106,19 +106,35 @@ public final class AccountTenantCapacityClient
           invoke(
               request,
               absoluteDeadlineMillis,
-              AccountServiceBlockingStub::readTenantCapacityAdmissionDenial);
+              AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome);
     } finally {
       recovery.detach(previous);
     }
     try {
-      return TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response)
-          .filter(refusal -> refusal.durableDenialId() != null)
-          .orElseThrow(IllegalArgumentException::new);
+      var refusal = TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response);
+      if (refusal.isPresent()) {
+        var denial = refusal.orElseThrow();
+        if (denial.durableDenialId() == null) throw new IllegalArgumentException();
+        throw new CapacityRefusedException(denial);
+      }
+      return TenantCapacityAdmissionGrpcCodec.requireResponse(request, response);
     } catch (IllegalArgumentException inexactResponse) {
       throw Status.UNKNOWN
-          .withDescription("Account retained admission denial was not proven")
+          .withDescription("Account retained admission outcome was not proven")
           .asRuntimeException();
     }
+  }
+
+  /** Grants settlement evidence only for a durable denial. */
+  public Refusal readRetainedAdmissionDenial(Request request, long absoluteDeadlineMillis) {
+    try {
+      readRetainedAdmissionOutcome(request, absoluteDeadlineMillis);
+    } catch (CapacityRefusedException denial) {
+      return new Refusal(denial.code(), denial.durableDenialId());
+    }
+    throw Status.UNKNOWN
+        .withDescription("Account retained admission denial was not proven")
+        .asRuntimeException();
   }
 
   private CommitTenantCapacityAdmissionResponse invoke(

@@ -26,6 +26,9 @@ import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
+import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
@@ -96,36 +99,48 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
 
-      long admissionAt = CLOCK.millis() + 100L;
-      byte[] finalBytes = finalizeTemplate(templateBytes, admissionAt, SESSION_DURATION_MILLIS);
-      try (var finalized = template.requireFinalizedReadback(finalBytes)) {
-        assertThat(finalized.originalCandidate().bindingDecisionId())
-            .isEqualTo(BINDING_DECISION_ID);
-        assertThat(finalized.admissionAtMillis()).isEqualTo(admissionAt);
-        assertThat(finalized.continuityBindingExpiresAtMillis())
-            .isEqualTo(admissionAt + SESSION_DURATION_MILLIS);
-        assertThat(finalized.authTokenHash()).isEqualTo(hash(fixture.compactJwt));
-        assertThat(finalized.authTokenIssuedAt()).isEqualTo(NOW_SECONDS);
-        assertThat(finalized.authTokenExpiresAt()).isEqualTo(NOW_SECONDS + 240L);
-        assertThat(finalized.tokenGeneration()).isEqualTo("1");
-        assertThat(finalized.issuanceFence()).isEqualTo(TOKEN_FENCE);
-        assertThat(finalized.canonicalSessionDurationMillis()).isEqualTo(SESSION_DURATION_MILLIS);
-        byte[] returnedHandle = finalized.opaqueRebindHandle();
-        try {
-          assertThat(returnedHandle).containsExactly(HANDLE);
+      var execution = capacityExecution(fixture.candidate);
+      try (var bound = template.bindCapacityExecution(execution)) {
+        long admissionAt = CLOCK.millis() + 100L;
+        byte[] boundBytes = bound.finalCasTemplateBytes();
+        // The capacity-bound template still carries unresolved time slots, so it is not readback.
+        assertThatThrownBy(() ->
+                CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(boundBytes, CLOCK))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
+        byte[] finalBytes = finalizeTemplate(boundBytes, admissionAt, SESSION_DURATION_MILLIS);
+        try (var finalized = bound.requireFinalizedReadback(finalBytes)) {
+          assertThat(finalized.originalCandidate().bindingDecisionId())
+              .isEqualTo(BINDING_DECISION_ID);
+          assertThat(finalized.admissionAtMillis()).isEqualTo(admissionAt);
+          assertThat(finalized.continuityBindingExpiresAtMillis())
+              .isEqualTo(admissionAt + SESSION_DURATION_MILLIS);
+          assertThat(finalized.authTokenHash()).isEqualTo(hash(fixture.compactJwt));
+          assertThat(finalized.authTokenIssuedAt()).isEqualTo(NOW_SECONDS);
+          assertThat(finalized.authTokenExpiresAt()).isEqualTo(NOW_SECONDS + 240L);
+          assertThat(finalized.capacityExecutionDigest()).isEqualTo(execution.digest());
+          assertThat(finalized.tokenGeneration()).isEqualTo("1");
+          assertThat(finalized.issuanceFence()).isEqualTo(TOKEN_FENCE);
+          assertThat(finalized.canonicalSessionDurationMillis()).isEqualTo(SESSION_DURATION_MILLIS);
+          byte[] returnedHandle = finalized.opaqueRebindHandle();
+          try {
+            assertThat(returnedHandle).containsExactly(HANDLE);
+          } finally {
+            Arrays.fill(returnedHandle, (byte) 0);
+          }
+          byte[] exactBytes = finalized.canonicalBytes();
+          try {
+            assertThat(exactBytes).containsExactly(finalBytes);
+          } finally {
+            Arrays.fill(exactBytes, (byte) 0);
+          }
+          assertThat(finalized.toString()).doesNotContain(HANDLE_HEX, fixture.compactJwt);
         } finally {
-          Arrays.fill(returnedHandle, (byte) 0);
+          Arrays.fill(boundBytes, (byte) 0);
+          Arrays.fill(finalBytes, (byte) 0);
         }
-        byte[] exactBytes = finalized.canonicalBytes();
-        try {
-          assertThat(exactBytes).containsExactly(finalBytes);
-        } finally {
-          Arrays.fill(exactBytes, (byte) 0);
-        }
-        assertThat(finalized.toString()).doesNotContain(HANDLE_HEX, fixture.compactJwt);
       } finally {
         Arrays.fill(templateBytes, (byte) 0);
-        Arrays.fill(finalBytes, (byte) 0);
       }
     }
   }
@@ -234,10 +249,12 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void strictFinalReaderRejectsUnknownDuplicateTrailingMalformedAndOversizeJson() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var template = template(fixture)) {
+        var unbound = template(fixture);
+        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
       byte[] candidate = template.finalCasTemplateBytes();
       byte[] complete = finalizeTemplate(candidate, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
       try {
+        assertAccepted(template, complete);
         assertDenied(addRootField(complete, "lineageId", "not-persisted"));
         String duplicate =
             new String(complete, StandardCharsets.UTF_8)
@@ -261,11 +278,27 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void strictFinalReaderRejectsMissingNullPlaceholderAndChangedAnchors() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var template = template(fixture)) {
+        var unbound = template(fixture);
+        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
       byte[] templateBytes = template.finalCasTemplateBytes();
       byte[] complete =
           finalizeTemplate(templateBytes, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
       try {
+        assertAccepted(template, complete);
+        // Only the capacity digest changes: the reader requires a well-formed digest, and the
+        // bound template requires its own exact execution.
+        assertDenied(mutate(complete, root -> root.put("capacityExecutionDigest", "UNBOUND")));
+        byte[] otherExecution =
+            mutate(
+                complete, root -> root.put("capacityExecutionDigest", "sha256:" + "0".repeat(64)));
+        // The alternate digest is well formed, so only the bound template comparison rejects it.
+        try (var parsed =
+            CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(
+                otherExecution.clone(), CLOCK)) {
+          assertThat(parsed.capacityExecutionDigest()).isEqualTo("sha256:" + "0".repeat(64));
+        }
+        assertThatThrownBy(() -> template.requireFinalizedReadback(otherExecution))
+            .isInstanceOf(IllegalArgumentException.class);
         assertDenied(mutate(complete, root -> root.remove("rebindHandle")));
         assertDenied(mutate(complete, root -> root.putNull("membershipBaseline")));
         assertDenied(mutate(complete, root -> root.put("bindingGeneration", "2")));
@@ -303,7 +336,8 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
   @Test
   void finalCasReadbackAllowsOnlyAdmissionAndContinuityTimeSlotsToChange() throws Exception {
     try (Fixture fixture = fixture(claims -> {});
-        var template = template(fixture)) {
+        var unbound = template(fixture);
+        var template = unbound.bindCapacityExecution(capacityExecution(fixture.candidate))) {
       byte[] templateBytes = template.finalCasTemplateBytes();
       byte[] complete =
           finalizeTemplate(templateBytes, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
@@ -316,6 +350,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
                 root.put("continuityBindingExpiresAt", Long.toString(admissionAt + 119_999L));
               });
       try {
+        assertAccepted(template, complete);
         assertThatThrownBy(() -> template.requireFinalizedReadback(changed))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
@@ -339,6 +374,14 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
         fixture.candidate, fixture.credential, fixture.verifier, SESSION_DURATION_MILLIS);
   }
 
+  /** Proves the unmutated bound base is valid, so each rejection isolates its own mutation. */
+  private static void assertAccepted(
+      CanonicalGameplayOriginalNewAuthenticatedSession.Template bound, byte[] complete) {
+    try (var accepted = bound.requireFinalizedReadback(complete.clone())) {
+      assertThat(accepted).isNotNull();
+    }
+  }
+
   private static void assertDenied(byte[] bytes) {
     try {
       assertThatThrownBy(
@@ -348,6 +391,65 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
     } finally {
       Arrays.fill(bytes, (byte) 0);
     }
+  }
+
+  private static OriginalNewCapacityExecution capacityExecution(
+      CanonicalGameplayOriginalNewCandidate candidate) throws Exception {
+    var target = candidate.targetEvidence();
+    var at = CLOCK.instant();
+    var request =
+        CapacityAdmissionTestFixture.playerRequestFor(
+            new TenantCapacityAdmission.PlayerContext(
+                ACCOUNT_ID,
+                TENANT_ID,
+                PLAYABLE_NAMESPACE_ID,
+                GAME_INSTANCE_ID,
+                CHARACTER_ID,
+                SESSION_ID,
+                REALM_ID,
+                REQUEST_ID,
+                "SHARED"),
+            BINDING_DECISION_ID,
+            CapacityAdmissionTestFixture.ATTEMPT,
+            NAMESPACE,
+            Map.ofEntries(
+                Map.entry("targetClass", "PUBLIC_PRODUCTION"),
+                Map.entry("characterCreationPolicy", "PRESEEDED_ONLY"),
+                Map.entry("targetNamespace", NAMESPACE),
+                Map.entry("tenantId", TENANT_ID.toString()),
+                Map.entry("tenantSlug", target.tenantSlug()),
+                Map.entry("worldSlug", target.worldSlug()),
+                Map.entry("realmId", REALM_ID.toString()),
+                Map.entry("realmSlug", target.realmSlug()),
+                Map.entry("playableStateNamespaceId", PLAYABLE_NAMESPACE_ID.toString()),
+                Map.entry("playableStateScope", "SHARED"),
+                Map.entry("gameInstanceId", GAME_INSTANCE_ID.toString()),
+                Map.entry("canonicalVersionId", VERSION_ID.toString()),
+                Map.entry("catalogRevision", Long.toString(target.catalogRevision())),
+                Map.entry("pointerVersion", Long.toString(target.pointerVersion())),
+                Map.entry("activeWorldEpoch", Long.toString(target.activeWorldEpoch())),
+                Map.entry("evaluatedAt", at.minusSeconds(1).toString()),
+                Map.entry("connectScopeExpiresAt", at.plusSeconds(120).toString())),
+            at);
+    var reservation =
+        new TenantCapacityAdmission.Result(
+            request.identity(),
+            request.admissionAttemptId(),
+            request.capacityRearmFence(),
+            request.mutationDigest(),
+            RESERVATION_ID,
+            1,
+            request.evidence().expiresAt(),
+            TenantCapacityAdmission.State.RESERVED,
+            request.evidence().snapshotIdentity(),
+            request.evidence().evaluationIdentity());
+    return new OriginalNewCapacityExecution(
+        request,
+        reservation,
+        BINDING_DECISION_ID,
+        "sha256:" + hash(candidate.canonicalBytes()),
+        "controlled-owner",
+        1);
   }
 
   private static byte[] finalizeTemplate(byte[] template, long admissionAt, long duration)
