@@ -38,6 +38,8 @@ import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfil
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.gamesession.v1.CanonicalPlayableTargetEvidence;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Shape and tuple checks only; these carriers grant no Account or gameplay authority. */
@@ -48,6 +50,8 @@ class AccountGameplayAdmissionLeaseGrpcCodecTest {
   private static final UUID ACCOUNT_ID = UUID.fromString("11111111-1111-4111-8111-111111111111");
   private static final UUID TENANT_ID = UUID.fromString("22222222-2222-4222-8222-222222222222");
   private static final UUID OTHER = UUID.fromString("44444444-4444-4444-8444-444444444444");
+  // Distinct from the fixture admission UUID so reservation identity is checked on its own.
+  private static final UUID RESERVATION = UUID.fromString("7e57ab1e-0000-4000-8000-0000000000aa");
   private static final UUID DECISION_ID = UUID.fromString("77777777-7777-4777-8777-777777777777");
   private static final UUID CLEANUP_ID = UUID.fromString("88888888-8888-4888-8888-888888888888");
   private static final UUID VERSION_ID = UUID.fromString("99999999-9999-4999-8999-999999999999");
@@ -55,12 +59,16 @@ class AccountGameplayAdmissionLeaseGrpcCodecTest {
   private static final UUID HOLD_FENCE = UUID.fromString("66666666-6666-4666-8666-666666666666");
   private static final JsonMapper JSON = JsonMapper.builder().build();
 
-  @Test
-  void committedCapacityConfirmationRequiresExactPairedRequestAndQualifiedResult() {
+  @ParameterizedTest
+  @EnumSource(
+      value = TenantCapacityAdmission.State.class,
+      names = {"RESERVED", "FINALIZED"})
+  void committedCapacityConfirmationRequiresExactPairedRequestAndQualifiedResult(
+      TenantCapacityAdmission.State state) {
     var original = lease();
     byte[] leaseBytes = original.canonicalJson().getBytes(StandardCharsets.UTF_8);
     var attempt = CapacityAdmissionTestFixture.playerRequest();
-    var selector = new CommittedCapacityRequest(attempt, OTHER, 1);
+    var selector = new CommittedCapacityRequest(attempt, RESERVATION, 1);
     var wire =
         AccountGameplayAdmissionLeaseGrpcCodec.toConfirmOriginalNewGameplayAdmissionRequest(
             JWT, leaseBytes, selector);
@@ -74,10 +82,10 @@ class AccountGameplayAdmissionLeaseGrpcCodecTest {
             attempt.admissionAttemptId(),
             attempt.capacityRearmFence(),
             attempt.mutationDigest(),
-            OTHER,
+            RESERVATION,
             1,
             attempt.evidence().expiresAt(),
-            TenantCapacityAdmission.State.RESERVED,
+            state,
             attempt.evidence().snapshotIdentity(),
             attempt.evidence().evaluationIdentity());
     var response =
@@ -106,6 +114,13 @@ class AccountGameplayAdmissionLeaseGrpcCodecTest {
                     0,
                     nested.toBuilder()
                         .setCommitment(0, commitment.toBuilder().setReservationFence(0, 2)))
+                .build(),
+            response.toBuilder()
+                .setCommittedCapacityResult(
+                    0,
+                    nested.toBuilder()
+                        .setCommitment(
+                            0, commitment.toBuilder().setReservationId(0, OTHER.toString())))
                 .build(),
             response.toBuilder()
                 .setCommittedCapacityResult(

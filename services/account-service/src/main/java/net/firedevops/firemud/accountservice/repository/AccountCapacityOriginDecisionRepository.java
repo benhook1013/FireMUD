@@ -44,24 +44,19 @@ public final class AccountCapacityOriginDecisionRepository {
     retain(request, "ACCEPTED", null);
   }
 
-  /** Caller has locked Account and verified no exact or conflicting reservation exists. */
-  public UUID refuse(Request request) {
-    return retain(request, "NO_ACCEPT", null).get("decision_id", UUID.class);
-  }
-
   /** Replays an exact durable refusal before any mutable eligibility check. */
   public Refusal retainedAdmissionDenial(Request request) {
     return admissionDenial(find(request));
   }
 
   /** Historical recovery SELECT, never part of the mutation transaction. */
-  public Refusal readRetainedAdmissionDenial(Request request) {
+  public Record readExactDecision(Request request) {
     if (!TransactionSynchronizationManager.isActualTransactionActive()
         || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw unavailable();
-    return admissionDenial(findExact(request));
+    return findExact(request);
   }
 
-  private static Refusal admissionDenial(Record row) {
+  public static Refusal admissionDenial(Record row) {
     if (row == null) return null;
     if (!"NO_ACCEPT".equals(row.get("decision", String.class))) throw conflict();
     String code = row.get("refusal_code", String.class);
@@ -86,7 +81,7 @@ public final class AccountCapacityOriginDecisionRepository {
     requireFreshAttemptBinding(request, canonicalPayload);
     int inserted =
         dsl.execute(
-            "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload, decision, decision_id, refusal_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload, decision, decision_id, refusal_code, evaluation_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             request.identity().tenantId(),
             request.identity().requestId(),
             request.identity().admissionId(),
@@ -96,7 +91,8 @@ public final class AccountCapacityOriginDecisionRepository {
             canonicalPayload,
             decision,
             UUID.randomUUID(),
-            refusalCode);
+            refusalCode,
+            "ACCEPTED".equals(decision) ? request.evidence().evaluationIdentity() : null);
     if (inserted != 0 && inserted != 1) throw unavailable();
     Record row = find(request, canonicalPayload);
     if (row == null) {
@@ -153,11 +149,16 @@ public final class AccountCapacityOriginDecisionRepository {
   }
 
   private static void requireExact(Request request, Record row, byte[] canonicalPayload) {
+    String decision = row.get("decision", String.class);
     if (!request.admissionAttemptId().equals(row.get("admission_attempt_id", UUID.class))
         || !request.mutationDigest().equals(row.get("mutation_digest", String.class))
         || !Arrays.equals(canonicalPayload, row.get("canonical_payload", byte[].class))
         || row.get("decision_id", UUID.class) == null
-        || !("ACCEPTED".equals(row.get("decision", String.class))
-            || "NO_ACCEPT".equals(row.get("decision", String.class)))) throw conflict();
+        || !("NO_ACCEPT".equals(decision)
+            || ("ACCEPTED".equals(decision)
+                && request
+                    .evidence()
+                    .evaluationIdentity()
+                    .equals(row.get("evaluation_identity", String.class))))) throw conflict();
   }
 }

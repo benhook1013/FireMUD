@@ -137,9 +137,15 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
       try {
         if (fixture != null) fixture.close();
       } finally {
-        if (adminConnection != null) adminConnection.close();
-        if (ownerClient != null) ownerClient.shutdown(Duration.ZERO, Duration.ofSeconds(2));
-        if (administrator != null) administrator.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+        try {
+          if (adminConnection != null) adminConnection.close();
+        } finally {
+          try {
+            if (ownerClient != null) ownerClient.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+          } finally {
+            if (administrator != null) administrator.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+          }
+        }
       }
     }
   }
@@ -418,15 +424,19 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
           var tx = org.jooq.impl.DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           tx.execute("SAVEPOINT guarded_region_replacement");
-          tx.execute(
-              "UPDATE game_session_region_runtime_status SET owner_instance_id=?,"
-                  + "executor_fence=nextval('game_session_region_executor_fence_seq'),"
-                  + "lease_token_correlation=? WHERE tenant_id=? AND game_instance_id=? AND region_id=?",
-              successor,
-              "a".repeat(64),
-              source.tenantId(),
-              source.gameInstanceId(),
-              source.regionId());
+          assertThat(
+                  tx.execute(
+                      // A test-only higher fence: nextval would advance the sequence even though
+                      // this probe rolls back.
+                      "UPDATE game_session_region_runtime_status SET owner_instance_id=?,"
+                          + "executor_fence=executor_fence+1,"
+                          + "lease_token_correlation=? WHERE tenant_id=? AND game_instance_id=? AND region_id=?",
+                      successor,
+                      "a".repeat(64),
+                      source.tenantId(),
+                      source.gameInstanceId(),
+                      source.regionId()))
+              .isEqualTo(1);
           // The refusal assertion is outside this transaction. Even a broken guard cannot persist
           // this deliberately synthetic successor.
           tx.execute("ROLLBACK TO SAVEPOINT guarded_region_replacement");
@@ -468,27 +478,36 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
       CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.Readback readback) {
     var sql = fixture.dsl();
     // Model the old receipt-only writer while exercising the actual guarded receipt transaction.
-    sql.execute(
-        """
-        CREATE FUNCTION fixture_preserve_authorized_execution() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-          RETURN OLD;
-        END;
-        $$
-        """);
-    sql.execute(
-        """
-        CREATE TRIGGER aaa_fixture_preserve_authorized_execution
-        BEFORE UPDATE ON game_session_original_new_capacity_execution
-        FOR EACH ROW WHEN (OLD.status = 'AUTHORIZED' AND NEW.status = 'COMMITTED')
-        EXECUTE FUNCTION fixture_preserve_authorized_execution()
-        """);
+    boolean functionCreated = false;
+    boolean triggerCreated = false;
     try {
+      sql.execute(
+          """
+          CREATE FUNCTION fixture_preserve_authorized_execution() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            RETURN OLD;
+          END;
+          $$
+          """);
+      functionCreated = true;
+      sql.execute(
+          """
+          CREATE TRIGGER aaa_fixture_preserve_authorized_execution
+          BEFORE UPDATE ON game_session_original_new_capacity_execution
+          FOR EACH ROW WHEN (OLD.status = 'AUTHORIZED' AND NEW.status = 'COMMITTED')
+          EXECUTE FUNCTION fixture_preserve_authorized_execution()
+          """);
+      triggerCreated = true;
       inventory.commitOriginalNewFinalAdmission(readback);
     } finally {
-      sql.execute(
-          "DROP TRIGGER aaa_fixture_preserve_authorized_execution ON game_session_original_new_capacity_execution");
-      sql.execute("DROP FUNCTION fixture_preserve_authorized_execution()");
+      try {
+        if (triggerCreated) {
+          sql.execute(
+              "DROP TRIGGER aaa_fixture_preserve_authorized_execution ON game_session_original_new_capacity_execution");
+        }
+      } finally {
+        if (functionCreated) sql.execute("DROP FUNCTION fixture_preserve_authorized_execution()");
+      }
     }
     assertThat(
             inventory
@@ -586,7 +605,8 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
             "game_session_capacity_evidence_budget",
             "game_session_capacity_evidence_charge",
             "game_session_region_owner_transfer",
-            "game_session_region_owner_transfer_item")) {
+            "game_session_region_owner_transfer_item",
+            "game_session_region_transfer_history_budget")) {
       rows.put(
           table,
           fixture
@@ -611,14 +631,21 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
               + CanonicalGameplayRegionRedisKeys.tenantRegionTag(
                   source.tenantId(), source.gameInstanceId(), source.regionId())
               + "}:*");
+      addPhysicalImage(image, regionBinding.installation().grant.key());
+    } else {
+      // Before the bridge, include every region timeline and lease key, so an unexpected write
+      // to the candidate's region keys is still detected.
+      addPhysicalImage(image, "tick:*");
+      addPhysicalImage(image, "tick-executor-lease:*");
     }
     return image;
   }
 
   private void addPhysicalImage(Map<String, String> image, String pattern) {
     for (byte[] key : admin.keys(pattern)) {
+      // ISO-8859-1 maps each byte to one char, so distinct non-ASCII keys stay distinct.
       image.put(
-          new String(key, StandardCharsets.US_ASCII),
+          new String(key, StandardCharsets.ISO_8859_1),
           java.util.Base64.getEncoder()
               .encodeToString(
                   CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(

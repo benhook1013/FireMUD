@@ -91,7 +91,7 @@ public final class AccountTenantCapacityGrpcService
             TenantCapacityAdmissionGrpcCodec.toRefusal(
                 request, denied.code(), denied.durableDenialId());
       } catch (RuntimeException internal) {
-        observer.onError(Status.INTERNAL.asRuntimeException());
+        observer.onError(Failure.INTERNAL.toStatusException());
         return;
       }
     } catch (org.jooq.exception.DataAccessException
@@ -100,32 +100,34 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     try {
       observer.onNext(result);
-      observer.onCompleted();
     } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
     }
+    observer.onCompleted();
   }
 
   @Override
-  public void readTenantCapacityAdmissionDenial(
+  public void readTenantCapacityAdmissionOutcome(
       CommitTenantCapacityAdmissionRequest wire,
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
     Objects.requireNonNull(observer);
     final String peer;
     try {
-      peer = guard.requireAdmissionDenialReader();
+      peer = guard.requireAdmissionOutcomeReader();
     } catch (StatusRuntimeException denied) {
       observer.onError(Failure.AUTH_UNAVAILABLE.toStatusException());
       return;
     }
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
-      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+      observer.onError(
+          Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(Status.Code.FAILED_PRECONDITION));
       return;
     }
     final Request request;
@@ -141,14 +143,15 @@ public final class AccountTenantCapacityGrpcService
     }
     final CommitTenantCapacityAdmissionResponse result;
     try {
-      var denial = owner.readRetainedAdmissionDenial(request, peer);
-      if (denial == null || denial.durableDenialId() == null) {
-        observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
-        return;
+      var outcome = owner.readRetainedAdmissionOutcome(request, peer);
+      if (outcome.reservation() != null) {
+        result = TenantCapacityAdmissionGrpcCodec.toResponse(request, outcome.reservation());
+      } else {
+        var denial = outcome.denial();
+        result =
+            TenantCapacityAdmissionGrpcCodec.toRefusal(
+                request, denial.code(), denial.durableDenialId());
       }
-      result =
-          TenantCapacityAdmissionGrpcCodec.toRefusal(
-              request, denial.code(), denial.durableDenialId());
     } catch (CapacityException denied) {
       Failure code =
           switch (denied.code()) {
@@ -163,15 +166,16 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     try {
       observer.onNext(result);
-      observer.onCompleted();
     } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
     }
+    observer.onCompleted();
   }
 
   @Override
@@ -188,7 +192,8 @@ public final class AccountTenantCapacityGrpcService
     }
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
-      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+      observer.onError(
+          Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(Status.Code.FAILED_PRECONDITION));
       return;
     }
     final Request request;
@@ -221,14 +226,15 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     try {
       observer.onNext(result);
-      observer.onCompleted();
     } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
     }
+    observer.onCompleted();
   }
 }

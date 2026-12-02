@@ -17,7 +17,7 @@ import org.jooq.exception.DataAccessException;
 final class CanonicalGameplayCapacityEvidenceBudget {
   private CanonicalGameplayCapacityEvidenceBudget() {}
 
-  static Refusal precharge(
+  static RetainedCharge precharge(
       DSLContext tx,
       Request request,
       String candidateDigest,
@@ -27,7 +27,7 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     var identity = request.identity();
     lockBudget(tx, request, tag);
     var prior = exactCharge(tx, request, candidateDigest, selected, tag);
-    if (prior != null) return retainedDenial(prior);
+    if (prior != null) return retainedCharge(tx, request, prior);
     // The tenant budget lock serializes precharges. Retained and active charges both bind
     // the original Account origin and rearm fence; a new attempt cannot reserve that slot.
     if (tx.fetchOne(
@@ -42,7 +42,7 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     // Match Account's durable timestamp precision. Historical exact charges above don't use
     // current evidence, and a stale uncharged request cannot consume a new slot.
     var now = clock.instant();
-    if (now.isBefore(request.evidence().evaluatedAt())
+    if (now.isBefore(request.evidence().evaluatedAt().truncatedTo(ChronoUnit.MICROS))
         || !now.isBefore(request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS)))
       throw unavailable();
     // A fresh charge needs one slot. Retire at most one expired positively unsent
@@ -103,7 +103,11 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     var expiry = charge.get("account_send_evidence_expires_at", OffsetDateTime.class);
     var sqlNow = tx.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
     if (expiry == null) throw unavailable();
-    if (!expiry.isAfter(sqlNow)) {
+    var released = charge.get("account_unsent_released_at", OffsetDateTime.class);
+    // A release made at or after expiry stays final even if the database clock steps back.
+    boolean releasedAfterExpiry =
+        "RELEASED_UNSENT".equals(state) && released != null && !released.isBefore(expiry);
+    if (releasedAfterExpiry || !expiry.isAfter(sqlNow)) {
       // The tenant and region owner locks serialize this still-unsent proof against first send.
       if ("UNCLAIMED".equals(state)) {
         transitionSendState(tx, request.admissionAttemptId(), state, "RELEASED_UNSENT");
@@ -127,14 +131,17 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     }
   }
 
-  static RetainedCharge requireExistingCharge(
+  static RetainedCharge findExistingCharge(
       DSLContext tx,
       Request request,
       String candidateDigest,
       CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selected,
       String tag) {
     var charge = exactCharge(tx, request, candidateDigest, selected, tag);
-    if (charge == null) throw unavailable();
+    return charge == null ? null : retainedCharge(tx, request, charge);
+  }
+
+  private static RetainedCharge retainedCharge(DSLContext tx, Request request, Record charge) {
     Refusal denial = retainedDenial(charge);
     String state = charge.get("account_send_state", String.class);
     boolean possibleSend =
@@ -176,6 +183,20 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     if (settled != 1) throw unavailable();
   }
 
+  /** Replays only a denial already retained by the original selected owner. */
+  static RetainedCharge readRetainedDenial(
+      DSLContext tx, Request request, String candidateDigest, String tag, long originalFence) {
+    lockBudget(tx, request, tag);
+    var charge = exactChargeIdentity(tx, request, candidateDigest, tag);
+    if (charge == null
+        || !Long.valueOf(originalFence).equals(charge.get("selected_owner_fence", Long.class))) {
+      throw unavailable();
+    }
+    var retained = retainedDenial(charge);
+    if (retained == null) throw unavailable();
+    return new RetainedCharge(retained, false);
+  }
+
   static void requireCharge(DSLContext tx, OriginalNewCapacityExecution execution, String tag) {
     var charge =
         exactCharge(
@@ -192,9 +213,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     UUID denialId = charge.get("account_denial_id", UUID.class);
     if (denialId == null) return null;
     String kind = charge.get("account_denial_kind", String.class);
-    // Only quota denials existed before the typed settlement migration.
-    var code = kind == null ? Failure.CAPACITY_QUOTA_EXCEEDED : Failure.valueOf(kind);
-    return new Refusal(code, denialId);
+    if (kind == null) throw unavailable();
+    return new Refusal(Failure.valueOf(kind), denialId);
   }
 
   private static void lockBudget(DSLContext tx, Request request, String tag) {
@@ -213,12 +233,25 @@ final class CanonicalGameplayCapacityEvidenceBudget {
       String candidateDigest,
       CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selected,
       String tag) {
+    var prior = exactChargeIdentity(tx, request, candidateDigest, tag);
+    if (prior != null
+        && (!selected.instanceId().equals(prior.get("selected_owner_id", String.class))
+            || !Long.valueOf(selected.fence())
+                .equals(prior.get("selected_owner_fence", Long.class)))) {
+      throw unavailable();
+    }
+    return prior;
+  }
+
+  private static Record exactChargeIdentity(
+      DSLContext tx, Request request, String candidateDigest, String tag) {
     var identity = request.identity();
     var prior =
         tx.fetchOne(
             "SELECT c.tenant_id,c.request_id,c.admission_id,c.capacity_rearm_fence,c.mutation_digest,"
                 + " c.candidate_digest,c.selected_owner_id,c.selected_owner_fence,t.tenant_gameplay_tag,"
-                + " c.account_denial_id,c.account_denial_kind,c.account_send_state,c.account_send_evidence_expires_at"
+                + " c.account_denial_id,c.account_denial_kind,c.account_send_state,c.account_send_evidence_expires_at,"
+                + " c.account_unsent_released_at"
                 + " FROM game_session_capacity_evidence_charge c"
                 + " JOIN game_session_canonical_tenant_gameplay_tag t USING (tenant_id)"
                 + " WHERE c.admission_attempt_id=?",
@@ -230,8 +263,6 @@ final class CanonicalGameplayCapacityEvidenceBudget {
         || !Long.valueOf(request.capacityRearmFence()).equals(prior.get(3))
         || !request.mutationDigest().equals(prior.get(4))
         || !candidateDigest.equals(prior.get(5))
-        || !selected.instanceId().equals(prior.get(6))
-        || !Long.valueOf(selected.fence()).equals(prior.get(7))
         || !tag.equals(prior.get(8))) throw unavailable();
     return prior;
   }

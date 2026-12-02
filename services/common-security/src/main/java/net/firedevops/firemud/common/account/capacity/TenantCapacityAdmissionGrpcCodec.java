@@ -50,7 +50,8 @@ public final class TenantCapacityAdmissionGrpcCodec {
     ENTITLEMENT_UNAVAILABLE(Status.Code.UNAVAILABLE),
     TENANT_BILLING_BLOCKED(Status.Code.RESOURCE_EXHAUSTED),
     CAPACITY_QUOTA_EXCEEDED(Status.Code.RESOURCE_EXHAUSTED),
-    CAPACITY_EVALUATION_EXPIRED(Status.Code.FAILED_PRECONDITION);
+    CAPACITY_EVALUATION_EXPIRED(Status.Code.FAILED_PRECONDITION),
+    INTERNAL(Status.Code.INTERNAL);
 
     private final Status.Code code;
 
@@ -95,7 +96,7 @@ public final class TenantCapacityAdmissionGrpcCodec {
   public record Refusal(Failure code, UUID durableDenialId) {
     public Refusal {
       if (code == null || !code.isDomainRefusal()) throw invalid();
-      if (code == Failure.CAPACITY_EVALUATION_EXPIRED && durableDenialId == null) throw invalid();
+      if (code.supportsDurableDenial() && durableDenialId == null) throw invalid();
       if (durableDenialId != null) {
         if (!code.supportsDurableDenial()) throw invalid();
         TenantCapacityAdmission.uuid(durableDenialId);

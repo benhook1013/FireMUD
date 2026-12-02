@@ -27,31 +27,22 @@ BEGIN
 END;
 $$;
 
--- The owner writes completion first. Validate its exact installation at transaction end.
-CREATE FUNCTION require_gs_region_transfer_successor() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM game_session_region_runtime_status r
-        WHERE r.tenant_id=NEW.tenant_id AND r.game_instance_id=NEW.game_instance_id AND r.region_id=NEW.region_id
-          AND r.region_epoch=NEW.region_epoch AND r.owner_service='game-session-service'
-          AND r.owner_instance_id=NEW.new_owner_id AND r.executor_fence=NEW.new_owner_fence
-          AND r.lease_token_correlation=NEW.new_lease_correlation
-    ) THEN
-        RAISE EXCEPTION 'Region transfer completion requires its exact installed successor' USING ERRCODE='23514';
-    END IF;
-    RETURN NULL;
-END;
-$$;
-CREATE CONSTRAINT TRIGGER gs_region_transfer_exact_successor
-    AFTER UPDATE ON game_session_region_owner_transfer
-    DEFERRABLE INITIALLY DEFERRED
-    FOR EACH ROW WHEN (OLD.state='FROZEN' AND NEW.state='COMPLETED')
-    EXECUTE FUNCTION require_gs_region_transfer_successor();
-
 -- Existing dispatch and receipt tuples keep their historical recovery rules.
 CREATE OR REPLACE FUNCTION preserve_gs_region_fence_dispatch() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE parent game_session_region_owner_transfer%ROWTYPE;
 BEGIN
+    -- A first receipt follows this item's already recorded dispatch. Without one, only an
+    -- earlier transfer's exact receipt for the same execution may be carried forward.
+    IF NEW.fence_readback IS NOT NULL
+       AND (TG_OP='INSERT' OR (OLD.fence_readback IS NULL AND OLD.fence_dispatch_id IS NULL))
+       AND NOT EXISTS (SELECT 1 FROM game_session_region_owner_transfer_item i
+           WHERE i.execution_digest=NEW.execution_digest AND i.transfer_id<>NEW.transfer_id
+             AND i.fence_readback=NEW.fence_readback
+             AND i.incarnation_digest=NEW.incarnation_digest
+             AND i.before_payload_digest=NEW.before_payload_digest
+             AND i.after_payload_digest=NEW.after_payload_digest) THEN
+        RAISE EXCEPTION 'Region fence receipt requires a recorded dispatch or an earlier exact receipt' USING ERRCODE='23514';
+    END IF;
     IF TG_OP='INSERT' THEN
         IF NEW.fence_dispatch_id IS NOT NULL THEN
             RAISE EXCEPTION 'Region fence dispatch requires a retained item' USING ERRCODE='23514';
@@ -84,35 +75,22 @@ $$;
 
 -- Runtime-family catalog registration
 -- [jooq ignore start]
-DO $migration$
-DECLARE definition TEXT; original TEXT; replacement TEXT;
-BEGIN
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installed()')::regprocedure) INTO STRICT definition;
-    original := $needle$WHERE version='1065.0.14'
-    ) AND ($needle$;
-    replacement := $replacement$WHERE version='1065.0.14'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1065.0.15__require_exact_region_transfer_successor.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1065.0.15'
-    ) AND ($replacement$;
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog installation clause'; END IF;
-    EXECUTE replace(definition,original,replacement);
-
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_bytes(bigint)')::regprocedure) INTO STRICT definition;
-    original := $needle$AND version IS DISTINCT FROM '1065.0.14'$needle$;
-    replacement := original||E'\n            AND version IS DISTINCT FROM ''1065.0.15''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor history exclusion'; END IF;
-    definition := replace(definition,original,replacement);
-    original := $needle$SELECT 'MIGRATION','catalog-installation:1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'$needle$;
-    replacement := original||E'\n        UNION ALL\n        SELECT ''MIGRATION'',''catalog-installation:1065.0.15'',''V1065.0.15__require_exact_region_transfer_successor.sql''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog marker'; END IF;
-    EXECUTE replace(definition,original,replacement);
-END;
-$migration$;
+CREATE OR REPLACE FUNCTION gs_runtime_family_catalog_installers()
+RETURNS TABLE (version TEXT, script TEXT)
+LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
+    VALUES
+        ('1057','V1057__game_session_owner_runtime_family_catalog.sql'),
+        ('1058','V1058__game_session_catalog_view_options.sql'),
+        ('1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'),
+        ('1060','V1060__private_catalog_lifecycle_revisions.sql'),
+        ('1061','V1061__private_fresh_runtime_identity_allocation.sql'),
+        ('1062','V1062__private_preparation_source_protection.sql'),
+        ('1063','V1063__original_new_tenant_capacity_execution.sql'),
+        ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
+        ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
+        ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
+        ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql');
+$$;
 
 INSERT INTO game_session_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
 SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (

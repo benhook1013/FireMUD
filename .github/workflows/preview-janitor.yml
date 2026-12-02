@@ -52,9 +52,11 @@ jobs:
           path: ${{ runner.temp }}/preview-namespace-manager.kubeconfig
           export-to-github-env: 'false'
 
+      # Checked in every mode: an identity kept from hosted-controller mode must
+      # still retire after the switch to standalone or while hosted close cleanup
+      # is gated off with PREVIEW_GITHUB_HOSTED_CLUSTER_ACCESS.
       - name: Check hosted identity requester credentials
         id: requester-credentials
-        if: ${{ steps.certificate-identity.outputs.mode == 'hosted-controller' }}
         env:
           REQUESTER_KUBECONFIG: ${{ secrets.TRUSTED_HOSTED_IDENTITY_REQUESTER_KUBECONFIG }}
         run: |
@@ -67,7 +69,7 @@ jobs:
           fi
 
       - name: Write hosted identity requester kubeconfig
-        if: ${{ steps.certificate-identity.outputs.mode == 'hosted-controller' && steps.requester-credentials.outputs.available == 'true' }}
+        if: ${{ steps.requester-credentials.outputs.available == 'true' }}
         uses: ./.github/actions/write-kubeconfig
         with:
           content: ${{ secrets.TRUSTED_HOSTED_IDENTITY_REQUESTER_KUBECONFIG }}
@@ -92,22 +94,18 @@ jobs:
         run: |
           set -euo pipefail
           case "$HOSTED_IDENTITY_MODE" in
-            hosted-controller)
-              if [[ "$HOSTED_IDENTITY_REQUESTER_CREDENTIALS_AVAILABLE" == true ]]; then
-                bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh \
-                  --apply --retire-terminal-identities
-              else
-                bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh --apply
-              fi
-              ;;
-            standalone)
-              bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh --apply
-              ;;
+            hosted-controller | standalone) ;;
             *)
               echo "unsupported certificate identity mode: ${HOSTED_IDENTITY_MODE}" >&2
               exit 1
               ;;
           esac
+          if [[ "$HOSTED_IDENTITY_REQUESTER_CREDENTIALS_AVAILABLE" == true ]]; then
+            bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh \
+              --apply --retire-terminal-identities
+          else
+            bash ./dev-tools/hosted/preview/prune-stale-preview-namespaces.sh --apply
+          fi
 
       - name: Remove hosted identity requester kubeconfig
         if: ${{ always() }}

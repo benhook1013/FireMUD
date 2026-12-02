@@ -229,7 +229,8 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
                 2,
                 rearmedAttempt,
                 rearmedDigest,
-                rearmedPayload);
+                rearmedPayload,
+                capacity.evaluationIdentity());
             dsl.execute(
                 "INSERT INTO account_tenant_capacity_attempt_history "
                     + "(tenant_uuid, request_id, admission_id, admission_attempt_id, capacity_rearm_fence, mutation_digest, canonical_payload, owner_readback) "
@@ -406,7 +407,8 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
                 1,
                 attemptId,
                 mutationDigest,
-                canonicalPayload);
+                canonicalPayload,
+                capacity.evaluationIdentity());
             dsl.execute(
                 "INSERT INTO account_tenant_capacity_reservations "
                     + "(tenant_uuid, request_id, admission_id, reservation_id, owner_service, caller_workload, admission_attempt_id, "
@@ -454,7 +456,8 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         1,
         attempt,
         mutationDigest,
-        canonicalPayload);
+        canonicalPayload,
+        capacity.evaluationIdentity());
     dsl.execute(
         "INSERT INTO account_tenant_capacity_reservations "
             + "(tenant_uuid, request_id, admission_id, reservation_id, owner_service, caller_workload, admission_attempt_id, "
@@ -488,12 +491,13 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
       long rearmFence,
       UUID attemptId,
       String mutationDigest,
-      byte[] canonicalPayload) {
+      byte[] canonicalPayload,
+      String evaluationIdentity) {
     dsl.execute(
         "INSERT INTO account_capacity_origin_decisions "
             + "(tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, "
-            + "mutation_digest, canonical_payload, decision, decision_id) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACCEPTED', ?)",
+            + "mutation_digest, canonical_payload, decision, decision_id, evaluation_identity) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACCEPTED', ?, ?)",
         tenantUuid,
         requestId,
         admissionId,
@@ -501,7 +505,8 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         attemptId,
         mutationDigest,
         canonicalPayload,
-        UUID.randomUUID());
+        UUID.randomUUID(),
+        evaluationIdentity);
   }
 
   private static void settle(DSLContext dsl, CapacityFixture capacity, String state) {

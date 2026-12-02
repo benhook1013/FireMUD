@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The complete hosted creator gate remains target state. Account has unregistered individual-party persistence, immutable hosted-terms catalog and individual acceptance storage, environment-binding primitives and focused test definitions. These foundations do not establish authenticated creator-party provisioning, operative legal publication, production identity or signer verification, a registered creator acceptance API/UI, organization acceptance, creator-party transfer, or a genuine commit-bound Game Design hosted-content gate. Current capability and proof limits belong to [Account API implementation status](../microservices/account-service/api-contracts.md#implementation-status) and the [authoring implementation tracker](../../project-management/implementation-tracking/game-authoring-publishing-and-activation.md#current-status); storage and test-source presence alone are not physical or authority proof. The [Hosted Content Terms](../../../HOSTED_CONTENT_TERMS.md) file remains a pre-launch policy baseline and is not an operative contract. Until the organization path is implemented and legally reviewed, official hosting may enable only individuals aged 18 years or older acting in their own capacity and must reject organization acceptance rather than infer it.
+Only Account storage foundations exist; the registered creator acceptance path, organization acceptance, party transfer, and the commit-bound Game Design gate are not implemented, and the Hosted Content Terms baseline is not operative. Status and proof: [Authoring tracker](../../project-management/implementation-tracking/game-authoring-publishing-and-activation.md#current-status).
 
 ## Decision Record
 

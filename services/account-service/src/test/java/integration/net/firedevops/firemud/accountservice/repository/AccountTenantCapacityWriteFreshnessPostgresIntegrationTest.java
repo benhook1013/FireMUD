@@ -150,7 +150,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
                         2,
                         nextAttemptId,
                         nextMutationDigest,
-                        nextCanonicalPayload);
+                        nextCanonicalPayload,
+                        expiredEvaluation());
                     database
                         .dsl()
                         .execute(
@@ -240,7 +241,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
                             2,
                             nextAttemptId,
                             nextMutationDigest,
-                            nextCanonicalPayload);
+                            nextCanonicalPayload,
+                            evaluationIdentity);
                         database
                             .dsl()
                             .execute(
@@ -332,7 +334,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
                         1,
                         attemptId,
                         mutationDigest,
-                        canonicalPayload);
+                        canonicalPayload,
+                        expiredEvaluation());
                     database
                         .dsl()
                         .execute(
@@ -418,7 +421,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
         1,
         attemptId,
         mutationDigest,
-        canonicalPayload);
+        canonicalPayload,
+        evaluationIdentity);
     dsl.execute(
         "INSERT INTO account_tenant_capacity_reservations "
             + "(tenant_uuid, request_id, admission_id, reservation_id, owner_service, caller_workload, admission_attempt_id, "
@@ -456,12 +460,13 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
       long rearmFence,
       UUID attemptId,
       String mutationDigest,
-      byte[] canonicalPayload) {
+      byte[] canonicalPayload,
+      String evaluationIdentity) {
     dsl.execute(
         "INSERT INTO account_capacity_origin_decisions "
             + "(tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, "
-            + "mutation_digest, canonical_payload, decision, decision_id) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACCEPTED', ?)",
+            + "mutation_digest, canonical_payload, decision, decision_id, evaluation_identity) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACCEPTED', ?, ?)",
         tenantUuid,
         requestId,
         admissionId,
@@ -469,7 +474,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
         attemptId,
         mutationDigest,
         canonicalPayload,
-        UUID.randomUUID());
+        UUID.randomUUID(),
+        evaluationIdentity);
   }
 
   private static void incrementUsage(DSLContext dsl, CapacityFixture capacity) {

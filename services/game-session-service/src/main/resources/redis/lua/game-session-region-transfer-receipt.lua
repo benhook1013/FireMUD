@@ -30,11 +30,15 @@ if #digest~=71 or string.sub(digest,1,7)~='sha256:' or not string.match(string.s
  or #incarnation~=71 or string.sub(incarnation,1,7)~='sha256:'
  or not string.match(string.sub(incarnation,8),'^[0-9a-f]+$')
  or #dispatch~=36 or not string.match(dispatch,'^[0-9a-f%-]+$') then return -2 end
+-- The cutoff applies at script start: Redis serves TIME from the time cached when the script
+-- began, and the script runs atomically, so a mutation is admitted only if it started before
+-- the cutoff.
 local time=redis.call('TIME')
 local seconds,micros=tonumber(time[1]),tonumber(time[2])
 if not seconds or not micros or seconds<=0 or micros<0 or micros>=1000000
  or seconds>math.floor((9007199254740991-999)/1000) then return -1 end
-local now=seconds*1000+math.floor(micros/1000)
+local startedAt=seconds*1000+math.floor(micros/1000)
+local function expired() return startedAt>=mutateUntil end
 local capacity = decode(binding, 1048576)
 if not capacity or capacity.schema ~= 'gs-original-new-capacity-execution/v1'
  or not uuid(capacity.admissionAttemptId) or not uuid(capacity.tenantId)
@@ -45,7 +49,7 @@ if KEYS[1]~='session:game:capacity-execution:'..slot..':'..capacity.admissionAtt
  or KEYS[2]~='session:game:capacity-transfer-receipt:'..slot..':'..capacity.admissionAttemptId then return -2 end
 local kind=redis.call('TYPE',KEYS[2]).ok
 if kind=='none' then
- if action~='PREPARE' or now>=mutateUntil then return {-1,'',''} end
+ if action~='PREPARE' or expired() then return {-1,'',''} end
  -- A nonce has exactly one transport submission. No clock wait or replay permission.
  redis.call('HSET',KEYS[2],'digest',digest,'dispatch',dispatch,'incarnation',incarnation,
   'nonce',nonce,'state','PREPARED')
@@ -58,7 +62,7 @@ local state=redis.call('HGET',KEYS[2],'state')
 local winner=redis.call('HGET',KEYS[2],'nonce')
 if not uuid(winner) or (state~='PREPARED' and state~='APPLIED') then return {-1,'',''} end
 if action=='PREPARE' then
- if now>=mutateUntil then return {-1,'',''} end
+ if expired() then return {-1,'',''} end
  return {1,winner,state}
 end
 if action=='READ_PREPARED' then
@@ -88,13 +92,13 @@ if state=='APPLIED' then return {exactOutcome(),winner,state} end
 -- Once SQL has issued APPLY, later callers may only observe. A restored PREPARED
 -- receipt is not authority to reapply, even with the same nonce/incarnation.
 if action=='OBSERVE' then return {-1,winner,state} end
-if now>=mutateUntil then return -1 end
+if expired() then return -1 end
 local prior=exactOutcome()
 if prior==7 or prior==9 then
  redis.call('HSET',KEYS[2],'state','APPLIED')
  return {prior,winner,'APPLIED'}
 end
-if now>=mutateUntil then return -1 end
+if expired() then return -1 end
 if target~='none' then
  if target~='hash' or redis.call('PTTL',KEYS[1])~=-1 or redis.call('HLEN',KEYS[1])~=3
   or redis.call('HGET',KEYS[1],'binding')~=binding or redis.call('HGET',KEYS[1],'digest')~=digest

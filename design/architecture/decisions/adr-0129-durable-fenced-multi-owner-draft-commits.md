@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The current implementation does not satisfy this decision. `SaveRevision` can call World Management before Game Design persists its local revision. World aggregate and scope epochs are read and then saved without the expected epoch in the database update predicate, and some mutation shapes can omit scope fencing. There is no Game Design-owned durable commit/proposal coordinator with exact base and digest binding, complete affected-scope capture, per-owner apply status, or a creator-visible synchronized read fence. Existing revision ledgers and publish digests are useful seams but do not prove this contract.
+The current implementation does not satisfy this decision: owner calls precede the local revision, owner epochs are not CAS-fenced, and no durable commit coordinator or synchronized read fence exists. Status and proof: [Game authoring, publishing, and activation tracker](../../project-management/implementation-tracking/game-authoring-publishing-and-activation.md).
 
 ## Decision Record
 

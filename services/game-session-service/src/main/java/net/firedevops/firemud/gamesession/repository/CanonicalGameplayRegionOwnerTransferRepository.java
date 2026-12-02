@@ -566,7 +566,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     dispatch.sealedNonce = receipt.nonce();
   }
 
-  private boolean claimApply(FenceDispatch dispatch) {
+  private boolean claimApply(FenceDispatch dispatch, long claimCutoffNanos) {
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
@@ -575,7 +575,9 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           if (!dispatch.sealedNonce().equals(row.get("fence_prepare_seal", UUID.class)))
             throw unavailable();
           if (Boolean.TRUE.equals(row.get("fence_apply_issued", Boolean.class))) return false;
-          if (clock.millis() >= dispatch.observationExpiry()) throw unavailable();
+          // Recheck after the locks and again after the write, before commit: a claim that Redis
+          // could no longer honour stays unissued. Only commit latency remains.
+          requireBeforeApplyCutoff(dispatch, claimCutoffNanos);
           if (tx.execute(
                   "UPDATE "
                       + ITEM
@@ -583,10 +585,16 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   dispatch.item.transferId(),
                   dispatch.item.ordinal())
               != 1) throw unavailable();
+          requireBeforeApplyCutoff(dispatch, claimCutoffNanos);
           // Only the acknowledged issuer may submit APPLY. Every reconstructed owner observes
           // only.
           return true;
         });
+  }
+
+  private void requireBeforeApplyCutoff(FenceDispatch dispatch, long claimCutoffNanos) {
+    if (clock.millis() >= dispatch.observationExpiry() || System.nanoTime() - claimCutoffNanos >= 0)
+      throw unavailable();
   }
 
   void retainFence(
@@ -633,14 +641,34 @@ final class CanonicalGameplayRegionOwnerTransferRepository
               item.execution().digest(),
               actual.canonicalReadback(),
               after.incarnationDigest())) throw unavailable();
+          String beforePayload = before.payloadDigest();
+          String afterPayload = after.payloadDigest();
+          if (dispatchId == null && prior == null) {
+            // Without this item's own dispatch, only an earlier transfer's identical receipt for
+            // the same execution carries forward; otherwise a fresh dispatch must come first.
+            Record earlier =
+                tx.fetchOne(
+                    "SELECT before_payload_digest,after_payload_digest FROM "
+                        + ITEM
+                        + " WHERE execution_digest=? AND transfer_id<>? AND fence_readback=?"
+                        + " AND incarnation_digest=? ORDER BY transfer_id LIMIT 1",
+                    item.execution().digest(),
+                    item.transferId(),
+                    actual.canonicalReadback(),
+                    after.incarnationDigest());
+            if (earlier == null) throw unavailable();
+            beforePayload = earlier.get("before_payload_digest", String.class);
+            afterPayload = earlier.get("after_payload_digest", String.class);
+          }
+          requireLiveAfterLocks(before, after);
           tx.execute(
               "UPDATE "
                   + ITEM
                   + " SET fence_readback=?,incarnation_digest=?,before_payload_digest=?,after_payload_digest=? WHERE transfer_id=? AND target_ordinal=? AND fence_readback IS NULL",
               actual.canonicalReadback(),
               after.incarnationDigest(),
-              before.payloadDigest(),
-              after.payloadDigest(),
+              beforePayload,
+              afterPayload,
               item.transferId(),
               item.ordinal());
         });
@@ -722,6 +750,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   item.ordinal());
           if (!Arrays.equals(actual.canonicalReadback(), row.get("fence_readback", byte[].class)))
             throw unavailable();
+          requireLiveAfterLocks(before, after);
           tx.execute(
               "UPDATE " + ITEM + " SET verified_round=? WHERE transfer_id=? AND target_ordinal=?",
               transfer.get("verification_round", UUID.class),
@@ -1121,6 +1150,15 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                 + lease));
   }
 
+  /** Proof that expired while this transaction waited for its locks authorizes no write. */
+  private void requireLiveAfterLocks(
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after) {
+    long now = clock.millis();
+    if (now >= before.expiresAtEpochMillis() || now >= after.expiresAtEpochMillis())
+      throw unavailable();
+  }
+
   private void requireObservation(
       Context context, CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation value) {
     if (value.ownerKind()
@@ -1399,11 +1437,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       repository.sealDispatch(this, proof);
     }
 
-    synchronized boolean claimApply() {
+    synchronized boolean claimApply(long claimCutoffNanos) {
       if (repository == null || !sealed()) throw unavailable();
       if (submitted) return false;
       submitted = true;
-      return repository.claimApply(this);
+      return repository.claimApply(this, claimCutoffNanos);
     }
 
     synchronized UUID takeSubmission(Item expected) {

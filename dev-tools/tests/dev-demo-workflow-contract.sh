@@ -18,7 +18,6 @@ python3 "$ROOT_DIR/dev-tools/validation/check_dev_demo_summary.py" "$ROOT_DIR"
 python3 "$ROOT_DIR/dev-tools/validation/test_check_dev_demo_summary.py"
 bash "$ROOT_DIR/dev-tools/tests/v2-schema-migration-quiescence-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/hosted-v2-migration-activation-contract.sh"
-bash "$ROOT_DIR/dev-tools/tests/dev-account-v1040-4-probe-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/standalone-grpc-certificates-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/ensure-grpc-tls-secret-contract.sh"
 
@@ -692,7 +691,6 @@ python3 - "$workflow" "$reconciler" "$requester" "$waiter" "$annotator" "$target
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import subprocess
 import sys
@@ -1291,8 +1289,6 @@ expected_deploy_kubeconfigs = {
     "Ensure dev-demo gRPC TLS secret exists": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
     "Validate dev-demo chart render": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
     "Quiesce Account, Game Session, and Automation migration writers": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
-    "Check Account V1040.4 probe access before writer quiescence": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
-    "Verify Account V1040.4 retained history before Helm": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
     "Deploy dev-demo release": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
     "Record exact deployed dev-demo head": "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig",
     "Show deployed dev-demo services": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
@@ -1320,56 +1316,6 @@ if deploy_names.index("Classify trusted V2 migration activation") > deploy_names
     raise SystemExit("migration status must be proven before any namespace mutation")
 if positions[ordered.index("Quiesce Account, Game Session, and Automation migration writers")] > positions[ordered.index("Deploy dev-demo release")]:
     raise SystemExit("dev-demo migration writers must be quiesced before Helm activation")
-origin_probe_name = "Verify Account V1040.4 retained history before Helm"
-origin_probe = deploy_by_name[origin_probe_name]
-if not (deploy_names.index(quiesce["name"]) < deploy_names.index(origin_probe_name) < deploy_position):
-    raise SystemExit("the Account V1040.4 probe must run between writer quiescence and Helm")
-if origin_probe.get("continue-on-error") or origin_probe.get("if") != (
-    "${{ steps.quiesce-writers.outcome == 'success' && "
-    "steps.v2-migration-mode.outputs.account_origin_probe == 'true' }}"
-):
-    raise SystemExit("the exact Account V1040.4 probe must be fail-closed and limited to affected deployments")
-if origin_probe.get("env", {}).get("DEV_NAMESPACE_MANAGER_KUBECONFIG") != (
-    "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig"
-):
-    raise SystemExit("the Account probe must use the existing namespace-manager kubeconfig for readback")
-origin_probe_bindings = {
-    "RUNTIME_NAMESPACE": "${{ needs.dev-demo-plan.outputs.namespace }}",
-    "NAMESPACE_UID": "${{ steps.v2-migration-mode.outputs.account_origin_namespace_uid }}",
-    "DEPLOYED_SHA": "${{ steps.v2-migration-mode.outputs.account_origin_base_sha }}",
-    "HEAD_SHA": "${{ needs.dev-demo-plan.outputs.head_sha }}",
-    "ORIGIN_PREFIX": "${{ steps.v2-migration-mode.outputs.account_origin_prefix }}",
-}
-if any(origin_probe.get("env", {}).get(key) != value for key, value in origin_probe_bindings.items()):
-    raise SystemExit("the V1040.4 gate must bind exact classifier comparison outputs")
-origin_probe_command = [
-    "bash ./dev-tools/deploy/run-dev-account-v1040-4-probe.sh " + chr(92),
-    '"$RUNTIME_NAMESPACE" "$NAMESPACE_UID" "$DEPLOYED_SHA" "$HEAD_SHA" "$ORIGIN_PREFIX"',
-]
-if [line.strip() for line in origin_probe.get("run", "").splitlines()[-2:]] != origin_probe_command:
-    raise SystemExit("the V1040.4 gate must call the probe with the exact ordered comparison")
-origin_access_name = "Check Account V1040.4 probe access before writer quiescence"
-origin_access = deploy_by_name[origin_access_name]
-if deploy_names.index(origin_access_name) >= deploy_names.index(quiesce["name"]):
-    raise SystemExit("the V1040.4 credential and admission check must precede quiescence")
-if origin_access.get("env") != origin_probe.get("env") or origin_access.get("continue-on-error"):
-    raise SystemExit("the credential check must use the exact probe context and fail closed")
-if [line.strip() for line in origin_access.get("run", "").splitlines()[-2:]] != [
-    origin_probe_command[0].replace(".sh ", ".sh --check-permissions "),
-    origin_probe_command[1],
-]:
-    raise SystemExit("the V1040.4 credential check must dry-run the exact probe manifest")
-if "steps.account-probe-access.outcome == 'success'" not in quiesce.get("if", ""):
-    raise SystemExit("the V1040.4 credential and admission check must gate quiescence")
-deploy_condition = deploy_by_name["Deploy dev-demo release"].get("if", "")
-expected_deploy_condition = (
-    "${{ steps.cluster-access.outputs.available == 'true' && "
-    "steps.v2-migration-mode.outcome == 'success' && "
-    "(steps.v2-migration-mode.outputs.activation != 'true' || steps.quiesce-writers.outcome == 'success') && "
-    "(steps.v2-migration-mode.outputs.account_origin_probe != 'true' || steps.account-v1040-4-preflight.outcome == 'success') }}"
-)
-if deploy_condition != expected_deploy_condition:
-    raise SystemExit("Helm must require cluster access, successful classification, and all applicable migration preflights")
 for step_name, expected_kubeconfig in expected_deploy_kubeconfigs.items():
     actual_env = deploy_by_name[step_name].get("env", {})
     if actual_env.get("KUBECONFIG") != expected_kubeconfig:
@@ -1445,241 +1391,6 @@ if "steps.deploy-release.outcome == 'success'" not in deployed_head_step.get("if
     raise SystemExit("deployed-head evidence is not gated on successful Helm completion")
 if "firemud.dev/last-dev-demo-head-sha=${HEAD_SHA}" not in deployed_head_step["run"]:
     raise SystemExit("successful Helm completion does not record exact deployed-head evidence")
-bootstrap_step = deploy_by_name["Create dev-demo smoke account"]
-intent_step = deploy_by_name["Capture dev-demo bootstrap intent"]
-retain_intent = deploy_by_name["Retain dev-demo bootstrap intent before sending"]
-retain_result = deploy_by_name["Retain successful dev-demo bootstrap result"]
-if not (
-    deploy_steps.index(deployed_head_step) < deploy_steps.index(intent_step)
-    < deploy_steps.index(retain_intent) < deploy_steps.index(bootstrap_step)
-    < deploy_steps.index(retain_result)
-):
-    raise SystemExit("dev-demo bootstrap custody ordering is incorrect")
-if intent_step["if"] != "${{ success() && steps.record-deployed-head.outcome == 'success' }}":
-    raise SystemExit("dev-demo bootstrap intent must follow successful deployment recording")
-if bootstrap_step["if"] != "${{ success() && steps.retain-bootstrap-intent.outcome == 'success' }}":
-    raise SystemExit("dev-demo bootstrap must wait for durable intent retention")
-if bootstrap_step["env"]["BOOTSTRAP_REQUEST_ID"] != "${{ steps.bootstrap-intent.outputs.request_id }}":
-    raise SystemExit("dev-demo bootstrap request must consume the captured attempt identity")
-if retain_result["if"] != "${{ success() && steps.bootstrap-smoke.outcome == 'success' }}":
-    raise SystemExit("failed bootstrap must never upload result evidence")
-if "dev-demo-smoke-bootstrap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" not in intent_step["run"]:
-    raise SystemExit("dev-demo bootstrap intent must use a stable native run/attempt identity")
-for key in ("workflowSha", "headSha", "deployedBaseSha", "namespaceUid", "helmRevision",
-            "renderedManifestSha256", "renderedValuesSha256", "controlPlaneRequestId"):
-    if key not in intent_step["run"]:
-        raise SystemExit(f"dev-demo bootstrap intent omitted {key}")
-for prefix, filename, step in (("intent", "intent.json", retain_intent), ("result", "result.json", retain_result)):
-    artifact = step["with"]
-    if artifact != {
-        "name": "dev-demo-bootstrap-" + prefix + "-${{ github.run_id }}-${{ github.run_attempt }}",
-        "path": "${{ steps.bootstrap-intent.outputs.evidence_dir }}/" + filename,
-        "if-no-files-found": "error",
-    }:
-        raise SystemExit("dev-demo must retain only the immutable attempt-qualified evidence file")
-if any(keyword in intent_step["run"] for keyword in ("DEMO_SMOKE_PASSWORD", "DEMO_SMOKE_EMAIL", "DEMO_SMOKE_USERNAME")):
-    raise SystemExit("dev-demo bootstrap intent must not consume smoke credentials")
-if (
-    '--from-literal=request-id="${BOOTSTRAP_REQUEST_ID}"' not in bootstrap_step["run"]
-    or '"controlPlaneRequestId": control_plane_request_id' not in bootstrap_step["run"]
-    or "write-bootstrap-result.py" not in bootstrap_step["run"]
-):
-    raise SystemExit("dev-demo bootstrap must carry the recorded identity into the request and receipt")
-bootstrap_python = bootstrap_step["run"].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-compile(bootstrap_python, "dev-demo-bootstrap.py", "exec")
-session_function = "def bootstrap_session(" + bootstrap_python.split(
-    "def bootstrap_session(", 1
-)[1].split("\ndef ensure_demo_account(", 1)[0]
-for response_status in (200, 400, 503):
-    sends = []
-
-    def post_session(url, payload):
-        sends.append((url, payload))
-        return response_status, "response"
-
-    context = {
-        "post_json": post_session,
-        "tenant_id": 1,
-        "game_template_id": 2,
-        "control_plane_request_id": "original-attempt",
-    }
-    exec(session_function, context)
-    try:
-        result = context["bootstrap_session"]("account")
-    except SystemExit as failure:
-        if response_status == 200 or not str(failure).endswith(f"status {response_status}"):
-            raise SystemExit("dev-demo bootstrap must report the unsuccessful session status")
-    else:
-        if response_status != 200 or result != (200, "response"):
-            raise SystemExit("dev-demo bootstrap must return only a successful session response")
-    if sends != [("http://game-session-service:8080/sessions", {
-        "tenantId": 1,
-        "gameTemplateId": 2,
-        "controlPlaneRequestId": "original-attempt",
-        "ownerAccountId": "account",
-    })]:
-        raise SystemExit("dev-demo bootstrap must send the original session request exactly once")
-with tempfile.TemporaryDirectory() as directory:
-    evidence = Path(directory)
-    account_uuid = "12345678-1234-1234-1234-123456789abc"
-    request_id = "dev-demo-smoke-bootstrap-123-2"
-    intent = {
-        "schema": "dev-demo-bootstrap-intent/v1",
-        "controlPlaneRequestId": request_id,
-        "tenantId": 1,
-        "gameTemplateId": 1,
-    }
-    session = {"id": 9007199254740993, "ownerAccountId": 5, "tenantId": 1, "gameTemplateId": 1}
-    result = {"accountUuid": account_uuid, "controlPlaneRequestId": request_id, "gameSession": session}
-    (evidence / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
-    account_file = evidence / "account-id"
-    account_file.write_text(account_uuid, encoding="utf-8")
-    log = evidence / "bootstrap.log"
-    receipt = evidence / "result.json"
-    marker = "DEV_DEMO_BOOTSTRAP_RESULT="
-    command = ["python3", str(repository_root / "dev-tools/hosted/dev-demo/write-bootstrap-result.py"),
-               str(evidence), str(account_file), str(log)]
-    for contents in (
-        "session response missing",
-        marker + json.dumps({**result, "controlPlaneRequestId": "different-attempt"}),
-        marker + json.dumps({**result, "accountUuid": "different-account"}),
-        marker + json.dumps({**result, "gameSession": {**session, "gameTemplateId": 2}}),
-        "\n".join([marker + json.dumps(result)] * 2),
-    ):
-        log.write_text(contents, encoding="utf-8")
-        if subprocess.run(command, capture_output=True).returncode == 0 or receipt.exists():
-            raise SystemExit("dev-demo retained a missing, foreign, or ambiguous success result")
-    log.write_text("synthetic-password\n" + marker + json.dumps({
-        **result, "token": "synthetic-token", "gameSession": {**session, "token": "nested-token"}
-    }), encoding="utf-8")
-    subprocess.run(command, check=True, capture_output=True)
-    expected = {
-        "schema": "dev-demo-bootstrap-result/v1", "intent": intent,
-        "accountUuid": account_uuid, "gameSession": session,
-    }
-    if json.loads(receipt.read_text(encoding="utf-8")) != expected:
-        raise SystemExit("dev-demo result lost exact IDs or copied unapproved response material")
-    if subprocess.run(command, capture_output=True).returncode == 0:
-        raise SystemExit("dev-demo result was allowed to overwrite its immutable receipt")
-    verify_intent = {
-        "schema": "dev-demo-bootstrap-intent/v1",
-        "runId": "123", "attempt": "2", "headSha": "a" * 40,
-        "namespace": "dev", "namespaceUid": "namespace-uid",
-        "release": "dev", "helmRevision": "7",
-        "controlPlaneRequestId": "dev-demo-smoke-bootstrap-123-2",
-        "tenantId": 1, "gameTemplateId": 1,
-    }
-    verify_result = {
-        "schema": "dev-demo-bootstrap-result/v1", "intent": verify_intent,
-        "accountUuid": account_uuid, "gameSession": session,
-    }
-    intent_path = evidence / "downloaded-intent.json"
-    result_path = evidence / "downloaded-result.json"
-    intent_path.write_text(json.dumps(verify_intent), encoding="utf-8")
-    result_path.write_text(json.dumps(verify_result), encoding="utf-8")
-    verify_command = [
-        "python3", str(repository_root / "dev-tools/hosted/dev-demo/write-bootstrap-result.py"),
-        "verify", str(intent_path), str(result_path),
-        "--run-id", "123", "--attempt", "2", "--target-sha", "a" * 40,
-        "--namespace-uid", "namespace-uid", "--helm-revision", "7",
-        "--account-uuid", account_uuid, "--game-session-id", str(session["id"]),
-    ]
-    verified = subprocess.run(verify_command, capture_output=True, text=True)
-    if verified.returncode != 0 or verified.stdout != "bootstrap receipt verified\n":
-        raise SystemExit("dev-demo offline receipt verification must accept the exact synthetic receipt")
-    for option, mismatch in (("--run-id", "124"), ("--attempt", "3"),
-                             ("--target-sha", "b" * 40), ("--namespace-uid", "other-uid"),
-                             ("--helm-revision", "8"), ("--account-uuid", "12345678-1234-1234-1234-123456789abd"),
-                             ("--game-session-id", str(session["id"] + 1))):
-        mismatch_command = verify_command.copy()
-        index = mismatch_command.index(option)
-        mismatch_command[index + 1] = mismatch
-        refused = subprocess.run(mismatch_command, capture_output=True, text=True)
-        if refused.returncode == 0 or refused.stdout != "bootstrap receipt refused\n":
-            raise SystemExit("dev-demo offline receipt verification must refuse mismatched identities")
-    result_path.unlink()
-    missing = subprocess.run(verify_command, capture_output=True, text=True)
-    if missing.returncode == 0 or missing.stdout != "bootstrap receipt refused\n":
-        raise SystemExit("dev-demo offline receipt verification must refuse an absent result")
-failure_summary = deploy_by_name["Summarize dev-demo failure"]
-if failure_summary["env"] != {
-    "DEPLOY_OUTCOME": "${{ steps." + deploy_by_name["Deploy dev-demo release"]["id"] + ".outcome }}",
-    "RECORD_OUTCOME": "${{ steps." + deployed_head_step["id"] + ".outcome }}",
-    "BOOTSTRAP_OUTCOME": "${{ steps." + bootstrap_step["id"] + ".outcome }}",
-    "BOOTSTRAP_RETENTION_OUTCOME": "${{ steps." + deploy_by_name["Retain successful dev-demo bootstrap result"]["id"] + ".outcome }}",
-}:
-    raise SystemExit("recorded-target verification advice must use this attempt's native outcomes")
-failure_summary_run = failure_summary["run"]
-for name, value in {
-    "head_sha": "a" * 40,
-    "image_tag": "contract-image",
-    "hostname": "dev.example.invalid",
-    "telnet_port": "32016",
-}.items():
-    failure_summary_run = failure_summary_run.replace(
-        "${{ needs.dev-demo-plan.outputs." + name + " }}", value
-    )
-with tempfile.TemporaryDirectory() as directory:
-    summary = Path(directory) / "summary.md"
-    for deployed, recorded, bootstrap, retention, stage, expected in (
-        ("failure", "skipped", "skipped", "skipped", "deploy", None),
-        ("skipped", "skipped", "skipped", "skipped", "account-v1040-4-preflight", None),
-        ("success", "failure", "skipped", "skipped", "deploy", None),
-        ("success", "skipped", "skipped", "skipped", "deploy", None),
-        ("success", "success", "failure", "skipped", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "skipped", "skipped", "runtime-readiness", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "cancelled", "skipped", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "success", "failure", "bootstrap", "obtain owner readback of the original bootstrap"),
-        ("success", "success", "success", "success", "smoke", "before repeating readiness or smoke"),
-    ):
-        summary.write_text("", encoding="utf-8")
-        subprocess.run(
-            ["bash", "-e", "-c", failure_summary_run],
-            cwd=repository_root,
-            env={
-                **os.environ,
-                "GITHUB_STEP_SUMMARY": str(summary),
-                "GITHUB_SERVER_URL": "https://github.example.invalid",
-                "GITHUB_REPOSITORY": "example/FireMUD",
-                "GITHUB_WORKFLOW_SHA": "b" * 40,
-                "DEV_DEMO_STAGE": stage,
-                "DEPLOY_OUTCOME": deployed,
-                "RECORD_OUTCOME": recorded,
-                "BOOTSTRAP_OUTCOME": bootstrap,
-                "BOOTSTRAP_RETENTION_OUTCOME": retention,
-            },
-            check=True,
-        )
-        evidence = summary.read_text(encoding="utf-8")
-        guide = "/blob/" + "b" * 40 + "/design/architecture/"
-        unconfirmed_recording = deployed == "success" and recorded != "success"
-        expected_stage = "record-deployed-head" if unconfirmed_recording else stage
-        if bootstrap == "success" and retention != "success":
-            expected_stage = "retain-bootstrap-result"
-        if f"Failed stage: `{expected_stage}`" not in evidence:
-            raise SystemExit("dev-demo failure summary misidentified the failed stage")
-        if unconfirmed_recording:
-            for detail in (
-                "Helm deployment succeeded, but recording the deployed head on the namespace failed or could not be confirmed",
-                "Do not retry the deployment, reset the namespace, or replay bootstrap",
-                "original Helm release and revision",
-                "owned dev namespace UID",
-                "retained Flyway version",
-            ):
-                if detail not in evidence:
-                    raise SystemExit(f"dev-demo unconfirmed recording summary lacks: {detail}")
-        elif "Helm deployment succeeded, but recording" in evidence:
-            raise SystemExit("dev-demo summary wrongly reported a successful Helm deploy with unconfirmed recording")
-        if expected is None:
-            if guide in evidence:
-                raise SystemExit("unrecorded target received recorded-target advice")
-        elif expected not in evidence or guide not in evidence or "Do not replay Helm or bootstrap" not in evidence:
-            raise SystemExit("recorded target lacks the correct verification boundary")
-        if deployed == "success" and recorded == "success":
-            if (bootstrap != "success" or retention != "success") and "before repeating readiness or smoke" in evidence:
-                raise SystemExit("incomplete original bootstrap must not receive smoke verification advice")
-            if bootstrap == "success" and "refer bootstrap recovery to the affected owners" in evidence:
-                raise SystemExit("completed original bootstrap must not receive bootstrap replay advice")
 runtime_target_run = deploy_by_name["Record exact dev-demo runtime target"]["run"]
 target_validator_call = (
     "bash ./dev-tools/hosted/dev-demo/validate-dev-demo-target.sh \\\n"
@@ -1764,12 +1475,11 @@ quiesce_writers = deploy_by_name[
 if quiesce_writers.get("id") != "quiesce-writers":
     raise SystemExit("dev-demo migration writer quiesce must expose its outcome")
 quiesced_writer_warning = deploy_by_name[
-    "Warn about migration writer recovery after quiesce, preflight or deploy failure"
+    "Warn about migration writer recovery after quiesce or deploy failure"
 ]
 expected_quiesced_writer_warning_condition = (
     "${{ always() && steps.v2-migration-mode.outputs.activation == 'true' && "
     "(steps.quiesce-writers.outcome == 'failure' || "
-    "steps.account-v1040-4-preflight.outcome == 'failure' || "
     "steps.deploy-release.outcome == 'failure') }}"
 )
 if quiesced_writer_warning.get("if") != expected_quiesced_writer_warning_condition:

@@ -28,7 +28,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.sql.DataSource;
@@ -85,7 +85,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private final AtomicBoolean retireFailureRecorded = new AtomicBoolean();
   private boolean redisCloseFailureRecorded;
   private final AtomicInteger outstandingConnections = new AtomicInteger();
-  private final AtomicLong jdbcCommitInvocations = new AtomicLong();
   private final Context caller;
   private final Clock clock;
   private final Deadline deadline;
@@ -112,7 +111,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       long explicitDeadline,
       ThreadFactory cancellationThreads,
       boolean background,
-      Deadline enclosingDeadline) {
+      Deadline enclosingDeadline,
+      Deadline entryDeadline) {
     this.background = background;
     this.clock = clock;
     this.cancellationThreads = Objects.requireNonNull(cancellationThreads);
@@ -123,6 +123,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       nanos = Math.min(nanos, caller.getDeadline().timeRemaining(TimeUnit.NANOSECONDS));
     if (enclosingDeadline != null)
       nanos = Math.min(nanos, enclosingDeadline.timeRemaining(TimeUnit.NANOSECONDS));
+    Deadline local = entryDeadline;
     if (explicitDeadline != Long.MAX_VALUE) {
       long remaining;
       try {
@@ -130,18 +131,25 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       } catch (ArithmeticException invalid) {
         throw unavailable();
       }
-      nanos =
-          Math.min(nanos, TimeUnit.MILLISECONDS.toNanos(Math.min(MAX_OPERATION_MILLIS, remaining)));
+      long explicitNanos = TimeUnit.MILLISECONDS.toNanos(Math.min(MAX_OPERATION_MILLIS, remaining));
+      nanos = Math.min(nanos, explicitNanos);
+      local = local.minimum(Deadline.after(explicitNanos, TimeUnit.NANOSECONDS));
     }
-    if (nanos <= 0 || caller.isCancelled()) throw unavailable();
+    // Bound the exported Redis cutoff by what remains of the entry budget after the wall sample,
+    // so a stall before the sample cannot push it past the local cap. Round down: rounding up
+    // could let Redis accept a dispatched mutation after the monotonic budget expires.
+    long entryMillis =
+        TimeUnit.NANOSECONDS.toMillis(entryDeadline.timeRemaining(TimeUnit.NANOSECONDS));
+    if (nanos <= 0 || entryMillis <= 0 || caller.isCancelled()) throw unavailable();
     try {
       absoluteDeadlineMillis =
           Math.min(
-              explicitDeadline, Math.addExact(startedMillis, TimeUnit.NANOSECONDS.toMillis(nanos)));
+              explicitDeadline,
+              Math.addExact(
+                  startedMillis, Math.min(TimeUnit.NANOSECONDS.toMillis(nanos), entryMillis)));
     } catch (ArithmeticException invalid) {
       throw unavailable();
     }
-    Deadline local = Deadline.after(nanos, TimeUnit.NANOSECONDS);
     if (enclosingDeadline != null) local = local.minimum(enclosingDeadline);
     deadline = caller.getDeadline() == null ? local : local.minimum(caller.getDeadline());
   }
@@ -237,15 +245,34 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       long explicitDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       Consumer<T> disposeAbandoned) {
+    Objects.requireNonNull(disposeAbandoned);
     return run(
         clock,
         explicitDeadline,
         operation,
         Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
         false,
-        Objects.requireNonNull(disposeAbandoned),
+        new OwnedResult<>((budget, value) -> disposeAbandoned.accept(value), true),
         null);
   }
+
+  static <T extends StatefulConnection<?, ?>> T runOwnedRedisConnection(
+      Clock clock, Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
+    return run(
+        clock,
+        Long.MAX_VALUE,
+        operation,
+        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        false,
+        new OwnedResult<>(
+            CanonicalGameplayOriginalNewCapacityExecutionBudget::closeAbandonedRedisConnection,
+            false),
+        null);
+  }
+
+  private record OwnedResult<T>(
+      BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
+      boolean awaitPhysicalRelease) {}
 
   private static <T> T run(
       Clock clock,
@@ -253,7 +280,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads,
       boolean background,
-      Consumer<T> disposeAbandoned,
+      OwnedResult<T> ownedResult,
       Runnable onPhysicalRelease) {
     return run(
         clock,
@@ -261,7 +288,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         operation,
         cancellationThreads,
         background,
-        disposeAbandoned,
+        ownedResult,
         onPhysicalRelease,
         null);
   }
@@ -272,7 +299,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads,
       boolean background,
-      Consumer<T> disposeAbandoned,
+      OwnedResult<T> ownedResult,
       Runnable onPhysicalRelease,
       Deadline enclosingDeadline) {
     return run(
@@ -281,7 +308,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         operation,
         cancellationThreads,
         background,
-        disposeAbandoned,
+        ownedResult,
         onPhysicalRelease,
         enclosingDeadline,
         null);
@@ -293,15 +320,22 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads,
       boolean background,
-      Consumer<T> disposeAbandoned,
+      OwnedResult<T> ownedResult,
       Runnable onPhysicalRelease,
       Deadline enclosingDeadline,
       Runnable onLogicalFinish) {
+    Deadline entryDeadline = Deadline.after(MAX_OPERATION_MILLIS, TimeUnit.MILLISECONDS);
     final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
     try {
       budget =
           new CanonicalGameplayOriginalNewCapacityExecutionBudget(
-              clock, explicitDeadline, cancellationThreads, background, enclosingDeadline);
+              clock,
+              explicitDeadline,
+              cancellationThreads,
+              background,
+              enclosingDeadline,
+              entryDeadline);
+      budget.check();
       // Background reads and transfer work share the same four-operation ceiling, but cannot
       // consume the two slots reserved for final admission. Neither class waits in a queue.
       if (background && !BACKGROUND_OPERATIONS.tryAcquire()) throw unavailable();
@@ -315,7 +349,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       throw refusal;
     }
     budget.onPhysicalRelease = onPhysicalRelease;
-    var resultClaimed = disposeAbandoned == null ? null : new CompletableFuture<Boolean>();
+    var resultClaimed = ownedResult == null ? null : new CompletableFuture<Boolean>();
     Context.CancellationListener listener = ignored -> budget.cancel();
     budget.caller.addListener(listener, Runnable::run);
     try {
@@ -345,7 +379,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 if (resultClaimed != null) {
                   try {
                     budget.publishResult(value, failure);
-                    if (!resultClaimed.join() && value != null) disposeAbandoned.accept(value);
+                    if (!resultClaimed.join() && value != null) {
+                      ownedResult.disposeAbandoned().accept(budget, value);
+                    }
                   } finally {
                     budget.workerFinished();
                   }
@@ -361,10 +397,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       try {
         Thread.ofVirtual().name("original-new-capacity-resource").start(resource);
       } catch (RuntimeException | Error startupFailure) {
-        if (onLogicalFinish != null) onLogicalFinish.run();
-        synchronized (budget.lifecycle) {
-          budget.workerDone = true;
-          budget.releaseIfFinished();
+        // No worker started: always finish the lifecycle, and keep the startup failure primary.
+        try {
+          if (onLogicalFinish != null) onLogicalFinish.run();
+        } catch (RuntimeException | Error notificationFailure) {
+          startupFailure.addSuppressed(notificationFailure);
+        } finally {
+          synchronized (budget.lifecycle) {
+            budget.workerDone = true;
+            budget.releaseIfFinished();
+          }
         }
         throw startupFailure;
       }
@@ -372,16 +414,18 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       T value = (T) budget.result.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
       budget.check();
       if (resultClaimed != null) {
-        // Claim the private heap result first; that allows its worker to finish. Do not let
-        // a subsequent SQL phase race this operation's physical release for the same permit.
         resultClaimed.complete(true);
+        // A claimed connection transfers directly to the caller. An abandoned one must be
+        // retired by the worker before that worker can release the operation permit.
+        if (!ownedResult.awaitPhysicalRelease()) return value;
+        // Do not let the next SQL phase race the physical release of a claimed heap result.
         boolean exposed = false;
         try {
           budget.physicallyReleased.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
           budget.check();
           exposed = true;
         } finally {
-          if (!exposed && value != null) Objects.requireNonNull(disposeAbandoned).accept(value);
+          if (!exposed && value != null) ownedResult.disposeAbandoned().accept(budget, value);
         }
       }
       return value;
@@ -443,7 +487,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   Deadline operationDeadline() {
     check();
-    return deadline;
+    // Snapshot the wall-clock bound too, so an exported RPC deadline never outlives the budget.
+    // Anchor before sampling, so a pause after the sample cannot extend the exported cap.
+    Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+    return deadline.minimum(sampledAt.offset(remainingNanos(), TimeUnit.NANOSECONDS));
   }
 
   long absoluteDeadlineMillis() {
@@ -455,12 +502,18 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     remainingNanos();
   }
 
-  long jdbcCommitInvocations() {
-    return jdbcCommitInvocations.get();
-  }
-
   /** Releases the resource permit only after the registered Redis disposal succeeds. */
   void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt) {
+    retainUntilAsyncClose(closeAttempt, true);
+  }
+
+  /**
+   * Registers permit custody for a disposal. A disposal registered before its close starts (the
+   * connection is still in use) passes {@code closeStarted = false} and calls {@link
+   * #watchAsyncClose} when the close actually starts, so an in-use connection is never reported as
+   * a failed close.
+   */
+  void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt, boolean closeStarted) {
     Objects.requireNonNull(closeAttempt);
     synchronized (lifecycle) {
       outstandingAsyncCloses++;
@@ -479,6 +532,24 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         releaseIfFinished();
       }
     });
+    if (closeStarted) watchAsyncClose(closeAttempt);
+  }
+
+  /** Reports a started close still pending at the effective cutoff, even with no waiter. */
+  void watchAsyncClose(CompletableFuture<Void> closeAttempt) {
+    // Report a close still pending at the effective operation cutoff (monotonic or wall-clock,
+    // whichever ends first) even when no caller awaits it.
+    long effectiveRemainingNanos;
+    try {
+      effectiveRemainingNanos = remainingNanos();
+    } catch (RuntimeException expired) {
+      effectiveRemainingNanos = 0L;
+    }
+    CompletableFuture.runAsync(
+        () -> {
+          if (!closeAttempt.isDone()) recordRedisCloseRetained("timeout");
+        },
+        CompletableFuture.delayedExecutor(effectiveRemainingNanos, TimeUnit.NANOSECONDS));
   }
 
   /** Keeps this operation's permits until borrowed work has actually exited. */
@@ -525,6 +596,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       closeAttempt.get(remainingNanos(), TimeUnit.NANOSECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
+      // The permit stays held until the pending close completes; report it like a timeout.
+      if (!closeAttempt.isDone()) recordRedisCloseRetained("interrupted");
       throw unavailable();
     } catch (java.util.concurrent.ExecutionException
         | java.util.concurrent.CancellationException failedClose) {
@@ -532,6 +605,14 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     } catch (java.util.concurrent.TimeoutException | BudgetUnavailable expired) {
       if (!closeAttempt.isDone()) recordRedisCloseRetained("timeout");
       throw unavailable();
+    }
+  }
+
+  void closeAbandonedRedisConnection(StatefulConnection<?, ?> connection) {
+    try {
+      awaitAsyncClose(startRedisClose(connection));
+    } catch (BudgetUnavailable ignored) {
+      // The budget retains disposal custody. Preserve the original failure.
     }
   }
 
@@ -567,6 +648,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                     check();
                     return owned.proxy;
                   } catch (RuntimeException expired) {
+                    // The deadline can expire before the caller starts cancellation.
+                    owned.retire();
                     owned.release();
                     throw expired;
                   }
@@ -642,16 +725,17 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     synchronized (resources) {
       outstanding = new ArrayList<>(connections.values());
     }
-    RuntimeException failure = null;
+    Throwable failure = null;
     for (OwnedConnection connection : outstanding) {
       try {
         connection.release();
-      } catch (RuntimeException cleanupFailure) {
+      } catch (RuntimeException | Error cleanupFailure) {
         if (failure == null) failure = cleanupFailure;
         else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
       }
     }
-    if (failure != null) throw failure;
+    if (failure instanceof Error error) throw error;
+    if (failure instanceof RuntimeException runtime) throw runtime;
   }
 
   /** Releases SQL connections opened by one retained companion operation. */
@@ -670,7 +754,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       OPERATIONS.release();
       if (background) BACKGROUND_OPERATIONS.release();
       physicallyReleased.complete(null);
-      if (onPhysicalRelease != null) onPhysicalRelease.run();
+      // A notification failure must not keep the worker from publishing its result.
+      if (onPhysicalRelease != null) {
+        try {
+          onPhysicalRelease.run();
+        } catch (RuntimeException notificationFailure) {
+          LOG.warn(
+              "Original NEW physical-release notification failed (category={})",
+              notificationFailure.getClass().getSimpleName());
+        }
+      }
     }
   }
 
@@ -694,36 +787,58 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     void retire(Connection connection) throws SQLException;
   }
 
-  private static void retireConfiguredConnection(ConnectionProvider provider, Connection raw)
-      throws SQLException {
-    if (provider instanceof ConnectionRetirer testRetirer) {
-      testRetirer.retire(raw);
-      return;
+  private static ConnectionRetirer captureConnectionRetirer(
+      ConnectionProvider provider, Connection raw) {
+    if (provider instanceof ConnectionRetirer testRetirer) return testRetirer;
+    try {
+      return capturePooledConnection(provider, raw);
+    } catch (SQLException | RuntimeException | Error unproved) {
+      // Preserve acquisition and release semantics for providers without a qualified retirement
+      // path. Whenever retirement is required, this connection retains its admission permit.
+      return ignored -> {
+        throw unproved;
+      };
     }
+  }
+
+  private static ConnectionRetirer capturePooledConnection(
+      ConnectionProvider provider, Connection raw) throws SQLException {
     if (!(provider instanceof DataSourceConnectionProvider dataSourceProvider)) {
       throw new SQLException("Unsupported capacity SQL connection provider");
     }
     HikariDataSource pool = requireHikariDataSource(dataSourceProvider.dataSource());
-    Connection pooled = raw;
-    if (raw instanceof ConnectionProxy springProxy) {
-      pooled = springProxy.getTargetConnection();
-    }
+    Connection pooled =
+        raw instanceof ConnectionProxy springProxy ? springProxy.getTargetConnection() : raw;
     if (!(pooled instanceof ProxyConnection)
-        || !pooled
-            .getClass()
-            .getName()
-            .startsWith("com.zaxxer.hikari.pool.HikariProxyConnection")) {
+        || !pooled.getClass().getName().equals("com.zaxxer.hikari.pool.HikariProxyConnection")) {
       throw new SQLException("Unsupported capacity SQL pooled connection");
     }
-    PgConnection driver = pooled.unwrap(PgConnection.class);
-    driver.abort(Runnable::run);
-    if (!driver.isClosed()) {
-      throw new SQLException("PostgreSQL connection remained open after abort");
+    PgConnection driver = Objects.requireNonNull(pooled.unwrap(PgConnection.class));
+    // Hikari can swap its delegate for a closed sentinel during JDBC work. Capture the actual
+    // driver before handing the proxy to the borrower, while both still identify this loan.
+    return ignored -> {
+      if (!driver.isClosed()) {
+        driver.abort(Runnable::run);
+        if (!driver.isClosed()) {
+          throw new SQLException("PostgreSQL connection remained open after abort");
+        }
+      }
+      pool.evictConnection(pooled);
+    };
+  }
+
+  static void requireRetireableSql(DSLContext sql) {
+    if (!(sql.configuration().connectionProvider()
+        instanceof DataSourceConnectionProvider provider)) {
+      throw new IllegalArgumentException(
+          "region lease SQL requires a retireable Hikari data source");
     }
-    // Hikari's proxy abort delegates to PostgreSQL but does not evict its PoolEntry. Evict only
-    // after the driver confirms its executor/socket is closed, and before this connection can be
-    // released to the pool or a delayed statement invocation can resume.
-    pool.evictConnection(pooled);
+    try {
+      requireHikariDataSource(provider.dataSource());
+    } catch (SQLException unsupported) {
+      throw new IllegalArgumentException(
+          "region lease SQL requires a retireable Hikari data source", unsupported);
+    }
   }
 
   private static HikariDataSource requireHikariDataSource(DataSource source) throws SQLException {
@@ -742,14 +857,17 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     private final ConnectionProvider provider;
     private final Connection raw;
     private final Connection proxy;
+    private final ConnectionRetirer retirer;
     private boolean returned;
     private boolean releaseAttempted;
     private boolean retired;
     private boolean retirementFailed;
+    private boolean rollbackFailed;
 
     OwnedConnection(ConnectionProvider provider, Connection raw) {
       this.provider = provider;
       this.raw = raw;
+      retirer = captureConnectionRetirer(provider, raw);
       proxy =
           (Connection)
               Proxy.newProxyInstance(
@@ -763,43 +881,65 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                     if (method.getName().equals("unwrap")
                         && ((Class<?>) args[0]).isInstance(OwnedConnection.this.proxy))
                       return OwnedConnection.this.proxy;
-                    boolean cleanup =
-                        method.getName().equals("rollback")
-                            || method.getName().equals("isClosed")
-                            || (method.getName().equals("setAutoCommit")
-                                && Boolean.TRUE.equals(args[0]));
-                    if (cleanup) {
+                    if (method.getName().equals("rollback")) return rollback(method, args);
+                    boolean isClosed = method.getName().equals("isClosed");
+                    boolean resetAutoCommit =
+                        method.getName().equals("setAutoCommit") && Boolean.TRUE.equals(args[0]);
+                    if (isClosed || resetAutoCommit) {
                       synchronized (resources) {
-                        // Even a throwing release may already have transferred ownership.
-                        // jOOQ must never roll back or reset a possibly reborrowed connection.
-                        if (releaseAttempted) {
-                          if (method.getName().equals("isClosed")) return true;
-                          throw new java.sql.SQLException("Connection is no longer owned");
+                        if (rollbackFailed && resetAutoCommit) {
+                          // Enabling auto-commit can commit pending writes on a live connection.
+                          // Release must retire this connection instead of resetting it.
+                          return null;
+                        }
+                        // A throwing release may already have transferred ownership.
+                        if (releaseAttempted || retired || retirementFailed) {
+                          if (isClosed) return true;
+                          throw new SQLException("Connection is no longer owned");
                         }
                         return invoke(raw, method, args);
                       }
                     }
-                    check();
+                    // Admit the driver call under the same monitor cancellation uses, so a
+                    // cancelled or retired connection cannot start a new COMMIT. The blocking
+                    // call itself stays outside so cancellation can still abort it.
                     synchronized (resources) {
-                      if (releaseAttempted) {
+                      check();
+                      if (releaseAttempted || retired || retirementFailed) {
                         throw new java.sql.SQLException("Connection is no longer owned");
                       }
                     }
-                    if (method.getName().equals("commit")) jdbcCommitInvocations.incrementAndGet();
                     Object value = invoke(raw, method, args);
                     if (value instanceof Statement statement) {
                       try {
                         check();
                         return statement(statement);
                       } catch (RuntimeException expired) {
-                        synchronized (resources) {
-                          statement.close();
-                        }
+                        // Close outside the lock so it cannot hold up connection retirement.
+                        statement.close();
                         throw expired;
                       }
                     }
                     return value;
                   });
+    }
+
+    private Object rollback(Method method, Object[] args) throws Throwable {
+      synchronized (resources) {
+        if (releaseAttempted || retired || retirementFailed || rollbackFailed) {
+          throw new SQLException("Connection is no longer available for rollback");
+        }
+      }
+      // The resource worker still owns pool return. Cancellation can abort this exact connection
+      // while the driver is waiting for rollback to finish.
+      try {
+        return invoke(raw, method, args);
+      } catch (Throwable failure) {
+        synchronized (resources) {
+          rollbackFailed = true;
+        }
+        throw failure;
+      }
     }
 
     private Object statement(Statement rawStatement) {
@@ -821,8 +961,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                   active = null;
                   activeConnection = null;
                 }
-                return invoke(rawStatement, method, args);
               }
+              // Close outside the lock so a stalled driver close cannot block retirement.
+              return invoke(rawStatement, method, args);
             }
             if (name.startsWith("execute")) {
               synchronized (resources) {
@@ -843,13 +984,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       // Detach cancellation before pool return, serialized against a cancellation already running.
       synchronized (resources) {
         if (returned || releaseAttempted) return;
-        if (cancelled.get() && !retired) {
-          try {
-            retire();
-          } catch (RuntimeException unproved) {
-            throw unproved;
-          }
-        }
+        if (cancelled.get() || rollbackFailed || retirementFailed) retire();
         releaseAttempted = true;
         if (activeConnection == this) {
           active = null;
@@ -860,8 +995,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         try {
           provider.release(raw);
         } catch (RuntimeException | Error uncertainReturn) {
-          if (releaseFailureRecorded.compareAndSet(false, true))
+          if (releaseFailureRecorded.compareAndSet(false, true)) {
             RELEASE_FAILURE_RETAINED_OPERATIONS.incrementAndGet();
+            // The caller may already have timed out; keep a redacted record for the runbook.
+            LOG.warn(
+                "Original NEW SQL provider release failed; operation permit retained (category={})",
+                uncertainReturn.getClass().getSimpleName());
+          }
           throw uncertainReturn;
         }
         returned = true;
@@ -882,7 +1022,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
           throw unavailable();
         }
         try {
-          retireConfiguredConnection(provider, raw);
+          retirer.retire(raw);
           retired = true;
         } catch (SQLException | RuntimeException | Error unproved) {
           retirementFailed = true;

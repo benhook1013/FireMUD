@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -31,6 +32,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import org.jooq.DSLContext;
@@ -113,16 +115,32 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
   static void assertDatabaseWaitsFor(DSLContext sql, int blockerPid) throws Exception {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-    do {
-      if (Boolean.TRUE.equals(
-          sql.fetchSingle(
-                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
-                      + " WHERE datname=current_database() AND wait_event_type='Lock'"
-                      + " AND ? = ANY(pg_blocking_pids(pid)))",
-                  blockerPid)
-              .get(0, Boolean.class))) return;
-      Thread.sleep(10);
-    } while (System.nanoTime() < deadline);
+    // One deadline bounds the whole probe, connection acquisition included, so the caller can
+    // always release its blocker when the observation window ends.
+    var probes = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    try {
+      do {
+        var probe =
+            probes.submit(() ->
+                sql.fetchSingle(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
+                            + " WHERE datname=current_database() AND wait_event_type='Lock'"
+                            + " AND ? = ANY(pg_blocking_pids(pid)))",
+                        blockerPid)
+                    .get(0, Boolean.class));
+        long remaining = deadline - System.nanoTime();
+        try {
+          if (Boolean.TRUE.equals(probe.get(Math.max(1, remaining), TimeUnit.NANOSECONDS))) return;
+        } catch (java.util.concurrent.TimeoutException expired) {
+          probe.cancel(true);
+          break;
+        }
+        Thread.sleep(10);
+      } while (System.nanoTime() < deadline);
+    } finally {
+      // Never wait for a stalled probe; it cannot hold the caller's blocker.
+      probes.shutdownNow();
+    }
     throw new AssertionError("The competing transaction did not wait on the held PostgreSQL row");
   }
 
@@ -306,16 +324,27 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     final CanonicalGameplayRegionRuntimeStatusRepository.Source scope;
     final CanonicalGameplayRegionRuntimeStatus prior;
     final OriginalNewCapacityExecution execution;
+    private final Map<
+            UUID, CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource>
+        independentAdmissions = new HashMap<>();
     final CanonicalGameplayRegionOwnerCompositionFixture.ExistingBinding region;
     CanonicalGameplayRegionOwnerTransferRepository transfers;
     CanonicalGameplayProtectedIncarnationReceiver receiver;
     CanonicalGameplayRegionOwnerTransferCoordinator coordinator;
 
     TransferSqlProof() throws Exception {
+      this(new DefaultExecuteListener());
+    }
+
+    TransferSqlProof(boolean useTypedCapacityLease) throws Exception {
       this(
           new DefaultExecuteListener(),
           TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
-          TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES);
+          TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+          TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+          TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS,
+          TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
+          useTypedCapacityLease);
     }
 
     TransferSqlProof(int maximumRecords, long maximumBindingBytes, int maximumRetainedRecords)
@@ -361,6 +390,25 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         int maximumRetainedRecords,
         int maximumTransfers,
         int maximumItems)
+        throws Exception {
+      this(
+          listener,
+          maximumRecords,
+          maximumBindingBytes,
+          maximumRetainedRecords,
+          maximumTransfers,
+          maximumItems,
+          false);
+    }
+
+    private TransferSqlProof(
+        DefaultExecuteListener listener,
+        int maximumRecords,
+        long maximumBindingBytes,
+        int maximumRetainedRecords,
+        int maximumTransfers,
+        int maximumItems,
+        boolean useTypedCapacityLease)
         throws Exception {
       String password = UUID.randomUUID().toString();
       try (var administrator =
@@ -435,7 +483,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                 BigInteger.ONE,
                 BigInteger.ONE,
                 BigInteger.ONE,
-                BigInteger.valueOf(64));
+                BigInteger.valueOf(128));
         fixture =
             new CanonicalGameplayAdmissionAbortCompositionFixture(dataSource, candidate, redis);
         acquiredFixture = fixture;
@@ -473,11 +521,14 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                         .CanonicalGameplayAccountMemberRepairRedisScriptContribution(),
                     new net.firedevops.firemud.gamesession.service
                         .CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution()));
+        var decision =
+            useTypedCapacityLease
+                ? fixture.originalPreparedDecisionWithControlledCapacityLease()
+                : fixture.originalPreparedDecisionWithControlledAccountLease();
         upstream =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources(
-                sql, fixture.originalPreparedDecisionWithControlledAccountLease(), directory);
+                sql, decision, directory);
         acquiredUpstream = upstream;
-        var decision = fixture.originalPreparedDecisionWithControlledAccountLease();
         var inventory = new CanonicalGameplayBindingInventoryRepository(sql);
         CanonicalGameplayOriginalNewCandidateRedisOwnerFactory.create(
                 redis, scripts, inventory, tags)
@@ -497,7 +548,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         admission = inventory.readOriginalNewFinalAdmissionSource(decision);
         scope = region.installation().source;
         prior = new CanonicalGameplayRegionRuntimeStatusRepository(sql).find(scope).orElseThrow();
-        var assignment = tags.assignmentForTransition(admission.candidate().bindingDecisionId());
+        var assignment = tags.assignmentForTransition(decision.bindingDecisionId());
         sql.execute(
             "INSERT INTO game_session_capacity_evidence_budget"
                 + " (tenant_id,maximum_records,maximum_binding_bytes,maximum_retained_records) VALUES"
@@ -513,6 +564,16 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
             maximumTransfers,
             maximumItems);
         execution = newControlledExecution();
+        if (useTypedCapacityLease) {
+          assertThat(execution.request().evidence().fields().get("authorityTuple"))
+              .isEqualTo(admission.candidate().leaseEvidence().carrier().get("authorityTuple"));
+          assertThat(
+                  capacity(sql)
+                      .requireRequestBinding(admission, execution.request(), transferDeadline()))
+              .isEqualTo(
+                  new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                      execution.selectedOwnerId(), execution.selectedOwnerFence()));
+        }
         precharge(execution);
         recreateTransferOwners();
       } catch (Exception | Error setupFailure) {
@@ -538,11 +599,56 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       return withSelectedOwner(controlled);
     }
 
-    /** A separate controlled Account origin in the same real tenant/region budget. */
+    /** Prepares a separate durable provisional origin in the same tenant and region. */
     OriginalNewCapacityExecution newIndependentControlledOriginExecution() {
+      String seed = "capacity-origin-" + UUID.randomUUID();
+      // Account lease evidence requires a version-4 request UUID.
+      fixture.prepareOtherControllerNew(seed, UUID.randomUUID(), UUID.randomUUID());
+      var operation = fixture.otherOperation(seed);
+      var request = operation.request();
+      var candidate = request.candidate();
+      var generation = operation.preparedTransition().bindingGeneration();
+      var target = admission.candidate().targetEvidence();
+      var lease =
+          CanonicalGameplayAdmissionAbortCompositionFixture.controlledLeaseEvidence(
+              candidate, generation, target, request.requestId());
+      var decision =
+          new CanonicalGameplayAdmissionDecision(
+              request.transitionId(), lease, candidate, generation, null, target);
+      var inventory = new CanonicalGameplayBindingInventoryRepository(sql);
+      fixture.projectOtherControllerNew(seed);
+      CanonicalGameplayOriginalNewCandidateRedisOwnerFactory.create(redis, scripts, inventory, tags)
+          .installOnce(decision);
+      new CanonicalGameplayAccountMemberRepairOwner(sql, redis, scripts)
+          .repair(request.transitionId());
+      var issuerReadback = fixture.projectOtherControllerNew(seed);
+      new CanonicalGameplayIssuerBindingLocalAcknowledgementRepository(
+              sql, fixture.currentIssuerSource())
+          .acknowledge(issuerReadback);
+      var installation =
+          region
+              .owner()
+              .installForTransition(
+                  region.installation(),
+                  request.transitionId(),
+                  upstream.registerSecondPlacement(candidate.characterId()));
+      region.owner().bridge(installation);
+      var prepared = inventory.readOriginalNewFinalAdmissionSource(decision);
+      independentAdmissions.put(request.transitionId(), prepared);
+      return withSelectedOwner(
+          CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(
+              prepared, clock));
+    }
+
+    OriginalNewCapacityExecution newMismatchedRequestExecution() {
       return withSelectedOwner(
           CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacityForOrigin(
               admission, clock, UUID.randomUUID()));
+    }
+
+    CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource sourceFor(
+        OriginalNewCapacityExecution original) {
+      return independentAdmissions.getOrDefault(original.transitionId(), admission);
     }
 
     private OriginalNewCapacityExecution withSelectedOwner(
@@ -592,7 +698,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       var disposition =
           capacity(sql)
               .authorizeAccountSend(
-                  admission,
+                  sourceFor(original),
                   original.request(),
                   new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
                       original.selectedOwnerId(), original.selectedOwnerFence()),
@@ -634,7 +740,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           != null) return;
       capacity(sql)
           .precharge(
-              admission,
+              sourceFor(original),
               original.request(),
               new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
                   original.selectedOwnerId(), original.selectedOwnerFence()),
@@ -687,19 +793,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         OriginalNewCapacityExecution original,
         String status,
         byte[] terminalReadback) {
-      var sendWitness =
-          context.fetchOne(
-              "SELECT account_send_state,selected_owner_id,selected_owner_fence,candidate_digest"
-                  + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
-              original.request().admissionAttemptId());
-      if (sendWitness == null
-          || !"MAY_HAVE_SENT".equals(sendWitness.get("account_send_state", String.class))
-          || !original.selectedOwnerId().equals(sendWitness.get("selected_owner_id", String.class))
-          || !Long.valueOf(original.selectedOwnerFence())
-              .equals(sendWitness.get("selected_owner_fence", Long.class))
-          || !original.candidateDigest().equals(sendWitness.get("candidate_digest", String.class)))
-        throw new IllegalStateException(
-            "Controlled execution seed requires the exact positive SQL send witness");
+      requireExactSendWitness(context, original);
       context.execute(
           "INSERT INTO game_session_original_new_capacity_execution"
               + " (tenant_id,request_id,admission_id,admission_attempt_id,transition_id,capacity_rearm_fence,"
@@ -722,6 +816,23 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           tags.assignmentForTransition(original.transitionId()).tenantGameplayTag(),
           status,
           terminalReadback);
+    }
+
+    private void requireExactSendWitness(
+        DSLContext context, OriginalNewCapacityExecution original) {
+      var sendWitness =
+          context.fetchOne(
+              "SELECT account_send_state,selected_owner_id,selected_owner_fence,candidate_digest"
+                  + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+              original.request().admissionAttemptId());
+      if (sendWitness == null
+          || !"MAY_HAVE_SENT".equals(sendWitness.get("account_send_state", String.class))
+          || !original.selectedOwnerId().equals(sendWitness.get("selected_owner_id", String.class))
+          || !Long.valueOf(original.selectedOwnerFence())
+              .equals(sendWitness.get("selected_owner_fence", Long.class))
+          || !original.candidateDigest().equals(sendWitness.get("candidate_digest", String.class)))
+        throw new IllegalStateException(
+            "Controlled execution seed requires the exact positive SQL send witness");
     }
 
     UUID insertRawFrozenTransfer(DSLContext context) {
@@ -751,8 +862,38 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       return transferId;
     }
 
+    List<String> transferExecutionDigests(UUID id) {
+      return sql.fetch(
+              "SELECT execution_digest FROM game_session_region_owner_transfer_item"
+                  + " WHERE transfer_id=? ORDER BY target_ordinal",
+              id)
+          .getValues(0, String.class);
+    }
+
     void insertRawTransferItem(DSLContext context, UUID transferId, long ordinal) {
+      insertRawTransferItem(context, transferId, ordinal, execution);
+    }
+
+    void insertRawTransferItem(
+        DSLContext context, UUID transferId, long ordinal, OriginalNewCapacityExecution execution) {
       var assignment = tags.assignmentForTransition(execution.transitionId());
+      insertRawTransferItem(context, transferId, ordinal, execution, assignment);
+    }
+
+    void insertRawTransferItem(
+        DSLContext context,
+        UUID transferId,
+        long ordinal,
+        CanonicalGameplayTenantGameplayTagRepository.Assignment assignment) {
+      insertRawTransferItem(context, transferId, ordinal, execution, assignment);
+    }
+
+    private void insertRawTransferItem(
+        DSLContext context,
+        UUID transferId,
+        long ordinal,
+        OriginalNewCapacityExecution execution,
+        CanonicalGameplayTenantGameplayTagRepository.Assignment assignment) {
       context.execute(
           "INSERT INTO game_session_region_owner_transfer_item"
               + " (transfer_id,target_ordinal,execution_digest,canonical_execution,candidate_digest,"
@@ -950,6 +1091,49 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           scope.regionId());
     }
 
+    // Seeds the fields guarded by the SQL completion boundary. It provides no physical proof.
+    void retainControlledTransferReceipt(UUID id) {
+      String digest = "sha256:" + "a".repeat(64);
+      UUID round = UUID.randomUUID();
+      sql.transaction(configuration -> {
+        DSLContext transaction = DSL.using(configuration);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer"
+                        + " SET incarnation_digest=?,verification_round=? WHERE transfer_id=?",
+                    digest,
+                    round,
+                    id))
+            .isEqualTo(1);
+        // The first receipt follows a recorded dispatch; keep one the test already recorded.
+        transaction.execute(
+            "UPDATE game_session_region_owner_transfer_item"
+                + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
+                + " WHERE transfer_id=? AND fence_dispatch_id IS NULL",
+            UUID.randomUUID(),
+            digest,
+            id);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer_item"
+                        + " SET fence_readback=?,incarnation_digest=?,before_payload_digest=?,"
+                        + " after_payload_digest=?,verified_round=? WHERE transfer_id=?",
+                    ascii("controlled-readback"),
+                    digest,
+                    digest,
+                    digest,
+                    round,
+                    id))
+            .isEqualTo(1);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer"
+                        + " SET verification_cursor=0,verification_complete=true WHERE transfer_id=?",
+                    id))
+            .isEqualTo(1);
+      });
+    }
+
     CanonicalGameplayRegionRuntimeStatus rawCompleteAndInstall(
         UUID transferId, String owner, String correlation) {
       return rawCompleteAndInstall(transferId, owner, correlation, false);
@@ -1060,14 +1244,12 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     @Override
     public void close() throws Exception {
-      try {
-        upstream.close();
-      } finally {
-        try {
-          fixture.close();
-        } finally {
-          redis.shutdown(Duration.ZERO, Duration.ofSeconds(2));
-        }
+      // Resources close in reverse order (upstream, fixture, Redis); the first failure is kept
+      // and later ones are attached as suppressed.
+      try (AutoCloseable redisClose = () -> redis.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+          var fixtureClose = fixture;
+          var upstreamClose = upstream) {
+        // Close only.
       }
     }
   }

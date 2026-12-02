@@ -24,6 +24,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.CommittedCapacityRequest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.PlayerContext;
@@ -32,6 +33,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Re
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -140,9 +142,17 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     if (budget == null)
       return within(deadline, owner -> owner.requireRequestBinding(source, request, deadline));
     budget.check();
+    requireExactRequest(source.candidate(), request);
+    CurrentOwner selected = currentOwner(source.candidate());
+    if (selected.fence() != source.regionAcknowledgement().executorFence().longValueExact())
+      throw unavailable();
+    return selected;
+  }
+
+  private static void requireExactRequest(
+      CanonicalGameplayOriginalNewCandidate candidate, Request request) {
     // Account owns fresh policy denial; coherent non-creating evidence must reach that owner.
     request.requireStructurallyValid();
-    var candidate = source.candidate();
     var binding = candidate.bindingIdentity();
     var target = candidate.targetEvidence();
     if (!(request.context() instanceof PlayerContext player)
@@ -169,10 +179,71 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         || !Objects.equals(
             request.evidence().fields().get("authorityTuple"),
             candidate.leaseEvidence().carrier().get("authorityTuple"))) throw unavailable();
-    CurrentOwner selected = currentOwner(candidate);
-    if (selected.fence() != source.regionAcknowledgement().executorFence().longValueExact())
+  }
+
+  /** The retained abort only replays the denial its original owner settled before abort. */
+  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge reconcileAbortedDenial(
+      CanonicalGameplayAdmissionDecision decision,
+      Request request,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      long deadline) {
+    OriginalNewCapacityExecution.requireOriginalNewRequest(request);
+    var installed = installation.status;
+    var identity = decision.candidate();
+    if (!decision.bindingDecisionId().equals(installation.transitionId)
+        || !identity.tenantId().equals(installed.tenantId())
+        || !identity.gameInstanceId().equals(installed.gameInstanceId())
+        || !identity.regionId().equals(installed.regionId())
+        || identity.regionEpoch().longValueExact() != installed.regionEpoch()) {
       throw unavailable();
-    return selected;
+    }
+    return within(
+        deadline,
+        owner ->
+            owner
+                .sql()
+                .transactionResult(configuration -> {
+                  var tx = DSL.using(configuration);
+                  tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                  var selected =
+                      new CurrentOwner(
+                          installed.ownerInstanceId(), installed.executorFence().longValueExact());
+                  tx.fetch(
+                      "SELECT require_gs_capacity_send_owner(?,?,?,?)",
+                      identity.tenantId(),
+                      decision.bindingDecisionId(),
+                      selected.instanceId(),
+                      selected.fence());
+                  var source =
+                      CanonicalGameplayBindingInventoryRepository
+                          .lockOriginalNewAbortedDenialSource(tx, decision);
+                  if (source == null) return null;
+
+                  requireExactRequest(source.candidate(), request);
+                  var original = source.regionAcknowledgement();
+                  long originalFence = original.executorFence().longValueExact();
+                  if (selected.fence() < originalFence) throw unavailable();
+                  var assignment =
+                      owner
+                          .scopedTags()
+                          .readAssignmentForRetainedCapacityExecution(
+                              tx, decision.bindingDecisionId());
+                  if (selected.fence() == originalFence) {
+                    if (!original
+                        .leaseTokenCorrelation()
+                        .equals(installed.leaseTokenCorrelation())) {
+                      throw unavailable();
+                    }
+                    CanonicalGameplayBindingInventoryRepository.requireCurrentRegionOwner(
+                        tx, installed, false);
+                  }
+                  return CanonicalGameplayCapacityEvidenceBudget.readRetainedDenial(
+                      tx,
+                      request,
+                      source.candidateDigest(),
+                      assignment.tenantGameplayTag(),
+                      originalFence);
+                }));
   }
 
   /** Checks the caller's complete original request against the execution linked by the receipt. */
@@ -233,8 +304,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
 
   record CommittedCapacitySource(CommittedCapacityRequest selector, String executionDigest) {}
 
-  /** Returns a retained terminal denial on exact replay, otherwise reserves execution evidence. */
-  Refusal precharge(
+  /** Returns the retained charge on exact replay, or null for a newly committed charge. */
+  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge precharge(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       CurrentOwner selected,
@@ -253,7 +324,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
+          tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           requireSelectedOwner(tx, candidate, selected);
+          // Region -> transition -> budget: hold the PROVISIONAL transition so a concurrent
+          // Account abort either sees this charge or commits first and refuses it.
+          if (tx.fetchOne(
+                  "SELECT 1 FROM game_session_canonical_binding_transition"
+                      + " WHERE transition_id = ? AND status = 'PROVISIONAL' FOR SHARE",
+                  candidate.bindingDecisionId())
+              == null) throw unavailable();
           return CanonicalGameplayCapacityEvidenceBudget.precharge(
               tx,
               request,
@@ -281,13 +360,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
+          // The send-state trigger requires READ COMMITTED; never inherit a stricter default.
+          tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           requireSelectedOwner(tx, candidate, selected);
           return CanonicalGameplayCapacityEvidenceBudget.authorizeAccountSend(
               tx, request, source.candidateDigest(), selected, assignment.tenantGameplayTag());
         });
   }
 
-  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge requireExistingCharge(
+  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge findExistingCharge(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       CurrentOwner selected,
@@ -303,7 +384,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
               .transactionResult(configuration -> {
                 var tx = DSL.using(configuration);
                 requireSelectedOwner(tx, candidate, selected);
-                return CanonicalGameplayCapacityEvidenceBudget.requireExistingCharge(
+                return CanonicalGameplayCapacityEvidenceBudget.findExistingCharge(
                     tx,
                     request,
                     source.candidateDigest(),
@@ -323,12 +404,17 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         deadline,
         owner -> {
           var candidate = source.candidate();
+          // A charged attempt already owns its mapping. An exact durable Account abort may
+          // precede a retry of denial settlement, but cannot confer new admission authority.
           var assignment =
-              owner.scopedTags().assignmentForTransition(request.identity().admissionId());
+              owner
+                  .scopedTags()
+                  .readAssignmentForRetainedCapacityExecution(request.identity().admissionId());
           owner
               .sql()
               .transaction(configuration -> {
                 var tx = DSL.using(configuration);
+                tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
                 requireSelectedOwner(tx, candidate, selected);
                 CanonicalGameplayCapacityEvidenceBudget.settleDenied(
                     tx,
@@ -375,93 +461,102 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     budget.check();
     CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.requireExecutionBinding(source, execution);
     var assignment = scopedTags().assignmentForTransition(execution.transitionId());
+    CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.PreparedCapacityInstall install = null;
     Record retained = find(sql(), execution);
     if (retained != null) {
       // Preserve exact retry/recovery behavior: an existing dispatch never needs fresh inputs.
       exact(retained, execution);
     } else {
       try {
-        scopedFinalOwner()
-            .validateInstallInputs(source, template, accountOpen, issuerOpen, execution, deadline);
-      } catch (RuntimeException invalidInputs) {
-        // A concurrent exact dispatcher may have committed while local validation ran. Only
-        // that retained row can turn this into the existing read-only recovery path.
+        install =
+            scopedFinalOwner()
+                .prepareCapacityInstall(
+                    source,
+                    template,
+                    accountOpen,
+                    issuerOpen,
+                    execution,
+                    Math.min(deadline, budget.absoluteDeadlineMillis()));
+      } catch (RuntimeException preparationFailure) {
+        // Only an exact concurrent dispatcher can turn a preflight failure into read-only recovery.
         Record concurrentlyRetained = find(sql(), execution);
-        if (concurrentlyRetained == null) throw invalidInputs;
+        if (concurrentlyRetained == null) throw preparationFailure;
         exact(concurrentlyRetained, execution);
       }
     }
-    boolean dispatch =
-        sql()
-            .transactionResult(configuration -> {
-              var tx = DSL.using(configuration);
-              // Serialize original effect custody with every durable region-owner replacement.
-              // This lock is released before any Redis command is submitted.
-              requireSelectedOwner(
-                  tx,
-                  source.candidate(),
-                  new CurrentOwner(execution.selectedOwnerId(), execution.selectedOwnerFence()));
-              Record row = find(tx, execution);
-              if (row != null) {
-                exact(row, execution);
-                if (!"COMMITTED".equals(row.get("status", String.class))) {
-                  CanonicalGameplayCapacityEvidenceBudget.requireCharge(
-                      tx, execution, assignment.tenantGameplayTag());
+    try (var prepared = install) {
+      boolean dispatch =
+          sql()
+              .transactionResult(configuration -> {
+                var tx = DSL.using(configuration);
+                tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                // Serialize original effect custody with every durable region-owner replacement.
+                // This lock is released before any Redis command is submitted.
+                requireSelectedOwner(
+                    tx,
+                    source.candidate(),
+                    new CurrentOwner(execution.selectedOwnerId(), execution.selectedOwnerFence()));
+                Record row = find(tx, execution);
+                if (row != null) {
+                  exact(row, execution);
+                  if (!"COMMITTED".equals(row.get("status", String.class))) {
+                    CanonicalGameplayCapacityEvidenceBudget.requireCharge(
+                        tx, execution, assignment.tenantGameplayTag());
+                  }
+                  return false;
                 }
-                return false;
-              }
-              if (execution.reservation().state() != State.RESERVED
-                  || !clock.instant().isBefore(execution.reservation().expiresAt()))
-                throw unavailable();
-              // Lock the original transition to exclude preparing an unrelated successor
-              // binding.
-              Record transition =
-                  tx.fetchOne(
-                      "SELECT * FROM game_session_canonical_binding_transition WHERE transition_id = ? FOR UPDATE",
-                      execution.transitionId());
-              if (transition == null
-                  || !"PROVISIONAL".equals(transition.get("status", String.class))
-                  || !Arrays.equals(
-                      source.candidate().canonicalBytes(),
-                      transition.get("original_new_candidate_bytes", byte[].class)))
-                throw unavailable();
-              int inserted =
-                  tx.execute(
-                      "INSERT INTO "
-                          + TABLE
-                          + " (tenant_id, request_id, admission_id, admission_attempt_id, transition_id, capacity_rearm_fence, reservation_id, reservation_fence, mutation_digest, execution_digest, canonical_execution, selected_owner_id, selected_owner_fence, tenant_gameplay_tag, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INSTALL_DISPATCHED')",
-                      execution.request().identity().tenantId(),
-                      execution.request().identity().requestId(),
-                      execution.request().identity().admissionId(),
-                      execution.request().admissionAttemptId(),
-                      execution.transitionId(),
-                      execution.request().capacityRearmFence(),
-                      execution.reservation().reservationId(),
-                      execution.reservation().reservationFence(),
-                      execution.request().mutationDigest(),
-                      execution.digest(),
-                      execution.canonicalBytes(),
-                      execution.selectedOwnerId(),
-                      execution.selectedOwnerFence(),
-                      assignment.tenantGameplayTag());
-              if (inserted != 1) throw unavailable();
-              return true;
-            });
-    // A lost SQL commit reply intentionally loses dispatch permission; retries only inspect.
-    if (dispatch) {
-      long result =
-          scopedFinalOwner()
-              .dispatchCapacityAction(
-                  source,
-                  template,
-                  accountOpen,
-                  issuerOpen,
-                  execution,
-                  "INSTALL",
-                  budget.absoluteDeadlineMillis());
-      if (result != CAPACITY_EXECUTION_AUTHORIZED
-          && result != CAPACITY_EXECUTION_AUTHORIZED_OBSERVED
-          && result != CAPACITY_EXECUTION_COMMITTED_OBSERVED) throw unavailable();
+                if (prepared == null
+                    || execution.reservation().state() != State.RESERVED
+                    || !clock.instant().isBefore(execution.reservation().expiresAt()))
+                  throw unavailable();
+                // Lock the original transition to exclude preparing an unrelated successor
+                // binding.
+                Record transition =
+                    tx.fetchOne(
+                        "SELECT * FROM game_session_canonical_binding_transition WHERE transition_id = ? FOR UPDATE",
+                        execution.transitionId());
+                if (transition == null
+                    || !"PROVISIONAL".equals(transition.get("status", String.class))
+                    || !Arrays.equals(
+                        source.candidate().canonicalBytes(),
+                        transition.get("original_new_candidate_bytes", byte[].class)))
+                  throw unavailable();
+                prepared.requireReady();
+                int inserted =
+                    tx.execute(
+                        "INSERT INTO "
+                            + TABLE
+                            + " (tenant_id, request_id, admission_id, admission_attempt_id, transition_id, capacity_rearm_fence, reservation_id, reservation_fence, mutation_digest, execution_digest, canonical_execution, selected_owner_id, selected_owner_fence, tenant_gameplay_tag, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INSTALL_DISPATCHED')",
+                        execution.request().identity().tenantId(),
+                        execution.request().identity().requestId(),
+                        execution.request().identity().admissionId(),
+                        execution.request().admissionAttemptId(),
+                        execution.transitionId(),
+                        execution.request().capacityRearmFence(),
+                        execution.reservation().reservationId(),
+                        execution.reservation().reservationFence(),
+                        execution.request().mutationDigest(),
+                        execution.digest(),
+                        execution.canonicalBytes(),
+                        execution.selectedOwnerId(),
+                        execution.selectedOwnerFence(),
+                        assignment.tenantGameplayTag());
+                if (inserted != 1) throw unavailable();
+                // The INSERT can wait on the tenant budget lock; roll the marker back if that
+                // wait consumed the dispatch window, so no marker exists without a sendable
+                // INSTALL.
+                prepared.requireReady();
+                if (!clock.instant().isBefore(execution.reservation().expiresAt()))
+                  throw unavailable();
+                return true;
+              });
+      // A lost SQL commit reply intentionally loses dispatch permission; retries only inspect.
+      if (dispatch) {
+        long result = prepared.dispatch();
+        if (result != CAPACITY_EXECUTION_AUTHORIZED
+            && result != CAPACITY_EXECUTION_AUTHORIZED_OBSERVED
+            && result != CAPACITY_EXECUTION_COMMITTED_OBSERVED) throw unavailable();
+      }
     }
     Map<String, byte[]> physical = readExecution(execution, assignment.tenantGameplayTag());
     String state = text(physical.get("state"));
@@ -1202,13 +1297,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           bytes(CanonicalGameplaySessionRedisKeys.tenantIndex(assignment, binding.bindingRef()));
       if (!persistent(commands, session, "string")
           || !persistent(commands, character, "string")
-          || !Arrays.equals(bytes(expectedCharacter), await(commands.get(character)))
+          || !Arrays.equals(bytes(expectedCharacter), await(() -> commands.get(character)))
           || !persistent(commands, account, "set")
-          || !Boolean.TRUE.equals(await(commands.sismember(account, bytes(binding.sessionId()))))
+          || !Boolean.TRUE.equals(
+              await(() -> commands.sismember(account, bytes(binding.sessionId()))))
           || !persistent(commands, tenant, "set")
-          || !Boolean.TRUE.equals(await(commands.sismember(tenant, bytes(binding.sessionId())))))
+          || !Boolean.TRUE.equals(
+              await(() -> commands.sismember(tenant, bytes(binding.sessionId())))))
         throw unavailable();
-      byte[] actual = await(commands.get(session));
+      byte[] actual = await(() -> commands.get(session));
       try {
         if (expectedFinalDigest == null) {
           if (!Arrays.equals(candidate.canonicalBytes(), actual)) throw unavailable();
@@ -1220,7 +1317,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
             if (!candidate.equals(finalSession.candidate())) throw unavailable();
           }
           Map<String, byte[]> executionPhysical =
-              readExecution(execution, assignment.tenantGameplayTag());
+              readExecution(commands, execution, assignment.tenantGameplayTag());
           exactPhysicalBinding(executionPhysical, execution, "COMMITTED");
           if (!text(executionPhysical.get("sessionSha1")).equals(sha1(actual))) throw unavailable();
           Record receipt = transition(execution);
@@ -1264,12 +1361,10 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       String tag) {
     byte[] key =
         bytes(
-            "session:game:capacity-execution:{"
-                + tag
-                + "}:"
-                + execution.request().admissionAttemptId());
+            CanonicalGameplaySessionRedisKeys.capacityExecution(
+                tag, execution.request().admissionAttemptId()));
     if (!persistent(commands, key, "hash")) throw unavailable();
-    Map<byte[], byte[]> raw = await(commands.hgetall(key));
+    Map<byte[], byte[]> raw = await(() -> commands.hgetall(key));
     Map<String, byte[]> result = new LinkedHashMap<>();
     raw.forEach((name, value) -> {
       if (result.put(text(name), value) != null) throw unavailable();
@@ -1284,9 +1379,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
    * connection identity are changed.
    */
   StatefulRedisConnection<byte[], byte[]> connectForRead() {
-    if (budget == null)
-      return within(
-          Long.MAX_VALUE, CanonicalGameplayOriginalNewCapacityExecutionOwner::connectForRead);
+    if (budget == null) {
+      noSql();
+      return CanonicalGameplayOriginalNewCapacityExecutionBudget.runOwnedRedisConnection(
+          clock, scoped -> connectForRead(redis, scoped));
+    }
     return connectForRead(redis, budget);
   }
 
@@ -1370,13 +1467,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     }
 
     void abandonAndClose(CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-      boolean cancelledBeforeCompletion = false;
-      try {
-        cancelledBeforeCompletion = task.cancel(true);
-      } catch (RuntimeException | Error ignored) {
-        // Keep waiting for the independent execution signal if interruption itself fails.
-      }
-      if (cancelledBeforeCompletion && !runStarted.get()) {
+      // Interrupting Lettuce's blocking wait does not prove its underlying connect has ended.
+      if (task.cancel(false) && !runStarted.get()) {
         physicalFinished.complete(null);
       }
       physicalFinished.join();
@@ -1385,11 +1477,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       opened.complete(null);
       StatefulRedisConnection<byte[], byte[]> lateConnection =
           opened.handle((connection, failure) -> connection).join();
-      if (lateConnection == null) return;
-      var close =
-          CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(lateConnection);
-      budget.retainUntilAsyncClose(close);
-      close.handle((ignored, failure) -> null).join();
+      if (lateConnection != null) budget.closeAbandonedRedisConnection(lateConnection);
     }
   }
 
@@ -1493,17 +1581,20 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
   }
 
   private boolean persistent(RedisAsyncCommands<byte[], byte[]> commands, byte[] key, String type) {
-    return type.equals(await(commands.type(key)))
-        && Long.valueOf(-1).equals(await(commands.pttl(key)));
+    return type.equals(await(() -> commands.type(key)))
+        && Long.valueOf(-1).equals(await(() -> commands.pttl(key)));
   }
 
   private void principal(RedisAsyncCommands<byte[], byte[]> commands) {
-    if (!"gamesession_coord_app".equals(await(commands.aclWhoami()))) throw unavailable();
+    if (!"gamesession_coord_app".equals(await(commands::aclWhoami))) throw unavailable();
   }
 
-  private <T> T await(RedisFuture<T> future) {
+  private <T> T await(Supplier<RedisFuture<T>> command) {
+    long beforeSubmission = remainingMillis();
+    RedisFuture<T> future = command.get();
+    if (future == null) throw unavailable();
     try {
-      return future.get(remainingMillis(), TimeUnit.MILLISECONDS);
+      return future.get(Math.min(beforeSubmission, remainingMillis()), TimeUnit.MILLISECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       future.cancel(true);
