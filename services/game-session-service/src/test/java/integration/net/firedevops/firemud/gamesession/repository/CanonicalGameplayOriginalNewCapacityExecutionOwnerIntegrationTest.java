@@ -30,6 +30,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
@@ -39,9 +41,13 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.Sen
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteContext;
 import org.jooq.SQLDialect;
+import org.jooq.TransactionContext;
+import org.jooq.TransactionListener;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DataSourceConnectionProvider;
+import org.jooq.impl.DefaultExecuteListener;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.postgresql.jdbc.PgConnection;
@@ -512,6 +518,76 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   }
 
   @Test
+  void sqlCommitResultAbandonedBeforeAccountCanSendRetainsTheExactSkippedClaim() throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var request = controlledCapacity.request();
+    var selected =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+            controlledCapacity.selectedOwnerId(), controlledCapacity.selectedOwnerFence());
+    var raw = fixture.dsl();
+    var claimUpdated = new AtomicBoolean();
+    var crossedCommit = new AtomicBoolean();
+    var transientSettlement = new AtomicBoolean();
+    try (var caller = Context.current().withCancellation()) {
+      TransactionListener delayedResult =
+          new TransactionListener() {
+            @Override
+            public void commitEnd(TransactionContext context) {
+              if (claimUpdated.get() && crossedCommit.compareAndSet(false, true)) {
+                caller.cancel(
+                    new TimeoutException("Controlled loss after acknowledged SQL commit"));
+              }
+            }
+          };
+      var transientFailure =
+          new DefaultExecuteListener() {
+            @Override
+            public void executeEnd(ExecuteContext context) {
+              String sql = context.sql();
+              if (sql != null
+                  && sql.contains("WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'")
+                  && sql.contains("RETURNING account_send_state")) {
+                claimUpdated.set(true);
+              }
+            }
+
+            @Override
+            public void executeStart(ExecuteContext context) {
+              String sql = context.sql();
+              if (sql != null
+                  && sql.contains("account_send_skipped_at=clock_timestamp()")
+                  && transientSettlement.compareAndSet(false, true)) {
+                throw new org.jooq.exception.DataAccessException("Controlled local SQL failure");
+              }
+            }
+          };
+      var hooked = DSL.using(raw.configuration().derive(delayedResult).derive(transientFailure));
+      var owner =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              hooked, ownerClient, catalog, CLOCK, tags);
+      assertThatThrownBy(() ->
+              caller.call(() -> owner.authorizeAccountSend(source, request, selected, deadline())))
+          .isInstanceOf(IllegalStateException.class);
+      org.awaitility.Awaitility.await()
+          .atMost(5, TimeUnit.SECONDS)
+          .untilAsserted(() ->
+              assertThat(
+                      raw.fetchSingle(
+                              "SELECT account_send_state, account_send_skipped_at, account_denial_id"
+                                  + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id = ?",
+                              request.admissionAttemptId())
+                          .intoMap())
+                  .containsEntry("account_send_state", "RELEASED_UNSENT")
+                  .containsEntry("account_denial_id", null)
+                  .satisfies(row -> assertThat(row.get("account_send_skipped_at")).isNotNull()));
+      assertThat(crossedCommit).isTrue();
+      assertThat(transientSettlement).isTrue();
+    }
+  }
+
+  @Test
   void committedButUninvokedAccountClaimReleasesOnlyItsActiveCapacitySlot(
       @TempDir Path tlsDirectory) throws Exception {
     repairAccountMember();
@@ -529,7 +605,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     endpoints.setAccountService(target);
     when(channels.buildChannelWithoutRetries(eq("dns:///" + target), eq(6565), any(), eq(true)))
         .thenReturn(channel);
-    var scheduler = Executors.newSingleThreadScheduledExecutor();
     var dsl = fixture.dsl();
     String rowSql =
         "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id = ?";
@@ -541,9 +616,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             request.targetNamespace(),
             CLOCK)) {
       client.init();
-      try (var context = Context.current().withDeadlineAfter(2, TimeUnit.SECONDS, scheduler)) {
-        var expired = new CompletableFuture<Void>();
-        context.addListener(ignored -> expired.complete(null), Runnable::run);
+      try (var context = Context.current().withCancellation()) {
         assertThatThrownBy(() ->
                 context.call(() ->
                     client.commitWithSendBoundary(
@@ -553,7 +626,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                           var disposition =
                               owner.authorizeAccountSend(source, request, selected, claimDeadline);
                           assertThat(disposition).isEqualTo(SendDisposition.AUTHORIZE_NEW);
-                          expired.orTimeout(5, TimeUnit.SECONDS).join();
+                          context.cancel(new TimeoutException("Controlled expiry after commit"));
                           return disposition;
                         })))
             .isInstanceOfSatisfying(
@@ -565,12 +638,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                           dsl.fetchSingle(rowSql, request.admissionAttemptId())
                               .get("account_send_state"))
                       .isEqualTo("MAY_HAVE_SENT");
-                  var wrongFence =
-                      new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
-                          selected.instanceId(), selected.fence() + 1);
-                  assertThatThrownBy(
-                          () -> owner.settleSkippedSend(source, request, wrongFence, skipped))
-                      .isInstanceOf(IllegalStateException.class);
                   context.run(() -> owner.settleSkippedSend(source, request, selected, skipped));
                   var released = dsl.fetchSingle(rowSql, request.admissionAttemptId());
                   assertThat(released.get("account_send_state")).isEqualTo("RELEASED_UNSENT");
@@ -579,6 +646,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                       .isBefore(
                           released.get("account_send_evidence_expires_at", OffsetDateTime.class));
                   assertThat(released.get("account_denial_id")).isNull();
+                  var wrongFence =
+                      new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                          selected.instanceId(), selected.fence() + 1);
+                  assertThatThrownBy(
+                          () -> owner.settleSkippedSend(source, request, wrongFence, skipped))
+                      .isInstanceOf(IllegalStateException.class);
                   assertThat(owner.authorizeAccountSend(source, request, selected, deadline()))
                       .isEqualTo(SendDisposition.EXPIRED_UNSENT);
                   assertThatThrownBy(() ->
@@ -604,8 +677,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               request.identity().tenantId());
       assertThat(counts.get(0, Long.class)).isEqualTo(1L);
       assertThat(counts.get(1, Long.class)).isZero();
-    } finally {
-      scheduler.shutdownNow();
     }
   }
 

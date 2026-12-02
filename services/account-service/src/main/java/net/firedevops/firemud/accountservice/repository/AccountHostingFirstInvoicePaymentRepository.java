@@ -72,14 +72,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     var policy = policies.requireCurrent(creation.planQuote());
     Instant databaseNow =
         dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-    Instant now = now();
+    Instant now = clock.instant();
     if (!"provisioning".equals(current.status())
         || current.providerSubscriptionId() != null
         || !databaseNow.isBefore(claim.expiresAt())
         || !now.isBefore(observation.expiresAt())
-        || now.isBefore(observation.observedAt())
+        || !isFreshObservation(observation, now)
         || observation.readStartedAt().isBefore(claim.claimedAt())
-        || Duration.between(observation.readStartedAt(), now).compareTo(Duration.ofSeconds(20)) >= 0
         || !providerId.equals(observation.providerSubscriptionId())
         || !creation.providerCustomerId().equals(observation.providerCustomerId())
         || !dispatch.providerPaymentMethodId().equals(observation.providerPaymentMethodId())
@@ -118,7 +117,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         creation.subscriptionId(),
         creation.requestId(),
         creation.subscriptionProvisioningRequestId(),
-        utc(now),
+        utc(invoice.capturedAt()),
         invoice.digest());
     dsl.execute(
         "INSERT INTO subscription_first_invoices (subscription_id, creation_request_id, tenant_id, account_uuid, payment_instrument_id, "
@@ -944,9 +943,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || invoice.amount() != observed.amount()
         || !invoice.currency().equals(observed.currency())
         || observed.readStartedAt().isBefore(verified.receivedAt())
-        || now().isBefore(observed.observedAt())
-        || Duration.between(observed.readStartedAt(), now()).compareTo(Duration.ofSeconds(20)) >= 0)
-      throw refused();
+        || !isFreshObservation(observed, clock.instant())) throw refused();
     var dispatch = dispatch(row, invoice, true, false);
     if (new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
         .retainIfCanceled(verified, dispatch, observed)) {
@@ -961,7 +958,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         intake.providerEventId(),
         intake.payloadSha256(),
         invoice.digest(),
-        utc(observed.observedAt()));
+        utc(observed.observedAt().truncatedTo(ChronoUnit.MICROS)));
     return new SignedOutcome(dispatch, false);
   }
 
@@ -1065,8 +1062,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         .get("id", Long.class);
   }
 
+  private static boolean isFreshObservation(Observation observation, Instant now) {
+    return !now.isBefore(observation.observedAt())
+        && Duration.between(observation.readStartedAt(), now).compareTo(Duration.ofSeconds(20)) < 0;
+  }
+
   private Instant now() {
-    return clock.instant().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    return clock.instant().truncatedTo(ChronoUnit.MICROS);
   }
 
   private static Instant instant(Record row, String field) {

@@ -851,10 +851,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               });
       assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
       assertThat(replay.durableDenialId()).isEqualTo(denialId);
-      // Expired OPEN reads only the exact outcome; current OPEN tries the reservation first.
+      // Either retry asks Account for the exact outcome before reading OPEN.
       assertThat(session.capacityOutcomeRpcCalls).hasValue(outcomeReadsBefore + 1);
-      assertThat(session.capacityReservationRpcCalls)
-          .hasValue(reservationReadsBefore + (openExpired ? 0 : 1));
+      assertThat(session.capacityReservationRpcCalls).hasValue(reservationReadsBefore);
       assertThat(session.capacityDecisionImage()).isEqualTo(beforeRetry);
       assertThat(
               sql.fetchSingle(
@@ -925,7 +924,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertPhysicalSession(session.gs.physicalSession(), receipt);
       assertThat(observed.calls.get()).isOne();
       // The retry recovers the reservation through retained reads only, never a second commit.
-      assertThat(observed.outcomeReads.get() + observed.reservationReads.get()).isEqualTo(3);
+      assertThat(observed.outcomeReads.get()).isEqualTo(2);
+      assertThat(observed.reservationReads.get()).isZero();
       assertThat(session.capacityDecisionImage()).isEqualTo(retainedOrigin);
       assertThat(session.capacityImage()).isEqualTo(retainedReservation);
     }
@@ -982,8 +982,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertConfirmed(recovered, session.genesis());
       assertThat(fault.calls.get()).isOne();
       // The possible send recovers through exactly one retained read, never a second commit.
-      assertThat(fault.reservationReads.get()).isOne();
-      assertThat(fault.outcomeReads.get()).isZero();
+      assertThat(fault.reservationReads.get()).isZero();
+      assertThat(fault.outcomeReads.get()).isOne();
       assertThat(recoveredReservation.get()).isEqualTo(reservation);
       // Game Session retained the recovered reservation, not only Account's reply.
       var execution =

@@ -25,7 +25,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
   private final StripeClient stripe;
   private final Clock clock;
   private final RequestOptions options;
-  private final Duration exchangeBudget;
+  private final Duration claimSafetyMargin;
 
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -35,11 +35,13 @@ public final class StripeHostingFirstInvoicePaymentClient {
       StripeClient stripe, Clock clock, Duration connect, Duration read) {
     this.stripe = Objects.requireNonNull(stripe);
     this.clock = Objects.requireNonNull(clock);
-    this.exchangeBudget = read;
+    int connectMillis = timeout(connect);
+    int readMillis = timeout(read);
+    claimSafetyMargin = Duration.ofMillis((long) connectMillis + readMillis);
     options =
         RequestOptions.builder()
-            .setConnectTimeout(timeout(connect))
-            .setReadTimeout(timeout(read))
+            .setConnectTimeout(connectMillis)
+            .setReadTimeout(readMillis)
             .setMaxNetworkRetries(0)
             .build();
   }
@@ -257,9 +259,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && dispatch.invoice().currency().equals(intent.getCurrency()));
     if (preConfirmation(intent.getStatus())) {
       require(preConfirmation(read.observation().status()));
-      if (!dispatch.takeInitialCommandPermission())
+      if (!claimWindowAvailable(dispatch.validUntil()) || !dispatch.takeInitialCommandPermission())
         return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
-      require(clock.instant().plus(exchangeBudget).isBefore(dispatch.validUntil()));
       CommandClaim claim = claimCommand.get();
       outsideSql();
       if (claim == null || !claim.takePermission(dispatch))
@@ -445,6 +446,14 @@ public final class StripeHostingFirstInvoicePaymentClient {
       throw new IllegalArgumentException("Bounded whole-millisecond provider timeout required");
     }
     return Math.toIntExact(value.toMillis());
+  }
+
+  private boolean claimWindowAvailable(Instant validUntil) {
+    try {
+      return clock.instant().plus(claimSafetyMargin).isBefore(validUntil);
+    } catch (DateTimeException | ArithmeticException expired) {
+      return false;
+    }
   }
 
   private static void outsideSql() {

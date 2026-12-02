@@ -50,8 +50,15 @@ public final class AccountHostingSubscriptionProvisioningService {
     Objects.requireNonNull(claim, "Existing genuine owner provisioning claim is required");
     requireUuid(dispatchId);
     requireNoAmbientTransaction();
-    // Retention can commit before the independent readback or caller response is lost.
-    var existing = readRetained(claim);
+    AccountHostingFirstInvoicePayment existing;
+    try {
+      existing = readRetained(claim);
+    } catch (FenceRejectedException refused) {
+      return new Pending(
+          Disposition.WAITING,
+          new StripeHostingSubscriptionProvisioner.Pending(
+              "FIRST_INVOICE_READBACK_UNCONFIRMED", null));
+    }
     if (existing != null) return new AwaitingPayment(existing);
 
     ProviderDispatch dispatch;
@@ -138,7 +145,12 @@ public final class AccountHostingSubscriptionProvisioningService {
 
   private Result recoverOrDefer(
       ProvisioningClaim claim, StripeHostingSubscriptionProvisioner.Result pendingResult) {
-    var retained = readRetained(claim);
+    AccountHostingFirstInvoicePayment retained;
+    try {
+      retained = readRetained(claim);
+    } catch (FenceRejectedException refused) {
+      return new Pending(Disposition.WAITING, pendingResult);
+    }
     if (retained != null) return new AwaitingPayment(retained);
     return deferOrRecover(claim, pendingResult);
   }
@@ -149,16 +161,15 @@ public final class AccountHostingSubscriptionProvisioningService {
       var disposition =
           Objects.requireNonNull(transaction.execute(status -> repository.deferUnresolved(claim)));
       return new Pending(disposition, pendingResult);
-    } catch (FenceRejectedException refused) {
+    } catch (FenceRejectedException fenced) {
       AccountHostingFirstInvoicePayment retained;
       try {
         retained = readRetained(claim);
-      } catch (FenceRejectedException mismatch) {
-        if (refused != mismatch) refused.addSuppressed(mismatch);
-        throw refused;
+      } catch (FenceRejectedException refused) {
+        return new Pending(Disposition.WAITING, pendingResult);
       }
       if (retained != null) return new AwaitingPayment(retained);
-      throw refused;
+      throw fenced;
     }
   }
 

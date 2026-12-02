@@ -293,6 +293,24 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
+  void unmatchedSignedSuccessRetainsIntakeWithoutProviderOrFulfillment() throws Exception {
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, false));
+
+    assertThat(service.completeSigned("signed", "header"))
+        .isEqualTo(new AccountHostingFirstInvoicePaymentService.Completion("IGNORED", null, null));
+
+    var intake = inOrder(inbox, payments);
+    intake.verify(inbox).retainOrReplay(event);
+    intake.verify(payments).classifySignedEvent(event);
+    verifyNoInteractions(provider, lifecycle, actors, reauthentication);
+    verify(payments, never()).retainSignedSuccess(any(), any());
+  }
+
+  @Test
   void ambientSqlAndForgedSignatureNeverReachProviderOrCompletion() throws Exception {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     assertThatThrownBy(() -> service.completeSigned("forged", "header"))

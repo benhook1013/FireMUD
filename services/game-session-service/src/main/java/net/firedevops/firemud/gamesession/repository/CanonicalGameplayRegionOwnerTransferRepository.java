@@ -20,6 +20,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.core.StreamReadFeature;
@@ -95,9 +96,13 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   }
 
   DSLContext sql() {
+    return budget().sql(dsl);
+  }
+
+  private CanonicalGameplayOriginalNewCapacityExecutionBudget budget() {
     var budget = admitted.get();
     if (budget == null) throw unavailable();
-    return budget.sql(dsl);
+    return budget;
   }
 
   /**
@@ -129,7 +134,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                 + "e.capacity_rearm_fence DESC,i.execution_digest LIMIT 2",
             transitionId);
     if (!rows.isEmpty()) {
-      var row = requireUniqueFrozenExecution(rows);
+      var row = requireUniqueFrozenExecution(rows, false);
       UUID id = row.get("transfer_id", UUID.class);
       current(tx, id, false);
       var item =
@@ -170,7 +175,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                 + " ORDER BY unresolved DESC,e.capacity_rearm_fence DESC,e.execution_digest LIMIT 2",
             transitionId);
     if (terminalRows.isEmpty()) return null;
-    var row = requireUniqueFrozenExecution(terminalRows);
+    var row = requireUniqueFrozenExecution(terminalRows, true);
     UUID id = row.get("transfer_id", UUID.class);
     var transfer = current(tx, id, false);
     byte[] candidateBytes = row.get("original_new_candidate_bytes", byte[].class);
@@ -191,6 +196,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             .equals(candidate.leaseEvidence().carrier().get("requestId"))
         || !execution.selectedOwnerId().equals(row.get("selected_owner_id", String.class))
         || execution.selectedOwnerFence() != row.get("selected_owner_fence", Long.class)
+        || execution.request().capacityRearmFence() != row.get("capacity_rearm_fence", Long.class)
         || execution.selectedOwnerFence() > transfer.get("old_owner_fence", Long.class)
         || !binding.tenantId().equals(transfer.get("tenant_id", UUID.class))
         || !binding.gameInstanceId().equals(transfer.get("game_instance_id", UUID.class))
@@ -201,12 +207,17 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     return new FrozenOriginal(id, execution.digest(), candidate);
   }
 
-  private static Record requireUniqueFrozenExecution(List<Record> orderedRows) {
+  private static Record requireUniqueFrozenExecution(
+      List<Record> orderedRows, boolean terminalLookup) {
     var first = orderedRows.getFirst();
     // An unresolved execution owns the next fence ahead of earlier immutable closure evidence.
+    // With only retained closures after an abort, the latest rearm supplies the original topology.
     if (orderedRows.size() > 1) {
       var next = orderedRows.get(1);
-      if (!Boolean.TRUE.equals(first.get("unresolved", Boolean.class))
+      boolean eligible =
+          Boolean.TRUE.equals(first.get("unresolved", Boolean.class))
+              || (terminalLookup && "CLOSED".equals(first.get("status", String.class)));
+      if (!eligible
           || !"CLOSED".equals(next.get("status", String.class))
           || !first.get("transfer_id", UUID.class).equals(next.get("transfer_id", UUID.class))
           || first.get("capacity_rearm_fence", Long.class)
@@ -642,18 +653,14 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     requireObservation(context, after);
     if (!before.incarnationDigest().equals(after.incarnationDigest())
         || !item.execution().digest().equals(actual.executionDigest())) throw unavailable();
-    sql()
+    var freshness = Freshness.forOperation(budget()).limitTo(before).limitTo(after);
+    budget()
+        .sqlWithCommitGuard(dsl, () -> freshness.requireLive(clock))
         .transaction(configuration -> {
           var tx = DSL.using(configuration);
           Record transfer = current(tx, item.transferId(), true);
           String retained = transfer.get("incarnation_digest", String.class);
           if (retained != null && !retained.equals(after.incarnationDigest())) throw unavailable();
-          tx.execute(
-              "UPDATE "
-                  + TRANSFER
-                  + " SET incarnation_digest=? WHERE transfer_id=? AND incarnation_digest IS NULL",
-              after.incarnationDigest(),
-              item.transferId());
           Record row =
               tx.fetchSingle(
                   "SELECT * FROM " + ITEM + " WHERE transfer_id=? AND target_ordinal=? FOR UPDATE",
@@ -695,7 +702,13 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             beforePayload = earlier.get("before_payload_digest", String.class);
             afterPayload = earlier.get("after_payload_digest", String.class);
           }
-          requireLiveAfterLocks(before, after);
+          freshness.requireLive(clock);
+          tx.execute(
+              "UPDATE "
+                  + TRANSFER
+                  + " SET incarnation_digest=? WHERE transfer_id=? AND incarnation_digest IS NULL",
+              after.incarnationDigest(),
+              item.transferId());
           tx.execute(
               "UPDATE "
                   + ITEM
@@ -714,9 +727,10 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       UUID transferId,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after,
-      long deadline) {
-    if (clock.millis() >= deadline
-        || !before.incarnationDigest().equals(after.incarnationDigest())
+      Freshness inventoryFreshness) {
+    var freshness = inventoryFreshness.limitTo(before).limitTo(after);
+    freshness.requireLive(clock);
+    if (!before.incarnationDigest().equals(after.incarnationDigest())
         || !"FROZEN".equals(before.regionOwnerTransferContext().controlState())
         || !"FROZEN".equals(after.regionOwnerTransferContext().controlState())) throw unavailable();
     requireObservation(readCurrent(transferId, before.targetOrdinal()), before);
@@ -733,16 +747,29 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             transferId,
             round)) throw unavailable();
     requireComplete(sql(), transferId);
-    long evidenceDeadline =
-        Math.min(deadline, Math.min(before.expiresAtEpochMillis(), after.expiresAtEpochMillis()));
-    if (clock.millis() >= evidenceDeadline) throw unavailable();
+    freshness.requireLive(clock);
     return new Completion(
         transferId,
         transfer.get("source_digest", String.class),
         after.incarnationDigest(),
         round,
-        evidenceDeadline,
+        freshness,
         clock);
+  }
+
+  Completion qualifyTerminalOnly(
+      UUID transferId,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget operation) {
+    DSLContext tx = sql();
+    Record transfer = current(tx, transferId, false);
+    String digest = sourceDigest(source, prior);
+    if (!digest.equals(transfer.get("source_digest", String.class))) throw unavailable();
+    requireTerminalOnly(tx, transferId, transfer);
+    var freshness = Freshness.forOperation(operation);
+    freshness.requireLive(clock);
+    return new Completion(transferId, digest, null, null, freshness, clock);
   }
 
   long verificationCursor(UUID transferId) {
@@ -770,7 +797,9 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     requireObservation(readCurrent(item.transferId(), item.ordinal()), before);
     requireObservation(readCurrent(item.transferId(), item.ordinal()), after);
     if (!before.incarnationDigest().equals(after.incarnationDigest())) throw unavailable();
-    sql()
+    var freshness = Freshness.forOperation(budget()).limitTo(before).limitTo(after);
+    budget()
+        .sqlWithCommitGuard(dsl, () -> freshness.requireLive(clock))
         .transaction(configuration -> {
           var tx = DSL.using(configuration);
           Record transfer = current(tx, item.transferId(), true);
@@ -780,12 +809,12 @@ final class CanonicalGameplayRegionOwnerTransferRepository
               tx.fetchSingle(
                   "SELECT fence_readback FROM "
                       + ITEM
-                      + " WHERE transfer_id=? AND target_ordinal=?",
+                      + " WHERE transfer_id=? AND target_ordinal=? FOR UPDATE",
                   item.transferId(),
                   item.ordinal());
           if (!Arrays.equals(actual.canonicalReadback(), row.get("fence_readback", byte[].class)))
             throw unavailable();
-          requireLiveAfterLocks(before, after);
+          freshness.requireLive(clock);
           tx.execute(
               "UPDATE " + ITEM + " SET verified_round=? WHERE transfer_id=? AND target_ordinal=?",
               transfer.get("verification_round", UUID.class),
@@ -843,11 +872,17 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     if (proof == null || !sourceDigest(source, prior).equals(proof.sourceDigest))
       throw unavailable();
     Record transfer = current(tx, proof.transferId, true);
-    if (!proof.incarnationDigest.equals(transfer.get("incarnation_digest", String.class))
-        || !proof.round.equals(transfer.get("verification_round", UUID.class))
-        || !Boolean.TRUE.equals(transfer.get("verification_complete", Boolean.class)))
+    if (!proof.sourceDigest.equals(transfer.get("source_digest", String.class)))
       throw unavailable();
-    requireComplete(tx, proof.transferId);
+    if (proof.round == null) {
+      requireTerminalOnly(tx, proof.transferId, transfer);
+    } else {
+      if (!proof.incarnationDigest.equals(transfer.get("incarnation_digest", String.class))
+          || !proof.round.equals(transfer.get("verification_round", UUID.class))
+          || !Boolean.TRUE.equals(transfer.get("verification_complete", Boolean.class)))
+        throw unavailable();
+      requireComplete(tx, proof.transferId);
+    }
     proof.requireFresh();
     if (tx.execute(
             "UPDATE "
@@ -858,6 +893,17 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             newLease,
             proof.transferId)
         != 1) throw unavailable();
+  }
+
+  private static void requireTerminalOnly(DSLContext tx, UUID transferId, Record transfer) {
+    if (transfer.get("incarnation_digest") != null
+        || exists(tx, "SELECT 1 FROM " + ITEM + " WHERE transfer_id=?", transferId)
+        || exists(
+            tx,
+            "SELECT 1" + PENDING,
+            transfer.get("tenant_id", UUID.class),
+            transfer.get("game_instance_id", UUID.class),
+            transfer.get("region_id", UUID.class))) throw unavailable();
   }
 
   static boolean frozen(DSLContext tx, UUID tenant, UUID game, UUID region) {
@@ -917,13 +963,27 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       UUID transferId,
       long targetOrdinal,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return budget
-        .sql(dsl)
-        .transactionResult(configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-          return readCurrent(transaction, transferId, targetOrdinal);
-        });
+    try {
+      return budget
+          .sql(dsl)
+          .transactionResult(configuration -> {
+            DSLContext transaction = DSL.using(configuration);
+            transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+            // Retiring the JDBC connection does not necessarily interrupt a backend lock wait.
+            long timeoutMillis = budget.remainingMillis();
+            transaction.fetchSingle(
+                "SELECT set_config('statement_timeout', LEAST(?::bigint,"
+                    + " COALESCE(NULLIF(setting::bigint, 0), ?::bigint))::text, true)"
+                    + " FROM pg_settings WHERE name='statement_timeout'",
+                timeoutMillis,
+                timeoutMillis);
+            return readCurrent(transaction, transferId, targetOrdinal);
+          });
+    } catch (DataAccessException failure) {
+      if (!"57014".equals(failure.sqlState())) throw failure;
+      throw new CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException(
+          "Protected transfer observation SQL was cancelled");
+    }
   }
 
   private Context readCurrent(DSLContext transaction, UUID transferId, long targetOrdinal) {
@@ -1204,21 +1264,13 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                 + lease));
   }
 
-  /** Proof that expired while this transaction waited for its locks authorizes no write. */
-  private void requireLiveAfterLocks(
-      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
-      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after) {
-    long now = clock.millis();
-    if (now >= before.expiresAtEpochMillis() || now >= after.expiresAtEpochMillis())
-      throw unavailable();
-  }
-
   private void requireObservation(
       Context context, CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation value) {
     if (value.ownerKind()
             != CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.REGION_OWNER_TRANSFER
         || !context.equals(value.regionOwnerTransferContext())
-        || clock.millis() >= value.expiresAtEpochMillis()) throw unavailable();
+        || clock.millis() >= value.expiresAtEpochMillis()
+        || value.observationDeadline().isExpired()) throw unavailable();
   }
 
   /**
@@ -1521,12 +1573,32 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     }
   }
 
+  record Freshness(long expiresAtEpochMillis, Deadline deadline) {
+    static Freshness forOperation(CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      return new Freshness(budget.absoluteDeadlineMillis(), budget.operationDeadline());
+    }
+
+    Freshness limitTo(CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation value) {
+      return new Freshness(
+          Math.min(expiresAtEpochMillis, value.expiresAtEpochMillis()),
+          deadline.minimum(value.observationDeadline()));
+    }
+
+    boolean isExpired(Clock clock) {
+      return clock.millis() >= expiresAtEpochMillis || deadline.isExpired();
+    }
+
+    void requireLive(Clock clock) {
+      if (isExpired(clock)) throw unavailable();
+    }
+  }
+
   static final class Completion {
     private final UUID transferId;
     private final String sourceDigest;
     private final String incarnationDigest;
     private final UUID round;
-    private final long deadline;
+    private final Freshness freshness;
     private final Clock clock;
 
     private Completion(
@@ -1534,18 +1606,18 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         String sourceDigest,
         String incarnationDigest,
         UUID round,
-        long deadline,
+        Freshness freshness,
         Clock clock) {
       this.transferId = transferId;
       this.sourceDigest = sourceDigest;
       this.incarnationDigest = incarnationDigest;
       this.round = round;
-      this.deadline = deadline;
+      this.freshness = freshness;
       this.clock = clock;
     }
 
     void requireFresh() {
-      if (clock.millis() >= deadline) throw unavailable();
+      freshness.requireLive(clock);
     }
   }
 }

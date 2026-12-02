@@ -231,8 +231,16 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               org.mockito.ArgumentMatchers.any(Clock.class),
               org.mockito.ArgumentMatchers.anyLong(),
               org.mockito.ArgumentMatchers.any());
+      var transferCandidate = mock(CanonicalGameplayOriginalNewCandidate.class);
       when(bindingInventory.readRegionTransferOriginalCandidate(TRANSITION_ID, bindingEvidence))
-          .thenReturn(mock(CanonicalGameplayOriginalNewCandidate.class));
+          .thenReturn(transferCandidate);
+      var provisional =
+          new CanonicalGameplayBindingInventoryRepository.RegionTransferOriginalObservation(
+              null, null);
+      when(bindingInventory.readRegionTransferOriginal(TRANSITION_ID, null))
+          .thenReturn(provisional);
+      when(bindingInventory.readRegionTransferOriginal(TRANSITION_ID, transferCandidate))
+          .thenReturn(provisional);
       var transferClock = Clock.systemUTC();
       var transferTags = new CanonicalGameplayTenantGameplayTagRepository(dsl, "test", 1);
       var transfers =
@@ -1353,46 +1361,28 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               true);
       assertThat(CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS)
           .isEqualTo(2);
-      var holding = new CountDownLatch(1);
-      var release = new CountDownLatch(1);
-      var holder =
-          new java.util.concurrent.FutureTask<>(() ->
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                  Clock.systemUTC(),
-                  Long.MAX_VALUE,
-                  budget -> {
-                    holding.countDown();
-                    try {
-                      if (!release.await(8, TimeUnit.SECONDS)) {
-                        throw new AssertionError("fixture did not release other background slot");
-                      }
-                    } catch (InterruptedException failure) {
-                      Thread.currentThread().interrupt();
-                      throw new AssertionError(failure);
-                    }
-                    return true;
-                  }));
-      Thread holderThread = Thread.ofVirtual().start(holder);
-      try (AutoCloseable drain =
-          () -> {
-            release.countDown();
-            try {
-              assertThat(holder.get(5, TimeUnit.SECONDS)).isTrue();
-            } finally {
-              holder.cancel(true);
-              holderThread.join(1000);
-              assertThat(holderThread.isAlive()).isFalse();
-            }
-          }) {
-        assertThat(holding.await(2, TimeUnit.SECONDS)).isTrue();
+      var retainedWork = new CompletableFuture<Void>();
+      var slotReleased = new CountDownLatch(1);
+      try {
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+            Clock.systemUTC(),
+            Long.MAX_VALUE,
+            budget -> {
+              budget.retainUntilCompletion(retainedWork);
+              return null;
+            },
+            slotReleased::countDown);
         var installed = owner.installForTransition(TRANSITION_ID, world.request());
-        assertThat(holder.isDone()).isFalse();
+        assertThat(slotReleased.getCount()).as("other background slot is still held").isOne();
         var source = source(world.originalEvidence());
         assertThat(status.find(source)).contains(installed.status);
         assertThat(status.findTimelinePreparation(source).orElseThrow().phase())
             .isEqualTo(
                 CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
         assertThat(world.observedDeadlines).isNotEmpty();
+      } finally {
+        retainedWork.complete(null);
+        assertThat(slotReleased.await(2, TimeUnit.SECONDS)).isTrue();
       }
     } finally {
       dropSchema(schema.schema());

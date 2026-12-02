@@ -460,19 +460,21 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
-  void insufficientAuthorizationWindowAfterProviderReadsLeavesCommandUnclaimed() {
+  void insufficientAuthorizationWindowAfterProviderReadsLeavesCommandUnclaimed() throws Exception {
     var transport =
         new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
     var dispatch = dispatch();
-    when(dispatch.validUntil()).thenReturn(NOW.plusSeconds(1));
-    assertThatThrownBy(() ->
+    when(dispatch.validUntil()).thenReturn(NOW.plusMillis(1_250));
+    assertThat(
             client(transport)
                 .confirm(
                     dispatch,
                     () -> {
                       throw new AssertionError("Expired dispatch budget reached the claim");
-                    }))
-        .isInstanceOf(IllegalStateException.class);
+                    })
+                .status())
+        .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    verify(dispatch, never()).takeInitialCommandPermission();
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
 

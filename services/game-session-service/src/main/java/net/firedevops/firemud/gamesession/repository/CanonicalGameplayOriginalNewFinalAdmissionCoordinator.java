@@ -141,24 +141,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
           }
         }
       }
-      boolean mayHaveSent = priorCharge != null && priorCharge.possibleSend();
-      CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen = null;
-      try {
-        accountOpen = readAccountOpen(source);
-      } catch (IllegalStateException openUnavailable) {
-        if (!mayHaveSent) throw openUnavailable;
-      }
-      if (mayHaveSent) {
+      if (priorCharge != null && priorCharge.possibleSend()) {
         try {
-          if (accountOpen == null || clock.millis() >= accountOpen.expiresAtEpochMillis()) {
-            // Without eligible OPEN, only an exact durable denial can settle the prior charge.
-            throw CapacityRefusedException.retainedAdmissionDenial(
-                capacityClient.readRetainedAdmissionDenial(
-                    capacityRequest, absoluteDeadlineMillis));
-          }
+          // The authenticated read can settle a durable denial without waiting for Redis.
+          // A positive result is only retained evidence until OPEN and currentness are proved.
           retainedReservation =
-              capacityClient.readRetainedReservationOrDenial(
-                  capacityRequest, absoluteDeadlineMillis);
+              capacityClient.readRetainedAdmissionOutcome(capacityRequest, absoluteDeadlineMillis);
         } catch (CapacityRefusedException refusal) {
           // Settlement is deadline-bounded and best effort; the authenticated refusal is kept.
           // Only a durable denial can settle the charge; any other refusal is rethrown as is.
@@ -174,7 +162,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         }
         requireDeadline(absoluteDeadlineMillis);
       }
-      if (accountOpen == null) throw unavailable();
+      var accountOpen = readAccountOpen(source);
       Currentness beforeEffects = currentness(source, privateRegionInstallation, accountOpen);
       source = readSameSource(source, originalDecision, false);
 

@@ -148,6 +148,17 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   void restoredPreparedReceiptCannotReapplyAfterDurableIssuance() throws Exception {
     try (var proof = new TransferSqlProof();
         var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
+      var applySubmissions = new AtomicInteger();
+      var observedRedis =
+          recordingTransferRedis(
+              proof.redis,
+              (action, cutoff) -> {
+                if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
+              },
+              () -> {});
+      var originalCapacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       proof.seedUndeliveredDispatch(proof.execution);
       UUID id = proof.begin();
       var item =
@@ -159,12 +170,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           budget -> {
             var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
             var dispatch = proof.transfers.fenceDispatch(item, before);
-            proof
-                .capacity(proof.sql)
-                .forTransferBudget(budget)
-                .fenceForTransfer(item, dispatch, deadline);
+            originalCapacity.forTransferBudget(budget).fenceForTransfer(item, dispatch, deadline);
             return null;
           });
+      assertThat(applySubmissions.getAndSet(0)).as("initial APPLY submission").isOne();
       byte[] receipt =
           ascii(
               "session:game:capacity-transfer-receipt:{"
@@ -180,7 +189,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.losePhysicalExecution(item.execution());
       String retained = proof.itemImage(id);
       proof.recreateTransferOwners();
-      assertThatThrownBy(() -> proof.fence(item)).isInstanceOf(IllegalStateException.class);
+      var recoveredCapacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
+      assertThatThrownBy(() -> proof.fence(item, recoveredCapacity))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(applySubmissions.get()).as("APPLY submissions during recovery").isZero();
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThatThrownBy(() ->
@@ -1094,6 +1108,57 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @Test
+  void terminalSkippedSendFreesTheRegionAndItsLastTenantCapacitySlot() throws Exception {
+    try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
+      var original = proof.execution;
+      var later = proof.newIndependentControlledOriginExecution();
+      assertThatThrownBy(() -> proof.precharge(later)).isInstanceOf(IllegalStateException.class);
+      proof.authorizeAccountSend(original);
+      String unsettled = "SELECT gs_region_has_unsettled_capacity_charge(?, ?, ?)";
+      var scope = proof.scope;
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      unsettled, scope.tenantId(), scope.gameInstanceId(), scope.regionId())
+                  .get(0, Boolean.class))
+          .isTrue();
+      var assignment = proof.tags.assignmentForTransition(original.transitionId());
+      proof.sql.transaction(configuration ->
+          CanonicalGameplayCapacityEvidenceBudget.settleSkippedSend(
+              DSL.using(configuration),
+              original.request(),
+              original.candidateDigest(),
+              new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                  original.selectedOwnerId(), original.selectedOwnerFence()),
+              assignment.tenantGameplayTag()));
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      unsettled, scope.tenantId(), scope.gameInstanceId(), scope.regionId())
+                  .get(0, Boolean.class))
+          .isFalse();
+      String charge =
+          "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      var released = proof.sql.fetchSingle(charge, original.request().admissionAttemptId());
+      assertThat(released.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
+      assertThat(released.get("account_send_skipped_at", java.time.OffsetDateTime.class))
+          .isBefore(
+              released.get("account_send_evidence_expires_at", java.time.OffsetDateTime.class));
+      proof.precharge(later);
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(charge, later.request().admissionAttemptId())
+                  .get("account_send_state", String.class))
+          .isEqualTo("UNCLAIMED");
+      assertThat(proof.sql.fetchSingle(charge, original.request().admissionAttemptId()).intoMap())
+          .isEqualTo(released.intoMap());
+    }
+  }
+
+  @Test
   void retainedDenialReleasesTheLastSlotAndCannotRaceAStoredDispatch() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
       var original = proof.execution;
@@ -1795,11 +1860,31 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         });
   }
 
-  @SuppressWarnings("unchecked")
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptSubmission(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.function.BiConsumer<ReceiptAction, Long> onSubmission) {
+    return recordingTransferSubmission(real, onSubmission, () -> {});
+  }
+
+  private static RedisClient recordingTransferRedis(
+      RedisClient real,
+      java.util.function.BiConsumer<ReceiptAction, Long> onSubmission,
+      Runnable onLegacyFence) {
+    var observed = mock(RedisClient.class);
+    org.mockito.Mockito.when(observed.connect(ByteArrayCodec.INSTANCE))
+        .thenAnswer(ignored ->
+            recordingTransferSubmission(
+                real.connect(ByteArrayCodec.INSTANCE), onSubmission, onLegacyFence));
+    return observed;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
+      recordingTransferSubmission(
+          io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
+          java.util.function.BiConsumer<ReceiptAction, Long> onSubmission,
+          Runnable onLegacyFence) {
     var actual = real.async();
     Object observed =
         java.lang.reflect.Proxy.newProxyInstance(
@@ -1808,13 +1893,17 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             (proxy, method, arguments) -> {
               if ("evalsha".equals(method.getName())
                   && arguments.length == 4
-                  && arguments[3] instanceof byte[][] values
-                  && values.length == 9) {
-                // Inspect only operation type and numeric deadline, not candidate or proof bytes.
-                var action =
-                    ReceiptAction.valueOf(new String(values[0], StandardCharsets.US_ASCII));
-                long expires = Long.parseLong(new String(values[6], StandardCharsets.US_ASCII));
-                onSubmission.accept(action, expires);
+                  && arguments[3] instanceof byte[][] values) {
+                if (values.length == 9) {
+                  // Inspect only the operation type and numeric deadline.
+                  var action =
+                      ReceiptAction.valueOf(new String(values[0], StandardCharsets.US_ASCII));
+                  long expires = Long.parseLong(new String(values[6], StandardCharsets.US_ASCII));
+                  onSubmission.accept(action, expires);
+                } else if (values.length == 19
+                    && java.util.Arrays.equals(values[17], ascii("FENCE"))) {
+                  onLegacyFence.run();
+                }
               }
               return invokeRedis(actual, method, arguments);
             });
@@ -2093,6 +2182,22 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var captured =
           proof.transfers.within(transferDeadline(), ignored -> proof.transfers.capture(id));
       assertThat(captured).hasSize(1);
+      long ordinal = captured.getFirst().ordinal();
+      var cutoffAtRead = new AtomicLong();
+      var receiver = org.mockito.Mockito.spy(proof.receiver);
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                CanonicalGameplayOriginalNewCapacityExecutionBudget budget =
+                    invocation.getArgument(2);
+                cutoffAtRead.set(budget.absoluteDeadlineMillis());
+                return invocation.callRealMethod();
+              })
+          .when(receiver)
+          .observeForRegionOwnerTransfer(
+              org.mockito.ArgumentMatchers.eq(id),
+              org.mockito.ArgumentMatchers.eq(ordinal),
+              org.mockito.ArgumentMatchers.any(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.class));
       lock.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
       lock.setAutoCommit(false);
       int blockerPid;
@@ -2113,12 +2218,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           }) {
         var elapsedNanos = new AtomicLong();
         observeStatement.set(true);
+        long absoluteCutoff = proof.clock.millis() + 3_000L;
         var pending =
             worker.submit(() -> {
               long started = System.nanoTime();
               try {
-                proof.receiver.observeForRegionOwnerTransfer(
-                    id, captured.getFirst().ordinal(), proof.clock.millis() + 3_000L);
+                receiver.observeForRegionOwnerTransfer(id, ordinal, absoluteCutoff);
               } finally {
                 elapsedNanos.set(System.nanoTime() - started);
               }
@@ -2126,6 +2231,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         try (AutoCloseable cancel = () -> pending.cancel(true);
             AutoCloseable rollback = lock::rollback) {
           awaitGate(observationEntered, pending, "Protected observation did not reach its read");
+          assertThat(cutoffAtRead)
+              .as("blocked SQL read retains the original three-second cutoff")
+              .hasValue(absoluteCutoff);
           var observerSql = DSL.using(observer, proof.sql.dialect());
           String observationQueryPattern = "%" + observationQuery + "%";
           int waitingPid =
@@ -2148,8 +2256,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
           assertThat(Duration.ofNanos(elapsedNanos.get()))
-              .as("three-second explicit observation cutoff with scheduling allowance")
-              .isBetween(Duration.ofMillis(2_800), Duration.ofMillis(4_500));
+              .as("blocked observation watchdog")
+              .isLessThan(Duration.ofMillis(4_500));
           org.awaitility.Awaitility.await()
               .atMost(Duration.ofSeconds(2))
               .pollInterval(Duration.ofMillis(10))
@@ -2548,7 +2656,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void lostFenceDispatchReplyRecoversOnlyItsPhysicalWitnessAndCannotRecreateIt() throws Exception {
-    try (var proof = new TransferSqlProof()) {
+    try (var proof = new TransferSqlProof();
+        var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
       proof.seedUndeliveredDispatch(proof.execution);
       UUID id = proof.begin();
       var item =
@@ -2574,8 +2683,31 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var installed = proof.install(id);
       String receipt = proof.itemImage(id);
       String completion = proof.transferImage(id);
+      byte[] receiptKey =
+          ascii(
+              "session:game:capacity-transfer-receipt:{"
+                  + item.assignment().tenantGameplayTag()
+                  + "}:"
+                  + item.execution().request().admissionAttemptId());
+      var commands = connection.sync();
+      assertThat(commands.hget(receiptKey, ascii("state"))).isEqualTo(ascii("APPLIED"));
+      assertThat(
+              proof.coordinator.recoverCompleted(
+                  id,
+                  installed.ownerInstanceId(),
+                  installed.leaseTokenCorrelation(),
+                  transferDeadline()))
+          .isEqualTo(installed);
       proof.losePhysicalExecution(item.execution());
-      assertThatThrownBy(() -> proof.fence(item)).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              proof.coordinator.recoverCompleted(
+                  id,
+                  installed.ownerInstanceId(),
+                  installed.leaseTokenCorrelation(),
+                  transferDeadline()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate");
+      assertThat(commands.hget(receiptKey, ascii("state"))).isEqualTo(ascii("APPLIED"));
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
       assertThat(proof.currentOwner()).isEqualTo(installed);
       assertThat(proof.transferImage(id)).isEqualTo(completion);
@@ -2600,9 +2732,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .capacity(proof.sql)
           .authorize(
               proof.admission, template, account, issuer, proof.execution, transferDeadline());
+      var legacyFenceSubmissions = new AtomicInteger();
+      var observedRedis =
+          recordingTransferRedis(
+              proof.redis, (action, cutoff) -> {}, legacyFenceSubmissions::incrementAndGet);
       var finalOwner =
           new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-              proof.redis, proof.scripts, proof.clock, proof.tags);
+              observedRedis, proof.scripts, proof.clock, proof.tags);
       var assignment = proof.tags.assignmentForTransition(proof.execution.transitionId());
       if (!committed) {
         finalOwner.closeCapacityExecutionOnce(
@@ -2665,8 +2801,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                     id)
                 .get("fence_dispatch_id", UUID.class);
         assertThat(retainedDispatch).isNotNull();
+        assertThat(legacyFenceSubmissions.getAndSet(0)).as("initial legacy FENCE").isOne();
         proof.recreateTransferOwners();
-        proof.fence(item);
+        var recoveredCapacity =
+            new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
+        proof.fence(item, recoveredCapacity);
+        assertThat(legacyFenceSubmissions.get()).as("legacy FENCE during recovery").isZero();
         assertThat(proof.itemImage(id))
             .contains(
                 retainedDispatch.toString(),

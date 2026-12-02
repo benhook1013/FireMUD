@@ -32,6 +32,7 @@ import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
@@ -274,7 +275,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void refusedDispatchCannotHideStaleClaimSettlementFailure(boolean replacementRetained) {
+  void refusedDispatchHoldsAReplacementMappingAndSurfacesUnexplainedDeferralRefusal(
+      boolean replacementRetained) {
     var stale = new FenceRejectedException("stale retained attempt");
     when(repository.prepareProviderDispatch(any(), any()))
         .thenThrow(new FenceRejectedException("dispatch refused"));
@@ -286,11 +288,58 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           .thenThrow(new FenceRejectedException("invoice belongs to a replacement claim"));
     }
 
-    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID())).isSameAs(stale);
+    if (replacementRetained) {
+      assertThat(service.provision(claim, UUID.randomUUID()))
+          .isEqualTo(
+              new AccountHostingSubscriptionProvisioningService.Pending(
+                  Disposition.WAITING,
+                  new StripeHostingSubscriptionProvisioner.Pending(
+                      "DISPATCH_FENCE_REJECTED", null)));
+    } else {
+      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID())).isSameAs(stale);
+    }
     assertThat(transactions.commits).isEqualTo(replacementRetained ? 2 : 3);
     verify(firstInvoices, times(3)).findAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(provider, firstInvoiceProvider);
+  }
+
+  @Test
+  void refusedInitialRetainedReadReturnsWaitingBeforeDispatch() {
+    when(firstInvoices.findAwaitingPayment(claim))
+        .thenThrow(new FenceRejectedException("retained read refused"));
+
+    assertThat(service.provision(claim, UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.WAITING,
+                new StripeHostingSubscriptionProvisioner.Pending(
+                    "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+    verifyNoInteractions(repository, provider, firstInvoiceProvider);
+    verify(firstInvoices).findAwaitingPayment(claim);
+  }
+
+  @Test
+  void refusedRecoveryRetainedReadReturnsWaitingWithoutRethrowing() {
+    ProviderDispatch dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var providerResult = new StripeHostingSubscriptionProvisioner.Pending("UNKNOWN", null);
+    when(provider.provision(dispatch)).thenReturn(providerResult);
+    when(firstInvoices.findAwaitingPayment(claim))
+        .thenReturn(null)
+        .thenThrow(new FenceRejectedException("retained recovery read refused"));
+    when(repository.deferUnresolved(claim))
+        .thenThrow(new FenceRejectedException("deferral fenced"));
+
+    assertThat(service.provision(claim, UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.WAITING, providerResult));
+    verify(provider).provision(dispatch);
+    verify(repository).deferUnresolved(claim);
+    verify(firstInvoices, times(2)).findAwaitingPayment(claim);
   }
 
   @Test
@@ -308,9 +357,9 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @CsvSource({"true, false", "false, false", "false, true"})
   void unconfirmedFirstInvoiceDefersOnlyWhenTheSameAttemptHasNoRetainedMapping(
-      boolean writeCommitted) throws Exception {
+      boolean retentionWriteSucceeded, boolean mappingAppearedAfterRefusal) throws Exception {
     ProviderDispatch dispatch = mock(ProviderDispatch.class);
     when(dispatch.claim()).thenReturn(claim);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
@@ -320,24 +369,44 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(provider.provision(dispatch)).thenReturn(located);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
-    if (writeCommitted) {
+    var mapping = mock(AccountHostingFirstInvoicePayment.class);
+    if (retentionWriteSucceeded) {
       when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
-          .thenReturn(mock(AccountHostingFirstInvoicePayment.class));
+          .thenReturn(mapping);
     } else {
       when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
           .thenThrow(
               new FenceRejectedException("Invoice does not match the retained billing policy"));
+    }
+    if (mappingAppearedAfterRefusal) {
+      when(mapping.providerSubscriptionId()).thenReturn("sub_exact");
+      when(mapping.invoiceId()).thenReturn("in_exact");
+      when(mapping.paymentIntentId()).thenReturn("pi_exact");
+      when(observed.invoiceId()).thenReturn("in_exact");
+      when(observed.paymentIntentId()).thenReturn("pi_exact");
+      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, mapping);
+    } else {
+      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null);
+    }
+    boolean shouldDefer = !retentionWriteSucceeded && !mappingAppearedAfterRefusal;
+    if (shouldDefer) {
       when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
     }
 
-    assertThat(service.provision(claim, UUID.randomUUID()))
-        .isEqualTo(
-            new AccountHostingSubscriptionProvisioningService.Pending(
-                Disposition.WAITING,
-                new StripeHostingSubscriptionProvisioner.Pending(
-                    "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
-    verify(repository, times(writeCommitted ? 0 : 1)).deferUnresolved(claim);
+    var result = service.provision(claim, UUID.randomUUID());
+    if (mappingAppearedAfterRefusal) {
+      assertThat(result)
+          .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(mapping));
+    } else {
+      assertThat(result)
+          .isEqualTo(
+              new AccountHostingSubscriptionProvisioningService.Pending(
+                  Disposition.WAITING,
+                  new StripeHostingSubscriptionProvisioner.Pending(
+                      "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+    }
     verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+    verify(repository, times(shouldDefer ? 1 : 0)).deferUnresolved(claim);
     verify(provider).provision(dispatch);
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
     verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);

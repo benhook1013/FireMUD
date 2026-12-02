@@ -1269,20 +1269,28 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           awaitResourceAndCancellationWorkerCleanup();
           verifyNoInteractions(connection);
         }) {
-      long started = System.nanoTime();
-      long deadlineMillis = CLOCK.millis() + 1000;
+      var elapsed = new AtomicLong();
       var read =
-          caller.submit(() ->
-              inventory.withinTransferRead(
+          caller.submit(() -> {
+            long started = System.nanoTime();
+            long deadlineMillis = CLOCK.millis() + 1000;
+            try {
+              return inventory.withinTransferRead(
                   CLOCK,
                   deadlineMillis,
-                  scoped -> scoped.readRegionTransferCommittedSource(transitionId, candidate)));
+                  scoped -> scoped.readRegionTransferCommittedSource(transitionId, candidate));
+            } finally {
+              elapsed.set(System.nanoTime() - started);
+            }
+          });
       pending.set(read);
-      assertThatThrownBy(() -> read.get(1250, TimeUnit.MILLISECONDS))
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> read.get(2500, TimeUnit.MILLISECONDS))
           .isInstanceOf(java.util.concurrent.ExecutionException.class)
-          .hasCauseInstanceOf(IllegalStateException.class);
-      assertThat(entered.await(1, TimeUnit.SECONDS)).isTrue();
-      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(1250);
+          .hasCauseInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      // Timestamp the caller's own return, independent of when the asserting thread resumes.
+      assertThat(TimeUnit.NANOSECONDS.toMillis(elapsed.get())).isBetween(950L, 1250L);
       verifyNoInteractions(connection);
     }
   }
@@ -1356,19 +1364,27 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           awaitResourceAndCancellationWorkerCleanup();
           verifyNoInteractions(connection);
         }) {
-      long started = System.nanoTime();
-      long deadlineMillis = CLOCK.millis() + 1000;
+      var elapsed = new AtomicLong();
       var read =
-          caller.submit(() ->
-              transfer.withStatusRepository(
+          caller.submit(() -> {
+            long started = System.nanoTime();
+            long deadlineMillis = CLOCK.millis() + 1000;
+            try {
+              return transfer.withStatusRepository(
                   deadlineMillis,
-                  statusRepository -> statusRepository.findTimelinePreparation(regionSource)));
+                  statusRepository -> statusRepository.findTimelinePreparation(regionSource));
+            } finally {
+              elapsed.set(System.nanoTime() - started);
+            }
+          });
       pending.set(read);
-      assertThatThrownBy(() -> read.get(1250, TimeUnit.MILLISECONDS))
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> read.get(2500, TimeUnit.MILLISECONDS))
           .isInstanceOf(java.util.concurrent.ExecutionException.class)
-          .hasCauseInstanceOf(IllegalStateException.class);
-      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(1250);
-      assertThat(entered.await(1, TimeUnit.SECONDS)).isTrue();
+          .hasCauseInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      // Timestamp the caller's own return, independent of when the asserting thread resumes.
+      assertThat(TimeUnit.NANOSECONDS.toMillis(elapsed.get())).isBetween(950L, 1250L);
       verifyNoInteractions(connection);
     }
   }
