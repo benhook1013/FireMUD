@@ -859,7 +859,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                 assertThat(f.dsl.fetchCount(DSL.table("account_tenant_capacity_attempt_history")))
                     .isEqualTo(rearm ? 1 : 0);
                 assertThat(databaseNow(f.dsl)).isBefore(attempt.evidence().expiresAt());
-                // Use a separate connection past the transaction's JDBC statement budget.
+                // The independent connection polls PostgreSQL time without touching staged rows.
                 var outsideTransaction = DSL.using(f.dataSource, SQLDialect.POSTGRES);
                 awaitDatabaseExpiry(outsideTransaction, attempt.evidence().expiresAt());
                 if (rearm) {
@@ -868,6 +868,9 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                 beforeCommitReached.set(true);
               }
             }));
+    // Let most of the evaluation lifetime pass before opening the five-second owner transaction.
+    // The staged write still starts before expiry and crosses it at the commit boundary.
+    awaitDatabaseExpiry(f.dsl, attempt.evidence().expiresAt().minusSeconds(3));
     assertThatThrownBy(
             () -> {
               if (rearm) f.capacityOwner.rearm(prior, attempt, recoveryOwner, recoveryFence);

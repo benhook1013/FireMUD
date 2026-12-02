@@ -454,6 +454,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final StripeHostingWebhookVerifier verifier;
     private final AccountRecentReauthenticationService reauthentication;
     private final AccountRepository accounts;
+    private String signedSuccessPayload;
 
     private FirstInvoiceCheckout(
         Path checkoutDirectory,
@@ -597,6 +598,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
         assertThat(transport.confirmations).isOne();
         assertThat(transport.lastConfirmationIdempotencyKey)
             .isEqualTo(dispatch.providerIdempotencyId().toString());
+        // Fix the event's provider creation time at the successful command response. Later
+        // delivery can sign these same event bytes with a fresh webhook timestamp.
+        signedSuccess();
         return dispatch;
       } catch (StripeException failure) {
         throw new IllegalStateException("Controlled confirmation failed", failure);
@@ -745,20 +749,25 @@ public final class CanonicalHostingSubscriptionTestFixture {
       }
     }
 
-    public SignedSuccess signedSuccess() {
-      return signedSuccessAt(clock.instant());
+    public synchronized SignedSuccess signedSuccess() {
+      if (signedSuccessPayload == null) {
+        signedSuccessPayload = payloadAt(clock.instant());
+      }
+      return signWebhookPayload(signedSuccessPayload);
     }
 
     public SignedSuccess signedSuccessAt(Instant createdAt) {
-      String payload =
-          "{\"id\":\"evt_"
-              + invoice.paymentIntentId().substring(3)
-              + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
-              + createdAt.getEpochSecond()
-              + ",\"livemode\":false,\"data\":{\"object\":"
-              + transport.intent("succeeded")
-              + "}}";
-      return signWebhookPayload(payload);
+      return signWebhookPayload(payloadAt(createdAt));
+    }
+
+    private String payloadAt(Instant createdAt) {
+      return "{\"id\":\"evt_"
+          + invoice.paymentIntentId().substring(3)
+          + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
+          + createdAt.getEpochSecond()
+          + ",\"livemode\":false,\"data\":{\"object\":"
+          + transport.intent("succeeded")
+          + "}}";
     }
 
     public SignedSuccess signWebhookPayload(String payload) {

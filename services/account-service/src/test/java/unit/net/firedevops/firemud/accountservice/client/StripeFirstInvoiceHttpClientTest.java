@@ -14,25 +14,30 @@ import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class StripeFirstInvoiceHttpClientTest {
   @Test
   void cancelsASlowlyStreamingStripeBodyWithoutAnotherRequest() throws Exception {
-    var streaming = new CountDownLatch(5);
+    var latestBodyByteNanos = new AtomicLong();
     try (var server = new ServerSocket();
         var serverExecutor = Executors.newSingleThreadExecutor();
         var transport = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build()) {
@@ -88,7 +93,8 @@ class StripeFirstInvoiceHttpClientTest {
             HttpRequest request = invocation.getArgument(0);
             HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
             return transport.sendAsync(
-                request, response -> observeBodyChunks(handler.apply(response), streaming));
+                request,
+                response -> observeBodyBytes(handler.apply(response), latestBodyByteNanos));
           });
       ReflectionTestUtils.setField(client, "transport", observedTransport);
       var stripe =
@@ -105,9 +111,8 @@ class StripeFirstInvoiceHttpClientTest {
                   .isInstanceOf(ApiConnectionException.class)
                   .hasMessageContaining("First-invoice provider response deadline expired")
                   .hasCauseInstanceOf(TimeoutException.class));
-      assertThat(streaming.await(1, TimeUnit.SECONDS))
-          .as("the client continued receiving small chunks without an idle gap")
-          .isTrue();
+      long latestBodyByte = latestBodyByteNanos.get();
+      assertThat(latestBodyByte).as("the client received the initial body bytes").isPositive();
       assertThat(peerClosed.get(5, TimeUnit.SECONDS))
           .as("the real client closed the peer connection after receiving body bytes")
           .isTrue();
@@ -118,8 +123,122 @@ class StripeFirstInvoiceHttpClientTest {
     }
   }
 
-  private static <T> HttpResponse.BodySubscriber<T> observeBodyChunks(
-      HttpResponse.BodySubscriber<T> delegate, CountDownLatch observed) {
+  @Test
+  void responseDeadlineExpiresDespiteControlledLateBodyDelivery() throws Exception {
+    var exchangeStartedNanos = new AtomicLong();
+    var latestBodyByteNanos = new AtomicLong();
+    var lateBodyDelivered = new CountDownLatch(1);
+    var bodyCompletionDue = new CompletableFuture<Long>();
+    try (var bodyExecutor = Executors.newSingleThreadScheduledExecutor()) {
+      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), Duration.ofSeconds(4));
+      var observedTransport = mock(HttpClient.class);
+      when(observedTransport.sendAsync(
+              any(HttpRequest.class),
+              org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
+          .thenAnswer(invocation -> {
+            HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
+            var info = mock(HttpResponse.ResponseInfo.class);
+            when(info.statusCode()).thenReturn(200);
+            when(info.headers())
+                .thenReturn(
+                    HttpHeaders.of(
+                        Map.of("Content-Type", List.of("application/json")),
+                        (name, value) -> true));
+            var subscriber = observeBodyBytes(handler.apply(info), latestBodyByteNanos);
+            var canceled = new AtomicBoolean();
+            Flow.Subscription subscription =
+                new Flow.Subscription() {
+                  @Override
+                  public void request(long count) {}
+
+                  @Override
+                  public void cancel() {
+                    canceled.set(true);
+                  }
+                };
+            subscriber.onSubscribe(subscription);
+            var exchange = new CompletableFuture<HttpResponse<String>>();
+            exchange.whenComplete((response, failure) -> {
+              if (exchange.isCancelled()) subscription.cancel();
+            });
+            subscriber
+                .getBody()
+                .whenComplete((body, failure) -> {
+                  if (failure != null) {
+                    exchange.completeExceptionally(failure);
+                  } else {
+                    @SuppressWarnings("unchecked")
+                    HttpResponse<String> response = mock(HttpResponse.class);
+                    when(response.statusCode()).thenReturn(200);
+                    when(response.headers()).thenReturn(info.headers());
+                    when(response.body()).thenReturn(body);
+                    exchange.complete(response);
+                  }
+                });
+            exchangeStartedNanos.set(System.nanoTime());
+            subscriber.onNext(List.of(ByteBuffer.wrap("{".getBytes(StandardCharsets.UTF_8))));
+            bodyExecutor.schedule(
+                () -> {
+                  if (canceled.get()) return;
+                  subscriber.onNext(List.of(ByteBuffer.wrap(" ".getBytes(StandardCharsets.UTF_8))));
+                  lateBodyDelivered.countDown();
+                },
+                2,
+                TimeUnit.SECONDS);
+            bodyExecutor.schedule(
+                () -> {
+                  bodyCompletionDue.complete(System.nanoTime());
+                  if (canceled.get()) return;
+                  subscriber.onNext(
+                      List.of(
+                          ByteBuffer.wrap(
+                              "\"object\":\"invoice\",\"id\":\"in_exact\"}"
+                                  .getBytes(StandardCharsets.UTF_8))));
+                  subscriber.onComplete();
+                },
+                5,
+                TimeUnit.SECONDS);
+            return exchange;
+          });
+      ReflectionTestUtils.setField(client, "transport", observedTransport);
+      var stripe =
+          com.stripe.StripeClient.builder()
+              .setApiKey("sk_test_controlled")
+              .setApiBase("http://stripe.invalid")
+              .setMaxNetworkRetries(0)
+              .setHttpClient(client)
+              .build();
+
+      assertTimeoutPreemptively(
+          Duration.ofSeconds(7),
+          () ->
+              assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
+                  .isInstanceOf(ApiConnectionException.class)
+                  .hasMessageContaining("First-invoice provider response deadline expired")
+                  .hasCauseInstanceOf(TimeoutException.class));
+      assertThat(lateBodyDelivered.await(1, TimeUnit.SECONDS))
+          .as("a controlled body callback arrived late in the still-open exchange")
+          .isTrue();
+      long lateBodyByte = latestBodyByteNanos.get();
+      assertThat(lateBodyByte - exchangeStartedNanos.get())
+          .as("the controlled late callback occurred before the four-second deadline")
+          .isBetween(TimeUnit.SECONDS.toNanos(1), TimeUnit.MILLISECONDS.toNanos(3500));
+      long completionDue = bodyCompletionDue.get(2, TimeUnit.SECONDS);
+      assertThat(completionDue - exchangeStartedNanos.get())
+          .as("the body would have completed after the original deadline")
+          .isGreaterThan(TimeUnit.SECONDS.toNanos(4));
+      assertThat(completionDue - lateBodyByte)
+          .as("the body would have completed before a timeout restarted by the late byte")
+          .isLessThan(TimeUnit.SECONDS.toNanos(4));
+      verify(observedTransport)
+          .sendAsync(
+              any(HttpRequest.class),
+              org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any());
+    }
+  }
+
+  private static <T> HttpResponse.BodySubscriber<T> observeBodyBytes(
+      HttpResponse.BodySubscriber<T> delegate, AtomicLong latestBodyByteNanos) {
     return new HttpResponse.BodySubscriber<>() {
       @Override
       public CompletionStage<T> getBody() {
@@ -135,7 +254,7 @@ class StripeFirstInvoiceHttpClientTest {
       public void onNext(List<ByteBuffer> chunks) {
         boolean receivedBytes = chunks.stream().anyMatch(ByteBuffer::hasRemaining);
         delegate.onNext(chunks);
-        if (receivedBytes) observed.countDown();
+        if (receivedBytes) latestBodyByteNanos.set(System.nanoTime());
       }
 
       @Override

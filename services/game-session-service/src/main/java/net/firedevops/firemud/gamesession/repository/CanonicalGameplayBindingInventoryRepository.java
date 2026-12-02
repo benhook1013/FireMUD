@@ -745,6 +745,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
             .from(DSL.table("game_session_capacity_evidence_charge").as("c"))
             .where(DSL.field("c.admission_id", UUID.class).eq(transitionId))
             .and(DSL.field("c.account_denial_id").isNull())
+            .and(DSL.field("c.account_send_state", String.class).isDistinctFrom("RELEASED_UNSENT"))
             .andNotExists(
                 DSL.selectOne()
                     .from(DSL.table("game_session_original_new_capacity_execution").as("e"))

@@ -724,9 +724,15 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   }
 
   private void releaseOutstandingConnections() {
+    // The main resource worker and a retained companion each own independent JDBC work. One
+    // worker's completion must not return another live worker's connection to the pool.
+    Thread connectionOwner = Thread.currentThread();
     ArrayList<OwnedConnection> outstanding;
     synchronized (resources) {
-      outstanding = new ArrayList<>(connections.values());
+      outstanding =
+          connections.values().stream()
+              .filter(connection -> connection.connectionOwner == connectionOwner)
+              .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
     }
     Throwable failure = null;
     for (OwnedConnection connection : outstanding) {
@@ -862,6 +868,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     private final Connection proxy;
     private final ConnectionRetirer retirer;
     private final Runnable beforeCommit;
+    private final Thread connectionOwner;
     private boolean returned;
     private boolean releaseAttempted;
     private boolean retired;
@@ -874,6 +881,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       this.provider = provider;
       this.raw = raw;
       this.beforeCommit = beforeCommit;
+      connectionOwner = Thread.currentThread();
       retirer = captureConnectionRetirer(provider, raw);
       proxy =
           (Connection)
@@ -920,7 +928,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                       if (releaseAttempted || retired || retirementFailed) {
                         throw new java.sql.SQLException("Connection is no longer owned");
                       }
-                      if (beforeCommit != null && (commit || resetAutoCommit)) beforeCommit.run();
+                      if (beforeCommit != null && (commit || resetAutoCommit)) {
+                        beforeCommit.run();
+                        // The guard may block while the deadline expires or cancellation begins.
+                        // Recheck before admitting the driver call, still serialized with
+                        // retirement.
+                        check();
+                      }
                     }
                     // This qualifies entry only. An admitted COMMIT can still lose its reply.
                     Object value = invoke(raw, method, args);

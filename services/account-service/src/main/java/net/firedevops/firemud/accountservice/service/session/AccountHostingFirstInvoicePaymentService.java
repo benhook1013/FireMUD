@@ -325,9 +325,10 @@ public final class AccountHostingFirstInvoicePaymentService {
               candidate.invoice().providerSubscriptionId(),
               null);
       if (transition.outcome() == Outcome.TERMINAL_FAILURE)
-        return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
+        return new Completion(
+            "OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId(), transition.reason());
       if (transition.outcome() != Outcome.COMMITTED)
-        return new Completion("RECONCILING", candidate.requestId());
+        return new Completion("RECONCILING", candidate.requestId(), transition.reason());
     }
     // A later cancellation/authority checkpoint cannot erase the immutable paid outcome.
     // Newly committed fulfillment additionally proves the independent current authority read.
@@ -369,7 +370,11 @@ public final class AccountHostingFirstInvoicePaymentService {
       UUID openingRequestId,
       long authorizationVersion) {}
 
-  public record Completion(String state, UUID requestId) {}
+  public record Completion(String state, UUID requestId, String reason) {
+    public Completion(String state, UUID requestId) {
+      this(state, requestId, null);
+    }
+  }
 
   private record OwnerReauthenticationSnapshot(
       UUID accountId, AccountHostingFirstInvoicePayment invoice, long rowVersion) {}

@@ -328,11 +328,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           requireSelectedOwner(tx, candidate, selected);
           // Region -> transition -> budget: hold the PROVISIONAL transition so a concurrent
           // Account abort either sees this charge or commits first and refuses it.
-          if (tx.fetchOne(
-                  "SELECT 1 FROM game_session_canonical_binding_transition"
-                      + " WHERE transition_id = ? AND status = 'PROVISIONAL' FOR SHARE",
-                  candidate.bindingDecisionId())
-              == null) throw unavailable();
+          requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
           return CanonicalGameplayCapacityEvidenceBudget.precharge(
               tx,
               request,
@@ -363,6 +359,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           // The send-state trigger requires READ COMMITTED; never inherit a stricter default.
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           requireSelectedOwner(tx, candidate, selected);
+          requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
           return CanonicalGameplayCapacityEvidenceBudget.authorizeAccountSend(
               tx, request, source.candidateDigest(), selected, assignment.tenantGameplayTag());
         });
@@ -990,6 +987,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         || CanonicalGameplayRegionOwnerTransferRepository.frozen(
             tx, binding.tenantId(), binding.gameInstanceId(), binding.regionId()))
       throw unavailable();
+  }
+
+  private static void requireProvisionalTransitionForCapacity(DSLContext tx, UUID transitionId) {
+    if (tx.fetchOne(
+            "SELECT 1 FROM game_session_canonical_binding_transition"
+                + " WHERE transition_id = ? AND status = 'PROVISIONAL' FOR SHARE",
+            transitionId)
+        == null) throw unavailable();
   }
 
   CanonicalGameplayOriginalNewCapacityExecutionOwner forTransferBudget(

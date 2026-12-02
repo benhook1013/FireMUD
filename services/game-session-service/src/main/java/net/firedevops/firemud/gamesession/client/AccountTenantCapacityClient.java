@@ -15,7 +15,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
-import java.util.function.Supplier;
+import java.util.function.LongFunction;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc.AccountServiceBlockingStub;
 import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionRequest;
@@ -92,18 +92,23 @@ public final class AccountTenantCapacityClient
 
   /** Selects exactly one creating send only after its durable local claim has committed. */
   public Result commitWithSendBoundary(
-      Request request, long absoluteDeadlineMillis, Supplier<SendDisposition> authorize) {
+      Request request, long absoluteDeadlineMillis, LongFunction<SendDisposition> authorize) {
     return invoke(
         request,
         absoluteDeadlineMillis,
         (stub, wire) -> {
           // Never commit a send claim the call could no longer use; only the claim's own commit
           // latency can separate it from the Account call.
-          if (stub.getCallOptions().getDeadline().isExpired()) {
+          Deadline rpcDeadline = stub.getCallOptions().getDeadline();
+          long sampledMillis = clock.millis();
+          long remainingMillis = rpcDeadline.timeRemaining(TimeUnit.MILLISECONDS);
+          if (remainingMillis <= 0) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
-          SendDisposition disposition = authorize.get();
-          if (stub.getCallOptions().getDeadline().isExpired()) {
+          long sendClaimDeadlineMillis =
+              Math.min(absoluteDeadlineMillis, Math.addExact(sampledMillis, remainingMillis));
+          SendDisposition disposition = authorize.apply(sendClaimDeadlineMillis);
+          if (rpcDeadline.isExpired()) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
           return switch (disposition) {

@@ -867,9 +867,10 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       if (stalled >= operation.get("max_stalled_attempts", Integer.class)
           || operation.get("attempt_count", Integer.class)
               >= operation.get("max_attempts", Integer.class)) {
-        terminalLifecycle(operation, "ATTEMPT_OR_STALL_BUDGET", now);
+        String terminalReason = "ATTEMPT_OR_STALL_BUDGET";
+        terminalLifecycle(operation, terminalReason, now);
         return new TransitionResult(
-            prepared.requestId(), Outcome.TERMINAL_FAILURE, 0, decision.reason().name());
+            prepared.requestId(), Outcome.TERMINAL_FAILURE, 0, terminalReason);
       }
       return new TransitionResult(
           prepared.requestId(), Outcome.RECONCILING, 0, decision.reason().name());

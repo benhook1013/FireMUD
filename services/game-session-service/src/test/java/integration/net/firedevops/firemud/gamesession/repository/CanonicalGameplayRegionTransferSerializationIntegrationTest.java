@@ -216,18 +216,6 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       proof.authorizeAccountSend(original);
       assertThat(proof.executionState(original)).isNull();
       // The PROVISIONAL source is the only one that can settle the denial, so abort waits for it.
-      System.err.println(
-          "DBG charges="
-              + proof.sql.fetch(
-                  "SELECT admission_id,admission_attempt_id,account_denial_id,account_send_state FROM game_session_capacity_evidence_charge")
-              + " execs="
-              + proof.sql.fetch(
-                  "SELECT transition_id,admission_attempt_id,status FROM game_session_original_new_capacity_execution")
-              + " transition="
-              + proof.fixture.transitionId()
-              + " status="
-              + proof.sql.fetch(
-                  "SELECT transition_id,status FROM game_session_canonical_binding_transition"));
       assertThatThrownBy(() -> proof.fixture.recordOriginalAccountAbort())
           .hasMessageContaining("waits for its undispatched capacity charge to settle");
 
@@ -274,6 +262,49 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           .isZero();
       assertThat(proof.executionState(original)).isNull();
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+    }
+  }
+
+  @Test
+  void prechargeRefusesWhenDefinitiveAbortWinsWhileRegionRowIsLocked() throws Exception {
+    try (var proof = new TransferSqlProof();
+        var gate = new RegionRowLockGate();
+        ExecutorService executor = Executors.newSingleThreadExecutor()) {
+      String seed = "capacity-abort-race-" + UUID.randomUUID();
+      var late = proof.newIndependentControlledOriginExecution(seed);
+      Future<Throwable> charge =
+          executor.submit(() -> {
+            try {
+              proof
+                  .capacity(gate.attach(proof.sql))
+                  .precharge(
+                      proof.sourceFor(late),
+                      late.request(),
+                      new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                          late.selectedOwnerId(), late.selectedOwnerFence()),
+                      transferDeadline());
+              return null;
+            } catch (Throwable refusal) {
+              return refusal;
+            }
+          });
+      gate.awaitLock();
+
+      assertThat(proof.fixture.recordOtherAccountAbort(seed).isAccountAborted()).isTrue();
+      assertThat(charge.isDone()).isFalse();
+      gate.release();
+
+      Throwable refusal = charge.get(10, TimeUnit.SECONDS);
+      assertThat(refusal).isInstanceOf(RuntimeException.class);
+      assertThat(refusal.getStackTrace())
+          .anyMatch(frame ->
+              frame.getClassName().endsWith("CanonicalGameplayOriginalNewCapacityExecutionOwner")
+                  && frame.getMethodName().equals("requireProvisionalTransitionForCapacity"));
+      assertThat(
+              proof.sql.fetchOne(
+                  "SELECT 1 FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                  late.request().admissionAttemptId()))
+          .isNull();
     }
   }
 
@@ -342,6 +373,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                   .settleDeniedCharge(
                       proof.admission, original.request(), selected, denial, transferDeadline());
       if (ownerReplaced) {
+        // Only settled custody can yield ownership. Its original owner cannot settle again
+        // after the exact successor takes the fence.
+        settle.run();
         proof.rawReplaceOwner("denial-settlement-successor", "e".repeat(64));
         String retainedQuery =
             """
@@ -386,7 +420,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                           + " WHERE admission_attempt_id=?",
                       original.request().admissionAttemptId())
                   .get(0, UUID.class))
-          .isEqualTo(ownerReplaced ? null : denial.durableDenialId());
+          .isEqualTo(denial.durableDenialId());
     }
   }
 
@@ -582,6 +616,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
       var original = proof.execution;
       proof.authorizeAccountSend(original);
+      var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
+      var tag = proof.tags.assignmentForTransition(original.transitionId()).tenantGameplayTag();
+      var selected =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+              original.selectedOwnerId(), original.selectedOwnerFence());
       var dispatched = new CountDownLatch(1);
       var release = new CountDownLatch(1);
       var blockerPid = new AtomicInteger();
@@ -604,10 +643,20 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               }));
       try {
         awaitGate(dispatched, dispatch, "Dispatch did not reach its transaction gate");
-        var denial = UUID.randomUUID();
         Future<?> settlement =
             executor.submit(() ->
-                assertThatThrownBy(() -> proof.settle(original, denial))
+                assertThatThrownBy(() ->
+                        proof.sql.transaction(configuration -> {
+                          var transaction = DSL.using(configuration);
+                          transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                          CanonicalGameplayCapacityEvidenceBudget.settleDenied(
+                              transaction,
+                              original.request(),
+                              original.candidateDigest(),
+                              selected,
+                              tag,
+                              denial);
+                        }))
                     .isInstanceOf(org.jooq.exception.DataAccessException.class)
                     .hasMessageContaining(
                         "Execution custody prevents capacity evidence charge changes"));
@@ -1426,16 +1475,25 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   @Test
   void competingTransferCreatorsKeepOneOriginalIntent() throws Exception {
     try (var proof = new TransferSqlProof();
+        var gate = new TransferInsertGate();
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
       proof.seedUndeliveredDispatch(proof.execution);
-      var ready = new CountDownLatch(2);
-      var start = new CountDownLatch(1);
-      var other = proof.transfers(proof.sql);
+      var firstOwner = proof.transfers(gate.attach(proof.sql));
       Future<UUID> first =
-          executor.submit(() -> beginAfterBarrier(proof, proof.transfers, ready, start));
-      Future<UUID> second = executor.submit(() -> beginAfterBarrier(proof, other, ready, start));
-      assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
-      start.countDown();
+          executor.submit(() ->
+              firstOwner.within(
+                  transferDeadline(), ignored -> firstOwner.begin(proof.scope, proof.prior)));
+      gate.awaitInsert();
+      var other = proof.transfers(proof.sql);
+      Future<UUID> second =
+          executor.submit(() ->
+              other.within(transferDeadline(), ignored -> other.begin(proof.scope, proof.prior)));
+      try {
+        assertDatabaseWaitsFor(proof.sql, gate.backendPid());
+        assertThat(second.isDone()).isFalse();
+      } finally {
+        gate.release();
+      }
       UUID retained = first.get(10, TimeUnit.SECONDS);
       assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(retained);
       assertThat(
@@ -1739,6 +1797,18 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       // (which needs an unfrozen selected owner) and transfer completion block each other.
       assertThatThrownBy(() -> proof.insertRawFrozenTransfer(proof.sql))
           .hasMessageContaining("Undispatched capacity charge blocks region transfer freeze");
+      var runtime = new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql);
+      assertThatThrownBy(() ->
+              runtime.installOwner(
+                  proof.scope,
+                  proof.prior.regionEpoch(),
+                  proof.prior,
+                  "e".repeat(64),
+                  "game-session-service",
+                  "charge-successor",
+                  proof.clock.instant()))
+          .hasStackTraceContaining("Unsettled Account send prevents region owner replacement");
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(
               proof
                   .sql

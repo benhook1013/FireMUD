@@ -523,10 +523,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   void unavailableInvoiceAfterProviderCreationLeavesWorkWithoutHostingAuthority() {
     Fixture f = fixture("1032");
     f.transport().failInvoiceRead = true;
+    var provisioning = service(f);
+    var firstClaim = claim(f, 1);
 
     var result =
         (AccountHostingSubscriptionProvisioningService.Pending)
-            service(f).provision(claim(f, 1), UUID.randomUUID());
+            provisioning.provision(firstClaim, UUID.randomUUID());
 
     assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(((StripeHostingSubscriptionProvisioner.Pending) result.providerResult()).reason())
@@ -534,6 +536,18 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoices"))).isZero();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
     assertThat(f.transport().creates).isOne();
+
+    f.transport().failInvoiceRead = false;
+    awaitProvisioningTime(f, "retry_at");
+    var retryClaim = claim(f, firstClaim.subscriptionRowVersion());
+    var recovered =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            provisioning.provision(retryClaim, UUID.randomUUID());
+
+    assertThat(recovered.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(recovered.invoice().invoiceId()).isEqualTo("in_exact");
+    assertThat(f.transport().creates).isOne();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
   }
 
   @Test
@@ -621,6 +635,60 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                     f.dsl().fetchOne("SELECT phase FROM subscription_provisioning_work"))
                 .get("phase", String.class))
         .isEqualTo("AWAITING_PAYMENT");
+  }
+
+  @Test
+  void awaitingPaymentRequiresExactFirstInvoiceInTheSameCommit() {
+    Fixture f = fixture(null);
+    var provisioning = migratedService(f);
+    var originalClaim = claim(f, 1);
+    var workBefore = f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps();
+    var subscriptionBefore = f.dsl().fetch("SELECT * FROM subscription").intoMaps();
+
+    assertThatThrownBy(() ->
+            f.tx()
+                .executeWithoutResult(status ->
+                    assertThat(
+                            f.dsl()
+                                .execute(
+                                    "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', "
+                                        + "row_version = row_version + 1 WHERE request_id = ?",
+                                    f.creation().requestId()))
+                        .isOne()))
+        .hasStackTraceContaining("Awaiting payment requires its exact retained first invoice")
+        .rootCause()
+        .isInstanceOfSatisfying(
+            java.sql.SQLException.class,
+            error -> assertThat(error.getSQLState()).isEqualTo("23514"));
+    assertThat(f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps())
+        .isEqualTo(workBefore);
+    assertThat(f.dsl().fetch("SELECT * FROM subscription").intoMaps())
+        .isEqualTo(subscriptionBefore);
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoices"))).isZero();
+    assertThat(f.transport().creates).isZero();
+
+    var awaiting =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            provisioning.provision(originalClaim, UUID.randomUUID());
+    var linked =
+        f.dsl()
+            .fetchSingle(
+                "SELECT w.phase, s.status, i.provider_subscription_id, i.invoice_id, i.payment_intent_id "
+                    + "FROM subscription_provisioning_work w "
+                    + "JOIN subscription s ON (s.creation_request_id, s.subscription_id) = (w.request_id, w.subscription_id) "
+                    + "JOIN subscription_first_invoices i ON "
+                    + "(i.creation_request_id, i.subscription_id, i.provider_subscription_id) "
+                    + "= (w.request_id, w.subscription_id, s.provider_subscription_id) WHERE w.request_id = ?",
+                f.creation().requestId());
+    assertThat(linked.get("phase", String.class)).isEqualTo("AWAITING_PAYMENT");
+    assertThat(linked.get("status", String.class)).isEqualTo("provisioning");
+    assertThat(linked.get("provider_subscription_id", String.class))
+        .isEqualTo(awaiting.invoice().providerSubscriptionId());
+    assertThat(linked.get("invoice_id", String.class)).isEqualTo(awaiting.invoice().invoiceId());
+    assertThat(linked.get("payment_intent_id", String.class))
+        .isEqualTo(awaiting.invoice().paymentIntentId());
+    assertThat(f.transport().creates).isOne();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
   }
 
   @Test
@@ -854,7 +922,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @Test
   void displayRefreshAfterClaimRefusesDispatchButRetainedWorkReachesOperatorDeadline() {
     Fixture f = fixture(null, Duration.ofSeconds(5));
-    var provisioning = migratedService(f);
+    var provisioning = composeProvisioning(f);
     var original = claim(f, 1);
     var originalRows = f.dsl().fetch("SELECT * FROM subscription_create_operations").intoMaps();
     var reservation =
@@ -1124,16 +1192,22 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   private static AccountHostingSubscriptionProvisioningService migratedService(Fixture f) {
-    f.dsl()
-        .execute(
-            "INSERT INTO account_hosting_billing_policy_values (provider_price_id, policy_version, quantity, amount, currency) "
-                + "VALUES (?, 1, ?, 2400, 'usd') ON CONFLICT DO NOTHING",
-            f.creation().planQuote().providerPriceId(),
-            f.creation().planQuote().providerQuantity());
-    f.dsl()
-        .execute(
-            "INSERT INTO account_hosting_billing_policy_current VALUES (?, 1) ON CONFLICT DO NOTHING",
-            f.creation().planQuote().providerPriceId());
+    seedBillingPolicy(f.dsl(), f.creation().planQuote());
+    return composeProvisioning(f);
+  }
+
+  private static void seedBillingPolicy(DSLContext dsl, AccountHostingPlanQuote quote) {
+    dsl.execute(
+        "INSERT INTO account_hosting_billing_policy_values (provider_price_id, policy_version, quantity, amount, currency) "
+            + "VALUES (?, 1, ?, 2400, 'usd') ON CONFLICT DO NOTHING",
+        quote.providerPriceId(),
+        quote.providerQuantity());
+    dsl.execute(
+        "INSERT INTO account_hosting_billing_policy_current VALUES (?, 1) ON CONFLICT DO NOTHING",
+        quote.providerPriceId());
+  }
+
+  private static AccountHostingSubscriptionProvisioningService composeProvisioning(Fixture f) {
     var stripe = new com.stripe.StripeClient(f.transport());
     return new AccountHostingSubscriptionProvisioningService(
         f.owner(),
@@ -1164,6 +1238,9 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             List.of(
                 new AccountHostingPlanCatalog.ConfiguredPlan(
                     "hosting", "price_controlled", "1", "100", "2", "1048576")));
+    if (target == null || "1041".equals(target)) {
+      seedBillingPolicy(dsl, catalog.resolve("hosting"));
+    }
     var intents = new AccountSubscriptionIntentRepository(dsl, catalog);
     long row = GAME_ROWS.incrementAndGet();
     UUID accountUuid = enroll(dsl, transaction, row);
@@ -1547,7 +1624,11 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         }
         response = subscription();
       } else if (path.equals("/v1/invoices/in_exact")) {
-        if (failInvoiceRead) throw org.mockito.Mockito.mock(StripeException.class);
+        assertThat(method).isEqualTo(RequestMethod.GET);
+        assertThat(params).containsEntry("expand", List.of("payments.data.payment.payment_intent"));
+        if (failInvoiceRead) {
+          throw mock(StripeException.class);
+        }
         response =
             "{\"object\":\"invoice\",\"id\":\"in_exact\",\"customer\":\""
                 + creation.providerCustomerId()

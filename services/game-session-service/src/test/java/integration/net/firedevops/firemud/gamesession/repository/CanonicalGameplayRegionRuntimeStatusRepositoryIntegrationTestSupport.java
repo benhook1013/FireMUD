@@ -101,18 +101,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     source = source(UUID.randomUUID(), CAPTURE_ID);
   }
 
-  static UUID beginAfterBarrier(
-      TransferSqlProof proof,
-      CanonicalGameplayRegionOwnerTransferRepository transfers,
-      CountDownLatch ready,
-      CountDownLatch start)
-      throws InterruptedException {
-    ready.countDown();
-    assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
-    return transfers.within(
-        transferDeadline(), ignored -> transfers.begin(proof.scope, proof.prior));
-  }
-
   static void assertDatabaseWaitsFor(DSLContext sql, int blockerPid) throws Exception {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
     // One deadline bounds the whole probe, connection acquisition included, so the caller can
@@ -222,6 +210,60 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     void awaitLock() throws InterruptedException {
       assertThat(locked.await(3, TimeUnit.SECONDS)).isTrue();
+    }
+
+    int backendPid() {
+      return pid.get();
+    }
+
+    void release() {
+      resume.countDown();
+    }
+
+    @Override
+    public void close() {
+      release();
+    }
+  }
+
+  /** Holds the first actual transfer INSERT after PostgreSQL has executed it but before commit. */
+  static final class TransferInsertGate extends DefaultExecuteListener implements AutoCloseable {
+    final AtomicBoolean first = new AtomicBoolean(true);
+    final AtomicInteger pid = new AtomicInteger();
+    final CountDownLatch inserted = new CountDownLatch(1);
+    final CountDownLatch resume = new CountDownLatch(1);
+
+    DSLContext attach(DSLContext sql) {
+      return DSL.using(sql.configuration().derive(new DefaultExecuteListenerProvider(this)));
+    }
+
+    @Override
+    public void executeEnd(ExecuteContext context) {
+      String statement = context.sql();
+      if (statement == null
+          || !statement.toLowerCase(java.util.Locale.ROOT).contains("insert")
+          || !statement
+              .toLowerCase(java.util.Locale.ROOT)
+              .contains("game_session_region_owner_transfer")
+          || !first.compareAndSet(true, false)) return;
+      try (var query = context.connection().createStatement();
+          var result = query.executeQuery("SELECT pg_backend_pid()")) {
+        assertThat(result.next()).isTrue();
+        pid.set(result.getInt(1));
+        inserted.countDown();
+        if (!resume.await(4, TimeUnit.SECONDS)) {
+          throw new AssertionError("Transfer-insert test gate was not released");
+        }
+      } catch (java.sql.SQLException failure) {
+        throw new IllegalStateException("Could not observe transfer insert lock owner", failure);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("Transfer-insert test gate was interrupted", interrupted);
+      }
+    }
+
+    void awaitInsert() throws InterruptedException {
+      assertThat(inserted.await(3, TimeUnit.SECONDS)).isTrue();
     }
 
     int backendPid() {
@@ -601,7 +643,10 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     /** Prepares a separate durable provisional origin in the same tenant and region. */
     OriginalNewCapacityExecution newIndependentControlledOriginExecution() {
-      String seed = "capacity-origin-" + UUID.randomUUID();
+      return newIndependentControlledOriginExecution("capacity-origin-" + UUID.randomUUID());
+    }
+
+    OriginalNewCapacityExecution newIndependentControlledOriginExecution(String seed) {
       // Account lease evidence requires a version-4 request UUID.
       fixture.prepareOtherControllerNew(seed, UUID.randomUUID(), UUID.randomUUID());
       var operation = fixture.otherOperation(seed);
