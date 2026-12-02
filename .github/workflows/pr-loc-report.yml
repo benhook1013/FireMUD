@@ -136,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           archive="cloc-${CLOC_VERSION}.pl"
-          curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 30 \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 120 \
             --connect-timeout 10 --max-time 60 \
             "https://github.com/AlDanial/cloc/releases/download/v${CLOC_VERSION}/${archive}" \
             -o "/tmp/${archive}"

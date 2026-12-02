@@ -54,7 +54,7 @@ This is the always-on guidance for AI agents working in FireMUD. It states inten
 - Delegating to subagents and independent review: [AI delegation and review](design/developer-workflows/ai-delegation-and-review.md).
 - Which model to use for which role, and what to do when Codex or Claude is unavailable: [model routing](design/developer-workflows/model-routing.md).
 - Human-requested maintenance checks: [repository health check](design/developer-workflows/repository-health-check.md).
-- FireController: the `firecontroller-use` skill for jobs and messages, `firecontroller-reviews` for queue, review, finding, and CI-wait operations, and `firecontroller-onboard` only for setup or repair; always with your own role-bound connection.
+- FireController: the `firecontroller-use` skill for jobs and messages, `firecontroller-reviews` for queue, review, finding, and CI-wait operations, and `firecontroller-onboard` only for setup or repair; always with your own role-bound connection. After every push to a PR you own, wait for its CI with the controller (`reviews ci-wait` / `wait_for_ci`), and handle any `incoming_routes_action` it reports: the PR is not done while incoming routed findings are open.
 
 ## Roles
 

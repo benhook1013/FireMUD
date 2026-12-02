@@ -151,7 +151,7 @@ classify_failure_body() {
       sub(/[[:space:]]+$/, "", s)
       return s
     }
-    function is_disabled_processor_pom_429(   processor_module, version, pom_url) {
+    function is_disabled_processor_pom_429(   processor_module, coordinate, parts, pom_url) {
       if (invalid || jar_download_step || jar_downloads || cache_summary > 1 ||
           wrapped_resolution_causes != 1 || !wrapped_cache_cause || cache_cause != 1 ||
           resolver_roots != 1 || resolved_configuration != expected_wrapped_configuration ||
@@ -164,13 +164,19 @@ classify_failure_body() {
           cause_lines[3] !~ /^> Could not resolve org\.projectlombok:lombok:[0-9]+(\.[0-9]+)+\.$/ ||
           cause_lines[4] != "Required by:" || cause_lines[5] != "project " quote processor_module quote ||
           cause_lines[6] != "> Repository MavenRepo is disabled due to earlier error below:" ||
-          cause_lines[7] !~ /^> Could not resolve org\.springframework\.boot:spring-boot-starter-validation:[0-9]+(\.[0-9]+)+\.$/) {
+          cause_lines[7] !~ /^> Could not resolve [[:alnum:]_.-]+:[[:alnum:]_.-]+:[0-9][[:alnum:]_.-]*\.$/) {
         return 0
       }
-      version = cause_lines[7]
-      sub(/^.*:/, "", version)
-      sub(/\.$/, "", version)
-      pom_url = "https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-starter-validation/" version "/spring-boot-starter-validation-" version ".pom"
+      # Any earlier POM (a starter or the Spring Boot BOM) may be the one
+      # throttled; the exact URL derived from it must carry the 429.
+      coordinate = cause_lines[7]
+      sub(/^> Could not resolve /, "", coordinate)
+      sub(/\.$/, "", coordinate)
+      if (split(coordinate, parts, ":") != 3) {
+        return 0
+      }
+      gsub(/\./, "/", parts[1])
+      pom_url = "https://repo.maven.apache.org/maven2/" parts[1] "/" parts[2] "/" parts[3] "/" parts[2] "-" parts[3] ".pom"
       return cause_lines[8] == "> Could not get resource " quote pom_url quote "." &&
         cause_lines[9] == "> Could not GET " quote pom_url quote "." &&
         cause_lines[10] == "> Received status code 429 from server: Too Many Requests" &&
@@ -669,6 +675,64 @@ classify_failure_body() {
   ' "$log_path"
 }
 
+# Maven Central throttling appears in many Gradle resolution shapes. Accept
+# any of them when the single fatal cause body consists only of dependency
+# resolution chain lines, every response is HTTP 429, every failing GET is a
+# Maven Central URL, and no compile or test work has run.
+is_maven_central_429_only_failure() {
+  local log_path="$1"
+  local substantive_status=0
+
+  failure_body "$log_path" | awk '
+    BEGIN { quote = sprintf("%c", 39) }
+    {
+      line = $0
+      if (line ~ /^[[:space:]]*$/) next
+      match(line, /^[[:space:]]*/)
+      indent = RLENGTH
+      # A resolve or download line must carry its own nested cause.
+      if (needs_cause && indent <= cause_indent) { other++; exit }
+      needs_cause = 0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      sub(/^> /, "", line)
+      if (line ~ /^Could not (resolve [^ ]+\.|download [^ ]+ \([^)]+\)|resolve all (files|artifacts|dependencies) for configuration .*)$/) {
+        needs_cause = 1
+        cause_indent = indent
+      }
+      if (line == "Received status code 429 from server: Too Many Requests") { throttled++; next }
+      if (line ~ /^Could not GET /) {
+        if (index(line, "Could not GET " quote "https://repo.maven.apache.org/maven2/") != 1) { other++; exit }
+        gets++
+        next
+      }
+      if (NR == 1 && line ~ /^Configuration cache state could not be cached: /) next
+      if (line ~ /^A problem occurred configuring (root )?project / ||
+          line ~ /^Could not resolve all (files|artifacts|dependencies) for configuration / ||
+          line ~ /^Could not resolve [[:alnum:]_.-]+:[[:alnum:]_.-]+(:[[:alnum:]_.-]+)?\.$/ ||
+          line ~ /^Could not download [^ ]+ \([^)]+\)(: Repository [[:alnum:] ]+ is disabled due to earlier error below:)?$/ ||
+          line ~ /^Repository [[:alnum:] ]+ is disabled due to earlier error below:$/ ||
+          line ~ /^Could not get resource \047https:\/\/(repo\.maven\.apache\.org\/maven2|plugins\.gradle\.org\/m2)\/[^\047]+\047\.$/ ||
+          line ~ /^Could not parse POM https:\/\/[^ ]+$/ ||
+          line == "Required by:" || line ~ /^(project|buildscript of project) / ||
+          line ~ /^There (is 1 more failure with an identical cause|are [0-9]+ more failures with identical causes)\.$/ ||
+          line ~ /^[0-9]+ problems? (was|were) found storing the configuration cache/ ||
+          line ~ /^- Task `[^`]+` of type / ||
+          line ~ /^Retry-After: [0-9]+$/) {
+        next
+      }
+      other++
+      exit
+    }
+    END { exit !(!other && !needs_cause && throttled > 0 && gets > 0) }
+  ' || return 1
+
+  # A failed task other than build logic is a different failure type.
+  awk '/^> Task / && $4 == "FAILED" && $3 !~ /^:buildSrc(:|$)/ { found = 1 } END { exit !found }' "$log_path" && return 1
+  has_substantive_failure "$log_path" generic || substantive_status=$?
+  [[ "$substantive_status" -eq 1 ]]
+}
+
 is_dependency_resolution_failure() {
   local log_path="$1"
   local body_path
@@ -936,6 +1000,31 @@ fi
 if recover_wrapper_distribution; then
   echo "Recovered the pinned wrapper distribution before task execution; retrying the original Gradle command once."
   run_gradle_check false "$RETRY_LOG"
+  exit "$GRADLE_EXIT"
+fi
+
+if is_maven_central_429_only_failure "$NORMAL_LOG"; then
+  # Keep cached metadata: a forced refresh multiplies throttled requests.
+  throttled_log="$NORMAL_LOG"
+  metadata_description="with cached dependency metadata"
+  for gradle_argument in "${GRADLE_ARGS[@]}"; do
+    if [[ "$gradle_argument" == --refresh-dependencies || "$gradle_argument" == -U ]]; then
+      metadata_description="with the caller-requested dependency metadata refresh"
+    fi
+  done
+  for attempt in 1 2; do
+    if ! RETRY_DELAY="$(retry_delay_seconds "$throttled_log")"; then
+      exit "$GRADLE_EXIT"
+    fi
+    RETRY_DELAY=$((RETRY_DELAY * attempt))
+    echo "Recognized Maven Central HTTP 429 throttling before compile or test work; retry $attempt of 2 of the complete Gradle command $metadata_description after ${RETRY_DELAY}s."
+    sleep "$RETRY_DELAY"
+    run_gradle_check false "$RETRY_LOG"
+    if [[ "$GRADLE_EXIT" -ne 1 ]] || ! is_maven_central_429_only_failure "$RETRY_LOG"; then
+      exit "$GRADLE_EXIT"
+    fi
+    throttled_log="$RETRY_LOG"
+  done
   exit "$GRADLE_EXIT"
 fi
 
