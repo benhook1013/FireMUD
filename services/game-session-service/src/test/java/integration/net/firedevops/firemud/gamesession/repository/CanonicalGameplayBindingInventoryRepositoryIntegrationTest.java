@@ -524,7 +524,7 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
         assertThat(operation.originalObligation().projectionInventoryRevision()).isNull();
       } else {
         assertThat(operation.originalObligation().projectedMember()).isEqualTo(member);
-        assertThat(operation.originalObligation().inventoryRevision())
+        assertThat(operation.originalObligation().projectionInventoryRevision())
             .isEqualTo(historicalObservation.projectionInventoryRevision());
       }
       assertThat(fixture.repository().readSnapshot()).isEqualTo(beforeRepair);
@@ -564,8 +564,7 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
                       TRANSITION_ID)
                   .get("evidence", String.class))
           .isEqualTo(immutableRepairBefore);
-      assertThat(fixture.repository().readSnapshot().accountIndexObligations())
-          .isEqualTo(completed.accountIndexObligations());
+      assertThat(fixture.repository().readSnapshot()).isEqualTo(completed);
       assertThat(fixture.repository().readSnapshot().accountIndexObligations())
           .singleElement()
           .satisfies(obligation -> {

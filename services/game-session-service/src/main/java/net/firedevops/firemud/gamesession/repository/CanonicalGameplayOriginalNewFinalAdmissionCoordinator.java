@@ -249,9 +249,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   capacityClient.commitWithSendBoundary(
                       capacityRequest,
                       absoluteDeadlineMillis,
-                      () ->
+                      sendClaimDeadline ->
                           capacityExecution.authorizeAccountSend(
-                              sendSource, capacityRequest, selectedOwner, absoluteDeadlineMillis));
+                              sendSource, capacityRequest, selectedOwner, sendClaimDeadline));
             } else {
               reservation = capacityClient.commit(capacityRequest, absoluteDeadlineMillis);
             }

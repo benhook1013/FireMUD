@@ -8,6 +8,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -195,6 +196,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var f = new RenewalFixture();
     f.renew();
     assertThat(f.renew().takeInitialCommandPermission()).isFalse();
+    verify(f.dsl).execute(anyString(), any(Object[].class));
     when(f.evidence.evidenceId()).thenReturn(UUID.randomUUID());
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
     when(f.evidence.evidenceId()).thenReturn(f.evidenceId);

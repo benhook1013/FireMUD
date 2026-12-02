@@ -281,6 +281,41 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     verifyNoInteractions(provider, firstInvoiceProvider);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void unconfirmedFirstInvoiceDefersOnlyWhenTheSameAttemptHasNoRetainedMapping(
+      boolean writeCommitted) throws Exception {
+    ProviderDispatch dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(provider.provision(dispatch)).thenReturn(located);
+    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
+    if (writeCommitted) {
+      when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
+          .thenReturn(mock(AccountHostingFirstInvoicePayment.class));
+    } else {
+      when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
+          .thenThrow(
+              new FenceRejectedException("Invoice does not match the retained billing policy"));
+      when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
+    }
+
+    assertThat(service.provision(claim, UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.WAITING,
+                new StripeHostingSubscriptionProvisioner.Pending(
+                    "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+    verify(repository, times(writeCommitted ? 0 : 1)).deferUnresolved(claim);
+    verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+    verify(provider).provision(dispatch);
+    verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
+  }
+
   @Test
   void ambientTransactionAndSynchronizationRefuseBeforeAnyEffects() {
     TransactionSynchronizationManager.setActualTransactionActive(true);

@@ -370,7 +370,11 @@ class StripeHostingFirstInvoicePaymentClientTest {
             intent("requires_confirmation").replace("\"amount\":2400", "\"amount\":2500"));
     assertThatThrownBy(() ->
             client(transport)
-                .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
+                .confirm(
+                    dispatch(),
+                    () -> {
+                      throw new AssertionError("Mismatched intent reached the command claim");
+                    }))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
@@ -698,6 +702,44 @@ class StripeHostingFirstInvoicePaymentClientTest {
         .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(transport.methods.stream().filter(RequestMethod.POST::equals).count()).isOne();
     assertThat(transport.options.get(2).getIdempotencyKey()).isEqualTo(KEY.toString());
+  }
+
+  @Test
+  void renewedAuthorizationCanClaimUnsentOriginalWithItsOriginalKey() throws Exception {
+    var transport =
+        new Transport(
+            invoice("requires_confirmation"),
+            intent("requires_confirmation"),
+            invoice("requires_confirmation"),
+            intent("requires_confirmation"),
+            intent("requires_action"));
+    var provider = client(transport);
+    var original = dispatch();
+    var renewed = dispatch();
+    UUID originalRequestId = UUID.randomUUID();
+    when(original.requestId()).thenReturn(originalRequestId);
+    when(renewed.requestId()).thenReturn(originalRequestId);
+    when(original.authorizationVersion()).thenReturn(1L);
+    when(renewed.authorizationVersion()).thenReturn(2L);
+    when(renewed.authorizationRequestId()).thenReturn(UUID.randomUUID());
+    assertThat(renewed.authorizationRequestId()).isNotEqualTo(renewed.requestId());
+    assertThat(renewed.authorizationVersion()).isGreaterThan(original.authorizationVersion());
+
+    // The original owner does not commit a claim, so the first authorization never sends.
+    assertThat(provider.confirm(original, () -> null).status())
+        .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+
+    var renewedClaim = claim();
+    assertThat(provider.confirm(renewed, () -> renewedClaim).status()).isEqualTo("requires_action");
+    verify(renewedClaim).takePermission(renewed);
+    assertThat(transport.methods)
+        .containsExactly(
+            RequestMethod.GET, RequestMethod.GET, RequestMethod.GET, RequestMethod.GET,
+            RequestMethod.POST);
+    assertThat(transport.paths.getLast()).isEqualTo("/v1/payment_intents/pi_exact/confirm");
+    assertThat(transport.options.getLast().getIdempotencyKey())
+        .isEqualTo(original.providerIdempotencyId().toString());
   }
 
   @Test

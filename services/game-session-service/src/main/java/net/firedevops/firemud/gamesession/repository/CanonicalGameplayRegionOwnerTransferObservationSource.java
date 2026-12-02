@@ -34,7 +34,7 @@ interface CanonicalGameplayRegionOwnerTransferObservationSource {
   /** Independent topology read; SQL implementations retain their operation's admitted budget. */
   default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
       UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags) {
-    return tags.assignmentForTransition(transitionId);
+    return tags.readAssignmentForRetainedCapacityExecution(transitionId);
   }
 
   default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
@@ -46,7 +46,8 @@ interface CanonicalGameplayRegionOwnerTransferObservationSource {
       UUID transitionId,
       CanonicalGameplayTenantGameplayTagRepository tags,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return readAssignment(transitionId, tags, budget.absoluteDeadlineMillis());
+    return tags.forCapacityExecution(budget)
+        .readAssignmentForRetainedCapacityExecution(transitionId);
   }
 
   /**

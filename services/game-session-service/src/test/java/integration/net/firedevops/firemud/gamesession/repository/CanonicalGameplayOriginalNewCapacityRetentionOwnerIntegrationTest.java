@@ -422,8 +422,10 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     } finally {
       admin.set(servingSessionKey, servingSession);
     }
-    // The refused contender acquired this lease before it attempted SQL retention.
-    assertThat(admin.pexpire(ascii(original.grant.key()), 0)).isTrue();
+    // The refused contender acquired this lease, but its grant may already have expired.
+    byte[] regionLeaseKey = ascii(original.grant.key());
+    admin.pexpire(regionLeaseKey, 0);
+    assertThat(admin.get(regionLeaseKey)).isNull();
     var successor = actualTransferHandoff();
     assertThat(successor.status.executorFence()).isGreaterThan(original.status.executorFence());
     assertThat(

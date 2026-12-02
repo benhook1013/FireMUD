@@ -220,6 +220,102 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
+  void scopedCommitGuardRechecksDeadlineAfterCallback() throws SQLException {
+    ConnectionProvider provider = mock();
+    Connection raw = mock();
+    when(provider.acquire()).thenReturn(raw);
+    var wall = new AtomicLong(10_000L);
+    Clock clock = mock();
+    when(clock.millis()).thenAnswer(ignored -> wall.get());
+    long deadlineMillis = wall.get() + 2_000L;
+    DSLContext source = source(provider);
+
+    assertThatThrownBy(() ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                clock,
+                deadlineMillis,
+                budget -> {
+                  ConnectionProvider scoped =
+                      budget
+                          .sqlWithCommitGuard(source, () -> wall.set(deadlineMillis))
+                          .configuration()
+                          .connectionProvider();
+                  Connection connection = java.util.Objects.requireNonNull(scoped.acquire());
+                  assertThatThrownBy(connection::commit)
+                      .isInstanceOf(
+                          CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable
+                              .class);
+                  org.assertj.core.api.Assertions.assertThatCode(connection::rollback)
+                      .doesNotThrowAnyException();
+                  scoped.release(connection);
+                  return null;
+                }))
+        .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+
+    verify(raw, never()).commit();
+    verify(raw).rollback();
+    verify(provider).release(raw);
+  }
+
+  @Test
+  void retainedCompanionCleanupReleasesOnlyItsOwnConnections() throws Exception {
+    ConnectionProvider provider = mock();
+    Connection ownerRaw = mock();
+    Connection companionRaw = mock();
+    when(provider.acquire()).thenReturn(ownerRaw, companionRaw);
+    var companionAcquired = new CountDownLatch(1);
+    var finishCompanion = new CountDownLatch(1);
+    var companionExited = new CompletableFuture<Void>();
+    var companionFailure = new AtomicReference<Throwable>();
+    var companionThread = new AtomicReference<Thread>();
+    DSLContext source = source(provider);
+
+    try {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+          CLOCK,
+          Long.MAX_VALUE,
+          budget -> {
+            var scoped = budget.sql(source).configuration().connectionProvider();
+            scoped.acquire();
+            var companionLifetime = new CompletableFuture<Void>();
+            budget.retainUntilCompletion(companionLifetime);
+            Thread worker =
+                Thread.ofVirtual()
+                    .start(() -> {
+                      try {
+                        scoped.acquire();
+                        companionAcquired.countDown();
+                        awaitUninterruptibly(finishCompanion);
+                        budget.releaseRetainedWorkConnections();
+                      } catch (RuntimeException | Error failure) {
+                        companionFailure.set(failure);
+                      } finally {
+                        companionLifetime.complete(null);
+                        companionExited.complete(null);
+                      }
+                    });
+            companionThread.set(worker);
+            try {
+              assertThat(companionAcquired.await(2, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError("Companion acquisition was interrupted", interrupted);
+            }
+            return null;
+          });
+      verify(provider).release(ownerRaw);
+      verify(provider, never()).release(companionRaw);
+    } finally {
+      finishCompanion.countDown();
+      Thread worker = companionThread.get();
+      if (worker != null) worker.join(2000);
+    }
+    assertThat(companionExited.get(2, TimeUnit.SECONDS)).isNull();
+    assertThat(companionFailure.get()).isNull();
+    verify(provider).release(companionRaw);
+  }
+
+  @Test
   void ownedResultDisposesExactlyOnceAfterCallerCancellation() throws Exception {
     var started = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -1157,7 +1253,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     var candidate = mock(CanonicalGameplayOriginalNewCandidate.class);
     UUID transitionId = UUID.randomUUID();
     when(candidate.bindingDecisionId()).thenReturn(transitionId);
-    long started = System.nanoTime();
     var caller = Executors.newVirtualThreadPerTaskExecutor();
     var pending = new AtomicReference<java.util.concurrent.Future<?>>();
     try (AutoCloseable cleanup =
@@ -1174,18 +1269,20 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           awaitResourceAndCancellationWorkerCleanup();
           verifyNoInteractions(connection);
         }) {
+      long started = System.nanoTime();
+      long deadlineMillis = CLOCK.millis() + 1000;
       var read =
           caller.submit(() ->
               inventory.withinTransferRead(
                   CLOCK,
-                  CLOCK.millis() + 1000,
+                  deadlineMillis,
                   scoped -> scoped.readRegionTransferCommittedSource(transitionId, candidate)));
       pending.set(read);
-      assertThatThrownBy(() -> read.get(3, TimeUnit.SECONDS))
+      assertThatThrownBy(() -> read.get(1250, TimeUnit.MILLISECONDS))
           .isInstanceOf(java.util.concurrent.ExecutionException.class)
           .hasCauseInstanceOf(IllegalStateException.class);
       assertThat(entered.await(1, TimeUnit.SECONDS)).isTrue();
-      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(2500);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(1250);
       verifyNoInteractions(connection);
     }
   }
@@ -1259,15 +1356,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           awaitResourceAndCancellationWorkerCleanup();
           verifyNoInteractions(connection);
         }) {
+      long started = System.nanoTime();
+      long deadlineMillis = CLOCK.millis() + 1000;
       var read =
           caller.submit(() ->
               transfer.withStatusRepository(
-                  CLOCK.millis() + 1000,
+                  deadlineMillis,
                   statusRepository -> statusRepository.findTimelinePreparation(regionSource)));
       pending.set(read);
-      assertThatThrownBy(() -> read.get(3, TimeUnit.SECONDS))
+      assertThatThrownBy(() -> read.get(1250, TimeUnit.MILLISECONDS))
           .isInstanceOf(java.util.concurrent.ExecutionException.class)
           .hasCauseInstanceOf(IllegalStateException.class);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(1250);
       assertThat(entered.await(1, TimeUnit.SECONDS)).isTrue();
       verifyNoInteractions(connection);
     }
