@@ -116,6 +116,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   void ownerReadsCommittedOriginalConfirmationWithoutReauthenticationOrProviderWork() {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
+    UUID confirmationId = candidate.requestId();
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(invoice.ownerAccountId());
     when(actors.withCurrentAccount(eq("bearer"), any()))
@@ -128,12 +129,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
         .thenReturn(invoice);
     when(payments.hasCompleted(invoice.subscriptionId())).thenReturn(true);
-    when(payments.confirmationRequestId(invoice.subscriptionId())).thenReturn(candidate.requestId());
+    when(payments.confirmationRequestId(invoice.subscriptionId())).thenReturn(confirmationId);
 
     var result = service.describeOwner("bearer", invoice.subscriptionId());
 
     assertThat(result.state()).isEqualTo("COMMITTED");
-    assertThat(result.confirmationRequestId()).isEqualTo(candidate.requestId());
+    assertThat(result.confirmationRequestId()).isEqualTo(confirmationId);
     verifyNoInteractions(reauthentication, provider, lifecycle);
   }
 
