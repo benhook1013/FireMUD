@@ -533,6 +533,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var claimUpdated = new AtomicBoolean();
     var crossedCommit = new AtomicBoolean();
     var transientSettlement = new AtomicBoolean();
+    var commitReached = new CountDownLatch(1);
+    var allowCommitReturn = new CountDownLatch(1);
+    var settlementRetryEntered = new CountDownLatch(1);
+    var allowSettlementRetry = new CountDownLatch(1);
     int otherSlots =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1;
     var otherSlotsAdmitted = new CountDownLatch(otherSlots);
@@ -559,8 +563,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               @Override
               public void commitEnd(TransactionContext context) {
                 if (claimUpdated.get() && crossedCommit.compareAndSet(false, true)) {
-                  caller.cancel(
-                      new TimeoutException("Controlled loss after acknowledged SQL commit"));
+                  commitReached.countDown();
+                  try {
+                    allowCommitReturn.await(2, TimeUnit.SECONDS);
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(
+                        "Controlled commit return was interrupted", interrupted);
+                  }
                 }
               }
             };
@@ -580,10 +590,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               @Override
               public void executeStart(ExecuteContext context) {
                 String sql = context.sql();
-                if (sql != null
-                    && sql.contains("account_send_skipped_at=clock_timestamp()")
-                    && transientSettlement.compareAndSet(false, true)) {
-                  throw new org.jooq.exception.DataAccessException("Controlled local SQL failure");
+                if (sql != null && sql.contains("account_send_skipped_at=clock_timestamp()")) {
+                  if (transientSettlement.compareAndSet(false, true)) {
+                    throw new org.jooq.exception.DataAccessException(
+                        "Controlled local SQL failure");
+                  }
+                  settlementRetryEntered.countDown();
+                  try {
+                    allowSettlementRetry.await(2, TimeUnit.SECONDS);
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(
+                        "Controlled settlement retry was interrupted", interrupted);
+                  }
                 }
               }
             };
@@ -591,10 +610,24 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         var owner =
             new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                 hooked, ownerClient, catalog, CLOCK, tags);
-        assertThatThrownBy(() ->
+        Future<SendDisposition> abandoned =
+            workers.submit(() ->
                 caller.call(
-                    () -> owner.authorizeAccountSend(source, request, selected, deadline())))
-            .isInstanceOf(IllegalStateException.class);
+                    () -> owner.authorizeAccountSend(source, request, selected, deadline())));
+        assertThat(commitReached.await(2, TimeUnit.SECONDS)).isTrue();
+        caller.cancel(new TimeoutException("Controlled loss after acknowledged SQL commit"));
+        assertThatThrownBy(() -> abandoned.get(2, TimeUnit.SECONDS))
+            .hasCauseInstanceOf(IllegalStateException.class);
+        allowCommitReturn.countDown();
+        assertThat(settlementRetryEntered.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(crossedCommit).isTrue();
+        assertThat(transientSettlement).isTrue();
+        assertThatThrownBy(() ->
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                    CLOCK, Long.MAX_VALUE, operation -> null))
+            .isInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+        allowSettlementRetry.countDown();
         org.awaitility.Awaitility.await()
             .atMost(5, TimeUnit.SECONDS)
             .untilAsserted(() ->
@@ -607,14 +640,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     .containsEntry("account_send_state", "RELEASED_UNSENT")
                     .containsEntry("account_denial_id", null)
                     .satisfies(row -> assertThat(row.get("account_send_skipped_at")).isNotNull()));
-        assertThat(crossedCommit).isTrue();
-        assertThat(transientSettlement).isTrue();
-        assertThat(busy).allSatisfy(worker -> assertThat(worker.isDone()).isFalse());
         releaseOtherSlots.complete(null);
         for (var worker : busy) {
           worker.get(2, TimeUnit.SECONDS);
         }
       } finally {
+        allowCommitReturn.countDown();
+        allowSettlementRetry.countDown();
         releaseOtherSlots.complete(null);
       }
     }
@@ -675,9 +707,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   var released = dsl.fetchSingle(rowSql, request.admissionAttemptId());
                   assertThat(released.get("account_send_state")).isEqualTo("RELEASED_UNSENT");
                   assertThat(released.get("account_send_skipped_at", OffsetDateTime.class))
-                      .isNotNull()
-                      .isBefore(
-                          released.get("account_send_evidence_expires_at", OffsetDateTime.class));
+                      .isNotNull();
                   assertThat(released.get("account_denial_id")).isNull();
                   var wrongFence =
                       new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(

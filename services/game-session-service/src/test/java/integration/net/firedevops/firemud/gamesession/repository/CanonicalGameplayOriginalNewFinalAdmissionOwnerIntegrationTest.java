@@ -802,6 +802,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       fixture.prepareOtherControllerNew("unrelated-before-final-commit");
       assertThat(inventory.commitOriginalNewFinalAdmission(actual).status())
           .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
+      assertCommittedTopologyReadsWithoutWaitingOnTheInventoryClock(source);
       var committedInventory = inventory.readSnapshot();
       var committedIssuerObligation =
           committedInventory.issuerIndexObligations().stream()
@@ -1060,6 +1061,36 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
           .isEqualTo(first);
       assertThat(sqlImage()).isEqualTo(rows);
       assertThat(physicalImage()).isEqualTo(physical);
+    }
+  }
+
+  private void assertCommittedTopologyReadsWithoutWaitingOnTheInventoryClock(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource original)
+      throws java.sql.SQLException {
+    String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
+    try (var blocker =
+        java.sql.DriverManager.getConnection(
+            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      blocker.setSchema(schema);
+      blocker.setAutoCommit(false);
+      try (var statement = blocker.createStatement()) {
+        statement
+            .executeQuery(
+                "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
+                    + " WHERE singleton_id=1 FOR UPDATE")
+            .close();
+        var observed =
+            inventory.withinTransferRead(
+                CLOCK,
+                deadline(),
+                repository ->
+                    repository.readRegionTransferOriginalSource(fixture.transitionId(), original));
+        assertThat(observed.transitionStatus())
+            .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
+        assertThat(observed.finalReceipt()).isPresent();
+      } finally {
+        blocker.rollback();
+      }
     }
   }
 

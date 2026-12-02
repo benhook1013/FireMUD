@@ -1904,6 +1904,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "settle_gs_capacity_evidence_charge()",
               List.of(
                   "FOR SHARE", "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN"),
+              "preserve_gs_region_dispatch_apply()",
+              List.of(
+                  "NEW.fence_apply_issuance_xid := pg_current_xact_id()",
+                  "OLD.fence_apply_issuance_xid IS NULL",
+                  "OLD.fence_apply_issuance_xid = pg_current_xact_id()"),
               "gs_region_has_unsettled_capacity_charge(p_tenant uuid, p_game uuid, p_region uuid)",
               List.of(
                   "c.account_send_state='RELEASED_UNSENT'",

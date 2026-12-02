@@ -822,7 +822,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               String sql = context.sql();
               if (sql == null
                   || !sql.contains("game_session_canonical_binding_inventory_clock")
-                  || !sql.contains("FOR UPDATE")) return;
+                  || sql.contains("FOR UPDATE")) return;
               // This derived observer belongs only to the successor inventory/status context.
               // The independently composed transfer has already retained the positive winner.
               String status =
@@ -836,9 +836,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               if (!"COMMITTED".equals(status) || reads.incrementAndGet() != blockedRead) return;
               try (var statement = lock.createStatement()) {
                 statement.setQueryTimeout(2);
+                // A table lock can stall a non-locking snapshot read.
                 statement.execute(
-                    "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
-                        + " WHERE singleton_id=1 FOR UPDATE");
+                    "LOCK TABLE game_session_canonical_binding_inventory_clock"
+                        + " IN ACCESS EXCLUSIVE MODE");
                 blockedReadDeadline.set(inventoryReadDeadline.get());
                 blocked.set(true);
               } catch (java.sql.SQLException failure) {

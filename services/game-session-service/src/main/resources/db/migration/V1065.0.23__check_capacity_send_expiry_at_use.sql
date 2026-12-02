@@ -2,6 +2,52 @@ ALTER TABLE game_session_capacity_evidence_charge
     ADD COLUMN account_send_skipped_at TIMESTAMP WITH TIME ZONE;
 
 -- [jooq ignore start]
+ALTER TABLE game_session_region_owner_transfer_item
+    ADD COLUMN fence_apply_issuance_xid xid8;
+
+CREATE OR REPLACE FUNCTION preserve_gs_region_dispatch_apply() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE parent game_session_region_owner_transfer%ROWTYPE;
+BEGIN
+    IF TG_OP='INSERT' THEN
+        IF NEW.fence_apply_issued OR NEW.fence_apply_issuance_xid IS NOT NULL THEN
+            RAISE EXCEPTION 'Apply requires acknowledged issuance' USING ERRCODE='23514';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.fence_apply_issued AND NOT NEW.fence_apply_issued THEN
+        RAISE EXCEPTION 'Apply issuance cannot be reset' USING ERRCODE='23514';
+    END IF;
+    IF NEW.fence_apply_issuance_xid IS DISTINCT FROM OLD.fence_apply_issuance_xid THEN
+        RAISE EXCEPTION 'Apply issuance transaction is SQL-owned and immutable' USING ERRCODE='23514';
+    END IF;
+    IF NOT OLD.fence_apply_issued AND NEW.fence_apply_issued THEN
+        IF current_setting('transaction_isolation') <> 'read committed'
+           OR OLD.fence_prepare_seal IS NULL OR OLD.fence_readback IS NOT NULL
+           OR NEW.fence_readback IS NOT NULL
+           OR ROW(NEW.fence_prepare_ids,NEW.fence_prepare_seal,NEW.fence_dispatch_id)
+              IS DISTINCT FROM ROW(OLD.fence_prepare_ids,OLD.fence_prepare_seal,OLD.fence_dispatch_id) THEN
+            RAISE EXCEPTION 'Apply requires exact sealed preparation' USING ERRCODE='23514';
+        END IF;
+        SELECT * INTO STRICT parent FROM game_session_region_owner_transfer
+            WHERE transfer_id=NEW.transfer_id FOR UPDATE;
+        IF parent.state <> 'FROZEN' THEN
+            RAISE EXCEPTION 'Apply requires frozen transfer' USING ERRCODE='23514';
+        END IF;
+        -- Record the top-level transaction so savepoints cannot separate issuance from readback.
+        NEW.fence_apply_issuance_xid := pg_current_xact_id();
+    END IF;
+    IF OLD.fence_readback IS NULL AND NEW.fence_readback IS NOT NULL
+       AND NEW.fence_prepare_ids IS NOT NULL THEN
+        -- Missing witnesses on earlier issued rows cannot qualify a first readback.
+        IF NOT OLD.fence_apply_issued OR OLD.fence_apply_issuance_xid IS NULL
+           OR OLD.fence_apply_issuance_xid = pg_current_xact_id() THEN
+            RAISE EXCEPTION 'Effect retention requires previously committed apply issuance' USING ERRCODE='23514';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
 -- Every execution requires its own exact charge on insert, and retained charges cannot
 -- be deleted. Do not rescan the whole tenant while holding the budget on each precharge.
 CREATE OR REPLACE FUNCTION guard_gs_capacity_evidence_charge() RETURNS TRIGGER LANGUAGE plpgsql AS $$

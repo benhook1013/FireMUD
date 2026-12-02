@@ -116,10 +116,18 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       try {
         source = inventory.readOriginalNewFinalAdmissionSource(originalDecision);
       } catch (CanonicalGameplayBindingInventoryConflictException finalUnavailable) {
-        Refusal denial =
-            reconcileAbortedDenial(
-                originalDecision, capacityRequest,
-                privateRegionInstallation, absoluteDeadlineMillis);
+        Refusal denial;
+        try {
+          denial =
+              reconcileAbortedDenial(
+                  originalDecision, capacityRequest,
+                  privateRegionInstallation, absoluteDeadlineMillis);
+        } catch (RuntimeException reconciliationFailure) {
+          if (reconciliationFailure != finalUnavailable) {
+            reconciliationFailure.addSuppressed(finalUnavailable);
+          }
+          throw reconciliationFailure;
+        }
         if (denial != null) throw CapacityRefusedException.retainedAdmissionDenial(denial);
         throw finalUnavailable;
       }

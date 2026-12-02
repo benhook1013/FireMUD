@@ -259,7 +259,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && dispatch.invoice().currency().equals(intent.getCurrency()));
     if (preConfirmation(intent.getStatus())) {
       require(preConfirmation(read.observation().status()));
-      if (!claimWindowAvailable(dispatch.validUntil()) || !dispatch.takeInitialCommandPermission())
+      if (!claimWindowAvailable(clock.instant(), dispatch.validUntil())
+          || !dispatch.takeInitialCommandPermission())
         return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
       CommandClaim claim = claimCommand.get();
       outsideSql();
@@ -269,6 +270,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
       if (!beforePost.isBefore(dispatch.validUntil())) {
         throw new ExpiredBeforePost(dispatch.requestId(), beforePost);
       }
+      if (!claimWindowAvailable(beforePost, dispatch.validUntil()))
+        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
       intent =
           stripe
               .paymentIntents()
@@ -448,9 +451,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
     return Math.toIntExact(value.toMillis());
   }
 
-  private boolean claimWindowAvailable(Instant validUntil) {
+  private boolean claimWindowAvailable(Instant now, Instant validUntil) {
     try {
-      return clock.instant().plus(claimSafetyMargin).isBefore(validUntil);
+      return now.plus(claimSafetyMargin).isBefore(validUntil);
     } catch (DateTimeException | ArithmeticException expired) {
       return false;
     }
