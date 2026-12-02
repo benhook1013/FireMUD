@@ -486,7 +486,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   Deadline operationDeadline() {
     check();
-    return deadline;
+    // Snapshot the wall-clock bound too, so an exported RPC deadline never outlives the budget.
+    // Anchor before sampling, so a pause after the sample cannot extend the exported cap.
+    Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+    return deadline.minimum(sampledAt.offset(remainingNanos(), TimeUnit.NANOSECONDS));
   }
 
   long absoluteDeadlineMillis() {
@@ -500,6 +503,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   /** Releases the resource permit only after the registered Redis disposal succeeds. */
   void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt) {
+    retainUntilAsyncClose(closeAttempt, true);
+  }
+
+  /**
+   * Registers permit custody for a disposal. A disposal registered before its close starts (the
+   * connection is still in use) passes {@code closeStarted = false} and calls {@link
+   * #watchAsyncClose} when the close actually starts, so an in-use connection is never reported as
+   * a failed close.
+   */
+  void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt, boolean closeStarted) {
     Objects.requireNonNull(closeAttempt);
     synchronized (lifecycle) {
       outstandingAsyncCloses++;
@@ -518,6 +531,24 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         releaseIfFinished();
       }
     });
+    if (closeStarted) watchAsyncClose(closeAttempt);
+  }
+
+  /** Reports a started close still pending at the effective cutoff, even with no waiter. */
+  void watchAsyncClose(CompletableFuture<Void> closeAttempt) {
+    // Report a close still pending at the effective operation cutoff (monotonic or wall-clock,
+    // whichever ends first) even when no caller awaits it.
+    long effectiveRemainingNanos;
+    try {
+      effectiveRemainingNanos = remainingNanos();
+    } catch (RuntimeException expired) {
+      effectiveRemainingNanos = 0L;
+    }
+    CompletableFuture.runAsync(
+        () -> {
+          if (!closeAttempt.isDone()) recordRedisCloseRetained("timeout");
+        },
+        CompletableFuture.delayedExecutor(effectiveRemainingNanos, TimeUnit.NANOSECONDS));
   }
 
   private void recordRedisCloseRetained(String category) {
@@ -773,6 +804,20 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       }
       pool.evictConnection(pooled);
     };
+  }
+
+  static void requireRetireableSql(DSLContext sql) {
+    if (!(sql.configuration().connectionProvider()
+        instanceof DataSourceConnectionProvider provider)) {
+      throw new IllegalArgumentException(
+          "region lease SQL requires a retireable Hikari data source");
+    }
+    try {
+      requireHikariDataSource(provider.dataSource());
+    } catch (SQLException unsupported) {
+      throw new IllegalArgumentException(
+          "region lease SQL requires a retireable Hikari data source", unsupported);
+    }
   }
 
   private static HikariDataSource requireHikariDataSource(DataSource source) throws SQLException {

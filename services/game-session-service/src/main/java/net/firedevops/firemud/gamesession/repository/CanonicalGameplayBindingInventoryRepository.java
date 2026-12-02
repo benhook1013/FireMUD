@@ -290,6 +290,37 @@ public final class CanonicalGameplayBindingInventoryRepository {
     });
   }
 
+  void lockInitialTimelineBindingScope(
+      DSLContext transaction, CanonicalGameplayBindingProvisionalCasEvidence expected) {
+    lockInventoryRevision(transaction);
+    String runtimeStatus =
+        lockLeaseBoundRuntimeBeforeTransition(
+            transaction,
+            expected.transition().transitionId(),
+            expected.candidate().bindingRef().bytes(),
+            null);
+    // A stopped runtime, or a binding with no locked launch row, cannot gain a timeline claim.
+    if (runtimeStatus == null
+        && findTransition(transaction, expected.transition().transitionId()) == null) {
+      throw conflict("Durable binding transition does not exist");
+    }
+    if (!"RUNNING".equals(runtimeStatus)) {
+      throw conflict("Initial timeline claim requires the exact running runtime");
+    }
+  }
+
+  void requireCurrentInitialTimelineBinding(
+      DSLContext transaction, CanonicalGameplayBindingProvisionalCasEvidence expected) {
+    var current =
+        loadProvisionalCasEvidence(transaction, expected.transition().transitionId(), true);
+    if (current.transition().status()
+            != CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL
+        || current.expectedPrior() != null) {
+      throw conflict("Initial timeline claim requires the exact provisional first binding");
+    }
+    requireSameProvisionalSource(expected, current);
+  }
+
   /** Irreversibly selects one still-PREPARED dispatch claim without inferring any Redis outcome. */
   public CanonicalGameplayOriginalNewAbandonmentSource selectOriginalNewAbandonment(
       UUID transitionId) {

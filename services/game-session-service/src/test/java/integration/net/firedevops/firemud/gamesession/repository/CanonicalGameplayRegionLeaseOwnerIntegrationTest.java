@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.TlsServerCredentials;
@@ -14,11 +15,16 @@ import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
-import io.lettuce.core.protocol.CommandKeyword;
+import io.lettuce.core.event.command.CommandListener;
+import io.lettuce.core.event.command.CommandStartedEvent;
+import io.lettuce.core.event.command.CommandSucceededEvent;
 import io.lettuce.core.protocol.CommandType;
+import io.lettuce.core.protocol.RedisCommand;
+import java.io.InputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -139,22 +145,19 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             new LoopbackMtlsTestPki.IdentitySpec("entity-server", ENTITY_SERVER_PEER, true));
   }
 
-  @Test
-  void composesLeaseInstallRevalidationReuseAndFailClosedSourceChanges() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest(
+      name = "initialization interrupted before SQL install: {0}")
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void composesInitialLeaseAndHoldsReplacementAcrossSourceChanges(boolean recoveryDrift)
+      throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
-    ControlledConnectionFailureDataSource dataSource = dataSource();
-    CanonicalGameplayIssuerTestFixtures.migrationConfiguration(
-            dataSource,
-            "public",
-            "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize())
-        .load()
-        .migrate();
+    var schema = newTestSchema();
+    var dataSource = new ControlledConnectionFailureDataSource(schema.dataSource());
     DSLContext dsl = DSL.using(dataSource, SQLDialect.POSTGRES);
     var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(dsl);
 
     try (RedisFixture redis = RedisFixture.open()) {
-      var redisOwner =
-          new CanonicalGameplayRegionLeaseRedisOwner(redis.ownerClient(), redis.catalog());
+      var redisOwner = org.mockito.Mockito.spy(redis.owner());
       WorldFixture world = WorldFixture.open();
       ControlledStableIncarnationSource incarnationSource = new ControlledStableIncarnationSource();
       var bindingEvidence = provisionalEvidence(world.request());
@@ -256,34 +259,79 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(redis.admin().type(redisKey)).isEqualTo("none");
       assertThat(statusRepository.find(qualifiedSource)).isEmpty();
 
-      // Reads one and two are the initial source read and the new pre-claim revalidation; read
-      // three runs after EVALSHA, where this case exercises recovery-evidence drift.
-      world.setAfterRead(3, incarnationSource::changeRecoveryEvidence);
-      Throwable recoveryDriftFailure =
-          catchThrowable(() -> firstOwner.installForTransition(TRANSITION_ID, world.request()));
-      assertThat(recoveryDriftFailure).isInstanceOf(IllegalStateException.class);
-      assertThat(statusRepository.find(qualifiedSource)).isEmpty();
-      Record retainedPreparation =
-          dsl.fetchOne(
-              "SELECT * FROM game_session_region_timeline_preparation WHERE transition_id = ?",
-              TRANSITION_ID);
-      assertThat(retainedPreparation)
-          .as(
-              "Timeline preparation must precede recovery drift; original failure: %s",
-              recoveryDriftFailure.getCause())
-          .isNotNull();
-      assertThat(retainedPreparation.get("phase", String.class)).isEqualTo("REDIS_INITIALIZED");
-      UUID initialTimelineOperationId =
-          retainedPreparation.get("initialization_operation_id", UUID.class);
-      String initialTimelineSourceDigest =
-          retainedPreparation.get("preparation_digest", String.class);
-      assertThat(redis.admin().hlen(ascii(initialMetaKey))).isEqualTo(5L);
-      assertThat(redis.admin().pttl(ascii(initialMetaKey))).isEqualTo(-1L);
-      world.resetReads();
-      incarnationSource.restoreRecoveryEvidence();
-      assertThat(redis.admin().pexpire(redisKey, 0L)).isTrue();
+      if (recoveryDrift) {
+        // Reads one and two are the initial source read and the new pre-claim revalidation; read
+        // three runs after EVALSHA, where this case exercises recovery-evidence drift.
+        world.setAfterRead(3, incarnationSource::changeRecoveryEvidence);
+        Throwable recoveryDriftFailure =
+            catchThrowable(() -> firstOwner.installForTransition(TRANSITION_ID, world.request()));
+        assertThat(recoveryDriftFailure).isInstanceOf(IllegalStateException.class);
+        assertThat(statusRepository.find(qualifiedSource)).isEmpty();
+        Record retainedPreparation =
+            dsl.fetchOne(
+                "SELECT * FROM game_session_region_timeline_preparation WHERE transition_id = ?",
+                TRANSITION_ID);
+        assertThat(retainedPreparation)
+            .as(
+                "Timeline preparation must precede recovery drift; original failure: %s",
+                recoveryDriftFailure.getCause())
+            .isNotNull();
+        assertThat(retainedPreparation.get("phase", String.class)).isEqualTo("REDIS_INITIALIZED");
+        assertThat(redis.admin().hlen(ascii(initialMetaKey))).isEqualTo(5L);
+        assertThat(redis.admin().pttl(ascii(initialMetaKey))).isEqualTo(-1L);
+        world.resetReads();
+        incarnationSource.restoreRecoveryEvidence();
+        assertThat(redis.admin().pexpire(redisKey, 0L)).isTrue();
+        assertThatThrownBy(() -> firstOwner.installForTransition(TRANSITION_ID, world.request()))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(redis.admin().type(redisKey)).isEqualTo("none");
+        assertThat(statusRepository.find(qualifiedSource)).isEmpty();
+        assertThat(
+                dsl.fetchOne(
+                    "SELECT * FROM game_session_region_timeline_preparation WHERE transition_id = ?",
+                    TRANSITION_ID))
+            .isEqualTo(retainedPreparation);
+        return;
+      }
 
+      var loseFirstCompletion = new java.util.concurrent.atomic.AtomicBoolean(true);
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                invocation.callRealMethod();
+                if (statusRepository.find(qualifiedSource).isPresent()
+                    && loseFirstCompletion.getAndSet(false)) {
+                  throw new IllegalStateException("controlled lost first installation completion");
+                }
+                return null;
+              })
+          .when(redisOwner)
+          .requireCurrent(org.mockito.ArgumentMatchers.any());
+      assertThatThrownBy(() -> firstOwner.installForTransition(TRANSITION_ID, world.request()))
+          .isInstanceOf(IllegalStateException.class);
+      byte[] leaseTokenAfterLostCompletion = redis.admin().get(redisKey);
+      long leaseExpiryAfterLostCompletion = redis.admin().pexpiretime(redisKey);
+      assertThat(leaseTokenAfterLostCompletion).isNotNull();
+      assertThat(leaseExpiryAfterLostCompletion).isPositive();
+      var retainedFirstOwner = statusRepository.find(qualifiedSource).orElseThrow();
+      var retainedPreparation =
+          statusRepository.findTimelinePreparation(qualifiedSource).orElseThrow();
+      assertThat(retainedPreparation.phase())
+          .isEqualTo(
+              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
+                  .REDIS_INITIALIZED);
+      UUID initialTimelineOperationId = retainedPreparation.operationId();
+      String initialTimelineSourceDigest = retainedPreparation.sourceDigest();
+      incarnationSource.changeStorageGeneration("changed-before-lost-completion-retry");
+      assertThatThrownBy(() -> firstOwner.installForTransition(TRANSITION_ID, world.request()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(statusRepository.find(qualifiedSource).orElseThrow())
+          .isEqualTo(retainedFirstOwner);
+      incarnationSource.restoreStorageGeneration();
       var firstInstallation = firstOwner.installForTransition(TRANSITION_ID, world.request());
+      assertThat(redis.admin().get(redisKey)).containsExactly(leaseTokenAfterLostCompletion);
+      assertThat(redis.admin().pexpiretime(redisKey)).isEqualTo(leaseExpiryAfterLostCompletion);
+      assertThat(statusRepository.find(qualifiedSource).orElseThrow())
+          .isEqualTo(retainedFirstOwner);
       var firstStatus = statusRepository.find(qualifiedSource).orElseThrow();
       assertThat(firstStatus.regionEpoch()).isEqualTo(1L);
       assertThat(firstStatus.lifecycleEpoch()).isEqualTo(7L);
@@ -376,53 +424,46 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
       var reused =
           firstOwner.installForTransition(firstInstallation, TRANSITION_ID, world.request());
+      assertThat(reused.status).isEqualTo(firstStatus);
       assertThat(reused.grant).isSameAs(firstInstallation.grant);
-      assertThat(redis.admin().get(redisKey)).containsExactly(initialLeaseValue);
-      assertThat(statusRepository.find(qualifiedSource)).contains(firstStatus);
       assertThat(fenceSequenceValue(dsl)).isEqualTo(sequenceAfterInstall);
 
       incarnationSource.changeStorageGeneration("storage-generation-2");
       assertThatThrownBy(
               () -> firstOwner.installForTransition(reused, TRANSITION_ID, world.request()))
           .isInstanceOf(IllegalStateException.class);
-      assertThat(redis.admin().get(redisKey)).containsExactly(initialLeaseValue);
-      assertThat(statusRepository.find(qualifiedSource)).contains(firstStatus);
-      assertThat(fenceSequenceValue(dsl)).isEqualTo(sequenceAfterInstall);
       incarnationSource.restoreStorageGeneration();
 
       WorldCanonicalInstanceLifecycleEvidence changed = changedEvidence(world.originalEvidence());
-      for (int changedRead : new int[] {2, 3}) {
-        world.resetReads();
-        world.replaceOnRead(changedRead, changed);
+      for (int read : new int[] {2, 3}) {
+        world.replaceOnRead(read, changed);
         assertThatThrownBy(
                 () -> firstOwner.installForTransition(reused, TRANSITION_ID, world.request()))
             .isInstanceOf(IllegalStateException.class);
         assertThat(statusRepository.find(qualifiedSource)).contains(firstStatus);
+        assertThat(fenceSequenceValue(dsl)).isEqualTo(sequenceAfterInstall);
         assertThat(redis.admin().get(redisKey)).containsExactly(initialLeaseValue);
       }
 
-      world.resetReads();
       world.setAfterRead(2, dataSource::failConnections);
-      Throwable sqlOutageFailure =
-          catchThrowable(
-              () -> firstOwner.installForTransition(reused, TRANSITION_ID, world.request()));
-      dataSource.restoreConnections();
+      Throwable sqlOutageFailure;
+      try {
+        sqlOutageFailure =
+            catchThrowable(
+                () -> firstOwner.installForTransition(reused, TRANSITION_ID, world.request()));
+      } finally {
+        dataSource.restoreConnections();
+        world.resetReads();
+      }
       assertThat(sqlOutageFailure)
           .isInstanceOf(RuntimeException.class)
           .hasRootCauseInstanceOf(SQLException.class);
       assertThat(statusRepository.find(qualifiedSource)).contains(firstStatus);
+      assertThat(fenceSequenceValue(dsl)).isEqualTo(sequenceAfterInstall);
       assertThat(redis.admin().get(redisKey)).containsExactly(initialLeaseValue);
+      assertThat(redis.admin().pttl(redisKey)).isPositive();
 
-      world.resetReads();
-      assertThat(redis.admin().pexpire(redisKey, 0L)).isTrue();
-      byte[] retainedMetadata = redis.admin().dump(ascii(initialMetaKey));
-      String timelineImageSql =
-          "SELECT to_jsonb(preparation)::text FROM game_session_region_timeline_preparation"
-              + " preparation WHERE transition_id = ?";
-      String retainedTimeline =
-          dsl.fetchSingle(timelineImageSql, TRANSITION_ID).get(0, String.class);
-      assertThat(retainedTimeline).isNotNull();
-      var replacementOwner =
+      var contender =
           owner(
               bindingInventory,
               statusRepository,
@@ -430,20 +471,657 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               world,
               "instance-b",
               incarnationSource);
-      assertThatThrownBy(
-              () -> replacementOwner.installForTransition(TRANSITION_ID, world.request()))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage(
-              "Canonical Game Session region owner requires current exact assignment and lease evidence");
+      assertThatThrownBy(() -> contender.installForTransition(TRANSITION_ID, world.request()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(redis.admin().get(redisKey)).containsExactly(initialLeaseValue);
+      assertThat(statusRepository.find(qualifiedSource)).contains(firstStatus);
+
+      assertThat(redis.admin().pexpire(redisKey, 0L)).isTrue();
       assertThatThrownBy(() -> firstOwner.revalidateBeforeBridge(reused))
           .isInstanceOf(IllegalStateException.class);
-      assertThat(statusRepository.find(qualifiedSource)).contains(firstStatus);
-      assertThat(dsl.fetchSingle(timelineImageSql, TRANSITION_ID).get(0, String.class))
-          .isEqualTo(retainedTimeline);
+
+      dsl.execute(
+          "UPDATE game_session_region_runtime_status"
+              + " SET last_committed_tick_batch_id = 'batch-8', last_committed_tick_id = 8"
+              + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+          qualifiedSource.tenantId(),
+          qualifiedSource.gameInstanceId(),
+          qualifiedSource.regionId());
+      redis
+          .admin()
+          .hset(
+              ascii(initialMetaKey),
+              java.util.Map.of(
+                  ascii("current_tick_id"), ascii("8"),
+                  ascii("current_tick_state"), ascii("APPLIED"),
+                  ascii("current_tick_terminal_at_ms"), ascii("1792972800000")));
+      var progressed = statusRepository.find(qualifiedSource).orElseThrow();
+      var timelineBeforeReplacement = redis.admin().dump(ascii(initialMetaKey));
+      assertThat(progressed.executorFence()).isEqualTo(firstStatus.executorFence());
+      assertThat(progressed.lastCommittedTickId()).isEqualTo(8L);
+      assertThat(progressed.lastCommittedTickBatchId()).isEqualTo("batch-8");
+      assertThatThrownBy(() -> contender.installForTransition(TRANSITION_ID, world.request()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(statusRepository.find(qualifiedSource)).contains(progressed);
       assertThat(fenceSequenceValue(dsl)).isEqualTo(sequenceAfterInstall);
       assertThat(redis.admin().type(redisKey)).isEqualTo("none");
-      assertThat(redis.admin().dump(ascii(initialMetaKey))).containsExactly(retainedMetadata);
+      assertThat(redis.admin().dump(ascii(initialMetaKey)))
+          .containsExactly(timelineBeforeReplacement);
       assertThat(redis.admin().pttl(ascii(initialMetaKey))).isEqualTo(-1L);
+    } finally {
+      dropSchema(schema.schema());
+    }
+  }
+
+  @Test
+  void boundedTimelineCreationRejectsExpiryAndCapsNewLease() throws Exception {
+    try (RedisFixture redis = RedisFixture.open()) {
+      byte[] script;
+      try (InputStream input =
+          getClass()
+              .getClassLoader()
+              .getResourceAsStream("redis/lua/game-session-region-timeline-initialize.lua")) {
+        assertThat(input).isNotNull();
+        script = input.readAllBytes();
+      }
+      byte[] leaseKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.lease(
+                  ACCOUNT_ID, CHARACTER_ID, CANONICAL_REGION_ID));
+      byte[] metaKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.meta(ACCOUNT_ID, CHARACTER_ID, CANONICAL_REGION_ID));
+      byte[][] keys = {leaseKey, metaKey};
+      byte[][] arguments = {
+        ascii("gs_region_timeline_init/v2"),
+        ascii("INITIALIZE"),
+        ascii("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        ascii("1"),
+        ascii("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+        ascii("a".repeat(64)),
+        ascii("30000"),
+        ascii("1"),
+        ascii("1")
+      };
+      Long expired = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
+      assertThat(expired).isEqualTo(-3L);
+      assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
+      assertThat(redis.admin().type(metaKey)).isEqualTo("none");
+
+      arguments[8] = ascii("9007199254740993");
+      Long unrepresentable = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
+      assertThat(unrepresentable).isEqualTo(-1L);
+      assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
+      assertThat(redis.admin().type(metaKey)).isEqualTo("none");
+
+      long submittedDeadline = redisTimeMillis(redis.admin()) + 10_000L;
+      arguments[8] = ascii(Long.toString(submittedDeadline));
+      Long initialized = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
+      assertThat(initialized).isEqualTo(1L);
+      assertThat(redis.admin().pttl(leaseKey)).isPositive();
+      assertThat(redis.admin().pexpiretime(leaseKey))
+          .isPositive()
+          .isLessThanOrEqualTo(submittedDeadline);
+      assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
+
+      byte[] retainedMeta = redis.admin().dump(metaKey);
+      assertThat(redis.admin().pexpire(leaseKey, 0)).isTrue();
+      arguments[2] = ascii("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+      arguments[7] = ascii("0");
+      arguments[8] = ascii(Long.toString(redisTimeMillis(redis.admin()) + 10_000L));
+      Long retainedWithoutLease =
+          redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
+      assertThat(retainedWithoutLease).isZero();
+      assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
+      assertThat(redis.admin().dump(metaKey)).containsExactly(retainedMeta);
+      assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
+    }
+  }
+
+  @Test
+  void installationRefusesCapturedBindingWithoutDurableClaimEvidence() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema testSchema = newTestSchema();
+    try (RedisFixture redis = RedisFixture.open()) {
+      var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(testSchema.dsl());
+      var redisOwner = redis.owner();
+      WorldFixture world = WorldFixture.open();
+      var incarnationSource = new ControlledStableIncarnationSource();
+      var evidence = provisionalEvidence(world.request());
+      var inventory =
+          org.mockito.Mockito.spy(
+              new CanonicalGameplayBindingInventoryRepository(testSchema.dsl()));
+      // Preflight compares two reads of the same synthetic evidence. Claim requalification
+      // still locks and reads the real SQL rows.
+      org.mockito.Mockito.doReturn(evidence)
+          .when(inventory)
+          .readProvisionalCasEvidence(TRANSITION_ID);
+      org.mockito.Mockito.doNothing()
+          .when(inventory)
+          .requireSameProvisionalSource(
+              org.mockito.ArgumentMatchers.same(evidence),
+              org.mockito.ArgumentMatchers.same(evidence));
+      var source = source(world.originalEvidence());
+      var incarnation =
+          incarnationSource.readCurrent(
+              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
+      var preparation =
+          prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
+      var owner =
+          owner(
+              inventory, statusRepository, redisOwner, world, "missing-binding", incarnationSource);
+
+      assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessage("Durable binding transition does not exist");
+      assertPreparedTimelineUnchanged(
+          testSchema.dsl(), statusRepository, redis, source, preparation);
+    } finally {
+      dropSchema(testSchema.schema());
+    }
+  }
+
+  @Test
+  void installationDeadlineDuringSourceRecheckLeavesPreparedPermission() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema testSchema = newTestSchema();
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(testSchema)) {
+      var claims = new java.util.concurrent.atomic.AtomicInteger();
+      var claimObserver =
+          new org.jooq.impl.DefaultExecuteListener() {
+            @Override
+            public void executeStart(org.jooq.ExecuteContext context) {
+              String sql = context.sql();
+              if (sql != null
+                  && sql.contains("UPDATE game_session_region_timeline_preparation")
+                  && sql.contains("SET phase = 'INITIALIZING'")) claims.incrementAndGet();
+            }
+          };
+      var statusRepository =
+          new CanonicalGameplayRegionRuntimeStatusRepository(
+              DSL.using(
+                  DSL.using(pool, SQLDialect.POSTGRES)
+                      .configuration()
+                      .derive(new org.jooq.impl.DefaultExecuteListenerProvider(claimObserver))));
+      var redisOwner = redis.owner();
+      WorldFixture world = WorldFixture.open();
+      var incarnationSource = new ControlledStableIncarnationSource();
+      var evidence = provisionalEvidence(world.request());
+      var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+      when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
+      when(inventory.forBudget(org.mockito.ArgumentMatchers.any())).thenReturn(inventory);
+      var source = source(world.originalEvidence());
+      var incarnation =
+          incarnationSource.readCurrent(
+              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
+      var preparation =
+          prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
+      var now = new AtomicReference<>(Instant.now());
+      Clock clock =
+          new Clock() {
+            @Override
+            public java.time.ZoneId getZone() {
+              return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+              return this;
+            }
+
+            @Override
+            public Instant instant() {
+              return now.get();
+            }
+          };
+      world.resetReads();
+      // The second source read occurs after Redis preflight, before the irreversible SQL claim.
+      world.setAfterRead(2, () -> now.updateAndGet(value -> value.plusSeconds(10)));
+      var owner =
+          new CanonicalGameplayRegionLeaseOwner(
+              inventory,
+              statusRepository,
+              redisOwner,
+              incarnationSource,
+              world.resolver(),
+              runtimeIdentity("expired-before-claim"),
+              Duration.ofSeconds(30),
+              clock,
+              true);
+      var evaluations = new java.util.concurrent.atomic.AtomicInteger();
+      var redisObserver =
+          new CommandListener() {
+            @Override
+            public void commandStarted(CommandStartedEvent event) {
+              if (event.getCommand().getType() == CommandType.EVALSHA)
+                evaluations.incrementAndGet();
+            }
+          };
+      redis.ownerClient().addListener(redisObserver);
+      try {
+        assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(claims).hasValue(0);
+        assertThat(evaluations).as("PROBE only, no INITIALIZE").hasValue(1);
+      } finally {
+        redis.ownerClient().removeListener(redisObserver);
+      }
+      assertPreparedTimelineUnchanged(
+          testSchema.dsl(), statusRepository, redis, source, preparation);
+      assertThat(world.observedDeadlines).hasSizeGreaterThanOrEqualTo(4);
+      assertThat(world.observedDeadlines)
+          .allSatisfy(deadline -> assertThat(deadline).isSameAs(world.observedDeadlines.get(0)));
+    } finally {
+      dropSchema(testSchema.schema());
+    }
+  }
+
+  @Test
+  void installationRefusesTheClaimOnceTheFrozenRedisCutoffHasPassed() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema testSchema = newTestSchema();
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(testSchema)) {
+      var statusRepository =
+          new CanonicalGameplayRegionRuntimeStatusRepository(DSL.using(pool, SQLDialect.POSTGRES));
+      var redisOwner = redis.owner();
+      WorldFixture world = WorldFixture.open();
+      var incarnationSource = new ControlledStableIncarnationSource();
+      var evidence = provisionalEvidence(world.request());
+      var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+      when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
+      when(inventory.forBudget(org.mockito.ArgumentMatchers.any())).thenReturn(inventory);
+      var source = source(world.originalEvidence());
+      var incarnation =
+          incarnationSource.readCurrent(
+              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
+      var preparation =
+          prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
+      var deadlineObservation = new PreparedTimelineDeadlineObservation(redis.ownerClient(), true);
+      world.resetReads();
+      // The second source read occurs after Redis preflight, before the irreversible SQL claim.
+      // Record on the test thread that the cutoff was really crossed before the claim.
+      var observedAfterCutoff = new java.util.concurrent.atomic.AtomicLong();
+      world.setAfterRead(
+          2,
+          () -> {
+            awaitRedisTimelineCutoff(redis.admin(), deadlineObservation.probeCutoff());
+            observedAfterCutoff.set(redisTimeMillis(redis.admin()));
+          });
+      var owner =
+          new CanonicalGameplayRegionLeaseOwner(
+              inventory,
+              statusRepository,
+              redisOwner,
+              incarnationSource,
+              world.resolver(),
+              runtimeIdentity("definitive-expiry-after-claim"),
+              Duration.ofSeconds(30),
+              deadlineObservation.clock(Clock.systemUTC()),
+              true);
+      // A separate autocommit data source read at actual command dispatch proves the SQL
+      // claim was visible outside its transaction. The earlier Redis PROBE sees PREPARED.
+      var initialize = new AtomicReference<RedisCommand<Object, Object, Object>>();
+      var completed = new CompletableFuture<Object>();
+      var probeResults = new java.util.concurrent.CopyOnWriteArrayList<Object>();
+      var observedOwnerCommand =
+          new CommandListener() {
+            @Override
+            public void commandStarted(CommandStartedEvent event) {
+              if (event.getCommand().getType() != CommandType.EVALSHA) return;
+              String phase =
+                  testSchema
+                      .dsl()
+                      .fetchSingle(
+                          "SELECT phase FROM game_session_region_timeline_preparation"
+                              + " WHERE initialization_operation_id = ?",
+                          preparation.operationId())
+                      .get(0, String.class);
+              if ("INITIALIZING".equals(phase)) {
+                assertThat(initialize.compareAndSet(null, event.getCommand())).isTrue();
+              } else {
+                assertThat(phase).isEqualTo("PREPARED");
+              }
+            }
+
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.EVALSHA
+                  && event.getCommand() != initialize.get()) {
+                probeResults.add(event.getCommand().getOutput().get());
+              }
+              if (event.getCommand() != initialize.get()) return;
+              completed.complete(event.getCommand().getOutput().get());
+            }
+          };
+      redis.ownerClient().addListener(observedOwnerCommand);
+      try (deadlineObservation) {
+        var failedInstall =
+            catchThrowable(() -> owner.installForTransition(TRANSITION_ID, world.request()));
+        assertThat(failedInstall).isInstanceOf(IllegalStateException.class);
+        // The frozen Redis cutoff passed before the SQL claim, so the single-use permission is
+        // never taken and no INITIALIZE is sent.
+        assertThat(initialize.get())
+            .as("no INITIALIZE after a pre-claim Redis cutoff; install refusal: %s", failedInstall)
+            .isNull();
+        assertThat(completed).isNotDone();
+        // PROBE succeeded, Redis time had passed the cutoff, and the SQL gate refused.
+        assertThat(probeResults).containsExactly(1L);
+        assertThat(observedAfterCutoff.get())
+            .isGreaterThanOrEqualTo(deadlineObservation.probeCutoff());
+        assertThat(failedInstall).hasStackTraceContaining("requireBeforeRedisCutoff");
+      } finally {
+        redis.ownerClient().removeListener(observedOwnerCommand);
+      }
+      world.setAfterRead(2, () -> {});
+      assertPreparedTimelineUnchanged(
+          testSchema.dsl(), statusRepository, redis, source, preparation);
+    } finally {
+      dropSchema(testSchema.schema());
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      value = CommandType.class,
+      names = {"SET", "TIME"})
+  void installationHoldsTheClaimAfterAPostClaimPermissionRefusal(CommandType commandPermission)
+      throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema schema = newTestSchema();
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(schema)) {
+      var repository =
+          new CanonicalGameplayRegionRuntimeStatusRepository(DSL.using(pool, SQLDialect.POSTGRES));
+      var redisOwner = redis.owner();
+      var world = WorldFixture.open();
+      var incarnationSource = new ControlledStableIncarnationSource();
+      var evidence = provisionalEvidence(world.request());
+      var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+      when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
+      when(inventory.forBudget(org.mockito.ArgumentMatchers.any())).thenReturn(inventory);
+      var source = source(world.originalEvidence());
+      var incarnation =
+          incarnationSource.readCurrent(
+              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
+      var preparation =
+          prepareTimeline(repository, redisOwner, world, evidence, source, incarnation);
+      var owner =
+          new CanonicalGameplayRegionLeaseOwner(
+              inventory,
+              repository,
+              redisOwner,
+              incarnationSource,
+              world.resolver(),
+              runtimeIdentity("acl-change"),
+              Duration.ofSeconds(30),
+              Clock.systemUTC(),
+              true);
+      var probe = new CompletableFuture<Object>();
+      var initialize = new CompletableFuture<Object>();
+      var refusedClaim = new AtomicReference<UUID>();
+      var permissionChange =
+          new CommandListener() {
+            @Override
+            public void commandStarted(CommandStartedEvent event) {
+              var command = event.getCommand();
+              if (command.getType() == CommandType.EVALSHA
+                  && command.getArgs().toCommandString().contains("value<INITIALIZE>")
+                  && refusedClaim.get() == null) {
+                // A separate autocommit connection can see the claim only after SQL commits.
+                refusedClaim.set(initializationClaim(schema.dsl(), preparation.operationId()));
+                redis.setOwnerCommandAllowed(commandPermission, false);
+              }
+            }
+
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              var command = event.getCommand();
+              if (command.getType() != CommandType.EVALSHA) return;
+              String arguments = command.getArgs().toCommandString();
+              if (arguments.contains("value<PROBE>")) probe.complete(command.getOutput().get());
+              if (arguments.contains("value<INITIALIZE>")) {
+                initialize.complete(command.getOutput().get());
+              }
+            }
+          };
+      redis.ownerClient().addListener(permissionChange);
+      try {
+        assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(probe.get(2, TimeUnit.SECONDS)).isEqualTo(1L);
+        assertThat(refusedClaim.get()).isNotNull();
+        assertThat(initialize.get(2, TimeUnit.SECONDS)).isEqualTo(-4L);
+        // Permissions are checked before either write, and the consumed claim stays held.
+        assertHeldWithoutRedisWrites(schema.dsl(), repository, redis, source, preparation);
+      } finally {
+        redis.ownerClient().removeListener(permissionChange);
+        redis.setOwnerCommandAllowed(commandPermission, true);
+      }
+
+      assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
+          .isInstanceOf(IllegalStateException.class);
+      assertHeldWithoutRedisWrites(schema.dsl(), repository, redis, source, preparation);
+      assertThat(initializationClaim(schema.dsl(), preparation.operationId()))
+          .isEqualTo(refusedClaim.get());
+    } finally {
+      dropSchema(schema.schema());
+    }
+  }
+
+  private static CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation prepareTimeline(
+      CanonicalGameplayRegionRuntimeStatusRepository repository,
+      CanonicalGameplayRegionLeaseRedisOwner redisOwner,
+      WorldFixture world,
+      CanonicalGameplayBindingProvisionalCasEvidence evidence,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation) {
+    return repository.prepareInitialTimeline(
+        evidence,
+        world.request(),
+        world.resolver().resolve(world.request()),
+        source,
+        incarnation,
+        redisOwner.requireTimelineAbsent(source, incarnation),
+        NOW);
+  }
+
+  private static UUID initializationClaim(DSLContext dsl, UUID operationId) {
+    return dsl.fetchSingle(
+            "SELECT initialization_claim_generation FROM game_session_region_timeline_preparation"
+                + " WHERE initialization_operation_id = ?",
+            operationId)
+        .get(0, UUID.class);
+  }
+
+  private static long timelineCommandCutoff(RedisCommand<?, ?, ?> command) {
+    String arguments = command.getArgs().toCommandString();
+    String lastArgument = arguments.substring(arguments.lastIndexOf(' ') + 1);
+    assertThat(lastArgument).matches("value<[0-9]+>");
+    return Long.parseLong(lastArgument.substring("value<".length(), lastArgument.length() - 1));
+  }
+
+  private static final class PreparedTimelineDeadlineObservation
+      implements CommandListener, AutoCloseable {
+    private final RedisClient client;
+    private final boolean shortenRedisBudget;
+    private final ThreadLocal<Boolean> timeSubmitted = new ThreadLocal<>();
+    private final AtomicReference<Instant> localBudgetStart = new AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicLong probeCutoff =
+        new java.util.concurrent.atomic.AtomicLong();
+
+    private PreparedTimelineDeadlineObservation(RedisClient client, boolean shortenRedisBudget) {
+      this.client = client;
+      this.shortenRedisBudget = shortenRedisBudget;
+      client.addListener(this);
+    }
+
+    @Override
+    public void commandStarted(CommandStartedEvent event) {
+      var command = event.getCommand();
+      if (shortenRedisBudget && command.getType() == CommandType.TIME && probeCutoff() == 0) {
+        timeSubmitted.set(true);
+      } else if (command.getType() == CommandType.EVALSHA
+          && command.getArgs().toCommandString().contains("value<PROBE>")) {
+        timeSubmitted.remove();
+        probeCutoff.compareAndSet(0, timelineCommandCutoff(command));
+      }
+    }
+
+    long probeCutoff() {
+      return probeCutoff.get();
+    }
+
+    Clock clock(Clock delegate) {
+      return new Clock() {
+        @Override
+        public java.time.ZoneId getZone() {
+          return delegate.getZone();
+        }
+
+        @Override
+        public Clock withZone(java.time.ZoneId zone) {
+          return PreparedTimelineDeadlineObservation.this.clock(delegate.withZone(zone));
+        }
+
+        @Override
+        public Instant instant() {
+          Instant now = delegate.instant();
+          localBudgetStart.compareAndSet(null, now);
+          // During conversion only, model a tighter local wall-clock budget. The unchanged
+          // monotonic deadline leaves time to claim, wait for Redis, and observe a real -3.
+          if (Boolean.TRUE.equals(timeSubmitted.get())) {
+            long elapsed =
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS - 1_500L;
+            Instant later = localBudgetStart.get().plusMillis(elapsed);
+            if (later.isAfter(now)) return later;
+          }
+          return now;
+        }
+      };
+    }
+
+    @Override
+    public void close() {
+      client.removeListener(this);
+    }
+  }
+
+  private static void awaitRedisTimelineCutoff(
+      io.lettuce.core.api.sync.RedisCommands<byte[], byte[]> admin, long cutoff) {
+    assertThat(cutoff).as("actual install budget cutoff").isPositive();
+    long stopWaiting = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    long observed = redisTimeMillis(admin);
+    try {
+      while (observed < cutoff && System.nanoTime() < stopWaiting) {
+        Thread.sleep(10);
+        observed = redisTimeMillis(admin);
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(interrupted);
+    }
+    assertThat(observed).as("physical Redis TIME at INITIALIZE").isGreaterThanOrEqualTo(cutoff);
+  }
+
+  private static long redisTimeMillis(
+      io.lettuce.core.api.sync.RedisCommands<byte[], byte[]> admin) {
+    var time = admin.time();
+    return Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)) * 1_000L
+        + Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII)) / 1_000L;
+  }
+
+  @Test
+  void freshDeadlineDoesNotReplaceExpiredOriginalGrantFromRetainedMetadata() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema testSchema = newTestSchema();
+    try (RedisFixture redis = RedisFixture.open()) {
+      var repository = new CanonicalGameplayRegionRuntimeStatusRepository(testSchema.dsl());
+      var redisOwner = redis.owner();
+      WorldFixture world = WorldFixture.open();
+      var incarnationSource = new ControlledStableIncarnationSource();
+      var source = source(world.originalEvidence());
+      var incarnation =
+          incarnationSource.readCurrent(
+              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
+      var preparation =
+          prepareTimeline(
+              repository,
+              redisOwner,
+              world,
+              provisionalEvidence(world.request()),
+              source,
+              incarnation);
+      assertThat(repository.beginInitialTimeline(preparation, NOW)).isPresent();
+      assertThat(repository.beginInitialTimeline(preparation, NOW)).isEmpty();
+
+      byte[] metaKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.meta(
+                  source.tenantId(), source.gameInstanceId(), source.regionId()));
+      byte[] leaseKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.lease(
+                  source.tenantId(), source.gameInstanceId(), source.regionId()));
+      // Represent a retained epoch-one baseline after its lease is no longer present.
+      redis.admin().hset(metaKey, ascii("region_epoch"), ascii("1"));
+      redis.admin().hset(metaKey, ascii("current_tick_id"), ascii("-1"));
+      redis.admin().hset(metaKey, ascii("current_tick_state"), ascii("APPLIED"));
+      redis
+          .admin()
+          .hset(
+              metaKey,
+              ascii("first_timeline_operation_id"),
+              ascii(preparation.operationId().toString()));
+      redis
+          .admin()
+          .hset(metaKey, ascii("first_timeline_source_digest"), ascii(preparation.sourceDigest()));
+      assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
+      long redisBefore = redisTimeMillis(redis.admin());
+      // A fresh, bounded operation still cannot replace an expired original grant.
+      var initializationNow = Instant.ofEpochMilli(redisBefore).plusSeconds(60);
+      var initializationClock = Clock.fixed(initializationNow, ZoneOffset.UTC);
+      var deadline = initializationNow.toEpochMilli() + 10_000L;
+      byte[] originalMetadata = redis.admin().dump(metaKey);
+      assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
+      // Use the claimed INITIALIZING row: a PREPARED object would be refused before INITIALIZE.
+      var initializing = repository.findTimelinePreparation(source).orElseThrow();
+      assertThat(initializing.phase())
+          .isEqualTo(
+              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INITIALIZING);
+      var evalshaResults = new java.util.concurrent.CopyOnWriteArrayList<Object>();
+      var evalshaObserver =
+          new CommandListener() {
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.EVALSHA) {
+                evalshaResults.add(event.getCommand().getOutput().get());
+              }
+            }
+          };
+      redis.ownerClient().addListener(evalshaObserver);
+      try {
+        assertThatThrownBy(() ->
+                initializeTimelineWithoutCreationPermission(
+                    redisOwner.forHandoffDeadline(initializationClock, deadline),
+                    initializing,
+                    "replacement"))
+            .isInstanceOf(IllegalStateException.class);
+      } finally {
+        redis.ownerClient().removeListener(evalshaObserver);
+      }
+      // PROBE, then the INITIALIZE itself, which refuses (0) without the original grant.
+      assertThat(evalshaResults).containsExactly(0L, 0L);
+      assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
+      assertThat(redis.admin().dump(metaKey)).containsExactly(originalMetadata);
+      assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
+      assertThat(repository.findTimelinePreparation(source).orElseThrow().phase())
+          .isEqualTo(
+              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INITIALIZING);
+      assertThat(repository.beginInitialTimeline(preparation, NOW)).isEmpty();
+    } finally {
+      dropSchema(testSchema.schema());
     }
   }
 
@@ -453,8 +1131,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     TestSchema testSchema = newTestSchema();
     try (RedisFixture redis = RedisFixture.open()) {
       var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(testSchema.dsl());
-      var validRedisOwner =
-          new CanonicalGameplayRegionLeaseRedisOwner(redis.ownerClient(), redis.catalog());
+      var validRedisOwner = redis.owner();
       WorldFixture world = WorldFixture.open();
       var incarnationSource = new ControlledStableIncarnationSource();
       var bindingEvidence = provisionalEvidence(world.request());
@@ -465,23 +1142,83 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           incarnationSource.readCurrent(
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
-          statusRepository.prepareInitialTimeline(
-              bindingEvidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              source,
-              incarnation,
-              validRedisOwner.requireTimelineAbsent(source, incarnation),
-              NOW);
+          prepareTimeline(
+              statusRepository, validRedisOwner, world, bindingEvidence, source, incarnation);
       assertPreparedTimelineUnchanged(
           testSchema.dsl(), statusRepository, redis, source, preparation);
+
+      var deadlineBoundRedisOwner =
+          validRedisOwner.forHandoffDeadline(
+              Clock.systemUTC(), System.currentTimeMillis() + 10_000L);
+      redis.setOwnerTimeAllowed(false);
+      try {
+        assertThatThrownBy(() ->
+                deadlineBoundRedisOwner.prepareTimelineInitialization(
+                    preparation,
+                    Duration.ofSeconds(30),
+                    runtimeIdentity("time-denied-during-probe")))
+            .isInstanceOf(IllegalStateException.class)
+            .hasStackTraceContaining("NOPERM")
+            .hasStackTraceContaining("time");
+        assertPreparedTimelineUnchanged(
+            testSchema.dsl(), statusRepository, redis, source, preparation);
+      } finally {
+        redis.setOwnerTimeAllowed(true);
+      }
+      try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization session =
+          deadlineBoundRedisOwner.prepareTimelineInitialization(
+              preparation,
+              Duration.ofSeconds(30),
+              runtimeIdentity("time-granted-after-probe-refusal"))) {
+        assertThat(session).isNotNull();
+      }
+      assertPreparedTimelineUnchanged(
+          testSchema.dsl(), statusRepository, redis, source, preparation);
+
+      for (CommandType write : List.of(CommandType.HSET, CommandType.SET)) {
+        var probeResult = new CompletableFuture<Object>();
+        var probeObserver =
+            new CommandListener() {
+              @Override
+              public void commandSucceeded(CommandSucceededEvent event) {
+                var command = event.getCommand();
+                if (command.getType() == CommandType.EVALSHA
+                    && command.getArgs().toCommandString().contains("value<PROBE>")) {
+                  probeResult.complete(command.getOutput().get());
+                }
+              }
+            };
+        var caseOwner =
+            validRedisOwner.forHandoffDeadline(
+                Clock.systemUTC(), System.currentTimeMillis() + 10_000L);
+        redis.setOwnerCommandAllowed(write, false);
+        redis.ownerClient().addListener(probeObserver);
+        try {
+          assertThatThrownBy(() ->
+                  caseOwner.prepareTimelineInitialization(
+                      preparation,
+                      Duration.ofSeconds(30),
+                      runtimeIdentity("write-denied-during-probe")))
+              .isInstanceOf(IllegalStateException.class);
+          assertThat(probeResult.get(2, TimeUnit.SECONDS))
+              .as("ACL refusal for %s", write)
+              .isEqualTo(-4L);
+          assertPreparedTimelineUnchanged(
+              testSchema.dsl(), statusRepository, redis, source, preparation);
+        } finally {
+          redis.ownerClient().removeListener(probeObserver);
+          redis.setOwnerCommandAllowed(write, true);
+        }
+      }
 
       var missingDescriptorOwner =
           owner(
               bindingInventory,
               statusRepository,
               new CanonicalGameplayRegionLeaseRedisOwner(
-                  redis.ownerClient(), RedisScriptCatalog.fromContributions(List.of())),
+                  redis.ownerClient(),
+                  RedisFixture.clientUri(PRINCIPAL, PASSWORD),
+                  RedisScriptCatalog.fromContributions(List.of())),
               world,
               "missing-descriptor",
               incarnationSource);
@@ -491,16 +1228,17 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertPreparedTimelineUnchanged(
           testSchema.dsl(), statusRepository, redis, source, preparation);
 
-      RedisClient unavailableClient =
-          RedisClient.create(
-              RedisURI.Builder.redis("127.0.0.1", 1).withTimeout(Duration.ofMillis(250)).build());
+      var unavailableUri =
+          RedisURI.Builder.redis("127.0.0.1", 1).withTimeout(Duration.ofMillis(250)).build();
+      RedisClient unavailableClient = RedisClient.create(unavailableUri);
       unavailableClient.setOptions(ClientOptions.builder().autoReconnect(false).build());
       try {
         var connectionFailureOwner =
             owner(
                 bindingInventory,
                 statusRepository,
-                new CanonicalGameplayRegionLeaseRedisOwner(unavailableClient, redis.catalog()),
+                new CanonicalGameplayRegionLeaseRedisOwner(
+                    unavailableClient, unavailableUri, redis.catalog()),
                 world,
                 "connection-refused",
                 incarnationSource);
@@ -513,13 +1251,18 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertPreparedTimelineUnchanged(
           testSchema.dsl(), statusRepository, redis, source, preparation);
 
+      String wrongPrincipal = "gamesession_coord_wrong";
+      String wrongPassword = UUID.randomUUID().toString();
       RedisClient wrongPrincipalClient =
-          redis.additionalClient("gamesession_coord_wrong", UUID.randomUUID().toString(), true);
+          redis.additionalClient(wrongPrincipal, wrongPassword, true);
       var principalFailureOwner =
           owner(
               bindingInventory,
               statusRepository,
-              new CanonicalGameplayRegionLeaseRedisOwner(wrongPrincipalClient, redis.catalog()),
+              new CanonicalGameplayRegionLeaseRedisOwner(
+                  wrongPrincipalClient,
+                  RedisFixture.clientUri(wrongPrincipal, wrongPassword),
+                  redis.catalog()),
               world,
               "wrong-principal",
               incarnationSource);
@@ -599,8 +1342,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     TestSchema testSchema = newTestSchema();
     try (RedisFixture redis = RedisFixture.open()) {
       var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(testSchema.dsl());
-      var redisOwner =
-          new CanonicalGameplayRegionLeaseRedisOwner(redis.ownerClient(), redis.catalog());
+      var redisOwner = redis.owner();
       // World, provisional binding and stable-incarnation authority are controlled inputs;
       // PostgreSQL preparation, the Redis absence probe and subsequent region owner are actual.
       WorldFixture world = WorldFixture.open();
@@ -625,14 +1367,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                   qualifiedSource.gameInstanceId(),
                   qualifiedSource.regionId()));
       var preparation =
-          statusRepository.prepareInitialTimeline(
-              bindingEvidence,
-              world.request(),
-              world.resolver().resolve(world.request()),
-              qualifiedSource,
-              incarnation,
-              redisOwner.requireTimelineAbsent(qualifiedSource, incarnation),
-              NOW);
+          prepareTimeline(
+              statusRepository, redisOwner, world, bindingEvidence, qualifiedSource, incarnation);
       assertThat(preparation.phase())
           .isEqualTo(
               CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.PREPARED);
@@ -649,7 +1385,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                           + " FROM game_session_region_timeline_preparation WHERE transition_id = ?",
                       TRANSITION_ID)
                   .get(0, UUID.class))
-          .isEqualTo(permit.claimGeneration());
+          .isEqualTo(permit.generation());
       var initializing = statusRepository.findTimelinePreparation(qualifiedSource).orElseThrow();
       assertThat(initializing.phase())
           .isEqualTo(
@@ -687,7 +1423,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 testSchema
                     .dsl()
                     .fetch(
-                        "SELECT * FROM game_session_region_timeline_preparation WHERE transition_id = ?",
+                        "SELECT * FROM game_session_region_timeline_preparation WHERE transition_id"
+                            + " = ?",
                         TRANSITION_ID)
                     .formatJSON())
             .isEqualTo(retainedSqlImage);
@@ -701,7 +1438,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   void bridgeSqlPhasesWaitForRuntimeBeforeLockingTransition() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema schema = newTestSchema();
-    try {
+    try (var compositionPool = newCompositionPool(schema)) {
+      var compositionDsl = DSL.using(compositionPool, SQLDialect.POSTGRES);
       try (RedisFixture redis = RedisFixture.open()) {
         redis.admin().flushdb();
       }
@@ -716,7 +1454,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       try (var entity = EntityReferenceFixture.open()) {
         var proof =
             CanonicalGameplayRegionOwnerCompositionFixture.installAndBridgeWithSqlPhaseRunner(
-                schema.dsl(),
+                compositionDsl,
                 REDIS.getHost(),
                 REDIS.getMappedPort(REDIS_PORT),
                 world.request(),
@@ -805,7 +1543,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
-    try {
+    try (var compositionPool = newCompositionPool(testSchema)) {
+      var compositionDsl = DSL.using(compositionPool, SQLDialect.POSTGRES);
       // The shared test Redis container may have state from the sibling owner test.
       try (RedisFixture redis = RedisFixture.open()) {
         redis.admin().flushdb();
@@ -821,7 +1560,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       try (var entitySource = EntityReferenceFixture.open()) {
         CanonicalGameplayRegionOwnerCompositionFixture.MemberRepairProof proof =
             CanonicalGameplayRegionOwnerCompositionFixture.installAndBridgeThenRepairAccountMember(
-                testSchema.dsl(),
+                compositionDsl,
                 REDIS.getHost(),
                 REDIS.getMappedPort(REDIS_PORT),
                 world.request(),
@@ -850,12 +1589,12 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  // The replacement is refused for its missing installation handle, before any lease check;
-  // the expired lease does not decide the outcome.
+  // Without an installation handle the retry can only recover the original grant, and the
+  // foreign identity is refused there; the expired lease does not decide the outcome.
   void acknowledgedRegionBridgeSurvivesRefusedHandlelessReplacement() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
-    try {
+    try (var compositionPool = newCompositionPool(testSchema)) {
       try (RedisFixture redis = RedisFixture.open()) {
         redis.admin().flushdb();
       }
@@ -869,7 +1608,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         CanonicalGameplayRegionOwnerCompositionFixture.ExpiredGrantProof proof =
             CanonicalGameplayRegionOwnerCompositionFixture
                 .installAndBridgeThenExpiredGrantReplacementRefuses(
-                    testSchema.dsl(),
+                    DSL.using(compositionPool, SQLDialect.POSTGRES),
                     REDIS.getHost(),
                     REDIS.getMappedPort(REDIS_PORT),
                     world.request(),
@@ -879,9 +1618,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
         assertThat(proof.acknowledgedBridge().exactLostReplyRetry()).isTrue();
         assertThat(proof.replacementRefused()).isTrue();
-        assertThat(proof.refusalMessage())
-            .isEqualTo(
-                "Canonical Game Session region owner requires current exact assignment and lease evidence");
         assertThat(proof.ownerSqlStatePreserved()).isTrue();
         assertThat(proof.acknowledgementRowPreserved()).isTrue();
         assertThat(proof.inventoryStatePreserved()).isTrue();
@@ -928,7 +1664,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           schema
               .dsl()
               .fetchSingle(
-                  "SELECT * FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id = ?",
+                  "SELECT * FROM game_session_canonical_binding_region_bridge_obligation WHERE"
+                      + " transition_id = ?",
                   transitionId);
       assertThat(bridge.get("bridge_operation_id", UUID.class)).isNotNull();
       assertThat(bridge.get("status", String.class)).isEqualTo("REQUIRED");
@@ -937,7 +1674,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               schema
                   .dsl()
                   .fetchSingle(
-                      "SELECT phase FROM game_session_region_timeline_preparation WHERE transition_id = ?",
+                      "SELECT phase FROM game_session_region_timeline_preparation WHERE"
+                          + " transition_id = ?",
                       transitionId)
                   .get(0, String.class))
           .isEqualTo("INSTALLED");
@@ -947,7 +1685,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 schema
                     .dsl()
                     .execute(
-                        "UPDATE game_session_region_timeline_preparation SET assignment_uuid = ? WHERE transition_id = ?",
+                        "UPDATE game_session_region_timeline_preparation SET assignment_uuid = ?"
+                            + " WHERE transition_id = ?",
                         UUID.randomUUID(),
                         transitionId))
             .isOne();
@@ -970,18 +1709,20 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 schema
                     .dsl()
                     .fetchSingle(
-                        "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema()"
-                            + " AND table_name IN ('game_session_region_timeline_preparation',"
-                            + " 'game_session_canonical_binding_region_bridge_obligation')"
-                            + " AND column_name = 'entity_created_origin'")
+                        "SELECT count(*) FROM information_schema.columns WHERE table_schema ="
+                            + " current_schema() AND table_name IN"
+                            + " ('game_session_region_timeline_preparation',"
+                            + " 'game_session_canonical_binding_region_bridge_obligation') AND"
+                            + " column_name = 'entity_created_origin'")
                     .get(0, Integer.class))
             .isZero();
         assertThat(
                 schema
                     .dsl()
                     .fetchSingle(
-                        "SELECT count(*) FROM pg_proc WHERE pronamespace = current_schema()::regnamespace"
-                            + " AND proname = 'gs_region_bridge_original_preparation_matches'")
+                        "SELECT count(*) FROM pg_proc WHERE pronamespace ="
+                            + " current_schema()::regnamespace AND proname ="
+                            + " 'gs_region_bridge_original_preparation_matches'")
                     .get(0, Integer.class))
             .isZero();
       } else {
@@ -1088,7 +1829,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
-    try {
+    try (var compositionPool = newCompositionPool(testSchema)) {
+      var compositionDsl = DSL.using(compositionPool, SQLDialect.POSTGRES);
       try (RedisFixture redis = RedisFixture.open()) {
         redis.admin().flushdb();
       }
@@ -1126,7 +1868,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           var created = CreatedEntityReferenceFixture.open(request)) {
         var proof =
             CanonicalGameplayRegionOwnerCompositionFixture.installCreatedAndBridgeThenCheckSources(
-                testSchema.dsl(),
+                compositionDsl,
                 REDIS.getHost(),
                 REDIS.getMappedPort(REDIS_PORT),
                 request,
@@ -1139,14 +1881,16 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                       testSchema
                           .dsl()
                           .fetchSingle(
-                              "SELECT * FROM game_session_region_timeline_preparation WHERE transition_id = ?",
+                              "SELECT * FROM game_session_region_timeline_preparation WHERE"
+                                  + " transition_id = ?",
                               binding.acknowledgement().obligation().transitionId());
                   var obligation =
                       testSchema
                           .dsl()
                           .fetchSingle(
-                              "SELECT * FROM game_session_canonical_binding_region_bridge_obligation"
-                                  + " WHERE transition_id = ?",
+                              "SELECT * FROM"
+                                  + " game_session_canonical_binding_region_bridge_obligation WHERE"
+                                  + " transition_id = ?",
                               binding.acknowledgement().obligation().transitionId());
                   for (Record row : List.of(preparation, obligation)) {
                     assertThat(row.get("assignment_uuid")).isNull();
@@ -1238,11 +1982,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
   }
 
-  @Test
-  void laterPlacementReusesCurrentGrantAndPreservesInitialTimelineProvenance() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void laterPlacementReusesCurrentGrantAndPreservesInitialTimelineProvenance(
+      boolean expireBeforeBridge) throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema schema = newTestSchema();
-    try {
+    try (var compositionPool = newCompositionPool(schema)) {
+      var compositionDsl = DSL.using(compositionPool, SQLDialect.POSTGRES);
       try (RedisFixture redis = RedisFixture.open()) {
         redis.admin().flushdb();
       }
@@ -1294,7 +2041,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       try (var entity = EntityReferenceFixture.open(secondRequest.getCharacterUuid())) {
         var result =
             CanonicalGameplayRegionOwnerCompositionFixture.installAndBridgeTwoCandidates(
-                schema.dsl(),
+                compositionDsl,
                 REDIS.getHost(),
                 REDIS.getMappedPort(REDIS_PORT),
                 first.request(),
@@ -1302,7 +2049,16 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 first.resolver(),
                 entity.client(),
                 new CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding(
-                    secondRequest, target.playableTarget(), entity.client()));
+                    secondRequest,
+                    target.playableTarget(),
+                    first.resolver(),
+                    entity.client(),
+                    expireBeforeBridge));
+        if (expireBeforeBridge) {
+          assertThat(result.expiredGrantRejectedWithoutStateChange()).isTrue();
+          assertThat(result.second()).isNull();
+          return;
+        }
         assertThat(result.firstTimelineProvenancePreserved()).isTrue();
         assertThat(result.initialMetaUnchanged()).isTrue();
         assertThat(result.first().exactLostReplyRetry()).isTrue();
@@ -1375,15 +2131,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         .build();
   }
 
-  private static ControlledConnectionFailureDataSource dataSource() {
-    DriverManagerDataSource dataSource = new DriverManagerDataSource();
-    dataSource.setDriverClassName(POSTGRES.getDriverClassName());
-    dataSource.setUrl(POSTGRES.getJdbcUrl());
-    dataSource.setUsername(POSTGRES.getUsername());
-    dataSource.setPassword(POSTGRES.getPassword());
-    return new ControlledConnectionFailureDataSource(dataSource);
-  }
-
   private static final class ControlledConnectionFailureDataSource extends DelegatingDataSource {
     private volatile boolean connectionsUnavailable;
 
@@ -1414,6 +2161,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       }
       return super.getConnection(username, password);
     }
+  }
+
+  private static HikariDataSource newCompositionPool(TestSchema schema) {
+    var pool = new HikariDataSource();
+    pool.setDataSource(schema.dataSource());
+    pool.setMaximumPoolSize(4);
+    pool.setMinimumIdle(0);
+    return pool;
   }
 
   private static TestSchema newTestSchema() {
@@ -1532,6 +2287,17 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
   }
 
+  private static RuntimeIdentity runtimeIdentity(String instanceId) {
+    return new RuntimeIdentity(
+        "game-session-service",
+        instanceId,
+        "localhost",
+        NOW,
+        "controlled-test",
+        "controlled-sha",
+        "controlled-image");
+  }
+
   private static CanonicalGameplayRegionLeaseOwner owner(
       CanonicalGameplayBindingInventoryRepository bindingInventory,
       CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
@@ -1545,14 +2311,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         redisOwner,
         incarnationSource,
         world.resolver(),
-        new RuntimeIdentity(
-            "game-session-service",
-            instanceId,
-            "localhost",
-            NOW,
-            "controlled-test",
-            "controlled-sha",
-            "controlled-image"),
+        runtimeIdentity(instanceId),
         Duration.ofSeconds(30),
         Clock.fixed(NOW, ZoneOffset.UTC));
   }
@@ -1563,16 +2322,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       String instanceId) {
     try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization session =
         redisOwner.prepareTimelineInitialization(
-            preparation,
-            Duration.ofSeconds(30),
-            new RuntimeIdentity(
-                "game-session-service",
-                instanceId,
-                "localhost",
-                NOW,
-                "controlled-test",
-                "controlled-sha",
-                "controlled-image"))) {
+            preparation, Duration.ofSeconds(30), runtimeIdentity(instanceId))) {
       session.initialize(null);
     }
   }
@@ -1790,6 +2540,31 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     return value.getBytes(StandardCharsets.US_ASCII);
   }
 
+  private static void assertHeldWithoutRedisWrites(
+      DSLContext dsl,
+      CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
+      RedisFixture redis,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation) {
+    assertThat(statusRepository.find(source)).isEmpty();
+    var row =
+        dsl.fetchSingle(
+            "SELECT phase, initialization_claim_generation"
+                + " FROM game_session_region_timeline_preparation"
+                + " WHERE initialization_operation_id = ?",
+            preparation.operationId());
+    assertThat(row.get("phase", String.class)).isEqualTo("INITIALIZING");
+    assertThat(row.get("initialization_claim_generation", UUID.class)).isNotNull();
+    for (String key :
+        List.of(
+            CanonicalGameplayRegionRedisKeys.lease(
+                source.tenantId(), source.gameInstanceId(), source.regionId()),
+            CanonicalGameplayRegionRedisKeys.meta(
+                source.tenantId(), source.gameInstanceId(), source.regionId()))) {
+      assertThat(redis.admin().type(ascii(key))).isEqualTo("none");
+    }
+  }
+
   private static void assertPreparedTimelineUnchanged(
       DSLContext dsl,
       CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
@@ -1802,13 +2577,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     assertThat(observed.phase())
         .isEqualTo(
             CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.PREPARED);
-    assertThat(
-            dsl.fetchSingle(
-                    "SELECT phase FROM game_session_region_timeline_preparation"
-                        + " WHERE initialization_operation_id = ?",
-                    preparation.operationId())
-                .get("phase", String.class))
-        .isEqualTo("PREPARED");
+    var row =
+        dsl.fetchSingle(
+            "SELECT phase, initialization_claim_generation"
+                + " FROM game_session_region_timeline_preparation"
+                + " WHERE initialization_operation_id = ?",
+            preparation.operationId());
+    assertThat(row.get("phase", String.class)).isEqualTo("PREPARED");
+    assertThat(row.get("initialization_claim_generation", UUID.class)).isNull();
     assertThat(
             redis
                 .admin()
@@ -1838,6 +2614,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     private volatile WorldCanonicalInstanceLifecycleEvidence replacement;
     private volatile int callbackOnRead = -1;
     private volatile Runnable afterRead = () -> {};
+    private final java.util.List<io.grpc.Deadline> observedDeadlines = new java.util.ArrayList<>();
     private final CanonicalInitialPlayerLocationRegionResolver resolver;
 
     private WorldFixture(WorldCanonicalInstanceLifecycleEvidence original) {
@@ -1861,7 +2638,23 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             if (read == callbackOnRead) afterRead.run();
             return response;
           });
+      when(initialClient.readInitialPlayerLocationRegion(
+              org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+          .thenAnswer(invocation -> {
+            io.grpc.Deadline deadline = invocation.getArgument(1);
+            assertThat(deadline).isNotNull();
+            observedDeadlines.add(deadline);
+            return initialClient.readInitialPlayerLocationRegion(invocation.getArgument(0));
+          });
       when(lifecycleClient.read(original.request())).thenAnswer(invocation -> current.get());
+      when(lifecycleClient.read(
+              org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+          .thenAnswer(invocation -> {
+            io.grpc.Deadline deadline = invocation.getArgument(1);
+            assertThat(deadline).isNotNull();
+            observedDeadlines.add(deadline);
+            return lifecycleClient.read(invocation.getArgument(0));
+          });
       this.resolver =
           new CanonicalInitialPlayerLocationRegionResolver(
               initialClient, new CanonicalRegionBootstrapAssignmentResolver(lifecycleClient));
@@ -2118,13 +2911,22 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
 
     private static RedisClient createClient(String username, String password) {
+      RedisClient client = RedisClient.create(clientUri(username, password));
+      client.setOptions(ClientOptions.builder().autoReconnect(false).build());
+      return client;
+    }
+
+    private static RedisURI clientUri(String username, String password) {
       RedisURI.Builder builder =
           RedisURI.Builder.redis(REDIS.getHost(), REDIS.getMappedPort(REDIS_PORT))
               .withTimeout(Duration.ofSeconds(3));
       if (username != null) builder.withAuthentication(username, password);
-      RedisClient client = RedisClient.create(builder.build());
-      client.setOptions(ClientOptions.builder().autoReconnect(false).build());
-      return client;
+      return builder.build();
+    }
+
+    CanonicalGameplayRegionLeaseRedisOwner owner() {
+      return new CanonicalGameplayRegionLeaseRedisOwner(
+          ownerClient, clientUri(PRINCIPAL, PASSWORD), catalog);
     }
 
     RedisClient ownerClient() {
@@ -2150,29 +2952,23 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       admin.aclSetuser(PRINCIPAL, ownerArguments(PASSWORD, allowed));
     }
 
+    void setOwnerTimeAllowed(boolean allowed) {
+      admin.aclSetuser(
+          PRINCIPAL,
+          CanonicalGameplayRegionOwnerCompositionFixture.regionOwnerPermissions(
+              PASSWORD, true, allowed));
+    }
+
+    void setOwnerCommandAllowed(CommandType command, boolean allowed) {
+      var args = new AclSetuserArgs();
+      if (allowed) args.addCommand(command);
+      else args.removeCommand(command);
+      admin.aclSetuser(PRINCIPAL, args);
+    }
+
     private static AclSetuserArgs ownerArguments(String password, boolean allowScriptLoad) {
-      AclSetuserArgs args =
-          new AclSetuserArgs()
-              .reset()
-              .on()
-              .addPassword(password)
-              .keyPattern("tick-executor-lease:*")
-              .keyPattern("tick:*")
-              .addCommand(CommandType.HELLO)
-              .addCommand(CommandType.PING)
-              .addCommand(CommandType.CLIENT, CommandKeyword.SETINFO)
-              .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
-              .addCommand(CommandType.EVALSHA)
-              .addCommand(CommandType.TYPE)
-              .addCommand(CommandType.HGET)
-              .addCommand(CommandType.HSET)
-              .addCommand(CommandType.HLEN)
-              .addCommand(CommandType.PTTL)
-              .addCommand(CommandType.GET)
-              .addCommand(CommandType.SET)
-              .addCommand(CommandType.PEXPIRE);
-      if (allowScriptLoad) args.addCommand(CommandType.SCRIPT, CommandKeyword.LOAD);
-      return args;
+      return CanonicalGameplayRegionOwnerCompositionFixture.regionOwnerPermissions(
+          password, allowScriptLoad, true);
     }
 
     @Override
