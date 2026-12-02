@@ -16,9 +16,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
@@ -307,6 +309,18 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var broken =
           new CanonicalGameplayRegionOwnerTransferRepository(
               DSL.using(proof.sql.configuration().derive(provider)), proof.clock, proof.tags);
+      var applySubmissions = new AtomicInteger();
+      var observedRedis = mock(RedisClient.class);
+      org.mockito.Mockito.when(observedRedis.connect(ByteArrayCodec.INSTANCE))
+          .thenAnswer(ignored ->
+              recordingReceiptSubmission(
+                  proof.redis.connect(ByteArrayCodec.INSTANCE),
+                  (action, cutoff) -> {
+                    if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
+                  }));
+      var capacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       long deadline = transferDeadline();
       assertThatThrownBy(() ->
               broken.within(
@@ -315,14 +329,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                     var before =
                         proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
                     var dispatch = broken.fenceDispatch(item, before);
-                    return proof
-                        .capacity(proof.sql)
+                    return capacity
                         .forTransferBudget(budget)
                         .fenceForTransfer(item, dispatch, deadline);
                   }))
           .isInstanceOf(RuntimeException.class)
           .hasStackTraceContaining("Controlled lost APPLY issuance commit acknowledgement");
       assertThat(failed).isTrue();
+      assertThat(applySubmissions.get()).as("APPLY after ambiguous commit").isZero();
       assertThat(
               proof
                   .sql
@@ -334,7 +348,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
       String retained = proof.itemImage(id);
       proof.recreateTransferOwners();
-      assertThatThrownBy(() -> proof.fence(item)).isInstanceOf(IllegalStateException.class);
+      var recreatedCapacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
+      assertThatThrownBy(() -> proof.fence(item, recreatedCapacity))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(applySubmissions.get()).as("APPLY on recreated-owner retry").isZero();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
     }
@@ -1634,9 +1653,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-  void expiredProtectedObservationCannotIssueTransferMutation(boolean prepareBeforeExpiry)
-      throws Exception {
+  @org.junit.jupiter.params.provider.CsvSource({
+    "false, false",
+    "true, false",
+    "false, true",
+    "true, true"
+  })
+  void expiredProtectedObservationCannotIssueTransferMutation(
+      boolean prepareBeforeExpiry, boolean unchangedWallClock) throws Exception {
     try (var proof = new TransferSqlProof()) {
       proof.seedUndeliveredDispatch(proof.execution);
       var wall = new AtomicLong(proof.clock.millis());
@@ -1675,7 +1699,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       item.execution(), item.candidate(), item.assignment(), dispatch, deadline));
             }
             String retainedItem = proof.itemImage(id);
-            wall.set(before.expiresAtEpochMillis());
+            if (unchangedWallClock) {
+              org.awaitility.Awaitility.await()
+                  .atMost(Duration.ofSeconds(4))
+                  .until(before.observationDeadline()::isExpired);
+              assertThat(wall.get()).isLessThan(before.expiresAtEpochMillis());
+            } else {
+              wall.set(before.expiresAtEpochMillis());
+            }
             assertThat(wall.get()).isLessThan(deadline);
             if (prepareBeforeExpiry) {
               assertThatThrownBy(
@@ -2033,8 +2064,26 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void standaloneTransferObservationCancelsBlockedSqlAtItsExplicitDeadline() throws Exception {
-    try (var proof = new TransferSqlProof();
+    String observationQuery = "game_session_region_owner_transfer t JOIN";
+    var observationEntered = new CountDownLatch(1);
+    var observeStatement = new AtomicBoolean();
+    var listener =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeStart(ExecuteContext context) {
+            String statement = context.sql();
+            if (statement != null
+                && statement.contains(observationQuery)
+                && observeStatement.compareAndSet(true, false)) observationEntered.countDown();
+          }
+        };
+    try (var proof = new TransferSqlProof(listener);
         var lock =
+            java.sql.DriverManager.getConnection(
+                postgresContainer().getJdbcUrl(),
+                postgresContainer().getUsername(),
+                postgresContainer().getPassword());
+        var observer =
             java.sql.DriverManager.getConnection(
                 postgresContainer().getJdbcUrl(),
                 postgresContainer().getUsername(),
@@ -2063,25 +2112,58 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 .isTrue();
           }) {
         var elapsedNanos = new AtomicLong();
+        observeStatement.set(true);
         var pending =
             worker.submit(() -> {
               long started = System.nanoTime();
               try {
                 proof.receiver.observeForRegionOwnerTransfer(
-                    id, captured.getFirst().ordinal(), proof.clock.millis() + 500L);
+                    id, captured.getFirst().ordinal(), proof.clock.millis() + 3_000L);
               } finally {
                 elapsedNanos.set(System.nanoTime() - started);
               }
             });
         try (AutoCloseable cancel = () -> pending.cancel(true);
             AutoCloseable rollback = lock::rollback) {
-          assertDatabaseWaitsFor(proof.sql, blockerPid);
-          assertThatThrownBy(() -> pending.get(3, java.util.concurrent.TimeUnit.SECONDS))
+          awaitGate(observationEntered, pending, "Protected observation did not reach its read");
+          var observerSql = DSL.using(observer, proof.sql.dialect());
+          String observationQueryPattern = "%" + observationQuery + "%";
+          int waitingPid =
+              org.awaitility.Awaitility.await()
+                  .atMost(Duration.ofSeconds(2))
+                  .pollInterval(Duration.ofMillis(10))
+                  .until(
+                      () ->
+                          observerSql
+                              .fetchSingle(
+                                  "SELECT min(pid) FROM pg_stat_activity"
+                                      + " WHERE datname = current_database()"
+                                      + " AND wait_event_type = 'Lock'"
+                                      + " AND ? = ANY(pg_blocking_pids(pid)) AND query LIKE ?",
+                                  blockerPid,
+                                  observationQueryPattern)
+                              .get(0, Integer.class),
+                      java.util.Objects::nonNull);
+          assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS))
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
           assertThat(Duration.ofNanos(elapsedNanos.get()))
-              .as("500 ms observation cutoff with scheduling allowance")
-              .isBetween(Duration.ofMillis(400), Duration.ofSeconds(1));
+              .as("three-second explicit observation cutoff with scheduling allowance")
+              .isBetween(Duration.ofMillis(2_800), Duration.ofMillis(4_500));
+          org.awaitility.Awaitility.await()
+              .atMost(Duration.ofSeconds(2))
+              .pollInterval(Duration.ofMillis(10))
+              .untilAsserted(() ->
+                  assertThat(
+                          observerSql
+                              .fetchSingle(
+                                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
+                                      + " WHERE pid = ? AND state = 'active' AND query LIKE ?)",
+                                  waitingPid,
+                                  observationQueryPattern)
+                              .get(0, Boolean.class))
+                      .as("the blocked observation stops before releasing its table lock")
+                      .isFalse());
         }
       }
       org.awaitility.Awaitility.await()
@@ -2363,10 +2445,21 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .hasMessage("Normal region owner transfer is held");
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       proof.seedUndeliveredDispatch(proof.execution);
-      // A distinct origin: the unique origin index allows one charge per origin and fence.
-      // Decision A: an undispatched charge would refuse the freeze, so this one stays uncharged.
+      // Leave the independent origin uncharged and exercise that guard before freezing its region.
       var lateExecution = proof.newIndependentControlledOriginExecution();
       String original = proof.originalImage();
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+      assertThatThrownBy(
+              () -> proof.insertRawExecution(proof.sql, lateExecution, "INSTALL_DISPATCHED", null))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(failure.getServerErrorMessage().getMessage())
+                    .isEqualTo("Exact retained capacity evidence charge required");
+              });
+      assertThat(proof.originalImage()).isEqualTo(original);
       assertSqlGuard(() -> proof.rawReplaceOwner("unretained-successor", "e".repeat(64)));
       String forgedOwner = "forged-successor";
       String forgedLease = "e".repeat(64);
@@ -2444,10 +2537,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThatThrownBy(() -> proof.retainExactChargeForControlledSeed(newCharge))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("Capacity send boundary requires the exact current selected owner");
-      // Without a send witness under the installed owner, the late dispatch is refused.
       assertThatThrownBy(
-              () -> proof.insertExecution(proof.sql, lateExecution, "INSTALL_DISPATCHED", null))
-          .isInstanceOf(IllegalStateException.class);
+              () -> proof.insertRawExecution(proof.sql, lateExecution, "INSTALL_DISPATCHED", null))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Region dispatch requires the exact current selected owner");
       assertThat(proof.currentOwner()).isEqualTo(installed);
       assertThat(proof.transferImage(id)).isEqualTo(completed);
     }

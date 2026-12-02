@@ -2,13 +2,18 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Context;
+import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.event.command.CommandListener;
@@ -16,20 +21,29 @@ import io.lettuce.core.event.command.CommandStartedEvent;
 import io.lettuce.core.event.command.CommandSucceededEvent;
 import io.lettuce.core.protocol.CommandType;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.OffsetDateTime;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DataSourceConnectionProvider;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.postgresql.jdbc.PgConnection;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -481,25 +495,118 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'",
                 attempt))
         .isEqualTo(1);
-    // Refuse a mismatched request despite the available slot, then reacquire it for the exact
-    // request.
+    String retainedChargeSql =
+        "SELECT * FROM game_session_capacity_evidence_charge WHERE tenant_id = ?";
+    var released = dsl.fetchSingle(retainedChargeSql, tenant);
+    assertThat(released.get("admission_attempt_id", UUID.class)).isEqualTo(attempt);
+    assertThat(released.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
+    // Refuse a mismatched request even though the release has made the slot available.
     assertThatThrownBy(() -> insertChargeForRequest(otherAttempt, UUID.randomUUID(), attempt))
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
             failure -> {
               assertThat(failure.sqlState()).isEqualTo("23514");
-              assertThat(failure)
-                  .hasMessageContaining(
-                      "Capacity evidence source or predecessor coverage is unavailable");
+              assertThat(failure).hasMessageContaining("Capacity evidence source is unavailable");
             });
-    authorizeKnownAccountSend(inventory.readOriginalNewFinalAdmissionSource(decision));
-    assertThat(
-            dsl.fetchSingle(
-                    "SELECT admission_attempt_id FROM game_session_capacity_evidence_charge"
-                        + " WHERE tenant_id = ?",
-                    tenant)
-                .get(0, UUID.class))
-        .isEqualTo(attempt);
+    assertThat(dsl.fetchSingle(retainedChargeSql, tenant).intoMap()).isEqualTo(released.intoMap());
+  }
+
+  @Test
+  void committedButUninvokedAccountClaimReleasesOnlyItsActiveCapacitySlot(
+      @TempDir Path tlsDirectory) throws Exception {
+    repairAccountMember();
+    bridge(false, 1, 134217728L, 2);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var owner = capacityOwner();
+    var request = controlledCapacity.request();
+    var selected =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+            controlledCapacity.selectedOwnerId(), controlledCapacity.selectedOwnerFence());
+    var channel = mock(ManagedChannel.class);
+    var channels = mock(GrpcChannelFactory.class);
+    var endpoints = new ServiceEndpointsProperties();
+    String target = "localhost:65535";
+    endpoints.setAccountService(target);
+    when(channels.buildChannelWithoutRetries(eq("dns:///" + target), eq(6565), any(), eq(true)))
+        .thenReturn(channel);
+    var scheduler = Executors.newSingleThreadScheduledExecutor();
+    var dsl = fixture.dsl();
+    String rowSql =
+        "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id = ?";
+    try (var client =
+        new AccountTenantCapacityClient(
+            endpoints,
+            LoopbackMtlsTestPki.placeholderTls(tlsDirectory),
+            channels,
+            request.targetNamespace(),
+            CLOCK)) {
+      client.init();
+      try (var context = Context.current().withDeadlineAfter(2, TimeUnit.SECONDS, scheduler)) {
+        var expired = new CompletableFuture<Void>();
+        context.addListener(ignored -> expired.complete(null), Runnable::run);
+        assertThatThrownBy(() ->
+                context.call(() ->
+                    client.commitWithSendBoundary(
+                        request,
+                        deadline(),
+                        claimDeadline -> {
+                          var disposition =
+                              owner.authorizeAccountSend(source, request, selected, claimDeadline);
+                          assertThat(disposition).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+                          expired.orTimeout(5, TimeUnit.SECONDS).join();
+                          return disposition;
+                        })))
+            .isInstanceOfSatisfying(
+                SendClaimNotInvoked.class,
+                skipped -> {
+                  assertThat(skipped.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+                  assertThat(
+                          dsl.fetchSingle(rowSql, request.admissionAttemptId())
+                              .get("account_send_state"))
+                      .isEqualTo("MAY_HAVE_SENT");
+                  var wrongFence =
+                      new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                          selected.instanceId(), selected.fence() + 1);
+                  assertThatThrownBy(
+                          () -> owner.settleSkippedSend(source, request, wrongFence, skipped))
+                      .isInstanceOf(IllegalStateException.class);
+                  context.run(() -> owner.settleSkippedSend(source, request, selected, skipped));
+                  var released = dsl.fetchSingle(rowSql, request.admissionAttemptId());
+                  assertThat(released.get("account_send_state")).isEqualTo("RELEASED_UNSENT");
+                  assertThat(released.get("account_send_skipped_at", OffsetDateTime.class))
+                      .isNotNull()
+                      .isBefore(
+                          released.get("account_send_evidence_expires_at", OffsetDateTime.class));
+                  assertThat(released.get("account_denial_id")).isNull();
+                  assertThat(owner.authorizeAccountSend(source, request, selected, deadline()))
+                      .isEqualTo(SendDisposition.EXPIRED_UNSENT);
+                  assertThatThrownBy(() ->
+                          dsl.execute(
+                              "UPDATE game_session_capacity_evidence_charge"
+                                  + " SET account_send_state='MAY_HAVE_SENT'"
+                                  + " WHERE admission_attempt_id=?",
+                              request.admissionAttemptId()))
+                      .isInstanceOfSatisfying(
+                          org.jooq.exception.DataAccessException.class,
+                          failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
+                  owner.settleSkippedSend(source, request, selected, skipped);
+                  assertThat(dsl.fetchSingle(rowSql, request.admissionAttemptId()).intoMap())
+                      .isEqualTo(released.intoMap());
+                });
+      }
+      verify(channel, never()).newCall(any(), any());
+      var counts =
+          dsl.fetchSingle(
+              "SELECT count(*), count(*) FILTER (WHERE account_denial_id IS NULL"
+                  + " AND account_send_state IS DISTINCT FROM 'RELEASED_UNSENT')"
+                  + " FROM game_session_capacity_evidence_charge WHERE tenant_id = ?",
+              request.identity().tenantId());
+      assertThat(counts.get(0, Long.class)).isEqualTo(1L);
+      assertThat(counts.get(1, Long.class)).isZero();
+    } finally {
+      scheduler.shutdownNow();
+    }
   }
 
   private void insertChargeForRequest(UUID attempt, UUID request, UUID sourceAttempt) {

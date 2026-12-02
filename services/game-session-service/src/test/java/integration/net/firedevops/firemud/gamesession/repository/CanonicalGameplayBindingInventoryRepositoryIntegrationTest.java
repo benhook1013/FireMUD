@@ -534,8 +534,16 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               redisFixture.applicationClient(),
               RedisScriptCatalog.loadInstalled(getClass().getClassLoader()));
       var readback = redisOwner.projectAndRead(operation);
+      String frozenProjectionSql =
+          "SELECT original_projection_state, original_projection_member,"
+              + " original_projection_inventory_revision"
+              + " FROM game_session_canonical_account_member_repair_operation"
+              + " WHERE transition_id = ?";
+      var frozenProjection = testSchema.dsl().fetchSingle(frozenProjectionSql, TRANSITION_ID);
       var acknowledgement =
           fixture.repository().acknowledgeAccountMemberRepair(operation, readback);
+      assertThat(testSchema.dsl().fetchSingle(frozenProjectionSql, TRANSITION_ID))
+          .isEqualTo(frozenProjection);
       assertThat(acknowledgement.member()).isEqualTo(member);
       var completed = fixture.repository().readSnapshot();
       assertThat(completed.accountIndexObligations().getFirst().projectionInventoryRevision())

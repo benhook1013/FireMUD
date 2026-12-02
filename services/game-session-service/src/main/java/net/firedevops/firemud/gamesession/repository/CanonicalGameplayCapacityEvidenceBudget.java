@@ -137,6 +137,7 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     String state = charge.get("account_send_state", String.class);
     if (state == null || "MAY_HAVE_SENT".equals(state)) return SendDisposition.READ_RETAINED;
     if (!"UNCLAIMED".equals(state) && !"RELEASED_UNSENT".equals(state)) throw unavailable();
+    if (charge.get("account_send_skipped_at") != null) return SendDisposition.EXPIRED_UNSENT;
 
     if ("UNCLAIMED".equals(state)) {
       // Use the same statement-time expiry witness as the release trigger.
@@ -229,6 +230,25 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     if (settled != 1) throw unavailable();
   }
 
+  static void settleSkippedSend(
+      DSLContext tx,
+      Request request,
+      String candidateDigest,
+      CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selected,
+      String tag) {
+    lockBudget(tx, request, tag);
+    var charge = exactCharge(tx, request, candidateDigest, selected, tag);
+    if (charge == null || charge.get("account_denial_id") != null) throw unavailable();
+    if (charge.get("account_send_skipped_at") != null) return;
+    if (tx.execute(
+            "UPDATE game_session_capacity_evidence_charge"
+                + " SET account_send_state='RELEASED_UNSENT', account_send_skipped_at=clock_timestamp()"
+                + " WHERE admission_attempt_id=? AND account_send_state='MAY_HAVE_SENT'"
+                + " AND account_denial_id IS NULL AND account_send_skipped_at IS NULL",
+            request.admissionAttemptId())
+        != 1) throw unavailable();
+  }
+
   /** Replays only a denial already retained by the original selected owner. */
   static RetainedCharge readRetainedDenial(
       DSLContext tx, Request request, String candidateDigest, String tag, long originalFence) {
@@ -301,7 +321,7 @@ final class CanonicalGameplayCapacityEvidenceBudget {
             "SELECT c.tenant_id,c.request_id,c.admission_id,c.capacity_rearm_fence,c.mutation_digest,"
                 + " c.candidate_digest,c.selected_owner_id,c.selected_owner_fence,t.tenant_gameplay_tag,"
                 + " c.account_denial_id,c.account_denial_kind,c.account_send_state,c.account_send_evidence_expires_at,"
-                + " c.account_unsent_released_at"
+                + " c.account_unsent_released_at,c.account_send_skipped_at"
                 + " FROM game_session_capacity_evidence_charge c"
                 + " JOIN game_session_canonical_tenant_gameplay_tag t USING (tenant_id)"
                 + " WHERE c.admission_attempt_id=?",

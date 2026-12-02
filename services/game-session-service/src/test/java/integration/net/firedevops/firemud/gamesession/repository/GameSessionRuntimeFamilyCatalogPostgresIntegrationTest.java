@@ -88,7 +88,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(17);
+      assertThat(catalog.catalogEpoch()).isEqualTo(18);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -200,7 +200,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.0.19",
               "catalog-installation:1065.0.20",
               "catalog-installation:1065.0.21",
-              "catalog-installation:1065.0.22")
+              "catalog-installation:1065.0.22",
+              "catalog-installation:1065.0.23")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -218,7 +219,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.0.19:")
                   || identity.contains(":1065.0.20:")
                   || identity.contains(":1065.0.21:")
-                  || identity.contains(":1065.0.22:"));
+                  || identity.contains(":1065.0.22:")
+                  || identity.contains(":1065.0.23:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -755,7 +757,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(17);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(18);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -916,7 +918,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.0.19",
               "1065.0.20",
               "1065.0.21",
-              "1065.0.22")) {
+              "1065.0.22",
+              "1065.0.23")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -961,7 +964,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(17);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(18);
     }
   }
 
@@ -1662,14 +1665,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   void projectionRepairUpgradePreservesPopulatedCatalog() {
     try (Fixture f = fixture("1065")) {
       assertCapacityCatalogGuardUpgrade(
-          f,
-          "1065.0.13",
-          8,
-          "V1065.0.13__repair_frozen_required_member_projection.sql",
-          Map.of(),
-          Map.of(),
-          Map.of(),
-          Map.of());
+          f, "1065.0.13", 8, "V1065.0.13__repair_frozen_required_member_projection.sql", Map.of());
     }
   }
 
@@ -1681,9 +1677,14 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(preparation.catalog().catalogEpoch()).isEqualTo(10);
       assertThat(f.owner().readExact(preparation.request())).isEqualTo(preparation);
 
+      byte[] preparationEvidence = f.evidence(preparation.request());
+
       var successor = migration(f.source, f.schema, f.history, "1065.0.15");
       assertThat(successor.migrate().migrationsExecuted).isEqualTo(1);
       successor.validate();
+      assertThat(f.evidence(preparation.request())).isEqualTo(preparationEvidence);
+      assertThatThrownBy(() -> f.owner().readExact(preparation.request()))
+          .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       var original = f.owner().capture(request());
       assertThat(original.catalog().catalogEpoch()).isEqualTo(11);
       // The SQL generator projects the installed schema and migration inventory.
@@ -1810,8 +1811,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               List.of(
                   "dispatched.fence_dispatch_incarnation IS DISTINCT FROM i.incarnation_digest"),
               "require_gs_region_owner_transfer_custody()",
-              List.of("NEW.executor_fence <= OLD.executor_fence")),
-          Map.of());
+              List.of("NEW.executor_fence <= OLD.executor_fence")));
     }
   }
 
@@ -1827,8 +1827,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "guard_gs_region_owner_transfer_item()",
               List.of("b.entity_workload_namespace=NEW.workload_namespace"),
               "guard_gs_region_owner_transfer()",
-              List.of("i.workload_namespace IS DISTINCT FROM b.entity_workload_namespace")),
-          Map.of());
+              List.of("i.workload_namespace IS DISTINCT FROM b.entity_workload_namespace")));
     }
   }
 
@@ -1848,8 +1847,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   "NEW.account_denial_kind IN ('CAPACITY_QUOTA_EXCEEDED', 'CAPACITY_EVALUATION_EXPIRED')",
                   "NEW.account_send_state IS NOT DISTINCT FROM OLD.account_send_state",
                   "OLD.account_send_state IS NULL OR OLD.account_send_state='MAY_HAVE_SENT'",
-                  "Execution custody prevents capacity evidence charge changes")),
-          Map.of());
+                  "Execution custody prevents capacity evidence charge changes")));
     }
   }
 
@@ -1865,8 +1863,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "guard_gs_capacity_evidence_charge()",
               List.of("t.admission_request_id=NEW.request_id"),
               "settle_gs_capacity_evidence_charge()",
-              List.of("t.admission_request_id=OLD.request_id")),
-          Map.of());
+              List.of("t.admission_request_id=OLD.request_id")));
     }
   }
 
@@ -1889,8 +1886,32 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "preserve_gs_region_dispatch_apply()",
               List.of("OR NEW.fence_readback IS NOT NULL"),
               "guard_gs_region_owner_transfer()",
-              List.of("Region transfer completion requires READ COMMITTED", "FOR UPDATE")),
-          Map.of());
+              List.of("Region transfer completion requires READ COMMITTED", "FOR UPDATE")));
+    }
+  }
+
+  @Test
+  void finalSendExpiryUpgradePreservesPopulatedCatalogAndAvoidsPrechargeScan() {
+    try (Fixture f = fixture("1065.0.22")) {
+      assertCapacityCatalogGuardUpgrade(
+          f,
+          "1065.0.23",
+          17,
+          "V1065.0.23__check_capacity_send_expiry_at_use.sql",
+          Map.of(
+              "guard_gs_capacity_evidence_charge()",
+              List.of("t.admission_request_id=NEW.request_id", "FOR SHARE"),
+              "settle_gs_capacity_evidence_charge()",
+              List.of(
+                  "FOR SHARE",
+                  "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN")));
+      var insertGuard = f.routines().get("guard_gs_capacity_evidence_charge()");
+      assertThat(insertGuard).doesNotContain("game_session_original_new_capacity_execution");
+      var sendGuard = f.routines().get("settle_gs_capacity_evidence_charge()");
+      assertThat(
+              sendGuard.indexOf(
+                  "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN"))
+          .isGreaterThan(sendGuard.indexOf("require_gs_capacity_evidence_active_room("));
     }
   }
 
@@ -1899,21 +1920,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String target,
       long priorEpoch,
       String script,
-      Map<String, List<String>> guardFragmentsByRoutine,
-      Map<String, String> addedTriggers) {
-    assertCapacityCatalogGuardUpgrade(
-        f, target, priorEpoch, script, guardFragmentsByRoutine, addedTriggers, Map.of(), Map.of());
-  }
-
-  private static void assertCapacityCatalogGuardUpgrade(
-      Fixture f,
-      String target,
-      long priorEpoch,
-      String script,
-      Map<String, List<String>> guardFragmentsByRoutine,
-      Map<String, String> changedTriggers,
-      Map<String, List<String>> addedConstraints,
-      Map<String, String> addedIndexes) {
+      Map<String, List<String>> guardFragmentsByRoutine) {
     f.populatePredecessor();
     assertThat(f.count("game_instances")).isGreaterThan(0L);
     assertThat(f.count("gameplay_command")).isGreaterThan(0L);
@@ -1941,9 +1948,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     var history = f.historyRows(false);
     var sequences = f.sequencePositions();
     var guards = f.guards();
-    changedTriggers.keySet().forEach(guards::remove);
     var constraints = f.constraints();
-    addedConstraints.keySet().forEach(constraints::remove);
     var indexes = f.indexes();
     var routines = f.routines();
     var routineIdentities = List.copyOf(routines.keySet());
@@ -1991,45 +1996,9 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     assertThat(installed.get("script", String.class)).isEqualTo(script);
     assertThat(installed.get("success", Boolean.class)).isTrue();
     assertThat(f.sequencePositions()).isEqualTo(sequences);
-    var installedGuards = f.guards();
-    assertThat(installedGuards).containsAllEntriesOf(guards);
-    assertThat(installedGuards.keySet())
-        .hasSize(guards.size() + changedTriggers.size())
-        .containsAll(changedTriggers.keySet());
-    var installedConstraints = f.constraints();
-    assertThat(installedConstraints).containsAllEntriesOf(constraints);
-    installedConstraints.keySet().removeAll(constraints.keySet());
-    int addedConstraintCount = addedConstraints.values().stream().mapToInt(List::size).sum();
-    assertThat(installedConstraints).hasSize(addedConstraintCount);
-    addedConstraints.forEach((key, definitions) -> {
-      if (key.equals(
-          "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation")) {
-        assertThat(installedConstraints).containsKey(key);
-        // PostgreSQL may render implicit varchar-to-text casts and grouping parentheses.
-        String actual =
-            installedConstraints
-                .get(key)
-                .replaceAll("[()\\s]+", "")
-                .replaceAll("(incarnation_digest|fence_dispatch_incarnation)::text", "$1");
-        assertThat(definitions)
-            .singleElement()
-            .satisfies(
-                definition -> assertThat(actual).isEqualTo(definition.replaceAll("[()\\s]+", "")));
-      } else {
-        definitions.forEach(definition ->
-            assertThat(installedConstraints.entrySet())
-                .filteredOn(entry ->
-                    entry.getKey().startsWith(key) && entry.getValue().contains(definition))
-                .hasSize(1));
-      }
-    });
-    var installedIndexes = f.indexes();
-    assertThat(installedIndexes).containsAllEntriesOf(indexes);
-    assertThat(installedIndexes.keySet())
-        .hasSize(indexes.size() + addedIndexes.size())
-        .containsAll(addedIndexes.keySet());
-    addedIndexes.forEach(
-        (index, fragment) -> assertThat(installedIndexes.get(index)).contains(fragment));
+    assertThat(f.guards()).isEqualTo(guards);
+    assertThat(f.constraints()).isEqualTo(constraints);
+    assertThat(f.indexes()).isEqualTo(indexes);
     var installedRoutines = f.routines();
     assertThat(installedRoutines).containsAllEntriesOf(routines);
     assertThat(installedRoutines.keySet())
@@ -2047,25 +2016,6 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String installedGuard = f.routines().get(routine);
       assertThat(installedGuard).isNotNull();
       fragments.forEach(fragment -> assertThat(installedGuard).contains(fragment));
-    });
-    changedTriggers.forEach((trigger, routine) -> {
-      String event =
-          switch (routine) {
-            case "settle_gs_capacity_evidence_charge()" -> "BEFORE DELETE OR UPDATE";
-            case "preserve_gs_region_fence_dispatch()" -> "BEFORE INSERT OR UPDATE";
-            case "reject_gs_capacity_close_after_final_receipt()",
-                "require_gs_region_fence_dispatch_completion()" ->
-                "BEFORE UPDATE";
-            case "require_gs_region_transfer_successor_installation()" -> "AFTER UPDATE";
-            case "require_gs_region_transfer_dispatch_incarnation()" ->
-                "BEFORE UPDATE OF incarnation_digest";
-            default -> "BEFORE INSERT";
-          };
-      assertThat(installedGuards.get(trigger))
-          .contains(event)
-          .contains("EXECUTE FUNCTION")
-          .contains(routine.substring(0, routine.indexOf('(')))
-          .matches("(?s).*:[OA]$");
     });
     var current = f.owner().capture(request());
     assertThat(current.catalog().catalogEpoch()).isEqualTo(priorEpoch + 1);

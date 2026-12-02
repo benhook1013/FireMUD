@@ -590,39 +590,39 @@ class AccountTenantCapacityGrpcServiceTest {
       when(reservation.get("mutation_digest", String.class))
           .thenReturn(
               retainedReservation == RetainedReservation.MISMATCHED_POSITIVE
-                  ? "wrong-digest"
+                  ? CapacityAdmissionTestFixture.playerRequest(false).mutationDigest()
                   : request.mutationDigest());
       when(reservation.get("admission_attempt_id", UUID.class))
           .thenReturn(
               retainedReservation == RetainedReservation.MISMATCHED_ATTEMPT
-                  ? UUID.randomUUID()
+                  ? WRONG_ATTEMPT_ID
                   : request.admissionAttemptId());
-      when(reservation.get("capacity_rearm_fence", Long.class)).thenReturn(1L);
+      when(reservation.get("capacity_rearm_fence", Long.class))
+          .thenReturn(request.capacityRearmFence());
       when(reservation.get("canonical_payload", byte[].class))
           .thenReturn(
               retainedReservation == RetainedReservation.MISMATCHED_CANONICAL_PAYLOAD
-                  ? new byte[] {0}
+                  ? CapacityAdmissionDigest.preimage(
+                      CapacityAdmissionTestFixture.playerRequest(false))
                   : CapacityAdmissionDigest.preimage(request));
       when(reservation.get("caller_workload", String.class))
           .thenReturn(request.evidence().callerWorkload());
-      if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
-        when(reservation.get("tenant_uuid", UUID.class)).thenReturn(request.identity().tenantId());
-        when(reservation.get("request_id", UUID.class)).thenReturn(request.identity().requestId());
-        when(reservation.get("admission_id", UUID.class))
-            .thenReturn(request.identity().admissionId());
-        when(reservation.get("reservation_id", UUID.class)).thenReturn(UUID.randomUUID());
-        when(reservation.get("reservation_fence", Long.class)).thenReturn(1L);
-        when(reservation.get("expires_at", OffsetDateTime.class))
-            .thenReturn(
-                request
-                    .evidence()
-                    .expiresAt()
-                    .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
-                    .atOffset(java.time.ZoneOffset.UTC));
-        when(reservation.get("state", String.class)).thenReturn("RESERVED");
-        when(reservation.get("evaluation_identity", String.class))
-            .thenReturn(request.evidence().evaluationIdentity());
-      }
+      when(reservation.get("tenant_uuid", UUID.class)).thenReturn(request.identity().tenantId());
+      when(reservation.get("request_id", UUID.class)).thenReturn(request.identity().requestId());
+      when(reservation.get("admission_id", UUID.class))
+          .thenReturn(request.identity().admissionId());
+      when(reservation.get("reservation_id", UUID.class)).thenReturn(UUID.randomUUID());
+      when(reservation.get("reservation_fence", Long.class)).thenReturn(1L);
+      when(reservation.get("expires_at", OffsetDateTime.class))
+          .thenReturn(
+              request
+                  .evidence()
+                  .expiresAt()
+                  .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+                  .atOffset(java.time.ZoneOffset.UTC));
+      when(reservation.get("state", String.class)).thenReturn("RESERVED");
+      when(reservation.get("evaluation_identity", String.class))
+          .thenReturn(request.evidence().evaluationIdentity());
     }
     when(dsl.fetchOne(reservationSql, reservationKey)).thenReturn(reservation);
 

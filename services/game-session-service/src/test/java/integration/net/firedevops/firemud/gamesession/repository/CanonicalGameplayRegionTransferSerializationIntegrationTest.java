@@ -226,15 +226,13 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
       CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
           proof.sql, original.transitionId());
-      // Once ABORTED commits, the locked PROVISIONAL check refuses any new charge for it.
+      // A previously aborted original refuses assignment before charge preparation. The
+      // concurrent-abort case below exercises the later locked PROVISIONAL gate separately.
       var afterAbort = proof.newControlledExecution();
-      // The locked PROVISIONAL check refuses before the budget's retained-origin rule is reached.
       assertThatThrownBy(() -> proof.precharge(afterAbort))
-          .isInstanceOf(RuntimeException.class)
-          .satisfies(refusal ->
-              assertThat(refusal.getStackTrace())
-                  .noneMatch(frame ->
-                      frame.getClassName().endsWith("CanonicalGameplayCapacityEvidenceBudget")));
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessageContaining(
+              "The persisted transition and candidate inventory do not form one exact target");
       assertThat(
               proof.sql.fetchCount(
                   org.jooq.impl.DSL.table("game_session_capacity_evidence_charge"),
@@ -464,7 +462,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               failure -> {
                 assertThat(failure.getSQLState()).isEqualTo("23514");
                 assertThat(failure.getMessage())
-                    .contains("Capacity evidence source or predecessor coverage is unavailable");
+                    .contains("Capacity evidence source is unavailable");
               });
 
       assertThat(

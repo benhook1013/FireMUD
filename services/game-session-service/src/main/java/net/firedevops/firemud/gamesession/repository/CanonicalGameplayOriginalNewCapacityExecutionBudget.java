@@ -627,7 +627,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   /** Both acquisition and statements run only inside the capped resource worker. */
   DSLContext sql(DSLContext source) {
     check();
-    return contexts.computeIfAbsent(source, original -> scopedSql(original, null));
+    synchronized (contexts) {
+      return contexts.computeIfAbsent(source, original -> scopedSql(original, null));
+    }
   }
 
   /** Uses the same operation budget for one transaction with an additional commit guard. */
