@@ -24,13 +24,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DataSourceConnectionProvider;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.postgresql.jdbc.PgConnection;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -59,11 +57,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
-
-  @BeforeAll
-  static void awaitReady() {
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
-  }
 
   @Override
   PostgreSQLContainer<?> postgresContainer() {

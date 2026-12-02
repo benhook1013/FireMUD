@@ -494,7 +494,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         null);
   }
 
-  private PreparationSubmission issuePreparation(FenceDispatch dispatch) {
+  private PreparationSubmission issuePreparation(FenceDispatch dispatch, long claimCutoffNanos) {
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
@@ -506,6 +506,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
               || row.get("fence_readback", byte[].class) != null) throw unavailable();
           if (clock.millis() >= dispatch.observationExpiry()) throw unavailable();
           if (issued.length >= 16) return null;
+          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
           UUID nonce = UUID.randomUUID();
           if (tx.execute(
                   "UPDATE "
@@ -515,6 +516,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   dispatch.item.transferId(),
                   dispatch.item.ordinal())
               != 1) throw unavailable();
+          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
           // Only this acknowledged transaction creator gets the non-reconstructible one-use
           // capability.
           return new PreparationSubmission(dispatch.item, dispatch.id, nonce);
@@ -577,7 +579,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           if (Boolean.TRUE.equals(row.get("fence_apply_issued", Boolean.class))) return false;
           // Recheck after the locks and again after the write, before commit: a claim that Redis
           // could no longer honour stays unissued. Only commit latency remains.
-          requireBeforeApplyCutoff(dispatch, claimCutoffNanos);
+          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
           if (tx.execute(
                   "UPDATE "
                       + ITEM
@@ -585,14 +587,14 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   dispatch.item.transferId(),
                   dispatch.item.ordinal())
               != 1) throw unavailable();
-          requireBeforeApplyCutoff(dispatch, claimCutoffNanos);
+          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
           // Only the acknowledged issuer may submit APPLY. Every reconstructed owner observes
           // only.
           return true;
         });
   }
 
-  private void requireBeforeApplyCutoff(FenceDispatch dispatch, long claimCutoffNanos) {
+  private void requireBeforeFenceClaimCutoff(FenceDispatch dispatch, long claimCutoffNanos) {
     if (clock.millis() >= dispatch.observationExpiry() || System.nanoTime() - claimCutoffNanos >= 0)
       throw unavailable();
   }
@@ -870,10 +872,20 @@ final class CanonicalGameplayRegionOwnerTransferRepository
 
   @Override
   public Context readCurrent(UUID transferId, long targetOrdinal, long deadline) {
-    if (admitted.get() == null)
-      return within(deadline, ignored -> readCurrent(transferId, targetOrdinal, deadline));
-    if (deadline < admitted.get().absoluteDeadlineMillis()) throw unavailable();
-    return sql()
+    var budget = admitted.get();
+    if (budget == null)
+      return within(deadline, scope -> readCurrent(transferId, targetOrdinal, scope));
+    if (deadline < budget.absoluteDeadlineMillis()) throw unavailable();
+    return readCurrent(transferId, targetOrdinal, budget);
+  }
+
+  @Override
+  public Context readCurrent(
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return budget
+        .sql(dsl)
         .transactionResult(configuration -> {
           DSLContext transaction = DSL.using(configuration);
           transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
@@ -925,11 +937,20 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   @Override
   public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
       UUID transitionId, CanonicalGameplayTenantGameplayTagRepository sourceTags, long deadline) {
-    if (admitted.get() == null)
-      return within(deadline, ignored -> readAssignment(transitionId, sourceTags, deadline));
-    if (deadline < admitted.get().absoluteDeadlineMillis()) throw unavailable();
+    var budget = admitted.get();
+    if (budget == null)
+      return within(deadline, scope -> readAssignment(transitionId, sourceTags, scope));
+    if (deadline < budget.absoluteDeadlineMillis()) throw unavailable();
+    return readAssignment(transitionId, sourceTags, budget);
+  }
+
+  @Override
+  public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
+      UUID transitionId,
+      CanonicalGameplayTenantGameplayTagRepository sourceTags,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     return sourceTags
-        .withCapacityExecutionDsl(sql())
+        .withCapacityExecutionDsl(budget.sql(dsl))
         .readAssignmentForRetainedCapacityExecution(transitionId);
   }
 
@@ -1427,9 +1448,9 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       return sealedNonce;
     }
 
-    PreparationSubmission issuePreparation() {
+    PreparationSubmission issuePreparation(long claimCutoffNanos) {
       if (repository == null || sealed()) throw unavailable();
-      return repository.issuePreparation(this);
+      return repository.issuePreparation(this, claimCutoffNanos);
     }
 
     void seal(CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.PreparedTransferReceipt proof) {

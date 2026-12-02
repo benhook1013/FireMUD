@@ -175,7 +175,8 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             var proof =
                 repository.qualify(transferId, before, after, budget.absoluteDeadlineMillis());
             var installed =
-                new CanonicalGameplayRegionRuntimeStatusRepository(budget.sql(dsl))
+                new CanonicalGameplayRegionRuntimeStatusRepository(
+                        budget.sqlWithCommitGuard(dsl, proof::requireFresh))
                     .installOwner(
                         source,
                         prior.regionEpoch(),

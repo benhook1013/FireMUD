@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -353,7 +354,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   }
 
   /** Recovers the same live first-owner grant; never acquires or replaces a lease. */
-  LeaseGrant readRetainedInitialGrant(
+  Optional<LeaseGrant> readRetainedInitialGrant(
       CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
       CanonicalGameplayRegionRuntimeStatus status,
       RuntimeIdentity identity) {
@@ -379,7 +380,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         preparation, status, (CanonicalGameplayOriginalNewCapacityExecutionBudget) null);
   }
 
-  private LeaseGrant readRetainedInitialGrant(
+  private Optional<LeaseGrant> readRetainedInitialGrant(
       CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
       CanonicalGameplayRegionRuntimeStatus status,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
@@ -397,8 +398,12 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                   source.tenantId(), source.gameInstanceId(), source.regionId()));
       tokenBytes = await(() -> commands.get(key), budget);
       Long ttl = await(() -> commands.pttl(key), budget);
-      if (tokenBytes == null || tokenBytes.length != 36 || ttl == null || ttl <= 0)
-        throw unavailable();
+      if (ttl == null) throw unavailable();
+      // Redis PTTL -2 proves the scoped key is absent. A zero TTL, or expiry between GET
+      // and PTTL, proves this retained grant can no longer be recovered. Inconsistent or
+      // persistent-key replies remain unavailable rather than authorizing a fresh acquire.
+      if (ttl == -2L || ttl == 0L) return Optional.empty();
+      if (tokenBytes == null || tokenBytes.length != 36 || ttl < 0L) throw unavailable();
       String token = new String(tokenBytes, StandardCharsets.US_ASCII);
       UUID parsed = UUID.fromString(token);
       if (!parsed.toString().equals(token) || parsed.equals(new UUID(0L, 0L))) throw unavailable();
@@ -406,7 +411,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           new LeaseGrant(
               source, status.regionEpoch(), token, status.ownerService(), status.ownerInstanceId());
       if (!grant.tokenCorrelation().equals(status.leaseTokenCorrelation())) throw unavailable();
-      return grant;
+      return Optional.of(grant);
     } catch (RuntimeException failure) {
       primary = unavailable(failure);
       throw primary;
@@ -547,7 +552,6 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         synchronized (this) {
           requireNoAmbientTransaction();
           if (closed || initialized || retainedWorkInFlight) {
-            workLifetime.complete(null);
             throw unavailable();
           }
           retainedWorkInFlight = true;
@@ -667,9 +671,12 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       }
     }
 
-    /** Refuses before the SQL claim if the frozen Redis cutoff may already have passed. */
+    /** Refuses a cancelled claim or a claim past the frozen Redis cutoff. */
     void requireBeforeRedisCutoff() {
-      if (System.nanoTime() - redisCutoffNanos >= 0) throw unavailable();
+      if (budget != null) budget.check();
+      if (Context.current().isCancelled()
+          || Thread.currentThread().isInterrupted()
+          || System.nanoTime() - redisCutoffNanos >= 0) throw unavailable();
     }
 
     LeaseGrant initialize(

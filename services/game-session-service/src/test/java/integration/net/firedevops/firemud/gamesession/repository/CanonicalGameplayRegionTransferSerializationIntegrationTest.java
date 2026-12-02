@@ -1273,6 +1273,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
             .isEqualTo("COMPLETED");
         int blockerPid = terminalSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
 
+        String readVerifiedRound =
+            "SELECT verified_round FROM game_session_region_owner_transfer_item"
+                + " WHERE transfer_id=? AND target_ordinal=0";
+        UUID verifiedRound =
+            terminalSql.fetchSingle(readVerifiedRound, transferId).get(0, UUID.class);
         UUID lateRound = UUID.randomUUID();
         Future<String> lateVerification =
             executor.submit(() -> {
@@ -1311,15 +1316,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                         transferId)
                     .intoMap())
             .containsEntry("state", "COMPLETED");
-        assertThat(
-                proof
-                    .sql
-                    .fetchSingle(
-                        "SELECT verified_round FROM game_session_region_owner_transfer_item"
-                            + " WHERE transfer_id=? AND target_ordinal=0",
-                        transferId)
-                    .get(0, UUID.class))
-            .isNotEqualTo(lateRound);
+        assertThat(proof.sql.fetchSingle(readVerifiedRound, transferId).get(0, UUID.class))
+            .isEqualTo(verifiedRound);
       }
     }
   }
@@ -1622,9 +1620,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                 assertThat(failure.getSQLState()).isEqualTo("23514");
                 assertThat(failure.getServerErrorMessage()).isNotNull();
                 assertThat(failure.getServerErrorMessage().getMessage())
-                    .isIn(
-                        "Region transfer completion lacks its exact installed successor",
-                        "Region transfer completion lacks its exact installed successor");
+                    .isEqualTo("Region transfer completion lacks its exact installed successor");
               });
       assertThat(proof.transferImage(transfer)).isEqualTo(frozen);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);

@@ -171,6 +171,55 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
+  void scopedCommitGuardRefusalStillAllowsRollbackAndPoolRelease() throws SQLException {
+    ConnectionProvider provider = mock();
+    Connection refusedRaw = mock();
+    Connection freshRaw = mock();
+    when(provider.acquire()).thenReturn(refusedRaw, freshRaw);
+    when(refusedRaw.getAutoCommit()).thenReturn(false);
+    when(freshRaw.getAutoCommit()).thenReturn(false);
+    var guardCalls = new AtomicInteger();
+    Runnable commitGuard =
+        () -> {
+          if (guardCalls.incrementAndGet() == 1) {
+            throw new IllegalStateException("controlled commit guard refusal");
+          }
+        };
+    DSLContext source = source(provider);
+
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+        CLOCK,
+        Long.MAX_VALUE,
+        budget -> {
+          ConnectionProvider scoped =
+              budget.sqlWithCommitGuard(source, commitGuard).configuration().connectionProvider();
+          Connection refused = java.util.Objects.requireNonNull(scoped.acquire());
+          assertThatThrownBy(refused::commit)
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessage("controlled commit guard refusal");
+          org.assertj.core.api.Assertions.assertThatCode(refused::rollback)
+              .doesNotThrowAnyException();
+          scoped.release(refused);
+
+          Connection fresh = java.util.Objects.requireNonNull(scoped.acquire());
+          org.assertj.core.api.Assertions.assertThatCode(fresh::commit).doesNotThrowAnyException();
+          // jOOQ's pool cleanup reset follows the successful commit without rechecking the guard.
+          org.assertj.core.api.Assertions.assertThatCode(() -> fresh.setAutoCommit(true))
+              .doesNotThrowAnyException();
+          scoped.release(fresh);
+          return null;
+        });
+
+    assertThat(guardCalls).hasValue(2);
+    verify(refusedRaw, never()).commit();
+    verify(refusedRaw).rollback();
+    verify(freshRaw).commit();
+    verify(freshRaw).setAutoCommit(true);
+    verify(provider).release(refusedRaw);
+    verify(provider).release(freshRaw);
+  }
+
+  @Test
   void ownedResultDisposesExactlyOnceAfterCallerCancellation() throws Exception {
     var started = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -334,11 +383,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         .thenAnswer(ignored -> token.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     when(commands.pttl(any(byte[].class))).thenReturn(ttlRead);
     when(ttlRead.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1000L);
-    assertThat(owner.readRetainedInitialGrant(preparation, status, identity).tokenCorrelation())
+    assertThat(
+            owner
+                .readRetainedInitialGrant(preparation, status, identity)
+                .orElseThrow()
+                .tokenCorrelation())
         .isEqualTo(correlation);
     when(ttlRead.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(-2L);
-    assertThatThrownBy(() -> owner.readRetainedInitialGrant(preparation, status, identity))
-        .isInstanceOf(IllegalStateException.class);
+    assertThat(owner.readRetainedInitialGrant(preparation, status, identity)).isEmpty();
     when(ttlRead.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1000L);
     when(tokenRead.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
         .thenAnswer(ignored ->

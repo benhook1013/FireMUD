@@ -1065,15 +1065,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   void genuineAccountAndIssuerAcknowledgementsCannotSubstituteForMissingRegionAcknowledgement()
       throws Exception {
     repairAccountMember();
-    // Advance the inventory watermark beyond the completed Account repair without installing a
-    // region acknowledgement, so the test reaches the specific missing-region guard.
-    assertThat(
-            fixture
-                .dsl()
-                .execute(
-                    "UPDATE game_session_canonical_binding_inventory_clock SET inventory_revision ="
-                        + " inventory_revision + 1 WHERE singleton_id = 1"))
-        .isOne();
+    assertThatThrownBy(() -> inventory.readOriginalNewFinalAdmissionSource(decision))
+        .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+    // Reach the specific missing-region guard after another real inventory mutation.
+    fixture.prepareOtherControllerNew("unrelated-before-missing-region-read");
     String rows = sqlImage();
     Map<String, String> physical = physicalImage();
     assertThatThrownBy(() -> inventory.readOriginalNewFinalAdmissionSource(decision))

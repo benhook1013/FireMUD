@@ -282,14 +282,13 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     requireAvailable(OwnerKind.REGION_OWNER_TRANSFER);
     long absoluteDeadlineMillis = budget.absoluteDeadlineMillis();
     CurrentContext before =
-        loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, absoluteDeadlineMillis);
+        loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, budget);
     budget.check();
     return observeCurrentContext(
         before,
         () -> {
           budget.check();
-          return loadRegionOwnerTransferCurrentContext(
-              transferId, targetOrdinal, absoluteDeadlineMillis);
+          return loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, budget);
         },
         absoluteDeadlineMillis);
   }
@@ -491,10 +490,12 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   }
 
   private CurrentContext loadRegionOwnerTransferCurrentContext(
-      UUID transferId, long targetOrdinal, long deadline) {
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction();
     CanonicalGameplayRegionOwnerTransferObservationSource.Context context =
-        regionOwnerTransferSource.readCurrent(transferId, targetOrdinal, deadline);
+        regionOwnerTransferSource.readCurrent(transferId, targetOrdinal, budget);
     if (context == null
         || !transferId.equals(context.transferId())
         || targetOrdinal != context.targetOrdinal()) {
@@ -502,7 +503,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     }
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
         regionOwnerTransferSource.readAssignment(
-            context.transitionId(), tenantTagRepository, deadline);
+            context.transitionId(), tenantTagRepository, budget);
     if (assignment == null
         || !assignment.isBindingTransition()
         || !context.transitionId().equals(assignment.transitionId())
