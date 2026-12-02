@@ -568,6 +568,119 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(checkout.confirmations()).isZero();
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void incompleteInitialCheckoutRollsBackAndNormalWriterCommits(boolean includeDispatch) {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    UUID subscriptionId = checkout.invoice().subscriptionId();
+    var dispatch =
+        checkout.prepareConfirmationDispatch(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD,
+            () -> {
+              long previousConsumptions = count(c, "account_recent_reauthentication_consumptions");
+              // Each statement succeeds. The incomplete journal is refused at transaction commit.
+              assertSqlState(
+                  "23514",
+                  "First-invoice consent requires its initial dispatch and authorization at commit",
+                  () ->
+                      in(
+                          c,
+                          () -> {
+                            assertThat(
+                                    c.dsl()
+                                        .execute(
+                                            """
+                                            INSERT INTO account_recent_reauthentication_consumptions
+                                                (evidence_id, request_id, account_uuid, purpose,
+                                                 creation_operation_id, consumed_at)
+                                            SELECT proof.evidence_id, proof.request_id, proof.account_uuid,
+                                                proof.purpose, proof.creation_operation_id, proof.issued_at
+                                            FROM subscription_first_invoice_operation_fences fence
+                                            JOIN account_recent_reauthentication_evidence proof
+                                                ON proof.evidence_id = fence.reauthentication_evidence_id
+                                            WHERE fence.subscription_id = ?
+                                            """,
+                                            subscriptionId))
+                                .isOne();
+                            assertThat(
+                                    c.dsl()
+                                        .execute(
+                                            """
+                                            INSERT INTO subscription_first_invoice_confirmations
+                                                (request_id, subscription_id, account_uuid, tuple_digest,
+                                                 expected_row_version, reauthentication_evidence_id,
+                                                 provider_idempotency_id, lifecycle_request_id, audit_event_id,
+                                                 consented_at, valid_until)
+                                            SELECT fence.request_id, fence.subscription_id, fence.account_uuid,
+                                                fence.tuple_digest, fence.expected_row_version, proof.evidence_id,
+                                                ?, ?, ?, proof.issued_at,
+                                                LEAST(fence.invoice_expires_at, proof.issued_at
+                                                    + (proof.recent_age_seconds - proof.max_clock_skew_seconds)
+                                                    * INTERVAL '1 second')
+                                            FROM subscription_first_invoice_operation_fences fence
+                                            JOIN account_recent_reauthentication_evidence proof
+                                                ON proof.evidence_id = fence.reauthentication_evidence_id
+                                            WHERE fence.subscription_id = ?
+                                            """,
+                                            UUID.randomUUID(),
+                                            UUID.randomUUID(),
+                                            UUID.randomUUID(),
+                                            subscriptionId))
+                                .isOne();
+                            if (includeDispatch) {
+                              assertThat(
+                                      c.dsl()
+                                          .execute(
+                                              """
+                                              INSERT INTO subscription_first_invoice_dispatches
+                                                  (request_id, subscription_id, authorized_at)
+                                              SELECT request_id, subscription_id, consented_at
+                                              FROM subscription_first_invoice_confirmations
+                                              WHERE subscription_id = ?
+                                              """,
+                                              subscriptionId))
+                                  .isOne();
+                            }
+                            return true;
+                          }));
+              assertThat(count(c, "account_recent_reauthentication_consumptions"))
+                  .isEqualTo(previousConsumptions);
+              assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
+              assertThat(count(c, "subscription_first_invoice_dispatches")).isZero();
+              assertThat(count(c, "subscription_first_invoice_authorizations")).isZero();
+            });
+    assertThat(
+            one(
+                    c,
+                    """
+                    SELECT auth.authorization_version
+                    FROM subscription_first_invoice_confirmations consent
+                    JOIN subscription_first_invoice_dispatches dispatch
+                        USING (request_id, subscription_id, created_transaction_id)
+                    JOIN subscription_first_invoice_authorizations auth
+                        USING (request_id, subscription_id, created_transaction_id)
+                    WHERE consent.request_id = ? AND consent.subscription_id = ?
+                        AND auth.reauthentication_evidence_id = consent.reauthentication_evidence_id
+                    """,
+                    dispatch.requestId(),
+                    subscriptionId)
+                .get(0, Long.class))
+        .isEqualTo(1L);
+    assertThat(checkout.confirmations()).isZero();
+  }
+
   @Test
   void signedSuccessJournalUsesTheExactOriginalConsentSecond() throws Exception {
     Context c = context("latest");
