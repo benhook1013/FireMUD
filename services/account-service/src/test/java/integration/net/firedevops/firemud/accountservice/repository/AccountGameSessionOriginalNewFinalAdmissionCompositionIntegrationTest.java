@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.protobuf.ByteString;
@@ -472,10 +473,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       try {
         session.installConfirmationFault();
         try {
-          assertThatThrownBy(session::complete).isInstanceOf(IllegalStateException.class);
-          assertThat(session.confirmationFaultReached())
-              .as("SQL confirmation trigger reached")
-              .isTrue();
+          Throwable failure = catchThrowable(session::complete);
+          assertThat(failure).isInstanceOf(IllegalStateException.class);
+          if (!session.confirmationFaultReached()) {
+            throw new AssertionError("SQL confirmation trigger was not reached", failure);
+          }
         } finally {
           session.removeConfirmationFault();
         }
