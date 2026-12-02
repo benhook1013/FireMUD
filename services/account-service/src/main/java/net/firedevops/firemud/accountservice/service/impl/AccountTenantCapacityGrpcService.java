@@ -91,7 +91,7 @@ public final class AccountTenantCapacityGrpcService
             TenantCapacityAdmissionGrpcCodec.toRefusal(
                 request, denied.code(), denied.durableDenialId());
       } catch (RuntimeException internal) {
-        observer.onError(Status.INTERNAL.asRuntimeException());
+        observer.onError(Failure.INTERNAL.toStatusException());
         return;
       }
     } catch (org.jooq.exception.DataAccessException
@@ -100,78 +100,16 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     try {
       observer.onNext(result);
-      observer.onCompleted();
     } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
-    }
-  }
-
-  @Override
-  public void readTenantCapacityQuotaDenial(
-      CommitTenantCapacityAdmissionRequest wire,
-      StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
-    Objects.requireNonNull(observer);
-    final String peer;
-    try {
-      peer = guard.requireQuotaDenialReader();
-    } catch (StatusRuntimeException denied) {
-      observer.onError(Failure.AUTH_UNAVAILABLE.toStatusException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
-    if (TransactionSynchronizationManager.isActualTransactionActive()
-        || TransactionSynchronizationManager.isSynchronizationActive()) {
-      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
-      return;
-    }
-    final Request request;
-    try {
-      request = TenantCapacityAdmissionGrpcCodec.parseRequest(wire);
-    } catch (IllegalArgumentException | ArithmeticException invalid) {
-      observer.onError(Failure.INVALID_ARGUMENT.toStatusException());
-      return;
-    }
-    if (!request.evidence().callerWorkload().equals(peer)) {
-      observer.onError(Failure.PERMISSION_DENIED.toStatusException());
-      return;
-    }
-    final CommitTenantCapacityAdmissionResponse result;
-    try {
-      var denialId = owner.readRetainedQuotaDenial(request, peer);
-      if (denialId == null) {
-        observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
-        return;
-      }
-      result =
-          TenantCapacityAdmissionGrpcCodec.toRefusal(
-              request, Failure.CAPACITY_QUOTA_EXCEEDED, denialId);
-    } catch (CapacityException denied) {
-      Failure code =
-          switch (denied.code()) {
-            case INVALID_ARGUMENT, PERMISSION_DENIED -> denied.code();
-            default -> Failure.ENTITLEMENT_UNAVAILABLE;
-          };
-      observer.onError(code.toStatusException());
-      return;
-    } catch (org.jooq.exception.DataAccessException
-        | org.springframework.dao.DataAccessException
-        | org.springframework.transaction.TransactionException unavailable) {
-      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
-      return;
-    } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
-      return;
-    }
-    try {
-      observer.onNext(result);
-      observer.onCompleted();
-    } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
-    }
+    observer.onCompleted();
   }
 
   @Override
@@ -188,7 +126,8 @@ public final class AccountTenantCapacityGrpcService
     }
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
-      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+      observer.onError(
+          Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(Status.Code.FAILED_PRECONDITION));
       return;
     }
     final Request request;
@@ -202,17 +141,16 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.PERMISSION_DENIED.toStatusException());
       return;
     }
-    CommitTenantCapacityAdmissionResponse result;
+    final CommitTenantCapacityAdmissionResponse result;
     try {
-      try {
-        result =
-            TenantCapacityAdmissionGrpcCodec.toResponse(
-                request, owner.readRetainedAdmissionOutcome(request, peer));
-      } catch (CapacityException denied) {
-        if (denied.code() != Failure.CAPACITY_QUOTA_EXCEEDED) throw denied;
+      var outcome = owner.readRetainedAdmissionOutcome(request, peer);
+      if (outcome.reservation() != null) {
+        result = TenantCapacityAdmissionGrpcCodec.toResponse(request, outcome.reservation());
+      } else {
+        var denial = outcome.denial();
         result =
             TenantCapacityAdmissionGrpcCodec.toRefusal(
-                request, denied.code(), denied.durableDenialId());
+                request, denial.code(), denial.durableDenialId());
       }
     } catch (CapacityException denied) {
       Failure code =
@@ -228,14 +166,75 @@ public final class AccountTenantCapacityGrpcService
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
     try {
       observer.onNext(result);
-      observer.onCompleted();
     } catch (RuntimeException callback) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
     }
+    observer.onCompleted();
+  }
+
+  @Override
+  public void readTenantCapacityAdmissionReservation(
+      CommitTenantCapacityAdmissionRequest wire,
+      StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+    Objects.requireNonNull(observer);
+    final String peer;
+    try {
+      peer = guard.requireAdmissionReservationReader();
+    } catch (StatusRuntimeException denied) {
+      observer.onError(Failure.AUTH_UNAVAILABLE.toStatusException());
+      return;
+    }
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      observer.onError(
+          Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(Status.Code.FAILED_PRECONDITION));
+      return;
+    }
+    final Request request;
+    try {
+      request = TenantCapacityAdmissionGrpcCodec.parseRequest(wire);
+    } catch (IllegalArgumentException | ArithmeticException invalid) {
+      observer.onError(Failure.INVALID_ARGUMENT.toStatusException());
+      return;
+    }
+    if (!request.evidence().callerWorkload().equals(peer)) {
+      observer.onError(Failure.PERMISSION_DENIED.toStatusException());
+      return;
+    }
+    final CommitTenantCapacityAdmissionResponse result;
+    try {
+      result =
+          TenantCapacityAdmissionGrpcCodec.toResponse(
+              request, owner.readRetainedAdmissionReservation(request, peer));
+    } catch (CapacityException denied) {
+      Failure code =
+          switch (denied.code()) {
+            case INVALID_ARGUMENT, PERMISSION_DENIED -> denied.code();
+            default -> Failure.ENTITLEMENT_UNAVAILABLE;
+          };
+      observer.onError(code.toStatusException());
+      return;
+    } catch (org.jooq.exception.DataAccessException
+        | org.springframework.dao.DataAccessException
+        | org.springframework.transaction.TransactionException unavailable) {
+      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+      return;
+    } catch (RuntimeException internal) {
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
+    }
+    try {
+      observer.onNext(result);
+    } catch (RuntimeException callback) {
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
+    }
+    observer.onCompleted();
   }
 }

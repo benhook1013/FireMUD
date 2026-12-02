@@ -4,7 +4,7 @@ self-hosted-runner:
 
 # GitHub Actions added concurrency.queue in May 2026. The repository-pinned
 # actionlint release does not parse it, so suppress only that known parser lag
-# in workflows that use the shared preview or trusted runtime dispatch queue.
+# only in workflows explicitly using this documented queue option.
 paths:
   .github/workflows/preview.yml:
     ignore:
@@ -15,6 +15,11 @@ paths:
   .github/workflows/hosted-identity-request.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/runtime-images.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'
+      # Provider-supported job cache permissions validated by the runtime image contract.
+      - 'unexpected key "cache-mode" for "job" section'
   .github/workflows/preview-cleanup-proof.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
@@ -23,9 +28,3 @@ paths:
     # pinned actionlint release recognizes it.
     ignore:
       - 'label "ubuntu-26\.04" is unknown.*'
-  .github/workflows/runtime-images.yml:
-    ignore:
-      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
-  .github/workflows/publish-pr-runtime-images.yml:
-    ignore:
-      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

@@ -178,8 +178,27 @@ async function noWrites(config, reject = false) {
         + ': `' + conclusion + '`'));
     }
   }
+  const moduleJobs = [
+    row('Build and Test (recovery-controller-service / full)', 995),
+    row('Build and Test (common-redis-contracts / full)', 996),
+  ];
+  const newModules = harness({jobs: [...clone(jobs), ...moduleJobs]});
+  await newModules.run();
+  assert.match(newModules.calls.creates[0].body, /All validation checks passed/);
+  for (const failedModule of moduleJobs) {
+    const moduleFailure = harness({jobs: [...clone(jobs), ...moduleJobs.map(job =>
+      job.id === failedModule.id ? {...job, conclusion: 'failure'} : job)]});
+    await moduleFailure.run();
+    assert.match(moduleFailure.calls.creates[0].body, /One or more validation checks failed/);
+    assert.match(moduleFailure.calls.creates[0].body, /Service build\/test matrix: `failure`/);
+    assert.doesNotMatch(moduleFailure.calls.creates[0].body, /All validation checks passed/);
+  }
   const metadataSplit = clone(jobs);
   for (const job of metadataSplit) { job.conclusion = 'skipped'; job.steps = []; }
+  const metadataGate = metadataSplit.find(job => job.name === 'Validation Gate');
+  metadataGate.conclusion = 'success';
+  metadataGate.steps = jobs.find(job => job.name === 'Validation Gate').steps.filter(
+    step => step.name === 'Declare dev tool contract split');
   assert.equal((await noWrites({ jobs: metadataSplit })).comments.length, 0);
   // A later native run publishes first; a delayed older callback may neither rewrite it nor delete it as a duplicate.
   const newerSource = { ...clone(source), id: 71, run_number: 8 };

@@ -2,7 +2,6 @@ package net.firedevops.firemud.accountservice.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 
 import com.stripe.exception.StripeException;
@@ -24,6 +23,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.RecoveryTiming;
@@ -62,9 +63,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.core.Ordered;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -457,6 +462,159 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
+  void commandClaimUsesTheDatabaseAuthorizationDeadline() {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    var databaseNow = one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+    f.clock().advance(Duration.between(f.clock().instant(), databaseNow.minusSeconds(300)));
+    var dispatch =
+        checkout.prepareConfirmationDispatch(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    assertThat(f.clock().instant()).isBefore(dispatch.validUntil());
+    assertThat(dispatch.validUntil()).isBefore(databaseNow);
+    assertSqlState(
+        "23514",
+        "First-invoice command authorization expired before database claim",
+        () ->
+            in(
+                c,
+                () ->
+                    checkout
+                        .payments()
+                        .claimCommand(dispatch, checkout.invoice().ownerAccountId())));
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+    assertThat(checkout.confirmations()).isZero();
+  }
+
+  @Test
+  void signedSuccessJournalUsesTheExactOriginalConsentSecond() throws Exception {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    var dispatch = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    var consent =
+        one(
+                c,
+                "SELECT consented_at FROM subscription_first_invoice_confirmations WHERE request_id = ?",
+                dispatch.requestId())
+            .get(0, OffsetDateTime.class);
+    var signed = checkout.signedSuccess();
+    var sameSecond = checkout.verifier().verify(signed.payload(), signed.signature());
+    assertThat(sameSecond.eventCreatedAtEpochSeconds()).isEqualTo(consent.toEpochSecond());
+    var earlier =
+        checkout.signWebhookPayload(
+            signed
+                .payload()
+                .replace("evt_", "evt_before_consent_")
+                .replace(
+                    "\"created\":" + sameSecond.eventCreatedAtEpochSeconds() + ",",
+                    "\"created\":" + (consent.toEpochSecond() - 1) + ","));
+    var verified = checkout.verifier().verify(earlier.payload(), earlier.signature());
+    in(c, () -> new StripeEventInboxRepository(c.dsl()).retainOrReplay(verified));
+    assertThat(
+            one(
+                    c,
+                    "SELECT account_first_invoice_signed_success_retained(?, false)",
+                    checkout.invoice().paymentIntentId())
+                .get(0, Boolean.class))
+        .isTrue();
+    assertSqlState(
+        "23514",
+        "First-invoice signed success requires a verified event at or after original consent",
+        () ->
+            c.setup()
+                .execute(
+                    "INSERT INTO subscription_first_invoice_success_evidence "
+                        + "(request_id, subscription_id, provider_event_id, event_payload_digest, "
+                        + "tuple_digest, observed_at) VALUES (?, ?, ?, ?, ?, clock_timestamp())",
+                    dispatch.requestId(),
+                    checkout.invoice().subscriptionId(),
+                    verified.providerEventId(),
+                    verified.payloadSha256(),
+                    checkout.invoice().digest()));
+    assertThat(count(c, "subscription_first_invoice_success_evidence")).isZero();
+    assertThat(checkout.retainSignedSuccess().requestId()).isEqualTo(dispatch.requestId());
+    assertThat(count(c, "subscription_first_invoice_success_evidence")).isOne();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void unpaidVetoUsesRetainedSuccessIdentityAcrossUpgrade(boolean quotedAmount) throws Exception {
+    Context c = context("1046.9.0.4");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    var original = checkout.signedSuccessAt(f.clock().instant().minusSeconds(60));
+    String amounts = "\"amount\":2400,\"amount_received\":2400,";
+    assertThat(original.payload()).contains(amounts);
+    var signed =
+        quotedAmount
+            ? checkout.signWebhookPayload(
+                original
+                    .payload()
+                    .replace(amounts, "\"amount\":\"2400\",\"amount_received\":2400,"))
+            : original;
+    var verified = checkout.verifier().verify(signed.payload(), signed.signature());
+    var inbox = new StripeEventInboxRepository(c.dsl());
+    in(c, () -> inbox.retainOrReplay(verified));
+    String retainedRows =
+        "SELECT provider_event_id, encode(raw_payload, 'hex'), payload_sha256, xmin::text "
+            + "FROM stripe_event_inbox ORDER BY provider_event_id";
+    var before = c.setup().fetch(retainedRows);
+
+    configuration(c).target("1046.9.0.5").load().migrate();
+
+    assertThat(c.setup().fetch(retainedRows)).isEqualTo(before);
+    var lookup =
+        c.setup()
+            .fetch(
+                "SELECT provider_event_id FROM stripe_first_invoice_success_lookup "
+                    + "WHERE livemode = false AND payment_intent_id = ?",
+                checkout.invoice().paymentIntentId());
+    assertThat(lookup.getValues(0, String.class)).containsExactly(verified.providerEventId());
+    assertThat(
+            one(
+                    c,
+                    "SELECT account_first_invoice_signed_success_retained(?, false)",
+                    checkout.invoice().paymentIntentId())
+                .get(0, Boolean.class))
+        .isEqualTo(!quotedAmount);
+    assertThat(in(c, () -> inbox.retainOrReplay(verified)).rawPayload())
+        .isEqualTo(signed.payload());
+    assertThat(count(c, "stripe_first_invoice_success_lookup")).isOne();
+  }
+
+  @Test
   void authorizationExpiryAfterCommittedCommandClaimRetainsImmutableNoSendEvidence() {
     Context c = context("latest");
     Fixture f = fixture(c);
@@ -471,50 +629,23 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.providerId(),
             f.clock(),
             f.owner());
-    var dispatch =
-        checkout.prepareConfirmationDispatch(
-            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     var observation =
-        assertThrows(
-            net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient
-                .ExpiredBeforePost.class,
-            () ->
-                checkout
-                    .provider()
-                    .confirm(
-                        dispatch,
-                        () -> {
-                          var claim =
-                              in(
-                                  c,
-                                  () ->
-                                      checkout
-                                          .payments()
-                                          .claimCommand(
-                                              dispatch, checkout.invoice().ownerAccountId()));
-                          assertThat(claim).isNotNull();
-                          f.clock().advanceToAtLeast(dispatch.validUntil());
-                          assertThat(f.clock().instant()).isEqualTo(dispatch.validUntil());
-                          return claim;
-                        }));
-    assertThat(observation.requestId()).isEqualTo(dispatch.requestId());
-    assertThat(observation.observedAt()).isEqualTo(dispatch.validUntil());
-    assertThat(checkout.confirmations()).isZero();
-    assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
-
-    // Mirrors the production owner's independent REQUIRES_NEW retention transaction.
-    in(
-        c,
-        () -> {
-          checkout.payments().retainExpiredBeforePost(observation);
-          return true;
-        });
-    in(
-        c,
-        () -> {
-          checkout.payments().retainExpiredBeforePost(observation);
-          return true;
-        });
+        checkout.claimExpiredBeforePost(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD,
+            noSend -> {
+              assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
+              assertSqlState(
+                  "23514",
+                  "First-invoice no-send observation is later than the database clock",
+                  () ->
+                      c.setup()
+                          .execute(
+                              "INSERT INTO subscription_first_invoice_expired_before_post "
+                                  + "(request_id, observed_at) "
+                                  + "VALUES (?, clock_timestamp() + INTERVAL '1 day')",
+                              noSend.requestId()));
+              assertThat(count(c, "subscription_first_invoice_expired_before_post")).isZero();
+            });
     var retained =
         one(
             c,
@@ -524,7 +655,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 + "JOIN subscription_first_invoice_authorizations auth "
                 + "USING (authorization_request_id) WHERE evidence.request_id = ?",
             observation.requestId());
-    assertThat(retained.get("request_id", UUID.class)).isEqualTo(dispatch.requestId());
+    assertThat(retained.get("request_id", UUID.class)).isEqualTo(observation.requestId());
     assertThat(retained.get(1, java.time.OffsetDateTime.class).toInstant())
         .isEqualTo(observation.observedAt());
     assertThat(retained.get(2, java.time.OffsetDateTime.class).toInstant())
@@ -753,6 +884,77 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
+  void upgradeWaitsForAnExistingWriterAndRefusesItsCommittedCompletionGap() throws Exception {
+    Context c = context("1046");
+    Fixture existing = fixture(c);
+    assertThat(
+            c.intents().findCurrentByTenant(existing.creation().tenantId()).orElseThrow().status())
+        .isEqualTo("pending");
+    String migrationName = "hosting_gate_" + UUID.randomUUID().toString().replace("-", "");
+    String migrationSql = retainedPositiveGateMigrationSql();
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var migration =
+          in(
+              c,
+              () -> {
+                retainUnqualifiedPositive(existing, "active");
+                int writerPid =
+                    c.dsl().fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+                var result =
+                    workers.submit(() -> {
+                      try (var connection = c.source().getConnection();
+                          var sql = connection.createStatement()) {
+                        connection.setAutoCommit(false);
+                        DSL.using(connection, SQLDialect.POSTGRES)
+                            .execute(
+                                "SELECT set_config('application_name', ?, true)", migrationName);
+                        assertThatThrownBy(() -> sql.execute(migrationSql))
+                            .isInstanceOfSatisfying(
+                                SQLException.class,
+                                failure -> {
+                                  assertThat(failure.getSQLState()).isEqualTo("23514");
+                                  assertThat(failure.getMessage())
+                                      .contains(
+                                          "Retained positive hosting subscriptions require evidence-preserving resolution before upgrade");
+                                });
+                        connection.rollback();
+                      }
+                      return null;
+                    });
+                try {
+                  awaitSubscriptionWriterLock(c, migrationName);
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                  throw new AssertionError(
+                      "Interrupted while waiting for the migration lock", interrupted);
+                }
+                assertThat(
+                        one(
+                                c,
+                                "SELECT ? = ANY(pg_blocking_pids(pid)) FROM pg_stat_activity "
+                                    + "WHERE application_name = ?",
+                                writerPid,
+                                migrationName)
+                            .get(0, Boolean.class))
+                    .isTrue();
+                return result;
+              });
+      migration.get(5, TimeUnit.SECONDS);
+    }
+    assertThat(
+            c.intents().findCurrentByTenant(existing.creation().tenantId()).orElseThrow().status())
+        .isEqualTo("active");
+    assertThat(count(c, "subscription_first_invoice_completions")).isZero();
+    assertThat(
+            one(
+                    c,
+                    "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'subscription'::regclass "
+                        + "AND tgname = 'account_hosting_positive_completion_consistency'")
+                .get(0, Long.class))
+        .isZero();
+  }
+
+  @Test
   void upgradeSerializesConcurrentInsertAndUpdateThenEnforcesFinalCompletion() throws Exception {
     Context c = context("1046");
     Fixture existing = fixture(c);
@@ -760,13 +962,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     try (var workers = Executors.newVirtualThreadPerTaskExecutor();
         var migration = c.source().getConnection()) {
       migration.setAutoCommit(false);
-      try (var sql = migration.createStatement();
-          var resource =
-              Objects.requireNonNull(
-                  getClass()
-                      .getResourceAsStream(
-                          "/db/migration/V1046.1__hosting_retained_positive_completion_gate.sql"))) {
-        sql.execute(new String(resource.readAllBytes(), StandardCharsets.UTF_8));
+      try (var sql = migration.createStatement()) {
+        sql.execute(retainedPositiveGateMigrationSql());
       }
       var update =
           workers.submit(() -> {
@@ -815,6 +1012,80 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     }
   }
 
+  @Test
+  void signedSuccessWithIntegralDecimalAmountsWaitsForTheExactIntentLock() throws Exception {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    String amounts = "\"amount\":2400,\"amount_received\":2400,";
+    String originalPayload = checkout.signedSuccess().payload();
+    assertThat(originalPayload).contains(amounts);
+    var signed =
+        checkout.signWebhookPayload(
+            originalPayload.replace(amounts, "\"amount\":2400.0,\"amount_received\":2400.00,"));
+    var verified = checkout.verifier().verify(signed.payload(), signed.signature());
+    var inbox = new StripeEventInboxRepository(c.dsl());
+    String writerName = "signed_intake_" + UUID.randomUUID().toString().replace("-", "");
+    StripeEventInboxRecord retained;
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+        var lock = c.source().getConnection()) {
+      lock.setAutoCommit(false);
+      var locker = DSL.using(lock, SQLDialect.POSTGRES);
+      locker.fetchSingle(
+          "SELECT account_lock_first_invoice_intent(?, ?)",
+          checkout.invoice().paymentIntentId(),
+          checkout.invoice().livemode());
+      int lockerPid = locker.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      var receipt =
+          workers.submit(() ->
+              in(
+                  c,
+                  () -> {
+                    c.dsl()
+                        .execute(
+                            "SELECT set_config('application_name', ?, true), set_config('statement_timeout', '10s', true)",
+                            writerName);
+                    return inbox.retainOrReplay(verified);
+                  }));
+      awaitFirstInvoiceIntentBlockedBy(c, lockerPid);
+      assertThat(
+              one(
+                      c,
+                      "SELECT ? = ANY(pg_blocking_pids(pid)) FROM pg_stat_activity "
+                          + "WHERE application_name = ?",
+                      lockerPid,
+                      writerName)
+                  .get(0, Boolean.class))
+          .isTrue();
+      assertThat(count(c, "stripe_event_inbox")).isZero();
+      lock.rollback();
+      retained = receipt.get(5, TimeUnit.SECONDS);
+    }
+    assertThat(retained.providerEventId()).isEqualTo(verified.providerEventId());
+    assertThat(retained.rawPayload()).isEqualTo(signed.payload());
+    assertThat(in(c, () -> inbox.retainOrReplay(verified))).isEqualTo(retained);
+    assertThat(count(c, "stripe_event_inbox")).isOne();
+  }
+
+  private static String retainedPositiveGateMigrationSql() throws java.io.IOException {
+    try (var resource =
+        Objects.requireNonNull(
+            AccountHostingSubscriptionLifecyclePostgresIntegrationTest.class.getResourceAsStream(
+                "/db/migration/V1046.1__hosting_retained_positive_completion_gate.sql"))) {
+      return new String(resource.readAllBytes(), StandardCharsets.UTF_8);
+    }
+  }
+
   private static void awaitSubscriptionWriterLock(Context c, String applicationName)
       throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -843,6 +1114,41 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           .isEqualTo("on");
       f.owner().requireNoRetainedPositiveCompletionGaps(2);
     });
+  }
+
+  @Test
+  void rawSqlActiveMappingWithoutGenuineClaimAndReceiptCannotBecomeAReadOrLifecycleSource() {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    c.tx()
+        .executeWithoutResult(s -> {
+          c.dsl()
+              .execute(
+                  "INSERT INTO subscription_provider_history (provider_subscription_id, subscription_id, operation_kind, request_id, "
+                      + "provider_operation_id, role, effective_at, evidence_digest) VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical', ?::timestamptz, ?)",
+                  f.providerId(),
+                  f.creation().subscriptionId(),
+                  f.creation().requestId(),
+                  f.creation().subscriptionProvisioningRequestId(),
+                  f.clock().instant().atOffset(ZoneOffset.UTC),
+                  DIGEST);
+          c.dsl()
+              .execute(
+                  "UPDATE subscription SET status = 'active', provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ?",
+                  f.providerId(),
+                  f.creation().subscriptionId());
+        });
+    assertThat(c.intents().findCurrentByTenant(f.creation().tenantId()).orElseThrow().status())
+        .isEqualTo("active");
+    assertThatThrownBy(() -> f.service().readCurrent(f.creation().tenantId()))
+        .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
+    assertThatThrownBy(() ->
+            f.service()
+                .reconcile(UUID.randomUUID(), f.creation().requestId(), 2, f.providerId(), null))
+        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
+    assertThat(f.transport().reads).isZero();
+    assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
+    assertThat(count(c, "account_tenant_authority_source_records")).isZero();
   }
 
   @Test
@@ -1380,8 +1686,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                             "UPDATE subscription_provisioning_work SET phase = 'CANCELED', row_version = row_version + 1 WHERE request_id = ?",
                             creationId)));
     configuration(c).load().migrate();
-    for (String providerState : List.of("active", "incomplete")) {
+    for (String providerState : List.of("active", "incomplete", "canceled")) {
       f.transport().json = response(f, providerState);
+      f.terminalInvoiceTransport().terminalInvoiceStatus("open");
       assertThat(
               f.service()
                   .reconcileUnpaidFirstInvoiceCancellation(
@@ -1406,7 +1713,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           .isEqualTo(version);
     }
 
-    f.transport().json = response(f, "canceled");
+    f.terminalInvoiceTransport().terminalInvoiceStatus("void");
+    f.terminalInvoiceTransport().terminalIntentUnassigned(true);
+    assertThat(
+            f.service()
+                .reconcileUnpaidFirstInvoiceCancellation(
+                    cancellationId, creationId, version, f.providerId())
+                .outcome())
+        .isEqualTo(Outcome.RECONCILING);
+    assertThat(count(c, "subscription_lifecycle_operations")).isZero();
+    assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();
+
+    f.terminalInvoiceTransport().terminalIntentUnassigned(false);
     var committed =
         f.service()
             .reconcileUnpaidFirstInvoiceCancellation(
@@ -1446,16 +1764,207 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isEqualTo(committed);
     assertThat(f.transport().reads).isEqualTo(providerReads);
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isOne();
-    assertThat(f.terminalInvoiceTransport().readPaths()).isEmpty();
+    String invoiceRead = "/v1/invoices/" + checkout.invoice().invoiceId();
+    assertThat(f.terminalInvoiceTransport().readPaths())
+        .containsExactly(
+            invoiceRead,
+            invoiceRead,
+            invoiceRead,
+            "/v1/payment_intents/" + checkout.invoice().paymentIntentId());
     assertThat(f.terminalInvoiceTransport().confirmations()).isZero();
+  }
+
+  @Test
+  void migratedNoSendMarkerWithoutOriginalCreationProofKeepsClaimAndReservationHeld() {
+    Context c = context("1046.4");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    var marker =
+        checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    configuration(c).target("1046.9.0.7").load().migrate();
+    String markerSelect =
+        "SELECT request_id, observed_at, created_transaction_id "
+            + "FROM subscription_first_invoice_expired_before_post WHERE request_id = ?";
+    var markerBefore = one(c, markerSelect, marker.requestId());
+
+    configuration(c).target("latest").load().migrate();
+
+    assertThat(one(c, markerSelect, marker.requestId()).intoMap())
+        .isEqualTo(markerBefore.intoMap());
+    assertThat(
+            one(
+                    c,
+                    "SELECT original_creation_proven FROM subscription_first_invoice_expired_before_post WHERE request_id = ?",
+                    marker.requestId())
+                .get(0, Boolean.class))
+        .isFalse();
+    long version =
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .ownerRowVersion(
+                        f.creation().subscriptionId(), checkout.invoice().ownerAccountId()));
+    f.transport().json = response(f, "canceled");
+    int subscriptionReads = f.transport().reads;
+    assertThatThrownBy(() ->
+            f.service()
+                .reconcileUnpaidFirstInvoiceCancellation(
+                    UUID.randomUUID(), f.creation().requestId(), version, f.providerId()))
+        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
+        .hasMessageContaining("committed no-send evidence");
+    assertThat(f.transport().reads).isEqualTo(subscriptionReads);
     assertThat(f.terminalInvoiceTransport().reads()).isZero();
+
+    assertSqlState(
+        "23514",
+        "Claimed first-invoice cancellation requires proof of original no-send marker creation",
+        () ->
+            c.setup()
+                .execute(
+                    "INSERT INTO subscription_first_invoice_no_send_cancellations "
+                        + "(cancellation_request_id, confirmation_request_id, invoice_id, payment_intent_id, "
+                        + "read_started_at, observed_at) "
+                        + "VALUES (?, ?, ?, ?, clock_timestamp(), clock_timestamp())",
+                    UUID.randomUUID(),
+                    marker.requestId(),
+                    checkout.invoice().invoiceId(),
+                    checkout.invoice().paymentIntentId()));
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
+    assertThat(count(c, "subscription_first_invoice_no_send_cancellations")).isZero();
+    assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();
+    assertThat(
+            one(
+                    c,
+                    "SELECT released_at FROM subscription_instrument_reservations WHERE request_id = ?",
+                    f.creation().requestId())
+                .get("released_at"))
+        .isNull();
+  }
+
+  @Test
+  void terminalUnpaidCutoffRollsBackFreshOwnerCommitAndPreservesExactReplay() {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    UUID creationId = f.creation().requestId();
+    UUID cancellationId = UUID.randomUUID();
+    long version =
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .ownerRowVersion(
+                        f.creation().subscriptionId(), checkout.invoice().ownerAccountId()));
+    f.transport().json = response(f, "canceled");
+    f.clock()
+        .advanceToAtLeast(
+            one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
+    var cutoff = f.clock().instant().plusSeconds(15).atOffset(ZoneOffset.UTC);
+    var initialImage = firstInvoiceImage(c);
+    var transactions =
+        new DataSourceTransactionManager(c.source()) {
+          private static final long serialVersionUID = 1L;
+
+          @Override
+          protected void prepareSynchronization(
+              DefaultTransactionStatus status, TransactionDefinition definition) {
+            super.prepareSynchronization(status, definition);
+            if (definition.getIsolationLevel() != TransactionDefinition.ISOLATION_READ_COMMITTED)
+              return;
+            TransactionSynchronizationManager.registerSynchronization(
+                new TransactionSynchronization() {
+                  @Override
+                  public int getOrder() {
+                    return Ordered.HIGHEST_PRECEDENCE;
+                  }
+
+                  @Override
+                  public void beforeCommit(boolean readOnly) {
+                    assertThat(
+                            c.dsl()
+                                .fetchExists(
+                                    DSL.selectOne()
+                                        .from("subscription_lifecycle_receipts")
+                                        .where("request_id = ?", cancellationId)))
+                        .isTrue();
+                    assertThat(
+                            c.dsl()
+                                .fetchSingle("SELECT clock_timestamp()")
+                                .get(0, OffsetDateTime.class))
+                        .isBefore(cutoff);
+                    c.dsl().execute("SELECT pg_sleep_until(?::timestamptz)", cutoff);
+                  }
+                });
+          }
+        };
+    var service =
+        new AccountHostingSubscriptionLifecycleService(
+            f.owner(),
+            f.observer(),
+            transactions,
+            new StripeHostingFirstInvoicePaymentClient(
+                new com.stripe.StripeClient(f.terminalInvoiceTransport()),
+                f.clock(),
+                Duration.ofMillis(250),
+                Duration.ofSeconds(1)));
+
+    assertThatThrownBy(() ->
+            service.reconcileUnpaidFirstInvoiceCancellation(
+                cancellationId, creationId, version, f.providerId()))
+        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
+        .hasMessage("Terminal unpaid first-invoice observation expired before owner commit");
+    assertThat(firstInvoiceImage(c)).isEqualTo(initialImage);
+    assertThat(count(c, "subscription_lifecycle_operations")).isZero();
+    assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
+    assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();
+
+    f.clock().advanceToAtLeast(cutoff.toInstant().plusSeconds(1));
+    var committed =
+        f.service()
+            .reconcileUnpaidFirstInvoiceCancellation(
+                cancellationId, creationId, version, f.providerId());
+    assertThat(committed.outcome()).isEqualTo(Outcome.COMMITTED);
+    assertThat(count(c, "subscription_provider_terminal_resolutions")).isOne();
+    int providerReads = f.transport().reads;
+    int terminalReads = f.terminalInvoiceTransport().readPaths().size();
+    f.clock().advance(Duration.ofSeconds(16));
+    assertThat(
+            service.reconcileUnpaidFirstInvoiceCancellation(
+                cancellationId, creationId, version, f.providerId()))
+        .isEqualTo(committed);
+    assertThat(f.transport().reads).isEqualTo(providerReads);
+    assertThat(f.terminalInvoiceTransport().readPaths()).hasSize(terminalReads);
   }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void exactTerminalInvoiceAndIntentSettleOnlyClaimWithRetainedNoSendWitness(
       boolean unassignedMethod) {
-    Context c = context("1046.4");
+    Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
         CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
@@ -1483,11 +1992,17 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 "SELECT * FROM subscription_first_invoice_command_claims WHERE request_id = ?",
                 witness.requestId())
             .intoMaps();
+    assertThat(
+            one(
+                    c,
+                    "SELECT original_creation_proven FROM subscription_first_invoice_expired_before_post WHERE request_id = ?",
+                    witness.requestId())
+                .get(0, Boolean.class))
+        .isTrue();
     assertThat(witnessImage).hasSize(1);
     assertThat(claimImage).hasSize(1);
     assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
     assertThat(checkout.confirmations()).isZero();
-    configuration(c).target("latest").load().migrate();
     assertThat(count(c, "subscription_first_invoice_no_send_cancellations")).isZero();
     long version =
         in(
@@ -1636,7 +2151,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void expiredTerminalObservationCannotReleaseExactInvoiceReservation() {
+  void expiredCancellationCaptureKeepsExactInvoiceReservationHeld() {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -1682,9 +2197,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(f.terminalInvoiceTransport().confirmations()).isZero();
   }
 
-  @Test
-  void exactSignedPaymentWithoutConsentWhileCheckoutAwaitsPaymentRequiresReconciliation()
-      throws Exception {
+  @ParameterizedTest
+  @ValueSource(longs = {-1, 0})
+  void exactSignedPaymentWithoutConsentWhileCheckoutAwaitsPaymentRequiresReconciliation(
+      long secondsFromCapture) throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -1714,7 +2230,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.service(),
             new DataSourceTransactionManager(c.source()));
     var before = firstInvoiceImage(c);
-    var signed = checkout.signedSuccess();
+    var capturedAt =
+        one(
+                c,
+                "SELECT captured_at FROM subscription_first_invoices WHERE subscription_id = ?",
+                checkout.invoice().subscriptionId())
+            .get("captured_at", java.time.OffsetDateTime.class)
+            .toInstant();
+    var signed = checkout.signedSuccessAt(capturedAt.plusSeconds(secondsFromCapture));
     assertThat(owner.completeSigned(signed.payload(), signed.signature()).state())
         .isEqualTo("RECONCILING");
     assertThat(owner.completeSigned(signed.payload(), signed.signature()).state())
@@ -1785,21 +2308,76 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
+  void firstInvoiceCaptureWaitsForExactSignedIntakeBeforeItsMappingExists() throws Exception {
+    Context c = context("latest");
+    var signer = prepareFirstInvoice(fixture(c));
+    Fixture f = fixture(c);
+    String intentSuffix = f.creation().subscriptionId().toString().replace("-", "");
+    var signed =
+        signer.signWebhookPayload(
+            signer
+                .signedSuccess()
+                .payload()
+                .replace(signer.invoice().paymentIntentId().substring(3), intentSuffix)
+                .replace(signer.invoice().providerCustomerId(), f.creation().providerCustomerId())
+                .replace(
+                    signer.invoice().providerPaymentMethodId(),
+                    f.instrument().providerPaymentMethodId()));
+    var verified = signer.verifier().verify(signed.payload(), signed.signature());
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var capture =
+          in(
+              c,
+              () -> {
+                assertThat(
+                        one(
+                                c,
+                                "SELECT count(*) FROM subscription_first_invoices"
+                                    + " WHERE subscription_id = ?",
+                                f.creation().subscriptionId())
+                            .get(0, Long.class))
+                    .isZero();
+                new StripeEventInboxRepository(c.dsl()).retainOrReplay(verified);
+                int intakePid =
+                    c.dsl().fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+                var pendingCapture = workers.submit(() -> prepareFirstInvoice(f));
+                awaitFirstInvoiceIntentBlockedBy(c, intakePid);
+                return pendingCapture;
+              });
+      var retained = capture.get(5, TimeUnit.SECONDS);
+      assertThat(retained.invoice().paymentIntentId()).isEqualTo("pi_" + intentSuffix);
+      assertThat(retained.confirmations()).isZero();
+    }
+
+    f.transport().json = response(f, "canceled");
+    long capturedVersion =
+        c.intents().findCurrentByTenant(f.creation().tenantId()).orElseThrow().rowVersion();
+    assertThat(
+            f.service()
+                .reconcileUnpaidFirstInvoiceCancellation(
+                    UUID.randomUUID(), f.creation().requestId(), capturedVersion, f.providerId())
+                .outcome())
+        .isEqualTo(Outcome.RECONCILING);
+    assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();
+    assertThat(count(c, "subscription_first_invoice_success_evidence")).isZero();
+    assertThat(count(c, "stripe_event_inbox")).isOne();
+    assertThat(
+            one(
+                    c,
+                    "SELECT released_at FROM subscription_instrument_reservations"
+                        + " WHERE request_id = ?",
+                    f.creation().requestId())
+                .get("released_at"))
+        .isNull();
+    assertThat(f.terminalInvoiceTransport().confirmations()).isZero();
+  }
+
+  @Test
   void verifiedPaidInboxEventRetainedDuringProviderReadWinsBeforeCancellationApply()
       throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
-    var checkout =
-        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
-            invoiceCheckoutDirectory,
-            c.source(),
-            c.dsl(),
-            c.tx(),
-            f.creation(),
-            f.instrument(),
-            f.providerId(),
-            f.clock(),
-            f.owner());
+    var checkout = prepareFirstInvoice(f);
     var witness =
         checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     assertThat(witness.requestId()).isNotNull();
@@ -1814,16 +2392,46 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var signed = checkout.signedSuccess();
     var verified = checkout.verifier().verify(signed.payload(), signed.signature());
     f.transport().json = response(f, "canceled");
+    var providerRead = new CountDownLatch(1);
+    var continueProviderRead = new CountDownLatch(1);
     f.terminalInvoiceTransport()
-        .duringRead(
-            () -> in(c, () -> new StripeEventInboxRepository(c.dsl()).retainOrReplay(verified)));
+        .duringRead(() -> {
+          providerRead.countDown();
+          await(continueProviderRead);
+        });
 
+    UUID cancellationId = UUID.randomUUID();
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var cancellation =
+          workers.submit(() ->
+              f.service()
+                  .reconcileUnpaidFirstInvoiceCancellation(
+                      cancellationId, f.creation().requestId(), version, f.providerId()));
+      try {
+        await(providerRead);
+        in(
+            c,
+            () -> {
+              int intakePid = c.dsl().fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+              // The inbox insert's trigger holds the matching intent lock until commit.
+              var retained = new StripeEventInboxRepository(c.dsl()).retainOrReplay(verified);
+              assertThat(count(c, "stripe_event_inbox")).isZero();
+              continueProviderRead.countDown();
+              awaitFirstInvoiceIntentBlockedBy(c, intakePid);
+              return retained;
+            });
+      } finally {
+        continueProviderRead.countDown();
+      }
+      assertThat(cancellation.get(5, TimeUnit.SECONDS).outcome()).isEqualTo(Outcome.RECONCILING);
+    }
     assertThat(
-            f.service()
-                .reconcileUnpaidFirstInvoiceCancellation(
-                    UUID.randomUUID(), f.creation().requestId(), version, f.providerId())
-                .outcome())
-        .isEqualTo(Outcome.RECONCILING);
+            one(
+                    c,
+                    "SELECT count(*) FROM subscription_lifecycle_receipts WHERE request_id = ?",
+                    cancellationId)
+                .get(0, Long.class))
+        .isZero();
     assertThat(count(c, "subscription_lifecycle_operations")).isZero();
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();
     assertThat(count(c, "subscription_first_invoice_success_evidence")).isZero();
@@ -1846,6 +2454,45 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             "/v1/invoices/in_" + f.creation().subscriptionId().toString().replace("-", ""),
             "/v1/payment_intents/pi_" + f.creation().subscriptionId().toString().replace("-", ""));
     assertThat(f.terminalInvoiceTransport().confirmations()).isZero();
+  }
+
+  private static void awaitFirstInvoiceIntentBlockedBy(Context c, int intakePid) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    do {
+      if (Boolean.TRUE.equals(
+          one(
+                  c,
+                  "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                      + "AND NOT granted AND ? = ANY(pg_blocking_pids(pid)))",
+                  intakePid)
+              .get(0, Boolean.class))) {
+        return;
+      }
+      try {
+        Thread.sleep(10);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new AssertionError(
+            "Interrupted while observing the first-invoice intent wait", interrupted);
+      }
+    } while (System.nanoTime() < deadline);
+    throw new AssertionError(
+        "The first-invoice operation did not wait on the signed intake intent lock");
+  }
+
+  private CanonicalHostingSubscriptionTestFixture.FirstInvoiceCheckout prepareFirstInvoice(
+      Fixture f) {
+    Context c = f.context();
+    return CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+        invoiceCheckoutDirectory,
+        c.source(),
+        c.dsl(),
+        c.tx(),
+        f.creation(),
+        f.instrument(),
+        f.providerId(),
+        f.clock(),
+        f.owner());
   }
 
   @Test
@@ -1960,9 +2607,31 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(f.transport().reads).isEqualTo(providerReads);
     assertThat(firstInvoiceImage(c)).isEqualTo(canceledImage);
 
-    f.clock().advanceToAtLeast(checkout.invoice().expiresAt().plusSeconds(1));
     checkout.status("succeeded");
-    var signed = checkout.signedSuccess();
+    if (!noSendWitness) {
+      var delayed = checkout.signedSuccess();
+      var delayedEvent = checkout.verifier().verify(delayed.payload(), delayed.signature());
+      in(c, () -> new StripeEventInboxRepository(c.dsl()).retainOrReplay(delayedEvent));
+      var staleObservation = checkout.provider().observe(checkout.invoice());
+      // Freeze the application read and let PostgreSQL cross its exact observation deadline.
+      // Keep the preceding cancellation and consent on their original monotonic clock.
+      var observationDeadline = staleObservation.readStartedAt().plusSeconds(20);
+      one(
+          c,
+          "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM (?::timestamptz - clock_timestamp()))))",
+          observationDeadline.atOffset(ZoneOffset.UTC));
+      assertSqlState(
+          "23514",
+          "Late first-invoice payment observation expired before conflict insertion",
+          () ->
+              in(c, () -> checkout.payments().retainSignedOutcome(delayedEvent, staleObservation)));
+      assertThat(count(c, "subscription_first_invoice_late_paid_conflicts")).isZero();
+    }
+
+    f.clock().advanceToAtLeast(checkout.invoice().expiresAt().plusSeconds(1));
+    var delivery = checkout.signedSuccess();
+    var signed =
+        checkout.signWebhookPayload(delivery.payload().replace("evt_", "evt_late_success_"));
     var owner =
         new net.firedevops.firemud.accountservice.service.session
             .AccountHostingFirstInvoicePaymentService(
@@ -2070,6 +2739,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 .replace("payment_intent.succeeded", "invoice.paid"));
     assertThat(owner.completeSigned(unrelated.payload(), unrelated.signature()).state())
         .isEqualTo("IGNORED");
+    checkout.status("succeeded");
+    int providerReadsBeforeWrongMethod = checkout.providerReads();
     var wrongMethod =
         checkout.signWebhookPayload(
             signed
@@ -2078,6 +2749,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 .replace(checkout.invoice().providerPaymentMethodId(), "pm_other"));
     assertThatThrownBy(() -> owner.completeSigned(wrongMethod.payload(), wrongMethod.signature()))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(checkout.providerReads()).isEqualTo(providerReadsBeforeWrongMethod);
     assertThat(firstInvoiceImage(c)).isEqualTo(canceledImage);
     assertThat(count(c, "subscription_first_invoice_late_paid_conflicts")).isOne();
     assertThat(count(c, "subscription_first_invoice_success_evidence")).isZero();

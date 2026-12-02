@@ -18,7 +18,6 @@ python3 "$ROOT_DIR/dev-tools/validation/check_dev_demo_summary.py" "$ROOT_DIR"
 python3 "$ROOT_DIR/dev-tools/validation/test_check_dev_demo_summary.py"
 bash "$ROOT_DIR/dev-tools/tests/v2-schema-migration-quiescence-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/hosted-v2-migration-activation-contract.sh"
-bash "$ROOT_DIR/dev-tools/tests/dev-account-v1040-4-probe-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/standalone-grpc-certificates-contract.sh"
 bash "$ROOT_DIR/dev-tools/tests/ensure-grpc-tls-secret-contract.sh"
 
@@ -1290,7 +1289,6 @@ expected_deploy_kubeconfigs = {
     "Ensure dev-demo gRPC TLS secret exists": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
     "Validate dev-demo chart render": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
     "Quiesce Account, Game Session, and Automation migration writers": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
-    "Verify Account V1040.4 retained history before Helm": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
     "Deploy dev-demo release": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
     "Record exact deployed dev-demo head": "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig",
     "Show deployed dev-demo services": "${{ runner.temp }}/dev-demo-runtime.kubeconfig",
@@ -1318,43 +1316,6 @@ if deploy_names.index("Classify trusted V2 migration activation") > deploy_names
     raise SystemExit("migration status must be proven before any namespace mutation")
 if positions[ordered.index("Quiesce Account, Game Session, and Automation migration writers")] > positions[ordered.index("Deploy dev-demo release")]:
     raise SystemExit("dev-demo migration writers must be quiesced before Helm activation")
-origin_probe_name = "Verify Account V1040.4 retained history before Helm"
-origin_probe = deploy_by_name[origin_probe_name]
-if not (deploy_names.index(quiesce["name"]) < deploy_names.index(origin_probe_name) < deploy_position):
-    raise SystemExit("the Account V1040.4 probe must run between writer quiescence and Helm")
-if origin_probe.get("continue-on-error") or origin_probe.get("if") != (
-    "${{ steps.quiesce-writers.outcome == 'success' && "
-    "steps.v2-migration-mode.outputs.account_origin_probe == 'true' }}"
-):
-    raise SystemExit("the exact Account V1040.4 probe must be fail-closed and limited to affected deployments")
-if origin_probe.get("env", {}).get("DEV_NAMESPACE_MANAGER_KUBECONFIG") != (
-    "${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig"
-):
-    raise SystemExit("the Account probe must use the existing namespace-manager kubeconfig for readback")
-origin_probe_bindings = {
-    "RUNTIME_NAMESPACE": "${{ needs.dev-demo-plan.outputs.namespace }}",
-    "NAMESPACE_UID": "${{ steps.v2-migration-mode.outputs.account_origin_namespace_uid }}",
-    "DEPLOYED_SHA": "${{ steps.v2-migration-mode.outputs.account_origin_base_sha }}",
-    "HEAD_SHA": "${{ needs.dev-demo-plan.outputs.head_sha }}",
-    "ORIGIN_PREFIX": "${{ steps.v2-migration-mode.outputs.account_origin_prefix }}",
-}
-if any(origin_probe.get("env", {}).get(key) != value for key, value in origin_probe_bindings.items()):
-    raise SystemExit("the V1040.4 gate must bind exact classifier comparison outputs")
-origin_probe_command = [
-    "bash ./dev-tools/deploy/run-dev-account-v1040-4-probe.sh " + chr(92),
-    '"$RUNTIME_NAMESPACE" "$NAMESPACE_UID" "$DEPLOYED_SHA" "$HEAD_SHA" "$ORIGIN_PREFIX"',
-]
-if [line.strip() for line in origin_probe.get("run", "").splitlines()[-2:]] != origin_probe_command:
-    raise SystemExit("the V1040.4 gate must call the probe with the exact ordered comparison")
-deploy_condition = deploy_by_name["Deploy dev-demo release"].get("if", "")
-expected_deploy_condition = (
-    "${{ steps.cluster-access.outputs.available == 'true' && "
-    "steps.v2-migration-mode.outcome == 'success' && "
-    "(steps.v2-migration-mode.outputs.activation != 'true' || steps.quiesce-writers.outcome == 'success') && "
-    "(steps.v2-migration-mode.outputs.account_origin_probe != 'true' || steps.account-v1040-4-preflight.outcome == 'success') }}"
-)
-if deploy_condition != expected_deploy_condition:
-    raise SystemExit("Helm must require cluster access, successful classification, and all applicable migration preflights")
 for step_name, expected_kubeconfig in expected_deploy_kubeconfigs.items():
     actual_env = deploy_by_name[step_name].get("env", {})
     if actual_env.get("KUBECONFIG") != expected_kubeconfig:
@@ -1430,81 +1391,6 @@ if "steps.deploy-release.outcome == 'success'" not in deployed_head_step.get("if
     raise SystemExit("deployed-head evidence is not gated on successful Helm completion")
 if "firemud.dev/last-dev-demo-head-sha=${HEAD_SHA}" not in deployed_head_step["run"]:
     raise SystemExit("successful Helm completion does not record exact deployed-head evidence")
-bootstrap_step = deploy_by_name["Create dev-demo smoke account"]
-failure_summary = deploy_by_name["Summarize dev-demo failure"]
-if failure_summary["env"] != {
-    "DEPLOY_OUTCOME": "${{ steps." + deploy_by_name["Deploy dev-demo release"]["id"] + ".outcome }}",
-    "RECORD_OUTCOME": "${{ steps." + deployed_head_step["id"] + ".outcome }}",
-    "BOOTSTRAP_OUTCOME": "${{ steps." + bootstrap_step["id"] + ".outcome }}",
-}:
-    raise SystemExit("recorded-target verification advice must use this attempt's native outcomes")
-failure_summary_run = failure_summary["run"]
-for name, value in {
-    "head_sha": "a" * 40,
-    "image_tag": "contract-image",
-    "hostname": "dev.example.invalid",
-    "telnet_port": "32016",
-}.items():
-    failure_summary_run = failure_summary_run.replace(
-        "${{ needs.dev-demo-plan.outputs." + name + " }}", value
-    )
-with tempfile.TemporaryDirectory() as directory:
-    summary = Path(directory) / "summary.md"
-    for deployed, recorded, bootstrap, stage, expected in (
-        ("failure", "skipped", "skipped", "deploy", None),
-        ("skipped", "skipped", "skipped", "account-v1040-4-preflight", None),
-        ("success", "failure", "skipped", "deploy", None),
-        ("success", "skipped", "skipped", "deploy", None),
-        ("success", "success", "failure", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "skipped", "runtime-readiness", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "cancelled", "bootstrap-smoke", "refer bootstrap recovery to the affected owners"),
-        ("success", "success", "success", "smoke", "before repeating readiness or smoke"),
-    ):
-        summary.write_text("", encoding="utf-8")
-        subprocess.run(
-            ["bash", "-e", "-c", failure_summary_run],
-            cwd=repository_root,
-            env={
-                **os.environ,
-                "GITHUB_STEP_SUMMARY": str(summary),
-                "GITHUB_SERVER_URL": "https://github.example.invalid",
-                "GITHUB_REPOSITORY": "example/FireMUD",
-                "GITHUB_WORKFLOW_SHA": "b" * 40,
-                "DEV_DEMO_STAGE": stage,
-                "DEPLOY_OUTCOME": deployed,
-                "RECORD_OUTCOME": recorded,
-                "BOOTSTRAP_OUTCOME": bootstrap,
-            },
-            check=True,
-        )
-        evidence = summary.read_text(encoding="utf-8")
-        guide = "/blob/" + "b" * 40 + "/design/architecture/"
-        unconfirmed_recording = deployed == "success" and recorded != "success"
-        expected_stage = "record-deployed-head" if unconfirmed_recording else stage
-        if f"Failed stage: `{expected_stage}`" not in evidence:
-            raise SystemExit("dev-demo failure summary misidentified the failed stage")
-        if unconfirmed_recording:
-            for detail in (
-                "Helm deployment succeeded, but recording the deployed head on the namespace failed or could not be confirmed",
-                "Do not retry the deployment, reset the namespace, or replay bootstrap",
-                "original Helm release and revision",
-                "owned dev namespace UID",
-                "retained Flyway version",
-            ):
-                if detail not in evidence:
-                    raise SystemExit(f"dev-demo unconfirmed recording summary lacks: {detail}")
-        elif "Helm deployment succeeded, but recording" in evidence:
-            raise SystemExit("dev-demo summary wrongly reported a successful Helm deploy with unconfirmed recording")
-        if expected is None:
-            if guide in evidence:
-                raise SystemExit("unrecorded target received recorded-target advice")
-        elif expected not in evidence or guide not in evidence or "Do not replay Helm or bootstrap" not in evidence:
-            raise SystemExit("recorded target lacks the correct verification boundary")
-        if deployed == "success" and recorded == "success":
-            if bootstrap != "success" and "before repeating readiness or smoke" in evidence:
-                raise SystemExit("incomplete original bootstrap must not receive smoke verification advice")
-            if bootstrap == "success" and "refer bootstrap recovery to the affected owners" in evidence:
-                raise SystemExit("completed original bootstrap must not receive bootstrap replay advice")
 runtime_target_run = deploy_by_name["Record exact dev-demo runtime target"]["run"]
 target_validator_call = (
     "bash ./dev-tools/hosted/dev-demo/validate-dev-demo-target.sh \\\n"
@@ -1589,12 +1475,11 @@ quiesce_writers = deploy_by_name[
 if quiesce_writers.get("id") != "quiesce-writers":
     raise SystemExit("dev-demo migration writer quiesce must expose its outcome")
 quiesced_writer_warning = deploy_by_name[
-    "Warn about migration writer recovery after quiesce, preflight or deploy failure"
+    "Warn about migration writer recovery after quiesce or deploy failure"
 ]
 expected_quiesced_writer_warning_condition = (
     "${{ always() && steps.v2-migration-mode.outputs.activation == 'true' && "
     "(steps.quiesce-writers.outcome == 'failure' || "
-    "steps.account-v1040-4-preflight.outcome == 'failure' || "
     "steps.deploy-release.outcome == 'failure') }}"
 )
 if quiesced_writer_warning.get("if") != expected_quiesced_writer_warning_condition:

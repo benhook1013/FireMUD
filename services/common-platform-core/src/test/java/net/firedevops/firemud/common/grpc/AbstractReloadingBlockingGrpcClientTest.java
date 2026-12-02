@@ -38,6 +38,7 @@ import net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.PingRequest;
 import net.firedevops.firemud.gamedesign.v1.PingResponse;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -167,80 +168,101 @@ class AbstractReloadingBlockingGrpcClientTest {
                 })
             .build()
             .start();
-    try {
+    // Resources close in reverse order and keep a body failure primary with cleanup suppressed.
+    try (AutoCloseable stopServer =
+        () -> assertThat(server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)).isTrue()) {
       var previous =
           NettyChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
-      try {
+      try (AutoCloseable stopPrevious = terminate(previous)) {
         var replacement =
             NettyChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
-        var grpc = new CommonGrpcClientProperties();
-        grpc.setPlaintext(true);
-        var factory = mock(GrpcChannelFactory.class);
-        when(factory.buildChannel(anyString(), anyInt(), any(), anyBoolean()))
-            .thenReturn(previous, replacement);
-        var selected = new CountDownLatch(2);
-        var startFirst = new CountDownLatch(1);
-        var startSecond = new CountDownLatch(1);
-        try (var client = new TestClient(new ServiceEndpointsProperties(), grpc, factory)) {
-          client.initExplicit();
-          var executor = Executors.newFixedThreadPool(2);
-          Function<CountDownLatch, Future<PingResponse>> submitCall =
-              ready ->
-                  executor.submit(() ->
-                      client.withPublishedInitializedStub(
-                          "test client has no stub",
-                          stub -> {
-                            assertThat(stub.getChannel()).isSameAs(previous);
-                            selected.countDown();
-                            try {
-                              // The second call also waits for stub selection and the first RPC.
-                              assertThat(ready.await(30, TimeUnit.SECONDS))
-                                  .as("the selected call must be released before its bounded wait")
-                                  .isTrue();
-                            } catch (InterruptedException interrupted) {
-                              Thread.currentThread().interrupt();
-                              throw new AssertionError(interrupted);
-                            }
-                            return stub.withDeadlineAfter(5, TimeUnit.SECONDS)
-                                .ping(PingRequest.getDefaultInstance());
-                          }));
-          try {
-            var first = submitCall.apply(startFirst);
-            var second = submitCall.apply(startSecond);
-            assertThat(selected.await(15, TimeUnit.SECONDS)).isTrue();
-            if (close) {
-              client.close();
-              assertThatThrownBy(client::requirePublishedExplicitStub)
-                  .isInstanceOf(IllegalStateException.class);
-            } else {
-              client.reloadChannel();
-              assertThat(client.requirePublishedExplicitStub().getChannel()).isSameAs(replacement);
+        try (AutoCloseable stopReplacement = terminate(replacement)) {
+          var grpc = new CommonGrpcClientProperties();
+          grpc.setPlaintext(true);
+          var factory = mock(GrpcChannelFactory.class);
+          when(factory.buildChannel(anyString(), anyInt(), any(), anyBoolean()))
+              .thenReturn(previous, replacement);
+          var selected = new CountDownLatch(2);
+          var startFirst = new CountDownLatch(1);
+          var startSecond = new CountDownLatch(1);
+          try (var client = new TestClient(new ServiceEndpointsProperties(), grpc, factory)) {
+            client.initExplicit();
+            var executor = Executors.newFixedThreadPool(2);
+            Function<CountDownLatch, Future<PingResponse>> submitCall =
+                ready ->
+                    executor.submit(() ->
+                        client.withPublishedInitializedStub(
+                            "test client has no stub",
+                            stub -> {
+                              assertThat(stub.getChannel()).isSameAs(previous);
+                              selected.countDown();
+                              try {
+                                // The second call waits through selection (15 s), the lifecycle
+                                // call (10 s) and the first RPC (10 s), so it outlasts them all.
+                                assertThat(ready.await(60, TimeUnit.SECONDS))
+                                    .as(
+                                        "the selected call must be released before its bounded wait")
+                                    .isTrue();
+                              } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(interrupted);
+                              }
+                              return stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+                                  .ping(PingRequest.getDefaultInstance());
+                            }));
+            // Releases both calls before the bounded wait; as a resource, a cleanup failure is
+            // suppressed under a body failure instead of replacing it.
+            try (AutoCloseable stopExecutor =
+                () -> {
+                  startFirst.countDown();
+                  startSecond.countDown();
+                  executor.shutdownNow();
+                  assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+                }) {
+              var first = submitCall.apply(startFirst);
+              var second = submitCall.apply(startSecond);
+              assertThat(selected.await(15, TimeUnit.SECONDS)).isTrue();
+              // Bound the lifecycle call: if it waited for the selected calls, the latches would
+              // never be released. A timeout fails here and the executor cleanup releases them.
+              var lifecycle =
+                  Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
+              try {
+                lifecycle
+                    .submit(() -> {
+                      if (close) client.close();
+                      else client.reloadChannel();
+                      return null;
+                    })
+                    .get(10, TimeUnit.SECONDS);
+              } finally {
+                lifecycle.shutdownNow();
+              }
+              if (close) {
+                assertThatThrownBy(client::requirePublishedExplicitStub)
+                    .isInstanceOf(IllegalStateException.class);
+              } else {
+                assertThat(client.requirePublishedExplicitStub().getChannel())
+                    .isSameAs(replacement);
+              }
+              assertThat(previous.isShutdown()).isFalse();
+              assertThat(calls).hasValue(0);
+              startFirst.countDown();
+              assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
+              assertThat(calls).hasValue(1);
+              assertThat(previous.isShutdown()).isFalse();
+              startSecond.countDown();
+              assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
+              assertThat(calls).hasValue(2);
+              assertThat(previous.isShutdown()).isTrue();
             }
-            assertThat(previous.isShutdown()).isFalse();
-            assertThat(calls).hasValue(0);
-            startFirst.countDown();
-            assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
-            assertThat(calls).hasValue(1);
-            assertThat(previous.isShutdown()).isFalse();
-            startSecond.countDown();
-            assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(expectedResponse);
-            assertThat(calls).hasValue(2);
-            assertThat(previous.isShutdown()).isTrue();
-          } finally {
-            startFirst.countDown();
-            startSecond.countDown();
-            executor.shutdownNow();
-            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
           }
-        } finally {
-          replacement.shutdownNow();
         }
-      } finally {
-        previous.shutdownNow();
       }
-    } finally {
-      server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
     }
+  }
+
+  private static AutoCloseable terminate(ManagedChannel channel) {
+    return () -> assertThat(channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)).isTrue();
   }
 
   @Test
@@ -299,6 +321,7 @@ class AbstractReloadingBlockingGrpcClientTest {
   }
 
   @Test
+  @Timeout(value = 15, threadMode = Timeout.ThreadMode.SAME_THREAD)
   void callSelectionDoesNotWaitForReplacementChannelConstruction() throws Exception {
     var grpc = new CommonGrpcClientProperties();
     grpc.setPlaintext(true);
@@ -311,7 +334,7 @@ class AbstractReloadingBlockingGrpcClientTest {
         .thenReturn(previous)
         .thenAnswer(invocation -> {
           building.countDown();
-          assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+          release.await();
           return replacement;
         });
     var client = new TestClient(new ServiceEndpointsProperties(), grpc, factory);
@@ -324,16 +347,16 @@ class AbstractReloadingBlockingGrpcClientTest {
             return null;
           });
       try {
-        assertThat(building.await(5, TimeUnit.SECONDS)).isTrue();
+        building.await();
         var call =
             executor.submit(
                 () -> client.withPublishedInitializedStub("missing", stub -> stub.getChannel()));
-        assertThat(call.get(1, TimeUnit.SECONDS)).isSameAs(previous);
+        assertThat(call.get()).isSameAs(previous);
         assertThat(release.getCount()).isEqualTo(1);
       } finally {
         release.countDown();
       }
-      reload.get(5, TimeUnit.SECONDS);
+      reload.get();
     } finally {
       release.countDown();
       executor.shutdownNow();

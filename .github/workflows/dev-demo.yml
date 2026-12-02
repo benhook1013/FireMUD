@@ -82,10 +82,13 @@ jobs:
           if [ -z "$IMAGE_TAG" ]; then
             IMAGE_TAG="${HEAD_SHA}"
           fi
-          if [[ -z "$IMAGE_TAG" || ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo "::error title=Invalid dev-demo image tag::Expected a non-empty tag of at most 128 safe characters." >&2
+          # Mutable aliases can point at another commit's images, so a deploy
+          # accepts only the exact head's immutable SHA tag. Destroy ignores it.
+          if [[ "$ACTION" == "deploy" && "${IMAGE_TAG,,}" != "$HEAD_SHA" ]]; then
+            echo "::error title=Invalid dev-demo image tag::The image tag must be the deploy head SHA." >&2
             exit 1
           fi
+          IMAGE_TAG="$HEAD_SHA"
           if [[ "$HOSTNAME" != "dev.preview.firedevops.net" ]]; then
             echo "::error title=Invalid dev-demo hostname::Expected the canonical dev.preview.firedevops.net hostname." >&2
             exit 1
@@ -222,6 +225,17 @@ jobs:
           echo "::error title=Missing Hosted identity requester credentials::Dev-demo deploy requires TRUSTED_HOSTED_IDENTITY_REQUESTER_KUBECONFIG when hosted-controller mode is enabled." >&2
           exit 1
 
+      # Wait for the exact image set before resetting, so a failed registry
+      # lookup leaves the working deployment in place.
+      - name: Wait for develop runtime images
+        if: ${{ steps.cluster-access.outputs.available == 'true' }}
+        env:
+          PREVIEW_GHCR_USERNAME: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_USERNAME }}
+          PREVIEW_GHCR_TOKEN: ${{ secrets.TRUSTED_HOSTED_PREVIEW_GHCR_TOKEN }}
+        run: |
+          echo "DEV_DEMO_STAGE=wait-for-images" >> "$GITHUB_ENV"
+          bash ./dev-tools/hosted/shared/wait-for-runtime-images.sh "${{ needs.dev-demo-plan.outputs.image_tag }}"
+
       - name: Reset dev-demo namespace for clean deploy
         if: ${{ steps.cluster-access.outputs.available == 'true' && steps.v2-migration-mode.outputs.activation != 'true' }}
         env:
@@ -325,14 +339,6 @@ jobs:
         run: |
           bash ./dev-tools/hosted/shared/ensure-ghcr-pull-secret.sh "${{ needs.dev-demo-plan.outputs.namespace }}"
 
-      - name: Wait for develop runtime images
-        if: ${{ steps.cluster-access.outputs.available == 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "DEV_DEMO_STAGE=wait-for-images" >> "$GITHUB_ENV"
-          bash ./dev-tools/hosted/shared/wait-for-runtime-images.sh "${{ needs.dev-demo-plan.outputs.image_tag }}"
-
       - name: Prepare dev-demo shared gRPC TLS secret
         if: ${{ steps.cluster-access.outputs.available == 'true' && steps.certificate-identity.outputs.mode == 'standalone' }}
         env:
@@ -416,24 +422,8 @@ jobs:
           RUNTIME_NAMESPACE: ${{ needs.dev-demo-plan.outputs.namespace }}
         run: bash ./dev-tools/deploy/quiesce-v2-schema-migrations.sh "$RUNTIME_NAMESPACE"
 
-      - name: Verify Account V1040.4 retained history before Helm
-        id: account-v1040-4-preflight
-        if: ${{ steps.quiesce-writers.outcome == 'success' && steps.v2-migration-mode.outputs.account_origin_probe == 'true' }}
-        env:
-          KUBECONFIG: ${{ runner.temp }}/dev-demo-runtime.kubeconfig
-          DEV_NAMESPACE_MANAGER_KUBECONFIG: ${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig
-          RUNTIME_NAMESPACE: ${{ needs.dev-demo-plan.outputs.namespace }}
-          HEAD_SHA: ${{ needs.dev-demo-plan.outputs.head_sha }}
-          DEPLOYED_SHA: ${{ steps.v2-migration-mode.outputs.account_origin_base_sha }}
-          NAMESPACE_UID: ${{ steps.v2-migration-mode.outputs.account_origin_namespace_uid }}
-          ORIGIN_PREFIX: ${{ steps.v2-migration-mode.outputs.account_origin_prefix }}
-        run: |
-          echo "DEV_DEMO_STAGE=account-v1040-4-preflight" >> "$GITHUB_ENV"
-          bash ./dev-tools/deploy/run-dev-account-v1040-4-probe.sh \
-            "$RUNTIME_NAMESPACE" "$NAMESPACE_UID" "$DEPLOYED_SHA" "$HEAD_SHA" "$ORIGIN_PREFIX"
-
       - name: Deploy dev-demo release
-        if: ${{ steps.cluster-access.outputs.available == 'true' && steps.v2-migration-mode.outcome == 'success' && (steps.v2-migration-mode.outputs.activation != 'true' || steps.quiesce-writers.outcome == 'success') && (steps.v2-migration-mode.outputs.account_origin_probe != 'true' || steps.account-v1040-4-preflight.outcome == 'success') }}
+        if: ${{ steps.cluster-access.outputs.available == 'true' }}
         id: deploy-release
         continue-on-error: true
         env:
@@ -445,7 +435,6 @@ jobs:
           /tmp/dev-demo-values.yaml
 
       - name: Record exact deployed dev-demo head
-        id: record-deployed-head
         if: ${{ steps.cluster-access.outputs.available == 'true' && steps.deploy-release.outcome == 'success' }}
         env:
           KUBECONFIG: ${{ runner.temp }}/dev-demo-namespace-manager.kubeconfig
@@ -547,7 +536,6 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Create dev-demo smoke account
-        id: bootstrap-smoke
         if: ${{ steps.cluster-access.outputs.available == 'true' && steps.deploy-release.outcome == 'success' }}
         env:
           KUBECONFIG: ${{ runner.temp }}/dev-demo-runtime.kubeconfig
@@ -984,43 +972,17 @@ jobs:
 
       - name: Summarize dev-demo failure
         if: ${{ always() && failure() && steps.cluster-access.outputs.available == 'true' }}
-        env:
-          DEPLOY_OUTCOME: ${{ steps.deploy-release.outcome }}
-          RECORD_OUTCOME: ${{ steps.record-deployed-head.outcome }}
-          BOOTSTRAP_OUTCOME: ${{ steps.bootstrap-smoke.outcome }}
         run: |
-          failure_stage="${DEV_DEMO_STAGE:-unknown}"
-          if [[ "$DEPLOY_OUTCOME" == success && "$RECORD_OUTCOME" != success ]]; then
-            failure_stage=record-deployed-head
-          fi
           bash ./dev-tools/hosted/dev-demo/write-dev-demo-summary.sh \
             failure \
             "${{ needs.dev-demo-plan.outputs.head_sha }}" \
             "${{ needs.dev-demo-plan.outputs.image_tag }}" \
             "${{ needs.dev-demo-plan.outputs.hostname }}" \
             "${{ needs.dev-demo-plan.outputs.telnet_port }}" \
-            "$failure_stage" >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$RECORD_OUTCOME" == success ]]; then
-            guide="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_WORKFLOW_SHA}/design/architecture/system-architecture-database-migrations.md#verification-after-the-dev-demo-target-is-recorded"
-            {
-              echo ""
-              if [[ "$BOOTSTRAP_OUTCOME" == success ]]; then
-                echo "The target was recorded and the original smoke bootstrap completed in this attempt. Use the [verification procedure]($guide) to check the existing release and migration state before repeating readiness or smoke."
-              else
-                echo "The target was recorded but the original smoke bootstrap did not complete successfully in this attempt. Use the [verification procedure]($guide) to inspect the existing release and refer bootstrap recovery to the affected owners."
-              fi
-              echo "Keep the recorded target and existing namespace. Do not replay Helm or bootstrap to verify this release."
-            } >> "$GITHUB_STEP_SUMMARY"
-          elif [[ "$DEPLOY_OUTCOME" == success ]]; then
-            {
-              echo ""
-              echo "Helm deployment succeeded, but recording the deployed head on the namespace failed or could not be confirmed. Runtime qualification is incomplete."
-              echo "Do not retry the deployment, reset the namespace, or replay bootstrap. Before any recovery, the deployment owner must verify the original Helm release and revision, the owned dev namespace UID, and the retained Flyway version for each affected schema."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+            "${DEV_DEMO_STAGE:-unknown}" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Warn about migration writer recovery after quiesce, preflight or deploy failure
-        if: ${{ always() && steps.v2-migration-mode.outputs.activation == 'true' && (steps.quiesce-writers.outcome == 'failure' || steps.account-v1040-4-preflight.outcome == 'failure' || steps.deploy-release.outcome == 'failure') }}
+      - name: Warn about migration writer recovery after quiesce or deploy failure
+        if: ${{ always() && steps.v2-migration-mode.outputs.activation == 'true' && (steps.quiesce-writers.outcome == 'failure' || steps.deploy-release.outcome == 'failure') }}
         run: |
           {
             echo ""

@@ -244,6 +244,9 @@ public final class AccountGameplayAdmissionLeaseClient
         presentedInitialGsACompactJwt, originalLeaseEvidenceUtf8, null);
   }
 
+  /**
+   * Requests the first bound credential within both the supplied operation bound and client cap.
+   */
   public OriginalNewCredential issueOriginalNewBoundGameplayCredential(
       String presentedInitialGsACompactJwt,
       byte[] originalLeaseEvidenceUtf8,
@@ -259,9 +262,11 @@ public final class AccountGameplayAdmissionLeaseClient
       OriginalNewCredential credential =
           AccountGameplayAdmissionLeaseGrpcCodec.parseIssueOriginalNewCredentialResponse(
               expected,
-              requireInitializedStub("Account lease service is not initialized")
-                  .withDeadline(boundedAdmissionDeadline(operationDeadline))
-                  .issueOriginalNewGameplayCredential(wireRequest));
+              withPublishedInitializedStub(
+                  "Account lease service is not initialized",
+                  stub ->
+                      stub.withDeadline(boundedAdmissionDeadline(operationDeadline))
+                          .issueOriginalNewGameplayCredential(wireRequest)));
       if (!credential
               .originalLeaseId()
               .equals(

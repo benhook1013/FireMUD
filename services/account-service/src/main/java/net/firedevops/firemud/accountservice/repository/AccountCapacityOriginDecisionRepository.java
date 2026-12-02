@@ -11,6 +11,7 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -18,8 +19,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /** Immutable Account decision; unique-key arbitration also excludes caller/account aliases. */
 @SuppressFBWarnings(value = "EI_EXPOSE_REP2", justification = "Private transaction collaborator.")
 public final class AccountCapacityOriginDecisionRepository {
-  private static final String QUOTA_REFUSAL = Failure.CAPACITY_QUOTA_EXCEEDED.name();
-
   private final DSLContext dsl;
 
   public AccountCapacityOriginDecisionRepository(DSLContext dsl) {
@@ -45,31 +44,33 @@ public final class AccountCapacityOriginDecisionRepository {
     retain(request, "ACCEPTED", null);
   }
 
-  /** Caller has locked Account and verified no exact or conflicting reservation exists. */
-  public UUID refuse(Request request) {
-    return retain(request, "NO_ACCEPT", null).get("decision_id", UUID.class);
-  }
-
-  /** Replays an exact durable quota refusal before any mutable eligibility check. */
-  public UUID retainedQuotaDenial(Request request) {
-    return quotaDenialId(find(request));
+  /** Replays an exact durable refusal before any mutable eligibility check. */
+  public Refusal retainedAdmissionDenial(Request request) {
+    return admissionDenial(find(request));
   }
 
   /** Historical recovery SELECT, never part of the mutation transaction. */
-  public UUID readRetainedQuotaDenial(Request request) {
+  public Record readExactDecision(Request request) {
     if (!TransactionSynchronizationManager.isActualTransactionActive()
         || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw unavailable();
-    return quotaDenialId(findExact(request));
+    return findExact(request);
   }
 
-  private static UUID quotaDenialId(Record row) {
+  public static Refusal admissionDenial(Record row) {
     if (row == null) return null;
-    return requireOutcome(row, "NO_ACCEPT", QUOTA_REFUSAL).get("decision_id", UUID.class);
+    if (!"NO_ACCEPT".equals(row.get("decision", String.class))) throw conflict();
+    String code = row.get("refusal_code", String.class);
+    if (Failure.CAPACITY_QUOTA_EXCEEDED.name().equals(code))
+      return new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, row.get("decision_id", UUID.class));
+    if (Failure.CAPACITY_EVALUATION_EXPIRED.name().equals(code))
+      return new Refusal(Failure.CAPACITY_EVALUATION_EXPIRED, row.get("decision_id", UUID.class));
+    throw conflict();
   }
 
-  /** Caller holds the Account and usage locks and found insufficient capacity before any write. */
-  public UUID refuseQuota(Request request) {
-    return retain(request, "NO_ACCEPT", QUOTA_REFUSAL).get("decision_id", UUID.class);
+  /** Caller proved the typed refusal in the owning transaction before any reservation mutation. */
+  public Refusal refuse(Request request, Failure cause) {
+    if (!cause.supportsDurableDenial()) throw new IllegalArgumentException("Invalid denial cause");
+    return admissionDenial(retain(request, "NO_ACCEPT", cause.name()));
   }
 
   private Record retain(Request request, String decision, String refusalCode) {
@@ -80,7 +81,7 @@ public final class AccountCapacityOriginDecisionRepository {
     requireFreshAttemptBinding(request, canonicalPayload);
     int inserted =
         dsl.execute(
-            "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload, decision, decision_id, refusal_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO account_capacity_origin_decisions (tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, mutation_digest, canonical_payload, decision, decision_id, refusal_code, evaluation_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             request.identity().tenantId(),
             request.identity().requestId(),
             request.identity().admissionId(),
@@ -90,7 +91,8 @@ public final class AccountCapacityOriginDecisionRepository {
             canonicalPayload,
             decision,
             UUID.randomUUID(),
-            refusalCode);
+            refusalCode,
+            "ACCEPTED".equals(decision) ? request.evidence().evaluationIdentity() : null);
     if (inserted != 0 && inserted != 1) throw unavailable();
     Record row = find(request, canonicalPayload);
     if (row == null) {
@@ -147,11 +149,16 @@ public final class AccountCapacityOriginDecisionRepository {
   }
 
   private static void requireExact(Request request, Record row, byte[] canonicalPayload) {
+    String decision = row.get("decision", String.class);
     if (!request.admissionAttemptId().equals(row.get("admission_attempt_id", UUID.class))
         || !request.mutationDigest().equals(row.get("mutation_digest", String.class))
         || !Arrays.equals(canonicalPayload, row.get("canonical_payload", byte[].class))
         || row.get("decision_id", UUID.class) == null
-        || !("ACCEPTED".equals(row.get("decision", String.class))
-            || "NO_ACCEPT".equals(row.get("decision", String.class)))) throw conflict();
+        || !("NO_ACCEPT".equals(decision)
+            || ("ACCEPTED".equals(decision)
+                && request
+                    .evidence()
+                    .evaluationIdentity()
+                    .equals(row.get("evaluation_identity", String.class))))) throw conflict();
   }
 }

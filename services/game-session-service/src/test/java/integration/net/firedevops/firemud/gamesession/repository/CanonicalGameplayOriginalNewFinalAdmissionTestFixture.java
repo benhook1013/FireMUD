@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -297,8 +298,23 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
     final java.util.concurrent.CountDownLatch withheldReadEntered =
         new java.util.concurrent.CountDownLatch(1);
     volatile WorldRead withholdWorldRead = WorldRead.NONE;
+
+    record WithheldReadDeadline(long observedAtNanos, long remainingNanos) {}
+
+    volatile WithheldReadDeadline withheldReadDeadline;
+
+    private void observeWithheldReadDeadline() {
+      var received = io.grpc.Context.current().getDeadline();
+      long observedAt = System.nanoTime();
+      long remaining =
+          received == null ? -1 : received.timeRemaining(java.util.concurrent.TimeUnit.NANOSECONDS);
+      withheldReadDeadline = new WithheldReadDeadline(observedAt, remaining);
+      withheldReadEntered.countDown();
+    }
+
     final CanonicalInitialPlayerLocationRequest request;
     private final Map<String, Placement> placements = new ConcurrentHashMap<>();
+    private final AtomicLong nextAdditionalRuntimeEntityId = new AtomicLong(7302L);
     private final Placement originalPlacement;
     final net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver
         resolver;
@@ -499,7 +515,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 return;
               }
               if (withholdWorldRead == WorldRead.PLACEMENT) {
-                withheldReadEntered.countDown();
+                observeWithheldReadDeadline();
                 return;
               }
               response.onNext(placement.observation());
@@ -540,7 +556,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 return;
               }
               if (withholdWorldRead == WorldRead.LIFECYCLE) {
-                withheldReadEntered.countDown();
+                observeWithheldReadDeadline();
                 return;
               }
               response.onNext(
@@ -683,7 +699,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
               original.graphSha256(),
               original.preparationInputDigest(),
               original.operationalRegionAssignments());
-      return registerPlacement(secondRequest, lifecycleEvidence, 7302L).request();
+      return registerPlacement(
+              secondRequest, lifecycleEvidence, nextAdditionalRuntimeEntityId.getAndIncrement())
+          .request();
     }
 
     private Placement registerPlacement(

@@ -213,25 +213,161 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         var template = credential.template();
         var bound = template.bindCapacityExecution(controlledCapacity);
         var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      long invocationStartedAt = CLOCK.millis();
+      long acquisitionDeadline = invocationStartedAt + 1500;
+      var invocationCompletedAt = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
       var response =
           executor.submit(() -> {
-            try (var ignored =
-                owner.finalizeOriginalNewOnce(
-                    source, bound, account, issuer, controlledCapacity, CLOCK.millis() + 1500)) {
-              throw new AssertionError("Expired acquisition must not return FINAL authority");
+            try {
+              try (var ignored =
+                  owner.finalizeOriginalNewOnce(
+                      source, bound, account, issuer, controlledCapacity, acquisitionDeadline)) {
+                throw new AssertionError("Expired acquisition must not return FINAL authority");
+              }
+            } finally {
+              invocationCompletedAt.set(CLOCK.millis());
             }
           });
       try {
         assertThat(acquiring.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(
+                allowAcquisition.await(
+                    Math.max(1, acquisitionDeadline - CLOCK.millis()),
+                    java.util.concurrent.TimeUnit.MILLISECONDS))
+            .as("acquisition remains blocked through the supplied operation deadline")
+            .isFalse();
+        assertThat(CLOCK.millis()).isGreaterThanOrEqualTo(acquisitionDeadline);
+        assertThat(allowAcquisition.getCount()).isEqualTo(1);
         assertThatThrownBy(() -> response.get(3, java.util.concurrent.TimeUnit.SECONDS))
-            .hasCauseInstanceOf(IllegalStateException.class);
+            .hasCauseInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+        assertThat(invocationCompletedAt.get())
+            .as("the time captured when the submitted FINAL invocation completed")
+            .isGreaterThanOrEqualTo(acquisitionDeadline - 25L)
+            .as("the supplied 1.5 second deadline, not a fixed 3 or 5 second timeout, ended it")
+            .isLessThan(invocationStartedAt + 3_000L);
       } finally {
         allowAcquisition.countDown();
       }
       assertThat(returnedConnection.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
     }
+    // The worker returns its operation permit after the caller fails; wait so the next test
+    // starts with every permit free.
+    var operations =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    org.awaitility.Awaitility.await()
+        .atMost(3, java.util.concurrent.TimeUnit.SECONDS)
+        .until(() ->
+            operations.availablePermits()
+                == CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS);
     assertThat(sqlImage()).isEqualTo(initialSql);
     assertThat(physicalImage()).isEqualTo(initialRedis);
+  }
+
+  @Test
+  void retainsVerifiedFinalPostimageWhenOpenExpiresAfterReadbackWithoutNewAdmission()
+      throws Exception {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var issuerOpen = issuerOpen();
+
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var boundTemplate = template.bindCapacityExecution(controlledCapacity)) {
+      var originalOpen = controlledAccountOpen();
+      // Redis also receives this real cutoff, so keep it well beyond a slow first FINAL; the
+      // owner clock still jumps to it exactly at the readback close.
+      long openExpiry = Math.addExact(CLOCK.millis(), 30_000L);
+      var accountOpen =
+          new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
+              originalOpen.initializerId(),
+              originalOpen.originalRequestId(),
+              originalOpen.originalCallerContextId(),
+              originalOpen.originalAttemptFence(),
+              originalOpen.accountId(),
+              originalOpen.tenantId(),
+              originalOpen.playableStateNamespaceId(),
+              originalOpen.key(),
+              originalOpen.sourceControlEpoch(),
+              originalOpen.inventorySnapshotRevision(),
+              originalOpen.accountLoginEvidenceDigest(),
+              originalOpen.sourceControlDigest(),
+              originalOpen.incarnationDigest(),
+              originalOpen.issuedAtEpochMillis(),
+              openExpiry,
+              originalOpen.exactFields());
+      var ownerClock = new ExpireAtReadbackCloseClock(openExpiry);
+      var closedConnections = new java.util.concurrent.atomic.AtomicInteger();
+      long overallDeadline = Math.addExact(openExpiry, 5_000L);
+      var owner =
+          new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+              ownerClient,
+              catalog,
+              ownerClock,
+              tags,
+              () -> ownerClient.connect(io.lettuce.core.codec.ByteArrayCodec.INSTANCE),
+              () -> 5_000L,
+              close -> {
+                close.join();
+                if (closedConnections.incrementAndGet() == 2) {
+                  ownerClock.expireAfterVerifiedReadback();
+                }
+              });
+
+      try (var actual =
+          owner.finalizeOriginalNewOnce(
+              source,
+              boundTemplate,
+              accountOpen,
+              issuerOpen,
+              controlledCapacity,
+              overallDeadline)) {
+        assertThat(closedConnections.get())
+            .as("FINAL command and exact postimage connections")
+            .isEqualTo(2);
+        assertThat(ownerClock.millis())
+            .as("the OPEN cutoff expires only after the complete physical readback")
+            .isEqualTo(accountOpen.expiresAtEpochMillis());
+        assertThat(ownerClock.millis()).isLessThan(overallDeadline);
+        assertThat(inventory.commitOriginalNewFinalAdmission(actual).status())
+            .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
+        var committed = inventory.readOriginalNewFinalAdmissionSource(decision);
+        var receipt = committed.finalReceipt().orElseThrow();
+        assertThat(receipt.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+        assertThat(receipt.admissionAtMillis()).isEqualTo(actual.admissionAtMillis());
+
+        // Control: the same committed replay succeeds with a current OPEN proof, so the refusal
+        // below is caused by the expired OPEN alone.
+        try (var replay =
+            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                    ownerClient, catalog, CLOCK, tags)
+                .finalizeOriginalNewOnce(
+                    committed,
+                    boundTemplate,
+                    originalOpen,
+                    issuerOpen,
+                    controlledCapacity,
+                    CLOCK.millis() + 5_000L)) {
+          assertThat(replay.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+        }
+        assertThatThrownBy(() ->
+                owner.finalizeOriginalNewOnce(
+                    committed,
+                    boundTemplate,
+                    accountOpen,
+                    issuerOpen,
+                    controlledCapacity,
+                    overallDeadline))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(inventory.readOriginalNewFinalAdmissionSource(decision).finalReceipt())
+            .contains(receipt);
+      }
+    }
   }
 
   @Test
@@ -292,6 +428,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 .closeOriginalAttempt(
                     controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
+    // CLOSE refuses the negative result after it observes COMMITTED and retains the positive
+    // evidence. The following exact read proves that reconciliation preserved the Redis result.
     var retained =
         capacityOwner().readExact(controlledCapacity.request(), controlledCapacity.reservation());
     assertThat(retained.disposition()).isEqualTo("COMMITTED");
@@ -741,9 +879,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               .dsl()
               .fetchSingle(
                   "SELECT original_new_final_session_sha256, original_new_admission_at_ms,"
-                      + " original_new_continuity_expires_at_ms, original_new_session_duration_ms"
+                      + " original_new_continuity_expires_at_ms, original_new_session_duration_ms,"
+                      + " original_new_capacity_execution_digest"
                       + " FROM game_session_canonical_binding_transition WHERE transition_id = ?",
                   fixture.transitionId());
+      assertThat(persistedReceipt.get("original_new_capacity_execution_digest", String.class))
+          .isEqualTo(controlledCapacity.digest());
       assertThat(persistedReceipt.get("original_new_final_session_sha256", String.class))
           .isEqualTo(actual.finalSessionSha256());
       assertThat(persistedReceipt.get("original_new_admission_at_ms", Long.class))
@@ -783,7 +924,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               "original_new_final_session_sha256",
               "original_new_admission_at_ms",
               "original_new_continuity_expires_at_ms",
-              "original_new_session_duration_ms")) {
+              "original_new_session_duration_ms",
+              "original_new_capacity_execution_digest")) {
         assertThat(capturedTransition.hasNonNull(field))
             .as("material final receipt field %s", field)
             .isTrue();
@@ -923,15 +1065,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   void genuineAccountAndIssuerAcknowledgementsCannotSubstituteForMissingRegionAcknowledgement()
       throws Exception {
     repairAccountMember();
-    // Advance the inventory watermark beyond the completed Account repair without installing a
-    // region acknowledgement, so the test reaches the specific missing-region guard.
-    assertThat(
-            fixture
-                .dsl()
-                .execute(
-                    "UPDATE game_session_canonical_binding_inventory_clock SET inventory_revision ="
-                        + " inventory_revision + 1 WHERE singleton_id = 1"))
-        .isOne();
+    assertThatThrownBy(() -> inventory.readOriginalNewFinalAdmissionSource(decision))
+        .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+    // Reach the specific missing-region guard after another real inventory mutation.
+    fixture.prepareOtherControllerNew("unrelated-before-missing-region-read");
     String rows = sqlImage();
     Map<String, String> physical = physicalImage();
     assertThatThrownBy(() -> inventory.readOriginalNewFinalAdmissionSource(decision))
@@ -1210,6 +1347,40 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(physicalImage()).isEqualTo(stoppedPhysical);
       assertThat(admin.get(ascii(installation.sessionKey())))
           .containsExactly(actual.exactCanonicalBytes());
+    }
+  }
+
+  private static final class ExpireAtReadbackCloseClock extends Clock {
+    private final long openExpiryMillis;
+    private volatile boolean expired;
+
+    private ExpireAtReadbackCloseClock(long openExpiryMillis) {
+      this.openExpiryMillis = openExpiryMillis;
+    }
+
+    void expireAfterVerifiedReadback() {
+      expired = true;
+    }
+
+    @Override
+    public long millis() {
+      // Stay before the cutoff until the readback close, however slow the run is.
+      return expired ? openExpiryMillis : Math.min(CLOCK.millis(), openExpiryMillis - 1);
+    }
+
+    @Override
+    public Instant instant() {
+      return Instant.ofEpochMilli(millis());
+    }
+
+    @Override
+    public ZoneOffset getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(java.time.ZoneId zone) {
+      return Clock.fixed(instant(), zone);
     }
   }
 }

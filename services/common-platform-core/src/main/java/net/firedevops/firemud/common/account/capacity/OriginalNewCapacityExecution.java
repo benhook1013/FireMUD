@@ -23,11 +23,8 @@ public record OriginalNewCapacityExecution(
     requireOriginalNewRequest(request);
     Objects.requireNonNull(reservation).requireBinding(request);
     TenantCapacityAdmission.uuid(transitionId);
-    if (selectedOwnerId == null
-        || selectedOwnerId.isBlank()
-        || !selectedOwnerId.equals(selectedOwnerId.trim())
-        || selectedOwnerId.codePointCount(0, selectedOwnerId.length()) > 120
-        || selectedOwnerId.codePoints().anyMatch(cp -> cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)))
+    // One owner grammar across the region lease, SQL CHECKs and the capacity Redis script.
+    if (selectedOwnerId == null || !selectedOwnerId.matches("[A-Za-z0-9._:-]{1,120}"))
       throw new IllegalArgumentException("Exact selected owner instance required");
     if ((reservation.state() != TenantCapacityAdmission.State.RESERVED
             && reservation.state() != TenantCapacityAdmission.State.FINALIZED)

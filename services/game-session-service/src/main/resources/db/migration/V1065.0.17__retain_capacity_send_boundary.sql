@@ -90,6 +90,10 @@ BEGIN
         RAISE EXCEPTION 'Capacity evidence requires a fresh unclaimed charge and READ COMMITTED' USING ERRCODE='23514';
     END IF;
     PERFORM require_gs_capacity_send_owner(NEW.tenant_id,NEW.admission_id,NEW.selected_owner_id,NEW.selected_owner_fence);
+    -- Lock the transition before the budget (region -> transition -> budget) so a concurrent
+    -- abort cannot commit ABORTED between this PROVISIONAL check and the insert.
+    PERFORM 1 FROM game_session_canonical_binding_transition
+        WHERE transition_id=NEW.admission_id FOR SHARE;
     SELECT * INTO limits FROM game_session_capacity_evidence_budget
         WHERE tenant_id=NEW.tenant_id FOR UPDATE;
     IF NOT FOUND OR limits.maximum_retained_records IS NULL THEN
@@ -215,39 +219,82 @@ BEGIN
     RAISE EXCEPTION 'Invalid capacity evidence send transition' USING ERRCODE='23514';
 END;
 $$;
+-- A charge with neither an execution nor an Account denial stays with its selected owner, except
+-- one never sent whose send window has closed: released at or after expiry, or still unsent once
+-- expiry passed. A frozen or replaced owner cannot start that send afterwards.
+CREATE FUNCTION gs_region_has_unsettled_capacity_charge(p_tenant UUID, p_game UUID, p_region UUID)
+RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=p_tenant AND b.game_instance_id=p_game AND b.region_id=p_region
+          AND c.account_denial_id IS NULL
+          -- COALESCE keeps a NULL comparison (no release yet, or a NULL send state) blocking.
+          AND NOT COALESCE(c.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
+              AND (c.account_send_evidence_expires_at <= clock_timestamp()
+                  OR c.account_unsent_released_at >= c.account_send_evidence_expires_at), false)
+          AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id));
+$$;
+
+CREATE OR REPLACE FUNCTION require_gs_frozen_region_owner_transfer_insert() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE current_owner RECORD;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Region transfer freeze requires READ COMMITTED owner fencing' USING ERRCODE='23514';
+    END IF;
+    IF NEW.state IS DISTINCT FROM 'FROZEN'
+        OR NEW.incarnation_digest IS NOT NULL OR NEW.verification_round IS NOT NULL
+        OR NEW.verification_cursor IS DISTINCT FROM -1
+        OR NEW.verification_complete IS DISTINCT FROM false
+        OR NEW.new_owner_id IS NOT NULL OR NEW.new_owner_fence IS NOT NULL
+        OR NEW.new_lease_correlation IS NOT NULL THEN
+        RAISE EXCEPTION 'Region transfer must start as a clean frozen intent' USING ERRCODE='23514';
+    END IF;
+    SELECT r.region_epoch,r.owner_instance_id,r.executor_fence,r.lease_token_correlation,r.owner_service,r.paused
+      INTO current_owner
+      FROM game_session_region_runtime_status r
+     WHERE r.tenant_id=NEW.tenant_id AND r.game_instance_id=NEW.game_instance_id AND r.region_id=NEW.region_id
+       FOR UPDATE;
+    IF NOT FOUND OR current_owner.region_epoch IS DISTINCT FROM NEW.region_epoch
+        OR current_owner.owner_instance_id IS DISTINCT FROM NEW.old_owner_id
+        OR current_owner.executor_fence IS DISTINCT FROM NEW.old_owner_fence
+        OR current_owner.lease_token_correlation IS DISTINCT FROM NEW.old_lease_correlation
+        OR current_owner.owner_service IS DISTINCT FROM 'game-session-service'
+        OR current_owner.paused IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'Region transfer freeze requires the exact current owner' USING ERRCODE='23514';
+    END IF;
+    -- Settlement needs the selected owner unfrozen, so a charge that has neither a dispatch nor a
+    -- denial must settle or dispatch first. Precharge holds this region row lock, so none can
+    -- start until this freeze commits or rolls back.
+    IF gs_region_has_unsettled_capacity_charge(NEW.tenant_id,NEW.game_instance_id,NEW.region_id) THEN
+        RAISE EXCEPTION 'Undispatched capacity charge blocks region transfer freeze' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
 -- [jooq ignore stop]
 
 -- Runtime-family catalog registration
 -- [jooq ignore start]
-DO $migration$
-DECLARE definition TEXT; original TEXT; replacement TEXT;
-BEGIN
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installed()')::regprocedure) INTO STRICT definition;
-    original := $needle$WHERE version='1065.0.16'
-    ) AND ($needle$;
-    replacement := $replacement$WHERE version='1065.0.16'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1065.0.17__retain_capacity_send_boundary.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1065.0.17'
-    ) AND ($replacement$;
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog installation clause'; END IF;
-    EXECUTE replace(definition,original,replacement);
-
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_bytes(bigint)')::regprocedure) INTO STRICT definition;
-    original := $needle$AND version IS DISTINCT FROM '1065.0.16'$needle$;
-    replacement := original||E'\n            AND version IS DISTINCT FROM ''1065.0.17''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor history exclusion'; END IF;
-    definition := replace(definition,original,replacement);
-    original := $needle$SELECT 'MIGRATION','catalog-installation:1065.0.16','V1065.0.16__retain_exact_initial_timeline_no_write_release.sql'$needle$;
-    replacement := original||E'\n        UNION ALL\n        SELECT ''MIGRATION'',''catalog-installation:1065.0.17'',''V1065.0.17__retain_capacity_send_boundary.sql''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog marker'; END IF;
-    EXECUTE replace(definition,original,replacement);
-END;
-$migration$;
+CREATE OR REPLACE FUNCTION gs_runtime_family_catalog_installers()
+RETURNS TABLE (version TEXT, script TEXT)
+LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
+    VALUES
+        ('1057','V1057__game_session_owner_runtime_family_catalog.sql'),
+        ('1058','V1058__game_session_catalog_view_options.sql'),
+        ('1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'),
+        ('1060','V1060__private_catalog_lifecycle_revisions.sql'),
+        ('1061','V1061__private_fresh_runtime_identity_allocation.sql'),
+        ('1062','V1062__private_preparation_source_protection.sql'),
+        ('1063','V1063__original_new_tenant_capacity_execution.sql'),
+        ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
+        ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
+        ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
+        ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql'),
+        ('1065.0.17','V1065.0.17__retain_capacity_send_boundary.sql');
+$$;
 
 INSERT INTO game_session_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
 SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (

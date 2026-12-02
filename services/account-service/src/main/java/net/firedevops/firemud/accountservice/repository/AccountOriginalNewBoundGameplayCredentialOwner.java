@@ -474,7 +474,8 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                 .requireActiveReadback(originalNewIdentity(exact));
             return new ConfirmedSource(
                 exact,
-                readCommittedCapacity(dsl, current.operation(), peer, committedCapacityRequest));
+                readCommittedCapacity(
+                    dsl, current.operation(), peer, committedCapacityRequest, false));
           });
       tokenRegistry.requireExactOriginalNewActiveRecord(recovered.genesis());
       if (clock.millis() >= recovered.genesis().confirmedContinuityExpiresAtMillis()
@@ -502,19 +503,19 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       throw unavailable();
     }
 
-    if (committedCapacityRequest != null || beforeRead.paidHosting()) {
-      AccountGameplayAdmissionCurrentSources.Observed beforeActivationObservation =
-          prepareCurrentOriginalSource(beforeActivationCaller, requestedLease);
-      inWritableSerializableTransaction(dsl -> {
-        SourceRead current =
-            readCurrentOriginalSource(
-                dsl, beforeActivationCaller, requestedLease, beforeActivationObservation);
-        requireSameOriginalOperation(beforeRead.operation(), current.operation());
-        readCommittedCapacity(dsl, current.operation(), peer, committedCapacityRequest);
-        return current;
-      });
-      if (Context.current().isCancelled()) throw unavailable();
-    }
+    AccountGameplayAdmissionCurrentSources.Observed beforeActivationObservation =
+        prepareCurrentOriginalSource(beforeActivationCaller, requestedLease);
+    inWritableSerializableTransaction(dsl -> {
+      SourceRead current =
+          readCurrentOriginalSource(
+              dsl, beforeActivationCaller, requestedLease, beforeActivationObservation);
+      requireSameOriginalOperation(beforeRead.operation(), current.operation());
+      new AccountGameplayTokenIdentityFenceRepository(dsl)
+          .requireActiveReadback(originalNewIdentity(beforeGenesis));
+      readCommittedCapacity(dsl, current.operation(), peer, committedCapacityRequest, false);
+      return current;
+    });
+    if (Context.current().isCancelled()) throw unavailable();
 
     requireCurrentFinalReadback(finalReadback);
     // Activation is Account-owned and happens only after the authenticated GS readback exists.
@@ -557,9 +558,11 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
           requireSameGenesisIdentity(beforeGenesis, exact);
           TokenIdentity tokenIdentity = originalNewIdentity(exact);
           new AccountGameplayTokenIdentityFenceRepository(dsl).requireActiveReadback(tokenIdentity);
+          // Serialize qualification with reservation transitions until confirmation commits.
           var capacity =
-              readCommittedCapacity(dsl, current.operation(), peer, committedCapacityRequest);
+              readCommittedCapacity(dsl, current.operation(), peer, committedCapacityRequest, true);
           requireCurrentFinalReadback(finalReadback);
+          if (Context.current().isCancelled()) throw unavailable();
           Genesis written =
               issuance.confirmFinalAdmission(
                   exact,
@@ -572,17 +575,26 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     tokenRegistry.requireExactOriginalNewActiveRecord(confirmed.genesis());
     requireCurrentFinalReadback(finalReadback);
     if (!confirmationDigest.equals(confirmed.genesis().confirmationReadbackSha256())
-        || (committedCapacityRequest != null && Context.current().isCancelled())) {
+        || clock.millis() >= finalReadback.continuityExpiresAtMillis()
+        || Context.current().isCancelled()) {
       throw unavailable();
     }
     return new OriginalAdmissionConfirmation(confirmed);
+  }
+
+  private void requireCurrentFinalReadback(AuthenticatedFinalAdmissionReadback finalReadback) {
+    long nowMillis = clock.millis();
+    if (nowMillis <= 0L
+        || finalReadback.admissionAtMillis() > nowMillis
+        || nowMillis >= finalReadback.continuityExpiresAtMillis()) throw unavailable();
   }
 
   private static TenantCapacityAdmission.Result readCommittedCapacity(
       DSLContext dsl,
       AccountGameplayAdmissionLeaseOperation operation,
       GrpcPeerIdentity peer,
-      CommittedCapacityRequest selector) {
+      CommittedCapacityRequest selector,
+      boolean lockReservation) {
     if (selector == null) return null;
     if (Context.current().isCancelled()) throw unavailable();
     var request = selector.attempt();
@@ -617,7 +629,10 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       throw unavailable();
     }
     var repository = new AccountTenantCapacityRepository(dsl);
-    var row = repository.findForReplay(request.identity());
+    var row =
+        lockReservation
+            ? repository.find(request.identity())
+            : repository.findForReplay(request.identity());
     if (row == null) throw unavailable();
     var result = repository.exact(request, row);
     try {
@@ -664,13 +679,6 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         || !genesis.tokenJti().toString().equals(activation.tokenJti())
         || activation.localAofCount() < 1L
         || activation.replicaAofCount() < 1L) throw unavailable();
-  }
-
-  private void requireCurrentFinalReadback(AuthenticatedFinalAdmissionReadback readback) {
-    long now = clock.millis();
-    if (now <= 0L
-        || readback.admissionAtMillis() > now
-        || now >= readback.continuityExpiresAtMillis()) throw unavailable();
   }
 
   private static String confirmationDigest(

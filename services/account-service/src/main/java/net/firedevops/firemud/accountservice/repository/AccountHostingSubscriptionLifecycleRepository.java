@@ -26,6 +26,7 @@ import net.firedevops.firemud.accountservice.repository.AccountSubscriptionInten
 import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Codec;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -451,16 +452,14 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         || observed.readStartedAt().isBefore(captured.capturedAt)
         || !evaluated.isBefore(captured.capturedAt.plus(limits.lease()))
         || policy.evaluate(observed, evaluated, null).status() != Status.CANCELED
-        || (captured.confirmationId != null
-            && (unpaid == null
-                || !captured.invoice.digest().equals(unpaid.tupleDigest())
-                || unpaid.readStartedAt().isBefore(observed.observedAt())
-                || evaluated.isBefore(unpaid.observedAt().truncatedTo(ChronoUnit.MICROS))
-                || !evaluated.isBefore(
-                    unpaid
-                        .readStartedAt()
-                        .truncatedTo(ChronoUnit.MICROS)
-                        .plus(policy.maximumObservationAge()))))) {
+        || unpaid == null
+        || !captured.invoice.digest().equals(unpaid.tupleDigest())
+        || !captured.invoice.invoiceId().equals(unpaid.invoiceId())
+        || !captured.invoice.paymentIntentId().equals(unpaid.paymentIntentId())
+        || (unpaid.intentMethodUnassigned() && !captured.allowsUnassignedIntent())
+        || unpaid.readStartedAt().isBefore(observed.observedAt())
+        || evaluated.isBefore(unpaid.observedAt().truncatedTo(ChronoUnit.MICROS))
+        || !evaluated.isBefore(terminalUnpaidCutoff(unpaid))) {
       return new TransitionResult(
           captured.requestId, Outcome.RECONCILING, 0, "UNPAID_CANCELLATION_UNCONFIRMED");
     }
@@ -491,7 +490,31 @@ public final class AccountHostingSubscriptionLifecycleRepository {
           utc(unpaid.readStartedAt().truncatedTo(ChronoUnit.MICROS)),
           utc(unpaid.observedAt().truncatedTo(ChronoUnit.MICROS)));
     }
-    return apply(prepared, observed, true);
+    TransitionResult applied = apply(prepared, observed, true);
+    if (applied.outcome() == Outcome.COMMITTED) {
+      requireTerminalUnpaidFreshnessAtCommit(terminalUnpaidCutoff(unpaid));
+    }
+    return applied;
+  }
+
+  private Instant terminalUnpaidCutoff(TerminalUnpaidObservation unpaid) {
+    return unpaid
+        .readStartedAt()
+        .truncatedTo(ChronoUnit.MICROS)
+        .plus(policy.maximumObservationAge());
+  }
+
+  private void requireTerminalUnpaidFreshnessAtCommit(Instant cutoff) {
+    TransactionSynchronizationManager.registerSynchronization(
+        new TransactionSynchronization() {
+          @Override
+          public void beforeCommit(boolean readOnly) {
+            if (!databaseNow().isBefore(cutoff)) {
+              throw new FenceRejectedException(
+                  "Terminal unpaid first-invoice observation expired before owner commit");
+            }
+          }
+        });
   }
 
   private static byte[] reconciliationInput(
@@ -1102,7 +1125,9 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     if (claim == null) return null;
     UUID requestId = claim.get("request_id", UUID.class);
     if (dsl.fetchOne(
-            "SELECT request_id FROM subscription_first_invoice_expired_before_post WHERE request_id = ?",
+            "SELECT request_id FROM subscription_first_invoice_expired_before_post "
+                + "WHERE request_id = ? AND original_creation_proven "
+                + "AND created_transaction_id <> txid_current()",
             requestId)
         == null) {
       throw new FenceRejectedException(
@@ -1605,7 +1630,11 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     }
 
     public AccountHostingFirstInvoicePayment invoiceRequiringTerminalRead() {
-      return confirmationId == null ? null : invoice;
+      return invoice;
+    }
+
+    public boolean allowsUnassignedIntent() {
+      return confirmationId != null;
     }
   }
 

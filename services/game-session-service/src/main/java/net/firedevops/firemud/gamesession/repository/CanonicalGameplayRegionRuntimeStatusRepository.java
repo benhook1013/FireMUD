@@ -284,240 +284,84 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
   /** The durable PREPARED-to-INITIALIZING transition grants the sole permission to create meta. */
   Optional<InitialInitializationPermit> beginInitialTimeline(
       TimelinePreparation preparation, Instant now) {
-    return beginInitialTimeline(preparation, now, ignored -> {}, false);
+    return claimInitialTimeline(preparation, now, null, null, () -> {});
   }
 
   Optional<InitialInitializationPermit> beginInitialTimeline(
       TimelinePreparation preparation,
       Instant now,
-      java.util.function.Consumer<CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof>
-          noWriteRecovery) {
-    return beginInitialTimeline(preparation, now, noWriteRecovery, true);
+      CanonicalGameplayBindingInventoryRepository bindingInventory,
+      CanonicalGameplayBindingProvisionalCasEvidence expectedBinding,
+      Runnable beforeClaim) {
+    Objects.requireNonNull(bindingInventory, "bindingInventory");
+    Objects.requireNonNull(expectedBinding, "expectedBinding");
+    Objects.requireNonNull(beforeClaim, "beforeClaim");
+    if (!preparation.transitionId.equals(expectedBinding.transition().transitionId())
+        || !Arrays.equals(preparation.bindingRef, expectedBinding.candidate().bindingRef().bytes())
+        || !preparation.bindingGeneration.equals(expectedBinding.candidate().bindingGeneration())) {
+      throw unavailable();
+    }
+    return claimInitialTimeline(preparation, now, bindingInventory, expectedBinding, beforeClaim);
   }
 
-  private Optional<InitialInitializationPermit> beginInitialTimeline(
+  private Optional<InitialInitializationPermit> claimInitialTimeline(
       TimelinePreparation preparation,
       Instant now,
-      java.util.function.Consumer<CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof>
-          noWriteRecovery,
-      boolean retainCommitWitness) {
+      CanonicalGameplayBindingInventoryRepository bindingInventory,
+      CanonicalGameplayBindingProvisionalCasEvidence expectedBinding,
+      Runnable beforeClaim) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(preparation, "preparation");
     Objects.requireNonNull(now, "now");
-    Objects.requireNonNull(noWriteRecovery, "noWriteRecovery");
-    var acknowledgedCommit = new AtomicBoolean();
-    var issued = new java.util.concurrent.atomic.AtomicReference<InitialInitializationPermit>();
-    var provider = dsl.configuration().connectionProvider();
-    var originals = new java.util.IdentityHashMap<java.sql.Connection, java.sql.Connection>();
-    var observed =
-        new org.jooq.ConnectionProvider() {
-          @Override
-          public java.sql.Connection acquire() {
-            var original = provider.acquire();
-            var proxy =
-                (java.sql.Connection)
-                    java.lang.reflect.Proxy.newProxyInstance(
-                        java.sql.Connection.class.getClassLoader(),
-                        new Class<?>[] {java.sql.Connection.class},
-                        (ignored, method, args) -> {
-                          try {
-                            Object result = method.invoke(original, args);
-                            // Record only an actual acknowledged commit, before transaction cleanup
-                            // can fail.
-                            // A thrown commit remains unknown, even if it might have reached
-                            // PostgreSQL.
-                            if (method.getName().equals("commit")) acknowledgedCommit.set(true);
-                            return result;
-                          } catch (java.lang.reflect.InvocationTargetException failure) {
-                            throw failure.getCause();
-                          }
-                        });
-            originals.put(proxy, original);
-            return proxy;
-          }
-
-          @Override
-          public void release(java.sql.Connection connection) {
-            var original = originals.remove(connection);
-            if (original == null) throw unavailable();
-            provider.release(original);
-          }
-        };
-    try {
-      DSLContext claim =
-          retainCommitWitness
-              ? DSL.using(
-                  dsl.configuration()
-                      .derive(observed)
-                      .derive(new org.jooq.impl.DefaultTransactionProvider(observed)))
-              : dsl;
-      return claim.transactionResult(configuration -> {
-        DSLContext transaction = DSL.using(configuration);
-        lockRegionScope(transaction, preparation.tenantRegionTag);
-        if (transaction.fetchOne(
-                "SELECT 1 FROM "
-                    + TABLE
-                    + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ? FOR UPDATE",
-                preparation.source.tenantId(),
-                preparation.source.gameInstanceId(),
-                preparation.source.regionId())
-            != null) {
-          throw unavailable();
-        }
-        Record row =
-            transaction.fetchOne(
-                "SELECT * FROM "
-                    + PREPARATION_TABLE
-                    + " WHERE initialization_operation_id = ? FOR UPDATE",
-                preparation.operationId);
-        if (row == null) throw unavailable();
-        TimelinePreparation current = toTimelinePreparation(row);
-        if (!samePreparation(preparation, current)) throw unavailable();
-        if (current.phase == TimelinePreparationPhase.INSTALLED) {
-          return Optional.empty();
-        }
-        if (current.phase != TimelinePreparationPhase.PREPARED) return Optional.empty();
-        // Lock waits and source checks cannot consume the installation deadline and still
-        // grant irreversible permission to create Redis meta.
-        if (installationBudget != null) installationBudget.check();
-        long previousClaim = row.get("initialization_claim_ordinal", Long.class);
-        if (previousClaim != row.get("no_write_released_through", Long.class)
-            || previousClaim == Long.MAX_VALUE) throw unavailable();
-        long claimOrdinal = previousClaim + 1;
-        int updated =
-            transaction.execute(
-                "UPDATE "
-                    + PREPARATION_TABLE
-                    + " SET phase = 'INITIALIZING', initialization_claim_ordinal = ?, updated_at = ?"
-                    + " WHERE initialization_operation_id = ? AND phase = 'PREPARED'",
-                claimOrdinal,
-                java.sql.Timestamp.from(now),
-                current.operationId);
-        if (updated != 1) throw unavailable();
-        var permit =
-            new InitialInitializationPermit(
-                current.operationId, current.sourceDigest(), claimOrdinal);
-        issued.set(permit);
-        return Optional.of(permit);
-      });
-    } catch (RuntimeException failure) {
-      // The capability has not escaped this call. Revoke it before issuing no-dispatch proof.
-      // Do not recover a rolled-back or unacknowledged claim by inspecting Redis absence.
-      if (acknowledgedCommit.get() && issued.get() != null) {
-        try {
-          noWriteRecovery.accept(
-              CanonicalGameplayRegionLeaseRedisOwner.revokeUndispatchedInitialization(
-                  issued.get()));
-        } catch (RuntimeException recoveryFailure) {
-          if (failure != recoveryFailure) failure.addSuppressed(recoveryFailure);
-        }
+    // A failed or ambiguous claim never returns its permit; the INITIALIZING row stays held.
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      // Match bridge authorization: inventory and instance runtime before region, then binding.
+      if (bindingInventory != null) {
+        bindingInventory.lockInitialTimelineBindingScope(transaction, expectedBinding);
       }
-      throw failure;
-    }
-  }
-
-  /** Releases only a retained, exact, single-dispatch definitive Redis no-write result. */
-  void releaseInitialTimelineNoWrite(
-      TimelinePreparation preparation,
-      CanonicalGameplayRegionLeaseRedisOwner.InitializationNoWriteProof proof,
-      Instant now) {
-    requireNoAmbientTransaction();
-    Objects.requireNonNull(preparation, "preparation");
-    Objects.requireNonNull(now, "now");
-    if (proof == null) throw unavailable();
-    if (!proof.consumeFor(preparation)) {
-      // A contiguous release history proves this exact consumed claim even after later claims.
-      // An acknowledgement check does not restore permission to change the preparation.
-      if (!proof.consumedFor(preparation)) throw unavailable();
-      dsl.transaction(configuration -> {
-        DSLContext transaction = DSL.using(configuration);
-        lockRegionScope(transaction, preparation.tenantRegionTag);
-        if (transaction.fetchOne(
-                "SELECT 1 FROM "
-                    + PREPARATION_TABLE
-                    + " WHERE initialization_operation_id = ? AND preparation_digest = ?"
-                    + " AND no_write_released_through >= ?",
-                preparation.operationId,
-                preparation.sourceDigest(),
-                proof.claimOrdinal())
-            == null) throw unavailable();
-      });
-      return;
-    }
-    var provider = dsl.configuration().transactionProvider();
-    var guardedProvider =
-        new org.jooq.TransactionProvider() {
-          private volatile boolean commitAttempted;
-
-          @Override
-          public void begin(org.jooq.TransactionContext context) {
-            try {
-              provider.begin(context);
-            } catch (RuntimeException failure) {
-              // No transaction body or preparation mutation has executed yet.
-              proof.restoreAfterConfirmedRollback();
-              throw failure;
-            }
-          }
-
-          @Override
-          public void commit(org.jooq.TransactionContext context) {
-            if (installationBudget == null) {
-              commitAttempted = true;
-              provider.commit(context);
-              return;
-            }
-            long previousCommits = installationBudget.jdbcCommitInvocations();
-            try {
-              provider.commit(context);
-            } finally {
-              commitAttempted = installationBudget.jdbcCommitInvocations() != previousCommits;
-            }
-          }
-
-          @Override
-          public void rollback(org.jooq.TransactionContext context) {
-            provider.rollback(context);
-            // A successful rollback before actual JDBC commit proves the claim did not
-            // release. Never restore after an ambiguous driver commit, even if rollback returns.
-            if (!commitAttempted) proof.restoreAfterConfirmedRollback();
-          }
-        };
-    DSL.using(dsl.configuration().derive(guardedProvider))
-        .transaction(configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          lockRegionScope(transaction, preparation.tenantRegionTag);
-          Record row =
-              transaction.fetchOne(
-                  "SELECT * FROM "
-                      + PREPARATION_TABLE
-                      + " WHERE initialization_operation_id = ? FOR UPDATE",
-                  preparation.operationId);
-          if (row == null) throw unavailable();
-          TimelinePreparation current = toTimelinePreparation(row);
-          if (!samePreparation(preparation, current)
-              || current.phase != TimelinePreparationPhase.INITIALIZING
-              || proof.claimOrdinal() != row.get("initialization_claim_ordinal", Long.class)
-              || transaction.fetchExists(
-                  DSL.selectOne()
-                      .from(DSL.table(TABLE))
-                      .where(DSL.field("tenant_id").eq(preparation.source.tenantId()))
-                      .and(DSL.field("game_instance_id").eq(preparation.source.gameInstanceId()))
-                      .and(DSL.field("region_id").eq(preparation.source.regionId()))))
-            throw unavailable();
-          int changed =
-              transaction.execute(
-                  "UPDATE "
-                      + PREPARATION_TABLE
-                      + " SET phase = 'PREPARED', no_write_released_through = ?, updated_at = ?"
-                      + " WHERE initialization_operation_id = ? AND phase = 'INITIALIZING'"
-                      + " AND initialization_claim_ordinal = ?",
-                  proof.claimOrdinal(),
-                  java.sql.Timestamp.from(now),
-                  preparation.operationId,
-                  proof.claimOrdinal());
-          if (changed != 1) throw unavailable();
-        });
+      lockRegionScope(transaction, preparation.tenantRegionTag);
+      if (transaction.fetchOne(
+              "SELECT 1 FROM "
+                  + TABLE
+                  + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ? FOR UPDATE",
+              preparation.source.tenantId(),
+              preparation.source.gameInstanceId(),
+              preparation.source.regionId())
+          != null) {
+        throw unavailable();
+      }
+      Record row =
+          transaction.fetchOne(
+              "SELECT * FROM "
+                  + PREPARATION_TABLE
+                  + " WHERE initialization_operation_id = ? FOR UPDATE",
+              preparation.operationId);
+      if (row == null) throw unavailable();
+      TimelinePreparation current = toTimelinePreparation(row);
+      if (!samePreparation(preparation, current)) throw unavailable();
+      if (current.phase != TimelinePreparationPhase.PREPARED) return Optional.empty();
+      if (bindingInventory != null) {
+        bindingInventory.requireCurrentInitialTimelineBinding(transaction, expectedBinding);
+      }
+      // Lock waits and source checks cannot consume the installation deadline and still
+      // grant irreversible permission to create Redis meta.
+      if (installationBudget != null) installationBudget.check();
+      // The frozen Redis cutoff can precede the local budget by the TIME reply latency.
+      beforeClaim.run();
+      var permit = new InitialInitializationPermit(current.operationId, current.sourceDigest());
+      int updated =
+          transaction.execute(
+              "UPDATE "
+                  + PREPARATION_TABLE
+                  + " SET phase = 'INITIALIZING', initialization_claim_generation = ?, updated_at = ?"
+                  + " WHERE initialization_operation_id = ? AND phase = 'PREPARED'",
+              permit.generation(),
+              java.sql.Timestamp.from(now),
+              current.operationId);
+      if (updated != 1) throw unavailable();
+      return Optional.of(permit);
+    });
   }
 
   TimelinePreparation markRedisInitialized(
@@ -606,6 +450,8 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
           nextPhase = "REDIS_INITIALIZED";
         } else {
           if (currentStatus == null
+              || !Objects.equals(
+                  preparation.initializationClaimGeneration, current.initializationClaimGeneration)
               || (current.phase != TimelinePreparationPhase.REDIS_INITIALIZED
                   && current.phase != TimelinePreparationPhase.INSTALLED)) {
             throw unavailable();
@@ -836,6 +682,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
         row.get("region_epoch", Long.class),
         row.get("last_committed_tick_id", Long.class),
         TimelinePreparationPhase.valueOf(row.get("phase", String.class)),
+        row.get("initialization_claim_generation", UUID.class),
         row.get("lease_token_correlation", String.class),
         fence == null ? null : BigInteger.valueOf(fence),
         row.get("redis_meta_digest", String.class),
@@ -1295,6 +1142,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     private final long regionEpoch;
     private final long lastCommittedTickId;
     private final TimelinePreparationPhase phase;
+    private final UUID initializationClaimGeneration;
     private final String leaseTokenCorrelation;
     private final BigInteger executorFence;
     private final String redisMetaDigest;
@@ -1329,6 +1177,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
         long regionEpoch,
         long lastCommittedTickId,
         TimelinePreparationPhase phase,
+        UUID initializationClaimGeneration,
         String leaseTokenCorrelation,
         BigInteger executorFence,
         String redisMetaDigest,
@@ -1375,6 +1224,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       this.regionEpoch = regionEpoch;
       this.lastCommittedTickId = lastCommittedTickId;
       this.phase = Objects.requireNonNull(phase, "phase");
+      this.initializationClaimGeneration = initializationClaimGeneration;
       this.leaseTokenCorrelation = leaseTokenCorrelation;
       this.executorFence = executorFence;
       this.redisMetaDigest = redisMetaDigest;
@@ -1417,6 +1267,11 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       return phase;
     }
 
+    boolean hasInitializationClaimGeneration() {
+      return initializationClaimGeneration != null
+          && !initializationClaimGeneration.equals(new UUID(0L, 0L));
+    }
+
     String leaseTokenCorrelation() {
       return leaseTokenCorrelation;
     }
@@ -1444,29 +1299,28 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
   static final class InitialInitializationPermit {
     private final UUID operationId;
     private final String sourceDigest;
-    private final long claimOrdinal;
+    private final UUID generation = UUID.randomUUID();
     private final AtomicBoolean dispatched = new AtomicBoolean();
 
     boolean consumeDispatch() {
       return dispatched.compareAndSet(false, true);
     }
 
-    private InitialInitializationPermit(UUID operationId, String sourceDigest, long claimOrdinal) {
+    private InitialInitializationPermit(UUID operationId, String sourceDigest) {
       this.operationId = Objects.requireNonNull(operationId, "operationId");
       this.sourceDigest = Objects.requireNonNull(sourceDigest, "sourceDigest");
-      this.claimOrdinal = claimOrdinal;
     }
 
     UUID operationId() {
       return operationId;
     }
 
-    String sourceDigest() {
-      return sourceDigest;
+    UUID generation() {
+      return generation;
     }
 
-    long claimOrdinal() {
-      return claimOrdinal;
+    String sourceDigest() {
+      return sourceDigest;
     }
   }
 

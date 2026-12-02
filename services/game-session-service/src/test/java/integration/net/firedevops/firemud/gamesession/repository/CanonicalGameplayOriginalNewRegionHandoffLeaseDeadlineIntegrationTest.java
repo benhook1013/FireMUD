@@ -48,127 +48,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
   }
 
   @Test
-  void explicitHandoffRetainsUndispatchedInitializationWithoutSynchronousCleanup()
-      throws Exception {
-    repairAccountMember();
-    var sql = fixture.dsl();
-    var status = org.mockito.Mockito.spy(new CanonicalGameplayRegionRuntimeStatusRepository(sql));
-    var cleanupCalls = new java.util.concurrent.atomic.AtomicInteger();
-    org.mockito.Mockito.doAnswer(
-            call -> {
-              cleanupCalls.incrementAndGet();
-              return call.callRealMethod();
-            })
-        .when(status)
-        .forBudget(org.mockito.ArgumentMatchers.any());
-    var actualRedis = new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog);
-    var redis = org.mockito.Mockito.spy(actualRedis);
-    var callback = new java.util.concurrent.atomic.AtomicBoolean();
-    var operation = new java.util.concurrent.atomic.AtomicReference<UUID>();
-    org.mockito.Mockito.doAnswer(
-            call -> {
-              var bounded =
-                  actualRedis.forHandoffDeadline(call.getArgument(0), call.getArgument(1));
-              var observed = org.mockito.Mockito.spy(bounded);
-              org.mockito.Mockito.doAnswer(
-                      preparing -> {
-                        var session =
-                            bounded.prepareTimelineInitialization(
-                                preparing.getArgument(0),
-                                preparing.getArgument(1),
-                                preparing.getArgument(2));
-                        var controlled =
-                            mock(
-                                CanonicalGameplayRegionLeaseRedisOwner
-                                    .PreparedTimelineInitialization.class,
-                                org.mockito.AdditionalAnswers.delegatesTo(session));
-                        org.mockito.Mockito.doAnswer(
-                                initializing -> {
-                                  CanonicalGameplayRegionRuntimeStatusRepository
-                                          .InitialInitializationPermit
-                                      permit = initializing.getArgument(0);
-                                  java.util.function.Consumer<
-                                          CanonicalGameplayRegionLeaseRedisOwner
-                                              .InitializationNoWriteProof>
-                                      onNoWrite = initializing.getArgument(1);
-                                  var proof =
-                                      CanonicalGameplayRegionLeaseRedisOwner
-                                          .revokeUndispatchedInitialization(permit);
-                                  operation.set(permit.operationId());
-                                  onNoWrite.accept(proof);
-                                  callback.set(true);
-                                  throw new IllegalStateException(
-                                      "Controlled definitive pre-dispatch refusal");
-                                })
-                            .when(controlled)
-                            .initialize(
-                                org.mockito.ArgumentMatchers.any(),
-                                org.mockito.ArgumentMatchers.any());
-                        return controlled;
-                      })
-                  .when(observed)
-                  .prepareTimelineInitialization(
-                      org.mockito.ArgumentMatchers.any(),
-                      org.mockito.ArgumentMatchers.any(),
-                      org.mockito.ArgumentMatchers.any());
-              return observed;
-            })
-        .when(redis)
-        .forHandoffDeadline(
-            org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyLong());
-
-    var transferRepository = new CanonicalGameplayRegionOwnerTransferRepository(sql, CLOCK, tags);
-    var transfer =
-        new CanonicalGameplayRegionOwnerTransferCoordinator(
-            sql,
-            CLOCK,
-            transferRepository,
-            capacityOwner(),
-            new CanonicalGameplayControlledRegionTransferObservationFixture()
-                .receiver(transferRepository, tags));
-    var owner =
-        new CanonicalGameplayRegionLeaseOwner(
-            inventory,
-            status,
-            redis,
-            CanonicalGameplayRegionOwnerCompositionFixture::controlledStableIncarnation,
-            sources.resolver,
-            deadlineTestIdentity("explicit-no-write"),
-            Duration.ofSeconds(30),
-            CLOCK);
-    assertThatThrownBy(() ->
-            owner.installForTransition(
-                null, fixture.transitionId(), sources.request, transfer, deadline()))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("Controlled definitive pre-dispatch refusal");
-    assertThat(callback).isTrue();
-    assertThat(operation.get()).isNotNull();
-    assertThat(cleanupCalls).hasValue(0);
-    assertThat(sql.fetchCount(org.jooq.impl.DSL.table("game_session_region_runtime_status")))
-        .isZero();
-    assertThat(
-            sql.fetchSingle(
-                    "SELECT phase FROM game_session_region_timeline_preparation WHERE"
-                        + " initialization_operation_id = ?",
-                    operation.get())
-                .get(0, String.class))
-        .isEqualTo("INITIALIZING");
-
-    owner.recoverRetainedNoWriteForTransition(fixture.transitionId());
-    owner.recoverRetainedNoWriteForTransition(fixture.transitionId());
-    assertThat(cleanupCalls).hasValue(1);
-    assertThat(
-            sql.fetchSingle(
-                    "SELECT phase FROM game_session_region_timeline_preparation WHERE"
-                        + " initialization_operation_id = ?",
-                    operation.get())
-                .get(0, String.class))
-        .isEqualTo("PREPARED");
-    assertThat(sql.fetchCount(org.jooq.impl.DSL.table("game_session_region_runtime_status")))
-        .isZero();
-  }
-
-  @Test
   void emptyAdvanceCannotCommitOwnerAfterRenewedGrantDeadlineAtFinalSql() throws Exception {
     repairAccountMember();
     bridge();
@@ -538,10 +417,11 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var original = regionBinding.installation();
     var leases = new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog);
     String rows = sqlImage();
-    Map<String, String> physical = physicalImage();
     String key = capacityKey(tags.assignmentForTransition(fixture.transitionId()));
     for (int attempt = 0; attempt < 2; attempt++) {
       leases.renew(original.grant, Duration.ofSeconds(30));
+      // The image includes the lease's absolute expiry, which each renewal moves.
+      Map<String, String> physical = physicalImage();
       assertThatThrownBy(this::actualTransferHandoff).isInstanceOf(IllegalStateException.class);
       leases.requireCurrent(original.grant);
       assertThat(sqlImage()).isEqualTo(rows);
@@ -805,8 +685,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     String beforeSql = sqlImage();
     Map<String, String> beforeRedis = physicalImage();
     sources.withholdWorldRead = stalledRead;
+    Duration handoffBudget = Duration.ofMillis(1500);
+    long handoffDeadline = CLOCK.millis() + handoffBudget.toMillis();
     long started = System.nanoTime();
-    long handoffDeadline = CLOCK.millis() + 1500;
+    long cutoffNanos = started + handoffBudget.toNanos();
+    // Spend part of the original budget before dispatch to distinguish a reset from propagation.
+    Thread.sleep(Duration.ofMillis(150));
     assertThatThrownBy(() ->
             CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
                 fixture.dsl(),
@@ -823,6 +707,13 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 assertThat(failure.getStatus().getCode())
                     .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
     assertThat(sources.withheldReadEntered.getCount()).isZero();
+    var observed = sources.withheldReadDeadline;
+    assertThat(observed).isNotNull();
+    assertThat(observed.remainingNanos()).isPositive();
+    assertThat(observed.observedAtNanos() + observed.remainingNanos())
+        .as("World RPC must honor the original handoff cutoff")
+        .isLessThanOrEqualTo(cutoffNanos + Duration.ofMillis(25).toNanos());
+    // Watchdog only; the deadline assertion above is the bound.
     assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
         .isLessThan(3500);
     assertThat(sqlImage()).isEqualTo(beforeSql);
@@ -1097,6 +988,15 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> replaceRegionOwner("successor-before-closure"))
         .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> observeGuardedReplacementRefusal("sql-custody-before-closure"))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            org.postgresql.util.PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getMessage())
+                  .contains("Region owner replacement lacks exact transfer custody");
+            });
     // The positive continuation cannot turn an unexecuted/missing final result into proof.
     assertThatThrownBy(() ->
             capacityOwner()
@@ -1107,6 +1007,11 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(physicalImage()).isEqualTo(physical);
     capacityOwner()
         .closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
+    var original = regionBinding.installation();
+    observeGuardedReplacementRefusal("sql-custody-after-closure");
+    assertThat(
+            new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
+        .contains(original.status);
     var successor = replaceRegionOwner("successor-after-closure");
     assertThat(successor.executorFence().longValueExact())
         .isGreaterThan(controlledCapacity.selectedOwnerFence());

@@ -1,7 +1,8 @@
 -- Proves a truly absent timeline, then initializes its complete baseline with the first lease.
+-- Redis TIME refuses PROBE/INITIALIZE after the caller's frozen operation deadline.
 local leaseKey = KEYS[1]
 local metaKey = KEYS[2]
-if #KEYS ~= 2 or #ARGV ~= 8 or ARGV[1] ~= 'gs_region_timeline_init/v1' then return -1 end
+if #KEYS ~= 2 or #ARGV ~= 9 or ARGV[1] ~= 'gs_region_timeline_init/v2' then return -1 end
 local action = ARGV[2]
 local token = ARGV[3]
 local expectedEpoch = ARGV[4]
@@ -9,6 +10,7 @@ local operationId = ARGV[5]
 local sourceDigest = ARGV[6]
 local ttl = ARGV[7]
 local mayCreate = ARGV[8]
+local absoluteDeadlineMillis = ARGV[9]
 
 local function validUuid(value)
   return string.len(value) == 36
@@ -63,15 +65,46 @@ if not tag1 or tag1 ~= tag2
   or not validUuid(operationId)
   or not string.match(sourceDigest, '^[0-9a-f]+$') or string.len(sourceDigest) ~= 64
   or not positiveInt64(ttl)
-  or (mayCreate ~= '0' and mayCreate ~= '1') then return -1 end
+  or (mayCreate ~= '0' and mayCreate ~= '1')
+  or not positiveInt64(absoluteDeadlineMillis)
+  or string.len(absoluteDeadlineMillis) > 16
+  or (string.len(absoluteDeadlineMillis) == 16 and absoluteDeadlineMillis > '9007199254740991')
+  then return -1 end
+
+-- Check TIME before any mutation. A permission change after PROBE still leaves a
+-- definite no-write outcome for this exact initialization claim.
+if not redis.acl_check_cmd('TIME') then return -4 end
+local redisTime = redis.call('TIME')
+local redisNowMillis = tonumber(redisTime[1]) * 1000 + math.floor(tonumber(redisTime[2]) / 1000)
+local remainingMillis = tonumber(absoluteDeadlineMillis) - redisNowMillis
+if (action == 'PROBE' or action == 'INITIALIZE') and remainingMillis <= 0 then return -3 end
+if action == 'INITIALIZE' then
+  ttl = math.min(tonumber(ttl), remainingMillis)
+end
 
 local leaseType = redis.call('TYPE', leaseKey).ok
 local metaType = redis.call('TYPE', metaKey).ok
 if (leaseType ~= 'none' and leaseType ~= 'string')
   or (metaType ~= 'none' and metaType ~= 'hash') then return -2 end
 
+local function canCreateMeta()
+  return redis.acl_check_cmd('HSET', metaKey,
+    'region_epoch', expectedEpoch,
+    'current_tick_id', '-1',
+    'current_tick_state', 'APPLIED',
+    'first_timeline_operation_id', operationId,
+    'first_timeline_source_digest', sourceDigest)
+end
+
+local function canCreateLease()
+  return redis.acl_check_cmd('SET', leaseKey, token, 'PX', ttl, 'NX')
+end
+
 if action == 'PROBE' then
-  if leaseType == 'none' and metaType == 'none' then return 1 end
+  if leaseType == 'none' and metaType == 'none' then
+    if not canCreateMeta() or not canCreateLease() then return -4 end
+    return 1
+  end
   return 0
 end
 
@@ -85,13 +118,16 @@ end
 
 if metaType == 'none' then
   if leaseType ~= 'none' or mayCreate ~= '1' then return 0 end
+  -- Validate both writes before either key changes.
+  if not canCreateMeta() or not canCreateLease() then return -4 end
   redis.call('HSET', metaKey,
     'region_epoch', expectedEpoch,
     'current_tick_id', '-1',
     'current_tick_state', 'APPLIED',
     'first_timeline_operation_id', operationId,
     'first_timeline_source_digest', sourceDigest)
-elseif not validTimelineMeta() then
+elseif not validTimelineMeta() or leaseType == 'none' then
+  -- Existing metadata without its original live lease cannot authorize a different grant.
   return 0
 end
 

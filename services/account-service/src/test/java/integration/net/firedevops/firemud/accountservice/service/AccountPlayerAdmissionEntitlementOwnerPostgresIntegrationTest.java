@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service;
 
+import static integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture.transactionalIssuanceOwner;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -24,11 +25,14 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -49,6 +53,7 @@ import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepos
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayCredentialRequestBinding;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateExpiredException;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationPendingIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
@@ -104,10 +109,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.DefaultTransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -375,10 +384,11 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             SQLException.class, failure -> assertThat(failure.getSQLState()).isEqualTo("57014"));
     assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(10));
     assertThat(blockedBackend.get()).isPositive();
-    assertThat(
-            f.dsl.fetchExists(
-                DSL.selectOne().from("pg_stat_activity").where("pid = ?", blockedBackend.get())))
-        .isFalse();
+    org.awaitility.Awaitility.await("PostgreSQL backend released")
+        .atMost(Duration.ofSeconds(3))
+        .until(() ->
+            !f.dsl.fetchExists(
+                DSL.selectOne().from("pg_stat_activity").where("pid = ?", blockedBackend.get())));
     assertThat(f.dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
   }
 
@@ -516,17 +526,18 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
   void exactCapacityRefusalRemainsReadableAfterHeadroomReturnsAndEvaluationExpires()
       throws Exception {
     Fixture f = fixture(true, true);
-    var request = capacityRequest(f);
-    long quota = request.evidence().quota();
+    var firstHold = capacityRequest(f);
+    long quota = firstHold.evidence().quota();
     assertThat(quota).isBetween(1L, 10L);
-    TenantCapacityAdmission.Request firstHold = null;
-    for (long used = 0; used < quota; used++) {
+    var firstReservation = f.capacityOwner.commit(firstHold, PEER);
+    assertThat(firstReservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+    for (long used = 1; used < quota; used++) {
       var occupying = capacityRequest(f);
-      assertThat(f.capacityOwner.commit(occupying, PEER).state())
-          .isEqualTo(TenantCapacityAdmission.State.RESERVED);
-      if (firstHold == null) {
-        firstHold = occupying;
-      }
+      var reserved = f.capacityOwner.commit(occupying, PEER);
+      assertThat(reserved.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      var retained = f.capacityOwner.readRetainedAdmissionOutcome(occupying, PEER);
+      assertThat(retained.reservation()).isEqualTo(reserved);
+      assertThat(retained.denial()).isNull();
     }
     String readUsage =
         "SELECT held_units, used_units, usage_revision FROM account_tenant_capacity_usage"
@@ -535,17 +546,38 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     assertThat(usageBeforeDenial)
         .containsEntry("held_units", quota)
         .containsEntry("used_units", 0L);
+    var request = capacityRequest(f);
+    assertThat(request.evidence().quota()).isEqualTo(quota);
     UUID requestId = request.identity().requestId();
-    var decision = new java.util.concurrent.atomic.AtomicReference<UUID>();
-    assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
-        .isInstanceOfSatisfying(
-            CapacityException.class,
-            error -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-              assertThat(error.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
-              assertThat(error.durableDenialId()).isNotNull();
-              decision.set(error.durableDenialId());
-            });
+    var bothReadOriginal = new CountDownLatch(2);
+    doAnswer(
+            invocation -> {
+              // Both SERIALIZABLE snapshots miss the denial before either can lock the account.
+              bothReadOriginal.countDown();
+              assertThat(bothReadOriginal.await(5, TimeUnit.SECONDS)).isTrue();
+              return invocation.callRealMethod();
+            })
+        .when(f.capacityAccounts)
+        .findByAccountUuidForUpdate(f.account.getAccountUuid());
+    java.util.Objects.requireNonNull(
+            f.dataSource.getConnectionProperties(), "fixture connection properties")
+        .setProperty("socketTimeout", "8");
+    var executor = Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon().factory());
+    var first = executor.submit(() -> requireQuotaDenial(f, request));
+    var second = executor.submit(() -> requireQuotaDenial(f, request));
+    UUID decision;
+    try (AutoCloseable stopWorkers =
+        () -> {
+          first.cancel(true);
+          second.cancel(true);
+          executor.shutdownNow();
+          assertThat(executor.awaitTermination(10, TimeUnit.SECONDS))
+              .as("quota test workers terminated")
+              .isTrue();
+        }) {
+      decision = first.get(10, TimeUnit.SECONDS);
+      assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(decision);
+    }
     assertThat(f.dsl.fetchSingle(readUsage, f.tenantId).intoMap()).isEqualTo(usageBeforeDenial);
     String readDenial =
         "SELECT *, xmin::text AS row_version FROM account_capacity_origin_decisions"
@@ -555,40 +587,30 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     assertThat(retained)
         .containsEntry("decision", "NO_ACCEPT")
         .containsEntry("refusal_code", "CAPACITY_QUOTA_EXCEEDED")
-        .containsEntry("decision_id", decision.get());
+        .containsEntry("decision_id", decision);
     String countDeniedReservations =
         "SELECT count(*) AS n FROM account_tenant_capacity_reservations"
             + " WHERE tenant_uuid=? AND request_id=? AND admission_id=?";
     assertThat(f.dsl.fetchSingle(countDeniedReservations, identity).get("n", Long.class)).isZero();
 
-    // Recovery claims are checked against live PostgreSQL time, not the frozen evaluation clock.
-    Clock recoveryClock = mock(Clock.class);
-    when(recoveryClock.instant())
-        .thenAnswer(invocation ->
-            f.dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
-    // The external no-execution observation is controlled; all Account storage mutations are real.
-    var recovery =
-        new AccountTenantCapacityRecoveryWorker(
-            f.capacityOwner,
-            f.dsl,
-            (occupying, reservation, deadline) ->
-                new AccountTenantCapacityRecoveryWorker.Observation(
-                    PEER,
-                    reservation,
-                    net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(
-                        occupying),
-                    AccountTenantCapacityRecoveryWorker.Disposition
-                        .NOT_EXECUTED_AFTER_AUTHORIZATION,
-                    occupying.admissionAttemptId(),
-                    7,
-                    "sha256:" + "e".repeat(64),
-                    "controlled-owner-no-execution".getBytes(StandardCharsets.US_ASCII)),
-            recoveryClock);
+    var recovery = capacityRecoveryWithControlledNoExecution(f);
+    Instant evaluationExpiresAt = request.evidence().expiresAt();
+    assertThat(f.clock.instant()).isBefore(evaluationExpiresAt);
+    f.clock.setInstant(evaluationExpiresAt.plus(1, ChronoUnit.MICROS));
+    assertThat(f.clock.instant()).isAfter(evaluationExpiresAt);
+    awaitDatabaseExpiry(f.dsl, evaluationExpiresAt);
+    var heldWindow =
+        f.dsl.fetchSingle(
+            "SELECT clock_timestamp() AS observed_at, reconcile_deadline "
+                + "FROM account_tenant_capacity_reservations WHERE reservation_id = ?",
+            firstReservation.reservationId());
+    Instant observedAt = heldWindow.get("observed_at", OffsetDateTime.class).toInstant();
+    assertThat(observedAt).isAfterOrEqualTo(firstHold.evidence().expiresAt());
+    assertThat(observedAt)
+        .isBefore(heldWindow.get("reconcile_deadline", OffsetDateTime.class).toInstant());
     assertThat(
             recovery
-                .reconcile(
-                    java.util.Objects.requireNonNull(firstHold),
-                    AccountTenantCapacityRecoveryWorker.NoCommitAction.RELEASE)
+                .reconcile(firstHold, AccountTenantCapacityRecoveryWorker.NoCommitAction.RELEASE)
                 .state())
         .isEqualTo(TenantCapacityAdmission.State.RELEASED);
     var usageBeforeReplay = f.dsl.fetchSingle(readUsage, f.tenantId).intoMap();
@@ -596,10 +618,6 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
         .containsEntry("held_units", quota - 1)
         .containsEntry("used_units", 0L);
     // The exact durable refusal must win over both returned quota headroom and expired evidence.
-    Instant evaluationExpiresAt = request.evidence().expiresAt();
-    assertThat(f.clock.instant()).isBefore(evaluationExpiresAt);
-    f.clock.setInstant(evaluationExpiresAt.plus(1, ChronoUnit.MICROS));
-    assertThat(f.clock.instant()).isAfter(evaluationExpiresAt);
     var retainedReservations =
         f.dsl
             .fetch(
@@ -614,7 +632,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                 f.tenantId)
             .intoMaps();
     assertThat(retainedSlots).hasSize(1);
-    assertThat(retainedSlots.get(0)).containsEntry("decision_id", decision.get());
+    assertThat(retainedSlots.get(0)).containsEntry("decision_id", decision);
     var pki =
         LoopbackMtlsTestPki.create(
             certificateDirectory,
@@ -639,8 +657,9 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             NAMESPACE,
             f.clock)) {
       recovered.init();
-      assertThat(recovered.readRetainedQuotaDenial(request, f.clock.millis() + 5_000L))
-          .isEqualTo(decision.get());
+      var refusal = recovered.readRetainedAdmissionDenial(request, f.clock.millis() + 5_000L);
+      assertThat(refusal.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+      assertThat(refusal.durableDenialId()).isEqualTo(decision);
     } finally {
       server.shutdownNow();
       assertThat(server.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
@@ -650,7 +669,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             CapacityException.class,
             error -> {
               assertThat(error.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
-              assertThat(error.durableDenialId()).isEqualTo(decision.get());
+              assertThat(error.durableDenialId()).isEqualTo(decision);
             });
     assertThat(f.dsl.fetchSingle(readUsage, f.tenantId).intoMap()).isEqualTo(usageBeforeReplay);
     assertThat(f.dsl.fetchSingle(readDenial, identity).intoMap())
@@ -677,12 +696,366 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     assertThat(f.dsl.fetchSingle(countDeniedReservations, identity).get("n", Long.class)).isZero();
   }
 
-  private static TenantCapacityAdmission.Request capacityRequest(Fixture f) {
+  @Test
+  void expiredOriginalEvaluationRetainsOnlyTheExactDenial() {
+    Fixture f = fixture(true, true);
+    var request = capacityRequest(f);
+    var expiry = request.evidence().expiresAt();
+    awaitDatabaseExpiry(f.dsl, expiry);
+    String usage =
+        "SELECT held_units, used_units, usage_revision FROM account_tenant_capacity_usage"
+            + " WHERE tenant_uuid=? AND owner_service='game-session-service'";
+    var originalUsage = f.dsl.fetchSingle(usage, f.tenantId).intoMap();
+
+    // PostgreSQL already shows the evaluation expired, so the owner denies before it reads the
+    // delegation or connect scope. Live sources are read delegation first, so a delegation
+    // read here would mean the denial no longer precedes source qualification.
+    f.onCapacitySourceRead.set(candidate -> {
+      throw new AssertionError("Expired evaluation must not read live sources");
+    });
+    var decisionId = new AtomicReference<UUID>();
+    assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            error -> {
+              assertThat(error.code()).isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
+              assertThat(error.durableDenialId()).isNotNull();
+              decisionId.set(error.durableDenialId());
+            });
+
+    assertThat(f.onCapacitySourceRead.getAndSet(null)).as("no live source read").isNotNull();
+    var retained = f.capacityOwner.readRetainedAdmissionOutcome(request, PEER).denial();
+    assertThat(retained.code()).isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
+    assertThat(retained.durableDenialId()).isEqualTo(decisionId.get());
+    assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            error -> {
+              assertThat(error.code()).isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
+              assertThat(error.durableDenialId()).isEqualTo(decisionId.get());
+            });
+    assertThat(f.dsl.fetchSingle(usage, f.tenantId).intoMap()).isEqualTo(originalUsage);
+    assertThat(f.dsl.fetchCount(DSL.table("account_tenant_capacity_reservations"))).isZero();
+    assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isOne();
+  }
+
+  @Test
+  void delegationExpiryDuringQualificationCommitsExactDenialAndSlot() {
+    Fixture f = fixture(true, true);
+    var request = capacityRequest(f);
+    var original = capacityRows(f.dsl);
+    f.onCapacitySourceRead.set(candidate -> {
+      assertThat(databaseNow(f.dsl)).isBefore(request.evidence().expiresAt());
+      awaitDatabaseExpiry(
+          DSL.using(f.dataSource, SQLDialect.POSTGRES), request.evidence().expiresAt());
+      var tokenExpiry = Instant.ofEpochSecond(candidate.identity().expiresAtEpochSecond());
+      f.clock.setInstant(
+          tokenExpiry.isAfter(request.evidence().expiresAt())
+              ? tokenExpiry
+              : request.evidence().expiresAt());
+      throw new CommittedCandidateExpiredException(candidate);
+    });
+
+    // This case tests receipt commit across actual source expiry, independent of the
+    // separately tested production transaction-time limit.
+    f.allowControlledClockCrossing = true;
+    f.clock.setInstant(databaseNow(f.dsl));
+    assertThat(f.clock.instant()).isBefore(request.evidence().expiresAt());
+    var decisionId = new AtomicReference<UUID>();
+    assertThatThrownBy(() -> f.capacityOwner.commit(request, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            error -> {
+              assertThat(error.code())
+                  .withFailMessage(
+                      "Unexpected refusal %s at %s", error.code(), error.getStackTrace()[0])
+                  .isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
+              assertThat(error.durableDenialId()).isNotNull();
+              decisionId.set(error.durableDenialId());
+            });
+    assertThat(f.onCapacitySourceRead).hasValue(null);
+    var retained = f.capacityOwner.readRetainedAdmissionOutcome(request, PEER);
+    assertThat(retained.reservation()).isNull();
+    assertThat(retained.denial().durableDenialId()).isEqualTo(decisionId.get());
+    assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isOne();
+    assertThat(capacityRows(f.dsl).get("usage")).isEqualTo(original.get("usage"));
+    assertThat(capacityRows(f.dsl).get("reservations")).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void deferredEvaluationExpiryRollsBackAccountReservationOrRearm(boolean rearm) {
+    Fixture f = fixture(true, true);
     var entitlementRequest = f.request();
-    var entitlement = f.owner.evaluate(entitlementRequest, CONTROLLED_COMPACT_TOKEN);
-    var evidence =
-        TenantCapacityAdmission.Evidence.parse(
-            entitlement.canonicalBytes(), TenantCapacityAdmission.Owner.GAME_SESSION);
+    var prior = capacityRequest(f, entitlementRequest);
+    var next = prior;
+    UUID reservationId = null;
+    UUID claimOwner = null;
+    long claimFence = 0;
+    Instant claimExpiry = null;
+    var recovery =
+        new AccountTenantCapacityRecoveryWorker(
+            f.capacityOwner,
+            f.dsl,
+            (request, reservation, deadline) ->
+                new AccountTenantCapacityRecoveryWorker.Observation(
+                    PEER,
+                    reservation,
+                    net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(
+                        request),
+                    AccountTenantCapacityRecoveryWorker.Disposition
+                        .NOT_EXECUTED_AFTER_AUTHORIZATION,
+                    request.admissionAttemptId(),
+                    7,
+                    "sha256:" + "e".repeat(64),
+                    "controlled-owner-no-execution".getBytes(StandardCharsets.US_ASCII)),
+            databaseClock(f.dsl));
+    if (rearm) {
+      var reservation = f.capacityOwner.commit(prior, PEER);
+      assertThat(reservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      reservationId = reservation.reservationId();
+      assertThat(
+              recovery
+                  .reconcile(
+                      prior, AccountTenantCapacityRecoveryWorker.NoCommitAction.RETAIN_FOR_REARM)
+                  .state())
+          .isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      next = freshRearmRequest(f, entitlementRequest, prior);
+      assertThat(next.evidence().evaluationIdentity())
+          .isNotEqualTo(prior.evidence().evaluationIdentity());
+      // Advance the same recovery worker's claim after evaluation capture.
+      awaitDatabaseExpiry(f.dsl, f.clock.instant().plusSeconds(3));
+      recovery.reconcile(
+          prior, AccountTenantCapacityRecoveryWorker.NoCommitAction.RETAIN_FOR_REARM);
+      var claim =
+          f.dsl.fetchSingle(
+              "SELECT recovery_owner, recovery_claim_fence, recovery_claim_expires_at FROM account_tenant_capacity_reservations");
+      claimOwner = claim.get("recovery_owner", UUID.class);
+      claimFence = claim.get("recovery_claim_fence", Long.class);
+      claimExpiry =
+          claim.get("recovery_claim_expires_at", java.time.OffsetDateTime.class).toInstant();
+      assertThat(claimExpiry).isAfter(next.evidence().expiresAt());
+    }
+    var attempt = next;
+    var recoveryOwner = claimOwner;
+    var recoveryFence = claimFence;
+    var recoveryExpiry = claimExpiry;
+    var original = capacityRows(f.dsl);
+    var beforeCommitReached = new AtomicBoolean();
+    f.onCapacitySourceRead.set(candidate ->
+        TransactionSynchronizationManager.registerSynchronization(
+            new TransactionSynchronization() {
+              @Override
+              public void beforeCommit(boolean readOnly) {
+                assertThat(readOnly).isFalse();
+                assertThat(
+                        f.dsl
+                            .fetchSingle(
+                                "SELECT admission_attempt_id FROM account_tenant_capacity_reservations")
+                            .get("admission_attempt_id", UUID.class))
+                    .isEqualTo(attempt.admissionAttemptId());
+                assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_decisions")))
+                    .isEqualTo(rearm ? 2 : 1);
+                assertThat(f.dsl.fetchCount(DSL.table("account_tenant_capacity_attempt_history")))
+                    .isEqualTo(rearm ? 1 : 0);
+                assertThat(databaseNow(f.dsl)).isBefore(attempt.evidence().expiresAt());
+                // Use a separate connection past the transaction's JDBC statement budget.
+                var outsideTransaction = DSL.using(f.dataSource, SQLDialect.POSTGRES);
+                awaitDatabaseExpiry(outsideTransaction, attempt.evidence().expiresAt());
+                if (rearm) {
+                  assertThat(databaseNow(outsideTransaction)).isBefore(recoveryExpiry);
+                }
+                beforeCommitReached.set(true);
+              }
+            }));
+    assertThatThrownBy(
+            () -> {
+              if (rearm) f.capacityOwner.rearm(prior, attempt, recoveryOwner, recoveryFence);
+              else f.capacityOwner.commit(attempt, PEER);
+            })
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            error -> {
+              assertThat(error.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE);
+              assertThat(error.durableDenialId()).isNull();
+            });
+    assertThat(beforeCommitReached).isTrue();
+    assertThat(capacityRows(f.dsl)).usingRecursiveComparison().isEqualTo(original);
+
+    if (!rearm) {
+      f.clock.setInstant(attempt.evidence().expiresAt());
+      var decision = new AtomicReference<UUID>();
+      assertThatThrownBy(() -> f.capacityOwner.commit(attempt, PEER))
+          .isInstanceOfSatisfying(
+              CapacityException.class,
+              error -> {
+                assertThat(error.code()).isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
+                assertThat(error.durableDenialId()).isNotNull();
+                decision.set(error.durableDenialId());
+              });
+      var retained = f.capacityOwner.readRetainedAdmissionOutcome(attempt, PEER);
+      assertThat(retained.reservation()).isNull();
+      assertThat(retained.denial().durableDenialId()).isEqualTo(decision.get());
+      assertThat(f.dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isOne();
+    } else {
+      var fresh = freshRearmRequest(f, entitlementRequest, prior);
+      var committed = recovery.rearm(prior, fresh);
+      assertThat(committed.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      assertThat(committed.reservationId()).isEqualTo(reservationId);
+      assertThat(committed.admissionAttemptId()).isEqualTo(fresh.admissionAttemptId());
+      assertThat(committed.capacityRearmFence()).isEqualTo(fresh.capacityRearmFence());
+      assertThat(f.capacityOwner.commit(fresh, PEER)).isEqualTo(committed);
+      assertThat(capacityRows(f.dsl).get("usage"))
+          .usingRecursiveComparison()
+          .isEqualTo(original.get("usage"));
+    }
+  }
+
+  private static TenantCapacityAdmission.Request freshRearmRequest(
+      Fixture f, Request entitlementRequest, TenantCapacityAdmission.Request prior) {
+    return new TenantCapacityAdmission.Request(
+            prior.identity(),
+            UUID.randomUUID(),
+            prior.capacityRearmFence() + 1,
+            prior.targetNamespace(),
+            prior.context(),
+            prior.operation(),
+            prior.priorShape(),
+            prior.requestedShape(),
+            capacityEvidence(f, entitlementRequest),
+            prior.capacityDelta(),
+            null)
+        .withDigest();
+  }
+
+  private static Map<String, List<Map<String, Object>>> capacityRows(DSLContext dsl) {
+    return Map.of(
+        "usage", dsl.fetch("SELECT * FROM account_tenant_capacity_usage").intoMaps(),
+        "reservations", dsl.fetch("SELECT * FROM account_tenant_capacity_reservations").intoMaps(),
+        "origins", dsl.fetch("SELECT * FROM account_capacity_origin_decisions").intoMaps(),
+        "attemptHistory",
+            dsl.fetch("SELECT * FROM account_tenant_capacity_attempt_history").intoMaps(),
+        "refusalSlots",
+            dsl.fetch("SELECT * FROM account_capacity_origin_refusal_slots").intoMaps());
+  }
+
+  private static UUID requireQuotaDenial(Fixture f, TenantCapacityAdmission.Request request) {
+    var denial =
+        org.assertj.core.api.Assertions.catchThrowableOfType(
+            CapacityException.class, () -> f.capacityOwner.commit(request, PEER));
+    assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+    assertThat(denial).isNotNull();
+    assertThat(denial.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+    assertThat(denial.durableDenialId()).isNotNull();
+    return denial.durableDenialId();
+  }
+
+  private static void awaitDatabaseExpiry(DSLContext dsl, Instant expiry) {
+    org.awaitility.Awaitility.await("PostgreSQL reaches the retained evaluation expiry")
+        .atMost(java.time.Duration.ofSeconds(20))
+        .until(() -> !databaseNow(dsl).isBefore(expiry));
+  }
+
+  @Test
+  void exactRetainedOutcomeReplaysOnlyTheCurrentProofBackedRearmedAttempt() throws Exception {
+    Fixture f = fixture(true, true);
+    var entitlementRequest = f.request();
+    var original = capacityRequest(f, entitlementRequest);
+    var initial = f.capacityOwner.commit(original, PEER);
+    var recovery = capacityRecoveryWithControlledNoExecution(f);
+    recovery.reconcile(
+        original, AccountTenantCapacityRecoveryWorker.NoCommitAction.RETAIN_FOR_REARM);
+    // Build the rearm attempt from fresh evidence after reconciliation, so the evaluation
+    // window cannot elapse before rearm.
+    var next = freshRearmRequest(f, entitlementRequest, original);
+
+    String imageSql =
+        """
+        SELECT (
+            SELECT jsonb_agg(to_jsonb(r) || jsonb_build_object('xmin', r.xmin::text)
+                ORDER BY r.reservation_id)
+            FROM account_tenant_capacity_reservations r
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(d) || jsonb_build_object('xmin', d.xmin::text)
+                ORDER BY d.decision_id)
+            FROM account_capacity_origin_decisions d
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(u) || jsonb_build_object('xmin', u.xmin::text)
+                ORDER BY u.tenant_uuid, u.owner_service)
+            FROM account_tenant_capacity_usage u
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(h) || jsonb_build_object('xmin', h.xmin::text)
+                ORDER BY to_jsonb(h)::text)
+            FROM account_tenant_capacity_attempt_history h
+        )::text, (
+            SELECT jsonb_agg(to_jsonb(e) || jsonb_build_object('xmin', e.xmin::text)
+                ORDER BY to_jsonb(e)::text)
+            FROM account_tenant_capacity_recovery_evidence e
+        )::text
+        """;
+    var preRearm = f.dsl.fetchSingle(imageSql).intoList();
+    assertThatThrownBy(() -> f.capacityOwner.readRetainedAdmissionOutcome(next, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
+    assertThat(f.dsl.fetchSingle(imageSql).intoList()).isEqualTo(preRearm);
+    var rearmed = recovery.rearm(original, next);
+    assertThat(rearmed.reservationId()).isEqualTo(initial.reservationId());
+    assertThat(rearmed.reservationFence()).isEqualTo(initial.reservationFence() + 1);
+
+    var before = f.dsl.fetchSingle(imageSql).intoList();
+
+    var retained = f.capacityOwner.readRetainedAdmissionOutcome(next, PEER);
+    assertThat(retained.reservation()).isEqualTo(rearmed);
+    assertThat(retained.denial()).isNull();
+    assertThatThrownBy(() -> f.capacityOwner.readRetainedAdmissionOutcome(original, PEER))
+        .isInstanceOfSatisfying(
+            CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
+    assertThat(f.dsl.fetchSingle(imageSql).intoList()).isEqualTo(before);
+  }
+
+  private static AccountTenantCapacityRecoveryWorker capacityRecoveryWithControlledNoExecution(
+      Fixture f) {
+    // The external no-execution observation is controlled; all Account storage mutations are real.
+    return new AccountTenantCapacityRecoveryWorker(
+        f.capacityOwner,
+        f.dsl,
+        (occupying, reservation, deadline) ->
+            new AccountTenantCapacityRecoveryWorker.Observation(
+                PEER,
+                reservation,
+                net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(
+                    occupying),
+                AccountTenantCapacityRecoveryWorker.Disposition.NOT_EXECUTED_AFTER_AUTHORIZATION,
+                occupying.admissionAttemptId(),
+                7,
+                "sha256:" + "e".repeat(64),
+                "controlled-owner-no-execution".getBytes(StandardCharsets.US_ASCII)),
+        databaseClock(f.dsl));
+  }
+
+  private static Clock databaseClock(DSLContext dsl) {
+    // Recovery claim windows use PostgreSQL time independently of the controlled Account clock.
+    Clock clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> databaseNow(dsl));
+    return clock;
+  }
+
+  private static TenantCapacityAdmission.Evidence capacityEvidence(Fixture f, Request request) {
+    f.clock.setInstant(databaseNow(f.dsl));
+    var entitlement = f.owner.evaluate(request, CONTROLLED_COMPACT_TOKEN);
+    return TenantCapacityAdmission.Evidence.parse(
+        entitlement.canonicalBytes(), TenantCapacityAdmission.Owner.GAME_SESSION);
+  }
+
+  private static TenantCapacityAdmission.Request capacityRequest(Fixture f) {
+    return capacityRequest(f, f.request());
+  }
+
+  private static TenantCapacityAdmission.Request capacityRequest(
+      Fixture f, Request entitlementRequest) {
+    var evidence = capacityEvidence(f, entitlementRequest);
     UUID requestId = entitlementRequest.requestId();
     return new TenantCapacityAdmission.Request(
             new TenantCapacityAdmission.Identity(f.tenantId, requestId, UUID.randomUUID()),
@@ -924,6 +1297,10 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     private final CanonicalJoinScopeV2 scope;
     private final AccountPlayerAdmissionEntitlementOwner owner;
     private final AccountTenantCapacityOwner capacityOwner;
+    private final AccountRepository capacityAccounts;
+    private boolean allowControlledClockCrossing;
+    private final AtomicReference<java.util.function.Consumer<CommittedCandidateVerificationData>>
+        onCapacitySourceRead = new AtomicReference<>();
 
     private Fixture(
         DriverManagerDataSource dataSource,
@@ -937,7 +1314,19 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
       clock = new MutableClock(baseTime, ZoneOffset.UTC);
       dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
       dsl.configuration().set(new org.jooq.impl.DefaultExecuteListenerProvider(listener));
-      var transactions = new DataSourceTransactionManager(dataSource);
+      var transactions =
+          new DataSourceTransactionManager(dataSource) {
+            @Override
+            protected void doBegin(Object transaction, TransactionDefinition definition) {
+              if (allowControlledClockCrossing && !definition.isReadOnly()) {
+                var clockCrossing = new DefaultTransactionDefinition(definition);
+                clockCrossing.setTimeout(25);
+                super.doBegin(transaction, clockCrossing);
+                return;
+              }
+              super.doBegin(transaction, definition);
+            }
+          };
       transaction = new TransactionTemplate(transactions);
       accounts = new AccountRepository(dsl);
       var tenants = new FreshTenantIdentityAssociationRepository(dsl, NAMESPACE);
@@ -1122,11 +1511,21 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
             dsl.connection(connection ->
                 assertThat(connection.getTransactionIsolation())
                     .isEqualTo(Connection.TRANSACTION_SERIALIZABLE));
+            var onRead = onCapacitySourceRead.getAndSet(null);
+            if (onRead != null) onRead.accept(candidate);
             return Optional.of(candidate);
           });
+      capacityAccounts = spy(new AccountRepository(dsl));
       capacityOwner =
           new AccountTenantCapacityOwner(
-              dsl, accounts, snapshots, issuances, scopes, transactions, clock, NAMESPACE);
+              dsl,
+              capacityAccounts,
+              snapshots,
+              transactionalIssuanceOwner(issuances, transactions),
+              scopes,
+              transactions,
+              clock,
+              NAMESPACE);
       var targets = mock(CanonicalGameplayAdmissionDecisionReadClient.class);
       controlledTarget(targets);
       owner =

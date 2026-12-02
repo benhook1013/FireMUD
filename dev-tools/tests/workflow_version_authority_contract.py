@@ -2653,7 +2653,7 @@ def main() -> int:
         if required_lychee_fragment not in lychee:
             fail(f"local Lychee installer does not consume its authority: {required_lychee_fragment}")
     lychee_curl_pattern = (
-        r"(?m)^\s*curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 30 \\\n"
+        r"(?m)^\s*curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 120 \\\n"
         r"\s*--connect-timeout 10 --max-time 60 \\\n"
         r'\s*"\$URL" -o "\$staged_archive"$'
     )

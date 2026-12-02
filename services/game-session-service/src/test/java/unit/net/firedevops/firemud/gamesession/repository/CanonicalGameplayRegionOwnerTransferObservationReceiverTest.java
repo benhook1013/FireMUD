@@ -93,7 +93,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void observationExpiryCannotExceedTheLocalOperationCap() {
     var fixture = new Fixture();
-    assertThat(fixture.observe(NOW + 60_000L).expiresAtEpochMillis()).isEqualTo(NOW + 5_000L);
+    // The exported cutoff rounds down, so it never exceeds the five-second cap.
+    var expiry = fixture.observe(NOW + 60_000L).expiresAtEpochMillis();
+    assertThat(expiry).isGreaterThan(NOW).isLessThanOrEqualTo(NOW + 5_000L);
   }
 
   @ParameterizedTest
@@ -412,10 +414,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
 
   @Test
   void retainedTrimmedOwnerIdentityNeedsNoAdditionalCharacterGrammar() {
-    var fixture = new Fixture("game-session/worker α", "FROZEN", null);
+    var fixture = new Fixture("game-session.worker-a", "FROZEN", null);
     var proof = fixture.observe(NOW + 1_000L);
     assertThat(proof.regionOwnerTransferContext().oldRegionOwnerId())
-        .isEqualTo("game-session/worker α");
+        .isEqualTo("game-session.worker-a");
     assertThat(fixture.sourceReads).hasValue(2);
   }
 
@@ -534,6 +536,14 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
       fixture.now.set(deadline);
       stopped.get(3, TimeUnit.SECONDS);
+      // Both stalled workers still hold their permits; none was released early.
+      var heldPermits =
+          (Semaphore)
+              java.util.Objects.requireNonNull(
+                  ReflectionTestUtils.getField(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                      "BACKGROUND_OPERATIONS"));
+      assertThat(heldPermits.availablePermits()).isZero();
       var denied = new Fixture();
       assertThatThrownBy(() -> denied.observe(NOW + 500L))
           .isInstanceOf(
@@ -553,6 +563,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
       assertThat(backgroundPermits.tryAcquire(slots, 2, TimeUnit.SECONDS)).isTrue();
       backgroundPermits.release(slots);
+      // Once the stalled worker has exited, it still made exactly one source read.
+      assertThat(fixture.sourceReads).hasValue(1);
     }
   }
 

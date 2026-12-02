@@ -2,7 +2,7 @@ name: Publish PR Runtime Images
 
 on:
   workflow_run:
-    workflows: [Build Runtime Images, "CI — Validation"]
+    workflows: [Build Runtime Images]
     types: [completed]
   repository_dispatch:
     types: [pr-runtime-image-publication]
@@ -12,648 +12,9 @@ run-name: Publish PR Runtime Images ${{ github.event.workflow_run.display_title 
 permissions: {}
 
 jobs:
-  reconcile-failed-pr-runtime:
-    name: Reconcile Failed Original PR Runtime
-    if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && (((github.event.workflow_run.path == '.github/workflows/runtime-images.yml' || startsWith(github.event.workflow_run.path, '.github/workflows/runtime-images.yml@')) && contains(fromJSON('["failure","cancelled","timed_out"]'), github.event.workflow_run.conclusion)) || ((github.event.workflow_run.path == '.github/workflows/ci.yml' || startsWith(github.event.workflow_run.path, '.github/workflows/ci.yml@')) && contains(fromJSON('["success","cancelled"]'), github.event.workflow_run.conclusion))) && github.event.workflow_run.head_repository.full_name == github.repository }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    concurrency:
-      group: runtime-pr-refresh-dispatch
-      queue: max
-    permissions:
-      actions: read
-      pull-requests: read
-      contents: write
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-      - name: Reconcile exact failed original runtime
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        with:
-          script: |
-            const repository = `${context.repo.owner}/${context.repo.repo}`;
-            const prePostDeadline = Date.now() + 2 * 60 * 1000;
-            const withRequestDeadline = (options, deadline, phase) => {
-              const remainingMs = deadline - Date.now();
-              if (remainingMs <= 0) {
-                const error = new Error(`${phase} deadline reached; request not issued`);
-                error.code = "REQUEST_DEADLINE_EXPIRED";
-                throw error;
-              }
-              return {
-                ...options,
-                request: {
-                  ...options.request,
-                  signal: AbortSignal.timeout(remainingMs),
-                },
-              };
-            };
-            const prePostOptions = options => withRequestDeadline(options, prePostDeadline, "Pre-dispatch");
-            const callback = context.payload.workflow_run;
-            let event = callback;
-            const positive = value => Number.isSafeInteger(value) && value > 0;
-            const sha = value => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
-            const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
-            const validationTitle = /^CI — Validation pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40})$/;
-            const validationWake = validationTitle.exec(callback?.display_title || "");
-            if (context.eventName !== "workflow_run" || event?.event !== "pull_request" ||
-                event.status !== "completed" ||
-                !(["failure", "cancelled", "timed_out"].includes(event.conclusion) || validationWake && event.conclusion === "success") ||
-                event.repository?.full_name !== repository || event.head_repository?.full_name !== repository ||
-                !positive(event.id) || !positive(event.run_attempt)) return;
-            const {data: workflow} = await github.rest.actions.getWorkflow(prePostOptions({...context.repo, workflow_id: "runtime-images.yml"}));
-            if (!positive(workflow.id) || workflow.path !== ".github/workflows/runtime-images.yml" ||
-                workflow.name !== "Build Runtime Images") throw new Error("Untrusted runtime workflow identity");
-            const validWorkflowRef = ref => {
-              if (typeof ref !== "string" || ref.length === 0 || ref === "@" ||
-                  ref.includes("..") || ref.includes("@{") || ref.includes("//") ||
-                  ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".")) return false;
-              const forbidden = new Set(["~", "^", ":", "?", "*", "[", "\\"]);
-              if ([...ref].some(character => {
-                const code = character.charCodeAt(0);
-                return code <= 32 || code === 127 || forbidden.has(character);
-              })) return false;
-              return ref.split("/").every(part => part.length > 0 && !part.startsWith(".") &&
-                !part.endsWith(".lock"));
-            };
-            const matchesPath = (path, expected) => {
-              if (path === expected) return true;
-              const prefix = `${expected}@`;
-              return typeof path === "string" && path.startsWith(prefix) &&
-                validWorkflowRef(path.slice(prefix.length));
-            };
-            const samePrPath = (left, right, path, number) => left === right ||
-              left === path && right === `${path}@refs/pull/${number}/merge` ||
-              right === path && left === `${path}@refs/pull/${number}/merge`;
-            const trusted = run => run?.workflow_id === workflow.id && matchesPath(run.path, workflow.path) &&
-              run.repository?.full_name === repository && run.head_repository?.full_name === repository &&
-              [workflow.name, run.display_title].includes(run.name) && positive(run.id) && positive(run.run_attempt);
-            // A legacy diagnostic can use a failed runtime run. A complete
-            // native producer job with a skipped marker is affirmative proof
-            // that this exact failed attempt cannot supply that exception.
-            const provesOrdinaryTypedFailure = async run => {
-              const matchesSelected = candidate => candidate &&
-                ["id", "workflow_id", "run_attempt", "path", "display_title", "event", "head_branch", "head_sha", "status", "conclusion"]
-                  .every(field => candidate[field] === run[field]) &&
-                [workflow.name, run.display_title].includes(candidate.name) &&
-                candidate.repository?.full_name === repository && candidate.head_repository?.full_name === repository;
-              const {data: attempt} = await github.rest.actions.getWorkflowRunAttempt(prePostOptions({
-                ...context.repo, run_id: run.id, attempt_number: run.run_attempt,
-              }));
-              if (!matchesSelected(attempt)) return false;
-              const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt(prePostOptions({
-                ...context.repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100, page: 1,
-              }));
-              if (!Array.isArray(data?.jobs) || data.jobs.length > 100 || data.total_count !== data.jobs.length) return false;
-              const producers = data.jobs.filter(job => job?.name === "PR Full-Stack Smoke (runtime-required=true)");
-              const job = producers[0];
-              if (producers.length !== 1 || !positive(job.id) || job.run_id !== run.id ||
-                  job.run_attempt !== run.run_attempt || job.head_sha !== run.head_sha ||
-                  ![workflow.name, run.display_title].includes(job.workflow_name) ||
-                  job.status !== "completed" || job.conclusion !== "failure" || !Array.isArray(job.steps)) return false;
-              const markers = job.steps.filter(step => step?.name === "Known canonical transition PLAY failure with successful authenticated cleanup");
-              if (markers.length !== 1 || markers[0].status !== "completed" || markers[0].conclusion !== "skipped") return false;
-              const timestamp = value => {
-                const match = typeof value === "string" && /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
-                const time = match ? Date.parse(value) : NaN;
-                const wall = match ? `${match[1]}.${(match[2] || "").padEnd(3, "0")}Z` : "";
-                const wallMillis = Date.parse(wall);
-                return Number.isFinite(time) && Number.isFinite(wallMillis) && new Date(wallMillis).toISOString() === wall ? time : NaN;
-              };
-              const [start, jobStart, jobEnd, end] = [attempt.run_started_at, job.started_at, job.completed_at, attempt.updated_at].map(timestamp);
-              if (![start, jobStart, jobEnd, end].every(Number.isFinite) || end < start ||
-                  jobStart < Math.floor(start / 1000) * 1000 || jobEnd < jobStart || jobEnd > Math.floor(end / 1000) * 1000 + 999) return false;
-              // A skipped step normally has no execution timestamps. If supplied,
-              // both timestamps must still agree with the actually attempted job.
-              const marker = markers[0];
-              if (marker.started_at != null || marker.completed_at != null) {
-                const markerStart = timestamp(marker.started_at), markerEnd = timestamp(marker.completed_at);
-                if (!Number.isFinite(markerStart) || !Number.isFinite(markerEnd) ||
-                    markerStart < jobStart || markerEnd < markerStart || markerEnd > jobEnd) return false;
-              }
-              const {data: latest} = await github.rest.actions.getWorkflowRun(prePostOptions({...context.repo, run_id: run.id}));
-              return matchesSelected(latest);
-            };
-            // Inventory incompleteness is unknown, never permission to dispatch duplicates.
-            const inventory = async (workflowId, filter, deadline = prePostDeadline, phase = "Pre-dispatch", validateVisibilityRun = null) => {
-              const runs = [], ids = new Map();
-              let total;
-              for (let page = 1; page <= 10; page++) {
-                const {data} = await github.rest.actions.listWorkflowRuns(withRequestDeadline({
-                  ...context.repo, workflow_id: workflowId, per_page: 100, page, ...filter,
-                }, deadline, phase));
-                if (!Number.isInteger(data?.total_count) || data.total_count < 0 || data.total_count >= 1000 ||
-                    !Array.isArray(data.workflow_runs) || data.workflow_runs.length !== Math.min(100, Math.max(0, data.total_count - (page - 1) * 100))) {
-                  throw new Error("Reconciliation inventory is incomplete; no dispatch issued");
-                }
-                total ??= data.total_count;
-                let shifted = data.total_count !== total;
-                const pageIds = new Set();
-                for (const run of data.workflow_runs) {
-                  if (!positive(run?.id) || pageIds.has(run.id)) throw new Error("Reconciliation inventory has invalid or duplicate page IDs");
-                  pageIds.add(run.id);
-                  if (validateVisibilityRun) validateVisibilityRun(run);
-                  if (ids.has(run.id)) {
-                    if (JSON.stringify(ids.get(run.id)) !== JSON.stringify(run)) {
-                      throw new Error("Reconciliation inventory has contradictory duplicate run evidence");
-                    }
-                    shifted = true;
-                  }
-                  ids.set(run.id, run); runs.push(run);
-                }
-                if (shifted) {
-                  // Only POST visibility may restart this complete inventory; preflight stays terminal.
-                  const error = new Error("Reconciliation inventory shifted; discard the whole snapshot");
-                  if (validateVisibilityRun) error.code = "VISIBILITY_PAGINATION_DRIFT";
-                  throw error;
-                }
-                if (runs.length === total) return runs;
-              }
-              throw new Error("Reconciliation inventory exceeds bounded pagination");
-            };
-            let ciWorkflow = null;
-            let wakeCurrent = async () => true;
-            if (validationWake) {
-              const [, wakeNumber, wakeBase, wakeHead] = validationWake;
-              if (!["cancelled", "success"].includes(callback.conclusion) || callback.head_sha !== wakeHead ||
-                  typeof callback.head_branch !== "string" || !callback.head_branch ||
-                  !positive(Number(wakeNumber))) return;
-              ({data: ciWorkflow} = await github.rest.actions.getWorkflow(prePostOptions({...context.repo, workflow_id: "ci.yml"})));
-              if (!positive(ciWorkflow.id) || ciWorkflow.path !== ".github/workflows/ci.yml" ||
-                  ciWorkflow.name !== "CI — Validation") throw new Error("Untrusted CI workflow identity");
-              const matchesWake = run => run?.id === callback.id && run.run_attempt === callback.run_attempt &&
-                run.workflow_id === ciWorkflow.id && matchesPath(run.path, ciWorkflow.path) &&
-                run.event === "pull_request" && run.status === "completed" && run.conclusion === callback.conclusion &&
-                run.repository?.full_name === repository && run.head_repository?.full_name === repository &&
-                run.head_sha === wakeHead && run.head_branch === callback.head_branch &&
-                run.display_title === callback.display_title && samePrPath(run.path, callback.path, ciWorkflow.path, wakeNumber) &&
-                [ciWorkflow.name, callback.display_title].includes(run.name);
-              if (!matchesWake(callback)) return;
-              wakeCurrent = async () => {
-                const {data: current} = await github.rest.actions.getWorkflowRun(prePostOptions({...context.repo, run_id: callback.id}));
-                return matchesWake(current);
-              };
-              if (!await wakeCurrent()) return;
-              let pr;
-              for (let attempt = 0; attempt < 6; attempt++) {
-                ({data: pr} = await github.rest.pulls.get(prePostOptions({...context.repo, pull_number: Number(wakeNumber)})));
-                if (pr.state !== "open" || pr.head?.sha !== wakeHead ||
-                    pr.mergeable !== null || attempt === 5) break;
-                await new Promise(resolve => setTimeout(resolve, 2000));
-              }
-              if (pr.state !== "open" || pr.head?.repo?.full_name !== repository ||
-                  pr.base?.repo?.full_name !== repository || pr.head?.sha !== wakeHead ||
-                  pr.head?.ref !== callback.head_branch || pr.mergeable !== true || !sha(pr.merge_commit_sha)) return;
-              const exactTitle = `Build Runtime Images secure-pr-artifact pr-${wakeNumber} base-${wakeBase} head-${wakeHead} merge-${pr.merge_commit_sha} mode-required`;
-              const runs = await inventory("runtime-images.yml", {event: "pull_request", head_sha: wakeHead});
-              event = runs.filter(run => run.display_title === exactTitle).sort((a, b) => b.id - a.id)[0];
-              if (!trusted(event) || event.event !== "pull_request" || event.status !== "completed" ||
-                  !["failure", "cancelled", "timed_out"].includes(event.conclusion) ||
-                  event.head_sha !== wakeHead || event.head_branch !== callback.head_branch) return;
-            } else if (!trusted(event)) return;
-            const match = titlePattern.exec(event.display_title || "");
-            if (!match) return;
-            const [ , number, base, head, merge] = match;
-            const sourceCurrent = async () => {
-              const {data: run} = await github.rest.actions.getWorkflowRun(prePostOptions({...context.repo, run_id: event.id}));
-              return trusted(run) && run.id === event.id && run.run_attempt === event.run_attempt &&
-                run.event === "pull_request" && run.status === "completed" && run.conclusion === event.conclusion &&
-                run.head_sha === head && run.display_title === event.display_title && run.head_branch === event.head_branch &&
-                samePrPath(run.path, event.path, workflow.path, number);
-            };
-            if (!await sourceCurrent()) return;
-            const currentTuple = async () => {
-              let pr;
-              for (let attempt = 0; attempt < 6; attempt++) {
-                ({data: pr} = await github.rest.pulls.get(prePostOptions({...context.repo, pull_number: Number(number)})));
-                if (pr.state !== "open" || pr.head?.sha !== head ||
-                    pr.mergeable !== null || attempt === 5) break;
-                await new Promise(resolve => setTimeout(resolve, 2000));
-              }
-              if (pr.state !== "open" || pr.head?.repo?.full_name !== repository || pr.base?.repo?.full_name !== repository ||
-                  pr.head?.sha !== head || pr.head?.ref !== event.head_branch ||
-                  typeof pr.base?.ref !== "string" || !pr.base.ref || pr.mergeable !== true || pr.merge_commit_sha !== merge) return null;
-              const {data: ref} = await github.rest.git.getRef(prePostOptions({...context.repo, ref: `heads/${pr.base.ref}`}));
-              const {data: commit} = await github.rest.repos.getCommit(prePostOptions({...context.repo, ref: merge}));
-              if (ref.ref !== `refs/heads/${pr.base.ref}` || ref.object?.sha !== base || commit.sha !== merge || commit.parents?.length !== 2 ||
-                  commit.parents[0]?.sha !== base || commit.parents[1]?.sha !== head) return null;
-              return pr.base.ref;
-            };
-            const baseRef = await currentTuple();
-            if (!baseRef) return;
-            const originalSuperseded = async () => {
-              const runs = await inventory("runtime-images.yml", {event: "pull_request", head_sha: head});
-              return runs.some(run => run.display_title === event.display_title && run.id > event.id);
-            };
-            if (await originalSuperseded()) return;
-            if (!ciWorkflow) ({data: ciWorkflow} = await github.rest.actions.getWorkflow(prePostOptions({...context.repo, workflow_id: "ci.yml"})));
-            if (!positive(ciWorkflow.id) || ciWorkflow.path !== ".github/workflows/ci.yml" || ciWorkflow.name !== "CI — Validation") {
-              throw new Error("Untrusted CI workflow identity");
-            }
-            const ciTitle = `CI — Validation pr-${number} base-${base} head-${head}`;
-            let ci;
-            const matchesCiIdentity = (run, expected) => run && run.id === expected?.id &&
-              run.run_attempt === expected?.run_attempt && positive(run.run_attempt) &&
-              run.workflow_id === ciWorkflow.id && matchesPath(run.path, ciWorkflow.path) &&
-              samePrPath(run.path, expected.path, ciWorkflow.path, number) &&
-              run.event === "pull_request" &&
-              run.repository?.full_name === repository && run.head_repository?.full_name === repository &&
-              run.head_sha === head && run.head_branch === event.head_branch && run.display_title === ciTitle &&
-              [ciWorkflow.name, ciTitle].includes(run.name);
-            const matchesCi = run => matchesCiIdentity(run, ci) && run.status === "completed";
-            const selectCi = async () => {
-              ci = null;
-              if (!await wakeCurrent()) return null;
-              const ciRuns = (await inventory("ci.yml", {event: "pull_request", head_sha: head}))
-                .filter(run => run.display_title === ciTitle).sort((a, b) => b.id - a.id);
-              let skippedPreEnforcementCancellation = false;
-              let skippedExactWake = false;
-              // A successful callback is only a wake after this same native attempt
-              // is positively classified as metadata, never from its conclusion alone.
-              const recordMetadataWake = () => {
-                if (validationWake && callback.conclusion === "success" && ci.id === callback.id) {
-                  if (ci.run_attempt !== callback.run_attempt || !samePrPath(ci.path, callback.path, ciWorkflow.path, number) ||
-                      ci.conclusion !== callback.conclusion) return false;
-                  skippedExactWake = true;
-                }
-                return true;
-              };
-              // Metadata-only completions cannot conceal an earlier substantive attempt for this exact tuple.
-              for (const candidate of ciRuns) {
-                ci = candidate;
-                if (!positive(ci.id) || !positive(ci.run_attempt) || !matchesCiIdentity(ci, candidate)) return null;
-                let skippedCandidate = false;
-                for (let classificationAttempt = 1; classificationAttempt <= 3; classificationAttempt++) {
-                  const {data: ciNative} = await github.rest.actions.getWorkflowRun(
-                    prePostOptions({...context.repo, run_id: candidate.id})
-                  );
-                  if (!matchesCiIdentity(ciNative, candidate)) return null;
-                  if (ciNative.status !== "completed" || typeof ciNative.conclusion !== "string" || !ciNative.conclusion) {
-                    if (classificationAttempt < 3) {
-                      await new Promise(resolve => setTimeout(resolve, 2000));
-                      continue;
-                    }
-                    return null;
-                  }
-                  ci = ciNative;
-                  const jobs = [];
-                  let jobsTotal;
-                  for (let page = 1; ; page++) {
-                    // The paginator drops request.signal after page one. Each direct
-                    // request must get a fresh signal for the same pre-POST deadline.
-                    const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt(
-                      prePostOptions({...context.repo, run_id: ci.id, attempt_number: ci.run_attempt, per_page: 100, page})
-                    );
-                    if (!Number.isSafeInteger(data?.total_count) || data.total_count < 0 ||
-                        (jobsTotal !== undefined && data.total_count !== jobsTotal) || !Array.isArray(data.jobs) ||
-                        data.jobs.length !== Math.min(100, Math.max(0, data.total_count - (page - 1) * 100))) {
-                      throw new Error("Qualified CI attempt job inventory is incomplete or inconsistent");
-                    }
-                    jobsTotal ??= data.total_count;
-                    // Keep duplicates so the existing native-evidence checks see them.
-                    jobs.push(...data.jobs);
-                    if (jobs.length === jobsTotal) break;
-                  }
-                  const retryClassification = async () => {
-                    if (classificationAttempt >= 3) return false;
-                    await new Promise(resolve => setTimeout(resolve, 2000));
-                    return true;
-                  };
-                  if (!Array.isArray(jobs) || jobs.some(job => !job || typeof job.name !== "string" || !job.name.trim())) {
-                    if (await retryClassification()) continue;
-                    return null;
-                  }
-                const metadataName = "PR Metadata Edit (Validation Gate)";
-                const metadataExpression = "github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'PR Metadata Edit (Validation Gate)' || 'Validation Gate'";
-                const normalizedName = name => {
-                  if (typeof name !== "string") return "";
-                  const trimmed = name.trim();
-                  const wrapped = trimmed.match(/^\$\{\{([\s\S]*)\}\}$/);
-                  return (wrapped ? wrapped[1].trim() : trimmed).replace(/\s+/g, " ");
-                };
-                const metadata = jobs.filter(job => job.name === metadataName ||
-                  normalizedName(job.name) === metadataExpression);
-                const checkPrefix = `https://api.github.com/repos/${repository}/check-runs/`;
-                const nativeJob = job => job && positive(job.id) && job.run_id === ci.id &&
-                  job.run_attempt === ci.run_attempt && job.head_sha === head &&
-                  [ciWorkflow.name, ciTitle].includes(job.workflow_name) && job.status === "completed" &&
-                  typeof job.check_run_url === "string" && job.check_run_url.startsWith(checkPrefix) &&
-                  /^[1-9][0-9]*$/.test(job.check_run_url.slice(checkPrefix.length));
-                const gates = jobs.filter(job => job.name === "Validation Gate");
-                  if (metadata.length) {
-                    // Only one positively skipped native metadata job can be ignored.
-                    // Unknown/mixed identities must never reveal an older CI result.
-                    if (metadata.length !== 1 || jobs.length !== 1 || gates.length || !nativeJob(metadata[0]) ||
-                        metadata[0].conclusion !== "skipped") {
-                      if (await retryClassification()) continue;
-                      return null;
-                    }
-                    const {data: latestMetadata} = await github.rest.actions.getWorkflowRun(
-                      prePostOptions({...context.repo, run_id: ci.id})
-                    );
-                    if (!matchesCi(latestMetadata) || latestMetadata.conclusion !== ci.conclusion) {
-                      if (await retryClassification()) continue;
-                      return null;
-                    }
-                    if (!recordMetadataWake()) return null;
-                    ci = null;
-                    skippedCandidate = true;
-                    break;
-                  }
-                const gate = gates.length === 1 ? gates[0] : null;
-                const preservation = gate?.steps?.filter(step => step.name === "Preserve successful required gate on metadata-only edit") || [];
-                const enforcement = gate?.steps?.filter(step => step.name === "Enforce validation success") || [];
-                // Only an exact native cancelled attempt with a uniquely identified,
-                // explicitly never-started enforcement step may reveal older success.
-                if (ci.conclusion === "cancelled" && ciNative.conclusion === "cancelled" &&
-                    nativeJob(gate) && gate.conclusion === "cancelled" &&
-                    preservation.length === 1 && preservation[0].status === "completed" &&
-                    preservation[0].conclusion === "skipped" &&
-                    enforcement.length === 1 && enforcement[0].status === "completed" &&
-                    enforcement[0].conclusion === "skipped" && enforcement[0].started_at === null) {
-                  // The aggregator can be cancelled before enforcement even after a
-                  // substantive upstream job failed. Only a coherent, terminal native
-                  // inventory without failures or unexplained work may reveal older proof.
-                  const seenJobIds = new Set();
-                  const seenChecks = new Set();
-                  let coherentCancellation = jobs.length > 1;
-                  for (const job of jobs) {
-                    if (!nativeJob(job) || seenJobIds.has(job.id) || seenChecks.has(job.check_run_url) ||
-                        !["success", "skipped", "cancelled"].includes(job.conclusion) || !Array.isArray(job.steps)) {
-                      coherentCancellation = false;
-                      break;
-                    }
-                    seenJobIds.add(job.id);
-                    seenChecks.add(job.check_run_url);
-                    for (const step of job.steps) {
-                      if (!step || typeof step.name !== "string" || !step.name.trim() || step.status !== "completed" ||
-                          !["success", "skipped", "cancelled"].includes(step.conclusion) ||
-                          (step.conclusion === "cancelled" && step.started_at !== null)) {
-                        coherentCancellation = false;
-                        break;
-                      }
-                    }
-                    if (!coherentCancellation) break;
-                  }
-                  if (!coherentCancellation) {
-                    if (await retryClassification()) continue;
-                    return null;
-                  }
-                  // Recheck that the terminal attempt inventory is still complete
-                  // and agrees with the first native page before revealing older CI.
-                  const {data: confirmedJobs} = await github.rest.actions.listJobsForWorkflowRunAttempt(
-                    prePostOptions({...context.repo, run_id: ci.id, attempt_number: ci.run_attempt, per_page: 100, page: 1})
-                  );
-                  if (confirmedJobs?.total_count !== jobs.length || !Array.isArray(confirmedJobs.jobs) ||
-                      confirmedJobs.jobs.length !== Math.min(jobs.length, 100) ||
-                      confirmedJobs.jobs.some((job, index) => !nativeJob(job) || job.id !== jobs[index].id ||
-                        job.conclusion !== jobs[index].conclusion)) {
-                    if (await retryClassification()) continue;
-                    return null;
-                  }
-                  const {data: latestCancelled} = await github.rest.actions.getWorkflowRun(
-                    prePostOptions({...context.repo, run_id: ci.id})
-                  );
-                  if (!matchesCi(latestCancelled) || latestCancelled.conclusion !== "cancelled") {
-                    if (await retryClassification()) continue;
-                    return null;
-                  }
-                  skippedPreEnforcementCancellation = true;
-                  if (validationWake && callback.conclusion === "cancelled" && !skippedExactWake) {
-                    if (ci.id !== callback.id || ci.run_attempt !== callback.run_attempt) return null;
-                    skippedExactWake = true;
-                  }
-                  ci = null;
-                  skippedCandidate = true;
-                  break;
-                }
-                if (ci.conclusion === "cancelled" || ciNative.conclusion === "cancelled") {
-                  if (await retryClassification()) continue;
-                  return null;
-                }
-                if (!gate || !positive(gate.id) || gate.run_id !== ci.id || gate.run_attempt !== ci.run_attempt ||
-                    gate.head_sha !== head || ![ciWorkflow.name, ciTitle].includes(gate.workflow_name) || gate.status !== "completed" ||
-                    typeof gate.check_run_url !== "string" || !gate.check_run_url.startsWith(checkPrefix) ||
-                    !/^[1-9][0-9]*$/.test(gate.check_run_url.slice(checkPrefix.length)) ||
-                    preservation.length !== 1 || preservation[0].status !== "completed" || preservation[0].conclusion !== "skipped" ||
-                    enforcement.length !== 1 || enforcement[0].status !== "completed" ||
-                    !["success", "failure"].includes(enforcement[0].conclusion)) {
-                  // Skip only proven metadata preservation, never malformed or unfinished evidence.
-                  if (gate && positive(gate.id) && gate.run_id === ci.id && gate.run_attempt === ci.run_attempt &&
-                      gate.head_sha === head && [ciWorkflow.name, ciTitle].includes(gate.workflow_name) &&
-                      gate.status === "completed" && typeof gate.check_run_url === "string" &&
-                      gate.check_run_url.startsWith(checkPrefix) && /^[1-9][0-9]*$/.test(gate.check_run_url.slice(checkPrefix.length)) &&
-                      preservation.length === 1 && preservation[0].status === "completed" && preservation[0].conclusion === "success" &&
-                      enforcement.length === 1 && enforcement[0].status === "completed" && enforcement[0].conclusion === "skipped") {
-                    const {data: latestMetadata} = await github.rest.actions.getWorkflowRun(
-                      prePostOptions({...context.repo, run_id: ci.id})
-                    );
-                    if (!matchesCi(latestMetadata) || latestMetadata.conclusion !== ci.conclusion) {
-                      if (await retryClassification()) continue;
-                      return null;
-                    }
-                    if (!recordMetadataWake()) return null;
-                    ci = null;
-                    skippedCandidate = true;
-                    break;
-                  }
-                  if (await retryClassification()) continue;
-                  return null;
-                }
-                if (skippedPreEnforcementCancellation &&
-                    (ci.conclusion !== "success" || ciNative.conclusion !== "success" ||
-                     gate.conclusion !== "success" || enforcement[0].conclusion !== "success")) {
-                  if (await retryClassification()) continue;
-                  return null;
-                }
-                break;
-                }
-                if (skippedCandidate) continue;
-                if (ci) break;
-              }
-              return validationWake && !skippedExactWake ? null : ci;
-            };
-            ci = await selectCi();
-            if (!ci) return;
-            const newerRefresh = async (
-              createdSince = event.created_at,
-              deadline = prePostDeadline,
-              strictlyAfter = null,
-              previousIds = null
-            ) => {
-              const phase = deadline === prePostDeadline ? "Pre-dispatch" : "Refresh visibility";
-              const runs = await inventory(
-                "runtime-images.yml",
-                {event: "repository_dispatch", created: `${createdSince}..*`},
-                deadline,
-                phase,
-                strictlyAfter === null ? null : run => {
-                  if (run.display_title !== event.display_title) return;
-                  if (!trusted(run) || run.event !== "repository_dispatch" ||
-                      run.head_branch !== context.payload.repository.default_branch || !sha(run.head_sha) ||
-                      typeof run.created_at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(run.created_at) ||
-                      !Number.isFinite(Date.parse(run.created_at))) {
-                    throw new Error("Exact refresh has conflicting native provenance or creation timestamp");
-                  }
-                }
-              );
-              const exact = runs.filter(run => run.display_title === event.display_title && run.id > event.id);
-              for (const run of exact) {
-                if (!trusted(run) || run.event !== "repository_dispatch" ||
-                    run.head_branch !== context.payload.repository.default_branch || !sha(run.head_sha)) {
-                  throw new Error("Exact refresh has conflicting native provenance");
-                }
-                if (strictlyAfter !== null &&
-                    (typeof run.created_at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(run.created_at) ||
-                     !Number.isFinite(Date.parse(run.created_at)))) {
-                  throw new Error("Exact refresh has an invalid creation timestamp");
-                }
-              }
-              const ids = new Set(runs.map(run => run.id));
-              if (strictlyAfter === null) {
-                for (const run of exact) {
-                  if (run.status !== "completed" || !["cancelled", "timed_out", "failure"].includes(run.conclusion)) {
-                    return {found: true, ids};
-                  }
-                  let current;
-                  try {
-                    ({data: current} = await github.rest.actions.getWorkflowRun(
-                      prePostOptions({...context.repo, run_id: run.id})
-                    ));
-                  } catch (error) {
-                    core.warning(`Exact typed refresh ${run.id} terminal result could not be verified; recovery remains held without retry: ${error.message || error}`);
-                    return {found: true, ids};
-                  }
-                  if (!trusted(current) || current.id !== run.id || current.run_attempt !== run.run_attempt ||
-                      current.path !== run.path || current.name !== run.name || current.display_title !== event.display_title ||
-                      current.event !== "repository_dispatch" || current.head_branch !== context.payload.repository.default_branch ||
-                      current.head_sha !== run.head_sha || !sha(current.head_sha) || current.status !== "completed" ||
-                      current.conclusion !== run.conclusion) {
-                    core.warning(`Exact typed refresh ${run.id} terminal result is unproven or superseded; recovery remains held without retry.`);
-                    return {found: true, ids};
-                  }
-                  if (current.conclusion === "failure") {
-                    let unusable = false;
-                    try { unusable = await provesOrdinaryTypedFailure(current); }
-                    catch { /* An incomplete provider response cannot authorize a retry. */ }
-                    if (!unusable) {
-                      core.warning(`Exact typed refresh ${run.id} failed; recovery remains held for explicit investigation, not automatic replay.`);
-                      return {found: true, ids};
-                    }
-                  }
-                }
-                // Retain every inventory ID, including verified unusable runs,
-                // so none can later be mistaken for receipt of this POST.
-                return {found: false, ids};
-              }
-              if (!(previousIds instanceof Set)) throw new Error("Final pre-dispatch refresh inventory IDs are missing");
-              const dispatchTime = Date.parse(strictlyAfter);
-              if (!Number.isFinite(dispatchTime)) throw new Error("Invalid refresh dispatch timestamp");
-              // Run timestamps may have only second precision. Compare from the
-              // POST's timestamp second and require one exact run absent from the
-              // final complete pre-POST inventory. This is receipt, not success.
-              const secondFloor = Math.floor(dispatchTime / 1000) * 1000;
-              const unseen = exact.filter(run => !previousIds.has(run.id));
-              const visible = unseen.filter(run => Date.parse(run.created_at) >= secondFloor);
-              if (visible.length > 1) throw new Error("Multiple new exact refreshes are visible; dispatch outcome is ambiguous");
-              return {found: visible.length === 1, ids};
-            };
-            if (typeof event.created_at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(event.created_at) ||
-                !Number.isFinite(Date.parse(event.created_at))) throw new Error("Invalid original run creation timestamp");
-            if ((await newerRefresh()).found) return;
-            // Re-list the complete exact-tuple CI inventory before the POST: a newer
-            // pending/substantive attempt may have appeared since the first selection.
-            const selectedCi = ci;
-            const currentCi = await selectCi();
-            if (!currentCi || currentCi.id !== selectedCi.id || currentCi.run_attempt !== selectedCi.run_attempt) return;
-            const {data: finalCi} = await github.rest.actions.getWorkflowRun(prePostOptions({...context.repo, run_id: ci.id}));
-            if (!matchesCi(finalCi) || finalCi.conclusion !== ci.conclusion || !await wakeCurrent() || !await sourceCurrent() || await originalSuperseded() || await currentTuple() !== baseRef) return;
-            // Repeat the complete trusted refresh preflight after all current-source fences.
-            // This is the final read before POST, so a late replacement owns recovery.
-            const finalRefreshInventory = await newerRefresh();
-            if (finalRefreshInventory.found) return;
-            const previousRefreshIds = finalRefreshInventory.ids;
-            if (Date.now() >= prePostDeadline) {
-              throw new Error("Pre-dispatch deadline reached; no refresh POST issued and visibility reserve retained");
-            }
-            const dispatchStarted = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
-            let responseUnknown = false;
-            try {
-              await github.rest.repos.createDispatchEvent(prePostOptions({
-                ...context.repo,
-                event_type: "pr-runtime-base-refresh",
-                client_payload: {
-                  pr_number: number, base_ref: baseRef, base_sha: base, head_sha: head, merge_sha: merge,
-                },
-                request: {retries: 0},
-              }));
-            } catch (error) {
-              if (error?.code === "REQUEST_DEADLINE_EXPIRED") {
-                throw new Error("Pre-dispatch deadline reached; refresh POST was not issued and visibility reserve remains unused");
-              }
-              // A documented repository-dispatch 404/422 or authentication 401 is not a lost response.
-              if ([401, 404, 422].includes(error?.status) && error.response?.status === error.status &&
-                  !error.response.headers?.["retry-after"] && error.response.headers?.["x-ratelimit-remaining"] !== "0") throw error;
-              responseUnknown = true;
-              core.warning(`Runtime refresh POST response is unknown; no retry issued: ${error.message || error}`);
-            }
-            // Keep the shared lock during observation even when the one POST response was lost.
-            const deadline = Date.now() + 120000;
-            let rateLimitBackoffMs = 60000;
-            while (Date.now() < deadline) {
-              let retryDelayMs = 5000;
-              try {
-                if ((await newerRefresh(dispatchStarted, deadline, dispatchStarted, previousRefreshIds)).found) {
-                  core.info(`Reconciled failed original runtime for PR #${number}; exact refresh is visible.`);
-                  return;
-                }
-              } catch (error) {
-                if (error?.code === "REQUEST_DEADLINE_EXPIRED") break;
-                const status = error?.status ?? error?.response?.status;
-                const code = error?.code ?? error?.cause?.code;
-                const headers = error?.response?.headers ?? {};
-                const retryAfter = String(headers["retry-after"] ?? "").trim();
-                const retryAfterDate = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(retryAfter)
-                  ? Date.parse(retryAfter) : NaN;
-                const retryAfterMs = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000
-                  : Number.isFinite(retryAfterDate) && new Date(retryAfterDate).toUTCString() === retryAfter
-                    ? Math.max(0, retryAfterDate - Date.now()) : NaN;
-                const hasRetryAfter = Number.isFinite(retryAfterMs) && retryAfterMs >= 0;
-                const primaryExhausted = String(headers["x-ratelimit-remaining"] ?? "").trim() === "0";
-                const reset = String(headers["x-ratelimit-reset"] ?? "").trim();
-                const resetMs = /^\d+$/.test(reset) ? Number(reset) * 1000 : NaN;
-                const rateLimited = [403, 429].includes(status) && (status === 429 || hasRetryAfter || primaryExhausted ||
-                  /\brate[ -]limit\b|\babuse detection\b/i.test(error?.response?.data?.message || error?.message || ""));
-                const transient = rateLimited || code === "VISIBILITY_PAGINATION_DRIFT" ||
-                  [408, 425, 500, 502, 503, 504].includes(status) ||
-                  (status == null && (["ABORT_ERR", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EHOSTUNREACH",
-                    "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(code) ||
-                    ["AbortError", "TimeoutError"].includes(error?.name)));
-                if (!transient) throw error;
-                if (rateLimited) {
-                  // GitHub REST guidance: Retry-After first, then an exhausted
-                  // primary reset; otherwise wait at least a minute and back off.
-                  retryDelayMs = hasRetryAfter ? retryAfterMs
-                    : primaryExhausted && Number.isFinite(resetMs) ? Math.max(0, resetMs - Date.now())
-                      : rateLimitBackoffMs;
-                  rateLimitBackoffMs = Math.min(rateLimitBackoffMs * 2, 120000);
-                }
-                core.warning("Exact refresh visibility read is temporarily unavailable; keep observing without retrying the POST.");
-              }
-              const remainingMs = deadline - Date.now();
-              if (remainingMs > 0) {
-                await new Promise(resolve => setTimeout(resolve, Math.min(retryDelayMs, remainingMs)));
-              }
-            }
-            throw new Error(responseUnknown
-              ? "Refresh dispatch attempted but visibility is unknown; no retry issued"
-              : "Refresh dispatch accepted but visibility is unknown; no retry issued");
-
   source:
     name: Resolve Exact Runtime Publication Source
-    if: ${{ (github.event_name == 'workflow_run' && (github.event.workflow_run.path == '.github/workflows/runtime-images.yml' || startsWith(github.event.workflow_run.path, '.github/workflows/runtime-images.yml@')) && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'repository_dispatch') && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'repository_dispatch' && github.event.action == 'pr-runtime-image-publication' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+    if: ${{ (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'repository_dispatch') && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'repository_dispatch' && github.event.action == 'pr-runtime-image-publication' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -688,15 +49,9 @@ jobs:
             }
             const sourceId = Number(sourceIdText);
             const repository = `${context.repo.owner}/${context.repo.repo}`;
-            const deadline = Date.now() + 120000;
-            const proofOptions = options => {
-              const remaining = deadline - Date.now();
-              if (remaining <= 0) throw new Error("publication producer proof exceeded its bounded deadline");
-              return {...options, request: {signal: AbortSignal.timeout(remaining)}};
-            };
-            const { data: workflow } = await github.rest.actions.getWorkflow(proofOptions({
+            const { data: workflow } = await github.rest.actions.getWorkflow({
               ...context.repo, workflow_id: "runtime-images.yml",
-            }));
+            });
             if (!Number.isSafeInteger(workflow.id) || workflow.id <= 0 ||
                 workflow.name !== "Build Runtime Images" || workflow.path !== ".github/workflows/runtime-images.yml") {
               throw new Error("runtime source workflow identity is not trusted");
@@ -706,42 +61,29 @@ jobs:
               const prefix = `${workflow.path}@`;
               if (typeof value !== "string" || value.slice(0, prefix.length) !== prefix) return false;
               const ref = value.slice(prefix.length);
-              if (!ref || ref === "@" || ref.startsWith("/") || ref.endsWith("/") ||
-                  ref.endsWith(".") || ref.includes("..") || ref.includes("@{") || ref.includes("//") ||
-                  [...ref].some(character =>
+              if (!ref || ref === "@" || ref.endsWith(".") || ref.includes("..") ||
+                  ref.includes("@{") || ref.includes("//") || [...ref].some(character =>
                     character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127 ||
                     "~^:?*[\\".includes(character))) return false;
               return ref.split("/").every(part => part && part !== "." && part !== ".." &&
                 !part.startsWith(".") && !part.endsWith(".lock"));
             }
-            function sameSourcePath(left, right, event, pull) {
-              if (left === right) return true;
-              const mergePath = `${workflow.path}@refs/pull/${pull}/merge`;
-              return event === "pull_request" &&
-                (left === workflow.path && right === mergePath || right === workflow.path && left === mergePath);
-            }
-            const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
-            const timestamp = value => {
-              const match = typeof value === "string" && /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
-              const time = match ? Date.parse(value) : NaN;
-              const wallTime = match ? `${match[1]}.${(match[2] || "").padEnd(3, "0")}Z` : "";
-              const wallMillis = Date.parse(wallTime);
-              if (!Number.isFinite(time) || !Number.isFinite(wallMillis) || new Date(wallMillis).toISOString() !== wallTime) {
-                throw new Error("publication producer proof has a missing or invalid ISO timestamp");
-              }
-              return time;
-            };
+            const titlePattern = /^Build Runtime Images pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
+            const deadline = Date.now() + 120000;
             for (;;) {
-              const { data: run } = await github.rest.actions.getWorkflowRun(proofOptions({
+              const { data: run } = await github.rest.actions.getWorkflowRun({
                 ...context.repo, run_id: sourceId,
-              }));
+              });
+              // A metadata-only edit completes its own run with no images to publish.
+              if (callback && typeof run.display_title === "string" && run.display_title.endsWith(" mode-metadata")) {
+                core.notice("Metadata-only source run; no runtime images to publish.");
+                return;
+              }
               const title = typeof run.display_title === "string" && run.display_title.match(titlePattern);
               if (run.id !== sourceId || run.workflow_id !== workflow.id ||
-                  !Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0 ||
                   !isTrustedWorkflowPath(run.path) || !title ||
                   !["Build Runtime Images", run.display_title].includes(run.name) ||
-                  !(callback ? ["pull_request", "repository_dispatch"].includes(run.event)
-                    : run.event === "repository_dispatch") ||
+                  !["pull_request", "repository_dispatch"].includes(run.event) ||
                   run.repository?.full_name !== repository || run.head_repository?.full_name !== repository ||
                   typeof run.head_branch !== "string" || !run.head_branch ||
                   typeof run.head_sha !== "string" || !/^[0-9a-f]{40}$/.test(run.head_sha) ||
@@ -751,114 +93,55 @@ jobs:
               }
               if (callback) {
                 const event = context.payload.workflow_run;
-                if (!Number.isSafeInteger(event.id) || event.id !== sourceId ||
-                    !Number.isSafeInteger(event.run_attempt) || event.run_attempt <= 0 ||
-                    !isTrustedWorkflowPath(event.path)) throw new Error("publication callback path or run identity is not trusted");
-                for (const field of ["id", "workflow_id", "run_attempt", "display_title", "event", "conclusion", "head_branch", "head_sha"]) {
+                for (const field of ["id", "workflow_id", "display_title", "event", "conclusion", "head_branch", "head_sha"]) {
                   if (run[field] !== event[field]) throw new Error(`source API ${field} differs from callback`);
                 }
                 for (const field of ["repository", "head_repository"]) {
                   if (run[field]?.full_name !== event[field]?.full_name) throw new Error(`source API ${field} differs from callback`);
                 }
-                // Native PR callbacks and run lookups may differ only in whether
-                // this exact PR's canonical merge ref is included in the path.
-                if (!sameSourcePath(run.path, event.path, run.event, title[1])) {
-                  throw new Error("source API path differs from callback");
-                }
               }
               if (run.status === "completed") {
                 if (run.conclusion !== "success") throw new Error("publication source run did not succeed");
-                const {data: attempt} = await github.rest.actions.getWorkflowRunAttempt(proofOptions({
-                  ...context.repo, run_id: sourceId, attempt_number: run.run_attempt,
-                }));
-                // Run-wide creation/start timestamps are not rerun execution authority.
-                // Only the exact native attempt may bound the producer's execution.
-                for (const field of ["id", "workflow_id", "run_attempt", "display_title", "event",
-                    "head_branch", "head_sha", "status", "conclusion"]) {
-                  if (attempt?.[field] !== run[field]) throw new Error(`source attempt ${field} differs from selected run`);
-                }
-                if (!sameSourcePath(run.path, attempt.path, run.event, title[1])) {
-                  throw new Error("source attempt path differs from selected run");
-                }
-                if (![workflow.name, run.display_title].includes(attempt.name) ||
-                    attempt.repository?.full_name !== repository || attempt.head_repository?.full_name !== repository) {
-                  throw new Error("publication source attempt provenance is not trusted");
-                }
-                const created = timestamp(attempt.created_at);
-                const started = timestamp(attempt.run_started_at);
-                const updated = timestamp(attempt.updated_at);
-                // Native attempt and job timestamps can differ in subsecond precision;
-                // permit only their boundary second, never an earlier execution second.
-                const attemptStart = Math.floor(started / 1000) * 1000;
-                const attemptEnd = Math.floor(updated / 1000) * 1000 + 999;
-                if (created >= started + 1000 || created > updated || started > attemptEnd) {
-                  throw new Error("publication source attempt chronology is inconsistent");
-                }
-                const jobs = [], ids = new Set();
-                let total;
-                for (let page = 1; page <= 10; page++) {
-                  const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt(proofOptions({
-                    ...context.repo, run_id: sourceId, attempt_number: run.run_attempt, per_page: 100, page,
-                  }));
-                  if (!Number.isSafeInteger(data?.total_count) || data.total_count < 0 || data.total_count > 1000 ||
-                      (total !== undefined && data.total_count !== total) || !Array.isArray(data.jobs) ||
-                      data.jobs.length !== Math.min(100, Math.max(0, data.total_count - (page - 1) * 100))) {
-                    throw new Error("publication source attempt job inventory is incomplete or inconsistent");
-                  }
-                  total ??= data.total_count;
-                  for (const job of data.jobs) {
-                    if (!Number.isSafeInteger(job?.id) || job.id <= 0 || ids.has(job.id) ||
-                        typeof job.name !== "string" || !job.name.trim() || job.run_id !== sourceId ||
-                        job.run_attempt !== run.run_attempt || job.head_sha !== run.head_sha ||
-                        ![workflow.name, run.display_title].includes(job.workflow_name)) {
-                      throw new Error("publication source attempt job inventory has duplicate or unattributable jobs");
-                    }
-                    ids.add(job.id);
-                    jobs.push(job);
-                  }
-                  if (jobs.length === total) break;
-                }
-                if (jobs.length !== total) throw new Error("publication source attempt job inventory exceeds bounded pagination");
-                const producers = jobs.filter(job => ["PR Full-Stack Smoke (runtime-required=true)",
-                  "PR Full-Stack Smoke (runtime-required=false)"].includes(job.name));
-                if (producers.length !== 1 || producers[0].status !== "completed" ||
-                    producers[0].conclusion !== "success" || !Array.isArray(producers[0].steps)) {
-                  throw new Error("publication requires one successful attributable artifact producer job");
-                }
-                const producer = producers[0];
-                const jobStart = timestamp(producer.started_at), jobEnd = timestamp(producer.completed_at);
-                if (jobStart < attemptStart || jobEnd < jobStart || jobEnd > attemptEnd) {
-                  throw new Error("publication artifact producer did not execute within the selected native attempt");
-                }
-                if (producer.name === "PR Full-Stack Smoke (runtime-required=true)" &&
-                    producer.steps.some(step =>
-                      step?.name === "Known canonical transition PLAY failure with successful authenticated cleanup" &&
-                      step.status === "completed" && step.conclusion === "success")) {
+                const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                  ...context.repo, run_id: sourceId, per_page: 100,
+                });
+                if (jobs.some(job => job.name === "PR Full-Stack Smoke (runtime-required=true)" &&
+                    (job.steps ?? []).some(step =>
+                      step.name === "Known canonical transition PLAY failure with successful authenticated cleanup" &&
+                      step.status === "completed" && step.conclusion === "success"))) {
                   core.notice("CI passed under the canonical PLAY transition exception; no runtime images are eligible for publication.");
                   return;
                 }
-                const uploads = producer.steps.filter(step => step?.name === "Upload preview image artifact");
-                const upload = uploads[0];
-                if (uploads.length !== 1 || upload.status !== "completed" || upload.conclusion !== "success" ||
-                    !Number.isSafeInteger(upload.number) || upload.number <= 0 ||
-                    producer.steps.filter(step => step?.number === upload.number).length !== 1) {
-                  throw new Error("publication requires the producer's actual successful Upload preview image artifact step");
+                // Publish only the archive this run exported for its titled merge.
+                // Docs-only PRs, skipped refreshes and runs that built a recomputed
+                // merge export none; a failed lookup throws rather than skipping.
+                const artifactName = `pr-runtime-images-pr-merge-${title[4]}`;
+                const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                  ...context.repo, run_id: sourceId, name: artifactName, per_page: 100,
+                });
+                const exact = artifacts.filter(artifact => artifact.name === artifactName);
+                if (exact.length > 0 && exact.every(artifact => artifact.expired)) {
+                  throw new Error(`${artifactName} has expired; publish from a fresh source run (or follow the partial-set manual hold if tags exist).`);
                 }
-                const uploadStart = timestamp(upload.started_at), uploadEnd = timestamp(upload.completed_at);
-                if (uploadStart < jobStart || uploadEnd < uploadStart || uploadEnd > jobEnd) {
-                  throw new Error("publication artifact upload did not execute within the selected producer job");
+                if (exact.length === 0) {
+                  // An upload that succeeded but left no archive means it was deleted.
+                  if (jobs.some(job => (job.steps ?? []).some(step => step.name === "Upload preview image artifact" &&
+                      step.conclusion === "success"))) {
+                    throw new Error(`${artifactName} was uploaded but is gone; publish from a fresh source run (or follow the partial-set manual hold if tags exist).`);
+                  }
+                  core.notice(`Source run exported no ${artifactName} archive; nothing to publish.`);
+                  return;
                 }
-                if (Date.now() >= deadline) throw new Error("publication producer proof exceeded its bounded deadline");
                 core.setOutput("source", JSON.stringify(run));
                 core.setOutput("title", run.display_title);
-                core.setOutput("artifact_name", `pr-runtime-images-pr-merge-${title[4]}`);
+                core.setOutput("artifact_name", artifactName);
                 break;
               }
               if (callback || !["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status) ||
                   run.conclusion != null || Date.now() >= deadline) {
                 throw new Error("publication source did not reach a real terminal success within the bounded wait");
               }
-              await new Promise(resolve => setTimeout(resolve, Math.min(2000, deadline - Date.now())));
+              await new Promise(resolve => setTimeout(resolve, 2000));
             }
 
   publish:
@@ -904,9 +187,7 @@ jobs:
       - name: Validate exact PR source and artifact before registry login
         env:
           CURRENT_REPOSITORY: ${{ github.repository }}
-          PUBLICATION_TRIGGER: ${{ github.event_name }}
           SOURCE_RUN_ID: ${{ fromJSON(needs.source.outputs.source).id }}
-          SOURCE_RUN_ATTEMPT: ${{ fromJSON(needs.source.outputs.source).run_attempt }}
           SOURCE_RUN_URL: ${{ fromJSON(needs.source.outputs.source).html_url }}
           SOURCE_RUN_TITLE: ${{ fromJSON(needs.source.outputs.source).display_title }}
           SOURCE_RUN_EVENT: ${{ fromJSON(needs.source.outputs.source).event }}
@@ -959,7 +240,7 @@ jobs:
           SHA_PATTERN = r"[0-9a-f]{40}"
           SOURCE_WORKFLOW_PATH = ".github/workflows/runtime-images.yml"
           TITLE_PATTERN = re.compile(
-              rf"^Build Runtime Images secure-pr-artifact "
+              rf"^Build Runtime Images "
               rf"pr-([1-9][0-9]*) base-({SHA_PATTERN}) head-({SHA_PATTERN}) "
               rf"merge-({SHA_PATTERN}) mode-required$"
           )
@@ -975,13 +256,10 @@ jobs:
               if not isinstance(value, str) or not value.startswith(prefix):
                   return False
               ref = value[len(prefix):]
-              if (
-                  not ref or ref == "@" or ref.startswith("/") or ref.endswith("/") or
-                  ref.endswith(".") or ".." in ref or "@{" in ref or "//" in ref or any(
-                      ord(character) <= 32 or ord(character) == 127 or
-                      character in "~^:?*[\\"
-                      for character in ref
-                  )
+              if not ref or ref == "@" or ref.endswith(".") or ".." in ref or "@{" in ref or "//" in ref or any(
+                  ord(character) <= 32 or ord(character) == 127 or
+                  character in "~^:?*[\\"
+                  for character in ref
               ):
                   return False
               return all(
@@ -1027,10 +305,6 @@ jobs:
           if not source_run_id_text.isdigit() or int(source_run_id_text) <= 0:
               fail("source workflow run id is not a positive integer")
           source_run_id = int(source_run_id_text)
-          source_run_attempt_text = required_environment("SOURCE_RUN_ATTEMPT")
-          if not source_run_attempt_text.isdigit() or int(source_run_attempt_text) <= 0:
-              fail("source workflow attempt is not a positive integer")
-          source_run_attempt = int(source_run_attempt_text)
           source_title = required_environment("SOURCE_RUN_TITLE")
           title_match = TITLE_PATTERN.fullmatch(source_title)
           if title_match is None:
@@ -1044,11 +318,6 @@ jobs:
           source_event = required_environment("SOURCE_RUN_EVENT")
           if source_event not in {"pull_request", "repository_dispatch"}:
               fail("source event is not an allowed PR image source")
-          publication_trigger = required_environment("PUBLICATION_TRIGGER")
-          if publication_trigger not in {"workflow_run", "repository_dispatch"}:
-              fail("publication trigger is not allowed")
-          if publication_trigger == "repository_dispatch" and source_event != "repository_dispatch":
-              fail("typed publication requires a repository_dispatch source run")
           if required_environment("SOURCE_RUN_CONCLUSION") != "success":
               fail("source workflow did not succeed")
           if required_environment("SOURCE_HEAD_REPOSITORY") != repository:
@@ -1062,8 +331,6 @@ jobs:
           source_run = gh_json(f"repos/{repository}/actions/runs/{source_run_id}")
           if source_run.get("id") != source_run_id:
               fail("source workflow run API id does not match the event")
-          if type(source_run.get("run_attempt")) is not int or source_run["run_attempt"] != source_run_attempt:
-              fail("source workflow attempt changed before artifact validation")
           if source_run.get("workflow_id") != int(workflow_id_text):
               fail("source workflow identity changed between event and API")
           if source_run.get("name") not in {"Build Runtime Images", source_title}:
@@ -1379,6 +646,12 @@ jobs:
               missing_services+=("$service")
             fi
           done
+          # Tags are write-once and provenance is tag-level: a set another build of
+          # this merge already completed is final, even with different image IDs.
+          if ((${#missing_services[@]} == 0)); then
+            echo "Every ${IMAGE_TAG} tag is already published; nothing to do."
+            exit 0
+          fi
           for service in "${existing_services[@]}"; do
             verify_existing_target "$service"
           done
@@ -1433,6 +706,8 @@ jobs:
                     # shellcheck disable=SC2016 # Backticks are literal Markdown delimiters.
                     printf -- '- `%s`\n' "${unpublished_services[@]}"
                   fi
+                  echo
+                  echo "Manual hold: re-run this publisher while the source artifact exists, or delete the partial pr-merge tags or push a new PR head. A rebuild cannot match the published image IDs."
                 } >> "$GITHUB_STEP_SUMMARY"
                 exit 1
               fi

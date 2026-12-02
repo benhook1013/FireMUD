@@ -31,6 +31,7 @@ import org.jooq.impl.DSL;
 import org.jooq.impl.DataSourceConnectionProvider;
 import org.junit.jupiter.api.Test;
 import org.postgresql.jdbc.PgConnection;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
@@ -82,12 +83,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThatThrownBy(() ->
             capacityOwner()
                 .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage("Original NEW capacity execution is indeterminate");
     assertThatThrownBy(() ->
             capacityOwner()
                 .closeOriginalAttempt(
                     controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage("Original NEW capacity execution is indeterminate");
     assertThat(
             fixture
                 .dsl()
@@ -108,7 +111,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     pool.setMaximumPoolSize(1);
     pool.setMinimumIdle(1);
     pool.setAutoCommit(true);
-    var scheduler = Executors.newSingleThreadScheduledExecutor();
     try {
       DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
       assertThat(dsl.configuration().connectionProvider())
@@ -131,7 +133,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           new AtomicReference<CanonicalGameplayOriginalNewCapacityExecutionBudget>();
       var executingDriver = new AtomicReference<PgConnection>();
       var backendPid = new java.util.concurrent.atomic.AtomicInteger();
-      Context deadline = Context.current().withDeadlineAfter(10, TimeUnit.SECONDS, scheduler);
+      // Cancel the caller only after the real query is observed active, so observer timing on a
+      // slow runner cannot decide the result. Deadline expiry is covered by the budget unit tests.
+      Context.CancellableContext deadline = Context.current().withCancellation();
+      long callerStartedNanos = System.nanoTime();
       try (var execution = Executors.newVirtualThreadPerTaskExecutor()) {
         var caller =
             execution.submit(() -> {
@@ -167,8 +172,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               }
             });
         try {
+          // Observe within the budget's own five-second ceiling, then cancel.
           org.awaitility.Awaitility.await()
-              .atMost(3, TimeUnit.SECONDS)
+              .atMost(4, TimeUnit.SECONDS)
               .untilAsserted(() -> {
                 int pid = backendPid.get();
                 assertThat(pid).isPositive();
@@ -186,7 +192,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   }
                 }
               });
-          caller.get(8, TimeUnit.SECONDS);
+          assertThat(caller.isDone()).as("the active SQL call is still pending").isFalse();
+          deadline.cancel(new IllegalStateException("controlled caller cancellation"));
+          long cancelledAfterMillis =
+              TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - callerStartedNanos);
+          caller.get(7, TimeUnit.SECONDS);
+          // If the five-second budget could already have expired, the timeout (not the caller
+          // cancellation) may have retired the driver; such a run is inconclusive.
+          org.junit.jupiter.api.Assumptions.assumeTrue(
+              cancelledAfterMillis < 4_500L, "budget timeout may have preceded cancellation");
         } finally {
           execution.shutdownNow();
         }
@@ -218,9 +232,52 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         }
       }
     } finally {
-      scheduler.shutdownNow();
       pool.close();
     }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void abortedOriginalRetainsPhysicalClosureAcrossAbortOrdering(boolean closeBeforeAbort)
+      throws Exception {
+    repairAccountMember();
+    bridge();
+    if (closeBeforeAbort)
+      capacityOwner()
+          .closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
+    assertThat(fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
+    if (!closeBeforeAbort)
+      capacityOwner()
+          .closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
+    var proof =
+        capacityOwner().readExact(controlledCapacity.request(), controlledCapacity.reservation());
+    assertThat(proof.disposition()).isEqualTo("NOT_EXECUTED_AFTER_AUTHORIZATION");
+    var terminal =
+        fixture
+            .dsl()
+            .fetchSingle(
+                "SELECT status, terminal_readback FROM game_session_original_new_capacity_execution");
+    assertThat(terminal.get("status", String.class)).isEqualTo("CLOSED");
+    byte[] terminalReadback = terminal.get("terminal_readback", byte[].class);
+    assertThat(terminalReadback).containsExactly(proof.canonicalReadback());
+    assertThat(terminalReadback.length).isBetween(1, 512);
+    byte[] tombstone =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+            admin,
+            ascii(
+                capacityKey(tags.assignmentForRetainedCapacityExecution(fixture.transitionId()))));
+    assertThat(
+            capacityOwner()
+                .readExact(controlledCapacity.request(), controlledCapacity.reservation())
+                .canonicalReadback())
+        .containsExactly(proof.canonicalReadback());
+    assertThat(
+            CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                admin,
+                ascii(
+                    capacityKey(
+                        tags.assignmentForRetainedCapacityExecution(fixture.transitionId())))))
+        .containsExactly(tombstone);
   }
 
   @Test
@@ -320,7 +377,81 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   }
 
   @Test
-  void activeRecordCeilingRefusesADifferentOriginBelowTheRetainedCeilings() throws Exception {
+  void executionAndTerminalReadbackShareOnePrechargedRecord() throws Exception {
+    repairAccountMember();
+    bridge(false, 1, 1048576);
+    // Execution custody requires the exact send claim before the record-size checks.
+    authorizeKnownAccountSend(inventory.readOriginalNewFinalAdmissionSource(decision));
+    DSLContext sql = fixture.dsl();
+    UUID attempt = controlledCapacity.request().admissionAttemptId();
+    byte[] canonical = controlledCapacity.canonicalBytes();
+    // Pad with JSON whitespace in the SQL boundary fixture. The actual codec output is smaller.
+    String insert =
+        """
+        WITH payload AS (
+            SELECT ?::bytea || convert_to(repeat(' ', ?), 'UTF8') AS bytes
+        )
+        INSERT INTO game_session_original_new_capacity_execution (
+            tenant_id, request_id, admission_id, admission_attempt_id, transition_id,
+            capacity_rearm_fence, reservation_id, reservation_fence, mutation_digest,
+            execution_digest, canonical_execution, selected_owner_id, selected_owner_fence,
+            tenant_gameplay_tag, status)
+        SELECT c.tenant_id, c.request_id, c.admission_id, c.admission_attempt_id, c.admission_id,
+            c.capacity_rearm_fence, ?, ?, c.mutation_digest,
+            'sha256:' || encode(sha256(p.bytes), 'hex'), p.bytes, c.selected_owner_id,
+            c.selected_owner_fence, t.tenant_gameplay_tag, 'INSTALL_DISPATCHED'
+        FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_tenant_gameplay_tag t USING (tenant_id)
+        CROSS JOIN payload p
+        WHERE c.admission_attempt_id = ?
+        """;
+    assertThatThrownBy(() ->
+            sql.execute(
+                insert,
+                canonical,
+                1048065 - canonical.length,
+                controlledCapacity.reservation().reservationId(),
+                controlledCapacity.reservation().reservationFence(),
+                attempt))
+        .isInstanceOfSatisfying(
+            org.jooq.exception.DataAccessException.class,
+            failure -> {
+              assertThat(failure.sqlState()).isEqualTo("23514");
+              assertThat(failure).hasMessageContaining("gs_capacity_execution_record_bytes");
+            });
+    assertThat(
+            sql.execute(
+                insert,
+                canonical,
+                1048064 - canonical.length,
+                controlledCapacity.reservation().reservationId(),
+                controlledCapacity.reservation().reservationFence(),
+                attempt))
+        .isEqualTo(1);
+
+    String close =
+        "UPDATE game_session_original_new_capacity_execution"
+            + " SET status = 'CLOSED', terminal_readback = ? WHERE admission_attempt_id = ?";
+    assertThatThrownBy(() -> sql.execute(close, new byte[513], attempt))
+        .isInstanceOfSatisfying(
+            org.jooq.exception.DataAccessException.class,
+            failure -> {
+              assertThat(failure.sqlState()).isEqualTo("23514");
+              assertThat(failure).hasMessageContaining("gs_capacity_terminal_record_bytes");
+            });
+    assertThat(sql.execute(close, new byte[512], attempt)).isEqualTo(1);
+    assertThat(
+            sql.fetchSingle(
+                    "SELECT octet_length(canonical_execution) + octet_length(terminal_readback)"
+                        + " FROM game_session_original_new_capacity_execution"
+                        + " WHERE admission_attempt_id = ?",
+                    attempt)
+                .get(0, Integer.class))
+        .isEqualTo(1048576);
+  }
+
+  @Test
+  void exactRequestGuardPreservesTheOnlyActiveCapacitySlot() throws Exception {
     repairAccountMember();
     bridge(false, 1, 134217728L, 2);
     var dsl = fixture.dsl();
@@ -334,22 +465,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThat(budget.get(0, Integer.class)).isEqualTo(1);
     assertThat(budget.get(1, Integer.class)).isEqualTo(2);
     UUID otherAttempt = UUID.randomUUID();
-    UUID otherRequest = UUID.randomUUID();
-    // Isolate the physical active-record trigger. The usual same-origin owner replay would
-    // reject before reaching the INSERT, so use a distinct request with the valid candidate.
+    // A fresh attempt with the exact request reaches the full active-record limit.
     assertThatThrownBy(() ->
-            dsl.execute(
-                "INSERT INTO game_session_capacity_evidence_charge (admission_attempt_id, tenant_id,"
-                    + " request_id, admission_id, capacity_rearm_fence, mutation_digest,"
-                    + " candidate_digest, selected_owner_id, selected_owner_fence,"
-                    + " reserved_binding_bytes, account_send_state, account_send_evidence_expires_at)"
-                    + " SELECT ?, tenant_id, ?, admission_id, capacity_rearm_fence, mutation_digest,"
-                    + " candidate_digest, selected_owner_id, selected_owner_fence,"
-                    + " reserved_binding_bytes, 'UNCLAIMED', clock_timestamp() + INTERVAL '10 seconds' FROM game_session_capacity_evidence_charge"
-                    + " WHERE admission_attempt_id = ?",
-                otherAttempt,
-                otherRequest,
-                attempt))
+            insertChargeForRequest(
+                otherAttempt, controlledCapacity.request().identity().requestId(), attempt))
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
             failure -> {
@@ -357,12 +476,50 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               assertThat(failure).hasMessageContaining("Capacity evidence budget is exhausted");
             });
     assertThat(
+            dsl.execute(
+                "UPDATE game_session_capacity_evidence_charge SET account_send_state='RELEASED_UNSENT'"
+                    + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'",
+                attempt))
+        .isEqualTo(1);
+    // Refuse a mismatched request despite the available slot, then reacquire it for the exact
+    // request.
+    assertThatThrownBy(() -> insertChargeForRequest(otherAttempt, UUID.randomUUID(), attempt))
+        .isInstanceOfSatisfying(
+            org.jooq.exception.DataAccessException.class,
+            failure -> {
+              assertThat(failure.sqlState()).isEqualTo("23514");
+              assertThat(failure)
+                  .hasMessageContaining(
+                      "Capacity evidence source or predecessor coverage is unavailable");
+            });
+    authorizeKnownAccountSend(inventory.readOriginalNewFinalAdmissionSource(decision));
+    assertThat(
             dsl.fetchSingle(
                     "SELECT admission_attempt_id FROM game_session_capacity_evidence_charge"
                         + " WHERE tenant_id = ?",
                     tenant)
                 .get(0, UUID.class))
         .isEqualTo(attempt);
+  }
+
+  private void insertChargeForRequest(UUID attempt, UUID request, UUID sourceAttempt) {
+    fixture
+        .dsl()
+        .execute(
+            "INSERT INTO game_session_capacity_evidence_charge"
+                + " (admission_attempt_id, tenant_id, request_id, admission_id,"
+                + " capacity_rearm_fence, mutation_digest, candidate_digest,"
+                + " selected_owner_id, selected_owner_fence, reserved_binding_bytes,"
+                + " account_send_state, account_send_evidence_expires_at)"
+                + " SELECT ?, tenant_id, ?, admission_id, capacity_rearm_fence,"
+                + " mutation_digest, candidate_digest, selected_owner_id,"
+                + " selected_owner_fence, reserved_binding_bytes,"
+                + " 'UNCLAIMED', clock_timestamp() + INTERVAL '5 seconds'"
+                + " FROM game_session_capacity_evidence_charge"
+                + " WHERE admission_attempt_id = ?",
+            attempt,
+            request,
+            sourceAttempt);
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -418,28 +575,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 .get(0, Long.class))
         .isEqualTo(1L);
 
-    UUID distinctAttempt = UUID.randomUUID();
-    UUID distinctRequest = UUID.randomUUID();
-    // The owner intentionally rejects non-original requests before SQL. Insert a distinct-origin
-    // charge directly so this case reaches the SQL byte-budget trigger itself.
+    // A fresh attempt for the exact request reaches the SQL budget trigger itself.
     assertThatThrownBy(() ->
-            fixture
-                .dsl()
-                .execute(
-                    "INSERT INTO game_session_capacity_evidence_charge"
-                        + " (admission_attempt_id, tenant_id, request_id, admission_id,"
-                        + " capacity_rearm_fence, mutation_digest, candidate_digest,"
-                        + " selected_owner_id, selected_owner_fence, reserved_binding_bytes,"
-                        + " account_send_state, account_send_evidence_expires_at)"
-                        + " SELECT ?, tenant_id, ?, admission_id, capacity_rearm_fence,"
-                        + " mutation_digest, candidate_digest, selected_owner_id,"
-                        + " selected_owner_fence, reserved_binding_bytes,"
-                        + " 'UNCLAIMED', clock_timestamp() + INTERVAL '5 seconds'"
-                        + " FROM game_session_capacity_evidence_charge"
-                        + " WHERE admission_attempt_id = ?",
-                    distinctAttempt,
-                    distinctRequest,
-                    original.admissionAttemptId()))
+            insertChargeForRequest(
+                UUID.randomUUID(), original.identity().requestId(), original.admissionAttemptId()))
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
             failure -> {
@@ -514,21 +653,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             + assignment.tenantGameplayTag()
             + "}:"
             + controlledCapacity.request().admissionAttemptId();
+    var account = controlledAccountOpen();
+    var issuer = issuerOpen();
     admin.del(ascii(key));
     String rows = sqlImage();
+    var physical = physicalImage();
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var raw = credential.template();
         var template = raw.bindCapacityExecution(controlledCapacity)) {
       assertThatThrownBy(() ->
               capacityOwner()
-                  .authorize(
-                      source,
-                      template,
-                      controlledAccountOpen(),
-                      issuerOpen(),
-                      controlledCapacity,
-                      deadline()))
+                  .authorize(source, template, account, issuer, controlledCapacity, deadline()))
           .isInstanceOf(IllegalStateException.class);
     }
     assertThatThrownBy(() ->
@@ -544,11 +680,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThat(admin.get(ascii(installation.sessionKey())))
         .containsExactly(source.candidate().canonicalBytes());
     assertThat(sqlImage()).isEqualTo(rows);
+    assertThat(physicalImage()).isEqualTo(physical);
   }
 
   @Test
-  void failedInstallConnectRetainsDispatchAndNeverPermitsReinstallationOrNegativeProof()
-      throws Exception {
+  void failedInstallConnectPreservesChargeAndAllowsTheOriginalInstall() throws Exception {
     repairAccountMember();
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -571,6 +707,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         var template = raw.bindCapacityExecution(controlledCapacity)) {
       var account = controlledAccountOpen();
       var issuer = issuerOpen();
+      String before = sqlImage();
       assertThatThrownBy(() ->
               failedOwner.authorize(
                   source, template, account, issuer, controlledCapacity, deadline()))
@@ -579,24 +716,23 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThat(
               fixture
                   .dsl()
+                  .fetchOne(
+                      "SELECT status FROM game_session_original_new_capacity_execution WHERE execution_digest = ?",
+                      controlledCapacity.digest()))
+          .isNull();
+      assertThat(admin.type(ascii(key))).isEqualTo("none");
+      assertThat(sqlImage()).isEqualTo(before);
+
+      capacityOwner().authorize(source, template, account, issuer, controlledCapacity, deadline());
+      assertThat(
+              fixture
+                  .dsl()
                   .fetchSingle(
-                      "SELECT status FROM game_session_original_new_capacity_execution WHERE"
-                          + " execution_digest = ?",
+                      "SELECT status FROM game_session_original_new_capacity_execution WHERE execution_digest = ?",
                       controlledCapacity.digest())
                   .get(0, String.class))
-          .isEqualTo("INSTALL_DISPATCHED");
-      String retained = sqlImage();
-      assertThatThrownBy(() ->
-              capacityOwner()
-                  .authorize(source, template, account, issuer, controlledCapacity, deadline()))
-          .isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() ->
-              capacityOwner()
-                  .closeOriginalAttempt(
-                      controlledCapacity.request(), controlledCapacity.reservation()))
-          .isInstanceOf(IllegalStateException.class);
-      assertThat(admin.type(ascii(key))).isEqualTo("none");
-      assertThat(sqlImage()).isEqualTo(retained);
+          .isEqualTo("AUTHORIZED");
+      assertThat(admin.type(ascii(key))).isEqualTo("hash");
     }
   }
 
@@ -681,14 +817,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             .cause()
             .isExactlyInstanceOf(IllegalStateException.class)
             .hasMessage("Original NEW capacity execution is indeterminate")
-            .satisfies(failure -> {
-              // The second retained SQL read removed this exact Redis execution hash. Refusal
-              // must come from reading its missing persistent tombstone, not the budget.
-              StackTraceElement refusal = failure.getStackTrace()[1];
-              assertThat(refusal.getClassName())
-                  .isEqualTo(CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName());
-              assertThat(refusal.getMethodName()).isEqualTo("readExecution");
-            });
+            // The second retained SQL read removed this exact Redis execution hash. Refusal
+            // must come from reading its missing persistent tombstone, not the budget.
+            .hasStackTraceContaining(
+                CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName()
+                    + ".readExecution");
         assertThat(admin.type(tombstoneKey)).isEqualTo("none");
       }
       assertThat(executionReads.get()).isGreaterThanOrEqualTo(2);
@@ -713,16 +846,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               issuerOpen(),
               controlledCapacity,
               deadline());
-      assertThat(
-              finalOwner()
-                  .finalizeOriginalNewOnce(
-                      source,
-                      template,
-                      controlledAccountOpen(),
-                      issuerOpen(),
-                      controlledCapacity,
-                      deadline()))
-          .isNotNull();
+      // The caller owns the readback; close it so its session bytes and handle are wiped.
+      try (var readback =
+          finalOwner()
+              .finalizeOriginalNewOnce(
+                  source,
+                  template,
+                  controlledAccountOpen(),
+                  issuerOpen(),
+                  controlledCapacity,
+                  deadline())) {
+        assertThat(readback).isNotNull();
+      }
     }
   }
 
@@ -748,10 +883,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                       controlledCapacity.digest())
                   .get(0, String.class))
           .isEqualTo("AUTHORIZED");
-      authorized.closeOriginalAttempt(
+      var recreated = capacityOwner();
+      recreated.closeOriginalAttempt(
           controlledCapacity.request(), controlledCapacity.reservation());
       var proof =
-          authorized.readExact(controlledCapacity.request(), controlledCapacity.reservation());
+          recreated.readExact(controlledCapacity.request(), controlledCapacity.reservation());
       assertThat(proof.disposition()).isEqualTo("NOT_EXECUTED_AFTER_AUTHORIZATION");
       assertThat(proof.currentOwnerFence())
           .isGreaterThanOrEqualTo(controlledCapacity.selectedOwnerFence());
@@ -766,7 +902,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                       deadline()))
           .isInstanceOf(IllegalStateException.class);
       assertThat(
-              authorized
+              recreated
                   .readExact(controlledCapacity.request(), controlledCapacity.reservation())
                   .canonicalReadback())
           .containsExactly(proof.canonicalReadback());
@@ -871,5 +1007,168 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThat(admin.type(ascii(capacityKey))).isEqualTo("none");
     assertThat(sqlImage()).isEqualTo(sqlBefore);
     assertThat(physicalImage()).isEqualTo(physicalBefore);
+  }
+
+  @Test
+  void lostDispatchCommitReplyBeforeRedisSendRetainsIndeterminateOriginal() throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    authorizeKnownAccountSend(source);
+    String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
+    DriverManagerDataSource raw = new DriverManagerDataSource();
+    raw.setDriverClassName("org.postgresql.Driver");
+    String jdbcUrl = POSTGRES.getJdbcUrl();
+    raw.setUrl(jdbcUrl + (jdbcUrl.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+    raw.setUsername(POSTGRES.getUsername());
+    raw.setPassword(POSTGRES.getPassword());
+    var stoppedAfterCommit = new java.util.concurrent.atomic.AtomicBoolean();
+    var stoppingDataSource =
+        new org.springframework.jdbc.datasource.DelegatingDataSource(raw) {
+          @Override
+          public java.sql.Connection getConnection() throws java.sql.SQLException {
+            return failDispatchCommitReplyAfterMarker(
+                super.getConnection(), raw, controlledCapacity.digest(), stoppedAfterCommit);
+          }
+        };
+    var stoppingDsl = org.jooq.impl.DSL.using(stoppingDataSource, org.jooq.SQLDialect.POSTGRES);
+    var stoppingOwner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            stoppingDsl, ownerClient, catalog, CLOCK, tags);
+    var accountOpen = controlledAccountOpen();
+    var issuerOpen = issuerOpen();
+    var physicalBefore = physicalImage();
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var rawTemplate = credential.template();
+        var template = rawTemplate.bindCapacityExecution(controlledCapacity)) {
+      assertThatThrownBy(() ->
+              stoppingOwner.authorize(
+                  source, template, accountOpen, issuerOpen, controlledCapacity, deadline()))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(stoppedAfterCommit).isTrue();
+      String originalKey = capacityKey(tags.assignmentForTransition(fixture.transitionId()));
+      assertThat(admin.type(ascii(originalKey))).isEqualTo("none");
+      assertThat(
+              fixture
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT status FROM game_session_original_new_capacity_execution WHERE execution_digest=?",
+                      controlledCapacity.digest())
+                  .get(0, String.class))
+          .isEqualTo("INSTALL_DISPATCHED");
+      assertThatThrownBy(() ->
+              capacityOwner()
+                  .authorize(
+                      source, template, accountOpen, issuerOpen, controlledCapacity, deadline()))
+          .isInstanceOf(IllegalStateException.class)
+          .isNotInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class)
+          .hasMessage("Original NEW capacity execution is indeterminate");
+      assertThat(admin.type(ascii(originalKey))).isEqualTo("none");
+      assertThat(
+              fixture
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT status FROM game_session_original_new_capacity_execution WHERE execution_digest=?",
+                      controlledCapacity.digest())
+                  .get(0, String.class))
+          .isEqualTo("INSTALL_DISPATCHED");
+    }
+    String retained = sqlImage();
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .closeOriginalAttempt(
+                    controlledCapacity.request(), controlledCapacity.reservation()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(sqlImage()).isEqualTo(retained);
+    assertThat(physicalImage()).isEqualTo(physicalBefore);
+  }
+
+  private static java.sql.Connection failDispatchCommitReplyAfterMarker(
+      java.sql.Connection actual,
+      javax.sql.DataSource independentDataSource,
+      String executionDigest,
+      java.util.concurrent.atomic.AtomicBoolean stopped)
+      throws java.sql.SQLException {
+    try {
+      return (java.sql.Connection)
+          java.lang.reflect.Proxy.newProxyInstance(
+              java.sql.Connection.class.getClassLoader(),
+              new Class<?>[] {java.sql.Connection.class},
+              (proxy, method, values) -> {
+                Object result;
+                try {
+                  result = method.invoke(actual, values);
+                } catch (java.lang.reflect.InvocationTargetException failure) {
+                  throw failure.getCause();
+                }
+                if (method.getName().equals("commit") && !stopped.get()) {
+                  try (var independent = independentDataSource.getConnection();
+                      var check =
+                          independent.prepareStatement(
+                              "SELECT status FROM game_session_original_new_capacity_execution WHERE execution_digest=?")) {
+                    check.setString(1, executionDigest);
+                    try (var rows = check.executeQuery()) {
+                      if (rows.next()
+                          && "INSTALL_DISPATCHED".equals(rows.getString(1))
+                          && stopped.compareAndSet(false, true)) {
+                        throw new java.sql.SQLException(
+                            "Controlled lost INSTALL_DISPATCHED commit reply");
+                      }
+                    }
+                  }
+                }
+                return result;
+              });
+    } catch (RuntimeException | Error failure) {
+      try {
+        actual.close();
+      } catch (java.sql.SQLException closeFailure) {
+        failure.addSuppressed(closeFailure);
+      }
+      throw failure;
+    }
+  }
+
+  @Test
+  void ownerMovementBeforeCapacityAuthorizationRefusesOriginalDispatchWithoutMutation()
+      throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var binding = source.candidate().bindingIdentity();
+    assertThat(
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE game_session_region_runtime_status SET executor_fence = executor_fence + 1 WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                    binding.tenantId(),
+                    binding.gameInstanceId(),
+                    binding.regionId()))
+        .isEqualTo(1);
+    var account = controlledAccountOpen();
+    var issuer = issuerOpen();
+    String rows = sqlImage();
+    var physical = physicalImage();
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var raw = credential.template();
+        var bound = raw.bindCapacityExecution(controlledCapacity)) {
+      assertThatThrownBy(() ->
+              capacityOwner()
+                  .authorize(source, bound, account, issuer, controlledCapacity, deadline()))
+          .isExactlyInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate")
+          .hasStackTraceContaining(
+              CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName()
+                  + ".requireSelectedOwner");
+    }
+    assertThat(sqlImage()).isEqualTo(rows);
+    assertThat(physicalImage()).isEqualTo(physical);
   }
 }

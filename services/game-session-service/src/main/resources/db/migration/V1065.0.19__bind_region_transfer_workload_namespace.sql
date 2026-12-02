@@ -136,40 +136,36 @@ BEGIN
               AND NEW.verification_complete)) THEN
         RAISE EXCEPTION 'Unresolved original lacks complete current transfer custody' USING ERRCODE='23514';
     END IF;
+    -- A charge without an execution is settled only under its selected owner, so keep that
+    -- owner current until Account's exact denial is retained.
+    IF NEW.state='COMPLETED'
+        AND gs_region_has_unsettled_capacity_charge(NEW.tenant_id,NEW.game_instance_id,NEW.region_id) THEN
+        RAISE EXCEPTION 'Unsettled capacity charge blocks region transfer completion' USING ERRCODE='23514';
+    END IF;
     RETURN NEW;
 END;
 $$;
 
 -- Runtime-family catalog registration
-DO $migration$
-DECLARE definition TEXT; original TEXT; replacement TEXT;
-BEGIN
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installed()')::regprocedure) INTO STRICT definition;
-    original := $needle$WHERE version='1065.0.18'
-    ) AND ($needle$;
-    replacement := $replacement$WHERE version='1065.0.18'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1065.0.19__bind_region_transfer_workload_namespace.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1065.0.19'
-    ) AND ($replacement$;
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog installation clause'; END IF;
-    EXECUTE replace(definition,original,replacement);
-
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_bytes(bigint)')::regprocedure) INTO STRICT definition;
-    original := $needle$AND version IS DISTINCT FROM '1065.0.18'$needle$;
-    replacement := original||E'\n            AND version IS DISTINCT FROM ''1065.0.19''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor history exclusion'; END IF;
-    definition := replace(definition,original,replacement);
-    original := $needle$SELECT 'MIGRATION','catalog-installation:1065.0.18','V1065.0.18__require_exact_region_transfer_receipt_custody.sql'$needle$;
-    replacement := original||E'\n        UNION ALL\n        SELECT ''MIGRATION'',''catalog-installation:1065.0.19'',''V1065.0.19__bind_region_transfer_workload_namespace.sql''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog marker'; END IF;
-    EXECUTE replace(definition,original,replacement);
-END;
-$migration$;
+CREATE OR REPLACE FUNCTION gs_runtime_family_catalog_installers()
+RETURNS TABLE (version TEXT, script TEXT)
+LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
+    VALUES
+        ('1057','V1057__game_session_owner_runtime_family_catalog.sql'),
+        ('1058','V1058__game_session_catalog_view_options.sql'),
+        ('1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'),
+        ('1060','V1060__private_catalog_lifecycle_revisions.sql'),
+        ('1061','V1061__private_fresh_runtime_identity_allocation.sql'),
+        ('1062','V1062__private_preparation_source_protection.sql'),
+        ('1063','V1063__original_new_tenant_capacity_execution.sql'),
+        ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
+        ('1065.0.13','V1065.0.13__repair_frozen_required_member_projection.sql'),
+        ('1065.0.14','V1065.0.14__seal_transfer_dispatch_preparation.sql'),
+        ('1065.0.15','V1065.0.15__require_exact_region_transfer_successor.sql'),
+        ('1065.0.17','V1065.0.17__retain_capacity_send_boundary.sql'),
+        ('1065.0.18','V1065.0.18__require_exact_region_transfer_receipt_custody.sql'),
+        ('1065.0.19','V1065.0.19__bind_region_transfer_workload_namespace.sql');
+$$;
 
 INSERT INTO game_session_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
 SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (

@@ -349,16 +349,14 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
         .isEqualTo(MigrationVersion.fromVersion("1041"));
 
     List<Map<String, Object>> upgradedHistory = flywayHistory(setupDsl);
-    assertThat(upgradedHistory).hasSize(parentHistory.size() + 11);
+    assertThat(upgradedHistory).hasSize(parentHistory.size() + 6);
     assertThat(upgradedHistory.subList(0, parentHistory.size()))
         .containsExactlyElementsOf(parentHistory);
     List<Map<String, Object>> addedHistory =
         upgradedHistory.subList(parentHistory.size(), upgradedHistory.size());
     assertThat(addedHistory)
         .extracting(row -> row.get("version"))
-        .containsExactly(
-            "1037", "1038", "1039", "1040", "1040.1", "1040.2", "1040.3", "1040.4", "1040.5",
-            "1040.6", "1041");
+        .containsExactly("1037", "1038", "1039", "1040", "1040.1", "1041");
     assertThat(addedHistory)
         .extracting(row -> row.get("script"))
         .containsExactly(
@@ -367,11 +365,6 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
             "V1039__hosting_unclaimed_wallet_settlement.sql",
             "V1040__account_tenant_capacity_owner.sql",
             "V1040.1__account_capacity_origin_decisions.sql",
-            "V1040.2__bound_capacity_origin_refusals.sql",
-            "V1040.3__validate_only_inserted_refusal_budgets.sql",
-            "V1040.4__unique_capacity_origin_attempt.sql",
-            "V1040.5__arbitrate_origin_identity_before_refusal_budget.sql",
-            "V1040.6__index_retained_capacity_refusal_slots.sql",
             "V1041__hosting_first_invoice_completion.sql");
     assertThat(addedHistory)
         .allSatisfy(row -> {

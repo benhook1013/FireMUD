@@ -296,7 +296,7 @@ class CapacityAdmissionDigestTest {
   }
 
   @Test
-  void originalExecutionPreservesAndEscapesOpaqueRuntimeOwnerIdentity() throws Exception {
+  void originalExecutionAcceptsOnlyTheSharedAsciiOwnerGrammar() throws Exception {
     Request request = CapacityAdmissionTestFixture.playerRequest();
     var reservation =
         new TenantCapacityAdmission.Result(
@@ -310,8 +310,7 @@ class CapacityAdmissionDigestTest {
             TenantCapacityAdmission.State.RESERVED,
             request.evidence().snapshotIdentity(),
             request.evidence().evaluationIdentity());
-    for (String owner :
-        List.of("owner-1", "game-session/worker α", "worker\"\\α", "😀".repeat(120))) {
+    for (String owner : List.of("owner-1", "game-session.worker:a_1", "a".repeat(120))) {
       var execution =
           new OriginalNewCapacityExecution(
               request,
@@ -330,11 +329,19 @@ class CapacityAdmissionDigestTest {
           assertThat(execution.canonicalBytes()).containsExactly(expected.readAllBytes());
         }
         assertThat(execution.digest())
-            .isEqualTo("sha256:9637a55ec42dd112eea2fab0d937e0fffe9df4ead7ab31a0905e1a57646e8f7a");
+            .isEqualTo("sha256:33fe9353b3ccf85f8daa07d8630cbed558bb08e4e1f8bad875b5c33f14ac94b2");
       }
     }
     for (String owner :
-        List.of("", " ", " owner", "owner\t", "😀".repeat(121), "bad\u0000id", "bad\uD800id")) {
+        List.of(
+            "",
+            " ",
+            " owner",
+            "owner\t",
+            "worker east",
+            "game-session/worker α",
+            "a".repeat(121),
+            "bad\u0000id")) {
       assertThatThrownBy(() ->
               new OriginalNewCapacityExecution(
                   request,
