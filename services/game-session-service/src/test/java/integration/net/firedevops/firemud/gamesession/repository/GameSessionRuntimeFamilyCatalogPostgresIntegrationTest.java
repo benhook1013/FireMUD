@@ -1760,6 +1760,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .contains("RELEASED_UNSENT")
           .contains("account_unsent_released_at IS NOT NULL");
       assertThat(f.indexes().get("gs_capacity_evidence_charge_active"))
+          .contains("account_denial_id IS NULL")
           .contains("account_send_state IS DISTINCT FROM 'RELEASED_UNSENT'");
       assertThat(f.routines().get("settle_gs_capacity_evidence_charge()"))
           .contains(

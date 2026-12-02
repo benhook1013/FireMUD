@@ -448,14 +448,19 @@ final class CanonicalGameplayRegionLeaseOwner {
       if (!matchesInitialization || (!installedPreparation && !recoverableOriginalPreparation)) {
         throw unavailable();
       }
-      if (existingRegionInstallation == null
-          && sameInitializationAttempt
-          && expectedRegionEpoch == 1L
-          && (transferOwner == null
-              || preparation.phase()
-                  == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                      .REDIS_INITIALIZED)) {
-        grant = handoffRedisOwner.readRetainedInitialGrant(preparation, prior, runtimeIdentity);
+      boolean mayRecoverInitialGrant =
+          existingRegionInstallation == null
+              && sameInitializationAttempt
+              && expectedRegionEpoch == 1L;
+      Optional<CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant> retainedInitialGrant =
+          mayRecoverInitialGrant
+              ? handoffRedisOwner.readRetainedInitialGrant(preparation, prior, runtimeIdentity)
+              : Optional.empty();
+      if (mayRecoverInitialGrant && !installedPreparation && retainedInitialGrant.isEmpty()) {
+        throw unavailable();
+      }
+      if (retainedInitialGrant.isPresent()) {
+        grant = retainedInitialGrant.orElseThrow();
         handoffRedisOwner.requireCurrent(grant);
         handoffRedisOwner.verifyInitializedTimeline(grant, preparation);
         if (!prior.equals(

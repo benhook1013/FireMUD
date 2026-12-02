@@ -627,50 +627,53 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   /** Both acquisition and statements run only inside the capped resource worker. */
   DSLContext sql(DSLContext source) {
     check();
-    return contexts.computeIfAbsent(
-        source,
-        original -> {
-          ConnectionProvider provider = original.configuration().connectionProvider();
-          ConnectionProvider scoped =
-              new ConnectionProvider() {
-                @Override
-                public Connection acquire() throws DataAccessException {
-                  check();
-                  Connection acquired = provider.acquire();
-                  if (acquired == null) throw unavailable();
-                  OwnedConnection owned = new OwnedConnection(provider, acquired);
-                  try {
-                    // No query can run on a connection that arrives after cancellation/deadline.
-                    synchronized (resources) {
-                      connections.put(owned.proxy, owned);
-                      outstandingConnections.incrementAndGet();
-                    }
-                    check();
-                    return owned.proxy;
-                  } catch (RuntimeException expired) {
-                    // The deadline can expire before the caller starts cancellation.
-                    owned.retire();
-                    owned.release();
-                    throw expired;
-                  }
-                }
+    return contexts.computeIfAbsent(source, original -> scopedSql(original, null));
+  }
 
-                @Override
-                public void release(Connection connection) throws DataAccessException {
-                  OwnedConnection owned;
-                  synchronized (resources) {
-                    owned = connections.get(connection);
-                  }
-                  if (owned == null) throw unavailable();
-                  owned.release();
-                }
-              };
-          return DSL.using(
-              original
-                  .configuration()
-                  .derive(scoped)
-                  .derive(new DefaultTransactionProvider(scoped)));
-        });
+  /** Uses the same operation budget for one transaction with an additional commit guard. */
+  DSLContext sqlWithCommitGuard(DSLContext source, Runnable beforeCommit) {
+    check();
+    return scopedSql(source, Objects.requireNonNull(beforeCommit));
+  }
+
+  private DSLContext scopedSql(DSLContext original, Runnable beforeCommit) {
+    ConnectionProvider provider = original.configuration().connectionProvider();
+    ConnectionProvider scoped =
+        new ConnectionProvider() {
+          @Override
+          public Connection acquire() throws DataAccessException {
+            check();
+            Connection acquired = provider.acquire();
+            if (acquired == null) throw unavailable();
+            OwnedConnection owned = new OwnedConnection(provider, acquired, beforeCommit);
+            try {
+              // No query can run on a connection that arrives after cancellation/deadline.
+              synchronized (resources) {
+                connections.put(owned.proxy, owned);
+                outstandingConnections.incrementAndGet();
+              }
+              check();
+              return owned.proxy;
+            } catch (RuntimeException expired) {
+              // The deadline can expire before the caller starts cancellation.
+              owned.retire();
+              owned.release();
+              throw expired;
+            }
+          }
+
+          @Override
+          public void release(Connection connection) throws DataAccessException {
+            OwnedConnection owned;
+            synchronized (resources) {
+              owned = connections.get(connection);
+            }
+            if (owned == null) throw unavailable();
+            owned.release();
+          }
+        };
+    return DSL.using(
+        original.configuration().derive(scoped).derive(new DefaultTransactionProvider(scoped)));
   }
 
   void cancel() {
@@ -858,15 +861,19 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     private final Connection raw;
     private final Connection proxy;
     private final ConnectionRetirer retirer;
+    private final Runnable beforeCommit;
     private boolean returned;
     private boolean releaseAttempted;
     private boolean retired;
     private boolean retirementFailed;
     private boolean rollbackFailed;
+    // Until the owner acknowledges a full transaction end, an auto-commit reset can commit work.
+    private boolean transactionMayHaveWork = true;
 
-    OwnedConnection(ConnectionProvider provider, Connection raw) {
+    OwnedConnection(ConnectionProvider provider, Connection raw, Runnable beforeCommit) {
       this.provider = provider;
       this.raw = raw;
+      this.beforeCommit = beforeCommit;
       retirer = captureConnectionRetirer(provider, raw);
       proxy =
           (Connection)
@@ -882,6 +889,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                         && ((Class<?>) args[0]).isInstance(OwnedConnection.this.proxy))
                       return OwnedConnection.this.proxy;
                     if (method.getName().equals("rollback")) return rollback(method, args);
+                    boolean commit = method.getName().equals("commit");
                     boolean isClosed = method.getName().equals("isClosed");
                     boolean resetAutoCommit =
                         method.getName().equals("setAutoCommit") && Boolean.TRUE.equals(args[0]);
@@ -897,7 +905,11 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                           if (isClosed) return true;
                           throw new SQLException("Connection is no longer owned");
                         }
-                        return invoke(raw, method, args);
+                        // After an acknowledged commit or full rollback, this is just cleanup.
+                        if (isClosed
+                            || beforeCommit == null
+                            || !transactionMayHaveWork
+                            || raw.getAutoCommit()) return invoke(raw, method, args);
                       }
                     }
                     // Admit the driver call under the same monitor cancellation uses, so a
@@ -908,8 +920,11 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                       if (releaseAttempted || retired || retirementFailed) {
                         throw new java.sql.SQLException("Connection is no longer owned");
                       }
+                      if (beforeCommit != null && (commit || resetAutoCommit)) beforeCommit.run();
                     }
+                    // This qualifies entry only. An admitted COMMIT can still lose its reply.
                     Object value = invoke(raw, method, args);
+                    if (commit || resetAutoCommit) transactionMayHaveWork = false;
                     if (value instanceof Statement statement) {
                       try {
                         check();
@@ -933,7 +948,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       // The resource worker still owns pool return. Cancellation can abort this exact connection
       // while the driver is waiting for rollback to finish.
       try {
-        return invoke(raw, method, args);
+        Object result = invoke(raw, method, args);
+        if (args == null || args.length == 0) transactionMayHaveWork = false;
+        return result;
       } catch (Throwable failure) {
         synchronized (resources) {
           rollbackFailed = true;
@@ -969,6 +986,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
               synchronized (resources) {
                 check();
                 if (returned) throw unavailable();
+                if (beforeCommit != null) transactionMayHaveWork = true;
                 active = rawStatement;
                 activeConnection = this;
                 rawStatement.setQueryTimeout(

@@ -1696,12 +1696,13 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     } catch (IllegalStateException expected) {
       refusalMessage = expected.getMessage();
     }
+    boolean replacementGrantInstalled = redis.admin().get(leaseKey) != null;
+    boolean takeoverRefused = refusalMessage != null && !replacementGrantInstalled;
     var after =
         new CanonicalGameplayRegionRuntimeStatusRepository(dsl)
             .find(originalInstallation.source)
             .orElseThrow();
-    if (refusalMessage == null
-        || redis.admin().get(leaseKey) != null
+    if (!takeoverRefused
         || !beforeFenceSequence.equals(regionFenceSequence(dsl))
         || !beforeRegion.equals(
             snapshotRegionOwnerSqlState(
@@ -1714,8 +1715,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     return new CompatibilityTakeoverProof(
         acknowledged,
         after.executorFence(),
-        false,
-        true,
+        replacementGrantInstalled,
+        takeoverRefused,
         refusalMessage,
         acknowledgedRowBeforeGrant.equals(regionBridgeRowImage(dsl, acknowledged.transitionId())),
         beforeInventory.equals(inventory.readSnapshot()),

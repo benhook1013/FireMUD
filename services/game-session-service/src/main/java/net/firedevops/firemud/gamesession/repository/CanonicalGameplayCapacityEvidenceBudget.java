@@ -17,6 +17,44 @@ import org.jooq.exception.DataAccessException;
 final class CanonicalGameplayCapacityEvidenceBudget {
   private CanonicalGameplayCapacityEvidenceBudget() {}
 
+  /**
+   * Retires only exact-admission charges whose Account send permission is still provably unclaimed
+   * and whose PostgreSQL send window has closed. The caller holds the current region owner and
+   * transition locks; this method then takes the tenant budget lock before changing charge rows.
+   */
+  static void releaseExpiredUnclaimedForAbort(DSLContext tx, UUID tenantId, UUID admissionId) {
+    Record candidate =
+        tx.fetchOne(
+            "SELECT 1 FROM game_session_capacity_evidence_charge"
+                + " WHERE tenant_id = ? AND admission_id = ?"
+                + " AND account_send_state = 'UNCLAIMED' AND account_denial_id IS NULL"
+                + " AND account_send_evidence_expires_at <= statement_timestamp() LIMIT 1",
+            tenantId,
+            admissionId);
+    if (candidate == null) return;
+
+    Record mapping =
+        tx.fetchOne(
+            "SELECT tenant_gameplay_tag FROM game_session_canonical_tenant_gameplay_tag"
+                + " WHERE tenant_id = ?",
+            tenantId);
+    if (mapping == null) throw unavailable();
+    String tag = mapping.get("tenant_gameplay_tag", String.class);
+    if (tag == null || tag.isBlank()) throw unavailable();
+    lockBudget(tx, tenantId, tag);
+
+    // The database trigger records the immutable release time and independently refuses any
+    // attempt with execution custody. Recheck state and expiry after acquiring the budget lock.
+    tx.execute(
+        "UPDATE game_session_capacity_evidence_charge"
+            + " SET account_send_state = 'RELEASED_UNSENT'"
+            + " WHERE tenant_id = ? AND admission_id = ?"
+            + " AND account_send_state = 'UNCLAIMED' AND account_denial_id IS NULL"
+            + " AND account_send_evidence_expires_at <= statement_timestamp()",
+        tenantId,
+        admissionId);
+  }
+
   static RetainedCharge precharge(
       DSLContext tx,
       Request request,
@@ -218,11 +256,15 @@ final class CanonicalGameplayCapacityEvidenceBudget {
   }
 
   private static void lockBudget(DSLContext tx, Request request, String tag) {
+    lockBudget(tx, request.identity().tenantId(), tag);
+  }
+
+  private static void lockBudget(DSLContext tx, UUID tenantId, String tag) {
     if (tx.fetchOne(
             "SELECT 1 FROM game_session_capacity_evidence_budget b"
                 + " JOIN game_session_canonical_tenant_gameplay_tag t USING (tenant_id)"
                 + " WHERE b.tenant_id=? AND t.tenant_gameplay_tag=? FOR UPDATE OF b",
-            request.identity().tenantId(),
+            tenantId,
             tag)
         == null) throw unavailable();
   }

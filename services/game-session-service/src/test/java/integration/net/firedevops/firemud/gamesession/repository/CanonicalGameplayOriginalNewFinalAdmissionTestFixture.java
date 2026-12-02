@@ -299,9 +299,18 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
         new java.util.concurrent.CountDownLatch(1);
     volatile WorldRead withholdWorldRead = WorldRead.NONE;
 
-    /** Remaining server-side deadline the withheld World read received, in milliseconds. */
-    final java.util.concurrent.atomic.AtomicLong withheldReadDeadlineMillis =
-        new java.util.concurrent.atomic.AtomicLong(-1);
+    record WithheldReadDeadline(long observedAtNanos, long remainingNanos) {}
+
+    volatile WithheldReadDeadline withheldReadDeadline;
+
+    private void observeWithheldReadDeadline() {
+      var received = io.grpc.Context.current().getDeadline();
+      long observedAt = System.nanoTime();
+      long remaining =
+          received == null ? -1 : received.timeRemaining(java.util.concurrent.TimeUnit.NANOSECONDS);
+      withheldReadDeadline = new WithheldReadDeadline(observedAt, remaining);
+      withheldReadEntered.countDown();
+    }
 
     final CanonicalInitialPlayerLocationRequest request;
     private final Map<String, Placement> placements = new ConcurrentHashMap<>();
@@ -506,12 +515,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 return;
               }
               if (withholdWorldRead == WorldRead.PLACEMENT) {
-                var received = io.grpc.Context.current().getDeadline();
-                withheldReadDeadlineMillis.set(
-                    received == null
-                        ? Long.MAX_VALUE
-                        : received.timeRemaining(java.util.concurrent.TimeUnit.MILLISECONDS));
-                withheldReadEntered.countDown();
+                observeWithheldReadDeadline();
                 return;
               }
               response.onNext(placement.observation());
@@ -552,12 +556,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 return;
               }
               if (withholdWorldRead == WorldRead.LIFECYCLE) {
-                var received = io.grpc.Context.current().getDeadline();
-                withheldReadDeadlineMillis.set(
-                    received == null
-                        ? Long.MAX_VALUE
-                        : received.timeRemaining(java.util.concurrent.TimeUnit.MILLISECONDS));
-                withheldReadEntered.countDown();
+                observeWithheldReadDeadline();
                 return;
               }
               response.onNext(

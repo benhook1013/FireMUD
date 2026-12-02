@@ -2277,6 +2277,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
           != CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL) {
         throw conflict("Only the exact PROVISIONAL first-NEW transition may abort");
       }
+      CanonicalGameplayCapacityEvidenceBudget.releaseExpiredUnclaimedForAbort(
+          transaction, current.candidate().identity().tenantId(), transitionId);
       // Only the PROVISIONAL source can settle an exact Account denial, so a charge with neither
       // a denial nor an execution keeps the transition PROVISIONAL until it settles. A charge
       // released unsent was never sent; once aborted, the transition can never send it.
