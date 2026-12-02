@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.region-transfer-receipt.v1",
   "resourcePath": "redis/lua/game-session-region-transfer-receipt.lua",
-  "sha256": "47213dffb45fed606495b1f5f076b06c3ca2f783ceef731b1898aa68b0b9866e",
+  "sha256": "c86d20e0915ee6a46ccd634e033556c069354e7a3e4a1e013dc81f9fb291f202",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",

@@ -1220,120 +1220,109 @@ public final class CanonicalGameplayBindingInventoryRepository {
     return CanonicalGameplayOriginalNewCandidate.fromOriginalSources(expectedOriginal, decision);
   }
 
-  /**
-   * Selects an already-retained committed original as topology evidence for a first handoff. This
-   * source is terminal-only and never reconstructs provisional CAS authority.
-   */
-  Optional<OriginalNewFinalAdmissionSource> readRegionTransferCommittedSource(UUID transitionId) {
+  record RegionTransferOriginalObservation(
+      OriginalNewFinalAdmissionSource committedSource,
+      CanonicalGameplayOriginalNewCandidate abortedCandidate) {}
+
+  private record RegionTransferOriginalSelection(
+      CanonicalGameplayBindingTransitionSnapshot.Status status,
+      CanonicalGameplayOriginalNewCandidate candidate) {}
+
+  /** Classifies a first-NEW transfer source from one exact inventory snapshot. */
+  RegionTransferOriginalObservation readRegionTransferOriginal(
+      UUID transitionId, CanonicalGameplayOriginalNewCandidate pinnedOriginal) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(transitionId, "transitionId");
-    CanonicalGameplayOriginalNewCandidate candidate =
-        dsl.transactionResult(configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-          Record row = readTransition(transaction, transitionId);
-          if (row == null) throw conflict("Region transfer original transition is missing");
-          String status = row.get("status", String.class);
-          if ("PROVISIONAL".equals(status)) return null;
-          if (!"COMMITTED".equals(status)) {
-            throw conflict("Region transfer original has no committed topology source");
-          }
-          byte[] candidateBytes = row.get("original_new_candidate_bytes", byte[].class);
-          try {
-            if (candidateBytes == null
-                || candidateBytes.length == 0
-                || candidateBytes.length
-                    > CanonicalGameplayOriginalNewCandidateCodec.MAX_CANDIDATE_BYTES) {
-              throw conflict("Committed original has no bounded retained candidate");
-            }
-            try {
-              return CanonicalGameplayOriginalNewCandidate.parseCanonical(candidateBytes);
-            } catch (RuntimeException malformed) {
-              throw conflict("Committed original candidate bytes are not canonical");
-            }
-          } finally {
-            if (candidateBytes != null) Arrays.fill(candidateBytes, (byte) 0);
-          }
-        });
-    if (candidate == null) return Optional.empty();
-    return Optional.of(
-        readRegionTransferCommittedSource(transitionId, candidate)
-            .orElseThrow(
-                () -> conflict("Committed topology source changed during exact revalidation")));
-  }
-
-  /** Only an explicitly observed COMMITTED original selects the strict terminal source path. */
-  Optional<OriginalNewFinalAdmissionSource> readRegionTransferCommittedSource(
-      UUID transitionId, CanonicalGameplayOriginalNewCandidate expectedOriginal) {
-    requireNoAmbientTransaction();
-    Objects.requireNonNull(expectedOriginal, "pinned original transfer candidate");
-    if (!expectedOriginal.bindingDecisionId().equals(transitionId)) {
+    if (pinnedOriginal != null && !pinnedOriginal.bindingDecisionId().equals(transitionId)) {
       throw conflict("Region transfer changed its original transition");
     }
-    boolean committed =
+    var selected =
         dsl.transactionResult(configuration -> {
           var transaction = DSL.using(configuration);
           transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
           Record row = readTransition(transaction, transitionId);
           if (row == null) throw conflict("Region transfer original transition is missing");
           String status = row.get("status", String.class);
-          if ("COMMITTED".equals(status)) return true;
-          if (!"PROVISIONAL".equals(status)) {
-            throw conflict("Region transfer original has no current installation lifecycle");
+          if ("PROVISIONAL".equals(status)) {
+            if (pinnedOriginal != null) {
+              var provisional = loadProvisionalCasEvidence(transaction, transitionId, false);
+              var decision = toAdmissionDecision(row, provisional);
+              if (!pinnedOriginal.equals(
+                  CanonicalGameplayOriginalNewCandidate.fromOriginalSources(
+                      provisional, decision))) {
+                throw conflict(
+                    "Region transfer original differs from its current provisional source");
+              }
+            }
+            return new RegionTransferOriginalSelection(
+                CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL, pinnedOriginal);
           }
-          var provisional = loadProvisionalCasEvidence(transaction, transitionId, false);
-          var decision = toAdmissionDecision(row, provisional);
-          if (!expectedOriginal.equals(
-              CanonicalGameplayOriginalNewCandidate.fromOriginalSources(provisional, decision))) {
-            throw conflict("Region transfer original differs from its current provisional source");
+          if ("ABORTED".equals(status) || "COMMITTED".equals(status)) {
+            var candidate = readRetainedRegionTransferCandidate(row, transitionId);
+            if (pinnedOriginal != null && !pinnedOriginal.equals(candidate)) {
+              throw conflict("Region transfer terminal source differs from its pinned original");
+            }
+            if ("ABORTED".equals(status)) {
+              requireRetainedRegionTransferAbort(transaction, transitionId, candidate);
+            }
+            return new RegionTransferOriginalSelection(
+                CanonicalGameplayBindingTransitionSnapshot.Status.valueOf(status), candidate);
           }
-          return false;
+          throw conflict("Region transfer original has no current installation lifecycle");
         });
-    if (!committed) return Optional.empty();
-    var current = readOriginalNewRegionTopologyObservation(transitionId, expectedOriginal);
-    if (current.transitionStatus() != CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED
-        || !expectedOriginal.equals(current.candidate())) {
-      throw conflict("Region transfer committed source differs from the pinned original");
-    }
-    return Optional.of(current);
+    return switch (selected.status()) {
+      case ABORTED -> new RegionTransferOriginalObservation(null, selected.candidate());
+      // COMMITTED is terminal. Independently revalidate its receipt and exact retained source.
+      case COMMITTED ->
+          new RegionTransferOriginalObservation(
+              readOriginalNewRegionTopologyObservation(transitionId, selected.candidate()), null);
+      case PROVISIONAL -> new RegionTransferOriginalObservation(null, null);
+      default -> throw conflict("Region transfer original has no current installation lifecycle");
+    };
   }
 
-  /** Reads the exact immutable candidate for an already-aborted first NEW before first freeze. */
-  Optional<CanonicalGameplayOriginalNewCandidate> readRegionTransferAbortedCandidate(
-      UUID transitionId) {
-    requireNoAmbientTransaction();
-    return dsl.transactionResult(configuration -> {
-      DSLContext transaction = DSL.using(configuration);
-      transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      Record row = readTransition(transaction, transitionId);
-      if (row == null) throw conflict("Region transfer original transition is missing");
-      if (!"ABORTED".equals(row.get("status", String.class))) return Optional.empty();
-      byte[] bytes = row.get("original_new_candidate_bytes", byte[].class);
-      try {
-        if (bytes == null
-            || bytes.length == 0
-            || bytes.length > CanonicalGameplayOriginalNewCandidateCodec.MAX_CANDIDATE_BYTES
-            || !CanonicalGameplayIssuerMemberV2Codec.sha256(bytes)
-                .equals(row.get("original_new_candidate_digest", String.class))) {
-          throw conflict("Region transfer abort has no exact retained original candidate");
-        }
-        CanonicalGameplayOriginalNewCandidate candidate;
-        try {
-          candidate = CanonicalGameplayOriginalNewCandidate.parseCanonical(bytes);
-        } catch (RuntimeException malformed) {
-          throw conflict("Region transfer abort candidate bytes are not canonical");
-        }
-        var aborted = loadFirstNewAdmissionAbortSource(transaction, transitionId, false, true);
-        if (!candidate.bindingDecisionId().equals(transitionId)
-            || !aborted.isAccountAborted()
-            || !sameRegionTransferCandidate(candidate, aborted)) {
-          throw conflict("Region transfer abort differs from its exact retained original");
-        }
-        return Optional.of(candidate);
-      } finally {
-        if (bytes != null) Arrays.fill(bytes, (byte) 0);
+  Optional<OriginalNewFinalAdmissionSource> readRegionTransferCommittedSource(
+      UUID transitionId, CanonicalGameplayOriginalNewCandidate expectedOriginal) {
+    Objects.requireNonNull(expectedOriginal, "pinned original transfer candidate");
+    var observed = readRegionTransferOriginal(transitionId, expectedOriginal);
+    if (observed.abortedCandidate() != null) {
+      throw conflict("Region transfer original has no current installation lifecycle");
+    }
+    return Optional.ofNullable(observed.committedSource());
+  }
+
+  private static CanonicalGameplayOriginalNewCandidate readRetainedRegionTransferCandidate(
+      Record row, UUID transitionId) {
+    byte[] bytes = row.get("original_new_candidate_bytes", byte[].class);
+    try {
+      if (bytes == null
+          || bytes.length == 0
+          || bytes.length > CanonicalGameplayOriginalNewCandidateCodec.MAX_CANDIDATE_BYTES
+          || !CanonicalGameplayIssuerMemberV2Codec.sha256(bytes)
+              .equals(row.get("original_new_candidate_digest", String.class))) {
+        throw conflict("Region transfer has no exact retained original candidate");
       }
-    });
+      CanonicalGameplayOriginalNewCandidate candidate;
+      try {
+        candidate = CanonicalGameplayOriginalNewCandidate.parseCanonical(bytes);
+      } catch (RuntimeException malformed) {
+        throw conflict("Region transfer candidate bytes are not canonical");
+      }
+      if (!candidate.bindingDecisionId().equals(transitionId)) {
+        throw conflict("Region transfer changed its original transition");
+      }
+      return candidate;
+    } finally {
+      if (bytes != null) Arrays.fill(bytes, (byte) 0);
+    }
+  }
+
+  private void requireRetainedRegionTransferAbort(
+      DSLContext transaction, UUID transitionId, CanonicalGameplayOriginalNewCandidate candidate) {
+    var aborted = loadFirstNewAdmissionAbortSource(transaction, transitionId, false, true);
+    if (!aborted.isAccountAborted() || !sameRegionTransferCandidate(candidate, aborted)) {
+      throw conflict("Region transfer retained Account abort differs from its pinned original");
+    }
   }
 
   /**
@@ -1353,10 +1342,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       Record row = readTransition(transaction, transitionId);
       if (row == null) throw conflict("Region transfer original transition is missing");
       if (!"ABORTED".equals(row.get("status", String.class))) return Optional.empty();
-      var aborted = loadFirstNewAdmissionAbortSource(transaction, transitionId, false, true);
-      if (!aborted.isAccountAborted() || !sameRegionTransferCandidate(expectedOriginal, aborted)) {
-        throw conflict("Region transfer retained Account abort differs from its pinned original");
-      }
+      requireRetainedRegionTransferAbort(transaction, transitionId, expectedOriginal);
       return Optional.of(expectedOriginal);
     });
   }

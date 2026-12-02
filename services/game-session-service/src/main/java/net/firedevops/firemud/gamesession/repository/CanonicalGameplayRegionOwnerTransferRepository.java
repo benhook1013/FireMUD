@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
@@ -11,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
@@ -115,17 +117,19 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   private FrozenOriginal readFrozenOriginal(DSLContext tx, UUID transitionId) {
     var rows =
         tx.fetch(
-            "SELECT i.transfer_id,i.target_ordinal,i.execution_digest FROM "
+            "SELECT i.transfer_id,i.target_ordinal,i.execution_digest,e.status,e.capacity_rearm_fence,"
+                + "e.status IN ('INSTALL_DISPATCHED','AUTHORIZED') AS unresolved FROM "
                 + ITEM
                 + " i JOIN "
                 + TRANSFER
                 + " t ON t.transfer_id=i.transfer_id"
                 + " JOIN game_session_original_new_capacity_execution e ON e.execution_digest=i.execution_digest"
-                + " WHERE e.transition_id=? AND t.state='FROZEN' LIMIT 2",
+                + " WHERE e.transition_id=? AND t.state='FROZEN'"
+                + " ORDER BY unresolved DESC,(e.status='COMMITTED') DESC,"
+                + "e.capacity_rearm_fence DESC,i.execution_digest LIMIT 2",
             transitionId);
-    if (rows.size() > 1) throw unavailable();
-    if (rows.size() == 1) {
-      var row = rows.getFirst();
+    if (!rows.isEmpty()) {
+      var row = requireUniqueFrozenExecution(rows);
       UUID id = row.get("transfer_id", UUID.class);
       current(tx, id, false);
       var item =
@@ -142,7 +146,8 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     var terminalRows =
         tx.fetch(
             "SELECT t.transfer_id,e.execution_digest,e.canonical_execution,"
-                + "e.selected_owner_id,e.selected_owner_fence,"
+                + "e.selected_owner_id,e.selected_owner_fence,e.status,e.capacity_rearm_fence,"
+                + "e.status IN ('INSTALL_DISPATCHED','AUTHORIZED') AS unresolved,"
                 + "c.original_new_candidate_bytes,c.original_new_candidate_digest"
                 + " FROM game_session_canonical_binding_transition c"
                 + " JOIN game_session_original_new_capacity_execution e ON e.transition_id=c.transition_id"
@@ -161,11 +166,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                 + " AND c.original_new_final_session_sha256 IS NOT NULL)"
                 + " OR (c.status='ABORTED' AND c.admission_orphan_cleanup_id IS NOT NULL"
                 + " AND c.original_new_final_session_sha256 IS NULL"
-                + " AND e.status IN ('INSTALL_DISPATCHED','AUTHORIZED','CLOSED'))) LIMIT 2",
+                + " AND e.status IN ('INSTALL_DISPATCHED','AUTHORIZED','CLOSED')))"
+                + " ORDER BY unresolved DESC,e.capacity_rearm_fence DESC,e.execution_digest LIMIT 2",
             transitionId);
     if (terminalRows.isEmpty()) return null;
-    if (terminalRows.size() != 1) throw unavailable();
-    var row = terminalRows.getFirst();
+    var row = requireUniqueFrozenExecution(terminalRows);
     UUID id = row.get("transfer_id", UUID.class);
     var transfer = current(tx, id, false);
     byte[] candidateBytes = row.get("original_new_candidate_bytes", byte[].class);
@@ -194,6 +199,22 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       throw unavailable();
     requireExecutionPlayerBinding(execution, candidate);
     return new FrozenOriginal(id, execution.digest(), candidate);
+  }
+
+  private static Record requireUniqueFrozenExecution(List<Record> orderedRows) {
+    var first = orderedRows.getFirst();
+    // An unresolved execution owns the next fence ahead of earlier immutable closure evidence.
+    if (orderedRows.size() > 1) {
+      var next = orderedRows.get(1);
+      if (!Boolean.TRUE.equals(first.get("unresolved", Boolean.class))
+          || !"CLOSED".equals(next.get("status", String.class))
+          || !first.get("transfer_id", UUID.class).equals(next.get("transfer_id", UUID.class))
+          || first.get("capacity_rearm_fence", Long.class)
+              <= next.get("capacity_rearm_fence", Long.class)) {
+        throw unavailable();
+      }
+    }
+    return first;
   }
 
   /** Revalidate a pinned continuation without creating a replacement transfer intent. */
@@ -435,6 +456,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                 before.incarnationDigest(),
                 prior.get("fence_prepare_seal", UUID.class),
                 before.expiresAtEpochMillis(),
+                before.observationDeadline(),
                 this);
           }
           if (exists(
@@ -449,7 +471,8 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                       before.incarnationDigest(),
                       item.transferId())
                   != 1) throw unavailable();
-          if (clock.millis() >= before.expiresAtEpochMillis()) throw unavailable();
+          if (clock.millis() >= before.expiresAtEpochMillis()
+              || before.observationDeadline().isExpired()) throw unavailable();
           UUID dispatchId = UUID.randomUUID();
           if (tx.execute(
                   "UPDATE "
@@ -467,6 +490,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
               before.incarnationDigest(),
               null,
               before.expiresAtEpochMillis(),
+              before.observationDeadline(),
               this);
         });
   }
@@ -496,6 +520,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         incarnation,
         nonce,
         Long.MAX_VALUE,
+        null,
         null);
   }
 
@@ -510,7 +535,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           if (issued == null
               || row.get("fence_prepare_seal", UUID.class) != null
               || row.get("fence_readback", byte[].class) != null) throw unavailable();
-          if (clock.millis() >= dispatch.observationExpiry()) throw unavailable();
+          if (dispatch.observationExpired(clock.millis())) throw unavailable();
           if (issued.length >= 16) return null;
           requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
           UUID nonce = UUID.randomUUID();
@@ -562,7 +587,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           }
           if (receipt.applied()
               || row.get("fence_readback", byte[].class) != null
-              || clock.millis() >= dispatch.observationExpiry()) throw unavailable();
+              || dispatch.observationExpired(clock.millis())) throw unavailable();
           if (tx.execute(
                   "UPDATE "
                       + ITEM
@@ -603,7 +628,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   }
 
   private void requireBeforeFenceClaimCutoff(FenceDispatch dispatch, long claimCutoffNanos) {
-    if (clock.millis() >= dispatch.observationExpiry() || System.nanoTime() - claimCutoffNanos >= 0)
+    if (dispatch.observationExpired(clock.millis()) || System.nanoTime() - claimCutoffNanos >= 0)
       throw unavailable();
   }
 
@@ -1404,11 +1429,12 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     private final String incarnation;
     private final CanonicalGameplayRegionOwnerTransferRepository repository;
     private final long observationExpiry;
+    private final Deadline observationDeadline;
     private UUID sealedNonce;
     private boolean submitted;
 
     private FenceDispatch(Item item, UUID id) {
-      this(item, id, null, null, Long.MAX_VALUE, null);
+      this(item, id, null, null, Long.MAX_VALUE, null, null);
     }
 
     private FenceDispatch(
@@ -1417,12 +1443,14 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         String incarnation,
         UUID sealedNonce,
         long observationExpiry,
+        Deadline observationDeadline,
         CanonicalGameplayRegionOwnerTransferRepository repository) {
       this.item = item;
       this.id = id;
       this.incarnation = incarnation;
       this.sealedNonce = sealedNonce;
       this.observationExpiry = observationExpiry;
+      this.observationDeadline = observationDeadline;
       this.repository = repository;
     }
 
@@ -1445,6 +1473,18 @@ final class CanonicalGameplayRegionOwnerTransferRepository
 
     long observationExpiry() {
       return observationExpiry;
+    }
+
+    long remainingObservationMillis() {
+      return observationDeadline == null
+          ? 0
+          : observationDeadline.timeRemaining(TimeUnit.MILLISECONDS);
+    }
+
+    private boolean observationExpired(long nowMillis) {
+      return nowMillis >= observationExpiry
+          || observationDeadline == null
+          || observationDeadline.isExpired();
     }
 
     boolean sealed() {

@@ -7,6 +7,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.zaxxer.hikari.HikariDataSource;
+import io.grpc.Deadline;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.TlsServerCredentials;
@@ -43,6 +44,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import javax.sql.DataSource;
@@ -1069,8 +1071,9 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         method.setAccessible(true);
         var lifetime = new java.util.concurrent.CompletableFuture<Void>();
         var outcome = new java.util.concurrent.CompletableFuture<Throwable>();
-        var callerStartedAt = new java.util.concurrent.atomic.AtomicLong();
-        var callerReturnedAt = new java.util.concurrent.atomic.AtomicLong();
+        var operationCutoff = new AtomicReference<Deadline>();
+        var remainingAtReturn = new AtomicLong();
+        var callerReturnedAt = new AtomicLong();
         Thread caller = null;
         try (var context = io.grpc.Context.current().withCancellation();
             var session =
@@ -1080,7 +1083,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               Thread.ofVirtual()
                   .start(() ->
                       context.run(() -> {
-                        callerStartedAt.set(System.nanoTime());
+                        Throwable result;
                         try {
                           CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
                               Clock.systemUTC(),
@@ -1088,6 +1091,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                               outer ->
                                   session.runWithinRetainedPermit(
                                       retainedBudget -> {
+                                        operationCutoff.set(
+                                            outer
+                                                .operationDeadline()
+                                                .minimum(retainedBudget.operationDeadline()));
                                         java.util.function.Function<?, ?> read =
                                             inventoryRead
                                                 ? (java.util.function.Function<
@@ -1113,20 +1120,29 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                                         }
                                       },
                                       lifetime));
-                          callerReturnedAt.set(System.nanoTime());
-                          outcome.complete(new AssertionError("cancelled outer worker completed"));
+                          result = new AssertionError("cancelled outer worker completed");
                         } catch (Throwable failure) {
-                          callerReturnedAt.set(System.nanoTime());
-                          outcome.complete(failure);
+                          result = failure;
                         }
+                        callerReturnedAt.set(System.nanoTime());
+                        var cutoff = operationCutoff.get();
+                        if (cutoff != null) {
+                          remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.NANOSECONDS));
+                        }
+                        outcome.complete(result);
                       }));
           assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+          assertThat(outcome).isNotCompleted();
+          var cancellationStartedAt = System.nanoTime();
           context.cancel(new IllegalStateException("cancel outer installation"));
           assertThat(outcome.get(5, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class);
-          assertThat(callerReturnedAt.get() - callerStartedAt.get())
-              .as("caller cancellation returns before the five-second operation cutoff")
+          assertThat(callerReturnedAt.get() - cancellationStartedAt)
+              .as("caller returns promptly after cancellation")
               .isGreaterThan(0L)
               .isLessThan(TimeUnit.SECONDS.toNanos(4));
+          assertThat(remainingAtReturn.get())
+              .as("cancellation returns while the original operation budget is still live")
+              .isPositive();
           caller.join(5000);
           assertThat(caller.isAlive()).isFalse();
           assertThat(lifetime.isDone()).isFalse();

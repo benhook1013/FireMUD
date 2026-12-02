@@ -19,6 +19,7 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransi
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -255,6 +256,14 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
             } else {
               reservation = capacityClient.commit(capacityRequest, absoluteDeadlineMillis);
             }
+          } catch (SendClaimNotInvoked skipped) {
+            try {
+              capacityExecution.settleSkippedSend(source, capacityRequest, selectedOwner, skipped);
+            } catch (RuntimeException settlementFailure) {
+              LOG.warn(
+                  "Original NEW Account send was skipped; local evidence settlement unconfirmed");
+            }
+            throw skipped;
           } catch (CapacityRefusedException refusal) {
             if (precharge
                 && refusal.code().supportsDurableDenial()

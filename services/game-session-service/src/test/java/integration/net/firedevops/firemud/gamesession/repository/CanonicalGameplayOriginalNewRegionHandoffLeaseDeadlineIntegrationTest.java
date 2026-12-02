@@ -16,9 +16,12 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -967,27 +970,41 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(physicalImage()).isEqualTo(physical);
   }
 
-  @Test
-  void ownerMovementBeforeCapacityAuthorizationRefusesOriginalDispatchWithoutMutation()
-      throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void accountSendClaimRequiresTheCurrentSelectedOwner(boolean replaceOwner) throws Exception {
     repairAccountMember();
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
-    replaceRegionOwner("successor-before-capacity-dispatch");
-    var account = controlledAccountOpen();
-    var issuer = issuerOpen();
+    var request = controlledCapacity.request();
+    var selected =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+            controlledCapacity.selectedOwnerId(), controlledCapacity.selectedOwnerFence());
+    String readState =
+        "SELECT account_send_state FROM game_session_capacity_evidence_charge"
+            + " WHERE admission_attempt_id=?";
+    assertThat(
+            fixture.dsl().fetchSingle(readState, request.admissionAttemptId()).get(0, String.class))
+        .isEqualTo("UNCLAIMED");
+    if (replaceOwner) {
+      replaceRegionOwner("successor-before-capacity-dispatch");
+    }
+
     String rows = sqlImage();
     var physical = physicalImage();
-    try (var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
-        var raw = credential.template();
-        var bound = raw.bindCapacityExecution(controlledCapacity)) {
-      assertThatThrownBy(() ->
-              capacityOwner()
-                  .authorize(source, bound, account, issuer, controlledCapacity, deadline()))
-          .isInstanceOf(IllegalStateException.class);
+    if (replaceOwner) {
+      assertThatThrownBy(
+              () -> capacityOwner().authorizeAccountSend(source, request, selected, deadline()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate");
+      assertThat(sqlImage()).isEqualTo(rows);
+    } else {
+      assertThat(capacityOwner().authorizeAccountSend(source, request, selected, deadline()))
+          .isEqualTo(SendDisposition.AUTHORIZE_NEW);
     }
-    assertThat(sqlImage()).isEqualTo(rows);
+    assertThat(
+            fixture.dsl().fetchSingle(readState, request.admissionAttemptId()).get(0, String.class))
+        .isEqualTo(replaceOwner ? "UNCLAIMED" : "MAY_HAVE_SENT");
     assertThat(physicalImage()).isEqualTo(physical);
   }
 

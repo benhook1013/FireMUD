@@ -8,6 +8,7 @@ import static net.firedevops.firemud.gamesession.repository.CanonicalGameplayOri
 import static net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.CAPACITY_EXECUTION_FENCED_INDETERMINATE;
 import static net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED;
 
+import io.grpc.Context;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -34,6 +35,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.St
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -423,6 +425,48 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
               });
           return null;
         });
+  }
+
+  void settleSkippedSend(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      SendClaimNotInvoked skipped) {
+    if (budget != null || !skipped.matches(request)) throw unavailable();
+    OriginalNewCapacityExecution.requireOriginalNewRequest(request);
+    // The Account budget has already expired. Only the exact local settlement gets a new budget.
+    Context recovery = Context.current().fork();
+    Context previous = recovery.attach();
+    try {
+      long deadline =
+          Math.addExact(
+              clock.millis(),
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS);
+      within(
+          deadline,
+          owner -> {
+            var candidate = source.candidate();
+            var assignment =
+                owner.scopedTags().assignmentForTransition(candidate.bindingDecisionId());
+            owner
+                .sql()
+                .transaction(configuration -> {
+                  var tx = DSL.using(configuration);
+                  tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                  requireSelectedOwner(tx, candidate, selected);
+                  requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
+                  CanonicalGameplayCapacityEvidenceBudget.settleSkippedSend(
+                      tx,
+                      request,
+                      source.candidateDigest(),
+                      selected,
+                      assignment.tenantGameplayTag());
+                });
+            return null;
+          });
+    } finally {
+      recovery.detach(previous);
+    }
   }
 
   /** Returns only after independently reading the already-installed exact execution record. */

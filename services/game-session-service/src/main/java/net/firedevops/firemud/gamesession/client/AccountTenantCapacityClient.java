@@ -109,6 +109,9 @@ public final class AccountTenantCapacityClient
               Math.min(absoluteDeadlineMillis, Math.addExact(sampledMillis, remainingMillis));
           SendDisposition disposition = authorize.apply(sendClaimDeadlineMillis);
           if (rpcDeadline.isExpired()) {
+            if (disposition == SendDisposition.AUTHORIZE_NEW) {
+              throw new SendClaimNotInvoked(request);
+            }
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
           return switch (disposition) {
@@ -118,6 +121,23 @@ public final class AccountTenantCapacityClient
             case EXPIRED_UNSENT -> throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           };
         });
+  }
+
+  /** Local evidence that a committed creating claim never entered the Account RPC stub. */
+  public static final class SendClaimNotInvoked extends StatusRuntimeException {
+    private final UUID attemptId;
+    private final String mutationDigest;
+
+    private SendClaimNotInvoked(Request request) {
+      super(Status.DEADLINE_EXCEEDED);
+      attemptId = request.admissionAttemptId();
+      mutationDigest = request.mutationDigest();
+    }
+
+    public boolean matches(Request request) {
+      return attemptId.equals(request.admissionAttemptId())
+          && mutationDigest.equals(request.mutationDigest());
+    }
   }
 
   /** Reads eligible retained custody with the original bounded Account call. */
@@ -138,10 +158,9 @@ public final class AccountTenantCapacityClient
           || stub.getCallOptions().getDeadline().isExpired()) {
         throw unavailable;
       }
-      // Reservation eligibility was not proven. Only an exact typed denial can settle
-      // the charge here, and it must use the same peer and deadline.
-      readRetainedOutcome(request, stub.readTenantCapacityAdmissionOutcome(wire));
-      throw unavailable;
+      // Account may have committed after the reservation read. The outcome read
+      // corroborates the exact reservation or proves a denial under the same deadline.
+      return readRetainedOutcome(request, stub.readTenantCapacityAdmissionOutcome(wire));
     }
     try {
       return TenantCapacityAdmissionGrpcCodec.requireResponse(request, reservation);
