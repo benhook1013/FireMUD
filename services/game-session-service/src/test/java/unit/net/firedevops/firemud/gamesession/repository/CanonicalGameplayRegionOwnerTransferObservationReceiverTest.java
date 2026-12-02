@@ -78,8 +78,11 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     assertThat(proof.observationNonce()).matches("[A-Za-z0-9_-]{43}");
     assertThat(proof.payloadDigest()).matches("sha256:[0-9a-f]{64}");
     assertThat(proof.incarnationDigest()).matches("sha256:[0-9a-f]{64}");
-    assertThat(fixture.sourceReads).hasValue(2);
-    assertThat(fixture.channelCalls).hasValue(1);
+    fixture.bootGeneration = "boot-2";
+    var differentIncarnation = fixture.observe(NOW + 500L);
+    assertThat(differentIncarnation.incarnationDigest()).isNotEqualTo(proof.incarnationDigest());
+    assertThat(fixture.sourceReads).hasValue(4);
+    assertThat(fixture.channelCalls).hasValue(2);
     assertThat(proof.operationFence()).isNull();
     assertThat(proof.plannedAccountAdmissionFence()).isNull();
     assertThat(proof.originalCallerContextId()).isNull();
@@ -559,7 +562,6 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           });
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(stopped).isNotDone();
-      fixture.now.set(deadline);
       stopped.get(7, TimeUnit.SECONDS);
       // Both stalled workers still hold their permits; none was released early.
       var heldPermits =
@@ -859,6 +861,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private int maxSignedBytes = 16 * 1024;
     private boolean sourceUnavailable;
     private String encodingFailure = "";
+    private String bootGeneration = "boot-1";
 
     private Fixture() {
       this("game-session-original", "FROZEN", null);
@@ -959,7 +962,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               "registry-1",
               DIGEST,
               "READY",
-              "boot-1",
+              bootGeneration,
               "startup-1",
               "storage-1",
               "aof-1");
@@ -978,6 +981,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private CanonicalGameplayProtectedIncarnationReceiver.SignedObservation signed(
         CanonicalGameplayProtectedIncarnationReceiver.ObservationRequest request) {
       channelCalls.incrementAndGet();
+      if (request.context().ownerKind()
+          == CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.REGION_OWNER_TRANSFER) {
+        assertThat(request.context().regionOwnerTransferContext()).isEqualTo(original);
+      }
       assertThat(request.coordOpsRoAclDigest()).isEqualTo(ACL_DIGEST);
       assertThat(request.coordRedisConfigObservedDigest()).isEqualTo(REDIS_CONFIGURATION_DIGEST);
       Map<String, Object> root = payload(request);

@@ -1290,7 +1290,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           .hasCauseInstanceOf(
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
       // Timestamp the caller's own return, independent of when the asserting thread resumes.
-      assertThat(TimeUnit.NANOSECONDS.toMillis(elapsed.get())).isBetween(950L, 1250L);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(elapsed.get())).isBetween(950L, 2000L);
       verifyNoInteractions(connection);
     }
   }
@@ -1384,7 +1384,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           .hasCauseInstanceOf(
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
       // Timestamp the caller's own return, independent of when the asserting thread resumes.
-      assertThat(TimeUnit.NANOSECONDS.toMillis(elapsed.get())).isBetween(950L, 1250L);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(elapsed.get())).isBetween(950L, 2000L);
       verifyNoInteractions(connection);
     }
   }

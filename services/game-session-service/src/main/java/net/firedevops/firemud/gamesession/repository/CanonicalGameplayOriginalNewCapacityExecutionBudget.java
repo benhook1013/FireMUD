@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import javax.sql.DataSource;
 import org.jooq.ConnectionProvider;
 import org.jooq.DSLContext;
@@ -92,6 +93,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private final AtomicBoolean cancelled = new AtomicBoolean();
   private final CompletableFuture<Object> result = new CompletableFuture<>();
   private final CompletableFuture<Void> physicallyReleased = new CompletableFuture<>();
+  private final CompletableFuture<Void> resourcesDrained = new CompletableFuture<>();
   private final Object resources = new Object();
   private final Object lifecycle = new Object();
   private final Map<Connection, OwnedConnection> connections = new IdentityHashMap<>();
@@ -105,6 +107,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private boolean cancellationDone;
   private boolean released;
   private Runnable onPhysicalRelease;
+  private Runnable settleAfterDrain;
+  private boolean releaseDeferred;
 
   private CanonicalGameplayOriginalNewCapacityExecutionBudget(
       Clock clock,
@@ -256,6 +260,30 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         null);
   }
 
+  /** A local settlement inherits the abandoned claim's slot after its resources drain. */
+  static <T> T runWithAbandonedSettlement(
+      Clock clock,
+      long explicitDeadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
+      Predicate<T> needsSettlement,
+      BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> settleAbandoned) {
+    return run(
+        clock,
+        explicitDeadline,
+        operation,
+        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        false,
+        new OwnedResult<>(
+            (budget, value) ->
+                budget.settleWithInheritedPermit(scoped -> {
+                  settleAbandoned.accept(scoped, value);
+                  return null;
+                }),
+            true,
+            needsSettlement),
+        null);
+  }
+
   static <T extends StatefulConnection<?, ?>> T runOwnedRedisConnection(
       Clock clock, Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
     return run(
@@ -272,7 +300,14 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   private record OwnedResult<T>(
       BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
-      boolean awaitPhysicalRelease) {}
+      boolean awaitPhysicalRelease,
+      Predicate<T> needsSettlement) {
+    private OwnedResult(
+        BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
+        boolean awaitPhysicalRelease) {
+      this(disposeAbandoned, awaitPhysicalRelease, null);
+    }
+  }
 
   private static <T> T run(
       Clock clock,
@@ -324,6 +359,30 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Runnable onPhysicalRelease,
       Deadline enclosingDeadline,
       Runnable onLogicalFinish) {
+    return run(
+        clock,
+        explicitDeadline,
+        operation,
+        cancellationThreads,
+        background,
+        ownedResult,
+        onPhysicalRelease,
+        enclosingDeadline,
+        onLogicalFinish,
+        false);
+  }
+
+  private static <T> T run(
+      Clock clock,
+      long explicitDeadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
+      ThreadFactory cancellationThreads,
+      boolean background,
+      OwnedResult<T> ownedResult,
+      Runnable onPhysicalRelease,
+      Deadline enclosingDeadline,
+      Runnable onLogicalFinish,
+      boolean inheritedPermit) {
     Deadline entryDeadline = Deadline.after(MAX_OPERATION_MILLIS, TimeUnit.MILLISECONDS);
     final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
     try {
@@ -339,16 +398,19 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       // Background reads and transfer work share the same four-operation ceiling, but cannot
       // consume the two slots reserved for final admission. Neither class waits in a queue.
       if (background && !BACKGROUND_OPERATIONS.tryAcquire()) throw unavailable();
-      if (!OPERATIONS.tryAcquire()) {
+      if (!inheritedPermit && !OPERATIONS.tryAcquire()) {
         if (background) BACKGROUND_OPERATIONS.release();
         throw unavailable();
       }
     } catch (RuntimeException | Error refusal) {
+      if (inheritedPermit) OPERATIONS.release();
       if (onLogicalFinish != null) onLogicalFinish.run();
       if (onPhysicalRelease != null) onPhysicalRelease.run();
       throw refusal;
     }
     budget.onPhysicalRelease = onPhysicalRelease;
+    boolean deferRelease = ownedResult != null && ownedResult.needsSettlement() != null;
+    budget.releaseDeferred = deferRelease;
     var resultClaimed = ownedResult == null ? null : new CompletableFuture<Boolean>();
     Context.CancellationListener listener = ignored -> budget.cancel();
     budget.caller.addListener(listener, Runnable::run);
@@ -376,7 +438,17 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
               }
               try {
-                if (resultClaimed != null) {
+                if (deferRelease) {
+                  T completed = value;
+                  synchronized (budget.lifecycle) {
+                    budget.settleAfterDrain =
+                        completed == null || !ownedResult.needsSettlement().test(completed)
+                            ? null
+                            : () -> ownedResult.disposeAbandoned().accept(budget, completed);
+                  }
+                  budget.workerFinished();
+                  budget.publishResult(value, failure);
+                } else if (resultClaimed != null) {
                   try {
                     budget.publishResult(value, failure);
                     if (!resultClaimed.join() && value != null) {
@@ -413,7 +485,12 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       @SuppressWarnings("unchecked")
       T value = (T) budget.result.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
       budget.check();
-      if (resultClaimed != null) {
+      if (deferRelease) {
+        // The slot stays reserved until exposure or abandonment wins this deadline check.
+        budget.resourcesDrained.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
+        budget.check();
+        resultClaimed.complete(true);
+      } else if (resultClaimed != null) {
         resultClaimed.complete(true);
         // A claimed connection transfers directly to the caller. An abandoned one must be
         // retired by the worker before that worker can release the operation permit.
@@ -442,6 +519,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     } finally {
       if (resultClaimed != null) resultClaimed.complete(false);
       budget.caller.removeListener(listener);
+      if (deferRelease) {
+        synchronized (budget.lifecycle) {
+          budget.releaseDeferred = false;
+          if (resultClaimed.join()) budget.settleAfterDrain = null;
+          budget.releaseIfFinished();
+        }
+      }
     }
   }
 
@@ -761,8 +845,14 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         && outstandingAsyncCloses == 0
         && outstandingRetainedWork == 0
         && (!cancellationStarted || cancellationDone)) {
+      resourcesDrained.complete(null);
+      if (releaseDeferred) return;
       released = true;
-      OPERATIONS.release();
+      if (settleAfterDrain == null) {
+        OPERATIONS.release();
+      } else {
+        startAbandonedSettlement();
+      }
       if (background) BACKGROUND_OPERATIONS.release();
       physicallyReleased.complete(null);
       // A notification failure must not keep the worker from publishing its result.
@@ -776,6 +866,33 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         }
       }
     }
+  }
+
+  private void startAbandonedSettlement() {
+    // The original worker and cancellation have returned their resources. The new operation
+    // takes custody of the still-admitted slot and is responsible for releasing it.
+    Runnable settlement = settleAfterDrain;
+    settleAfterDrain = null;
+    try {
+      Thread.ofVirtual()
+          .name("original-new-capacity-abandoned-settlement")
+          .start(() -> {
+            try {
+              settlement.run();
+            } catch (RuntimeException failure) {
+              LOG.warn("Committed Account send permission was abandoned; settlement unconfirmed");
+            }
+          });
+    } catch (RuntimeException | Error startupFailure) {
+      OPERATIONS.release();
+      LOG.warn("Could not start abandoned Account send settlement");
+    }
+  }
+
+  private <T> T settleWithInheritedPermit(
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
+    return run(
+        clock, Long.MAX_VALUE, operation, cancellationThreads, false, null, null, null, null, true);
   }
 
   private void recordRetirementFailure(Throwable failure) {

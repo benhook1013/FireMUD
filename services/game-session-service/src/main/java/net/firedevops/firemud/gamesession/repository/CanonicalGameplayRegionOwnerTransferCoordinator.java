@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.time.Clock;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,9 +52,17 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
   /** Runs one lease-owner status operation through the same frozen handoff deadline. */
   <T> T withStatusRepository(
       long deadline, Function<CanonicalGameplayRegionRuntimeStatusRepository, T> operation) {
+    return withInstallationStatusRepository(deadline, null, operation);
+  }
+
+  <T> T withInstallationStatusRepository(
+      long wallDeadline,
+      Deadline monotonicDeadline,
+      Function<CanonicalGameplayRegionRuntimeStatusRepository, T> operation) {
     Objects.requireNonNull(operation, "operation");
     return repository.within(
-        deadline,
+        wallDeadline,
+        monotonicDeadline,
         budget ->
             operation.apply(
                 new CanonicalGameplayRegionRuntimeStatusRepository(dsl).forBudget(budget)));
@@ -142,8 +151,22 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       String ownerService,
       String ownerInstanceId,
       long deadline) {
+    return install(
+        transferId, source, prior, leaseCorrelation, ownerService, ownerInstanceId, deadline, null);
+  }
+
+  CanonicalGameplayRegionRuntimeStatus install(
+      UUID transferId,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      String leaseCorrelation,
+      String ownerService,
+      String ownerInstanceId,
+      long deadline,
+      Deadline monotonicDeadline) {
     return repository.within(
         deadline,
+        monotonicDeadline,
         budget -> {
           var first = repository.page(transferId, -1);
           if (first.isEmpty()) {

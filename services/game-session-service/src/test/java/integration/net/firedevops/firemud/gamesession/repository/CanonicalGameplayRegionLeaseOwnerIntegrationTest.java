@@ -1066,17 +1066,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 world,
                 "ordinary-companion-connection",
                 incarnationSource);
-        var method =
-            CanonicalGameplayRegionLeaseOwner.class.getDeclaredMethod(
-                inventoryRead ? "readInstallationInventory" : "withTransferStatusRepository",
-                inventoryRead
-                    ? CanonicalGameplayBindingInventoryRepository.class
-                    : CanonicalGameplayRegionRuntimeStatusRepository.class,
-                CanonicalGameplayRegionOwnerTransferCoordinator.class,
-                long.class,
-                CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
-                java.util.function.Function.class);
-        method.setAccessible(true);
         var lifetime = new java.util.concurrent.CompletableFuture<Void>();
         var outcome = new java.util.concurrent.CompletableFuture<Throwable>();
         var operationCutoff = new AtomicReference<Deadline>();
@@ -1103,29 +1092,20 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                                             outer
                                                 .operationDeadline()
                                                 .minimum(retainedBudget.operationDeadline()));
-                                        java.util.function.Function<?, ?> read =
-                                            inventoryRead
-                                                ? (java.util.function.Function<
-                                                        CanonicalGameplayBindingInventoryRepository,
-                                                        Object>)
-                                                    repository -> repository.readSnapshot()
-                                                : (java.util.function.Function<
-                                                        CanonicalGameplayRegionRuntimeStatusRepository,
-                                                        Object>)
-                                                    repository -> repository.find(source);
-                                        try {
-                                          return method.invoke(
-                                              owner,
-                                              inventoryRead
-                                                  ? inventory.forBudget(outer)
-                                                  : status.forBudget(outer),
-                                              null,
-                                              deadline,
-                                              retainedBudget,
-                                              read);
-                                        } catch (ReflectiveOperationException failure) {
-                                          throw new IllegalStateException(failure);
-                                        }
+                                        return inventoryRead
+                                            ? owner.readInstallationInventory(
+                                                inventory.forBudget(outer),
+                                                null,
+                                                deadline,
+                                                retainedBudget,
+                                                CanonicalGameplayBindingInventoryRepository
+                                                    ::readSnapshot)
+                                            : owner.withTransferStatusRepository(
+                                                status.forBudget(outer),
+                                                null,
+                                                deadline,
+                                                retainedBudget,
+                                                repository -> repository.find(source));
                                       },
                                       lifetime));
                           result = new AssertionError("cancelled outer worker completed");
