@@ -5,6 +5,7 @@ import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
+import net.firedevops.firemud.accountservice.repository.AccountHostingBillingPolicyRepository.CurrentPolicyRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
@@ -84,6 +85,7 @@ public final class AccountHostingSubscriptionProvisioningService {
     }
 
     AccountHostingFirstInvoicePayment retained = null;
+    String pendingReason = "FIRST_INVOICE_READBACK_UNCONFIRMED";
     try {
       retained =
           Objects.requireNonNull(
@@ -91,18 +93,20 @@ public final class AccountHostingSubscriptionProvisioningService {
                   status -> firstInvoices.retainAwaitingPayment(dispatch, providerId, observed)));
     } catch (FenceRejectedException refused) {
       // The exact claim may already have mapped the provider invoice. Check before deferring.
+    } catch (CurrentPolicyRefused refused) {
+      // Retention rolled back. Check for an exact winner before deferring on this claim.
+      pendingReason = "FIRST_INVOICE_BILLING_POLICY_UNAVAILABLE";
     }
-    return qualifyFirstInvoice(dispatch.claim(), providerId, observed, retained);
+    return qualifyFirstInvoice(dispatch.claim(), providerId, observed, retained, pendingReason);
   }
 
   private Result qualifyFirstInvoice(
       ProvisioningClaim claim,
       String providerId,
       StripeHostingFirstInvoicePaymentClient.Observation observed,
-      AccountHostingFirstInvoicePayment retained) {
-    var unconfirmed =
-        new StripeHostingSubscriptionProvisioner.Pending(
-            "FIRST_INVOICE_READBACK_UNCONFIRMED", null);
+      AccountHostingFirstInvoicePayment retained,
+      String pendingReason) {
+    var unconfirmed = new StripeHostingSubscriptionProvisioner.Pending(pendingReason, null);
     AccountHostingFirstInvoicePayment readback;
     try {
       readback = readRetained(claim);

@@ -184,12 +184,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
-  void paidTerminalReconciliationReturnsOperatorState() throws Exception {
+  void paidTerminalReconciliationPreservesOperatorStateAndReasonOnRetry() throws Exception {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    String reason = "PAID_FIRST_INVOICE_PROVIDER_CANCELED";
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.classifySignedEvent(event))
         .thenReturn(
@@ -204,13 +205,23 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             candidate.expectedRowVersion(),
             invoice.providerSubscriptionId(),
             null))
-        .thenReturn(new TransitionResult(lifecycleRequestId, Outcome.TERMINAL_FAILURE, 0, null));
+        .thenReturn(new TransitionResult(lifecycleRequestId, Outcome.TERMINAL_FAILURE, 0, reason));
 
-    assertThat(service.completeSigned("signed", "header"))
+    var completion = service.completeSigned("signed", "header");
+    assertThat(completion)
         .isEqualTo(
             new AccountHostingFirstInvoicePaymentService.Completion(
-                "OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId()));
-    verify(lifecycle, times(0)).readCurrent(invoice.tenantId());
+                "OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId(), reason));
+    assertThat(service.completeSigned("signed", "header")).isEqualTo(completion);
+    verify(lifecycle, never()).readCurrent(invoice.tenantId());
+    verify(payments, times(2)).completed(invoice.subscriptionId(), lifecycleRequestId);
+    verify(lifecycle, times(2))
+        .reconcile(
+            lifecycleRequestId,
+            invoice.creationRequestId(),
+            candidate.expectedRowVersion(),
+            invoice.providerSubscriptionId(),
+            null);
   }
 
   @Test
@@ -328,6 +339,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.readDispatch(prepared, account)).thenReturn(dispatch);
     when(payments.claimCommand(dispatch, account)).thenReturn(null);
     var noHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+    when(noHandoff.status()).thenReturn("AUTHORIZED_NOT_CONFIRMED");
     when(noHandoff.clientSecret()).thenReturn(null);
     when(provider.confirm(eq(dispatch), any()))
         .thenAnswer(call -> {
@@ -338,17 +350,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           assertThat(claim.get()).isNull();
           return noHandoff;
         });
-    assertThat(
-            service
-                .renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple")
-                .clientSecret())
-        .isNull();
+    var result =
+        service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
+    assertThat(result.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(result.clientSecret()).isNull();
     verify(reauthentication)
         .validateAndConsumeLocked(
             proof, account, AccountRecentReauthenticationPolicy.BILLING_PURPOSE, authorization);
     verify(reauthentication, times(3))
         .requireCurrentBillingEvidenceLocked(evidenceId, account, authorization);
     verify(payments).claimCommand(dispatch, account);
+    verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
 
