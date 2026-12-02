@@ -1148,7 +1148,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-  void retainedDenialSettlementRequiresCurrentReserveFence(boolean advanceFence) throws Exception {
+  void retainedDenialSettlementRequiresCurrentReserveFence(boolean attemptOwnerReplacement)
+      throws Exception {
     try (Session session = session(CLOCK, 1, 2);
         OriginalNewCredential credential = session.issue()) {
       session.provisionCapacityRefusalBudget();
@@ -1167,7 +1168,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertExactAccountDenial(session, request, Failure.CAPACITY_QUOTA_EXCEEDED, denialId);
 
       String accountBefore = session.capacityImage() + session.capacityDecisionImage();
-      var gsBefore = withoutLeaseValues(session.gs.capacityStateImage());
       var leaseOwnersBefore = session.gs.capacityLeaseOwnerImage();
       var fencesBefore = regionFenceImage(session);
       assertThat(fencesBefore).hasSize(1);
@@ -1181,35 +1181,34 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(activeCharge.get("account_denial_kind")).isNull();
 
       // Intercept the authenticated read response after the Account SELECT, before gRPC
-      // delivers it to the coordinator. Commit the controlled fence movement in that gap.
+      // delivers it to the coordinator. A region owner replacement must remain held while the
+      // Account send is unsettled, so the current reserve fence cannot move in this gap.
       var delivery = new CompletableFuture<TenantCapacityAdmissionGrpcCodec.Refusal>();
-      String runtimeStatusKey = "sql:game_session_region_runtime_status";
-      var expectedAfterDelivery = new java.util.TreeMap<>(gsBefore);
+      var replacementRefused = new AtomicInteger();
       fault.beforeOutcomeDelivery =
           response -> {
             try {
               var denial =
                   TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response)
                       .orElseThrow();
-              if (advanceFence) {
-                assertThat(
+              if (attemptOwnerReplacement) {
+                assertThatThrownBy(() ->
                         session
                             .gs
                             .dsl()
                             .execute(
-                                "UPDATE game_session_region_runtime_status r SET executor_fence ="
-                                    + " r.executor_fence + 1 FROM"
+                                "UPDATE game_session_region_runtime_status r SET"
+                                    + " executor_fence = r.executor_fence + 1 FROM"
                                     + " game_session_canonical_binding_region_bridge_obligation b"
-                                    + " WHERE b.transition_id = ? AND r.tenant_id = b.tenant_id AND"
-                                    + " r.game_instance_id = b.game_instance_id AND r.region_id ="
-                                    + " b.region_id AND r.executor_fence = ?",
+                                    + " WHERE b.transition_id = ? AND r.tenant_id = b.tenant_id"
+                                    + " AND r.game_instance_id = b.game_instance_id AND"
+                                    + " r.region_id = b.region_id AND r.executor_fence = ?",
                                 session.gs.decisionId(),
                                 fencesBefore.getFirst()))
-                    .isOne();
-                // The fixture owns this one row update, including the changed PostgreSQL xmin.
-                // Use its committed image as the expected runtime status after settlement.
-                expectedAfterDelivery.put(
-                    runtimeStatusKey, session.gs.capacityStateImage().get(runtimeStatusKey));
+                    .isInstanceOf(org.jooq.exception.DataAccessException.class)
+                    .hasMessageContaining(
+                        "Unsettled Account send prevents region owner replacement");
+                replacementRefused.incrementAndGet();
               }
               delivery.complete(denial);
             } catch (RuntimeException | AssertionError failure) {
@@ -1240,21 +1239,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 assertThat(refusal.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
                 assertThat(refusal.durableDenialId()).isEqualTo(denialId);
               });
-      if (advanceFence) {
-        assertThat(regionFenceImage(session)).containsExactly(fencesBefore.getFirst() + 1);
-        assertThat(expectedAfterDelivery.get(runtimeStatusKey))
-            .isNotEqualTo(gsBefore.get(runtimeStatusKey));
-        assertThat(withoutLeaseValues(session.gs.capacityStateImage()))
-            .isEqualTo(expectedAfterDelivery);
-        // The stale settlement refusal also leaves the region lease key and owner token intact.
-        assertThat(session.gs.capacityLeaseOwnerImage()).isEqualTo(leaseOwnersBefore);
-      } else {
-        assertThat(regionFenceImage(session)).isEqualTo(fencesBefore);
-        var settled = session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId());
-        assertThat(settled.get("account_denial_id", UUID.class)).isEqualTo(denialId);
-        assertThat(settled.get("account_denial_kind", String.class))
-            .isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED.name());
-      }
+      assertThat(replacementRefused.get()).isEqualTo(attemptOwnerReplacement ? 1 : 0);
+      assertThat(regionFenceImage(session)).isEqualTo(fencesBefore);
+      assertThat(session.gs.capacityLeaseOwnerImage()).isEqualTo(leaseOwnersBefore);
+      var settled = session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId());
+      assertThat(settled.get("account_denial_id", UUID.class)).isEqualTo(denialId);
+      assertThat(settled.get("account_denial_kind", String.class))
+          .isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED.name());
       assertThat(fault.calls.get()).isOne();
       assertThat(fault.outcomeReads.get()).isOne();
       assertThat(session.capacityImage() + session.capacityDecisionImage())
