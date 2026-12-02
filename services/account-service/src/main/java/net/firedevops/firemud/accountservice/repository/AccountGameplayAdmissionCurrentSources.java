@@ -170,6 +170,8 @@ public final class AccountGameplayAdmissionCurrentSources {
     } else {
       lockExactAccountFirst(accountId);
     }
+    var paidPreparation =
+        hasPaidCandidate ? paidSource.prepare(dsl, workloadNamespace, tenantId) : null;
     CallerSources caller = null;
     SourceSelection selected;
     if (!hasPaidCandidate || !requalifyPaidMembership) {
@@ -183,8 +185,6 @@ public final class AccountGameplayAdmissionCurrentSources {
     if (caller != null && !hasPaidCandidate) {
       requireCurrentDemo(caller.snapshot(), tenantId, selected.checkpoint());
     }
-    var paidPreparation =
-        hasPaidCandidate ? paidSource.prepare(dsl, workloadNamespace, tenantId) : null;
     return new Prepared(selected, paidSource, paidPreparation);
   }
 
