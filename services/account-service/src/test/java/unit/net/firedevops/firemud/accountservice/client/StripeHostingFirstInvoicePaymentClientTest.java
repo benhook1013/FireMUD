@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -27,6 +28,7 @@ import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.CommandClaim;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -86,6 +88,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
             "/v1/payment_intents/pi_exact/confirm");
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
+    assertThat(transport.methods.stream().filter(RequestMethod.GET::equals).count()).isEqualTo(2);
     assertThat(transport.params.get(2))
         .containsEntry("payment_method", "pm_exact")
         .containsEntry("use_stripe_sdk", true);
@@ -94,14 +97,198 @@ class StripeHostingFirstInvoicePaymentClientTest {
         .allSatisfy(options -> assertThat(options.getMaxNetworkRetries()).isZero());
   }
 
+  @Test
+  void actionResponseArrivingAtConsentExpiryDoesNotReturnHandoff() {
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW);
+    var transport =
+        new Transport(
+            invoice("requires_confirmation"),
+            intent("requires_confirmation"),
+            intent("requires_action"));
+    transport.afterProviderResponse = () -> when(clock.instant()).thenReturn(NOW.plusSeconds(120));
+
+    assertThatThrownBy(() ->
+            client(transport, clock)
+                .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact existing first-invoice provider binding refused");
+    assertThat(transport.methods)
+        .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
+    assertThat(transport.methods.stream().filter(RequestMethod.POST::equals).count()).isOne();
+  }
+
+  @Test
+  void checkoutCaptureQualifiesUnassignedIntentAndRefusesMissingStatus() throws Exception {
+    var dispatch = mock(ProviderDispatch.class);
+    when(dispatch.readyForProviderIo()).thenReturn(true);
+    when(dispatch.expectedBinding("sub_exact"))
+        .thenReturn(
+            new StripeHostingSubscriptionObserver.ExpectedBinding(
+                "sub_exact",
+                INVOICE.subscriptionId(),
+                "cus_exact",
+                "pm_exact",
+                "price_exact",
+                1,
+                StripeHostingSubscriptionObserver.OperationType.SUBSCRIPTION_PROVISIONING,
+                INVOICE.creationRequestId(),
+                false));
+    String subscription =
+        """
+        {"object":"subscription","id":"sub_exact","customer":"cus_exact",
+         "default_payment_method":"pm_exact","livemode":false,"status":"incomplete",
+         "latest_invoice":"in_exact","created":CREATED_EPOCH,"metadata":{"firemud_operation_id":"CREATION_REQUEST",
+         "firemud_subscription_id":"SUBSCRIPTION_ID"}}
+        """
+            .replace("CREATED_EPOCH", Long.toString(NOW.getEpochSecond()))
+            .replace("CREATION_REQUEST", INVOICE.creationRequestId().toString())
+            .replace("SUBSCRIPTION_ID", INVOICE.subscriptionId().toString());
+    var transport = new Transport(subscription, unassigned(invoice("requires_payment_method")));
+    var observation = client(transport).capture(dispatch, "sub_exact");
+    assertThat(observation.paymentIntentId()).isEqualTo("pi_exact");
+    assertThat(observation.providerPaymentMethodId()).isEqualTo("pm_exact");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+    assertThat(transport.methods.stream().filter(RequestMethod.GET::equals).count()).isEqualTo(2);
+
+    var wrongDefault = new Transport(subscription.replace("pm_exact", "pm_other"));
+    assertThatThrownBy(() -> client(wrongDefault).capture(dispatch, "sub_exact"))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(wrongDefault.methods).containsExactly(RequestMethod.GET);
+
+    String incompleteIntent =
+        invoice("requires_confirmation").replace(",\"status\":\"requires_confirmation\"", "");
+    var missingStatus = new Transport(subscription, incompleteIntent);
+    assertThatThrownBy(() -> client(missingStatus).capture(dispatch, "sub_exact"))
+        .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(missingStatus.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
+  void exactUnassignedUnpaidIntentUsesReservedMethodAndOriginalOneShotConfirmation()
+      throws Exception {
+    String unpaidInvoice = unassigned(invoice("requires_payment_method"));
+    String unpaidIntent = unassigned(intent("requires_payment_method"));
+    var transport = new Transport(unpaidInvoice, unpaidIntent, intent("requires_action"));
+    var dispatch = dispatch();
+    var provider = client(transport);
+    assertThat(
+            provider.confirm(dispatch, StripeHostingFirstInvoicePaymentClientTest::claim).status())
+        .isEqualTo("requires_action");
+    assertThat(transport.methods)
+        .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
+    assertThat(transport.params.get(2)).containsEntry("payment_method", "pm_exact");
+    assertThat(transport.options.get(2).getIdempotencyKey()).isEqualTo(KEY.toString());
+  }
+
+  @Test
+  void unassignedObservationDoesNotReplaceTheDurableOneShotClaim() throws Exception {
+    var transport =
+        new Transport(
+            unassigned(invoice("requires_payment_method")),
+            unassigned(intent("requires_payment_method")));
+    assertThat(client(transport).confirm(dispatch(), () -> null).status())
+        .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+    assertThat(transport.methods.stream().filter(RequestMethod.GET::equals).count()).isEqualTo(2);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"requires_confirmation", "requires_action", "processing", "succeeded"})
+  void absentMethodInOtherProviderStatesIsNotPreConfirmationEvidence(String status) {
+    var transport = new Transport(unassigned(invoice(status)));
+    assertThatThrownBy(() ->
+            client(transport)
+                .confirm(
+                    dispatch(),
+                    () -> {
+                      throw new AssertionError("Unqualified intent cannot claim a command");
+                    }))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(transport.methods).containsExactly(RequestMethod.GET);
+    assertThat(transport.methods.stream().filter(RequestMethod.GET::equals).count()).isOne();
+  }
+
+  @Test
+  void missingMethodRequiresZeroReceivedNoChargeAndConsistentOriginalReads() {
+    String unpaidInvoice = unassigned(invoice("requires_payment_method"));
+    String unpaid = unassigned(intent("requires_payment_method"));
+    for (String conflicting :
+        List.of(
+            unpaid.replace("\"amount_received\":0", "\"amount_received\":1"),
+            unpaid.replace(
+                "\"object\":\"payment_intent\"",
+                "\"latest_charge\":\"ch_prior\",\"object\":\"payment_intent\""),
+            unpaid.replace("\"pi_exact\"", "\"pi_other\""),
+            unpaid.replace("\"cus_exact\"", "\"cus_other\""),
+            intent("requires_payment_method"),
+            intent("requires_payment_method").replace("pm_exact", "pm_conflict"))) {
+      var transport = new Transport(unpaidInvoice, conflicting);
+      assertThatThrownBy(() ->
+              client(transport)
+                  .confirm(
+                      dispatch(),
+                      () -> {
+                        throw new AssertionError("Contradictory intent cannot claim a command");
+                      }))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+    }
+  }
+
+  @Test
+  void missingMethodNeverQualifiesOrdinaryReadOrAlreadyClaimedConfirmation() {
+    String unpaidInvoice = unassigned(invoice("requires_payment_method"));
+    var readTransport = new Transport(unpaidInvoice);
+    assertThatThrownBy(() -> client(readTransport).observe(INVOICE))
+        .isInstanceOf(IllegalStateException.class);
+    var recoveryTransport = new Transport(unpaidInvoice);
+    var recovery = dispatch();
+    when(recovery.initialCommandAvailable()).thenReturn(false);
+    assertThatThrownBy(() ->
+            client(recoveryTransport)
+                .confirm(
+                    recovery,
+                    () -> {
+                      throw new AssertionError("Recovery cannot claim");
+                    }))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(readTransport.methods).containsExactly(RequestMethod.GET);
+    assertThat(recoveryTransport.methods).containsExactly(RequestMethod.GET);
+  }
+
+  @Test
+  void providerConfirmationResponseStillRequiresExactReservedMethod() {
+    var transport =
+        new Transport(
+            unassigned(invoice("requires_payment_method")),
+            unassigned(intent("requires_payment_method")),
+            unassigned(intent("requires_action")));
+    assertThatThrownBy(() ->
+            client(transport)
+                .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(transport.methods)
+        .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"requires_action", "processing", "succeeded"})
   void recoveryOfAlreadyDispatchedIntentNeverConfirmsOrCreatesAnother(String status)
       throws Exception {
     var transport = new Transport(invoice(status), intent(status));
+    var spent = dispatch();
+    when(spent.initialCommandAvailable()).thenReturn(false);
+    when(spent.takeInitialCommandPermission()).thenReturn(false);
     var handoff =
-        client(transport).confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim);
+        client(transport)
+            .confirm(
+                spent,
+                () -> {
+                  throw new AssertionError("Post-claim recovery cannot claim a command");
+                });
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+    assertThat(transport.methods.stream().filter(RequestMethod.GET::equals).count()).isEqualTo(2);
     assertThat(handoff.status()).isEqualTo(status);
     assertThat(handoff.clientSecret())
         .isEqualTo("requires_action".equals(status) ? "pi_exact_secret_controlled" : null);
@@ -123,10 +310,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
           default -> "sub_exact";
         };
     var transport = new Transport(response.replace(needle, replacement));
-    assertThatThrownBy(
-            () ->
-                client(transport)
-                    .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
+    assertThatThrownBy(() ->
+            client(transport)
+                .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods).containsExactly(RequestMethod.GET);
   }
@@ -163,7 +349,13 @@ class StripeHostingFirstInvoicePaymentClientTest {
             () -> provider.confirm(original, StripeHostingFirstInvoicePaymentClientTest::claim))
         .isInstanceOf(com.stripe.exception.ApiConnectionException.class);
     assertThat(
-            provider.confirm(original, StripeHostingFirstInvoicePaymentClientTest::claim).status())
+            provider
+                .confirm(
+                    original,
+                    () -> {
+                      throw new AssertionError("Retry of lost response cannot claim again");
+                    })
+                .status())
         .isEqualTo("requires_action");
     assertThat(transport.methods.stream().filter(RequestMethod.POST::equals).count()).isOne();
     assertThat(transport.paths)
@@ -176,11 +368,46 @@ class StripeHostingFirstInvoicePaymentClientTest {
         new Transport(
             invoice("requires_confirmation"),
             intent("requires_confirmation").replace("\"amount\":2400", "\"amount\":2500"));
-    assertThatThrownBy(
-            () ->
-                client(transport)
-                    .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
+    assertThatThrownBy(() ->
+            client(transport)
+                .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"requires_action", "processing", "succeeded"})
+  void advancedExpandedIntentCannotClaimAnInitialCommandFromAnOlderDirectRead(String status) {
+    var transport = new Transport(invoice(status), intent("requires_confirmation"));
+    var dispatch = dispatch();
+
+    assertThatThrownBy(() ->
+            client(transport)
+                .confirm(
+                    dispatch,
+                    () -> {
+                      throw new AssertionError(
+                          "Contradictory reads must not reach the command claim");
+                    }))
+        .isInstanceOf(IllegalStateException.class);
+    verify(dispatch, never()).takeInitialCommandPermission();
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
+  void directProcessingReadCanRecoverWithoutClaimAfterAnEligibleExpandedRead() throws Exception {
+    var transport = new Transport(invoice("requires_confirmation"), intent("processing"));
+    var dispatch = dispatch();
+    var handoff =
+        client(transport)
+            .confirm(
+                dispatch,
+                () -> {
+                  throw new AssertionError(
+                      "Read-only provider recovery must not reach the command claim");
+                });
+    assertThat(handoff.status()).isEqualTo("processing");
+    verify(dispatch, never()).takeInitialCommandPermission();
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
 
@@ -190,14 +417,13 @@ class StripeHostingFirstInvoicePaymentClientTest {
         new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
     var dispatch = dispatch();
     when(dispatch.validUntil()).thenReturn(NOW.plusSeconds(1));
-    assertThatThrownBy(
-            () ->
-                client(transport)
-                    .confirm(
-                        dispatch,
-                        () -> {
-                          throw new AssertionError("Expired dispatch budget reached the claim");
-                        }))
+    assertThatThrownBy(() ->
+            client(transport)
+                .confirm(
+                    dispatch,
+                    () -> {
+                      throw new AssertionError("Expired dispatch budget reached the claim");
+                    }))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
@@ -258,10 +484,8 @@ class StripeHostingFirstInvoicePaymentClientTest {
     var original = dispatch();
     when(original.validUntil()).thenReturn(NOW);
     when(original.takeInitialCommandPermission()).thenReturn(false);
-    assertThatThrownBy(
-            () ->
-                client(transport)
-                    .confirm(original, StripeHostingFirstInvoicePaymentClientTest::claim))
+    assertThatThrownBy(() ->
+            client(transport).confirm(original, StripeHostingFirstInvoicePaymentClientTest::claim))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods).isEmpty();
   }
@@ -272,7 +496,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
         List.of(
             invoice("succeeded").replace("\"amount_received\":2400", "\"amount_received\":2300"),
             invoice("requires_confirmation").replace("\"amount_due\":2400", "\"amount_due\":2300"),
-            invoice("requires_confirmation").replace("\"has_more\":false", "\"has_more\":true"),
+            invoice("requires_confirmation")
+                .replace("\"lines\":{\"has_more\":false", "\"lines\":{\"has_more\":true"),
+            invoice("requires_confirmation")
+                .replace(
+                    "\"payments\":{\"object\":\"list\",\"has_more\":false",
+                    "\"payments\":{\"object\":\"list\",\"has_more\":true"),
             invoice("requires_confirmation")
                 .replace("\"starting_balance\":0", "\"starting_balance\":100"),
             invoice("requires_confirmation").replace("\"total\":2400", "\"total\":2500"),
@@ -290,7 +519,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
   void terminalUnpaidObservationRequiresVoidedOriginalAndSeparatelyRetrievedCanceledIntent()
       throws Exception {
     var transport = new Transport(terminalInvoice(), intent("canceled"));
-    var evidence = client(transport).observeTerminalUnpaid(INVOICE);
+    var evidence = client(transport).observeTerminalUnpaid(INVOICE, false);
 
     assertThat(evidence.invoiceId()).isEqualTo("in_exact");
     assertThat(evidence.paymentIntentId()).isEqualTo("pi_exact");
@@ -304,6 +533,41 @@ class StripeHostingFirstInvoicePaymentClientTest {
         .containsEntry("expand", List.of("payments.data.payment.payment_intent"));
     assertThat(transport.options)
         .allSatisfy(options -> assertThat(options.getMaxNetworkRetries()).isZero());
+  }
+
+  @Test
+  void terminalUnpaidObservationAcceptsMatchingCanceledUnassignedIntentWithoutCharge()
+      throws Exception {
+    var transport = new Transport(unassigned(terminalInvoice()), unassigned(intent("canceled")));
+
+    var evidence = client(transport).observeTerminalUnpaid(INVOICE, true);
+
+    assertThat(evidence.intentMethodUnassigned()).isTrue();
+    assertThat(evidence.tupleDigest()).isEqualTo(INVOICE.digest());
+    assertThat(transport.paths)
+        .containsExactly("/v1/invoices/in_exact", "/v1/payment_intents/pi_exact");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
+  void terminalUnpaidObservationRefusesConflictingMethodOrChargeOnUnassignedIntent() {
+    String unassignedInvoice = unassigned(terminalInvoice());
+    String unassignedIntent = unassigned(intent("canceled"));
+    String chargedIntent =
+        unassignedIntent.replace(
+            "\"payment_method\":null", "\"payment_method\":null,\"latest_charge\":\"ch_prior\"");
+    var transports =
+        List.of(
+            new Transport(unassignedInvoice, intent("canceled")),
+            new Transport(terminalInvoice(), unassignedIntent),
+            new Transport(unassignedInvoice, chargedIntent),
+            new Transport(
+                unassignedInvoice.replace(unassignedIntent, chargedIntent), unassignedIntent));
+    for (var transport : transports) {
+      assertThatThrownBy(() -> client(transport).observeTerminalUnpaid(INVOICE, true))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(transport.methods).allMatch(method -> method == RequestMethod.GET);
+    }
   }
 
   @Test
@@ -333,7 +597,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
             NOW.minusSeconds(100));
     var transport = new Transport(terminalInvoice(), intent("canceled"));
 
-    assertThat(client(transport).observeTerminalUnpaid(expired).observedAt()).isEqualTo(NOW);
+    assertThat(client(transport).observeTerminalUnpaid(expired, false).observedAt()).isEqualTo(NOW);
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
 
@@ -344,11 +608,16 @@ class StripeHostingFirstInvoicePaymentClientTest {
             terminalInvoice().replace("\"status\":\"void\"", "\"status\":\"paid\""),
             terminalInvoice().replace("\"amount_paid\":0", "\"amount_paid\":1"),
             terminalInvoice().replace("\"amount_remaining\":0", "\"amount_remaining\":1"),
-            terminalInvoice().replace("\"has_more\":false", "\"has_more\":true"),
+            terminalInvoice()
+                .replace("\"lines\":{\"has_more\":false", "\"lines\":{\"has_more\":true"),
+            terminalInvoice()
+                .replace(
+                    "\"payments\":{\"object\":\"list\",\"has_more\":false",
+                    "\"payments\":{\"object\":\"list\",\"has_more\":true"),
             terminalInvoice().replace("\"price\":\"price_exact\"", "\"price\":\"price_other\""),
             terminalInvoice().replace("\"id\":\"pi_exact\"", "\"id\":\"pi_other\""))) {
       var transport = new Transport(response, intent("canceled"));
-      assertThatThrownBy(() -> client(transport).observeTerminalUnpaid(INVOICE))
+      assertThatThrownBy(() -> client(transport).observeTerminalUnpaid(INVOICE, false))
           .isInstanceOf(IllegalStateException.class);
       assertThat(transport.methods).containsExactly(RequestMethod.GET);
     }
@@ -362,7 +631,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
             intent("canceled").replace("\"amount_received\":0", "\"amount_received\":1"),
             intent("canceled").replace("\"status\":\"canceled\"", "\"status\":\"succeeded\""))) {
       var transport = new Transport(terminalInvoice(), response);
-      assertThatThrownBy(() -> client(transport).observeTerminalUnpaid(INVOICE))
+      assertThatThrownBy(() -> client(transport).observeTerminalUnpaid(INVOICE, false))
           .isInstanceOf(IllegalStateException.class);
       assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
     }
@@ -371,12 +640,11 @@ class StripeHostingFirstInvoicePaymentClientTest {
   @Test
   void forgedUncommittedDispatchAndAmbientSqlRefuseBeforeProviderIo() {
     var transport = new Transport();
-    assertThatThrownBy(
-            () ->
-                client(transport)
-                    .confirm(
-                        mock(ConfirmationDispatch.class),
-                        StripeHostingFirstInvoicePaymentClientTest::claim))
+    assertThatThrownBy(() ->
+            client(transport)
+                .confirm(
+                    mock(ConfirmationDispatch.class),
+                    StripeHostingFirstInvoicePaymentClientTest::claim))
         .isInstanceOf(IllegalStateException.class);
     TransactionSynchronizationManager.setActualTransactionActive(true);
     assertThatThrownBy(() -> client(transport).observe(INVOICE))
@@ -399,6 +667,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
     var dispatch = mock(ConfirmationDispatch.class);
     when(dispatch.invoice()).thenReturn(INVOICE);
     when(dispatch.independentlyRead()).thenReturn(true);
+    when(dispatch.initialCommandAvailable()).thenReturn(true);
     when(dispatch.takeInitialCommandPermission()).thenReturn(true);
     when(dispatch.providerIdempotencyId()).thenReturn(KEY);
     when(dispatch.validUntil()).thenReturn(NOW.plusSeconds(120));
@@ -435,14 +704,13 @@ class StripeHostingFirstInvoicePaymentClientTest {
   void failedOrUncertainDurableClaimNeverSendsProviderCommand() {
     var transport =
         new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
-    assertThatThrownBy(
-            () ->
-                client(transport)
-                    .confirm(
-                        dispatch(),
-                        () -> {
-                          throw new IllegalStateException("claim commit unknown");
-                        }))
+    assertThatThrownBy(() ->
+            client(transport)
+                .confirm(
+                    dispatch(),
+                    () -> {
+                      throw new IllegalStateException("claim commit unknown");
+                    }))
         .hasMessageContaining("claim commit unknown");
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
@@ -457,6 +725,10 @@ class StripeHostingFirstInvoicePaymentClientTest {
         clock,
         Duration.ofMillis(250),
         Duration.ofSeconds(1));
+  }
+
+  private static String unassigned(String response) {
+    return response.replace("\"payment_method\":\"pm_exact\"", "\"payment_method\":null");
   }
 
   private static String intent(String status) {
@@ -493,6 +765,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
   private static final class Transport implements StripeResponseGetter {
     private final List<String> responses;
     private boolean loseConfirmationResponse;
+    private Runnable afterProviderResponse = () -> {};
     private final List<String> paths = new ArrayList<>();
     private final List<RequestMethod> methods = new ArrayList<>();
     private final List<Map<String, Object>> params = new ArrayList<>();
@@ -524,7 +797,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
         throw new com.stripe.exception.ApiConnectionException(
             "Controlled lost confirmation response");
       }
-      return (T) com.stripe.net.ApiResource.GSON.fromJson(responses.get(index), type);
+      T response = (T) com.stripe.net.ApiResource.GSON.fromJson(responses.get(index), type);
+      if (method == RequestMethod.POST) afterProviderResponse.run();
+      return response;
     }
 
     @Override

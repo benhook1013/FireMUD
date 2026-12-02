@@ -3,45 +3,6 @@ name: Build Runtime Images
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-    paths:
-      - 'build.gradle.kts'
-      - 'settings.gradle.kts'
-      - 'gradle.properties'
-      - 'gradlew'
-      - 'gradlew.bat'
-      - 'buildSrc/**'
-      - 'gradle/**'
-      - 'protos/**'
-      - 'docker/**'
-      - '.dockerignore'
-      - '.github/workflows/runtime-images.yml'
-      - '.github/workflows/publish-pr-runtime-images.yml'
-      - '.github/workflows/smoke.yml'
-      - '.github/workflows/smoke-full.yml'
-      - 'services/**'
-      - '.github/actions/load-workflow-tool-versions/**'
-      - '.github/actions/setup-python/**'
-      - '.python-version'
-      - 'config/workflow-tool-versions.env'
-      - 'config/python/smoke-requirements.txt'
-      - 'config/python/smoke-requirements.in'
-      - 'dev-tools/build-compose-service-jars.sh'
-      - 'dev-tools/validation/run-gradle-with-dependency-recovery.sh'
-      - 'dev-tools/validation/run-locked-gradle.sh'
-      - 'dev-tools/validation/gradle-run-supervisor.py'
-      - 'dev-tools/build-local-smoke-images.sh'
-      - 'dev-tools/backups/verify-backups.sh'
-      - 'dev-tools/backups/pg-dump-s3-selection.shlib'
-      - 'dev-tools/backups/smoke-backup-verifier-image.sh'
-      - 'docker/backup-verifier.Dockerfile'
-      - 'dev-tools/certs/generate-dev-certs.sh'
-      - 'dev-tools/minio/**'
-      - 'dev-tools/hosted/controller/smoke-paused-controller-image.sh'
-      - 'dev-tools/smoke/**'
-      - 'dev-tools/verify-compose-health.sh'
-      - 'dev-tools/verify-fresh-bootstrap.sh'
-      - 'dev-tools/verify-restart-state.sh'
-      - 'dev-tools/verify-smoke-images.sh'
   workflow_run:
     workflows: ["CI — Validation"]
     types: [completed]
@@ -49,19 +10,170 @@ on:
     types: [pr-runtime-base-refresh]
   workflow_dispatch:
 
-run-name: Build Runtime Images ${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('secure-pr-artifact pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}
+run-name: Build Runtime Images ${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}
 
 permissions:
   contents: read
 
+# GitHub rejects queue: max together with a cancelling run, so the workflow
+# group never cancels. Typed refresh tuples and protected commits queue every
+# pending request, so a main request cannot replace a pending develop
+# publication of the same commit. Each PR run has its own group here; the PR
+# build jobs below cancel the PR's older build at job level instead.
 concurrency:
-  group: runtime-images-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha)) || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number != '' && github.event.client_payload.base_sha != '' && github.event.client_payload.head_sha != '' && github.event.client_payload.merge_sha != '' && format('pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.client_payload.pr_number, github.event.client_payload.base_sha, github.event.client_payload.head_sha, github.event.client_payload.merge_sha)) || (github.event_name == 'repository_dispatch' && format('repository-dispatch-run-{0}', github.run_id)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && format('ci-pr-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && format('branch-{0}', github.event.workflow_run.head_branch)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required' }}
-  cancel-in-progress: true
+  group: runtime-images-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}-run-{1}', github.event.pull_request.number, github.run_id)) || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number != '' && github.event.client_payload.base_sha != '' && github.event.client_payload.head_sha != '' && github.event.client_payload.merge_sha != '' && format('pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.client_payload.pr_number, github.event.client_payload.base_sha, github.event.client_payload.head_sha, github.event.client_payload.merge_sha)) || (github.event_name == 'repository_dispatch' && format('repository-dispatch-run-{0}', github.run_id)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && format('ci-pr-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop') && format('protected-sha-{0}', github.event.workflow_run.head_sha)) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && format('protected-sha-{0}', github.sha)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && format('ci-push-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && format('metadata-{0}', github.run_id) || 'required' }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
+  changes:
+    name: Detect Smoke-Relevant Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    # Runs for every event except a metadata-only PR edit: a skipped ancestor
+    # would also skip later jobs whose conditions lack a status function.
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null }}
+    outputs:
+      run_smoke_full: ${{ steps.compute.outputs.run_smoke_full }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Compute smoke scope
+        id: compute
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            // Non-PR events classify nothing here; their own jobs decide scope.
+            if (context.eventName !== "pull_request") {
+              core.setOutput("run_smoke_full", "true");
+              return;
+            }
+            // Classify the exact test merge this run builds. The live PR file list
+            // can already describe a later head.
+            const base = context.payload.pull_request.base.sha;
+            const merge = context.sha;
+            let fileEntries = [];
+            let fileListComplete = false;
+            try {
+              const {data: comparison} = await github.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+                ...context.repo, basehead: `${base}...${merge}`, page: 1, per_page: 1,
+              });
+              fileEntries = Array.isArray(comparison?.files) ? comparison.files : [];
+              // Only a merge whose ordered parents are the event base and head may skip
+              // smoke; otherwise image-meta resolves the exact merge and smoke runs.
+              const {data: commit} = await github.request("GET /repos/{owner}/{repo}/commits/{ref}", {
+                ...context.repo, ref: merge,
+              });
+              const parents = (commit?.parents ?? []).map((parent) => parent?.sha);
+              fileListComplete = parents.length === 2 && parents[0] === base &&
+                parents[1] === context.payload.pull_request.head.sha &&
+                comparison?.base_commit?.sha === base && comparison.merge_base_commit?.sha === base &&
+                comparison.status === "ahead" && Array.isArray(comparison.files) && comparison.files.length < 300;
+            } catch (error) {
+              core.warning(`Test-merge comparison unavailable: ${error.message}`);
+            }
+            const fileEntriesValid = fileEntries.every((file) =>
+              file &&
+              typeof file === "object" &&
+              typeof file.filename === "string" &&
+              file.filename.length > 0 &&
+              (file.previous_filename === undefined ||
+                (typeof file.previous_filename === "string" && file.previous_filename.length > 0))
+            );
+            const files = fileEntriesValid
+              ? fileEntries.flatMap((file) =>
+                  [file.filename, file.previous_filename].filter(Boolean)
+                )
+              : [];
+
+            if (!fileListComplete || !fileEntriesValid) {
+              core.warning("PR file-list detection was incomplete; requiring full-stack smoke.");
+              core.setOutput("run_smoke_full", "true");
+              return;
+            }
+
+            const docsOnlyPredicate = (file) =>
+              file === "AGENTS.md" ||
+              file === "mkdocs.yml" ||
+              file.startsWith("design/") ||
+              file.startsWith("dev-tools/docs/") ||
+              // Markdown under src/main/ is a packaged resource, so it is runtime input.
+              (file.endsWith(".md") && !file.includes("/src/main/"));
+
+            const frontendOnlyPredicate = (file) =>
+              file.startsWith("web-client/") ||
+              file.startsWith("config/openapi/");
+
+            const fullRelevantPrefixes = [
+              "buildSrc/",
+              "gradle/",
+              "protos/",
+              "docker/",
+              "services/",
+              ".github/actions/load-workflow-tool-versions/",
+              ".github/actions/setup-python/",
+              ".github/actions/setup-gh/",
+              ".env.sample",
+              "dev-tools/certs/ensure-dev-certs.sh",
+              "dev-tools/smoke/",
+              "dev-tools/minio/",
+            ];
+            const fullRelevantFiles = new Set([
+              "build.gradle.kts",
+              "settings.gradle.kts",
+              "gradle.properties",
+              "gradlew",
+              "gradlew.bat",
+              ".dockerignore",
+              ".python-version",
+              ".github/actions/load-workflow-tool-versions/action.yml",
+                ".github/workflows/smoke-full.yml",
+              ".github/workflows/runtime-images.yml",
+              ".github/workflows/publish-pr-runtime-images.yml",
+              "config/workflow-tool-versions.env",
+              "config/python/smoke-requirements.txt",
+              "config/python/smoke-requirements.in",
+              "dev-tools/build-compose-service-jars.sh",
+              "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
+              "dev-tools/validation/run-locked-gradle.sh",
+              "dev-tools/validation/gradle-run-supervisor.py",
+              "dev-tools/build-local-smoke-images.sh",
+              "dev-tools/backups/verify-backups.sh",
+              "dev-tools/backups/pg-dump-s3-selection.shlib",
+              "dev-tools/backups/smoke-backup-verifier-image.sh",
+              "dev-tools/certs/generate-dev-certs.sh",
+              "dev-tools/verify-compose-health.sh",
+              "dev-tools/verify-fresh-bootstrap.sh",
+              "dev-tools/verify-restart-state.sh",
+              "dev-tools/verify-smoke-images.sh",
+              "dev-tools/hosted/controller/smoke-paused-controller-image.sh",
+            ]);
+
+            const nonDocFiles = files.filter((file) => !docsOnlyPredicate(file));
+            const nonDocsAreFrontendOnly =
+              nonDocFiles.length > 0 && nonDocFiles.every((file) => frontendOnlyPredicate(file));
+
+            if (nonDocFiles.length === 0 || nonDocsAreFrontendOnly) {
+              core.setOutput("run_smoke_full", "false");
+              return;
+            }
+
+            const runSmokeFull = nonDocFiles.some(
+              (file) =>
+                fullRelevantFiles.has(file) ||
+                fullRelevantPrefixes.some((prefix) => file.startsWith(prefix))
+            );
+            core.setOutput("run_smoke_full", runSmokeFull ? "true" : "false");
+
   image-meta:
     name: Derive Runtime Image Metadata
-    if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null)) || (github.event_name == 'repository_dispatch' && github.event.action == 'pr-runtime-base-refresh') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop')) }}
+    needs: [changes]
+    if: ${{ !cancelled() && ((github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.run_smoke_full == 'true') || (github.event_name == 'repository_dispatch' && github.event.action == 'pr-runtime-base-refresh') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop'))) }}
     runs-on: ubuntu-latest
     outputs:
       pr_number: ${{ steps.meta.outputs.pr_number }}
@@ -71,19 +183,21 @@ jobs:
       merge_sha: ${{ steps.meta.outputs.merge_sha }}
       head_branch: ${{ steps.meta.outputs.head_branch }}
       checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      head_current: ${{ steps.meta.outputs.head_current }}
       image_tag: ${{ steps.meta.outputs.image_tag }}
       candidate_tag: ${{ steps.meta.outputs.candidate_tag }}
       base_image: ${{ steps.meta.outputs.base_image }}
-      canonical_play_transition: ${{ steps.meta.outputs.canonical_play_transition }}
       runtime_smoke_required: ${{ steps.smoke_scope.outputs.runtime_smoke_required }}
       controller_smoke_required: ${{ steps.smoke_scope.outputs.controller_smoke_required }}
+      skip_build: ${{ steps.published.outputs.skip_build }}
     permissions:
       actions: read
       contents: read
+      packages: read # Check existing pr-merge tags before a typed refresh rebuilds.
       pull-requests: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -118,7 +232,6 @@ jobs:
           BASE_REF=""
           BASE_SHA=""
           MERGE_SHA=""
-          CANONICAL_PLAY_TRANSITION=false
           if [ "$EVENT_NAME" = "pull_request" ]; then
             PR_NUMBER="$EVENT_PR_NUMBER"
             BASE_REF="$EVENT_BASE_REF"
@@ -135,16 +248,33 @@ jobs:
               echo "PR event base/head SHAs are not lowercase 40-character commit SHAs." >&2
               exit 1
             }
-            merge_commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_SHA}")"
-            jq -e \
-              --arg base_sha "$BASE_SHA" \
-              --arg head_sha "$HEAD_SHA" \
-              --arg merge_sha "$MERGE_SHA" \
-              '.sha == $merge_sha and (.parents | type) == "array" and (.parents | length) == 2 and .parents[0].sha == $base_sha and .parents[1].sha == $head_sha' \
-              <<<"$merge_commit_json" >/dev/null || {
-                echo "PR event merge commit does not have the event's exact base/head parents; refusing a stale PR artifact." >&2
+            exact_merge() {
+              gh api "repos/${GITHUB_REPOSITORY}/commits/$1" | jq -e \
+                --arg base_sha "$BASE_SHA" \
+                --arg head_sha "$HEAD_SHA" \
+                --arg merge_sha "$1" \
+                '.sha == $merge_sha and (.parents | type) == "array" and (.parents | length) == 2 and .parents[0].sha == $base_sha and .parents[1].sha == $head_sha' \
+                >/dev/null
+            }
+            if ! exact_merge "$MERGE_SHA"; then
+              # A retarget edit can carry the previous test merge. Build GitHub's
+              # recomputed merge instead when its parents are exactly the event's.
+              MERGE_SHA=""
+              for attempt in 1 2 3 4 5 6; do
+                live_merge="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.merge_commit_sha // ""')" || live_merge=""
+                if [[ "$live_merge" =~ ^[0-9a-f]{40}$ ]] && exact_merge "$live_merge"; then
+                  MERGE_SHA="$live_merge"
+                  break
+                fi
+                (( attempt < 6 )) && sleep 10
+              done
+              [[ -n "$MERGE_SHA" ]] || {
+                echo "No PR test merge has the event's exact base/head parents; refusing a stale PR artifact." >&2
                 exit 1
               }
+              CHECKOUT_REF="$MERGE_SHA"
+              echo "Event merge was stale; building recomputed test merge ${MERGE_SHA}."
+            fi
           elif [ "$EVENT_NAME" = "repository_dispatch" ]; then
             [[ "$EVENT_ACTION" == "pr-runtime-base-refresh" ]] || {
               echo "Runtime PR refresh requires the typed pr-runtime-base-refresh dispatch." >&2
@@ -161,6 +291,8 @@ jobs:
             HEAD_SHA="$EVENT_HEAD_SHA"
             HEAD_BRANCH=""
             CHECKOUT_REF="$MERGE_SHA"
+            # The payload is untrusted: any writer can send this dispatch.
+            # Everything below is rechecked against the live API.
             [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,50}$ ]] || {
               echo "Runtime PR refresh payload has an invalid pull request number." >&2
               exit 1
@@ -220,12 +352,6 @@ jobs:
                 echo "Runtime PR refresh merge commit does not have the exact current base/head parents." >&2
                 exit 1
               }
-            # Only the verified live same-repository PR can authorize this
-            # diagnostic marker; dispatch payload labels carry no authority.
-            if jq -e '(.labels | type) == "array" and any(.labels[]; .name == "canonical-play-transition")' \
-              <<<"$pull_request_json" >/dev/null; then
-              CANONICAL_PLAY_TRANSITION=true
-            fi
           elif [ "${{ github.event_name }}" = "workflow_run" ]; then
             [[ "${{ github.event.workflow_run.event }}" == "push" ]] || {
               echo "Runtime branch publication requires a CI push workflow run." >&2
@@ -253,6 +379,29 @@ jobs:
               echo "Runtime branch publication is restricted to main or develop." >&2
               exit 1
             }
+            current_head="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_BRANCH}" --jq '.object.sha')"
+            [[ "$current_head" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "Runtime publication could not prove the live ${HEAD_BRANCH} head." >&2
+              exit 1
+            }
+            if [[ "$current_head" != "$HEAD_SHA" ]]; then
+              echo "Skipping runtime builds for obsolete ${HEAD_BRANCH}@${HEAD_SHA}; current head is ${current_head}."
+              exit 0
+            fi
+          fi
+
+          # A delayed run of a superseded comparison (older head, or base before a
+          # retarget) must not enter the per-PR smoke groups, where it would cancel
+          # the current comparison's smoke. An unreadable PR counts as current so
+          # the gate still gets proof.
+          HEAD_CURRENT=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            live_pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '"\(.head.sha // "") \(.base.ref // "")"')" || live_pr=""
+            read -r live_head live_base_ref <<<"$live_pr" || true
+            if [[ -n "${live_head:-}" && ( "$live_head" != "$HEAD_SHA" || "${live_base_ref:-}" != "$BASE_REF" ) ]]; then
+              HEAD_CURRENT=false
+              echo "::notice::PR now compares ${live_head} against ${live_base_ref}; skipping smoke for superseded ${HEAD_SHA} against ${BASE_REF}."
+            fi
           fi
 
           if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "repository_dispatch" ]; then
@@ -275,14 +424,45 @@ jobs:
             echo "merge_sha=${MERGE_SHA}"
             echo "head_branch=${HEAD_BRANCH}"
             echo "checkout_ref=${CHECKOUT_REF}"
+            echo "head_current=${HEAD_CURRENT}"
             echo "image_tag=${IMAGE_TAG}"
             echo "candidate_tag=${CANDIDATE_TAG}"
             echo "base_image=${BASE_IMAGE}"
-            echo "canonical_play_transition=${CANONICAL_PLAY_TRANSITION}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Log in to GHCR for the publication check
+        if: ${{ github.event_name == 'repository_dispatch' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # One rule: build only when no pr-merge tag exists. Tags are write-once and
+      # the publisher serializes per merge and leaves a complete set alone, so a
+      # duplicate build only costs CI time. Any existing tag means a publisher has
+      # already started; a rebuild cannot complete a partial set.
+      - name: Skip a refresh whose PR merge images are already being published
+        id: published
+        if: ${{ github.event_name == 'repository_dispatch' }}
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
+        run: |
+          set -euo pipefail
+          source ./dev-tools/hosted/shared/protected-runtime-image-registry.sh
+          pr_merge_publication_state "$MERGE_SHA" state
+          case "$state" in
+            none) echo "skip_build=false" >> "$GITHUB_OUTPUT" ;;
+            complete) echo "skip_build=true" >> "$GITHUB_OUTPUT"
+              echo "All pr-merge-${MERGE_SHA} runtime images already exist; skipping the rebuild." ;;
+            *) echo "skip_build=true" >> "$GITHUB_OUTPUT"
+              echo "::warning title=Partial PR runtime publication::Some pr-merge-${MERGE_SHA} tags exist. A running publisher will finish them; otherwise this is a manual hold: re-run the original publisher while its source archive exists, or delete the partial tags or push a new PR head." ;;
+          esac
+
       - name: Verify successful CI push for manual publication
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.meta.outputs.head_sha != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SHA: ${{ steps.meta.outputs.head_sha }}
@@ -303,30 +483,36 @@ jobs:
       - name: Detect PR smoke scopes
         id: smoke_scope
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          VERIFIED_BASE_SHA: ${{ steps.meta.outputs.base_sha }}
+          VERIFIED_MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
         with:
           script: |
             let runtimeSmokeRequired = true;
             let controllerSmokeRequired = true;
             if (context.eventName === "pull_request" || context.eventName === "repository_dispatch") {
               try {
-                const pullNumber = context.eventName === "pull_request"
-                  ? context.payload.pull_request.number
-                  : context.payload.client_payload.pr_number;
-                const changedFiles = await github.paginate(
-                  github.rest.pulls.listFiles,
-                  {
+                let changedFiles;
+                {
+                  // Classify the verified test merge this run builds; a live PR
+                  // file list can already describe a later head.
+                  const {VERIFIED_BASE_SHA: base, VERIFIED_MERGE_SHA: merge} = process.env;
+                  if (![base, merge].every(sha => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha))) {
+                    throw new Error("missing immutable test-merge comparison");
+                  }
+                  const {data: comparison} = await github.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
                     ...context.repo,
-                    pull_number: pullNumber,
-                    per_page: 100,
-                  },
-                  (response) => response.data
-                );
-                const expectedFileCount = context.eventName === "pull_request"
-                  ? context.payload.pull_request.changed_files
-                  : (await github.rest.pulls.get({
-                    ...context.repo,
-                    pull_number: pullNumber,
-                  })).data.changed_files;
+                    basehead: `${base}...${merge}`,
+                    page: 1, per_page: 1,
+                    request: {signal: AbortSignal.timeout(10000)},
+                  });
+                  if (comparison?.base_commit?.sha !== base || comparison.merge_base_commit?.sha !== base ||
+                      comparison.status !== "ahead" || !Array.isArray(comparison.files) ||
+                      comparison.files.length >= 300) {
+                    throw new Error("incomplete immutable test-merge file comparison");
+                  }
+                  changedFiles = comparison.files;
+                }
                 const validFileEntries = changedFiles.every((file) =>
                   file &&
                   typeof file.filename === "string" &&
@@ -334,7 +520,7 @@ jobs:
                   (file.previous_filename === undefined ||
                     (typeof file.previous_filename === "string" && file.previous_filename.length > 0))
                 );
-                if (!Number.isInteger(expectedFileCount) || changedFiles.length !== expectedFileCount || !validFileEntries) {
+                if (!validFileEntries) {
                   core.warning("PR smoke scope detection was incomplete; running both local smokes.");
                 } else {
                   const paths = changedFiles.flatMap((file) =>
@@ -349,6 +535,9 @@ jobs:
                     "protos/",
                     ".github/actions/load-workflow-tool-versions/",
                     ".github/actions/setup-python/",
+                    ".github/actions/setup-gh/",
+                    ".env.sample",
+                    "dev-tools/certs/ensure-dev-certs.sh",
                   ];
                   const workflowToolAuthorityPath = "config/workflow-tool-versions.env";
                   const runtimeFiles = new Set([
@@ -356,7 +545,6 @@ jobs:
                     ".github/workflows/publish-pr-runtime-images.yml",
                     ".github/workflows/runtime-images.yml",
                     ".github/workflows/smoke-full.yml",
-                    ".github/workflows/smoke.yml",
                     ".github/actions/load-workflow-tool-versions/action.yml",
                     ".python-version",
                     "build.gradle.kts",
@@ -437,7 +625,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -458,13 +646,15 @@ jobs:
               "protos/",
               ".github/actions/load-workflow-tool-versions/",
               ".github/actions/setup-python/",
+              ".github/actions/setup-gh/",
+              ".env.sample",
+              "dev-tools/certs/ensure-dev-certs.sh",
             ];
             const runtimeFiles = new Set([
               ".dockerignore",
               ".github/workflows/publish-pr-runtime-images.yml",
               ".github/workflows/runtime-images.yml",
               ".github/workflows/smoke-full.yml",
-              ".github/workflows/smoke.yml",
               ".github/actions/load-workflow-tool-versions/action.yml",
               ".python-version",
               "build.gradle.kts",
@@ -490,10 +680,6 @@ jobs:
               "gradlew.bat",
               "settings.gradle.kts",
             ]);
-            const runtimeRunEvents = ["pull_request", "repository_dispatch"];
-            const runtimeRunPageSize = 100;
-            const runtimeRunLookbackMilliseconds = 7 * 24 * 60 * 60 * 1000;
-
             const waitForMergeRefresh = async () => {
               await new Promise((resolve) => setTimeout(resolve, 2000));
             };
@@ -522,10 +708,15 @@ jobs:
                 core.warning(`PR #${pullRequest.number} changed-file metadata was incomplete; refreshing its runtime images.`);
                 return true;
               }
+              // A main/develop PR deploys base images for unpackaged Markdown, as the
+              // preview resolver decides; stacked PRs always need their merge images.
+              const protectedBase = ["main", "develop"].includes(pullRequest.base?.ref);
               return files.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean)).some((path) =>
-                runtimeFiles.has(path) ||
-                runtimePrefixes.some((prefix) => path.startsWith(prefix)) ||
-                path.startsWith("services/")
+                !(protectedBase && path.endsWith(".md") && !path.includes("/src/main/")) && (
+                  runtimeFiles.has(path) ||
+                  runtimePrefixes.some((prefix) => path.startsWith(prefix)) ||
+                  path.startsWith("services/")
+                )
               );
             };
 
@@ -637,162 +828,6 @@ jobs:
                 };
               }
               return null;
-            };
-
-            const loadExistingRuntimeRuns = async () => {
-              const readInventory = async (createdSince) => {
-                const inventory = [];
-                let complete = true;
-                let incompleteReason = null;
-                for (const event of runtimeRunEvents) {
-                  const response = await github.rest.actions.listWorkflowRuns({
-                    ...context.repo,
-                    workflow_id: "runtime-images.yml",
-                    event,
-                    created: `${createdSince}..*`,
-                    per_page: runtimeRunPageSize,
-                    page: 1,
-                  });
-                  const payload = response?.data;
-                  if (!payload || !Number.isInteger(payload.total_count) ||
-                    payload.total_count < 0 || !Array.isArray(payload.workflow_runs)) {
-                    throw new Error(`runtime-images ${event} recent run inventory is malformed`);
-                  }
-                  if (payload.total_count > runtimeRunPageSize) {
-                    complete = false;
-                    incompleteReason ??= `runtime-images ${event} has more than ${runtimeRunPageSize} runs since ${createdSince}`;
-                  }
-                  const expectedPageLength = Math.min(payload.total_count, runtimeRunPageSize);
-                  if (payload.workflow_runs.length !== expectedPageLength) {
-                    throw new Error(`runtime-images ${event} recent run inventory is incomplete`);
-                  }
-                  inventory.push(...payload.workflow_runs);
-                }
-                return {complete, runs: inventory, reason: incompleteReason};
-              };
-
-              const createdSince = new Date(Date.now() - runtimeRunLookbackMilliseconds).toISOString();
-              const initial = await readInventory(createdSince);
-              if (initial.complete) {
-                return initial;
-              }
-
-              const inFlightStatuses = ["queued", "waiting", "requested", "pending", "in_progress"];
-              const inFlightRuns = initial.runs.filter((run) => inFlightStatuses.includes(run?.status));
-              if (inFlightRuns.length === 0) {
-                return initial;
-              }
-
-              const validTimestamp = (value) => typeof value === "string" &&
-                /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) &&
-                Number.isFinite(Date.parse(value));
-              if (inFlightRuns.some((run) => !runtimeRunEvents.includes(run.event) ||
-                !Number.isSafeInteger(run.id) || run.id <= 0 || !validTimestamp(run.created_at))) {
-                return {
-                  ...initial,
-                  reason: "truncated recent inventory contains an in-flight run without a valid event, id, or creation timestamp",
-                };
-              }
-
-              const refinementSince = inFlightRuns
-                .map((run) => run.created_at)
-                .sort()[0];
-              // The inclusive created lower bound makes the refined pages a complete candidate set without relying on API ordering.
-              const refined = await readInventory(refinementSince);
-              if (!refined.complete) {
-                return {
-                  ...refined,
-                  reason: refined.reason || "refined runtime run inventory is incomplete",
-                };
-              }
-              const refinedIds = new Set(refined.runs.map((run) => `${run?.event}:${run?.id}`));
-              if (inFlightRuns.some((run) => !refinedIds.has(`${run.event}:${run.id}`))) {
-                return {
-                  ...refined,
-                  complete: false,
-                  reason: "refined inventory did not retain every initially observed in-flight run",
-                };
-              }
-              return refined;
-            };
-
-            const findExactExistingProducer = (tuple, inventory) => {
-              const expectedWorkflowPath = ".github/workflows/runtime-images.yml";
-              const workflowPathMatches = (path) => {
-                if (path === expectedWorkflowPath) {
-                  return true;
-                }
-                const prefix = `${expectedWorkflowPath}@`;
-                if (typeof path !== "string" || !path.startsWith(prefix)) {
-                  return false;
-                }
-                const ref = path.slice(prefix.length);
-                if (ref.length === 0 || ref === "@" || ref.endsWith(".") ||
-                  /[\u0000-\u0020\u007f]/.test(ref) ||
-                  ["~", "^", ":", "?", "*", "[", "\\"].some((character) => ref.includes(character)) ||
-                  ref.includes("..") || ref.includes("@{")) {
-                  return false;
-                }
-                return ref.split("/").every((part) =>
-                  part.length > 0 && part !== "." && part !== ".." &&
-                  !part.startsWith(".") &&
-                  !part.endsWith(".lock")
-                );
-              };
-              const expectedTitle =
-                `Build Runtime Images secure-pr-artifact pr-${tuple.prNumber} ` +
-                `base-${tuple.baseSha} head-${tuple.headSha} merge-${tuple.mergeSha} mode-required`;
-              const matching = inventory.runs.filter((run) =>
-                run?.display_title === expectedTitle
-              );
-              const ordered = [];
-              const matchingIds = new Set();
-              for (const run of matching) {
-                if (!runtimeRunEvents.includes(run.event) ||
-                  !Number.isSafeInteger(run.id) || run.id <= 0 || matchingIds.has(run.id) ||
-                  typeof run.created_at !== "string" ||
-                  !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(run.created_at) ||
-                  !Number.isFinite(Date.parse(run.created_at)) ||
-                  !workflowPathMatches(run.path) ||
-                  !["Build Runtime Images", expectedTitle].includes(run.name) ||
-                  run.repository?.full_name !== context.payload.repository.full_name ||
-                  run.head_repository?.full_name !== context.payload.repository.full_name) {
-                  throw new Error(`run ${run.id} has the exact tuple title but invalid workflow or repository identity`);
-                }
-                matchingIds.add(run.id);
-                ordered.push(run);
-                if (run.event === "pull_request") {
-                  if (run.head_sha !== tuple.headSha) {
-                    throw new Error(`run ${run.id} has the exact tuple title but a different PR head SHA`);
-                  }
-                  const pullRequests = run.pull_requests;
-                  if (!Array.isArray(pullRequests) || (pullRequests.length > 0 && !pullRequests.some((pullRequest) =>
-                    String(pullRequest?.number) === tuple.prNumber &&
-                    pullRequest?.head?.sha === tuple.headSha
-                  ))) {
-                    throw new Error(`run ${run.id} has incomplete or conflicting PR association evidence`);
-                  }
-                }
-              }
-              ordered.sort((left, right) => right.created_at.localeCompare(left.created_at));
-              if (ordered.length > 1 && ordered[0].created_at === ordered[1].created_at) {
-                throw new Error("newest exact runtime producer has an ambiguous created_at timestamp");
-              }
-              const newest = ordered[0];
-              if (!newest) {
-                return [];
-              }
-              if (["queued", "waiting", "requested", "pending", "in_progress"].includes(newest.status)) {
-                if (newest.conclusion !== null && newest.conclusion !== undefined) {
-                  throw new Error(`run ${newest.id} has a conclusion while still ${newest.status}`);
-                }
-                return [newest];
-              }
-              if (newest.status === "completed") {
-                // Completed source success does not prove publication remains usable; preserve recovery dispatch.
-                return [];
-              }
-              throw new Error(`run ${newest.id} has an unknown status and cannot be classified`);
             };
 
             if (!shaPattern.test(refreshSha) || typeof refreshBranch !== "string" ||
@@ -947,61 +982,31 @@ jobs:
                 }
               }
             }
-            let runtimeInventoryPromise;
-            let runtimeInventoryError = null;
-            for (const resolved of refreshTargets) {
-              const {tuple, pullRequest} = resolved;
+            const dispatchFailures = [];
+            const dispatch = async (eventType, payload) => {
+              try {
+                await github.rest.repos.createDispatchEvent({
+                  ...context.repo, event_type: eventType, client_payload: payload,
+                });
+              } catch (error) {
+                const failure = `${eventType} for PR #${payload.pr_number}: ${error.message}`;
+                dispatchFailures.push(failure);
+                core.warning(failure);
+              }
+            };
+            for (const {tuple, pullRequest} of refreshTargets) {
+              const target = {
+                pr_number: tuple.prNumber,
+                base_ref: tuple.baseRef,
+                base_sha: tuple.baseSha,
+                head_sha: tuple.headSha,
+                merge_sha: tuple.mergeSha,
+              };
               if (await hasRuntimeChange(pullRequest)) {
-                let existingProducers = [];
-                let fallbackReason = null;
-                let inventory;
-                if (runtimeInventoryError) {
-                  fallbackReason = runtimeInventoryError;
-                } else {
-                  try {
-                    runtimeInventoryPromise ??= loadExistingRuntimeRuns();
-                    inventory = await runtimeInventoryPromise;
-                  } catch (error) {
-                    fallbackReason = error.message || String(error);
-                    runtimeInventoryError = fallbackReason;
-                  }
-                }
-                if (!fallbackReason) {
-                  try {
-                    existingProducers = findExactExistingProducer(tuple, inventory);
-                    if (!inventory.complete) {
-                      // The REST contract does not specify a sort order, so a truncated page cannot prove omitted runs are older.
-                      existingProducers = [];
-                      fallbackReason = inventory.reason || "recent run inventory is incomplete";
-                    }
-                  } catch (error) {
-                    fallbackReason = error.message || String(error);
-                  }
-                }
-                if (fallbackReason) {
-                  core.warning(
-                    `Cannot verify recent runtime producer evidence for #${tuple.prNumber} (${tuple.baseSha} / ${tuple.headSha} / ${tuple.mergeSha}); falling back to the required refresh dispatch: ${fallbackReason}`
-                  );
-                }
-                if (existingProducers.length > 0) {
-                  const producer = existingProducers[0];
-                  core.info(
-                    `Skipping duplicate PR runtime refresh for #${tuple.prNumber}: exact tuple producer ${producer.id} remains ${producer.status}.`
-                  );
-                } else {
-                  core.info(`No reusable in-flight exact producer was verified in the bounded recent inventory; dispatching required PR runtime refresh for #${tuple.prNumber} (${tuple.baseSha} / ${tuple.headSha} / ${tuple.mergeSha}).`);
-                  await github.rest.repos.createDispatchEvent({
-                    ...context.repo,
-                    event_type: "pr-runtime-base-refresh",
-                    client_payload: {
-                      pr_number: tuple.prNumber,
-                      base_ref: tuple.baseRef,
-                      base_sha: tuple.baseSha,
-                      head_sha: tuple.headSha,
-                      merge_sha: tuple.mergeSha,
-                    },
-                  });
-                }
+                // The receiver's concurrency group collapses duplicates and it
+                // skips the build when the pr-merge tags already exist.
+                core.info(`Dispatching PR runtime refresh for #${tuple.prNumber} (${tuple.baseRef} / ${tuple.mergeSha}).`);
+                await dispatch("pr-runtime-base-refresh", target);
               } else {
                 core.info(`Skipping PR runtime image refresh for #${tuple.prNumber}: no runtime-changing files.`);
               }
@@ -1010,20 +1015,11 @@ jobs:
                 continue;
               }
               core.info(`Dispatching preview deploy reconciliation for #${tuple.prNumber} (${tuple.baseSha} / ${tuple.headSha} / ${tuple.mergeSha}).`);
-              await github.rest.repos.createDispatchEvent({
-                ...context.repo,
-                event_type: "preview-deploy",
-                client_payload: {
-                  action: "deploy",
-                  pr_number: tuple.prNumber,
-                  base_ref: tuple.baseRef,
-                  base_sha: tuple.baseSha,
-                  head_sha: tuple.headSha,
-                  merge_sha: tuple.mergeSha,
-                  preview_domain: "preview.firedevops.net",
-                },
+              await dispatch("preview-deploy", {
+                ...target, action: "deploy", preview_domain: "preview.firedevops.net",
               });
             }
+            if (dispatchFailures.length) core.setFailed(dispatchFailures.join("\n"));
 
   build-base-image:
     name: Build Runtime Base Image
@@ -1038,7 +1034,7 @@ jobs:
       packages: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1052,7 +1048,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1122,8 +1118,8 @@ jobs:
 
   build-runtime-images:
     name: Build Runtime Images (${{ matrix.service }})
-    needs: [image-meta, build-base-image]
-    if: ${{ github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && (needs.image-meta.outputs.head_branch == 'main' || needs.image-meta.outputs.head_branch == 'develop') }}
+    needs: [image-meta, build-base-image, select-protected-runtime-digests]
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && needs.select-protected-runtime-digests.result == 'success' && needs.select-protected-runtime-digests.outputs.missing_services != '' && needs.select-protected-runtime-digests.outputs.missing_services != '[]' && (needs.image-meta.outputs.head_branch == 'main' || needs.image-meta.outputs.head_branch == 'develop') }}
     runs-on: ubuntu-latest
     permissions:
       # This job publishes only unique staging service tags. Canonical aliases
@@ -1133,21 +1129,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service:
-          - account-service
-          - automation-scripting-service
-          - entity-management-service
-          - game-design-service
-          - game-logic-service
-          - game-session-service
-          - logging-admin-service
-          - social-groups-service
-          - spring-cloud-gateway
-          - tcp-proxy-service
-          - world-management-service
+        service: ${{ fromJSON(needs.select-protected-runtime-digests.outputs.missing_services) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1158,7 +1143,7 @@ jobs:
           persist-credentials: false
 
       - name: ⚙️ Set Up Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '25'
@@ -1183,7 +1168,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1244,7 +1229,7 @@ jobs:
       BACKUP_VERIFIER_IMAGE: ghcr.io/benhook1013/backup-verifier:${{ needs.image-meta.outputs.image_tag }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1315,7 +1300,7 @@ jobs:
       BACKUP_VERIFIER_IMAGE: ghcr.io/benhook1013/backup-verifier:${{ needs.image-meta.outputs.image_tag }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1349,7 +1334,7 @@ jobs:
           }
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1385,7 +1370,7 @@ jobs:
       CONTROLLER_IMAGE: ghcr.io/benhook1013/firemud-hosted-identity-controller:${{ needs.image-meta.outputs.image_tag }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1396,7 +1381,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '25'
@@ -1410,7 +1395,7 @@ jobs:
           cache-read-only: false
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1479,7 +1464,7 @@ jobs:
       CONTROLLER_IMAGE: ghcr.io/benhook1013/firemud-hosted-identity-controller:${{ needs.image-meta.outputs.image_tag }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1513,7 +1498,7 @@ jobs:
           }
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1545,12 +1530,18 @@ jobs:
       publishable: ${{ steps.runtime-artifact.outcome == 'success' }}
     name: PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }})
     needs: [image-meta]
-    if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null)) || github.event_name == 'repository_dispatch' }}
+    if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true') || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # No cancelling group: GitHub orders cancellation by arrival, so a delayed
+    # older run could cancel the current one. image-meta skips superseded
+    # comparisons before smoke instead.
+    # A repository dispatch runs on the default branch but builds candidate code.
+    cache-mode: read
     permissions:
       # PR-controlled source receives no registry or repository write credential.
       contents: read
+      pull-requests: read # Read live PR labels for the PLAY waiver.
     env:
       COMPOSE_PROJECT_NAME: smoke-full-${{ github.run_id }}-${{ github.run_attempt }}
       SMOKE_TIMEOUT_SECONDS: 20
@@ -1564,7 +1555,7 @@ jobs:
       BACKUP_VERIFIER_IMAGE: ghcr.io/benhook1013/backup-verifier:${{ needs.image-meta.outputs.image_tag }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1584,8 +1575,12 @@ jobs:
         with:
           requirements: smoke
 
+      - name: Set up canonical GitHub CLI
+        if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        uses: ./.github/actions/setup-gh
+
       - name: Set up Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '25'
@@ -1665,8 +1660,10 @@ jobs:
             ${{ steps.minio-source.outputs.client_image_id }}
         run: bash ./dev-tools/verify-smoke-images.sh --keep-running
 
+      # A recomputed retarget merge differs from the run title's merge, so the
+      # publisher could never select its archive; the typed refresh publishes it.
       - name: Export fixed-tag preview image artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') }}
+        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         run: |
           service_manifest=/tmp/pr-runtime-services.txt
           provenance=/tmp/pr-runtime-provenance.json
@@ -1733,7 +1730,7 @@ jobs:
 
       - name: Upload preview image artifact
         id: runtime-artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') }}
+        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}
@@ -1745,7 +1742,7 @@ jobs:
           retention-days: 1
 
       - name: Summarize secure PR runtime artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') }}
+        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         env:
           PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
           BASE_SHA: ${{ needs.image-meta.outputs.base_sha }}
@@ -1809,17 +1806,13 @@ jobs:
           fi
 
       # Canonical-transition diagnostic evidence, not runtime qualification. The
-      # native smoke outcome remains failed; only the bounded CI exception may pass.
+      # native smoke outcome remains failed; only the terminal guard, after a live
+      # read of the PR's canonical-play-transition label, may let the job pass.
       - name: Known canonical transition PLAY failure with successful authenticated cleanup
         id: canonical-play-transition
         if: >-
           ${{ always() &&
           github.repository == 'benhook1013/FireMUD' &&
-          ((github.event_name == 'pull_request' &&
-          contains(github.event.pull_request.labels.*.name, 'canonical-play-transition')) ||
-          (github.event_name == 'repository_dispatch' &&
-          github.event.action == 'pr-runtime-base-refresh' &&
-          needs.image-meta.outputs.canonical_play_transition == 'true')) &&
           needs.image-meta.outputs.runtime_smoke_required == 'true' &&
           steps.runtime-smoke.outcome == 'failure' &&
           steps.runtime-smoke.outputs.known_play_failure == 'direct-backend-play-entitlement-unavailable-after-login' &&
@@ -1836,29 +1829,49 @@ jobs:
           RUNTIME_SMOKE_OUTCOME: ${{ steps.runtime-smoke.outcome }}
           RUNTIME_CLEANUP_OUTCOME: ${{ steps.runtime-cleanup.outcome }}
           KNOWN_PLAY_EXCEPTION_OUTCOME: ${{ steps.canonical-play-transition.outcome }}
+          PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
         with:
           script: |
-            const required = process.env.RUNTIME_SMOKE_REQUIRED;
+            const env = process.env;
+            const required = env.RUNTIME_SMOKE_REQUIRED;
             if (required !== "true" && required !== "false") {
               core.setFailed("Runtime smoke scope is unavailable or invalid.");
-            } else if (required === "true" && (
-              process.env.RUNTIME_CLEANUP_OUTCOME !== "success" ||
-              (process.env.RUNTIME_SMOKE_OUTCOME !== "success" && !(
-                process.env.RUNTIME_SMOKE_OUTCOME === "failure" &&
-                process.env.KNOWN_PLAY_EXCEPTION_OUTCOME === "success"
-              ))
-            )) {
-              core.setFailed("Required runtime smoke and authenticated cleanup must both execute successfully, unless the exact canonical PLAY transition exception is attested.");
-            } else if (required === "true" && process.env.RUNTIME_SMOKE_OUTCOME === "failure") {
-              core.warning("CI passed under the canonical PLAY transition exception. Runtime qualification and image publication remain blocked.");
+              return;
             }
+            if (required === "false") return;
+            if (env.RUNTIME_CLEANUP_OUTCOME !== "success") {
+              core.setFailed("Required runtime smoke needs successful authenticated cleanup.");
+              return;
+            }
+            if (env.RUNTIME_SMOKE_OUTCOME === "success") return;
+            if (env.RUNTIME_SMOKE_OUTCOME !== "failure" || env.KNOWN_PLAY_EXCEPTION_OUTCOME !== "success") {
+              core.setFailed("Required runtime smoke did not pass and is not the exact canonical PLAY transition failure.");
+              return;
+            }
+            // The waiver needs the label now, not when the event was sent.
+            let labels;
+            try {
+              ({data: {labels}} = await github.rest.pulls.get({...context.repo, pull_number: Number(env.PR_NUMBER)}));
+            } catch (error) {
+              core.setFailed(`Unable to read the live PR labels for the canonical PLAY transition waiver: ${error.message}`);
+              return;
+            }
+            if (!Array.isArray(labels) || !labels.some(label => label?.name === "canonical-play-transition")) {
+              core.setFailed("The canonical PLAY transition failure is waived only while the PR carries the canonical-play-transition label.");
+              return;
+            }
+            core.warning("CI passed under the canonical PLAY transition exception. Runtime qualification and image publication remain blocked.");
 
   pr-controller-smoke:
     name: PR Hosted Identity Controller Smoke
     needs: [image-meta]
-    if: ${{ ((github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null)) || github.event_name == 'repository_dispatch') && needs.image-meta.outputs.controller_smoke_required == 'true' }}
+    if: ${{ ((github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true') || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false')) && needs.image-meta.outputs.controller_smoke_required == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # No cancelling group: GitHub orders cancellation by arrival, so a delayed
+    # older run could cancel the current one. image-meta skips superseded
+    # comparisons before smoke instead.
+    cache-mode: read
     permissions:
       # PR-controlled source receives no registry or repository write credential.
       contents: read
@@ -1867,7 +1880,7 @@ jobs:
       CONTROLLER_IMAGE: firemud-hosted-identity-controller-local:${{ needs.image-meta.outputs.image_tag }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1878,7 +1891,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '25'
@@ -1903,7 +1916,6 @@ jobs:
           load: true
           tags: ${{ env.BASE_IMAGE }}
           cache-from: type=gha,scope=pr-controller-smoke
-          cache-to: type=gha,mode=max,scope=pr-controller-smoke
 
       - name: Set up Python for Gradle recovery
         uses: ./.github/actions/setup-python
@@ -1926,6 +1938,163 @@ jobs:
           set -euo pipefail
           bash ./dev-tools/hosted/controller/smoke-paused-controller-image.sh "$CONTROLLER_IMAGE" >/dev/null
 
+  smoke-gate:
+    name: Smoke Gate
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read # Preserve a prior successful required context on metadata-only edits.
+      contents: read # Check out the shared required-gate composite action.
+      actions: read # Bind preserved proof to its exact workflow run.
+      statuses: write # Publish acknowledged supplementary metadata gate barriers.
+      pull-requests: read # Re-read the current PR during metadata preservation.
+    needs: [changes, image-meta, pr-local-smoke, pr-controller-smoke]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    timeout-minutes: 15
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Classify smoke gate execution
+        id: smoke_gate_context
+        env:
+          SMOKE_GATE_REQUIRED: ${{ github.event.action != 'edited' || github.event.changes.base.ref != null }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "required=$SMOKE_GATE_REQUIRED" >> "$GITHUB_OUTPUT"
+          if [ "$SMOKE_GATE_REQUIRED" = "true" ] && [ "$CHANGES_RESULT" = "success" ]; then
+            echo "execute=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "execute=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out required-gate action
+        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Preserve successful required gate on metadata-only edit
+        id: preserved_gate
+        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
+        uses: ./.github/actions/preserve-required-gate
+        with:
+          gate-name: Smoke Gate
+          workflow-name: Build Runtime Images
+          workflow-file: runtime-images.yml
+          workflow-path: .github/workflows/runtime-images.yml
+
+      - name: Publish pending required gate status
+        id: publish-pending-status
+        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
+        uses: ./.github/actions/publish-required-gate-status
+        with:
+          assessment: ${{ steps.preserved_gate.outputs.assessment }}
+          gate-name: Smoke Gate
+          workflow-name: Build Runtime Images
+          workflow-file: runtime-images.yml
+          workflow-path: .github/workflows/runtime-images.yml
+
+      - name: Report dependency-deferred required gate
+        if: ${{ !cancelled() && steps.smoke_gate_context.outputs.required != 'true' }}
+        env:
+          PUBLISHER_OUTCOME: ${{ steps.publish-pending-status.outcome }}
+          ASSESSMENT: ${{ steps.preserved_gate.outputs.assessment }}
+          PUBLICATION: ${{ steps.publish-pending-status.outputs.publication }}
+        run: |
+          case "$PUBLISHER_OUTCOME/$ASSESSMENT/$PUBLICATION" in
+            success/dependency-deferred/pending-acknowledged|success/success/unchanged|success/success/success-acknowledged|success/success/pending-acknowledged)
+              ;;
+            *)
+              echo "Required-gate assessment or status acknowledgment is unavailable; dependency-deferred failure." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Fail when smoke dependencies did not succeed
+        if: ${{ steps.smoke_gate_context.outputs.required == 'true' && steps.smoke_gate_context.outputs.execute != 'true' }}
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "Smoke change detection did not succeed: changes=$CHANGES_RESULT" >&2
+          exit 1
+
+      - name: Record skipped runtime smoke
+        if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full != 'true' }}
+        run: echo "No runtime-stack smoke proof is required for this change."
+
+      - name: Require this run's runtime smoke
+        if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}
+        env:
+          IMAGE_META_RESULT: ${{ needs.image-meta.result }}
+          LOCAL_SMOKE_RESULT: ${{ needs.pr-local-smoke.result }}
+          CONTROLLER_SMOKE_RESULT: ${{ needs.pr-controller-smoke.result }}
+          CONTROLLER_SMOKE_REQUIRED: ${{ needs.image-meta.outputs.controller_smoke_required }}
+        run: |
+          # The terminal guard in PR Full-Stack Smoke already decided the PLAY waiver.
+          if [[ "$IMAGE_META_RESULT" == success && "$LOCAL_SMOKE_RESULT" == success &&
+            ( "$CONTROLLER_SMOKE_RESULT" == success ||
+              ( "$CONTROLLER_SMOKE_REQUIRED" == false && "$CONTROLLER_SMOKE_RESULT" == skipped ) ) ]]; then
+            exit 0
+          fi
+          echo "Runtime smoke did not pass: image-meta=$IMAGE_META_RESULT local=$LOCAL_SMOKE_RESULT controller=$CONTROLLER_SMOKE_RESULT" >&2
+          exit 1
+
+  select-protected-runtime-digests:
+    name: Select Existing Complete Runtime Digest Set
+    needs: [image-meta]
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && (needs.image-meta.outputs.head_branch == 'main' || needs.image-meta.outputs.head_branch == 'develop') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      fixed_digests: ${{ steps.select.outputs.fixed_digests }}
+      missing_services: ${{ steps.select.outputs.missing_services }}
+    env:
+      HEAD_SHA: ${{ needs.image-meta.outputs.head_sha }}
+      HEAD_BRANCH: ${{ needs.image-meta.outputs.head_branch }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout trusted runtime selection source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c581273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Verify trusted runtime selection revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+
+      - name: Set up canonical GitHub CLI
+        uses: ./.github/actions/setup-gh
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GHCR with read access
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read the fixed digest inventory
+        id: select
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          source ./dev-tools/hosted/shared/protected-runtime-image-registry.sh
+          select_existing_fixed_digests
+
   dispatch-pr-runtime-publication:
     name: Dispatch Trusted PR Runtime Publication
     needs: [image-meta, pr-local-smoke, pr-controller-smoke]
@@ -1937,7 +2106,7 @@ jobs:
       contents: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1951,12 +2120,61 @@ jobs:
               client_payload: { source_run_id: String(context.runId) },
             });
 
+  pin-protected-runtime-digests:
+    name: Pin Runtime Digest Set for Smoke
+    needs: [image-meta, build-runtime-images, select-protected-runtime-digests]
+    if: ${{ always() && !cancelled() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && needs.select-protected-runtime-digests.result == 'success' && ((needs.select-protected-runtime-digests.outputs.missing_services != '' && needs.select-protected-runtime-digests.outputs.missing_services != '[]' && needs.build-runtime-images.result == 'success') || (needs.select-protected-runtime-digests.outputs.missing_services == '[]' && needs.build-runtime-images.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      runtime_digests: ${{ steps.pin.outputs.runtime_digests }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout trusted digest inventory source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Verify trusted digest inventory revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+
+      - name: Set up canonical GitHub CLI
+        uses: ./.github/actions/setup-gh
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GHCR with read access
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bind the complete smoke digest set
+        id: pin
+        env:
+          CANDIDATE_TAG: ${{ needs.image-meta.outputs.candidate_tag }}
+          FIXED_RUNTIME_DIGESTS: ${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}
+        run: |
+          set -euo pipefail
+          source ./dev-tools/hosted/shared/protected-runtime-image-registry.sh
+          pin_runtime_digests
+
   smoke-full:
     name: Published Runtime Full-Stack Smoke
-    needs: [image-meta, build-runtime-images]
-    if: ${{ always() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && needs.build-runtime-images.result == 'success' }}
+    needs: [image-meta, pin-protected-runtime-digests]
+    if: ${{ always() && !cancelled() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && needs.pin-protected-runtime-digests.result == 'success' && needs.pin-protected-runtime-digests.outputs.runtime_digests != '' }}
     permissions:
-      # The trusted branch smoke workflow only pulls the staged candidate images.
+      # The trusted smoke workflow pulls the complete fixed and staged set by digest.
       contents: read
       packages: read
     uses: ./.github/workflows/smoke-full.yml
@@ -1965,32 +2183,42 @@ jobs:
       head_sha: ${{ needs.image-meta.outputs.head_sha }}
       checkout_ref: ${{ needs.image-meta.outputs.checkout_ref }}
       image_tag: ${{ needs.image-meta.outputs.candidate_tag }}
+      runtime_digests: ${{ needs.pin-protected-runtime-digests.outputs.runtime_digests }}
     secrets: inherit
 
   publish-runtime-images:
     name: Promote Smoke-Tested Runtime Images
-    needs: [image-meta, build-runtime-images, smoke-full]
-    if: ${{ github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && needs.build-runtime-images.result == 'success' && needs.smoke-full.result == 'success' && (needs.image-meta.outputs.head_branch == 'main' || needs.image-meta.outputs.head_branch == 'develop') }}
+    needs: [image-meta, select-protected-runtime-digests, pin-protected-runtime-digests, smoke-full]
+    if: ${{ always() && !cancelled() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && needs.select-protected-runtime-digests.result == 'success' && needs.pin-protected-runtime-digests.result == 'success' && needs.pin-protected-runtime-digests.outputs.runtime_digests != '' && needs.smoke-full.result == 'success' && (needs.image-meta.outputs.head_branch == 'main' || needs.image-meta.outputs.head_branch == 'develop') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    concurrency:
+      # Fixed SHA tags are shared across branches; branch alias checks remain required.
+      group: runtime-image-promotion-protected-branches
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
     env:
       HEAD_SHA: ${{ needs.image-meta.outputs.head_sha }}
       HEAD_BRANCH: ${{ needs.image-meta.outputs.head_branch }}
-      CANDIDATE_TAG: ${{ needs.image-meta.outputs.candidate_tag }}
+      RUNTIME_DIGESTS: ${{ needs.pin-protected-runtime-digests.outputs.runtime_digests }}
+      FIXED_RUNTIME_DIGESTS: ${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
       - name: Checkout trusted publication source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.image-meta.outputs.checkout_ref }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
+
+      - name: Verify trusted publication revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
 
       - name: Set up canonical GitHub CLI
         uses: ./.github/actions/setup-gh
@@ -1999,7 +2227,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -2013,109 +2241,25 @@ jobs:
         run: |
           set -euo pipefail
 
-          services=(
-            account-service
-            automation-scripting-service
-            entity-management-service
-            game-design-service
-            game-logic-service
-            game-session-service
-            logging-admin-service
-            social-groups-service
-            spring-cloud-gateway
-            tcp-proxy-service
-            world-management-service
-          )
-
-          declare -A registry_tokens=()
-          registry_manifest_state() {
-            local image="$1"
-            local image_path="${image#ghcr.io/}"
-            local repository_path="${image_path%:*}"
-            local tag="${image_path##*:}"
-            local manifest_url="https://ghcr.io/v2/${repository_path}/manifests/${tag}"
-            local registry_token="${registry_tokens[$repository_path]:-}"
-            local status
-
-            [[ -n "${GHCR_USERNAME:-}" && -n "${GHCR_TOKEN:-}" ]] || {
-              echo "GHCR credentials are unavailable for authenticated manifest preflight: $image" >&2
-              return 1
-            }
-            if [[ -z "$registry_token" ]]; then
-              if ! registry_token="$(curl --silent --show-error --location --fail \
-                --connect-timeout 10 --max-time 30 \
-                --user "${GHCR_USERNAME}:${GHCR_TOKEN}" \
-                --get \
-                --data-urlencode 'service=ghcr.io' \
-                --data-urlencode "scope=repository:${repository_path}:pull" \
-                --header 'Accept: application/json' \
-                'https://ghcr.io/token' | jq -er '.token // .access_token // empty')"; then
-                echo "GHCR bearer-token exchange failed for $image; refusing to infer absence." >&2
-                return 1
-              fi
-              registry_tokens["$repository_path"]="$registry_token"
-            fi
-            # `docker manifest inspect "$image"` conflates a 404 with auth,
-            # registry, and network failures, so it is never an absence check.
-            if ! status="$(curl --silent --show-error --location --head \
-              --connect-timeout 10 --max-time 30 \
-              --header "Authorization: Bearer ${registry_token}" \
-              --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-              --output /dev/null --write-out '%{http_code}' "$manifest_url")"; then
-              echo "Authenticated OCI manifest HEAD failed for $image; refusing to infer absence." >&2
-              return 1
-            fi
-            case "$status" in
-              200) printf 'existing\n' ;;
-              404) printf 'missing\n' ;;
-              *)
-                echo "Authenticated OCI manifest HEAD returned HTTP ${status} for $image; refusing to push." >&2
-                return 1
-                ;;
-            esac
-          }
-
-          registry_digest() {
-            local image="$1"
-            local inspect_output inspect_status
-            local digest
-            if inspect_output="$(docker buildx imagetools inspect "$image")"; then
-              :
-            else
-              inspect_status=$?
-              echo "Unable to inspect exact registry digest for $image (imagetools exit $inspect_status); refusing to publish." >&2
-              return "$inspect_status"
-            fi
-            digest="$(awk '$1 == "Digest:" && $2 ~ /^sha256:[0-9a-f]{64}$/ { print $2; exit }' <<<"$inspect_output")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-              echo "Registry manifest for $image has no exact digest." >&2
-              return 1
-            }
-            printf '%s\n' "$digest"
-          }
-
-          assert_current_branch_head() {
-            local current_sha
-            current_sha="$(gh api \
-              "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_BRANCH}" \
-              --jq '.object.sha')"
-            [[ "$current_sha" == "$HEAD_SHA" ]] || {
-              echo "Refusing canonical runtime publication: ${HEAD_BRANCH} moved from ${HEAD_SHA} to ${current_sha}." >&2
-              exit 1
-            }
-          }
+          source ./dev-tools/hosted/shared/protected-runtime-image-registry.sh
 
           promote_alias() {
-            local source="$1" target="$2" fixed="$3"
-            local source_digest existing_digest target_digest
-            source_digest="$(registry_digest "$source")"
+            local source="$1" target="$2" fixed="$3" retained_digest="${4:-}"
+            local source_digest="${source##*@}" existing_digest target_digest
             local target_state
-            if ! target_state="$(registry_manifest_state "$target")"; then
+            if ! registry_manifest_state "$target" target_state; then
               echo "Immutable target preflight failed for $target; refusing to publish." >&2
               exit 1
             fi
             if [[ "$target_state" == missing ]]; then
-              docker buildx imagetools create --tag "$target" "$source"
+              if [[ "$fixed" == true && -n "$retained_digest" ]]; then
+                echo "Fixed runtime tag $target disappeared after smoke qualification." >&2
+                exit 1
+              fi
+              if [[ "$fixed" != true ]]; then
+                assert_current_branch_head
+              fi
+              docker buildx imagetools create --prefer-index=false --tag "$target" "$source"
             else
               existing_digest="$(registry_digest "$target")"
               if [[ "$fixed" == true && "$existing_digest" != "$source_digest" ]]; then
@@ -2123,7 +2267,8 @@ jobs:
                 exit 1
               fi
               if [[ "$existing_digest" != "$source_digest" ]]; then
-                docker buildx imagetools create --tag "$target" "$source"
+                assert_current_branch_head
+                docker buildx imagetools create --prefer-index=false --tag "$target" "$source"
               fi
             fi
             target_digest="$(registry_digest "$target")"
@@ -2133,17 +2278,20 @@ jobs:
             }
           }
 
+          preflight_fixed_digest_set || {
+            preflight_status=$?
+            echo 'If another run published a fixed SHA tag after selection, use Re-run all jobs to reselect and smoke-test the entire set before promotion.' >&2
+            exit "$preflight_status"
+          }
           for service in "${services[@]}"; do
-            candidate="ghcr.io/benhook1013/${service}:${CANDIDATE_TAG}"
+            candidate="${smoke_sources[$service]}"
             sha_tag="ghcr.io/benhook1013/${service}:${HEAD_SHA}"
             branch_tag="ghcr.io/benhook1013/${service}:${HEAD_BRANCH}"
 
             assert_current_branch_head
-            promote_alias "$candidate" "$sha_tag" true
-            assert_current_branch_head
+            promote_alias "$candidate" "$sha_tag" true "${retained_fixed[$service]}"
             promote_alias "$candidate" "$branch_tag" false
             if [[ "$HEAD_BRANCH" == develop ]]; then
-              assert_current_branch_head
               promote_alias "$candidate" "ghcr.io/benhook1013/${service}:latest" false
             fi
           done

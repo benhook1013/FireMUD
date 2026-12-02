@@ -6,7 +6,6 @@ import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.File;
 import java.io.InputStream;
-import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 
 /** Builds outbound gRPC channels with FireMUD's standard TLS and keepalive behavior. */
@@ -25,6 +24,27 @@ public class GrpcChannelFactory {
       boolean keepAlive,
       ResolvedGrpcTlsMaterial tlsMaterial)
       throws SSLException {
+    return buildChannel(target, defaultPort, properties, keepAlive, tlsMaterial, true);
+  }
+
+  /**
+   * Builds a dedicated channel whose mutations require explicit reconciliation before replay. It
+   * ignores resolver service config, so only the caller's deadline bounds a call.
+   */
+  public ManagedChannel buildChannelWithoutRetries(
+      String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
+      throws SSLException {
+    return buildChannel(target, defaultPort, properties, keepAlive, null, false);
+  }
+
+  private ManagedChannel buildChannel(
+      String target,
+      int defaultPort,
+      CommonGrpcClientProperties properties,
+      boolean keepAlive,
+      ResolvedGrpcTlsMaterial tlsMaterial,
+      boolean retriesEnabled)
+      throws SSLException {
     String resolved = target;
     if (resolved == null || resolved.isBlank()) {
       resolved = "localhost:" + defaultPort;
@@ -33,6 +53,7 @@ public class GrpcChannelFactory {
     if (properties.isPlaintext()) {
       ManagedChannelBuilder<?> builder = createPlaintextBuilder(resolved, defaultPort);
       configureKeepAlive(builder, keepAlive);
+      if (!retriesEnabled) builder.disableRetry().disableServiceConfigLookUp();
       return builder.build();
     }
 
@@ -62,6 +83,8 @@ public class GrpcChannelFactory {
       builder = builder.sslContext(sslBuilder.build());
     }
     configureKeepAlive(builder, keepAlive);
+    // Resolver-supplied service config must not add retries, hedging or method timeouts here.
+    if (!retriesEnabled) builder.disableRetry().disableServiceConfigLookUp();
     return builder.build();
   }
 
@@ -89,9 +112,6 @@ public class GrpcChannelFactory {
     if (!keepAlive) {
       return;
     }
-    builder
-        .keepAliveTime(30, TimeUnit.SECONDS)
-        .keepAliveTimeout(5, TimeUnit.SECONDS)
-        .keepAliveWithoutCalls(true);
+    GrpcKeepAlivePolicy.configureClient(builder);
   }
 }

@@ -4,9 +4,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ClientInterceptors;
+import io.grpc.ConnectivityState;
 import io.grpc.Context;
 import io.grpc.Deadline;
+import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.Status;
@@ -198,33 +206,29 @@ class AccountGameplayAdmissionLeaseClientTest {
       assertThat(acquireRequests.getFirst().getPresentedInitialGsaCompactJwt(0)).isEqualTo(JWT);
       assertThat(finalizeRequests)
           .singleElement()
-          .satisfies(
-              request -> {
-                assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
-                    .containsExactly(originalBytes);
-                assertThat(request.getBindingDecisionUuid(0)).isEqualTo(DECISION_ID.toString());
-              });
+          .satisfies(request -> {
+            assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
+                .containsExactly(originalBytes);
+            assertThat(request.getBindingDecisionUuid(0)).isEqualTo(DECISION_ID.toString());
+          });
       assertThat(readRequests)
           .singleElement()
-          .satisfies(
-              request ->
-                  assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
-                      .containsExactly(originalBytes));
+          .satisfies(request ->
+              assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
+                  .containsExactly(originalBytes));
       assertThat(abortRequests)
           .singleElement()
-          .satisfies(
-              request -> {
-                assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
-                    .containsExactly(originalBytes);
-                assertThat(request.getBindingDecisionUuidCount()).isZero();
-              });
+          .satisfies(request -> {
+            assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
+                .containsExactly(originalBytes);
+            assertThat(request.getBindingDecisionUuidCount()).isZero();
+          });
       assertThat(deadlines)
           .hasSize(4)
-          .allSatisfy(
-              deadline -> {
-                long remainingMillis = deadline.timeRemaining(TimeUnit.MILLISECONDS);
-                assertThat(remainingMillis).isPositive().isLessThanOrEqualTo(5_000L);
-              });
+          .allSatisfy(deadline -> {
+            long remainingMillis = deadline.timeRemaining(TimeUnit.MILLISECONDS);
+            assertThat(remainingMillis).isPositive().isLessThanOrEqualTo(5_000L);
+          });
       assertThat(acquired.toString()).doesNotContain(JWT);
     } finally {
       stop(server);
@@ -236,6 +240,9 @@ class AccountGameplayAdmissionLeaseClientTest {
       throws Exception {
     var observed = new CopyOnWriteArrayList<String>();
     var deadlines = new CopyOnWriteArrayList<Deadline>();
+    var dispatchedDeadlines = new CopyOnWriteArrayList<Deadline>();
+    var dispatchedRemainingNanos = new CopyOnWriteArrayList<Long>();
+    var serverEntryRemainingNanos = new CopyOnWriteArrayList<Long>();
     var issuedRequests = new CopyOnWriteArrayList<IssueOriginalNewGameplayCredentialRequest>();
     var signedBoundJwts = new CopyOnWriteArrayList<String>();
     var confirmationRequests =
@@ -251,7 +258,7 @@ class AccountGameplayAdmissionLeaseClientTest {
               public void issueOriginalNewGameplayCredential(
                   IssueOriginalNewGameplayCredentialRequest request,
                   StreamObserver<AccountGameplayAdmissionLeaseResponse> observer) {
-                capture(observed, deadlines);
+                capture(observed, deadlines, serverEntryRemainingNanos);
                 issuedRequests.add(request);
                 try {
                   var parsed =
@@ -304,7 +311,7 @@ class AccountGameplayAdmissionLeaseClientTest {
               public void confirmOriginalNewGameplayAdmission(
                   ConfirmOriginalNewGameplayAdmissionRequest request,
                   StreamObserver<OriginalNewAdmissionConfirmationResponse> observer) {
-                capture(observed, deadlines);
+                capture(observed, deadlines, serverEntryRemainingNanos);
                 confirmationRequests.add(request);
                 var parsed =
                     AccountGameplayAdmissionLeaseGrpcCodec
@@ -323,50 +330,92 @@ class AccountGameplayAdmissionLeaseClientTest {
                 observer.onCompleted();
               }
             });
-    try (var client = client(server)) {
+    try (var client = client(server, dispatchedDeadlines, dispatchedRemainingNanos)) {
       client.init();
       byte[] originalLease = lease().canonicalJson().getBytes(StandardCharsets.UTF_8);
+      var defaultIssueLower = Deadline.after(5, TimeUnit.SECONDS);
       OriginalNewCredential received =
           client.issueOriginalNewBoundGameplayCredential(JWT, originalLease);
+      assertThat(dispatchedDeadlines.getFirst())
+          .isBetween(defaultIssueLower, Deadline.after(5, TimeUnit.SECONDS));
       byte[] receivedHandle = received.opaqueRebindHandle();
       try {
         assertThat(receivedHandle).containsExactly(handle);
       } finally {
         java.util.Arrays.fill(receivedHandle, (byte) 0);
       }
-      assertThat(signedBoundJwts).containsExactly(received.signedBoundGsACompactJwt());
+      var requestedIssueDeadline = Deadline.after(3, TimeUnit.SECONDS);
+      var boundedReceived =
+          client.issueOriginalNewBoundGameplayCredential(
+              JWT, originalLease, requestedIssueDeadline);
+      assertThat(boundedReceived.originalLeaseId()).isEqualTo(received.originalLeaseId());
+      assertThat(signedBoundJwts)
+          .containsExactly(
+              received.signedBoundGsACompactJwt(), boundedReceived.signedBoundGsACompactJwt());
       assertThat(received.toString())
           .doesNotContain(JWT, signedBoundJwts.getFirst(), HexFormat.of().formatHex(handle));
+      var defaultConfirmLower = Deadline.after(5, TimeUnit.SECONDS);
       var confirmation = client.confirmOriginalNewGameplayAdmission(JWT, originalLease);
+      assertThat(dispatchedDeadlines.get(2))
+          .isBetween(defaultConfirmLower, Deadline.after(5, TimeUnit.SECONDS));
+      var requestedBoundedDeadline = Deadline.after(3, TimeUnit.SECONDS);
+      var boundedConfirmation =
+          client.confirmOriginalNewGameplayAdmission(JWT, originalLease, requestedBoundedDeadline);
 
-      assertThat(observed).containsExactly(GAME_SESSION_PEER, GAME_SESSION_PEER);
+      assertThat(boundedConfirmation).usingRecursiveComparison().isEqualTo(confirmation);
+      assertThat(observed)
+          .containsExactly(
+              GAME_SESSION_PEER, GAME_SESSION_PEER, GAME_SESSION_PEER, GAME_SESSION_PEER);
       assertThat(issuedRequests)
-          .singleElement()
-          .satisfies(
-              request -> {
-                assertThat(request.getPresentedInitialGsaCompactJwt(0)).isEqualTo(JWT);
-                assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
-                    .containsExactly(originalLease);
-              });
+          .hasSize(2)
+          .allSatisfy(request -> {
+            assertThat(request.getPresentedInitialGsaCompactJwt(0)).isEqualTo(JWT);
+            assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
+                .containsExactly(originalLease);
+          });
       assertThat(confirmation.lineageId())
           .isEqualTo(UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
       assertThat(confirmation.continuityExpiresAtMillis()).isEqualTo(1_320_000L);
       assertThat(confirmationRequests)
-          .singleElement()
-          .satisfies(
-              request -> {
-                assertThat(request.getPresentedInitialGsaCompactJwt(0)).isEqualTo(JWT);
-                assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
-                    .containsExactly(originalLease);
-              });
-      assertThat(deadlines)
           .hasSize(2)
-          .allSatisfy(
-              deadline -> {
-                long remainingMillis = deadline.timeRemaining(TimeUnit.MILLISECONDS);
-                assertThat(remainingMillis).isPositive().isLessThanOrEqualTo(5_000L);
-              });
+          .allSatisfy(request -> {
+            assertThat(request.getPresentedInitialGsaCompactJwt(0)).isEqualTo(JWT);
+            assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
+                .containsExactly(originalLease);
+          });
+      assertThat(deadlines).hasSize(4);
+      assertThat(dispatchedDeadlines).hasSize(4);
+      assertThat(serverEntryRemainingNanos).hasSize(4);
+      assertThat(dispatchedRemainingNanos.get(0)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(dispatchedRemainingNanos.get(1)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
+      assertThat(dispatchedRemainingNanos.get(2)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(dispatchedRemainingNanos.get(3)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
+      assertThat(serverEntryRemainingNanos.get(0)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(serverEntryRemainingNanos.get(1)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
+      assertThat(serverEntryRemainingNanos.get(2)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(serverEntryRemainingNanos.get(3)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
+      assertThat(dispatchedDeadlines.get(1)).isSameAs(requestedIssueDeadline);
+      assertThat(dispatchedDeadlines.get(3)).isSameAs(requestedBoundedDeadline);
+      var longDeadline = Deadline.after(30, TimeUnit.SECONDS);
+      var cappedIssueLower = Deadline.after(5, TimeUnit.SECONDS);
+      try (var longDeadlineCredential =
+          client.issueOriginalNewBoundGameplayCredential(JWT, originalLease, longDeadline)) {
+        assertThat(dispatchedDeadlines.get(4))
+            .isBetween(cappedIssueLower, Deadline.after(5, TimeUnit.SECONDS));
+        assertThat(longDeadlineCredential.originalLeaseId()).isEqualTo(received.originalLeaseId());
+      }
+      var cappedConfirmLower = Deadline.after(5, TimeUnit.SECONDS);
+      var longDeadlineConfirmation =
+          client.confirmOriginalNewGameplayAdmission(JWT, originalLease, longDeadline);
+      assertThat(dispatchedDeadlines.get(5))
+          .isBetween(cappedConfirmLower, Deadline.after(5, TimeUnit.SECONDS));
+      assertThat(longDeadlineConfirmation).usingRecursiveComparison().isEqualTo(confirmation);
+      assertThat(dispatchedRemainingNanos.get(4)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(dispatchedRemainingNanos.get(5)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(serverEntryRemainingNanos.get(4)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(serverEntryRemainingNanos.get(5)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
       received.close();
+      boundedReceived.close();
       java.util.Arrays.fill(originalLease, (byte) 0);
     } finally {
       java.util.Arrays.fill(handle, (byte) 0);
@@ -430,13 +479,12 @@ class AccountGameplayAdmissionLeaseClientTest {
               .isInstanceOf(IllegalStateException.class)
               .hasMessage("Account returned invalid original-new credential evidence")
               .hasCauseInstanceOf(IllegalArgumentException.class)
-              .satisfies(
-                  failure -> {
-                    assertThat(failure.getCause())
-                        .hasMessage("Account credential result changed its original lease");
-                    assertThat(throwableText(failure))
-                        .doesNotContain(JWT, signedJwt, HexFormat.of().formatHex(handle));
-                  });
+              .satisfies(failure -> {
+                assertThat(failure.getCause())
+                    .hasMessage("Account credential result changed its original lease");
+                assertThat(throwableText(failure))
+                    .doesNotContain(JWT, signedJwt, HexFormat.of().formatHex(handle));
+              });
           assertThatThrownBy(parsed::opaqueRebindHandle)
               .isInstanceOf(IllegalStateException.class)
               .hasMessage("Credential result is closed");
@@ -661,13 +709,12 @@ class AccountGameplayAdmissionLeaseClientTest {
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Account returned invalid gameplay admission lease evidence")
           .hasCauseInstanceOf(IllegalArgumentException.class)
-          .satisfies(
-              failure -> {
-                assertThat(failure.getCause())
-                    .hasMessage("Unsupported Account admission lease schema")
-                    .hasNoCause();
-                assertThat(throwableText(failure)).doesNotContain(JWT);
-              });
+          .satisfies(failure -> {
+            assertThat(failure.getCause())
+                .hasMessage("Unsupported Account admission lease schema")
+                .hasNoCause();
+            assertThat(throwableText(failure)).doesNotContain(JWT);
+          });
     } finally {
       stop(server);
     }
@@ -678,19 +725,17 @@ class AccountGameplayAdmissionLeaseClientTest {
     var endpoints = new ServiceEndpointsProperties();
     var plaintext = new CommonGrpcClientProperties();
     plaintext.setPlaintext(true);
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionLeaseClient(
-                    endpoints, plaintext, new GrpcChannelFactory(), NAMESPACE))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionLeaseClient(
+                endpoints, plaintext, new GrpcChannelFactory(), NAMESPACE))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("requires workload mTLS");
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionLeaseClient(
-                    endpoints,
-                    pki.clientProperties(directory, pki.identity("client")),
-                    new GrpcChannelFactory(),
-                    "bad namespace"))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionLeaseClient(
+                endpoints,
+                pki.clientProperties(directory, pki.identity("client")),
+                new GrpcChannelFactory(),
+                "bad namespace"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("namespace");
 
@@ -732,13 +777,110 @@ class AccountGameplayAdmissionLeaseClientTest {
   }
 
   private static AccountGameplayAdmissionLeaseClient client(Server server) throws Exception {
+    return client(server, null, null);
+  }
+
+  private static AccountGameplayAdmissionLeaseClient client(
+      Server server, List<Deadline> dispatchedDeadlines, List<Long> dispatchedRemainingNanos)
+      throws Exception {
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setAccountService("localhost:" + server.getPort());
+    GrpcChannelFactory channels = new GrpcChannelFactory();
+    if (dispatchedDeadlines != null) {
+      channels =
+          new GrpcChannelFactory() {
+            @Override
+            public ManagedChannel buildChannel(
+                String target,
+                int defaultPort,
+                CommonGrpcClientProperties properties,
+                boolean keepAlive)
+                throws javax.net.ssl.SSLException {
+              ManagedChannel delegate =
+                  super.buildChannel(target, defaultPort, properties, keepAlive);
+              Channel intercepted =
+                  ClientInterceptors.intercept(
+                      delegate,
+                      new ClientInterceptor() {
+                        @Override
+                        public <RequestT, ResponseT> ClientCall<RequestT, ResponseT> interceptCall(
+                            MethodDescriptor<RequestT, ResponseT> method,
+                            CallOptions callOptions,
+                            Channel next) {
+                          Deadline dispatched =
+                              java.util.Objects.requireNonNull(callOptions.getDeadline());
+                          dispatchedDeadlines.add(dispatched);
+                          dispatchedRemainingNanos.add(
+                              dispatched.timeRemaining(TimeUnit.NANOSECONDS));
+                          return next.newCall(method, callOptions);
+                        }
+                      });
+              Channel finalIntercepted = intercepted;
+              return new ManagedChannel() {
+                @Override
+                public <RequestT, ResponseT> ClientCall<RequestT, ResponseT> newCall(
+                    MethodDescriptor<RequestT, ResponseT> method, CallOptions callOptions) {
+                  return finalIntercepted.newCall(method, callOptions);
+                }
+
+                @Override
+                public String authority() {
+                  return delegate.authority();
+                }
+
+                @Override
+                public ManagedChannel shutdown() {
+                  delegate.shutdown();
+                  return this;
+                }
+
+                @Override
+                public ManagedChannel shutdownNow() {
+                  delegate.shutdownNow();
+                  return this;
+                }
+
+                @Override
+                public boolean isShutdown() {
+                  return delegate.isShutdown();
+                }
+
+                @Override
+                public boolean isTerminated() {
+                  return delegate.isTerminated();
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit)
+                    throws InterruptedException {
+                  return delegate.awaitTermination(timeout, unit);
+                }
+
+                @Override
+                public ConnectivityState getState(boolean requestConnection) {
+                  return delegate.getState(requestConnection);
+                }
+
+                @Override
+                public void notifyWhenStateChanged(ConnectivityState source, Runnable callback) {
+                  delegate.notifyWhenStateChanged(source, callback);
+                }
+
+                @Override
+                public void resetConnectBackoff() {
+                  delegate.resetConnectBackoff();
+                }
+
+                @Override
+                public void enterIdle() {
+                  delegate.enterIdle();
+                }
+              };
+            }
+          };
+    }
     return new AccountGameplayAdmissionLeaseClient(
-        endpoints,
-        pki.clientProperties(directory, pki.identity("client")),
-        new GrpcChannelFactory(),
-        NAMESPACE);
+        endpoints, pki.clientProperties(directory, pki.identity("client")), channels, NAMESPACE);
   }
 
   private static Server server(
@@ -765,6 +907,15 @@ class AccountGameplayAdmissionLeaseClientTest {
     deadlines.add(Context.current().getDeadline());
   }
 
+  private static void capture(
+      List<String> peers, List<Deadline> deadlines, List<Long> remainingNanos) {
+    var peer = GrpcPeerIdentity.current();
+    peers.add(peer == null ? null : peer.uri());
+    Deadline deadline = Context.current().getDeadline();
+    deadlines.add(deadline);
+    remainingNanos.add(deadline == null ? 0L : deadline.timeRemaining(TimeUnit.NANOSECONDS));
+  }
+
   private static void failWithSecret(
       StreamObserver<AccountGameplayAdmissionLeaseResponse> observer, Status.Code code) {
     Metadata trailers = new Metadata();
@@ -782,14 +933,12 @@ class AccountGameplayAdmissionLeaseClientTest {
     assertThatThrownBy(operation::run)
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(expectedMessage)
-        .satisfies(
-            failure -> {
-              assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(expectedCode);
-              assertThat(failure.getCause()).isInstanceOf(StatusRuntimeException.class);
-              assertThat(Status.fromThrowable(failure.getCause()).getCode())
-                  .isEqualTo(expectedCode);
-              assertThat(throwableText(failure)).doesNotContain(JWT);
-            });
+        .satisfies(failure -> {
+          assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(expectedCode);
+          assertThat(failure.getCause()).isInstanceOf(StatusRuntimeException.class);
+          assertThat(Status.fromThrowable(failure.getCause()).getCode()).isEqualTo(expectedCode);
+          assertThat(throwableText(failure)).doesNotContain(JWT);
+        });
   }
 
   private static String throwableText(Throwable failure) {

@@ -274,8 +274,15 @@ public final class AccountHostingFirstInvoicePaymentService {
     if (retainedConflict != null) {
       return new Completion("OPERATOR_RECONCILIATION_REQUIRED", retainedConflict);
     }
-    var candidate = transaction.execute(status -> payments.candidateForSignedEvent(event));
+    var classification =
+        Objects.requireNonNull(transaction.execute(status -> payments.classifySignedEvent(event)));
+    var candidate = classification.candidate();
     if (candidate == null) {
+      if (!classification.reconciliationOnly()) return new Completion("IGNORED", null);
+      boolean preConsentReplay =
+          Boolean.TRUE.equals(
+              transaction.execute(status -> payments.hasPreConsentLatePaidReplay(event)));
+      if (preConsentReplay) return new Completion("RECONCILING", null);
       UUID unconsented =
           transaction.execute(status -> payments.retainUnconsentedSignedSuccess(event));
       if (unconsented != null) {
@@ -299,10 +306,9 @@ public final class AccountHostingFirstInvoicePaymentService {
     }
     boolean alreadyCompleted =
         Boolean.TRUE.equals(
-            transaction.execute(
-                status ->
-                    payments.completed(
-                        candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())));
+            transaction.execute(status ->
+                payments.completed(
+                    candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())));
     if (!alreadyCompleted) {
       var observed = provider.observe(candidate.invoice());
       var signed =
@@ -333,10 +339,9 @@ public final class AccountHostingFirstInvoicePaymentService {
       }
     }
     if (!Boolean.TRUE.equals(
-        transaction.execute(
-            status ->
-                payments.completed(
-                    candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())))) {
+        transaction.execute(status ->
+            payments.completed(
+                candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())))) {
       throw new IllegalStateException("Independent first-invoice fulfillment readback refused");
     }
     return new Completion("COMMITTED", candidate.requestId());

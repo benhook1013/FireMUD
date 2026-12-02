@@ -82,12 +82,65 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
                 + "JOIN stripe_event_inbox original_inbox ON original_inbox.provider_event_id = conflict.provider_event_id "
                 + "WHERE related.provider_event_id = ?",
             verified.providerEventId());
-    if (related == null) return null;
-    requireExactEvent(verified, related);
+    if (related != null) {
+      requireExactEvent(verified, related);
+      if (!samePaidIntentTuple(
+          decodeUtf8(related.get("original_raw_payload", byte[].class)), verified.rawPayload()))
+        throw refused();
+      return related.get("request_id", UUID.class);
+    }
+    Record linkedReplay = linkedReplay(verified);
+    if (linkedReplay == null) return null;
+    requireExactEvent(verified, linkedReplay);
+    OffsetDateTime consent = linkedReplay.get("consented_at", OffsetDateTime.class);
+    if (consent != null
+        && verified.eventCreatedAtEpochSeconds() < consent.toInstant().getEpochSecond()) {
+      // A replay link is not a substitute for consent; leave historical pre-consent events
+      // pending for read-only reconciliation.
+      return null;
+    }
     if (!samePaidIntentTuple(
-        decodeUtf8(related.get("original_raw_payload", byte[].class)), verified.rawPayload()))
+        decodeUtf8(linkedReplay.get("original_raw_payload", byte[].class)),
+        verified.rawPayload())) {
       throw refused();
-    return related.get("request_id", UUID.class);
+    }
+    return linkedReplay.get("request_id", UUID.class);
+  }
+
+  boolean hasPreConsentReplay(VerifiedEvent verified) {
+    requireTransaction();
+    Record linkedReplay = linkedReplay(verified);
+    if (linkedReplay == null) return false;
+    requireExactEvent(verified, linkedReplay);
+    if (!samePaidIntentTuple(
+        decodeUtf8(linkedReplay.get("original_raw_payload", byte[].class)),
+        verified.rawPayload())) {
+      throw refused();
+    }
+    OffsetDateTime consent = linkedReplay.get("consented_at", OffsetDateTime.class);
+    return consent != null
+        && verified.eventCreatedAtEpochSeconds() < consent.toInstant().getEpochSecond();
+  }
+
+  private Record linkedReplay(VerifiedEvent verified) {
+    return dsl.fetchOne(
+        "SELECT COALESCE(conflict.request_id, conflict.cancellation_request_id) AS request_id, "
+            + "replay.event_payload_digest, inbox.raw_payload, inbox.payload_sha256, "
+            + "inbox.event_type, inbox.provider_created_at_epoch_seconds, "
+            + "inbox.provider_api_version, inbox.livemode, confirmation.consented_at, "
+            + "original_inbox.raw_payload AS original_raw_payload "
+            + "FROM subscription_first_invoice_late_paid_event_replays replay "
+            + "JOIN "
+            + TABLE
+            + " conflict USING (subscription_id) "
+            + "JOIN stripe_event_inbox inbox ON inbox.provider_event_id = replay.provider_event_id "
+            + "LEFT JOIN subscription_first_invoice_confirmations confirmation "
+            + "ON confirmation.request_id = conflict.request_id "
+            + "AND confirmation.subscription_id = conflict.subscription_id "
+            + "JOIN stripe_event_inbox original_inbox "
+            + "ON original_inbox.provider_event_id = conflict.provider_event_id "
+            + "WHERE replay.provider_event_id = ?",
+        verified.providerEventId());
   }
 
   /**
@@ -164,6 +217,20 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
               utcMicros(observed.readStartedAt()),
               utcMicros(observed.observedAt()),
               utcMicros(observed.readStartedAt().plusSeconds(20)));
+      if (inserted == 0
+          && (!retainedEventBelongsToInvoice(intake.providerEventId(), invoice.subscriptionId())
+              || (candidate != null
+                  && !candidate.requestId().equals(retainedConflictRequestId(verified))))) {
+        throw refused();
+      }
+      if (inserted == 0) {
+        requireMatchingRelatedEvent(
+            intake.providerEventId(),
+            originalConflictEventId,
+            intake.payloadSha256(),
+            invoice,
+            observed);
+      }
     } else {
       inserted =
           dsl.execute(
@@ -202,6 +269,9 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
               cancellation.get("cancellation_receipt_digest", String.class),
               cancellation.get("cancellation_row_version", Long.class),
               cancellation.get("cancellation_committed_transaction_id", Long.class));
+      if (inserted == 0) {
+        requireMatchingSubscriptionConflict(invoice, candidate, cancellation, verified);
+      }
     }
     UUID retainedRequestId = retainedConflictRequestId(verified);
     UUID expectedRequestId =
@@ -230,6 +300,8 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
                 + "SELECT subscription_id FROM "
                 + TABLE
                 + " WHERE provider_event_id = ? UNION ALL "
+                + "SELECT subscription_id FROM subscription_first_invoice_late_paid_event_replays "
+                + "WHERE provider_event_id = ? UNION ALL "
                 + "SELECT conflict.subscription_id FROM subscription_first_invoice_late_paid_conflict_events related "
                 + "JOIN "
                 + TABLE
@@ -237,8 +309,100 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
                 + "WHERE related.provider_event_id = ?) retained WHERE retained.subscription_id = ?",
             providerEventId,
             providerEventId,
+            providerEventId,
             subscriptionId)
         != null;
+  }
+
+  private void requireMatchingRelatedEvent(
+      String providerEventId,
+      String conflictProviderEventId,
+      String payloadDigest,
+      AccountHostingFirstInvoicePayment invoice,
+      Observation observed) {
+    Record retained =
+        dsl.fetchOne(
+            "SELECT related.conflict_provider_event_id, related.event_payload_digest, "
+                + "related.provider_subscription_id, related.provider_customer_id, "
+                + "related.provider_payment_method_id, related.provider_price_id, "
+                + "related.provider_quantity, related.amount, related.currency, related.livemode, "
+                + "related.observed_status, related.observation_read_started_at, "
+                + "related.observation_observed_at, related.observation_expires_at, "
+                + "conflict.subscription_id, conflict.creation_request_id, conflict.tuple_digest "
+                + "FROM subscription_first_invoice_late_paid_conflict_events related JOIN "
+                + TABLE
+                + " conflict ON conflict.provider_event_id = related.conflict_provider_event_id "
+                + "WHERE related.provider_event_id = ?",
+            providerEventId);
+    if (retained == null
+        || !conflictProviderEventId.equals(retained.get("conflict_provider_event_id", String.class))
+        || !payloadDigest.equals(retained.get("event_payload_digest", String.class))
+        || !invoice.subscriptionId().equals(retained.get("subscription_id", UUID.class))
+        || !invoice.creationRequestId().equals(retained.get("creation_request_id", UUID.class))
+        || !invoice.digest().equals(retained.get("tuple_digest", String.class))
+        || !observed
+            .providerSubscriptionId()
+            .equals(retained.get("provider_subscription_id", String.class))
+        || !observed.providerCustomerId().equals(retained.get("provider_customer_id", String.class))
+        || !observed
+            .providerPaymentMethodId()
+            .equals(retained.get("provider_payment_method_id", String.class))
+        || !observed.providerPriceId().equals(retained.get("provider_price_id", String.class))
+        || observed.providerQuantity() != retained.get("provider_quantity", Integer.class)
+        || observed.amount() != retained.get("amount", Long.class)
+        || !observed.currency().equals(retained.get("currency", String.class))
+        || observed.livemode() != retained.get("livemode", Boolean.class)
+        || !observed.status().equals(retained.get("observed_status", String.class))
+        || !utcMicros(observed.readStartedAt())
+            .equals(retained.get("observation_read_started_at", OffsetDateTime.class))
+        || !utcMicros(observed.observedAt())
+            .equals(retained.get("observation_observed_at", OffsetDateTime.class))
+        || !utcMicros(observed.readStartedAt().plusSeconds(20))
+            .equals(retained.get("observation_expires_at", OffsetDateTime.class))) throw refused();
+  }
+
+  private void requireMatchingSubscriptionConflict(
+      AccountHostingFirstInvoicePayment invoice,
+      ConfirmationDispatch candidate,
+      Record cancellation,
+      VerifiedEvent verified) {
+    Record winner =
+        dsl.fetchOne(
+            "SELECT conflict.request_id, conflict.lifecycle_request_id, conflict.creation_request_id, "
+                + "conflict.tuple_digest, conflict.cancellation_request_id, "
+                + "conflict.cancellation_receipt_digest, conflict.cancellation_row_version, "
+                + "conflict.cancellation_committed_transaction_id, conflict.event_payload_digest, "
+                + "inbox.raw_payload, inbox.payload_sha256 FROM "
+                + TABLE
+                + " conflict JOIN stripe_event_inbox inbox USING (provider_event_id) "
+                + "WHERE conflict.subscription_id = ?",
+            invoice.subscriptionId());
+    if (winner == null
+        || !Objects.equals(
+            candidate == null ? null : candidate.requestId(), winner.get("request_id", UUID.class))
+        || !Objects.equals(
+            candidate == null ? null : candidate.lifecycleRequestId(),
+            winner.get("lifecycle_request_id", UUID.class))
+        || !invoice.creationRequestId().equals(winner.get("creation_request_id", UUID.class))
+        || !invoice.digest().equals(winner.get("tuple_digest", String.class))
+        || !Objects.equals(
+            cancellation.get("cancellation_request_id", UUID.class),
+            winner.get("cancellation_request_id", UUID.class))
+        || !Objects.equals(
+            cancellation.get("cancellation_receipt_digest", String.class),
+            winner.get("cancellation_receipt_digest", String.class))
+        || !Objects.equals(
+            cancellation.get("cancellation_row_version", Long.class),
+            winner.get("cancellation_row_version", Long.class))
+        || !Objects.equals(
+            cancellation.get("cancellation_committed_transaction_id", Long.class),
+            winner.get("cancellation_committed_transaction_id", Long.class))) throw refused();
+    byte[] retainedPayload = winner.get("raw_payload", byte[].class);
+    String digest = winner.get("payload_sha256", String.class);
+    if (retainedPayload == null
+        || !sha256(retainedPayload).equals(digest)
+        || !digest.equals(winner.get("event_payload_digest", String.class))
+        || !sameSignedSuccessTuple(retainedPayload, verified.rawPayload())) throw refused();
   }
 
   private Record exactCommittedCancellation(AccountHostingFirstInvoicePayment invoice) {
@@ -381,14 +545,15 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
           eventId.asText(),
           created.asLong(),
           apiVersion.isTextual() ? apiVersion.asText() : null,
-          eventLivemode.asBoolean(),
-          id.asText(),
-          customer.asText(),
-          paymentMethod.asText(),
-          amount.asLong(),
-          amountReceived.asLong(),
-          currency.asText(),
-          livemode.asBoolean());
+          new SignedPaymentTuple(
+              eventLivemode.asBoolean(),
+              id.asText(),
+              customer.asText(),
+              paymentMethod.asText(),
+              amount.asLong(),
+              amountReceived.asLong(),
+              currency.asText(),
+              livemode.asBoolean()));
     } catch (JacksonException malformed) {
       throw refused();
     }
@@ -425,6 +590,9 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
       String eventId,
       long eventCreatedAtEpochSeconds,
       String providerApiVersion,
+      SignedPaymentTuple payment) {}
+
+  private record SignedPaymentTuple(
       boolean eventLivemode,
       String paymentIntentId,
       String customerId,

@@ -9,6 +9,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +48,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -58,6 +60,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * real Stripe, World hold, protected admission transport, custody or runtime activation is proved.
  */
 class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
+  @TempDir Path invoiceCheckoutDirectory;
+
   private static final String PREFIX = "paid_first_join_";
   private static final String CALLER = "controlled-paid-join-caller";
   private static final AccountPostgresIntegrationFixture POSTGRES =
@@ -157,28 +161,26 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
   void finalCommitFailureRollsBackMembershipRolesPairEventAuditAndTerminalReceipt() {
     Context c = context(false);
     var original = c.operation();
-    assertThatThrownBy(
-            () ->
-                c.hosting
-                    .transaction()
-                    .execute(
-                        status -> {
-                          TransactionSynchronizationManager.registerSynchronization(
-                              new TransactionSynchronization() {
-                                @Override
-                                public void beforeCommit(boolean readOnly) {
-                                  throw new IllegalStateException(
-                                      "controlled final paid JOIN commit refusal");
-                                }
-                              });
-                          return c.coordinator.commitPaidCanonicalFirstJoin(
-                              c.scope,
-                              c.requestId,
-                              CALLER,
-                              c.hosting.lifecycleRepository(),
-                              c.fence,
-                              c.observed);
-                        }))
+    assertThatThrownBy(() ->
+            c.hosting
+                .transaction()
+                .execute(status -> {
+                  TransactionSynchronizationManager.registerSynchronization(
+                      new TransactionSynchronization() {
+                        @Override
+                        public void beforeCommit(boolean readOnly) {
+                          throw new IllegalStateException(
+                              "controlled final paid JOIN commit refusal");
+                        }
+                      });
+                  return c.coordinator.commitPaidCanonicalFirstJoin(
+                      c.scope,
+                      c.requestId,
+                      CALLER,
+                      c.hosting.lifecycleRepository(),
+                      c.fence,
+                      c.observed);
+                }))
         .hasMessageContaining("controlled final paid JOIN commit refusal");
     c.assertRolledBack(original);
   }
@@ -195,7 +197,10 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
         .locations("classpath:db/migration")
         .load()
         .migrate();
-    return new Context(CanonicalHostingSubscriptionTestFixture.create(source), wrongPolicy);
+    return new Context(
+        CanonicalHostingSubscriptionTestFixture.create(source),
+        wrongPolicy,
+        invoiceCheckoutDirectory);
   }
 
   private static final class Context {
@@ -211,9 +216,13 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
     private final StripeHostingSubscriptionObserver.Result observed;
     private final List<Map<String, Object>> paidAuditRows;
 
-    private Context(CanonicalHostingSubscriptionTestFixture.Fixture hosting, boolean wrongPolicy) {
+    private Context(
+        CanonicalHostingSubscriptionTestFixture.Fixture hosting,
+        boolean wrongPolicy,
+        Path invoiceCheckoutDirectory) {
       this.hosting = hosting;
-      var committed = hosting.completeFirstInvoice();
+      var committed =
+          hosting.withCheckoutDirectory(invoiceCheckoutDirectory).completeFirstInvoice();
       assertThat(committed.outcome())
           .isEqualTo(
               net.firedevops.firemud.accountservice.repository
@@ -290,43 +299,40 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
               now.plusSeconds(120).toString());
       hosting
           .transaction()
-          .executeWithoutResult(
-              status -> {
-                var source = fresh.read(hosting.tenantId()).orElseThrow();
-                sources.initializeIssuerIfAbsent("firemud-account-service");
-                generations.initialize(
-                    AccountAuthorityGenerationRepository.AuthorityScope.membership(
-                        player.getAccountUuid(), hosting.tenantId()));
-                scopes.insertCanonical(
-                    player.getId(),
-                    scope,
-                    new VerifiedTenantProvenance(
-                        null,
-                        TenantProvenanceKind.FRESH_GAME_DESIGN,
-                        source.operationId(),
-                        source.evidenceDigest()));
-                operations.insertCanonicalIntent(requestId, scope, CALLER);
-              });
+          .executeWithoutResult(status -> {
+            var source = fresh.read(hosting.tenantId()).orElseThrow();
+            sources.initializeIssuerIfAbsent("firemud-account-service");
+            generations.initialize(
+                AccountAuthorityGenerationRepository.AuthorityScope.membership(
+                    player.getAccountUuid(), hosting.tenantId()));
+            scopes.insertCanonical(
+                player.getId(),
+                scope,
+                new VerifiedTenantProvenance(
+                    null,
+                    TenantProvenanceKind.FRESH_GAME_DESIGN,
+                    source.operationId(),
+                    source.evidenceDigest()));
+            operations.insertCanonicalIntent(requestId, scope, CALLER);
+          });
       fence =
           Objects.requireNonNull(
               hosting
                   .transaction()
-                  .execute(
-                      status ->
-                          hosting.lifecycleRepository().prepareCurrentRead(hosting.tenantId())));
+                  .execute(status ->
+                      hosting.lifecycleRepository().prepareCurrentRead(hosting.tenantId())));
       observed = hosting.observer().observe(fence.binding());
       hosting
           .transaction()
-          .executeWithoutResult(
-              status -> {
-                var receipt = hosting.lifecycleRepository().readCurrent(fence, observed);
-                operations.bindCanonicalPolicyEvidence(
-                    requestId,
-                    scope,
-                    CALLER,
-                    receipt.allowPublicJoin(),
-                    receipt.entitlementVersion() + (wrongPolicy ? 1 : 0));
-              });
+          .executeWithoutResult(status -> {
+            var receipt = hosting.lifecycleRepository().readCurrent(fence, observed);
+            operations.bindCanonicalPolicyEvidence(
+                requestId,
+                scope,
+                CALLER,
+                receipt.allowPublicJoin(),
+                receipt.entitlementVersion() + (wrongPolicy ? 1 : 0));
+          });
       paidAuditRows = auditRows();
       assertThat(paidAuditRows).isNotEmpty();
     }
@@ -336,30 +342,28 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
       return Objects.requireNonNull(
           hosting
               .transaction()
-              .execute(
-                  status ->
-                      coordinator.commitPaidCanonicalFirstJoin(
-                          scope, requestId, CALLER, hosting.lifecycleRepository(), fence, result)));
+              .execute(status ->
+                  coordinator.commitPaidCanonicalFirstJoin(
+                      scope, requestId, CALLER, hosting.lifecycleRepository(), fence, result)));
     }
 
     private AccountJoinOperationRepository.CanonicalJoinOperationEvidence operation() {
       return Objects.requireNonNull(
           hosting
               .transaction()
-              .execute(
-                  status -> {
-                    operations.lockAccount(
-                        Objects.requireNonNull(
-                                hosting
-                                    .dsl()
-                                    .fetchOne(
-                                        "SELECT id FROM accounts WHERE account_uuid = ?",
-                                        scope.accountId()))
-                            .get(0, Long.class));
-                    return operations
-                        .findCanonicalEvidenceForUpdateByRequestId(requestId)
-                        .orElseThrow();
-                  }));
+              .execute(status -> {
+                operations.lockAccount(
+                    Objects.requireNonNull(
+                            hosting
+                                .dsl()
+                                .fetchOne(
+                                    "SELECT id FROM accounts WHERE account_uuid = ?",
+                                    scope.accountId()))
+                        .get(0, Long.class));
+                return operations
+                    .findCanonicalEvidenceForUpdateByRequestId(requestId)
+                    .orElseThrow();
+              }));
     }
 
     private String stream() {
@@ -398,11 +402,10 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
           Objects.requireNonNull(
               hosting
                   .transaction()
-                  .execute(
-                      status ->
-                          new AccountAuditOutboxRepository(hosting.dsl())
-                              .findCanonicalTenantEnvelopeForUpdate(proof.auditEventId())
-                              .orElseThrow()));
+                  .execute(status ->
+                      new AccountAuditOutboxRepository(hosting.dsl())
+                          .findCanonicalTenantEnvelopeForUpdate(proof.auditEventId())
+                          .orElseThrow()));
       assertThat(joined.auditEventId()).isEqualTo(proof.auditEventId());
       assertThat(joined.eventType()).isEqualTo("ACCOUNT_JOINED_PUBLIC_PRODUCTION");
       assertThat(joined.tenantUuid()).isEqualTo(scope.tenantId());

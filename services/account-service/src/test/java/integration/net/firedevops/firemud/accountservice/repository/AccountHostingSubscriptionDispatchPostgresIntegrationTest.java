@@ -16,6 +16,7 @@ import integration.net.firedevops.firemud.accountservice.repository.CanonicalHos
 import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -30,6 +31,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
 import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionBirthSource.Category;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
@@ -52,6 +55,7 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -68,6 +72,8 @@ import tools.jackson.databind.json.JsonMapper;
 /** Actual owner/SDK composition with controlled enrollment publications and provider transport. */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
+  @TempDir Path invoiceCheckoutDirectory;
+
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final AtomicLong GAME_ROWS = new AtomicLong(90000);
 
@@ -81,7 +87,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
       throws Exception {
     var source = unpaidCancellationDataSource(null);
     var f = CanonicalHostingSubscriptionTestFixture.create(source);
-    var checkout = f.awaitFirstInvoice();
+    var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     if (claimed) {
       checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     }
@@ -121,7 +127,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
       throws Exception {
     var source = unpaidCancellationDataSource(null);
     var f = CanonicalHostingSubscriptionTestFixture.create(source);
-    var checkout = f.awaitFirstInvoice();
+    var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     var signed = checkout.signedSuccess();
     var verified = checkout.verifier().verify(signed.payload(), signed.signature());
     var repeatableRead = new TransactionTemplate(new DataSourceTransactionManager(source));
@@ -129,17 +135,15 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var independent = new TransactionTemplate(new DataSourceTransactionManager(source));
     independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
 
-    assertThatThrownBy(
-            () ->
-                repeatableRead.executeWithoutResult(
-                    status -> {
-                      assertThat(f.dsl().fetchCount(DSL.table("stripe_event_inbox"))).isZero();
-                      in(
-                          independent,
-                          () -> new StripeEventInboxRepository(f.dsl()).retainOrReplay(verified));
-                      assertThat(f.dsl().fetchCount(DSL.table("stripe_event_inbox"))).isZero();
-                      rawUnpaidCancellation(f);
-                    }))
+    assertThatThrownBy(() ->
+            repeatableRead.executeWithoutResult(status -> {
+              assertThat(f.dsl().fetchCount(DSL.table("stripe_event_inbox"))).isZero();
+              in(
+                  independent,
+                  () -> new StripeEventInboxRepository(f.dsl()).retainOrReplay(verified));
+              assertThat(f.dsl().fetchCount(DSL.table("stripe_event_inbox"))).isZero();
+              rawUnpaidCancellation(f);
+            }))
         .hasMessageContaining("Unpaid first-invoice cancellation requires READ COMMITTED");
 
     assertThatThrownBy(
@@ -154,23 +158,40 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   void newNoSendMarkerUsesItsActualTransactionIdentityAndUpgradePreservesRetainedMarker() {
     var source = unpaidCancellationDataSource("1046.7");
     var f = CanonicalHostingSubscriptionTestFixture.create(source);
-    var checkout = f.awaitFirstInvoice();
+    var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     String markerImage =
         f.dsl()
             .fetchSingle(
-                "SELECT row_to_json(m)::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
+                "SELECT to_jsonb(m)::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
             .get(0, String.class);
     migrate(source, Objects.requireNonNull(source.getSchema()), null);
     assertThat(
             f.dsl()
                 .fetchSingle(
-                    "SELECT row_to_json(m)::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
+                    "SELECT (to_jsonb(m) - 'original_creation_proven')::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
                 .get(0, String.class))
         .isEqualTo(markerImage);
 
+    assertThat(
+            f.dsl()
+                .fetchSingle(
+                    "SELECT original_creation_proven FROM subscription_first_invoice_expired_before_post")
+                .get(0, Boolean.class))
+        .isFalse();
+
     var another = CanonicalHostingSubscriptionTestFixture.create(source);
-    var open = another.awaitFirstInvoice();
+    var open = another.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
+    Instant databaseNow =
+        another
+            .dsl()
+            .fetchSingle("SELECT clock_timestamp()")
+            .get(0, OffsetDateTime.class)
+            .toInstant();
+    // Keep the grace period short while letting the database itself witness expiry.
+    another
+        .clock()
+        .advance(Duration.between(another.clock().instant(), databaseNow.minusSeconds(265)));
     var dispatch =
         open.prepareConfirmationDispatch(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     in(
@@ -185,24 +206,28 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             .get(0, Long.class);
 
     another
+        .dsl()
+        .execute(
+            "SELECT pg_sleep_until(?::timestamptz)",
+            dispatch.validUntil().atOffset(ZoneOffset.UTC));
+    another
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              Long currentTransaction =
-                  another.dsl().fetchSingle("SELECT txid_current()").get(0, Long.class);
-              assertThat(
-                      another
-                          .dsl()
-                          .fetchSingle(
-                              "INSERT INTO subscription_first_invoice_expired_before_post (request_id, observed_at, created_transaction_id) "
-                                  + "VALUES (?, ?::timestamptz, ?) RETURNING created_transaction_id",
-                              dispatch.requestId(),
-                              dispatch.validUntil().atOffset(ZoneOffset.UTC),
-                              claimTransaction)
-                          .get(0, Long.class))
-                  .isEqualTo(currentTransaction)
-                  .isNotEqualTo(claimTransaction);
-            });
+        .executeWithoutResult(status -> {
+          Long currentTransaction =
+              another.dsl().fetchSingle("SELECT txid_current()").get(0, Long.class);
+          assertThat(
+                  another
+                      .dsl()
+                      .fetchSingle(
+                          "INSERT INTO subscription_first_invoice_expired_before_post (request_id, observed_at, created_transaction_id) "
+                              + "VALUES (?, ?::timestamptz, ?) RETURNING created_transaction_id",
+                          dispatch.requestId(),
+                          dispatch.validUntil().atOffset(ZoneOffset.UTC),
+                          claimTransaction)
+                      .get(0, Long.class))
+              .isEqualTo(currentTransaction)
+              .isNotEqualTo(claimTransaction);
+        });
   }
 
   private static DriverManagerDataSource unpaidCancellationDataSource(String target) {
@@ -300,15 +325,14 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     // Controlled retained state is inserted directly with the normal SQL guards enabled. The
     // existing production claim owner does not commit nonterminal work without its first attempt.
     f.tx()
-        .executeWithoutResult(
-            s ->
-                f.dsl()
-                    .execute(
-                        "INSERT INTO subscription_provisioning_work (request_id, subscription_id, phase, row_version, "
-                            + "attempt_count, max_attempts, max_stalled_attempts, lease_millis, backoff_millis, deadline_at, retry_at) "
-                            + "SELECT request_id, subscription_id, 'RECONCILING', 1, 0, 4, 3, 10000, 1000, "
-                            + "created_at + interval '1 hour', created_at FROM subscription_create_operations WHERE request_id = ?",
-                        f.creation().requestId()));
+        .executeWithoutResult(s ->
+            f.dsl()
+                .execute(
+                    "INSERT INTO subscription_provisioning_work (request_id, subscription_id, phase, row_version, "
+                        + "attempt_count, max_attempts, max_stalled_attempts, lease_millis, backoff_millis, deadline_at, retry_at) "
+                        + "SELECT request_id, subscription_id, 'RECONCILING', 1, 0, 4, 3, 10000, 1000, "
+                        + "created_at + interval '1 hour', created_at FROM subscription_create_operations WHERE request_id = ?",
+                    f.creation().requestId()));
     var retained =
         f.dsl()
             .fetch(
@@ -332,7 +356,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(first.attemptNumber()).isOne();
     var result =
         (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            provisioning.provision(first, UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(first, UUID.randomUUID());
     assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
     assertThat(result.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
@@ -406,17 +430,15 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var start = new CountDownLatch(1);
     try (var executor = Executors.newFixedThreadPool(2)) {
       var first =
-          executor.submit(
-              () -> {
-                start.await();
-                return prepareAndRead(f, claim);
-              });
+          executor.submit(() -> {
+            start.await();
+            return prepareAndRead(f, claim);
+          });
       var second =
-          executor.submit(
-              () -> {
-                start.await();
-                return prepareAndRead(f, claim);
-              });
+          executor.submit(() -> {
+            start.await();
+            return prepareAndRead(f, claim);
+          });
       start.countDown();
       var results = List.of(first.get(20, TimeUnit.SECONDS), second.get(20, TimeUnit.SECONDS));
       assertThat(results)
@@ -431,15 +453,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   void uncommittedSameTransactionReadbackCannotProduceProviderPermission() {
     Fixture f = fixture("1032");
     var claim = claim(f, 1);
-    assertThatThrownBy(
-            () ->
-                f.tx()
-                    .execute(
-                        s -> {
-                          var uncommitted =
-                              f.owner().prepareProviderDispatch(claim, UUID.randomUUID());
-                          return f.owner().readProviderDispatch(uncommitted);
-                        }))
+    assertThatThrownBy(() ->
+            f.tx()
+                .execute(s -> {
+                  var uncommitted = f.owner().prepareProviderDispatch(claim, UUID.randomUUID());
+                  return f.owner().readProviderDispatch(uncommitted);
+                }))
         .hasMessageContaining("new transaction");
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provider_dispatch_claim"))).isZero();
   }
@@ -478,12 +497,10 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     }
     var replacement = claim(f, original.subscriptionRowVersion());
     assertThat(replacement.attemptId()).isNotEqualTo(original.attemptId());
-    before.replaceAll(
-        (table, rows) ->
-            f.dsl()
-                .fetch(
-                    "SELECT row_to_json(t)::text AS row, xmin::text AS xmin FROM " + table + " t")
-                .intoMaps());
+    before.replaceAll((table, rows) ->
+        f.dsl()
+            .fetch("SELECT row_to_json(t)::text AS row, xmin::text AS xmin FROM " + table + " t")
+            .intoMaps());
     // Replacement advanced the subscription version, so the original binding rejects this stale
     // worker before the later attempt-identity check can run.
     assertThatThrownBy(() -> f.tx().execute(status -> f.owner().deferUnresolved(original)))
@@ -500,6 +517,23 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
           .isEqualTo(entry.getValue());
     }
     assertThat(f.transport().creates).isZero();
+  }
+
+  @Test
+  void unavailableInvoiceAfterProviderCreationLeavesWorkWithoutHostingAuthority() {
+    Fixture f = fixture("1032");
+    f.transport().failInvoiceRead = true;
+
+    var result =
+        (AccountHostingSubscriptionProvisioningService.Pending)
+            service(f).provision(claim(f, 1), UUID.randomUUID());
+
+    assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
+    assertThat(((StripeHostingSubscriptionProvisioner.Pending) result.providerResult()).reason())
+        .isEqualTo("FIRST_INVOICE_UNRESOLVED");
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoices"))).isZero();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
+    assertThat(f.transport().creates).isOne();
   }
 
   @Test
@@ -532,7 +566,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var second = claim(f, first.subscriptionRowVersion());
     var result =
         (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            provisioning.provision(second, UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(second, UUID.randomUUID());
     assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
     assertThat(result.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
     assertThat(f.transport().creates).isEqualTo(1);
@@ -572,7 +606,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var provisioning = service(f);
     var result =
         (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            provisioning.provision(claim(f, 1), UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(claim(f, 1), UUID.randomUUID());
     assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
     assertThat(result.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
     assertThat(f.transport().creates).isEqualTo(1);
@@ -594,8 +628,10 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     Fixture f = fixture("1032");
     var provisioning = service(f);
     var originalClaim = claim(f, 1);
-    // Treat the committed first result as lost and retry with the exact retained claim.
-    provisioning.provision(originalClaim, UUID.randomUUID(), UUID.randomUUID());
+    // Retain the first result as a test oracle while simulating a lost caller response.
+    var original =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            provisioning.provision(originalClaim, UUID.randomUUID());
     assertThat(
             Objects.requireNonNull(
                     f.dsl()
@@ -625,11 +661,9 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     var replay =
         (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            provisioning.provision(originalClaim, UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(originalClaim, UUID.randomUUID());
 
-    assertThat(replay.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
-    assertThat(replay.invoice().creationRequestId()).isEqualTo(f.creation().requestId());
-    assertThat(replay.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(replay).isEqualTo(original);
     assertThat(
             f.dsl()
                 .fetchSingle(
@@ -668,13 +702,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
           refreshDisplay(f);
           var competing =
               f.tx()
-                  .execute(
-                      s ->
-                          f.owner()
-                              .claim(
-                                  f.creation().requestId(),
-                                  finalClaim.subscriptionRowVersion(),
-                                  UUID.randomUUID()));
+                  .execute(s ->
+                      f.owner()
+                          .claim(
+                              f.creation().requestId(),
+                              finalClaim.subscriptionRowVersion(),
+                              UUID.randomUUID()));
           assertThat(competing.disposition()).isEqualTo(Disposition.WAITING);
           assertThat(competing.claim()).isNull();
           assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox")))
@@ -683,7 +716,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     var result =
         (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            provisioning.provision(finalClaim, UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(finalClaim, UUID.randomUUID());
     assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
     assertThat(f.transport().creates).isOne();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isEqualTo(3);
@@ -697,30 +730,52 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var provisioning = service(f);
     f.transport().loseCreateResponse = true;
     var first = claim(f, 1);
+    var firstDispatch = new AtomicReference<ProviderDispatch>();
+    f.transport().duringCreate = () -> firstDispatch.set(prepareAndRead(f, first));
     var lost =
         (AccountHostingSubscriptionProvisioningService.Pending)
-            provisioning.provision(first, UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(first, UUID.randomUUID());
     assertThat(lost.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(((StripeHostingSubscriptionProvisioner.Pending) lost.providerResult()).reason())
         .isEqualTo("PROVIDER_OUTCOME_UNKNOWN");
     assertThat(f.transport().creates).isEqualTo(1);
+    Instant originalProviderCreation = f.transport().providerCreatedAt;
+    assertThat(originalProviderCreation).isNotNull();
     f.transport().emptySearchesRemaining = 1;
     awaitProvisioningTime(f, "retry_at");
     var second = claim(f, first.subscriptionRowVersion());
+    var secondDispatch = prepareAndRead(f, second);
     var result =
         (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            provisioning.provision(second, UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(second, UUID.randomUUID());
     assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(f.clock().instant()).isAfter(originalProviderCreation);
+    assertThat(result.invoice().expiresAt())
+        .isEqualTo(originalProviderCreation.plus(Duration.ofHours(23)));
     assertThat(f.transport().creates).isEqualTo(1);
     assertThat(f.transport().searches).isEqualTo(2);
     assertThat(f.transport().lists).isEqualTo(1);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provider_dispatch_claim"))).isOne();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox"))).isZero();
     int providerRequests = f.transport().requests;
-    assertThat(provisioning.provision(second, UUID.randomUUID(), UUID.randomUUID()))
-        .isEqualTo(result);
-    assertThatThrownBy(() -> provisioning.provision(first, UUID.randomUUID(), UUID.randomUUID()))
+    assertThat(provisioning.provision(second, UUID.randomUUID())).isEqualTo(result);
+    assertThatThrownBy(() -> provisioning.provision(first, UUID.randomUUID()))
         .isInstanceOf(FenceRejectedException.class);
+    var invoices = new AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock());
+    var observation = mock(Observation.class);
+    when(observation.invoiceId()).thenReturn(result.invoice().invoiceId());
+    when(observation.paymentIntentId()).thenReturn(result.invoice().paymentIntentId());
+    var originalDispatch = Objects.requireNonNull(firstDispatch.get());
+    assertThatThrownBy(() ->
+            f.tx()
+                .execute(status ->
+                    invoices.retainAwaitingPayment(originalDispatch, "sub_exact", observation)))
+        .isInstanceOf(FenceRejectedException.class);
+    var retained =
+        f.tx()
+            .execute(
+                status -> invoices.retainAwaitingPayment(secondDispatch, "sub_exact", observation));
+    assertThat(retained).isEqualTo(result.invoice());
     assertThat(f.transport().requests).isEqualTo(providerRequests);
   }
 
@@ -732,7 +787,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var first = claim(f, 1);
     var lost =
         (AccountHostingSubscriptionProvisioningService.Pending)
-            provisioning.provision(first, UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(first, UUID.randomUUID());
     assertThat(lost.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(((StripeHostingSubscriptionProvisioner.Pending) lost.providerResult()).reason())
         .isEqualTo("PROVIDER_OUTCOME_UNKNOWN");
@@ -745,7 +800,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
       previous = claim(f, previous.subscriptionRowVersion());
       var pending =
           (AccountHostingSubscriptionProvisioningService.Pending)
-              provisioning.provision(previous, UUID.randomUUID(), UUID.randomUUID());
+              provisioning.provision(previous, UUID.randomUUID());
       assertThat(pending.disposition())
           .isEqualTo(attempt == 3 ? Disposition.TERMINAL_FAILURE : Disposition.WAITING);
       assertThat(pending.providerResult())
@@ -757,10 +812,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var retry =
         Objects.requireNonNull(
             f.tx()
-                .execute(
-                    s ->
-                        f.owner()
-                            .claim(f.creation().requestId(), finalVersion, UUID.randomUUID())));
+                .execute(s ->
+                    f.owner().claim(f.creation().requestId(), finalVersion, UUID.randomUUID())));
     assertThat(retry.disposition()).isEqualTo(Disposition.TERMINAL_FAILURE);
     assertThat(retry.claim()).isNull();
     assertThat(f.transport().searches).isEqualTo(3);
@@ -808,26 +861,24 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         f.dsl().fetch("SELECT * FROM subscription_instrument_reservations").intoMaps();
     refreshDisplay(f);
 
-    assertThatThrownBy(
-            () ->
-                f.tx().execute(s -> f.owner().prepareProviderDispatch(original, UUID.randomUUID())))
+    assertThatThrownBy(() ->
+            f.tx().execute(s -> f.owner().prepareProviderDispatch(original, UUID.randomUUID())))
         .isInstanceOf(FenceRejectedException.class);
     var refused =
         (AccountHostingSubscriptionProvisioningService.Pending)
-            provisioning.provision(original, UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(original, UUID.randomUUID());
     assertThat(refused.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(refused.providerResult())
         .isEqualTo(
             new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null));
     var waiting =
         f.tx()
-            .execute(
-                s ->
-                    f.owner()
-                        .claim(
-                            f.creation().requestId(),
-                            original.subscriptionRowVersion(),
-                            UUID.randomUUID()));
+            .execute(s ->
+                f.owner()
+                    .claim(
+                        f.creation().requestId(),
+                        original.subscriptionRowVersion(),
+                        UUID.randomUUID()));
     assertThat(waiting.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(waiting.claim()).isNull();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isOne();
@@ -837,13 +888,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     var terminal =
         f.tx()
-            .execute(
-                s ->
-                    f.owner()
-                        .claim(
-                            f.creation().requestId(),
-                            original.subscriptionRowVersion(),
-                            UUID.randomUUID()));
+            .execute(s ->
+                f.owner()
+                    .claim(
+                        f.creation().requestId(),
+                        original.subscriptionRowVersion(),
+                        UUID.randomUUID()));
     assertThat(terminal.disposition()).isEqualTo(Disposition.TERMINAL_FAILURE);
     assertThat(terminal.claim()).isNull();
     assertThat(f.tx().<Disposition>execute(s -> f.owner().deferUnresolved(original)))
@@ -900,11 +950,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var refused =
         unclaimed
             .tx()
-            .execute(
-                s ->
-                    unclaimed
-                        .owner()
-                        .claim(unclaimed.creation().requestId(), 1, UUID.randomUUID()));
+            .execute(s ->
+                unclaimed.owner().claim(unclaimed.creation().requestId(), 1, UUID.randomUUID()));
     assertThat(Objects.requireNonNull(refused).disposition())
         .isEqualTo(Disposition.TERMINAL_FAILURE);
     assertThat(refused.claim()).isNull();
@@ -931,26 +978,24 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var original = claim(retained, 1);
     refreshDisplay(retained);
     // Exercise the unchanged V1032 insertion guard independently of the Java eligibility fence.
-    assertThatThrownBy(
-            () ->
-                retained
-                    .tx()
-                    .execute(
-                        s ->
-                            retained
-                                .dsl()
-                                .execute(
-                                    "INSERT INTO subscription_provider_dispatch_claim "
-                                        + "(creation_request_id, subscription_id, provider_operation_id, dispatch_id, "
-                                        + "classification, first_attempt_id, first_claimed_row_version, recorded_at) "
-                                        + "VALUES (?, ?, ?, ?, 'FIRST_DISPATCH', ?, ?, ?::timestamptz)",
-                                    retained.creation().requestId(),
-                                    retained.creation().subscriptionId(),
-                                    retained.creation().subscriptionProvisioningRequestId(),
-                                    UUID.randomUUID(),
-                                    original.attemptId(),
-                                    original.subscriptionRowVersion(),
-                                    retained.clock().instant().atOffset(ZoneOffset.UTC))))
+    assertThatThrownBy(() ->
+            retained
+                .tx()
+                .execute(s ->
+                    retained
+                        .dsl()
+                        .execute(
+                            "INSERT INTO subscription_provider_dispatch_claim "
+                                + "(creation_request_id, subscription_id, provider_operation_id, dispatch_id, "
+                                + "classification, first_attempt_id, first_claimed_row_version, recorded_at) "
+                                + "VALUES (?, ?, ?, ?, 'FIRST_DISPATCH', ?, ?, ?::timestamptz)",
+                            retained.creation().requestId(),
+                            retained.creation().subscriptionId(),
+                            retained.creation().subscriptionProvisioningRequestId(),
+                            UUID.randomUUID(),
+                            original.attemptId(),
+                            original.subscriptionRowVersion(),
+                            retained.clock().instant().atOffset(ZoneOffset.UTC))))
         .isInstanceOf(org.jooq.exception.DataAccessException.class)
         .hasMessageContaining("Provider dispatch lacks exact live original provisioning fence");
     assertThat(retained.dsl().fetchCount(DSL.table("subscription_provider_dispatch_claim")))
@@ -968,10 +1013,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var before = f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps();
     assertThatThrownBy(() -> f.tx().execute(s -> f.owner().deferUnresolved(first)))
         .isInstanceOf(FenceRejectedException.class);
-    assertThatThrownBy(
-            () ->
-                f.tx()
-                    .execute(s -> f.owner().claim(f.creation().requestId(), 1, first.attemptId())))
+    assertThatThrownBy(() ->
+            f.tx().execute(s -> f.owner().claim(f.creation().requestId(), 1, first.attemptId())))
         .isInstanceOf(FenceRejectedException.class);
     assertThat(f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps())
         .isEqualTo(before);
@@ -988,17 +1031,15 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         .hasMessage("Exact retained provisioning settlement claim rejected");
     // The database also retains its existing owner-change guard; this component cannot invent an
     // unaudited transfer merely to manufacture a changed-current-owner state.
-    assertThatThrownBy(
-            () ->
-                f.tx()
-                    .execute(
-                        s ->
-                            f.dsl()
-                                .execute(
-                                    "UPDATE account_tenant_billing_owners SET owner_version = owner_version + 1, "
-                                        + "owner_generation = ? WHERE tenant_uuid = ?",
-                                    UUID.randomUUID(),
-                                    f.creation().tenantId())))
+    assertThatThrownBy(() ->
+            f.tx()
+                .execute(s ->
+                    f.dsl()
+                        .execute(
+                            "UPDATE account_tenant_billing_owners SET owner_version = owner_version + 1, "
+                                + "owner_generation = ? WHERE tenant_uuid = ?",
+                            UUID.randomUUID(),
+                            f.creation().tenantId())))
         .isInstanceOf(org.jooq.exception.DataAccessException.class);
     assertThat(f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps())
         .isEqualTo(before);
@@ -1038,11 +1079,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     ProvisioningClaim claim =
         Objects.requireNonNull(
             f.tx()
-                .execute(
-                    s ->
-                        f.owner()
-                            .claim(f.creation().requestId(), version, UUID.randomUUID())
-                            .claim()));
+                .execute(s ->
+                    f.owner().claim(f.creation().requestId(), version, UUID.randomUUID()).claim()));
     // The controlled provider observation clock follows the real, newly issued DB lease.
     f.clock().now = claim.claimedAt();
     return claim;
@@ -1402,7 +1440,9 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     private final String paymentMethod;
     private final Clock clock;
     private boolean exists;
+    private Instant providerCreatedAt;
     private boolean loseCreateResponse;
+    private boolean failInvoiceRead;
     private Runnable duringCreate;
     private int emptySearchesRemaining;
     private int emptyListsRemaining;
@@ -1480,6 +1520,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                 + "]}";
       } else if (path.equals("/v1/subscriptions") && method == RequestMethod.POST) {
         creates++;
+        if (!exists)
+          providerCreatedAt = clock.instant().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         exists = true;
         assertThat(options.getIdempotencyKey())
             .isEqualTo(creation.subscriptionProvisioningRequestId().toString());
@@ -1505,6 +1547,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         }
         response = subscription();
       } else if (path.equals("/v1/invoices/in_exact")) {
+        if (failInvoiceRead) throw org.mockito.Mockito.mock(StripeException.class);
         response =
             "{\"object\":\"invoice\",\"id\":\"in_exact\",\"customer\":\""
                 + creation.providerCustomerId()
@@ -1536,7 +1579,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
           + "\",\"default_payment_method\":\""
           + paymentMethod
           + "\",\"livemode\":false,\"status\":\"incomplete\",\"latest_invoice\":\"in_exact\",\"created\":"
-          + clock.instant().getEpochSecond()
+          + Objects.requireNonNull(providerCreatedAt).getEpochSecond()
           + ",\"cancel_at_period_end\":false,"
           + "\"metadata\":{\"firemud_metadata_schema_version\":\"1\",\"firemud_operation_type\":\"subscription_provisioning\","
           + "\"firemud_operation_id\":\""

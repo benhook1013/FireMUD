@@ -75,14 +75,13 @@ public final class AccountHostingSubscriptionLifecycleService {
     requireNoAmbientTransaction();
     var prepared =
         Objects.requireNonNull(
-            transaction.execute(
-                s ->
-                    repository.prepare(
-                        requestId,
-                        creationRequestId,
-                        expectedRowVersion,
-                        providerSubscriptionId,
-                        provisioningAttemptId)));
+            transaction.execute(s ->
+                repository.prepare(
+                    requestId,
+                    creationRequestId,
+                    expectedRowVersion,
+                    providerSubscriptionId,
+                    provisioningAttemptId)));
     if (prepared.outcome() != Outcome.READY) {
       return prepared.result();
     }
@@ -101,10 +100,9 @@ public final class AccountHostingSubscriptionLifecycleService {
     requireNoAmbientTransaction();
     var captured =
         Objects.requireNonNull(
-            transaction.execute(
-                s ->
-                    repository.captureUnpaidFirstInvoiceCancellation(
-                        requestId, creationRequestId, expectedRowVersion, providerSubscriptionId)));
+            transaction.execute(s ->
+                repository.captureUnpaidFirstInvoiceCancellation(
+                    requestId, creationRequestId, expectedRowVersion, providerSubscriptionId)));
     if (captured.replayResult() != null) return captured.replayResult();
     var observed = observer.observe(captured.binding());
     boolean incompleteExpired =
@@ -118,7 +116,7 @@ public final class AccountHostingSubscriptionLifecycleService {
         && (subscription.providerStatusIsCanceled()
             || subscription.providerStatusIsIncompleteExpired())) {
       try {
-        unpaid = firstInvoice.observeTerminalUnpaid(invoice);
+        unpaid = firstInvoice.observeTerminalUnpaid(invoice, captured.allowsUnassignedIntent());
       } catch (StripeException | IllegalStateException unproven) {
         return new TransitionResult(
             requestId, Outcome.RECONCILING, 0, "UNPAID_CANCELLATION_UNCONFIRMED");
@@ -126,10 +124,9 @@ public final class AccountHostingSubscriptionLifecycleService {
     }
     TerminalUnpaidObservation retainedObservation = unpaid;
     return Objects.requireNonNull(
-        unpaidCancellationTransaction.execute(
-            s ->
-                repository.applyUnpaidFirstInvoiceCancellation(
-                    captured, observed, retainedObservation)));
+        unpaidCancellationTransaction.execute(s ->
+            repository.applyUnpaidFirstInvoiceCancellation(
+                captured, observed, retainedObservation)));
   }
 
   /**
@@ -155,10 +152,9 @@ public final class AccountHostingSubscriptionLifecycleService {
       requireNoAmbientTransaction();
       var actualSdkResult = observer.observe(fence.binding());
       return Objects.requireNonNull(
-          transaction.execute(
-              s ->
-                  Objects.requireNonNull(
-                      capture.apply(repository.readCurrent(fence, actualSdkResult)))));
+          transaction.execute(s ->
+              Objects.requireNonNull(
+                  capture.apply(repository.readCurrent(fence, actualSdkResult)))));
     } catch (RuntimeException unavailable) {
       throw new EntitlementUnavailableException(unavailable);
     }

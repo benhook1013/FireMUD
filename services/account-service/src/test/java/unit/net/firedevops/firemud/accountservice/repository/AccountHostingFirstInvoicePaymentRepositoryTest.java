@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -98,17 +97,16 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             invoice.expiresAt().plusNanos(900));
     assertThat(subMicrosecond).isEqualTo(invoice);
     assertThat(subMicrosecond.digest()).isEqualTo(invoice.digest());
-    assertThatThrownBy(
-            () ->
-                invoice(
-                    invoice.invoiceId(),
-                    invoice.paymentIntentId(),
-                    invoice.amount(),
-                    invoice.currency(),
-                    invoice.paymentInstrumentId(),
-                    invoice.billingPolicyDigest(),
-                    invoice.capturedAt(),
-                    invoice.capturedAt().plusNanos(900)))
+    assertThatThrownBy(() ->
+            invoice(
+                invoice.invoiceId(),
+                invoice.paymentIntentId(),
+                invoice.amount(),
+                invoice.currency(),
+                invoice.paymentInstrumentId(),
+                invoice.billingPolicyDigest(),
+                invoice.capturedAt(),
+                invoice.capturedAt().plusNanos(900)))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -200,46 +198,43 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     when(f.evidence.evidenceId()).thenReturn(UUID.randomUUID());
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
     when(f.evidence.evidenceId()).thenReturn(f.evidenceId);
-    assertThatThrownBy(
-            () ->
-                f.repository.renewAuthorization(
-                    f.invoice.ownerAccountId(),
-                    f.originalId,
-                    f.authorizationId,
-                    f.invoice.subscriptionId(),
-                    3,
-                    2,
-                    f.invoice.digest(),
-                    f.evidence))
+    assertThatThrownBy(() ->
+            f.repository.renewAuthorization(
+                f.invoice.ownerAccountId(),
+                f.originalId,
+                f.authorizationId,
+                f.invoice.subscriptionId(),
+                3,
+                2,
+                f.invoice.digest(),
+                f.evidence))
         .isInstanceOf(IllegalStateException.class);
   }
 
   @Test
   void changedConsentOriginalIdentityOrWrongPurposeCannotRenew() {
     var f = new RenewalFixture();
-    assertThatThrownBy(
-            () ->
-                f.repository.renewAuthorization(
-                    f.invoice.ownerAccountId(),
-                    UUID.randomUUID(),
-                    f.authorizationId,
-                    f.invoice.subscriptionId(),
-                    3,
-                    1,
-                    f.invoice.digest(),
-                    f.evidence))
+    assertThatThrownBy(() ->
+            f.repository.renewAuthorization(
+                f.invoice.ownerAccountId(),
+                UUID.randomUUID(),
+                f.authorizationId,
+                f.invoice.subscriptionId(),
+                3,
+                1,
+                f.invoice.digest(),
+                f.evidence))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                f.repository.renewAuthorization(
-                    f.invoice.ownerAccountId(),
-                    f.originalId,
-                    f.authorizationId,
-                    f.invoice.subscriptionId(),
-                    3,
-                    1,
-                    "sha256:" + "c".repeat(64),
-                    f.evidence))
+    assertThatThrownBy(() ->
+            f.repository.renewAuthorization(
+                f.invoice.ownerAccountId(),
+                f.originalId,
+                f.authorizationId,
+                f.invoice.subscriptionId(),
+                3,
+                1,
+                "sha256:" + "c".repeat(64),
+                f.evidence))
         .isInstanceOf(IllegalStateException.class);
     when(f.evidence.purpose()).thenReturn(AccountRecentReauthenticationPolicy.PURPOSE);
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
@@ -258,18 +253,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     when(f.evidence.issuedAt()).thenReturn(RenewalFixture.NOW.minusSeconds(115));
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
     when(f.evidence.issuedAt()).thenReturn(RenewalFixture.NOW);
-    assertThatThrownBy(
-            () ->
-                f.repository.renewAuthorization(
-                    f.invoice.ownerAccountId(),
-                    f.originalId,
-                    f.authorizationId,
-                    f.invoice.subscriptionId(),
-                    4,
-                    1,
-                    f.invoice.digest(),
-                    f.evidence))
-        .isInstanceOf(IllegalStateException.class);
+    f.currentRowVersion = 4;
+    assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
+    f.currentRowVersion = 3;
     f.latestVersion = 2;
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
     assertThat(f.authorizations).isEmpty();
@@ -318,6 +304,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     final AccountHostingFirstInvoicePayment invoice;
     final AccountHostingFirstInvoicePaymentRepository repository;
     long latestVersion = 1;
+    long currentRowVersion = 3;
     boolean commandClaimed;
 
     RenewalFixture() {
@@ -353,8 +340,6 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       doReturn(invoice)
           .when(repository)
           .requireOwner(invoice.subscriptionId(), invoice.ownerAccountId());
-      doNothing().when(repository).requireAwaitingPayment(invoice, 3);
-      doNothing().when(repository).requireAwaitingPayment(invoice, 4);
       var creation = mock(AccountSubscriptionCreationRecord.class);
       var quote = mock(AccountHostingPlanQuote.class);
       when(quote.providerPriceId()).thenReturn("price_exact");
@@ -413,18 +398,29 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   "currency",
                   "usd"));
       when(dsl.fetchOne(anyString(), any(Object[].class)))
-          .thenAnswer(
-              call -> {
-                String sql = call.getArgument(0);
-                Object[] values = (Object[]) call.getRawArguments()[1];
-                if (sql.contains("account_hosting_billing_policy_current")) return commercial;
-                if (sql.contains("FROM subscription_first_invoice_confirmations")) return original;
-                if (sql.contains("subscription_first_invoice_operation_fences")) return null;
-                if (sql.contains("COALESCE(MAX")) return row(Map.of("version", latestVersion));
-                if (sql.contains("FROM subscription_first_invoice_authorizations"))
-                  return authorizations.get(values[0]);
-                throw new AssertionError(sql);
-              });
+          .thenAnswer(call -> {
+            String sql = call.getArgument(0);
+            Object[] values = (Object[]) call.getRawArguments()[1];
+            if (sql.equals(AccountHostingFirstInvoicePaymentRepository.AWAITING_PAYMENT_SQL)) {
+              return row(
+                  Map.of(
+                      "status",
+                      "provisioning",
+                      "phase",
+                      "AWAITING_PAYMENT",
+                      "row_version",
+                      currentRowVersion,
+                      "provider_subscription_id",
+                      invoice.providerSubscriptionId()));
+            }
+            if (sql.contains("account_hosting_billing_policy_current")) return commercial;
+            if (sql.contains("FROM subscription_first_invoice_confirmations")) return original;
+            if (sql.contains("subscription_first_invoice_operation_fences")) return null;
+            if (sql.contains("COALESCE(MAX")) return row(Map.of("version", latestVersion));
+            if (sql.contains("FROM subscription_first_invoice_authorizations"))
+              return authorizations.get(values[0]);
+            throw new AssertionError(sql);
+          });
       Record transaction = row(Map.of("id", 100L));
       when(dsl.fetchOne("SELECT txid_current() AS id")).thenReturn(transaction);
       doAnswer(
@@ -456,6 +452,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   return 1;
                 }
                 if (sql.startsWith("INSERT INTO subscription_first_invoice_command_claims")) {
+                  assertThat(values[0]).isEqualTo(originalId);
                   if (commandClaimed) return 0;
                   commandClaimed = true;
                   return 1;

@@ -24,6 +24,13 @@ interface CanonicalGameplayRegionOwnerTransferObservationSource {
     return readCurrent(transferId, targetOrdinal);
   }
 
+  default Context readCurrent(
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return readCurrent(transferId, targetOrdinal, budget.absoluteDeadlineMillis());
+  }
+
   /** Independent topology read; SQL implementations retain their operation's admitted budget. */
   default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
       UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags) {
@@ -33,6 +40,13 @@ interface CanonicalGameplayRegionOwnerTransferObservationSource {
   default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
       UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags, long deadline) {
     return readAssignment(transitionId, tags);
+  }
+
+  default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
+      UUID transitionId,
+      CanonicalGameplayTenantGameplayTagRepository tags,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return readAssignment(transitionId, tags, budget.absoluteDeadlineMillis());
   }
 
   /**

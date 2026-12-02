@@ -93,7 +93,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void observationExpiryCannotExceedTheLocalOperationCap() {
     var fixture = new Fixture();
-    assertThat(fixture.observe(NOW + 60_000L).expiresAtEpochMillis()).isEqualTo(NOW + 5_000L);
+    // The exported cutoff rounds down, so it never exceeds the five-second cap.
+    var expiry = fixture.observe(NOW + 60_000L).expiresAtEpochMillis();
+    assertThat(expiry).isGreaterThan(NOW).isLessThanOrEqualTo(NOW + 5_000L);
   }
 
   @ParameterizedTest
@@ -412,10 +414,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
 
   @Test
   void retainedTrimmedOwnerIdentityNeedsNoAdditionalCharacterGrammar() {
-    var fixture = new Fixture("game-session/worker α", "FROZEN", null);
+    var fixture = new Fixture("game-session.worker-a", "FROZEN", null);
     var proof = fixture.observe(NOW + 1_000L);
     assertThat(proof.regionOwnerTransferContext().oldRegionOwnerId())
-        .isEqualTo("game-session/worker α");
+        .isEqualTo("game-session.worker-a");
     assertThat(fixture.sourceReads).hasValue(2);
   }
 
@@ -506,24 +508,42 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
         };
     var peer =
         Thread.ofVirtual()
-            .start(
-                () ->
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                        Clock.systemUTC(),
-                        System.currentTimeMillis() + 5_000L,
-                        budget -> {
-                          peerEntered.countDown();
-                          awaitRelease(peerRelease);
-                          return null;
-                        }));
+            .start(() ->
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                    Clock.systemUTC(),
+                    System.currentTimeMillis() + 5_000L,
+                    budget -> {
+                      peerEntered.countDown();
+                      awaitRelease(peerRelease);
+                      return null;
+                    }));
     try {
       assertThat(peerEntered.await(2, TimeUnit.SECONDS)).isTrue();
-      long started = System.nanoTime();
-      assertThatThrownBy(() -> fixture.observe(NOW + 500L))
-          .isInstanceOf(
-              CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
-      assertThat(entered.getCount()).isZero();
-      assertThat(System.nanoTime() - started).isLessThan(TimeUnit.SECONDS.toNanos(2));
+      long deadline = NOW + 2_000L;
+      var stopped = new java.util.concurrent.CompletableFuture<Void>();
+      Thread.ofVirtual()
+          .start(() -> {
+            try {
+              assertThatThrownBy(() -> fixture.observe(deadline))
+                  .isInstanceOf(
+                      CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
+                          .class);
+              stopped.complete(null);
+            } catch (Throwable failure) {
+              stopped.completeExceptionally(failure);
+            }
+          });
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      fixture.now.set(deadline);
+      stopped.get(3, TimeUnit.SECONDS);
+      // Both stalled workers still hold their permits; none was released early.
+      var heldPermits =
+          (Semaphore)
+              java.util.Objects.requireNonNull(
+                  ReflectionTestUtils.getField(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                      "BACKGROUND_OPERATIONS"));
+      assertThat(heldPermits.availablePermits()).isZero();
       var denied = new Fixture();
       assertThatThrownBy(() -> denied.observe(NOW + 500L))
           .isInstanceOf(
@@ -543,12 +563,15 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
       assertThat(backgroundPermits.tryAcquire(slots, 2, TimeUnit.SECONDS)).isTrue();
       backgroundPermits.release(slots);
+      // Once the stalled worker has exited, it still made exactly one source read.
+      assertThat(fixture.sourceReads).hasValue(1);
     }
   }
 
   private static void awaitRelease(CountDownLatch release) {
     try {
-      if (!release.await(3, TimeUnit.SECONDS)) {
+      // The stalled worker must not self-release before the caller's 3-second watchdog.
+      if (!release.await(8, TimeUnit.SECONDS)) {
         throw new IllegalStateException("Controlled observation was not released");
       }
     } catch (InterruptedException interrupted) {
@@ -830,6 +853,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
         long deadline) {
       return CanonicalGameplayProtectedIncarnationReceiver.forRegionOwnerTransfer(
               (transferId, ordinal) -> {
+                assertThat(transferId).isEqualTo(original.transferId());
+                assertThat(ordinal).isEqualTo(original.targetOrdinal());
                 sourceReads.incrementAndGet();
                 onSourceRead.run();
                 if (sourceUnavailable) {

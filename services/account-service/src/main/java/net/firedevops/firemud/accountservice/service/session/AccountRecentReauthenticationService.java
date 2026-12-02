@@ -79,6 +79,7 @@ public final class AccountRecentReauthenticationService {
    */
   public AccountRecentReauthenticationEvidence reauthenticate(Request request) {
     requireRequest(request);
+    if (!AccountRecentReauthenticationPolicy.PURPOSE.equals(request.purpose)) throw conflict();
     return reauthenticate(
         request,
         action -> transaction.execute(ignored -> action.get()),
@@ -93,6 +94,8 @@ public final class AccountRecentReauthenticationService {
       String bearer,
       Consumer<AccountRecentReauthenticationEvidence> bind) {
     requireRequest(request);
+    if (!AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(request.purpose)
+        || request.billingContext == null) throw conflict();
     // Exact retained retries authenticate against the existing request MAC. Fresh requests
     // perform the expensive verifier before taking the shared producer locks.
     boolean retained =
@@ -119,6 +122,7 @@ public final class AccountRecentReauthenticationService {
                             actor.accountId(),
                             request.creationOperationId);
                     bind.accept(evidence);
+                    actors.requireCurrentOriginalToken(actor);
                   }
                   return attempt;
                 }),
@@ -155,98 +159,100 @@ public final class AccountRecentReauthenticationService {
     Attempt attempt;
     try {
       attempt =
-          retainInOwnerTransaction.apply(
-              () -> {
-                evidenceRepository.lockRequest(request.requestId);
-                Optional<AccountRecentReauthenticationEvidence> existingRequest =
-                    evidenceRepository.findByRequest(request.requestId);
-                if (existingRequest.isPresent()) {
-                  AccountRecentReauthenticationEvidence existing = existingRequest.orElseThrow();
-                  requireExactRequest(existing, request);
-                  return replayAttempt(existing, credentialRequest);
-                }
-                if (!AccountRecentReauthenticationPolicy.supportedPurpose(request.purpose)) {
-                  throw conflict();
-                }
-                if (AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(request.purpose)
-                    && request.billingContext == null) {
-                  throw conflict();
-                }
+          retainInOwnerTransaction.apply(() -> {
+            // Match billing's Account-before-request lock order. Validate the locked row only
+            // for new evidence so exact historical game-creation replay keeps its semantics.
+            Optional<Account> lockedAccount =
+                accounts.findByAccountUuidForUpdate(request.accountId);
+            evidenceRepository.lockRequest(request.requestId);
+            Optional<AccountRecentReauthenticationEvidence> existingRequest =
+                evidenceRepository.findByRequest(request.requestId);
+            if (existingRequest.isPresent()) {
+              AccountRecentReauthenticationEvidence existing = existingRequest.orElseThrow();
+              requireExactRequest(existing, request);
+              return replayAttempt(existing, credentialRequest);
+            }
+            if (!AccountRecentReauthenticationPolicy.supportedPurpose(request.purpose)) {
+              throw conflict();
+            }
+            if (AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(request.purpose)
+                && request.billingContext == null) {
+              throw conflict();
+            }
 
-                evidenceRepository.lockCreationOperation(request.creationOperationId);
-                if (evidenceRepository
-                    .findByCreationOperation(request.creationOperationId)
-                    .isPresent()) {
-                  throw conflict();
-                }
+            evidenceRepository.lockCreationOperation(request.creationOperationId);
+            if (evidenceRepository
+                .findByCreationOperation(request.creationOperationId)
+                .isPresent()) {
+              throw conflict();
+            }
 
-                // Resolve and lock the current policy before primary authentication. Missing policy
-                // therefore cannot consume an OTP or commit a new authentication grant.
-                AccountRecentReauthenticationPolicy.Effective policy =
-                    AccountRecentReauthenticationPolicy.PURPOSE.equals(request.purpose)
-                        ? policyRepository.resolveCurrentForGameCreation()
-                        : policyRepository.resolveCurrentForPurpose(request.purpose);
-                Account account = requireCurrentAccount(request.accountId);
-                String email = EmailCanonicalization.normalize(request.email);
-                if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {
-                  throw conflict();
-                }
+            // Resolve and lock the current policy before primary authentication. Missing policy
+            // therefore cannot consume an OTP or commit a new authentication grant.
+            AccountRecentReauthenticationPolicy.Effective policy =
+                AccountRecentReauthenticationPolicy.PURPOSE.equals(request.purpose)
+                    ? policyRepository.resolveCurrentForGameCreation()
+                    : policyRepository.resolveCurrentForPurpose(request.purpose);
+            Account account = requireCurrentAccount(request.accountId, lockedAccount);
+            String email = EmailCanonicalization.normalize(request.email);
+            if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {
+              throw conflict();
+            }
 
-                ControlUiPrimaryIdentity authenticated;
-                try {
-                  authenticated = authenticate.apply(account);
-                } catch (AuthenticationException denied) {
-                  // Return the denial from the transaction callback so normal failed-attempt
-                  // accounting commits. A successful OTP remains rollback-capable with retention.
-                  return Attempt.denied(denied.getCode(), denied.getMessage());
-                }
-                if (!request.accountId.equals(authenticated.accountId())
-                    || !request.accountId.equals(account.getAccountUuid())) {
-                  throw conflict();
-                }
+            ControlUiPrimaryIdentity authenticated;
+            try {
+              authenticated = authenticate.apply(account);
+            } catch (AuthenticationException denied) {
+              // Return the denial from the transaction callback so normal failed-attempt
+              // accounting commits. A successful OTP remains rollback-capable with retention.
+              return Attempt.denied(denied.getCode(), denied.getMessage());
+            }
+            if (!request.accountId.equals(authenticated.accountId())
+                || !request.accountId.equals(account.getAccountUuid())) {
+              throw conflict();
+            }
 
-                ScopeState authority = generations.read(AuthorityScope.account(request.accountId));
-                requireAccountAuthority(request.accountId, authority);
-                IssuanceFence fence = Objects.requireNonNull(authority.issuanceFence());
-                var issuedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
-                byte[] requestPayload =
-                    AccountRecentReauthenticationRepository.requestPayload(
-                        request.requestId,
-                        request.accountId,
-                        request.purpose,
-                        request.creationOperationId,
-                        request.billingContext);
-                var evidence =
-                    new AccountRecentReauthenticationEvidence(
-                        UUID.randomUUID(),
-                        request.requestId,
-                        request.accountId,
-                        request.purpose,
-                        request.creationOperationId,
-                        AccountRecentReauthenticationRepository.digest(requestPayload),
-                        account.getAccountUuidProvenance(),
-                        account.getAccountUuidSourceNumericId(),
-                        account.getLifecycleState(),
-                        authority.generation(),
-                        authority.sourceVersion(),
-                        fence.value(),
-                        fence.sourceVersion(),
-                        policy.platformVersion(),
-                        policy.deploymentVersion(),
-                        policy.effectivePolicyVersion(),
-                        policy.recentAgeSeconds(),
-                        policy.maxClockSkewSeconds(),
-                        issuedAt,
-                        request.billingContext);
-                String keyId = cryptography.currentKeyId();
-                var replayProof =
-                    new AccountRecentReauthenticationRepository.ReplayProof(
-                        keyId,
-                        cryptography.recentReauthenticationRequestMac(keyId, credentialRequest));
-                evidenceRepository.insert(evidence, requestPayload, replayProof);
-                return Attempt.success(
-                    evidenceRepository.findByRequest(request.requestId).orElseThrow());
-              });
+            ScopeState authority = generations.read(AuthorityScope.account(request.accountId));
+            requireAccountAuthority(request.accountId, authority);
+            IssuanceFence fence = Objects.requireNonNull(authority.issuanceFence());
+            var issuedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+            byte[] requestPayload =
+                AccountRecentReauthenticationRepository.requestPayload(
+                    request.requestId,
+                    request.accountId,
+                    request.purpose,
+                    request.creationOperationId,
+                    request.billingContext);
+            var evidence =
+                new AccountRecentReauthenticationEvidence(
+                    UUID.randomUUID(),
+                    request.requestId,
+                    request.accountId,
+                    request.purpose,
+                    request.creationOperationId,
+                    AccountRecentReauthenticationRepository.digest(requestPayload),
+                    account.getAccountUuidProvenance(),
+                    account.getAccountUuidSourceNumericId(),
+                    account.getLifecycleState(),
+                    authority.generation(),
+                    authority.sourceVersion(),
+                    fence.value(),
+                    fence.sourceVersion(),
+                    policy.platformVersion(),
+                    policy.deploymentVersion(),
+                    policy.effectivePolicyVersion(),
+                    policy.recentAgeSeconds(),
+                    policy.maxClockSkewSeconds(),
+                    issuedAt,
+                    request.billingContext);
+            String keyId = cryptography.currentKeyId();
+            var replayProof =
+                new AccountRecentReauthenticationRepository.ReplayProof(
+                    keyId, cryptography.recentReauthenticationRequestMac(keyId, credentialRequest));
+            evidenceRepository.insert(evidence, requestPayload, replayProof);
+            return Attempt.success(
+                evidenceRepository.findByRequest(request.requestId).orElseThrow());
+          });
       if (attempt == null) {
         throw unavailable();
       }
@@ -254,25 +260,24 @@ public final class AccountRecentReauthenticationService {
         throw new AuthenticationException(attempt.denial.code, attempt.denial.message);
       }
       var expected = Objects.requireNonNull(attempt.evidence);
-      Attempt readback =
-          transaction.execute(
-              ignored -> {
-                evidenceRepository.lockRequest(expected.requestId());
-                var retained = evidenceRepository.readExactOriginal(expected);
-                return replayAttempt(retained, credentialRequest);
-              });
+      var readback =
+          transaction.execute(ignored -> {
+            evidenceRepository.lockRequest(expected.requestId());
+            var retained = evidenceRepository.readExactOriginal(expected);
+            if (!replayCredentialsMatch(retained, credentialRequest)) {
+              throw unavailable();
+            }
+            return retained;
+          });
       if (readback == null) throw unavailable();
-      if (readback.denial != null) {
-        throw new AuthenticationException(readback.denial.code, readback.denial.message);
-      }
-      return Objects.requireNonNull(readback.evidence);
+      return readback;
     } finally {
       Arrays.fill(credentialRequest, (byte) 0);
     }
   }
 
-  // Both callers hold the original request lock. Denials leave the callback as values so the
-  // independent failure history commits before any exception reaches the caller.
+  // Public replay holds the original request lock. Credential denials leave the callback as
+  // values so the failed-attempt history commits before any exception reaches the caller.
   private Attempt replayAttempt(AccountRecentReauthenticationEvidence evidence, byte[] request) {
     if (evidenceRepository.countReplayFailures(evidence) >= 5) {
       return Attempt.denied("INVALID_CREDENTIALS", "Invalid credentials");
@@ -465,10 +470,11 @@ public final class AccountRecentReauthenticationService {
   }
 
   private Account requireCurrentAccount(UUID accountId) {
-    Account account =
-        accounts
-            .findByAccountUuidForUpdate(accountId)
-            .orElseThrow(AccountRecentReauthenticationService::unavailable);
+    return requireCurrentAccount(accountId, accounts.findByAccountUuidForUpdate(accountId));
+  }
+
+  private static Account requireCurrentAccount(UUID accountId, Optional<Account> lockedAccount) {
+    Account account = lockedAccount.orElseThrow(AccountRecentReauthenticationService::unavailable);
     if (account.getId() == null
         || account.getId() <= 0L
         || !accountId.equals(account.getAccountUuid())

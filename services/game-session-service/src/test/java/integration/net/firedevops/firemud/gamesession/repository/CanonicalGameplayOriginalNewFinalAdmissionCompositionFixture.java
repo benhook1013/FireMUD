@@ -83,6 +83,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
   private final AtomicInteger finalReadCalls = new AtomicInteger();
   private final Set<UUID> requestIds = ConcurrentHashMap.newKeySet();
+  private final Object secondAdmissionMonitor = new Object();
+  private boolean secondAdmissionClaimed;
   private RedisClient administrator;
   private StatefulRedisConnection<byte[], byte[]> administration;
   private RedisClient coordination;
@@ -188,25 +190,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         new CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources(
             binding.dsl(), binding.originalPreparedDecisionWithControlledAccountLease(), directory);
     region =
-        CanonicalGameplayRegionBindingBridgeOwnerFactory.compose(
-            binding.dsl(),
-            coordination,
-            coordinationUri,
-            scripts,
-            CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
-                ::controlledRegionIncarnation,
-            sources.resolver,
-            sources.entity,
-            new RuntimeIdentity(
-                "game-session-service",
-                "actual-final-composition",
-                "localhost",
-                Instant.now(),
-                "test",
-                "test",
-                "controlled-test-image"),
-            Duration.ofSeconds(30),
-            CLOCK);
+        new CanonicalGameplayRegionBindingBridgeOwner(
+            composeRegionLeaseOwner("actual-final-composition"), sources.entity);
     attestor = new CanonicalGameplayControlledInitialObservationFixture();
     initialRepository =
         new CanonicalGameplayAccountInitialBarrierInitializerRepository(binding.dsl());
@@ -443,15 +428,14 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         net.firedevops.firemud.common.gamedesign.RealmPolicyPublishedEvidenceCodec.decode(retained);
     var policies =
         published.policies().stream()
-            .map(
-                policy ->
-                    new net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyEvidence(
-                        policy.policyId(),
-                        policy.source().commitId(),
-                        policy.source().revisionId(),
-                        policy.source().logicalRevisionId(),
-                        policy.source().policy(),
-                        policy.policyDigest()))
+            .map(policy ->
+                new net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyEvidence(
+                    policy.policyId(),
+                    policy.source().commitId(),
+                    policy.source().revisionId(),
+                    policy.source().logicalRevisionId(),
+                    policy.source().policy(),
+                    policy.policyDigest()))
             .toList();
     var complete =
         new net.firedevops.firemud.common.publication.PublishedRealmEntryPolicySetEvidence(
@@ -515,19 +499,18 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var worldSelector = publishedRelease.worldStartLocationEvidence();
     var participants =
         publishedRelease.participantDigests().stream()
-            .map(
-                participant ->
-                    new net.firedevops.firemud.common.gamedesign
-                        .AuthoredWorldReleaseAttestationEvidence.Participant(
-                        participant.participantKey(),
-                        participant.scopeValue(),
-                        false,
-                        null,
-                        participant.appliedCommitId(),
-                        participant.contentDigest(),
-                        participant.digestSchemaVersion(),
-                        participant.abilitySchemaDigest() != null,
-                        participant.abilitySchemaDigest()))
+            .map(participant ->
+                new net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence
+                    .Participant(
+                    participant.participantKey(),
+                    participant.scopeValue(),
+                    false,
+                    null,
+                    participant.appliedCommitId(),
+                    participant.contentDigest(),
+                    participant.digestSchemaVersion(),
+                    participant.abilitySchemaDigest() != null,
+                    participant.abilitySchemaDigest()))
             .toList();
     var release =
         net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence.create(
@@ -657,9 +640,15 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   }
 
   public SecondAdmission prepareSecondAdmission() {
-    var admission = new SecondAdmission();
-    requestIds.add(admission.requestId());
-    return admission;
+    synchronized (secondAdmissionMonitor) {
+      if (secondAdmissionClaimed) {
+        throw new IllegalStateException("Second admission has already been prepared");
+      }
+      secondAdmissionClaimed = true;
+      var admission = new SecondAdmission();
+      requestIds.add(admission.requestId());
+      return admission;
+    }
   }
 
   public final class SecondAdmission {
@@ -672,6 +661,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         secondCandidateInstallation;
 
     private SecondAdmission() {
+      // Request and transition IDs must be high-entropy UUIDv4 values; name-based (v3) seed IDs
+      // are refused by the admission contract, so they stay random here.
       binding.prepareOtherControllerNew(
           SECOND_ADMISSION_SEED, UUID.randomUUID(), UUID.randomUUID());
       operation = binding.otherOperation(SECOND_ADMISSION_SEED);
@@ -745,7 +736,29 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         originalLoginJwt,
         deadline,
         capacityClient,
-        capacityRequest);
+        capacityRequest,
+        CLOCK);
+  }
+
+  public Receipt completeWithCoordinatorClock(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      long deadline,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
+          capacityRequest,
+      Clock coordinatorClock) {
+    return complete(
+        decision,
+        regionInstallation,
+        account,
+        jwks,
+        originalLoginJwt,
+        deadline,
+        capacityClient,
+        capacityRequest,
+        coordinatorClock);
   }
 
   public Receipt complete(
@@ -765,7 +778,30 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         originalLoginJwt,
         deadline,
         capacityClient,
-        capacityRequest);
+        capacityRequest,
+        CLOCK);
+  }
+
+  public Receipt completeAfterInitialOpenWindow(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
+          capacityRequest) {
+    // The controlled attestor can refresh its 30-second proof on each read. Advance only the
+    // admission coordinator, so it evaluates even that fresh readback beyond its OPEN window.
+    var expiredClock = Clock.offset(CLOCK, Duration.ofMinutes(2));
+    return complete(
+        decision,
+        regionInstallation,
+        account,
+        jwks,
+        originalLoginJwt,
+        Math.max(System.currentTimeMillis(), expiredClock.millis()) + 10_000L,
+        capacityClient,
+        capacityRequest,
+        expiredClock);
   }
 
   private Receipt complete(
@@ -777,7 +813,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       long deadline,
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
-          capacityRequest) {
+          capacityRequest,
+      Clock coordinatorClock) {
     // Recreate the coordinator and its SQL/INITIAL/issuer/final owners on every invocation.
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -797,7 +834,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
             new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
                 coordination, scripts, CLOCK, tags),
-            CLOCK,
+            coordinatorClock,
             capacityClient,
             new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                 binding.dsl(), coordination, scripts, CLOCK, tags));
@@ -833,7 +870,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             binding.dsl(), coordination, scripts, CLOCK, tags);
     var selected = executionOwner.requireRequestBinding(source, request, deadline);
     executionOwner.precharge(source, request, selected, deadline);
-    var reservation = capacityClient.commit(request, deadline);
+    var reservation =
+        capacityClient.commitWithSendBoundary(
+            request,
+            deadline,
+            () -> executionOwner.authorizeAccountSend(source, request, selected, deadline));
     var execution = executionOwner.bind(source, request, reservation, deadline, selected);
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -876,27 +917,49 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
           execution,
           deadline);
     }
+    handoffOriginalRegion(deadline);
+    return reservation;
+  }
+
+  /** Replaces the original executor through the real acquire and transfer protocol. */
+  public void handoffOriginalRegion(long deadline) throws Exception {
     var repository = new CanonicalGameplayRegionOwnerTransferRepository(binding.dsl(), CLOCK, tags);
     var receiver =
         new CanonicalGameplayControlledRegionTransferObservationFixture()
             .receiver(repository, tags);
+    var executionOwner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            binding.dsl(), coordination, scripts, CLOCK, tags);
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             binding.dsl(), CLOCK, repository, executionOwner, receiver);
-    administration.sync().pexpire(ascii(regionInstallation.grant.key()), 0);
+    var original = regionInstallation;
+    var successor = composeRegionLeaseOwner("final-owner-handoff");
+    administration.sync().pexpire(ascii(original.grant.key()), 0);
     regionInstallation =
-        CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-            binding.dsl(),
-            coordination,
-            coordinationUri,
-            scripts,
-            regionInstallation,
-            sources.resolver,
-            CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
-                ::controlledRegionIncarnation,
-            transfer,
-            deadline);
-    return reservation;
+        successor.installForTransition(
+            null, original.transitionId, original.worldRequest, transfer, deadline);
+    region = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
+  }
+
+  private CanonicalGameplayRegionLeaseOwner composeRegionLeaseOwner(String instanceId) {
+    return CanonicalGameplayRegionLeaseOwnerFactory.compose(
+        binding.dsl(),
+        coordination,
+        coordinationUri,
+        scripts,
+        CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture::controlledRegionIncarnation,
+        sources.resolver,
+        new RuntimeIdentity(
+            "game-session-service",
+            instanceId,
+            "localhost",
+            Instant.now(),
+            "test",
+            "test",
+            "controlled-test-image"),
+        Duration.ofSeconds(30),
+        CLOCK);
   }
 
   public Target target() {
@@ -923,6 +986,44 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return administration.sync().get(ascii(candidateInstallation.sessionKey()));
   }
 
+  /** Retains the exact precharge for the original Account request. */
+  public void prechargeCapacityForControlledRecovery(
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+      Clock prechargeClock) {
+    prepareCapacityForControlledRecovery(request, prechargeClock, false);
+  }
+
+  /** Claims the exact creating send before controlled delay of the original Account request. */
+  public void claimCapacitySendForControlledRecovery(
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+      Clock prechargeClock) {
+    prepareCapacityForControlledRecovery(request, prechargeClock, true);
+  }
+
+  private void prepareCapacityForControlledRecovery(
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+      Clock prechargeClock,
+      boolean claimSend) {
+    var source =
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readOriginalNewFinalAdmissionSource(decision);
+    var owner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            binding.dsl(), coordination, scripts, prechargeClock, tags);
+    long deadline = prechargeClock.millis() + 5_000L;
+    var selectedOwner = owner.requireRequestBinding(source, request, deadline);
+    var retained = owner.precharge(source, request, selectedOwner, deadline);
+    if (retained != null && retained.accountDenial() != null) {
+      throw new IllegalStateException("Exact retained capacity charge is terminally denied");
+    }
+    if (claimSend
+        && owner.authorizeAccountSend(source, request, selectedOwner, deadline)
+            != net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
+                .AUTHORIZE_NEW) {
+      throw new IllegalStateException("Expected a newly claimed exact Account send");
+    }
+  }
+
   /** Actual Account commit followed by a controlled selected-owner movement before GS binding. */
   public OwnerMovementFault commitThenMoveSelectedOwnerForFault(
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient client,
@@ -936,7 +1037,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             binding.dsl(), coordination, scripts, CLOCK, tags);
     var selected = executionOwner.requireRequestBinding(source, request, deadline);
     executionOwner.precharge(source, request, selected, deadline);
-    var result = client.commit(request, deadline);
+    var result =
+        client.commitWithSendBoundary(
+            request,
+            deadline,
+            () -> executionOwner.authorizeAccountSend(source, request, selected, deadline));
     var identity = source.candidate().bindingIdentity();
     if (binding
             .dsl()
@@ -948,7 +1053,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         != 1)
       throw new IllegalStateException("Controlled owner movement did not affect the selected row");
     return new OwnerMovementFault(
-        result, () -> executionOwner.bind(source, request, result, deadline, selected));
+        result,
+        () -> executionOwner.bind(source, request, result, CLOCK.millis() + 10_000L, selected));
   }
 
   public record OwnerMovementFault(
@@ -962,7 +1068,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         java.util.List.of(
             "game_session_canonical_binding_transition",
             "game_session_capacity_evidence_charge",
-            "game_session_original_new_capacity_execution")) {
+            "game_session_original_new_capacity_execution",
+            "game_session_region_runtime_status")) {
       String rows =
           binding
               .dsl()
@@ -980,9 +1087,25 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var commands = administration.sync();
     for (byte[] key : commands.keys("*")) {
       result.put(
-          "redis:" + new String(key, StandardCharsets.UTF_8),
+          // ISO-8859-1 maps each byte to one char, so distinct non-UTF-8 keys stay distinct.
+          "redis:" + new String(key, StandardCharsets.ISO_8859_1),
           net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution.sha256(
               CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(commands, key)));
+    }
+    return java.util.Map.copyOf(result);
+  }
+
+  /** Exact owner tokens for this isolated fixture's region lease keys, excluding renewal TTL. */
+  public java.util.Map<String, String> capacityLeaseOwnerImage() {
+    var result = new java.util.TreeMap<String, String>();
+    var commands = administration.sync();
+    for (byte[] key : commands.keys("tick-executor-lease:*")) {
+      byte[] token = commands.get(key);
+      if (token == null)
+        throw new IllegalStateException("Region lease disappeared during owner readback");
+      result.put(
+          new String(key, StandardCharsets.ISO_8859_1),
+          new String(token, StandardCharsets.US_ASCII));
     }
     return java.util.Map.copyOf(result);
   }
@@ -1006,20 +1129,24 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         binding
             .dsl()
             .fetchSingle(
-                "SELECT status FROM game_session_original_new_capacity_execution WHERE transition_id = ?",
+                "SELECT execution.status FROM game_session_canonical_binding_transition transition"
+                    + " JOIN game_session_original_new_capacity_execution execution ON"
+                    + " execution.execution_digest ="
+                    + " transition.original_new_capacity_execution_digest"
+                    + " WHERE transition.transition_id = ? AND execution.status = 'COMMITTED'",
                 decisionId())
             .get(0, String.class);
     if (!"COMMITTED".equals(state))
       throw new IllegalStateException("Immutable actual outcome must precede this fixture fault");
-    administration
-        .sync()
-        .del(
-            new byte[][] {
-              ascii(candidateInstallation.sessionKey()),
-                  ascii(candidateInstallation.characterIndexKey()),
-              ascii(candidateInstallation.accountTenantIndexKey()),
-                  ascii(candidateInstallation.tenantIndexKey())
-            });
+    var commands = administration.sync();
+    byte[] sessionId = ascii(candidateInstallation.candidate().bindingIdentity().sessionId());
+    commands.del(
+        new byte[][] {
+          ascii(candidateInstallation.sessionKey()),
+          ascii(candidateInstallation.characterIndexKey())
+        });
+    commands.srem(ascii(candidateInstallation.accountTenantIndexKey()), sessionId);
+    commands.srem(ascii(candidateInstallation.tenantIndexKey()), sessionId);
   }
 
   public void removeInitialBarrierForFault() {

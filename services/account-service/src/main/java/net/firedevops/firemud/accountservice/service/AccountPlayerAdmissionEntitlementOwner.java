@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.StatusRuntimeException;
 import java.sql.Connection;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
@@ -129,17 +130,17 @@ public final class AccountPlayerAdmissionEntitlementOwner {
       Request request, String presentedInitialLoginJwt) {
     VerifiedCaller caller = verifyCaller(request, presentedInitialLoginJwt);
     Prepared prepared =
-        inSourceTransaction(
-            () -> {
-              CurrentPlayer player = readCurrentPlayer(request, caller);
-              return new Prepared(player, sources.readCurrentSourceSelection(request.tenantId()));
-            });
+        inSourceTransaction(() -> {
+          CurrentPlayer player = readCurrentPlayer(request, caller);
+          return new Prepared(player, sources.readCurrentSourceSelection(request.tenantId()));
+        });
     requireCurrentTimes(prepared.player(), now());
-    RuntimePlayerAdmissionEntitlementEvidence evidence =
+    Captured captured =
         switch (prepared.selection().kind()) {
           case PAID_HOSTING -> capturePaidSources(request, caller, prepared);
-          case NON_PAID_DEMO -> captureDemoSources(request, caller, prepared);
+          case NON_PAID_DEMO -> new Captured(captureDemoSources(request, caller, prepared), null);
         };
+    RuntimePlayerAdmissionEntitlementEvidence evidence = captured.evidence();
     // Preserve the live caller-scope deadline after the final source transaction commits. This
     // check uses Account's application clock; the evidence timestamp comparison below uses the
     // same PostgreSQL clock that stamped the retained bundle.
@@ -151,58 +152,61 @@ public final class AccountPlayerAdmissionEntitlementOwner {
       // This final post-commit check only rejects an expired or future source observation.
       throw unavailable();
     }
-    requireCurrentTimes(prepared.player(), now());
+    Instant completedAt = now();
+    requireCurrentTimes(prepared.player(), completedAt);
+    if (captured.originalPaidDeadline() != null
+        && !completedAt.isBefore(captured.originalPaidDeadline())) {
+      throw unavailable();
+    }
     return evidence;
   }
 
-  private RuntimePlayerAdmissionEntitlementEvidence capturePaidSources(
-      Request request, VerifiedCaller caller, Prepared prepared) {
+  private Captured capturePaidSources(Request request, VerifiedCaller caller, Prepared prepared) {
     var fence =
-        inSourceTransaction(
-            () -> {
-              try {
-                return hosting.prepareCurrentRead(request.tenantId());
-              } catch (FenceRejectedException rejected) {
-                throw unavailable();
-              }
-            });
-    requireNoAmbientTransaction();
-    var observation = observer.observe(fence.binding());
-    PublishedRealmEvidence target = readProtectedTarget(request, prepared.player().scope());
-    return inSourceTransaction(
-        () -> {
-          AccountGameplayAdmissionCurrentSources.lockRequiredAccountsBeforeTenantSources(
-              dsl, request.tenantId(), caller.identity().accountId());
-          final AccountHostingSubscriptionCurrentReceipt receipt;
+        inSourceTransaction(() -> {
           try {
-            receipt = hosting.readCurrent(fence, observation);
+            return hosting.prepareCurrentRead(request.tenantId());
           } catch (FenceRejectedException rejected) {
             throw unavailable();
           }
-          CurrentPlayer player = readCurrentPlayer(request, caller);
-          if (!prepared.player().scope().equals(player.scope())) throw unavailable();
-          requireSameHead(request, prepared.selection());
-          Instant evaluatedAt = now();
-          requireFreshReceipt(request, receipt, evaluatedAt);
-          var event = receipt.tenantAuthorityEvent();
-          if (!prepared.selection().matches(event)) throw unavailable();
-          requireTenantSource(
-              player.snapshot(),
-              event.tenantId(),
-              event.tenantAuthorityGeneration(),
-              receipt.tenantBillingSequence(),
-              event.outboxStreamKey(),
-              event.outboxSequence(),
-              event.eventId(),
-              event.eventDigest());
-          if (!receipt.billingEventId().equals(event.tenantBillingEventId())
-              || !receipt.billingEventDigest().equals(event.tenantBillingEventDigest())
-              || receipt.tenantBillingSequence() != event.tenantBillingSequence()) {
-            throw unavailable();
-          }
-          requireCurrentTimes(player, evaluatedAt);
-          var quote = receipt.current().planQuote();
-          return capture(
+        });
+    requireNoAmbientTransaction();
+    var observation = observer.observe(fence.binding());
+    PublishedRealmEvidence target = readProtectedTarget(request, prepared.player().scope());
+    return inSourceTransaction(() -> {
+      AccountGameplayAdmissionCurrentSources.lockRequiredAccountsBeforeTenantSources(
+          dsl, request.tenantId(), caller.identity().accountId());
+      final AccountHostingSubscriptionCurrentReceipt receipt;
+      try {
+        receipt = hosting.readCurrent(fence, observation);
+      } catch (FenceRejectedException rejected) {
+        throw unavailable();
+      }
+      CurrentPlayer player = readCurrentPlayer(request, caller);
+      if (!prepared.player().scope().equals(player.scope())) throw unavailable();
+      requireSameHead(request, prepared.selection());
+      Instant evaluatedAt = now();
+      requireFreshReceipt(request, receipt, evaluatedAt);
+      var event = receipt.tenantAuthorityEvent();
+      if (!prepared.selection().matches(event)) throw unavailable();
+      requireTenantSource(
+          player.snapshot(),
+          event.tenantId(),
+          event.tenantAuthorityGeneration(),
+          receipt.tenantBillingSequence(),
+          event.outboxStreamKey(),
+          event.outboxSequence(),
+          event.eventId(),
+          event.eventDigest());
+      if (!receipt.billingEventId().equals(event.tenantBillingEventId())
+          || !receipt.billingEventDigest().equals(event.tenantBillingEventDigest())
+          || receipt.tenantBillingSequence() != event.tenantBillingSequence()) {
+        throw unavailable();
+      }
+      requireCurrentTimes(player, evaluatedAt);
+      var quote = receipt.current().planQuote();
+      var evidence =
+          capture(
               request,
               player,
               target,
@@ -228,62 +232,62 @@ public final class AccountPlayerAdmissionEntitlementOwner {
                       "billingEventDigest", receipt.billingEventDigest(),
                       "tenantAuthorityEventDigest", event.eventDigest())),
               receipt.validUntil());
-        });
+      return new Captured(evidence, receipt.validUntil());
+    });
   }
 
   private RuntimePlayerAdmissionEntitlementEvidence captureDemoSources(
       Request request, VerifiedCaller caller, Prepared prepared) {
     PublishedRealmEvidence target = readProtectedTarget(request, prepared.player().scope());
-    return inSourceTransaction(
-        () -> {
-          CurrentPlayer player = readCurrentPlayer(request, caller);
-          if (!prepared.player().scope().equals(player.scope())) throw unavailable();
-          requireSameHead(request, prepared.selection());
-          DemoTenantEntitlementSnapshot demo = demos.readCurrent(request.tenantId());
-          var head = prepared.selection().checkpoint();
-          if (!demo.tenantAuthorityEventId().equals(head.eventId())
-              || !demo.tenantAuthorityEventDigest().equals(head.eventDigest())
-              || !demo.canonicalTenantId().equals(head.tenantId())
-              || demo.tenantAuthorityGeneration() != head.tenantAuthorityGeneration()
-              || !demo.tenantAuthorityOutboxStreamKey().equals(head.outboxStreamKey())
-              || demo.tenantAuthorityOutboxSequence() != head.outboxSequence()
-              || demo.tenantBillingSequence() != head.tenantBillingSequence()
-              || !demo.eventId().equals(head.tenantBillingEventId())
-              || !demo.eventDigest().equals(head.tenantBillingEventDigest())
-              || demo.tenantAuthoritySourceVersion() != head.tenantAuthoritySourceVersion()) {
-            throw unavailable();
-          }
-          requireTenantSource(
-              player.snapshot(),
-              demo.canonicalTenantId(),
-              demo.tenantAuthorityGeneration(),
+    return inSourceTransaction(() -> {
+      CurrentPlayer player = readCurrentPlayer(request, caller);
+      if (!prepared.player().scope().equals(player.scope())) throw unavailable();
+      requireSameHead(request, prepared.selection());
+      DemoTenantEntitlementSnapshot demo = demos.readCurrent(request.tenantId());
+      var head = prepared.selection().checkpoint();
+      if (!demo.tenantAuthorityEventId().equals(head.eventId())
+          || !demo.tenantAuthorityEventDigest().equals(head.eventDigest())
+          || !demo.canonicalTenantId().equals(head.tenantId())
+          || demo.tenantAuthorityGeneration() != head.tenantAuthorityGeneration()
+          || !demo.tenantAuthorityOutboxStreamKey().equals(head.outboxStreamKey())
+          || demo.tenantAuthorityOutboxSequence() != head.outboxSequence()
+          || demo.tenantBillingSequence() != head.tenantBillingSequence()
+          || !demo.eventId().equals(head.tenantBillingEventId())
+          || !demo.eventDigest().equals(head.tenantBillingEventDigest())
+          || demo.tenantAuthoritySourceVersion() != head.tenantAuthoritySourceVersion()) {
+        throw unavailable();
+      }
+      requireTenantSource(
+          player.snapshot(),
+          demo.canonicalTenantId(),
+          demo.tenantAuthorityGeneration(),
+          demo.tenantBillingSequence(),
+          demo.tenantAuthorityOutboxStreamKey(),
+          demo.tenantAuthorityOutboxSequence(),
+          demo.tenantAuthorityEventId(),
+          demo.tenantAuthorityEventDigest());
+      Instant capturedAt = now();
+      requireCurrentTimes(player, capturedAt);
+      return capture(
+          request,
+          player,
+          target,
+          facts(
+              "NON_PAID_DEMO",
+              null,
+              demo.gameplayAvailable(),
+              demo.allowPublicJoin(),
+              demo.allowNewGameplayBindings(),
+              demo.allowNewInstanceStarts(),
+              demo.quotas().maxActiveSessions(),
+              demo.quotas().maxConcurrentGameInstances(),
+              demo.quotas().maxStorageBytes(),
+              demo.entitlementVersion(),
               demo.tenantBillingSequence(),
-              demo.tenantAuthorityOutboxStreamKey(),
-              demo.tenantAuthorityOutboxSequence(),
-              demo.tenantAuthorityEventId(),
-              demo.tenantAuthorityEventDigest());
-          Instant capturedAt = now();
-          requireCurrentTimes(player, capturedAt);
-          return capture(
-              request,
-              player,
-              target,
-              facts(
-                  "NON_PAID_DEMO",
-                  null,
-                  demo.gameplayAvailable(),
-                  demo.allowPublicJoin(),
-                  demo.allowNewGameplayBindings(),
-                  demo.allowNewInstanceStarts(),
-                  demo.quotas().maxActiveSessions(),
-                  demo.quotas().maxConcurrentGameInstances(),
-                  demo.quotas().maxStorageBytes(),
-                  demo.entitlementVersion(),
-                  demo.tenantBillingSequence(),
-                  demo.tenantAuthorityGeneration()),
-              demo.snapshotIdentity(),
-              null);
-        });
+              demo.tenantAuthorityGeneration()),
+          demo.snapshotIdentity(),
+          null);
+    });
   }
 
   private VerifiedCaller verifyCaller(Request request, String token) {
@@ -323,27 +327,25 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     var expectedCutoff =
         authority
             .accountSecurityCutoff()
-            .map(
-                cutoff ->
-                    Map.of(
-                        "accountAuthorityGeneration",
-                        cutoff.accountAuthorityGeneration(),
-                        "outboxStreamKey",
-                        cutoff.outboxStreamKey(),
-                        "outboxSequence",
-                        cutoff.outboxSequence()));
+            .map(cutoff ->
+                Map.of(
+                    "accountAuthorityGeneration",
+                    cutoff.accountAuthorityGeneration(),
+                    "outboxStreamKey",
+                    cutoff.outboxStreamKey(),
+                    "outboxSequence",
+                    cutoff.outboxSequence()));
     var actualCutoff =
         tuple
             .accountSecurityCutoff()
-            .map(
-                cutoff ->
-                    Map.of(
-                        "accountAuthorityGeneration",
-                        cutoff.accountAuthorityGeneration(),
-                        "outboxStreamKey",
-                        cutoff.outboxStreamKey(),
-                        "outboxSequence",
-                        cutoff.outboxSequence()));
+            .map(cutoff ->
+                Map.of(
+                    "accountAuthorityGeneration",
+                    cutoff.accountAuthorityGeneration(),
+                    "outboxStreamKey",
+                    cutoff.outboxStreamKey(),
+                    "outboxSequence",
+                    cutoff.outboxSequence()));
     if (!ISSUER.equals(snapshot.issuerId())
         || !accountId.toString().equals(snapshot.accountId())
         || !request.tenantId().toString().equals(snapshot.tenantId())
@@ -405,12 +407,11 @@ public final class AccountPlayerAdmissionEntitlementOwner {
             .filter(Map.of(tenant, cutoff)::equals)
             .isPresent()
         || snapshot.sourceEvidence().stream()
-            .noneMatch(
-                source ->
-                    stream.equals(source.outboxStreamKey())
-                        && Long.toString(sequence).equals(source.outboxSequence())
-                        && eventId.toString().equals(source.eventId())
-                        && eventDigest.equals(source.eventDigest()))) {
+            .noneMatch(source ->
+                stream.equals(source.outboxStreamKey())
+                    && Long.toString(sequence).equals(source.outboxSequence())
+                    && eventId.toString().equals(source.eventId())
+                    && eventDigest.equals(source.eventDigest()))) {
       throw unavailable();
     }
   }
@@ -440,22 +441,19 @@ public final class AccountPlayerAdmissionEntitlementOwner {
   private <T> T inSourceTransaction(Supplier<T> action) {
     requireNoAmbientTransaction();
     return Objects.requireNonNull(
-        transaction.execute(
-            status -> {
-              if (!TransactionSynchronizationManager.isActualTransactionActive()
-                  || TransactionSynchronizationManager.isCurrentTransactionReadOnly())
-                throw unavailable();
-              dsl.connection(
-                  connection -> {
-                    if (connection.getAutoCommit()
-                        || connection.isReadOnly()
-                        || connection.getTransactionIsolation()
-                            != Connection.TRANSACTION_SERIALIZABLE) {
-                      throw unavailable();
-                    }
-                  });
-              return Objects.requireNonNull(action.get());
-            }));
+        transaction.execute(status -> {
+          if (!TransactionSynchronizationManager.isActualTransactionActive()
+              || TransactionSynchronizationManager.isCurrentTransactionReadOnly())
+            throw unavailable();
+          dsl.connection(connection -> {
+            if (connection.getAutoCommit()
+                || connection.isReadOnly()
+                || connection.getTransactionIsolation() != Connection.TRANSACTION_SERIALIZABLE) {
+              throw unavailable();
+            }
+          });
+          return Objects.requireNonNull(action.get());
+        }));
   }
 
   private Instant now() {
@@ -504,10 +502,9 @@ public final class AccountPlayerAdmissionEntitlementOwner {
       if (connectScopeId == null || connectScopeId.isBlank() || connectScopeId.length() > 16384)
         throw new IllegalArgumentException("Bounded opaque connect scope is required");
       GrpcPeerIdentity.parseUri(authenticatedCallerWorkload)
-          .filter(
-              peer ->
-                  peer.uri().equals(authenticatedCallerWorkload)
-                      && "game-session-service".equals(peer.service()))
+          .filter(peer ->
+              peer.uri().equals(authenticatedCallerWorkload)
+                  && "game-session-service".equals(peer.service()))
           .orElseThrow(
               () -> new IllegalArgumentException("Exact Game Session workload is required"));
     }
@@ -618,9 +615,6 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     sources.put(
         "callerTokenExpiresAt",
         Instant.ofEpochSecond(caller.identity().expiresAtEpochSecond()).toString());
-    sources.put(
-        "paidReceiptValidUntil",
-        paidReceiptValidUntil == null ? null : paidReceiptValidUntil.toString());
     sources.put("callerTokenSha256", caller.tokenSha256());
     sources.put("callerRegistryRecordSha256", caller.canonicalRegistryRecordSha256());
     sources.put("callerCommitProofSha256", caller.commitProofSha256());
@@ -641,13 +635,15 @@ public final class AccountPlayerAdmissionEntitlementOwner {
         RuntimePlayerAdmissionEntitlementEvidence.digestBytes(world.canonicalBytes()));
     sources.put("worldCaptureId", world.captureId().toString());
     sources.put("worldRowVersion", Long.toString(world.rowVersion()));
-    // The capacity bundle and its live caller/receipt deadlines must agree with the PostgreSQL
-    // clock that stamps the evidence, so application/database skew cannot future-date the bundle.
     Instant capacityEvaluatedAt = AccountTenantCapacityRepository.databaseNow(dsl);
     requireCurrentTimes(player, capacityEvaluatedAt);
-    if (paidReceiptValidUntil != null && !capacityEvaluatedAt.isBefore(paidReceiptValidUntil)) {
-      throw unavailable();
-    }
+    Instant retainedPaidDeadline =
+        paidReceiptValidUntil == null
+            ? null
+            : conservativePaidReceiptDeadline(paidReceiptValidUntil, capacityEvaluatedAt, now());
+    sources.put(
+        "paidReceiptValidUntil",
+        retainedPaidDeadline == null ? null : retainedPaidDeadline.toString());
     var evidence =
         RuntimePlayerAdmissionEntitlementEvidence.fromOwnerEvaluation(
             request.requestId(),
@@ -661,12 +657,27 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     // Retain only inside this actual evaluator's final source transaction. A supplied bundle
     // cannot register itself as capacity authority, and commit failure returns no evidence.
     try {
-      new AccountTenantCapacityRepository(dsl).retainPlayerEvaluation(evidence);
+      new AccountTenantCapacityRepository(dsl)
+          .retainPlayerEvaluation(evidence, paidReceiptValidUntil);
     } catch (CapacityException retentionFailure) {
       if (retentionFailure.code() == Failure.ENTITLEMENT_UNAVAILABLE) throw unavailable();
       throw retentionFailure;
     }
     return evidence;
+  }
+
+  /**
+   * Bounds a provider receipt in the database clock domain without extending its original cutoff.
+   * The database stamp must be sampled before the application clock.
+   */
+  static Instant conservativePaidReceiptDeadline(
+      Instant originalPaidDeadline, Instant databaseStamp, Instant applicationStamp) {
+    if (!applicationStamp.isBefore(originalPaidDeadline)
+        || !databaseStamp.isBefore(originalPaidDeadline)) {
+      throw unavailable();
+    }
+    if (!databaseStamp.isBefore(applicationStamp)) return originalPaidDeadline;
+    return databaseStamp.plus(Duration.between(applicationStamp, originalPaidDeadline));
   }
 
   private static Map<String, Object> facts(
@@ -706,6 +717,9 @@ public final class AccountPlayerAdmissionEntitlementOwner {
   }
 
   private record Prepared(CurrentPlayer player, SourceSelection selection) {}
+
+  private record Captured(
+      RuntimePlayerAdmissionEntitlementEvidence evidence, Instant originalPaidDeadline) {}
 
   private record CurrentPlayer(
       Snapshot snapshot,

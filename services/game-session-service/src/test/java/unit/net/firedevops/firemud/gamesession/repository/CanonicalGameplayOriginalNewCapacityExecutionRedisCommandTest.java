@@ -23,6 +23,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
@@ -40,7 +42,7 @@ import org.junit.jupiter.api.Test;
 /** Controlled command transport only; mock carriers do not qualify admission or source custody. */
 class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
   @Test
-  void unscopedCloseUsesOneAbsoluteDeadlineForEveryCommand() throws Exception {
+  void unboundedCallerDeadlineStillUsesOneFiniteOperationBudget() throws Exception {
     var fixture = new Fixture();
     var clock = mock(Clock.class);
     AtomicLong now = new AtomicLong(fixture.deadline - 100);
@@ -54,11 +56,242 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
             fixture.redis, fixture.catalog, clock, mock());
     assertThat(
             owner.closeCapacityExecutionOnce(
+                fixture.execution, fixture.candidate, fixture.assignment, Long.MAX_VALUE))
+        .isEqualTo(4);
+    // The five-second cap is an upper bound; elapsed monotonic time may shorten it.
+    assertThat(fixture.evaluationDeadlineMillis.get())
+        .isBetween(fixture.deadline - 100 + 1L, fixture.deadline - 100 + 5_000L);
+    verify(fixture.whoami)
+        .get(
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 5000),
+            eq(TimeUnit.MILLISECONDS));
+    verify(fixture.evaluation)
+        .get(
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 4920),
+            eq(TimeUnit.MILLISECONDS));
+  }
+
+  @Test
+  void fenceUsesTheEarlierCallerOrOperationDeadlineOnTheWire() throws Exception {
+    for (long callerBudget : new long[] {2_000L, 30_000L}) {
+      var fixture = new Fixture();
+      var clock = mock(Clock.class);
+      long start = fixture.deadline - 5_000L;
+      AtomicLong now = new AtomicLong(start);
+      when(clock.millis()).thenAnswer(ignored -> now.get());
+      when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
+      fixture.completeWhoami(() -> now.addAndGet(30));
+      fixture.completeScriptLoad(() -> now.addAndGet(50));
+      when(fixture.evaluation.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+          .thenReturn(
+              CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
+                  .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
+      var owner =
+          new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+              fixture.redis, fixture.catalog, clock, mock());
+      UUID dispatchId = UUID.randomUUID();
+
+      assertThat(
+              owner.fenceCapacityExecutionOnce(
+                  fixture.execution,
+                  fixture.candidate,
+                  fixture.assignment,
+                  dispatchId,
+                  start + callerBudget))
+          .isEqualTo(
+              CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
+                  .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
+      assertThat(fixture.evaluationAction).hasValue("FENCE");
+      assertThat(fixture.evaluationPayload).hasValue(dispatchId.toString());
+
+      long expectedBudget = Math.min(callerBudget, 5_000L);
+      assertThat(fixture.evaluationSubmissions).hasValue(1);
+      // An explicit shorter deadline is exact; the five-second cap is only an upper bound.
+      if (callerBudget < 5_000L) {
+        assertThat(fixture.evaluationDeadlineMillis).hasValue(start + expectedBudget);
+      } else {
+        assertThat(fixture.evaluationDeadlineMillis.get())
+            .isBetween(start + 1L, start + expectedBudget);
+      }
+      verify(fixture.evaluation)
+          .get(
+              org.mockito.ArgumentMatchers.longThat(
+                  value -> value > 0 && value <= expectedBudget - 80),
+              eq(TimeUnit.MILLISECONDS));
+    }
+  }
+
+  @Test
+  void unscopedCloseUsesOneAbsoluteDeadlineForEveryCommand() throws Exception {
+    var fixture = new Fixture();
+    var clock = mock(Clock.class);
+    AtomicLong now = new AtomicLong(fixture.deadline - 2_000);
+    when(clock.millis()).thenAnswer(ignored -> now.get());
+    when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
+    fixture.completeWhoami(() -> now.addAndGet(600));
+    fixture.completeScriptLoad(() -> now.addAndGet(1_000));
+    fixture.completeEvaluation();
+    var owner =
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+            fixture.redis, fixture.catalog, clock, mock());
+    assertThat(
+            owner.closeCapacityExecutionOnce(
                 fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
         .isEqualTo(4);
-    verify(fixture.whoami).get(100, TimeUnit.MILLISECONDS);
-    verify(fixture.scriptLoad).get(70, TimeUnit.MILLISECONDS);
-    verify(fixture.evaluation).get(20, TimeUnit.MILLISECONDS);
+    assertThat(fixture.evaluationDeadlineMillis.get()).isEqualTo(fixture.deadline);
+    verify(fixture.whoami)
+        .get(
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 2_000),
+            eq(TimeUnit.MILLISECONDS));
+    verify(fixture.scriptLoad)
+        .get(
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 1_400),
+            eq(TimeUnit.MILLISECONDS));
+    verify(fixture.evaluation)
+        .get(
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 400),
+            eq(TimeUnit.MILLISECONDS));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @org.junit.jupiter.api.Timeout(10)
+  void defaultOwnerBoundsSlowConnectAndDisposesLateConnectionWithoutCommands(boolean deadlineDriven)
+      throws Exception {
+    var fixture = new Fixture();
+    var contextRef = new AtomicReference<io.grpc.Context.CancellableContext>();
+    var entered = new java.util.concurrent.CountDownLatch(1);
+    var release = new java.util.concurrent.CountDownLatch(1);
+    var disposed = new java.util.concurrent.CountDownLatch(1);
+    when(fixture.redis.connect(ByteArrayCodec.INSTANCE))
+        .thenAnswer(ignored -> {
+          entered.countDown();
+          // The deadline-driven case leaves the context uncancelled; only its deadline expires.
+          if (!deadlineDriven) {
+            contextRef.get().cancel(new TimeoutException("controlled connect-phase expiry"));
+          }
+          while (release.getCount() != 0) {
+            try {
+              release.await();
+            } catch (InterruptedException cancelled) {
+              /* physical connect ignores cancellation */
+            }
+          }
+          return fixture.connection;
+        });
+    when(fixture.connection.closeAsync())
+        .thenAnswer(ignored -> {
+          disposed.countDown();
+          return CompletableFuture.completedFuture(null);
+        });
+    int priorOperations = operationPermits().availablePermits();
+    var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    try (var context =
+        io.grpc.Context.current()
+            .withDeadlineAfter(deadlineDriven ? 1_500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
+      contextRef.set(context);
+      var caller =
+          CompletableFuture.runAsync(() -> {
+            var previous = context.attach();
+            try {
+              assertThatThrownBy(() ->
+                      new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                              fixture.redis, fixture.catalog, Clock.systemUTC(), mock())
+                          .closeCapacityExecutionOnce(
+                              fixture.execution,
+                              fixture.candidate,
+                              fixture.assignment,
+                              fixture.deadline))
+                  .isInstanceOf(IllegalStateException.class);
+            } finally {
+              context.detach(previous);
+            }
+          });
+      try {
+        assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+        caller.get(2, TimeUnit.SECONDS);
+        assertThat(release.getCount()).isEqualTo(1);
+        verifyNoInteractions(fixture.whoami, fixture.scriptLoad, fixture.evaluation);
+      } finally {
+        release.countDown();
+        caller.get(2, TimeUnit.SECONDS);
+      }
+      assertThat(disposed.await(2, TimeUnit.SECONDS)).isTrue();
+      awaitOperationPermits(priorOperations);
+      verify(fixture.connection, never()).async();
+      verify(fixture.connection, never()).close();
+    } finally {
+      release.countDown();
+      timer.shutdownNow();
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @org.junit.jupiter.api.Timeout(10)
+  void defaultOwnerBoundsCloseWithoutReturningSuccessAfterUnknownDisposal(boolean deadlineDriven)
+      throws Exception {
+    var fixture = new Fixture();
+    fixture.completeWhoami(() -> {});
+    fixture.completeScriptLoad(() -> {});
+    fixture.completeEvaluation();
+    when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
+    var waitingForClose = new CountDownLatch(1);
+    var close =
+        new CompletableFuture<Void>() {
+          @Override
+          public Void get(long timeout, TimeUnit unit)
+              throws InterruptedException, ExecutionException, TimeoutException {
+            waitingForClose.countDown();
+            return super.get(timeout, unit);
+          }
+        };
+    when(fixture.connection.closeAsync()).thenReturn(close);
+    int priorOperations = operationPermits().availablePermits();
+    var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    try (var context =
+        io.grpc.Context.current()
+            .withDeadlineAfter(deadlineDriven ? 1_500 : 5_000, TimeUnit.MILLISECONDS, timer)) {
+      var caller =
+          CompletableFuture.runAsync(() -> {
+            var previous = context.attach();
+            try {
+              assertThatThrownBy(() ->
+                      new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                              fixture.redis, fixture.catalog, Clock.systemUTC(), mock())
+                          .closeCapacityExecutionOnce(
+                              fixture.execution,
+                              fixture.candidate,
+                              fixture.assignment,
+                              fixture.deadline))
+                  .isInstanceOf(IllegalStateException.class);
+            } finally {
+              context.detach(previous);
+            }
+          });
+      try {
+        assertThat(waitingForClose.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(fixture.evaluationSubmissions).hasValue(1);
+        assertThat(close).isNotDone();
+        // A deadline-driven caller may already have failed by the time this thread resumes.
+        if (!deadlineDriven) {
+          assertThat(caller).isNotDone();
+          context.cancel(new TimeoutException("controlled close-phase expiry"));
+        }
+        caller.get(2, TimeUnit.SECONDS);
+        assertThat(close).isNotDone();
+        // Pending disposal still holds the operation permit after the caller has failed.
+        assertThat(operationPermits().availablePermits()).isEqualTo(priorOperations - 1);
+        verify(fixture.connection, never()).close();
+      } finally {
+        close.complete(null);
+        caller.get(2, TimeUnit.SECONDS);
+      }
+      awaitOperationPermits(priorOperations);
+    } finally {
+      close.complete(null);
+      timer.shutdownNow();
+    }
   }
 
   @Test
@@ -94,12 +327,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     AtomicLong remaining = new AtomicLong(500);
     fixture.completeWhoami(() -> remaining.set(0));
 
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .scoped(checked(remaining))
-                    .closeCapacityExecutionOnce(
-                        fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
+    assertThatThrownBy(() ->
+            fixture
+                .scoped(remaining::get)
+                .closeCapacityExecutionOnce(
+                    fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
         .isInstanceOf(IllegalStateException.class);
 
     verifyNoInteractions(fixture.scriptLoad, fixture.evaluation);
@@ -116,12 +348,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     fixture.completeWhoami(() -> {});
     fixture.completeScriptLoad(() -> remaining.set(0));
 
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .scoped(checked(remaining))
-                    .closeCapacityExecutionOnce(
-                        fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
+    assertThatThrownBy(() ->
+            fixture
+                .scoped(remaining::get)
+                .closeCapacityExecutionOnce(
+                    fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
         .isInstanceOf(IllegalStateException.class);
 
     assertThat(fixture.scriptSubmissions).hasValue(1);
@@ -139,12 +370,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     when(fixture.evaluation.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
         .thenThrow(new TimeoutException("Controlled lost write reply"));
 
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .scoped(() -> 100)
-                    .closeCapacityExecutionOnce(
-                        fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
+    assertThatThrownBy(() ->
+            fixture
+                .scoped(() -> 100)
+                .closeCapacityExecutionOnce(
+                    fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
         .isInstanceOf(IllegalStateException.class);
 
     assertThat(fixture.evaluationSubmissions).hasValue(1);
@@ -155,7 +385,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
   }
 
   @Test
-  void unscopedCloseCapsWaitsAtFiveSecondsAndRetainsSynchronousCleanup() throws Exception {
+  void unscopedCloseCapsWaitsAtFiveSecondsAndUsesBoundedAsyncCleanup() throws Exception {
     var fixture = new Fixture();
     fixture.completeWhoami(() -> {});
     fixture.completeScriptLoad(() -> {});
@@ -173,19 +403,34 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         .isEqualTo(4);
 
     verify(fixture.redis).connect(ByteArrayCodec.INSTANCE);
-    verify(fixture.whoami).get(5000, TimeUnit.MILLISECONDS);
-    verify(fixture.scriptLoad).get(5000, TimeUnit.MILLISECONDS);
-    verify(fixture.evaluation).get(5000, TimeUnit.MILLISECONDS);
-    verify(fixture.connection).close();
-    verify(fixture.connection, never()).closeAsync();
+    verify(fixture.whoami)
+        .get(
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 5000),
+            eq(TimeUnit.MILLISECONDS));
+    verify(fixture.scriptLoad)
+        .get(
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 5000),
+            eq(TimeUnit.MILLISECONDS));
+    verify(fixture.evaluation)
+        .get(
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 5000),
+            eq(TimeUnit.MILLISECONDS));
+    verify(fixture.connection).closeAsync();
+    verify(fixture.connection, never()).close();
   }
 
-  private static LongSupplier checked(AtomicLong remaining) {
-    return () -> {
-      long value = remaining.get();
-      if (value <= 0) throw new IllegalStateException("Controlled expired operation");
-      return value;
-    };
+  private static java.util.concurrent.Semaphore operationPermits() {
+    return (java.util.concurrent.Semaphore)
+        java.util.Objects.requireNonNull(
+            org.springframework.test.util.ReflectionTestUtils.getField(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+  }
+
+  /** The resource worker returns its permit only after physical disposal has finished. */
+  private static void awaitOperationPermits(int expected) {
+    org.awaitility.Awaitility.await()
+        .atMost(2, TimeUnit.SECONDS)
+        .until(() -> operationPermits().availablePermits() == expected);
   }
 
   private static final class Fixture {
@@ -196,6 +441,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     final RedisFuture<Long> evaluation = mock();
     final AtomicLong scriptSubmissions = new AtomicLong();
     final AtomicLong evaluationSubmissions = new AtomicLong();
+    final AtomicLong evaluationDeadlineMillis = new AtomicLong();
+    final java.util.concurrent.atomic.AtomicReference<String> evaluationAction =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    final java.util.concurrent.atomic.AtomicReference<String> evaluationPayload =
+        new java.util.concurrent.atomic.AtomicReference<>();
     final CanonicalGameplayOriginalNewCandidate candidate = mock();
     final OriginalNewCapacityExecution execution = mock();
     final CanonicalGameplayTenantGameplayTagRepository.Assignment assignment = mock();
@@ -276,12 +526,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
                   }
                   case "evalsha" -> {
                     evaluationSubmissions.incrementAndGet();
+                    var arguments = (byte[][]) invocation.getRawArguments()[3];
+                    evaluationDeadlineMillis.set(
+                        Long.parseLong(new String(arguments[14], StandardCharsets.US_ASCII)));
+                    evaluationPayload.set(new String(arguments[15], StandardCharsets.US_ASCII));
+                    evaluationAction.set(new String(arguments[17], StandardCharsets.US_ASCII));
                     yield evaluation;
                   }
                   default -> org.mockito.Answers.RETURNS_DEFAULTS.answer(invocation);
                 };
               });
       when(connection.isOpen()).thenReturn(true);
+      when(connection.getOptions())
+          .thenReturn(io.lettuce.core.ClientOptions.builder().autoReconnect(false).build());
       when(connection.async()).thenReturn(commands);
       when(connection.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
     }
@@ -298,20 +555,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
 
     void completeWhoami(Runnable completion) throws Exception {
       when(whoami.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
-          .thenAnswer(
-              ignored -> {
-                completion.run();
-                return "gamesession_coord_app";
-              });
+          .thenAnswer(ignored -> {
+            completion.run();
+            return "gamesession_coord_app";
+          });
     }
 
     void completeScriptLoad(Runnable completion) throws Exception {
       when(scriptLoad.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
-          .thenAnswer(
-              ignored -> {
-                completion.run();
-                return loadedSha;
-              });
+          .thenAnswer(ignored -> {
+            completion.run();
+            return loadedSha;
+          });
     }
 
     void completeEvaluation() throws Exception {

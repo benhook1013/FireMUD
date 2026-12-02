@@ -1,13 +1,17 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalFinalAdmissionConfirmation;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingRegionBridgeObligation;
@@ -15,6 +19,8 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransi
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -25,6 +31,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * creating credentials, leases, barriers, or cleanup receipts of its own.
  */
 final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(CanonicalGameplayOriginalNewFinalAdmissionCoordinator.class);
   private static final long MAX_SESSION_DURATION_MILLIS =
       CanonicalGameplayOriginalNewAuthenticatedSession.MAX_CANONICAL_SESSION_DURATION_MILLIS;
 
@@ -103,24 +111,90 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         throw unavailable();
       }
 
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source =
-          inventory.readOriginalNewFinalAdmissionSource(originalDecision);
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source;
+      try {
+        source = inventory.readOriginalNewFinalAdmissionSource(originalDecision);
+      } catch (CanonicalGameplayBindingInventoryConflictException finalUnavailable) {
+        Refusal denial =
+            reconcileAbortedDenial(
+                originalDecision, capacityRequest,
+                privateRegionInstallation, absoluteDeadlineMillis);
+        if (denial != null) throw CapacityRefusedException.retainedAdmissionDenial(denial);
+        throw finalUnavailable;
+      }
       requireOriginalSource(source, originalDecision);
       var selectedOwner =
           capacityExecution.requireRequestBinding(source, capacityRequest, absoluteDeadlineMillis);
-      Currentness beforeEffects = currentness(source, privateRegionInstallation);
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource currentSource =
-          readSameSource(source, originalDecision, false);
-      source = currentSource;
+      CanonicalGameplayCapacityEvidenceBudget.RetainedCharge priorCharge = null;
+      TenantCapacityAdmission.Result retainedReservation = null;
+      if (source.transitionStatus() == CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL
+          && capacityRequest.evidence().permitsCreation()) {
+        priorCharge =
+            capacityExecution.findExistingCharge(
+                source, capacityRequest, selectedOwner, absoluteDeadlineMillis);
+        if (priorCharge != null) {
+          requireDenialScope(source, privateRegionInstallation, selectedOwner);
+          requireDeadline(absoluteDeadlineMillis);
+          if (priorCharge.accountDenial() != null) {
+            throw CapacityRefusedException.retainedAdmissionDenial(priorCharge.accountDenial());
+          }
+        }
+      }
+      boolean mayHaveSent = priorCharge != null && priorCharge.possibleSend();
+      CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen = null;
+      try {
+        accountOpen = readAccountOpen(source);
+      } catch (IllegalStateException openUnavailable) {
+        if (!mayHaveSent) throw openUnavailable;
+      }
+      if (mayHaveSent) {
+        try {
+          if (accountOpen == null || clock.millis() >= accountOpen.expiresAtEpochMillis()) {
+            // Without eligible OPEN, only an exact durable denial can settle the prior charge.
+            throw CapacityRefusedException.retainedAdmissionDenial(
+                capacityClient.readRetainedAdmissionDenial(
+                    capacityRequest, absoluteDeadlineMillis));
+          }
+          retainedReservation =
+              capacityClient.readRetainedReservationOrDenial(
+                  capacityRequest, absoluteDeadlineMillis);
+        } catch (CapacityRefusedException refusal) {
+          // Settlement is deadline-bounded and best effort; the authenticated refusal is kept.
+          // Only a durable denial can settle the charge; any other refusal is rethrown as is.
+          if (refusal.code().supportsDurableDenial() && refusal.durableDenialId() != null) {
+            settleAuthenticatedDenial(
+                source,
+                capacityRequest,
+                selectedOwner,
+                new Refusal(refusal.code(), refusal.durableDenialId()),
+                absoluteDeadlineMillis);
+          }
+          throw refusal;
+        }
+        requireDeadline(absoluteDeadlineMillis);
+      }
+      if (accountOpen == null) throw unavailable();
+      Currentness beforeEffects = currentness(source, privateRegionInstallation, accountOpen);
+      source = readSameSource(source, originalDecision, false);
 
+      CanonicalGameplayOriginalNewCapacityExecutionOwner.CommittedCapacitySource committedCapacity =
+          null;
       OriginalFinalAdmissionConfirmation recoveredConfirmation = null;
       if (source.transitionStatus()
           == CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED) {
         // Account confirmation must recover a committed-but-unconfirmed result before issue can
         // return the unchanged ACTIVE credential and handle.
         requireDeadline(absoluteDeadlineMillis);
+        committedCapacity =
+            capacityExecution.requireCommittedRequest(
+                source, capacityRequest, absoluteDeadlineMillis);
         recoveredConfirmation =
-            accountClient.confirmOriginalNewGameplayAdmission(originalLoginJwt, originalLeaseBytes);
+            accountClient.confirmOriginalNewGameplayAdmission(
+                originalLoginJwt,
+                originalLeaseBytes,
+                operationDeadline(absoluteDeadlineMillis),
+                committedCapacity.selector());
+        requireDeadline(absoluteDeadlineMillis);
         requireConfirmation(source, recoveredConfirmation, null, originalDecision);
         Currentness afterRecovery = currentness(source, privateRegionInstallation);
         requireSameCurrentness(beforeEffects, afterRecovery);
@@ -130,7 +204,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
 
       try (OriginalNewCredential credential =
           accountClient.issueOriginalNewBoundGameplayCredential(
-              originalLoginJwt, originalLeaseBytes)) {
+              originalLoginJwt, originalLeaseBytes, operationDeadline(absoluteDeadlineMillis))) {
+        requireDeadline(absoluteDeadlineMillis);
         requireCredentialLease(source, originalDecision, credential);
         try (CanonicalGameplayOriginalNewAuthenticatedSession.Template template =
             CanonicalGameplayOriginalNewAuthenticatedSession.template(
@@ -154,23 +229,41 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               capacityRequest.evidence().permitsCreation()
                   && source.transitionStatus()
                       != CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED;
-          if (precharge) {
-            var retainedDenial =
-                capacityExecution.precharge(
-                    source, capacityRequest, selectedOwner, absoluteDeadlineMillis);
-            if (retainedDenial != null)
-              throw CapacityRefusedException.retainedQuotaDenial(retainedDenial);
-          }
+          var retainedCharge =
+              precharge
+                  ? capacityExecution.precharge(
+                      source, capacityRequest, selectedOwner, absoluteDeadlineMillis)
+                  : null;
+          if (retainedCharge != null && retainedCharge.accountDenial() != null)
+            throw CapacityRefusedException.retainedAdmissionDenial(retainedCharge.accountDenial());
           final TenantCapacityAdmission.Result reservation;
           try {
-            reservation = capacityClient.commit(capacityRequest, absoluteDeadlineMillis);
+            if (recoveredConfirmation != null) {
+              reservation = recoveredConfirmation.committedCapacityResult();
+            } else if (retainedReservation != null) {
+              if (retainedCharge == null) throw unavailable();
+              reservation = retainedReservation;
+            } else if (precharge) {
+              var sendSource = source;
+              reservation =
+                  capacityClient.commitWithSendBoundary(
+                      capacityRequest,
+                      absoluteDeadlineMillis,
+                      () ->
+                          capacityExecution.authorizeAccountSend(
+                              sendSource, capacityRequest, selectedOwner, absoluteDeadlineMillis));
+            } else {
+              reservation = capacityClient.commit(capacityRequest, absoluteDeadlineMillis);
+            }
           } catch (CapacityRefusedException refusal) {
-            if (precharge && refusal.durableDenialId() != null) {
-              capacityExecution.settleDeniedCharge(
+            if (precharge
+                && refusal.code().supportsDurableDenial()
+                && refusal.durableDenialId() != null) {
+              settleAuthenticatedDenial(
                   source,
                   capacityRequest,
                   selectedOwner,
-                  refusal.durableDenialId(),
+                  new Refusal(refusal.code(), refusal.durableDenialId()),
                   absoluteDeadlineMillis);
             }
             throw refusal;
@@ -178,6 +271,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
           var execution =
               capacityExecution.bind(
                   source, capacityRequest, reservation, absoluteDeadlineMillis, selectedOwner);
+          if (committedCapacity != null
+              && !execution.digest().equals(committedCapacity.executionDigest())) {
+            throw unavailable();
+          }
           try (var boundTemplate = template.bindCapacityExecution(execution)) {
             capacityExecution.authorize(
                 source,
@@ -196,8 +293,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 finalRedis.finalizeOriginalNewOnce(
                     source,
                     boundTemplate,
-                    requireAccountOpen(beforeFinalCas.accountOpen, source.candidate()),
-                    beforeFinalCas.issuerOpen,
+                    requireAccountOpen(atDispatch.accountOpen, source.candidate()),
+                    atDispatch.issuerOpen,
                     execution,
                     absoluteDeadlineMillis)) {
               requireFinalReadback(
@@ -235,7 +332,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               requireDeadline(absoluteDeadlineMillis);
               OriginalFinalAdmissionConfirmation confirmation =
                   accountClient.confirmOriginalNewGameplayAdmission(
-                      originalLoginJwt, originalLeaseBytes);
+                      originalLoginJwt,
+                      originalLeaseBytes,
+                      operationDeadline(absoluteDeadlineMillis),
+                      committedCapacity == null ? null : committedCapacity.selector());
+              requireDeadline(absoluteDeadlineMillis);
               requireConfirmation(source, confirmation, credential, originalDecision);
 
               CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
@@ -244,10 +345,19 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   currentness(afterConfirmation, privateRegionInstallation);
               requireSameCurrentness(beforeConfirmation, afterConfirmationCurrentness);
               source = afterConfirmation;
-              if (recoveredConfirmation != null
-                  && !sameConfirmation(recoveredConfirmation, confirmation)) {
-                throw unavailable();
+              if (recoveredConfirmation != null) {
+                if (!sameConfirmation(recoveredConfirmation, confirmation)) throw unavailable();
+                var finalExecution =
+                    new OriginalNewCapacityExecution(
+                        capacityRequest,
+                        confirmation.committedCapacityResult(),
+                        execution.transitionId(),
+                        execution.candidateDigest(),
+                        execution.selectedOwnerId(),
+                        execution.selectedOwnerFence());
+                if (!execution.digest().equals(finalExecution.digest())) throw unavailable();
               }
+              requireDeadline(absoluteDeadlineMillis);
               return new FinalAdmissionResult(
                   source.candidate().bindingDecisionId(),
                   finalReadback.admissionAtMillis(),
@@ -267,11 +377,49 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     }
   }
 
-  private Currentness currentness(
+  private Refusal reconcileAbortedDenial(
+      CanonicalGameplayAdmissionDecision decision,
+      TenantCapacityAdmission.Request request,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      long deadline) {
+    if (!request.evidence().permitsCreation()) return null;
+    // Abort waits for an undispatched charge to settle, so only a retained denial can replay.
+    var charge =
+        capacityExecution.reconcileAbortedDenial(decision, request, installation, deadline);
+    return charge == null ? null : charge.accountDenial();
+  }
+
+  private static void requireDenialScope(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
-      CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation) {
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selectedOwner) {
+    var candidate = source.candidate();
+    if (!candidate.bindingDecisionId().equals(installation.transitionId)
+        || !candidate.matchesProvisionalSources(installation.evidence)
+        || !selectedOwner.instanceId().equals(installation.status.ownerInstanceId())
+        || selectedOwner.fence() != installation.status.executorFence().longValueExact()) {
+      throw unavailable();
+    }
+  }
+
+  private void settleAuthenticatedDenial(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      TenantCapacityAdmission.Request request,
+      CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selectedOwner,
+      Refusal denial,
+      long deadline) {
+    try {
+      capacityExecution.settleDeniedCharge(source, request, selectedOwner, denial, deadline);
+    } catch (RuntimeException settlementFailure) {
+      // Keep the authenticated Account outcome. The exact request can retry local settlement.
+      LOG.warn("Original NEW Account denial received; local evidence settlement unconfirmed");
+    }
+  }
+
+  private CanonicalGameplayAccountInitialOpenProof.CurrentOpen readAccountOpen(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source) {
     requireNoAmbientSql();
-    CanonicalGameplayOriginalNewCandidate candidate = source.candidate();
+    var candidate = source.candidate();
     CanonicalGameplayBindingIdentity identity = candidate.bindingIdentity();
     CanonicalGameplayAccountInitialOpenProof proof =
         accountBarrier.verifyCurrentOpenForTarget(
@@ -283,7 +431,21 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         || !"OPEN".equals(accountOpen.exactFields().get("state"))) {
       throw unavailable();
     }
+    return accountOpen;
+  }
+
+  private Currentness currentness(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation) {
+    return currentness(source, privateRegionInstallation, readAccountOpen(source));
+  }
+
+  private Currentness currentness(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation,
+      CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen) {
     requireCurrentOpenWindow(accountOpen);
+    var identity = source.candidate().bindingIdentity();
 
     CanonicalGameplayIssuerBindingLocalAcknowledgement issuerAcknowledgement =
         source.issuerAcknowledgement();
@@ -590,6 +752,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     }
   }
 
+  private Deadline operationDeadline(long absoluteDeadlineMillis) {
+    Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+    long remainingMillis = Math.subtractExact(absoluteDeadlineMillis, clock.millis());
+    if (remainingMillis <= 0L) throw unavailable();
+    return sampledAt.offset(remainingMillis, TimeUnit.MILLISECONDS);
+  }
+
   private void requireDeadline(long absoluteDeadlineMillis) {
     if (absoluteDeadlineMillis <= 0 || clock.millis() >= absoluteDeadlineMillis) {
       throw unavailable();
@@ -613,7 +782,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
 
   private static IllegalStateException unavailable(Throwable cause) {
     return new IllegalStateException(
-        "Original NEW final admission could not be safely confirmed; retry the exact original operation",
+        "Original NEW final admission could not be safely confirmed; retry the exact original"
+            + " operation",
         cause);
   }
 

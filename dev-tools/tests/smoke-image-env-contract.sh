@@ -3,6 +3,8 @@ set -euo pipefail
 
 # Mock contracts never admit work to the live user resource slot.
 export CI=true
+# An inherited source root would make the verifier rewrite another checkout's docker/.env.
+unset FIREMUD_SMOKE_SOURCE_ROOT FIREMUD_SMOKE_RUNTIME_DIGESTS
 
 DIAGNOSTICS_ONLY=false
 case "$#:${1:-}" in
@@ -13,6 +15,11 @@ case "$#:${1:-}" in
     exit 2
     ;;
 esac
+
+if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+  echo "The smoke image environment contract requires Python 3 with PyYAML to load the workflow steps." >&2
+  exit 1
+fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT_ENV_FILE="$ROOT_DIR/.env"
@@ -48,7 +55,7 @@ docker() {
         esac
         return 0
       fi
-      command docker "$@"
+      return 0
       ;;
     "port mock-gateway"|"port mock-tcp-proxy-service")
       if [[ "${SMOKE_TEST_DIAGNOSTICS_MODE:-}" == true ]]; then
@@ -74,26 +81,108 @@ docker() {
         printf '0.0.0.0:%s\n' "$host_port"
         return 0
       fi
-      command docker "$@"
+      return 0
       ;;
     compose\ *)
+      shift
+      local -a compose_options=()
+      while [[ "${1:-}" == -f || "${1:-}" == --project-directory ]]; do
+        [[ $# -ge 3 ]] || return 97
+        compose_options+=("$1" "$2")
+        shift 2
+      done
+      local operation="${1:-}"
+      local protected_options_match=false
+      if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+        local compose_root="$FIREMUD_SMOKE_SOURCE_ROOT/docker"
+        local -a expected_options=(-f "$compose_root/docker-compose.yml" -f "$compose_root/docker-compose.override.yml"
+          -f "$compose_root/docker-compose.smoke-images.override.yml" -f "$compose_root/docker-compose.grpc-mtls.override.yml")
+        if (( ${#compose_options[@]} == ${#expected_options[@]} )); then
+          protected_options_match=true
+          local index
+          for index in "${!expected_options[@]}"; do
+            if [[ "${compose_options[$index]}" != "${expected_options[$index]}" ]]; then
+              protected_options_match=false
+              break
+            fi
+          done
+        fi
+      fi
       if [[ "${SMOKE_TEST_DIAGNOSTICS_MODE:-}" == true ]]; then
-        local arguments=" $* "
-        if [[ "$arguments" == *" up "* ]]; then
+        if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+          local config_marker="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.config"
+          local startup_marker="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.up"
+          if [[ "$operation" == config ]]; then
+            [[ "$protected_options_match" == true && $# -eq 3 && "$2" == --format && "$3" == json ]] || return 93
+            printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" >"$config_marker"
+            local drift="${SMOKE_TEST_PROTECTED_DRIFT:-}"
+            if [[ "$drift" == retry && -e "$startup_marker" ]] ||
+              [[ "$drift" == teardown && -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.down" ]]; then
+              drift=image
+            fi
+            jq -cn --argjson digests "$FIREMUD_SMOKE_RUNTIME_DIGESTS" --arg drift "$drift" '
+              {services: ($digests | to_entries | map({
+                key: (if .key == "spring-cloud-gateway" then "gateway" else .key end),
+                value: {image: env["SMOKE_IMAGE_REF_" + (.key | ascii_upcase | gsub("-"; "_"))]}
+              }) | from_entries)}
+              | if $drift == "image" then .services.gateway.image = "example.invalid/gateway:older"
+                elif $drift == "build" then .services.gateway.build = {context:"."}
+                else . end
+            ' | tee "$config_marker.json"
+            return
+          fi
+          if [[ "$operation" == up ]]; then
+            [[ ${#compose_options[@]} -eq 4 && "${compose_options[0]}" == --project-directory &&
+              "${compose_options[1]}" == "$compose_root" && "${compose_options[2]}" == -f &&
+              $# -eq 3 && "$2" == -d && "$3" == --remove-orphans &&
+              -f "$config_marker" && "$(<"$config_marker")" == "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" ]] || return 94
+            cmp -s "$config_marker.json" "${compose_options[3]}" || return 94
+            cp -- "${compose_options[3]}" "$startup_marker.config.json"
+            printf '%s\n' up >>"$startup_marker"
+          fi
+        fi
+        local startup_mounts="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.mounts"
+        if [[ "$operation" == up ]]; then
+          printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" \
+            "$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH" >"$startup_mounts"
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
-        elif [[ "$arguments" == *" down "* ]]; then
+          if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${SMOKE_TEST_PROTECTED_DRIFT:-}" == retry ]]; then
+            [[ -f "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT%.grpc-mtls}.marker" ]] || return 94
+            return 95
+          fi
+        elif [[ "$operation" == down ]]; then
+          if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" ]]; then
+            [[ -n "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" &&
+              -n "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" &&
+              "$(printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" \
+                "$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH")" == "$(<"$startup_mounts")" ]] || return 96
+          fi
+          if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+            [[ $# -eq 3 && "$2" == -v && "$3" == --remove-orphans ]] || return 96
+            if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.up" ]]; then
+              [[ ${#compose_options[@]} -eq 4 && "${compose_options[0]}" == --project-directory &&
+                "${compose_options[1]}" == "$FIREMUD_SMOKE_SOURCE_ROOT/docker" &&
+                "${compose_options[2]}" == -f ]] || return 96
+              cmp -s "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.up.config.json" "${compose_options[3]}" || return 96
+            elif [[ "$protected_options_match" != true ]]; then
+              return 96
+            fi
+          fi
+          if [[ "${SMOKE_TEST_CHECK_STOP_CONFIG:-false}" == true ]]; then
+            command docker compose "${compose_options[@]}" config --quiet || return $?
+          fi
+          touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.down"
           if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" && "${SMOKE_TEST_CLEANUP_FAIL:-false}" == true ]]; then
             return 92
           fi
           rm -f "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
         fi
-        if [[ "$arguments" == *" logs "* ]]; then
-          if [[ "$arguments" != *" logs --no-color --timestamps --tail 200 "* ]]; then
+        if [[ "$operation" == logs ]]; then
+          if [[ $# -ne 6 || "$2" != --no-color || "$3" != --timestamps || "$4" != --tail || "$5" != 200 ]]; then
             echo "Unexpected smoke diagnostic log command: $*" >&2
             return 90
           fi
-          local service="${arguments##* --tail 200 }"
-          service="${service% }"
+          local service="$6"
           case "$service" in
             game-design-service|game-session-service|world-management-service) ;;
             *)
@@ -115,7 +204,45 @@ docker() {
         echo "Compose ran before the claimed initial-admission receipt directory was prepared." >&2
         return 1
       fi
-      command docker "$@"
+      if [[ "${SMOKE_COMPOSE_CONFIG_ONLY:-false}" == true ]]; then
+        if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+          [[ "$protected_options_match" == true && "$operation" == config && $# -eq 3 && "$2" == --format && "$3" == json ]] || {
+            echo "Only the protected digest Compose JSON config render may reach real Docker." >&2
+            printf '%q ' compose "${compose_options[@]}" "$@" >>"$TEST_OWNERSHIP_DIR/disallowed-compose-operations"
+            return 96
+          }
+          local model_file="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.rendered.json"
+          local restarted_file="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.reloaded.json"
+          command docker compose "${compose_options[@]}" "$@" >"$model_file" || return $?
+          command docker compose --project-directory "$compose_root" -f "$model_file" \
+            config --format json >"$restarted_file" || return $?
+          jq -es --arg gateway "$SMOKE_IMAGE_REF_SPRING_CLOUD_GATEWAY" \
+            --arg root "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" '
+              .[0].services.gateway as $rendered | .[1].services.gateway as $reloaded |
+              $reloaded.image == $gateway and ($reloaded.volumes == $rendered.volumes) and
+              any($reloaded.volumes[]; .type == "bind" and (.source | startswith($root + "/")))
+            ' "$model_file" "$restarted_file" >/dev/null || return $?
+          # Record only a render that also reloaded with the expected Gateway.
+          touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.docker-config-json"
+          cat "$model_file"
+          return 0
+        fi
+        if [[ "$operation" == config && ( $# -eq 1 || ( $# -eq 3 && "$2" == --format && "$3" == json ) ) ]]; then
+          if [[ "${SMOKE_TEST_ASSERT_TAG_ONLY:-false}" == true ]]; then
+            local model
+            model="$(command docker compose "${compose_options[@]}" config --format json)" || return $?
+            jq -e --arg image "ghcr.io/benhook1013/account-service:$SMOKE_IMAGE_TAG" \
+              '.services["account-service"].image == $image' <<<"$model" >/dev/null || return $?
+            if [[ $# -eq 3 ]]; then printf '%s\n' "$model"; fi
+            return 0
+          fi
+          command docker compose "${compose_options[@]}" "$@"
+          return $?
+        fi
+      fi
+      echo "Unexpected real Docker compose operation in smoke image contract: $*" >&2
+      printf '%q ' compose "${compose_options[@]}" "$@" >>"$TEST_OWNERSHIP_DIR/disallowed-compose-operations"
+      return 97
       ;;
     *)
       echo "Unexpected Docker command in smoke image env contract: $*" >&2
@@ -142,9 +269,17 @@ bash() {
   fi
   case "${1##*/}" in
     verify-smoke-images.sh)
+      if [[ -n "${SMOKE_TEST_ENTRYPOINT_LOG:-}" ]]; then
+        printf '%s\t%s\n' "$1" "${FIREMUD_SMOKE_SOURCE_ROOT:-}" >"$SMOKE_TEST_ENTRYPOINT_LOG"
+      fi
       command /bin/bash "$@"
       ;;
     ensure-dev-certs.sh)
+      if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && -n "${FIREMUD_SMOKE_SOURCE_ROOT:-}" &&
+        "$1" == "$FIREMUD_SMOKE_SOURCE_ROOT/dev-tools/certs/ensure-dev-certs.sh" ]]; then
+        echo "Protected smoke selected the source checkout's certificate helper." >&2
+        return 89
+      fi
       local certificate_root="${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:?}"
       mkdir -p "$certificate_root/workloads/game-session-service"
       mkdir -p "$certificate_root/workloads/world-management-service"
@@ -259,6 +394,37 @@ run_failure_diagnostic_regressions() {
   [[ -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-combined-failure.resources" ]]
   run_diagnostic_smoke_case deliberate-keep false 0 false 0 keep
   [[ -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-deliberate-keep.resources" ]]
+
+  local stop_step="$TEST_OWNERSHIP_DIR/stop-smoke-stack.sh"
+  python3 - "$ROOT_DIR/.github/workflows/smoke-full.yml" <<'PY_STOP' >"$stop_step"
+import sys
+from pathlib import Path
+
+import yaml
+
+workflow = yaml.safe_load(Path(sys.argv[1]).read_text())
+steps = (step for job in workflow["jobs"].values() for step in job["steps"])
+stop = next(step for step in steps if step.get("name") == "🧹 Stop Smoke Stack")
+# Teardown must run after a failure too.
+assert stop.get("if") in ("always()", "${{ always() }}"), stop.get("if")
+print(stop["run"])
+PY_STOP
+  local retained_run_id="$TEST_RUN_ID-deliberate-keep"
+  local check_stop_config=true
+  if [[ "$DIAGNOSTICS_ONLY" == true ]]; then check_stop_config=false; fi
+  (
+    cd "$ROOT_DIR"
+    unset FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH
+    GITHUB_ACTIONS=true GITHUB_RUN_ID="$retained_run_id" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$retained_run_id-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      SMOKE_IMAGE_TAG=contract-smoke-tag FIREMUD_SMOKE_RUNTIME_DIGESTS='' \
+      SMOKE_TEST_CHECK_STOP_CONFIG="$check_stop_config" SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$stop_step"
+  )
+  [[ -e "$TEST_OWNERSHIP_DIR/$retained_run_id.down" && ! -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
+  local retained_cert_root
+  IFS= read -r retained_cert_root <"$TEST_OWNERSHIP_DIR/$retained_run_id.mounts"
+  [[ ! -e "${retained_cert_root%.grpc-mtls}.marker" ]]
   run_diagnostic_smoke_case probe-failure false 37 false 37
   for service in game-design-service game-session-service world-management-service; do
     if ! grep -Fq "MOCK_LOG service=$service safeDiagnostic=true" "$OUT_FILE"; then
@@ -353,7 +519,8 @@ run_failure_diagnostic_regressions() {
   done
 
   run_diagnostic_smoke_case config-only true 37 false 0
-  if grep -Fq 'MOCK_LOG service=' "$OUT_FILE" || grep -Fq 'MOCK_WEBSOCKET_PROBE' "$OUT_FILE"; then
+  if [[ -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-config-only.mounts" ]] ||
+    grep -Fq 'MOCK_LOG service=' "$OUT_FILE" || grep -Fq 'MOCK_WEBSOCKET_PROBE' "$OUT_FILE"; then
     echo "config-only smoke unexpectedly started the stack or printed failure diagnostics" >&2
     cat "$OUT_FILE" >&2
     cat "$ERR_FILE" >&2
@@ -376,6 +543,168 @@ run_failure_diagnostic_regressions() {
     fi
   done
 }
+
+run_protected_digest_regressions() (
+  local source_root="$TEST_OWNERSHIP_DIR/source-checkout"
+  mkdir -p "$source_root/docker" "$source_root/dev-tools"
+  ln -s "$ROOT_DIR/.env.sample" "$source_root/.env.sample"
+  ln -s "$ROOT_DIR/dev-tools/certs" "$source_root/dev-tools/certs"
+  ln -s "$ROOT_DIR/services" "$source_root/services"
+  local compose_file
+  for compose_file in docker-compose.yml docker-compose.override.yml \
+    docker-compose.grpc-mtls.override.yml; do
+    ln -s "$ROOT_DIR/docker/$compose_file" "$source_root/docker/$compose_file"
+  done
+
+  cat >"$source_root/docker/docker-compose.smoke-images.override.yml" <<'TAG_ONLY_OVERRIDE'
+services:
+  account-service:
+    image: ghcr.io/example/account-service:legacy-smoke
+TAG_ONLY_OVERRIDE
+  ln -s "$ROOT_DIR" "$source_root/.trusted-runtime-workflow"
+
+  local digest_map
+  digest_map="$(jq -cn '
+    ["account-service", "automation-scripting-service", "entity-management-service",
+     "game-design-service", "game-logic-service", "game-session-service", "logging-admin-service",
+     "social-groups-service", "spring-cloud-gateway", "tcp-proxy-service", "world-management-service"]
+    | to_entries | map({key: .value, value: ("sha256:" + ("a" * (63 - .key)) + ("b" * (1 + .key)))})
+    | from_entries')"
+
+  local export_references="$TEST_OWNERSHIP_DIR/export-runtime-refs.sh"
+  local install_override="$TEST_OWNERSHIP_DIR/install-trusted-override.sh"
+  local workflow_smoke="$TEST_OWNERSHIP_DIR/workflow-smoke.sh"
+  local exported_refs="$TEST_OWNERSHIP_DIR/runtime-refs.env"
+  python3 - "$ROOT_DIR/.github/workflows/smoke-full.yml" "$install_override" "$workflow_smoke" <<'PY_EXPORT' >"$export_references"
+import sys
+from pathlib import Path
+
+import yaml
+
+workflow = yaml.safe_load(Path(sys.argv[1]).read_text())
+steps = {step.get("name"): step for job in workflow["jobs"].values() for step in job["steps"]}
+Path(sys.argv[2]).write_text(steps["Install the trusted digest-aware smoke override"]["run"])
+smoke_step = steps["🧪 Run Canonical Image Smoke Proof"]
+assert smoke_step["env"]["FIREMUD_SMOKE_RUNTIME_DIGESTS"] == "${{ inputs.runtime_digests }}"
+Path(sys.argv[3]).write_text(smoke_step["run"])
+print(steps["Export exact runtime image references"]["run"])
+PY_EXPORT
+  local workflow_sha
+  workflow_sha="$(git -C "$ROOT_DIR" rev-parse HEAD)"
+  (cd "$source_root" && GITHUB_WORKFLOW_SHA="$workflow_sha" bash -e "$install_override")
+  RUNTIME_DIGESTS="$digest_map" GITHUB_ENV="$exported_refs" bash -e "$export_references"
+  local image_ref
+  while IFS= read -r image_ref; do
+    export "${image_ref:?}"
+  done <"$exported_refs"
+
+  # The retained Account image and the staged gateway use distinct exact
+  # digests. Real Compose rendering and the verifier run without a local
+  # candidate tag, a registry resolver, or a container startup.
+  if ! (
+    GITHUB_ACTIONS=true GITHUB_RUN_ID="$TEST_RUN_ID-digest-config" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$TEST_RUN_ID-digest-config-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      SMOKE_IMAGE_TAG=contract-smoke-tag SMOKE_COMPOSE_CONFIG_ONLY=true \
+      FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
+      bash "$ROOT_DIR/dev-tools/verify-smoke-images.sh"
+  ) >"$OUT_FILE" 2>"$ERR_FILE"; then
+    cat "$OUT_FILE" "$ERR_FILE" >&2
+    return 1
+  fi
+  [[ -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-config.docker-config-json" ]]
+  [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-config.up" ]]
+  [[ ! -e "$TEST_OWNERSHIP_DIR/disallowed-compose-operations" ]]
+
+  # Tag-only smoke ignores a leftover source-root override and uses its own
+  # checkout, so it never stages or deletes .env files elsewhere.
+  if ! (
+    GITHUB_ACTIONS=true GITHUB_RUN_ID="$TEST_RUN_ID-tag-root" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$TEST_RUN_ID-tag-root-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      SMOKE_IMAGE_TAG=contract-smoke-tag SMOKE_COMPOSE_CONFIG_ONLY=true \
+      FIREMUD_SMOKE_SOURCE_ROOT="$TEST_OWNERSHIP_DIR/not-a-checkout" \
+      bash "$ROOT_DIR/dev-tools/verify-smoke-images.sh"
+  ) >"$OUT_FILE" 2>"$ERR_FILE"; then
+    cat "$OUT_FILE" "$ERR_FILE" >&2
+    return 1
+  fi
+  [[ ! -e "$TEST_OWNERSHIP_DIR/not-a-checkout" ]]
+
+  local invalid_digest_map
+  invalid_digest_map="$(jq -c '.postgres = ."world-management-service" | del(."world-management-service")' <<<"$digest_map")"
+  FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$invalid_digest_map" \
+    run_diagnostic_smoke_case digest-wrong-service false 0 false 1
+  grep -Fxq 'Protected smoke requires exactly the canonical runtime image services' "$ERR_FILE"
+  [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-wrong-service.up" ]]
+
+  local drift
+  local retained_run_id="$TEST_RUN_ID-digest-pinned"
+  local entrypoint_log="$TEST_OWNERSHIP_DIR/protected-entrypoint.log"
+  cat >"$source_root/dev-tools/verify-smoke-images.sh" <<'CANDIDATE_VERIFIER'
+echo "protected smoke unexpectedly selected the source's verifier" >&2
+exit 89
+CANDIDATE_VERIFIER
+  (
+    cd "$source_root"
+    unset FIREMUD_SMOKE_SOURCE_ROOT
+    GITHUB_WORKSPACE="$source_root" \
+      GITHUB_ACTIONS=true GITHUB_RUN_ID="$retained_run_id" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$retained_run_id-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      SMOKE_IMAGE_TAG=contract-smoke-tag FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
+      SMOKE_TEST_DIAGNOSTICS_MODE=true SMOKE_TEST_ENTRYPOINT_LOG="$entrypoint_log" \
+      bash "$workflow_smoke"
+  ) >"$OUT_FILE" 2>"$ERR_FILE" || {
+    cat "$OUT_FILE" "$ERR_FILE" >&2
+    return 1
+  }
+  grep -Fxq "$(printf '%s\t%s' '.trusted-runtime-workflow/dev-tools/verify-smoke-images.sh' "$source_root")" "$entrypoint_log"
+  [[ -s "$TEST_OWNERSHIP_DIR/$retained_run_id.up" && -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
+  # The verifier stages .env files for Compose and removes them on exit; this
+  # checks only that none is left behind.
+  [[ ! -e "$source_root/.env" && ! -e "$source_root/docker/.env" ]]
+  (
+    cd "$source_root"
+    unset FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH
+    GITHUB_WORKFLOW_SHA="$workflow_sha" \
+      GITHUB_ACTIONS=true GITHUB_RUN_ID="$retained_run_id" GITHUB_RUN_ATTEMPT=1 \
+      GITHUB_JOB=smoke-image-env-contract COMPOSE_PROJECT_NAME="smoke-full-$retained_run_id-1" \
+      FIREMUD_SMOKE_TEST_MODE=1 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
+      SMOKE_IMAGE_TAG=contract-smoke-tag FIREMUD_SMOKE_SOURCE_ROOT="$source_root" \
+      FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" SMOKE_TEST_WORKFLOW_STOP=true \
+      SMOKE_TEST_CHECK_STOP_CONFIG=true \
+      SMOKE_TEST_DIAGNOSTICS_MODE=true bash "$TEST_OWNERSHIP_DIR/stop-smoke-stack.sh"
+  )
+  [[ -e "$TEST_OWNERSHIP_DIR/$retained_run_id.down" && ! -e "$TEST_OWNERSHIP_DIR/$retained_run_id.resources" ]]
+  local retained_cert_root
+  IFS= read -r retained_cert_root <"$TEST_OWNERSHIP_DIR/$retained_run_id.mounts"
+  [[ ! -e "${retained_cert_root%.grpc-mtls}.marker" ]]
+  [[ ! -e "${retained_cert_root%.grpc-mtls}.compose.json" ]]
+  for drift in image build teardown retry; do
+    FIREMUD_SMOKE_SOURCE_ROOT="$source_root" FIREMUD_SMOKE_RUNTIME_DIGESTS="$digest_map" \
+      SMOKE_TEST_PROTECTED_DRIFT="$drift" SMOKE_COMPOSE_UP_ATTEMPTS=2 SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS=0 \
+      run_diagnostic_smoke_case "digest-$drift" false 0 false 1
+    grep -Fq 'Effective smoke Compose does not select the fixed digest without a build for spring-cloud-gateway' "$ERR_FILE"
+    if [[ "$drift" == retry ]]; then
+      [[ "$(<"$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.up")" == up ]]
+      [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.resources" ]]
+      local project_key marker
+      project_key="$(printf '%s' "smoke-full-$TEST_RUN_ID-digest-$drift-1" | sha256sum)"
+      marker="$TEST_OWNERSHIP_DIR/${project_key%% *}.marker"
+      [[ ! -e "$marker" && ! -L "$marker" ]]
+    else
+      [[ ! -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.up" ]]
+      if [[ "$drift" == teardown ]]; then
+        [[ -e "$TEST_OWNERSHIP_DIR/$TEST_RUN_ID-digest-$drift.down" ]]
+        if grep -Fq 'Capturing bounded run-owned smoke logs' "$ERR_FILE"; then
+          echo 'Smoke logs captured before Compose startup was attempted' >&2
+          exit 1
+        fi
+      fi
+    fi
+  done
+)
 
 cleanup() {
   rm -f "$ERR_FILE" "$OUT_FILE"
@@ -404,8 +733,10 @@ fi
 
 cat >"$ROOT_ENV_FILE" <<'EOF'
 FIREMUD_AUTH_JWT_SECRET=contract-override-jwt-secret
+SMOKE_IMAGE_REF_ACCOUNT_SERVICE=example.invalid/account-service:older
 EOF
 
+unset FIREMUD_SMOKE_RUNTIME_DIGESTS
 if [[ "$DIAGNOSTICS_ONLY" == true ]]; then
   run_failure_diagnostic_regressions
   echo "smoke image failure diagnostics contract checks passed"
@@ -421,6 +752,7 @@ FIREMUD_SMOKE_TEST_MODE=1 \
 FIREMUD_SMOKE_OWNERSHIP_DIR="$TEST_OWNERSHIP_DIR" \
 SMOKE_IMAGE_TAG=contract-smoke-tag \
 SMOKE_COMPOSE_CONFIG_ONLY=true \
+SMOKE_TEST_ASSERT_TAG_ONLY=true \
 bash "$ROOT_DIR/dev-tools/verify-smoke-images.sh" >"$OUT_FILE" 2>"$ERR_FILE"
 
 if grep -q 'variable is not set' "$ERR_FILE"; then
@@ -507,5 +839,6 @@ if [[ "$(grep -Fc 'pull_policy: ${SMOKE_IMAGE_PULL_POLICY:-always}' "$ROOT_DIR/d
 fi
 
 run_failure_diagnostic_regressions
+run_protected_digest_regressions
 
 echo "smoke image env contract checks passed"

@@ -6,16 +6,25 @@ import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountServiceGrpc.AccountServiceBlockingStub;
+import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionRequest;
 import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionResponse;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Result;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -51,6 +60,9 @@ public final class AccountTenantCapacityClient
     this.clock = Objects.requireNonNull(clock);
   }
 
+  private static final long MAX_CLOCK_BRACKET_MILLIS = 50;
+  private static final int MAX_CLOCK_BRACKETS = 3;
+
   public void init() throws IOException {
     requireNoAmbientSql("Capacity client initialization requires no SQL transaction");
     initOnce("Capacity client is closed", "Account capacity unavailable");
@@ -60,43 +72,83 @@ public final class AccountTenantCapacityClient
    * The caller must obtain its typed context from current owned player state, not text/metadata.
    * Retries retain this exact request. The Account call consumes the remaining absolute admission
    * budget, capped at five seconds and the incoming deadline. A timeout or an inexact response
-   * leaves the commitment indeterminate. Retry with the original identity.
+   * leaves the commitment indeterminate. Collect read-only evidence for the original attempt first;
+   * only replay this mutation with the exact original request when reconciliation permits it.
    */
   public Result commit(Request request, long absoluteDeadlineMillis) {
-    long maximumMillis =
-        TimeUnit.SECONDS.toMillis(TenantCapacityAdmissionGrpcCodec.CALL_DEADLINE_SECONDS);
-    Deadline maximum = Deadline.after(maximumMillis, TimeUnit.MILLISECONDS);
-    requireNoAmbientSql("Capacity commitment requires no ambient SQL");
-    long startedMillis = clock.millis();
-    request.requireStructurallyValid();
-    if (request.context().owner() != TenantCapacityAdmission.Owner.GAME_SESSION
-        || !namespace.equals(request.targetNamespace()))
-      throw new IllegalArgumentException("Exact Game Session context required");
-    long remainingMillis = Math.subtractExact(absoluteDeadlineMillis, startedMillis);
-    Deadline absoluteDeadline =
-        maximum.offset(
-            Math.max(0L, Math.min(maximumMillis, remainingMillis)) - maximumMillis,
-            TimeUnit.MILLISECONDS);
-    Deadline incoming = Context.current().getDeadline();
-    Deadline deadline = incoming == null ? absoluteDeadline : absoluteDeadline.minimum(incoming);
-    var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
-    CommitTenantCapacityAdmissionResponse response;
+    var response =
+        invoke(
+            request,
+            absoluteDeadlineMillis,
+            AccountServiceBlockingStub::commitTenantCapacityAdmission);
+    return readCommitResult(request, response);
+  }
+
+  public enum SendDisposition {
+    AUTHORIZE_NEW,
+    READ_RETAINED,
+    EXPIRED_UNSENT
+  }
+
+  /** Selects exactly one creating send only after its durable local claim has committed. */
+  public Result commitWithSendBoundary(
+      Request request, long absoluteDeadlineMillis, Supplier<SendDisposition> authorize) {
+    return invoke(
+        request,
+        absoluteDeadlineMillis,
+        (stub, wire) -> {
+          // Never commit a send claim the call could no longer use; only the claim's own commit
+          // latency can separate it from the Account call.
+          if (stub.getCallOptions().getDeadline().isExpired()) {
+            throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+          }
+          SendDisposition disposition = authorize.get();
+          if (stub.getCallOptions().getDeadline().isExpired()) {
+            throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+          }
+          return switch (disposition) {
+            case AUTHORIZE_NEW ->
+                readCommitResult(request, stub.commitTenantCapacityAdmission(wire));
+            case READ_RETAINED -> readRetainedReservationOrDenial(stub, wire, request);
+            case EXPIRED_UNSENT -> throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+          };
+        });
+  }
+
+  /** Reads eligible retained custody with the original bounded Account call. */
+  public Result readRetainedReservationOrDenial(Request request, long absoluteDeadlineMillis) {
+    return invoke(
+        request,
+        absoluteDeadlineMillis,
+        (stub, wire) -> readRetainedReservationOrDenial(stub, wire, request));
+  }
+
+  private static Result readRetainedReservationOrDenial(
+      AccountServiceBlockingStub stub, CommitTenantCapacityAdmissionRequest wire, Request request) {
+    final CommitTenantCapacityAdmissionResponse reservation;
     try {
-      response =
-          withPublishedInitializedStub(
-              "Account capacity unavailable",
-              stub -> {
-                if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
-                return stub.withDeadline(deadline)
-                    .withMaxOutboundMessageSize(
-                        TenantCapacityAdmissionGrpcCodec.MAX_REQUEST_WIRE_BYTES)
-                    .withMaxInboundMessageSize(
-                        TenantCapacityAdmissionGrpcCodec.MAX_RESPONSE_WIRE_BYTES)
-                    .commitTenantCapacityAdmission(wire);
-              });
-    } catch (StatusRuntimeException failure) {
-      throw TenantCapacityAdmissionGrpcCodec.validateFailure(failure);
+      reservation = stub.readTenantCapacityAdmissionReservation(wire);
+    } catch (StatusRuntimeException unavailable) {
+      if (unavailable.getStatus().getCode() != Status.Code.UNAVAILABLE
+          || stub.getCallOptions().getDeadline().isExpired()) {
+        throw unavailable;
+      }
+      // Reservation eligibility was not proven. Only an exact typed denial can settle
+      // the charge here, and it must use the same peer and deadline.
+      readRetainedOutcome(request, stub.readTenantCapacityAdmissionOutcome(wire));
+      throw unavailable;
     }
+    try {
+      return TenantCapacityAdmissionGrpcCodec.requireResponse(request, reservation);
+    } catch (IllegalArgumentException inexactResponse) {
+      throw Status.UNKNOWN
+          .withDescription("Account retained reservation was not proven")
+          .asRuntimeException();
+    }
+  }
+
+  private static Result readCommitResult(
+      Request request, CommitTenantCapacityAdmissionResponse response) {
     try {
       var refusal = TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response);
       if (refusal.isPresent()) throw new CapacityRefusedException(refusal.orElseThrow());
@@ -107,6 +159,138 @@ public final class AccountTenantCapacityClient
           .withDescription("Account capacity commitment response was inexact")
           .asRuntimeException();
     }
+  }
+
+  /**
+   * Reads the exact original outcome without granting a second commit. Recovery usually follows an
+   * expired or cancelled admission call, so the read runs in a forked Context bounded only by its
+   * own absolute deadline and the five-second cap.
+   */
+  public Result readRetainedAdmissionOutcome(Request request, long absoluteDeadlineMillis) {
+    Context recovery = Context.current().fork();
+    Context previous = recovery.attach();
+    final CommitTenantCapacityAdmissionResponse response;
+    try {
+      response =
+          invoke(
+              request,
+              absoluteDeadlineMillis,
+              AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome);
+    } finally {
+      recovery.detach(previous);
+    }
+    return readRetainedOutcome(request, response);
+  }
+
+  private static Result readRetainedOutcome(
+      Request request, CommitTenantCapacityAdmissionResponse response) {
+    try {
+      var refusal = TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response);
+      if (refusal.isPresent()) {
+        var denial = refusal.orElseThrow();
+        if (denial.durableDenialId() == null) throw new IllegalArgumentException();
+        throw CapacityRefusedException.retainedAdmissionDenial(denial);
+      }
+      return TenantCapacityAdmissionGrpcCodec.requireResponse(request, response);
+    } catch (IllegalArgumentException inexactResponse) {
+      throw Status.UNKNOWN
+          .withDescription("Account retained admission outcome was not proven")
+          .asRuntimeException();
+    }
+  }
+
+  /** Grants settlement evidence only for a durable denial. */
+  public Refusal readRetainedAdmissionDenial(Request request, long absoluteDeadlineMillis) {
+    try {
+      readRetainedAdmissionOutcome(request, absoluteDeadlineMillis);
+    } catch (CapacityRefusedException denial) {
+      return new Refusal(denial.code(), denial.durableDenialId());
+    }
+    throw Status.UNKNOWN
+        .withDescription("Account retained admission denial was not proven")
+        .asRuntimeException();
+  }
+
+  private <T> T invoke(
+      Request request,
+      long absoluteDeadlineMillis,
+      BiFunction<AccountServiceBlockingStub, CommitTenantCapacityAdmissionRequest, T> call) {
+    long maximumMillis =
+        TimeUnit.SECONDS.toMillis(TenantCapacityAdmissionGrpcCodec.CALL_DEADLINE_SECONDS);
+    Deadline maximum = Deadline.after(maximumMillis, TimeUnit.MILLISECONDS);
+    requireNoAmbientSql("Capacity request requires no ambient SQL");
+    // Bracket the wall-clock read with monotonic samples and anchor on the earlier edge, so the
+    // conversion can only shorten the caller budget. A bracket widened by a pause would waste
+    // that pause, so it is sampled again while the invocation cap still allows.
+    Deadline sampledAt;
+    Instant sampledInstant;
+    int brackets = 0;
+    do {
+      sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+      sampledInstant = clock.instant();
+    } while (bracketWastesBudget(sampledAt, sampledInstant, absoluteDeadlineMillis)
+        && ++brackets < MAX_CLOCK_BRACKETS
+        && !maximum.isExpired());
+    var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
+    if (request.context().owner() != TenantCapacityAdmission.Owner.GAME_SESSION
+        || !namespace.equals(request.targetNamespace()))
+      throw new IllegalArgumentException("Exact Game Session context required");
+    Deadline deadline =
+        selectDeadline(
+            maximum,
+            sampledAt,
+            Context.current().getDeadline(),
+            absoluteDeadlineMillis,
+            sampledInstant);
+    try {
+      return withPublishedInitializedStub(
+          "Account capacity unavailable",
+          stub -> {
+            if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+            var bounded =
+                stub.withDeadline(deadline)
+                    .withMaxOutboundMessageSize(
+                        TenantCapacityAdmissionGrpcCodec.MAX_REQUEST_WIRE_BYTES)
+                    .withMaxInboundMessageSize(
+                        TenantCapacityAdmissionGrpcCodec.MAX_RESPONSE_WIRE_BYTES);
+            return call.apply(bounded, wire);
+          });
+    } catch (StatusRuntimeException failure) {
+      throw TenantCapacityAdmissionGrpcCodec.validateFailure(failure);
+    }
+  }
+
+  /**
+   * A bracket is retried when it is wide, or when the pause inside it already used up a budget that
+   * the wall sample still shows as positive.
+   */
+  private static boolean bracketWastesBudget(
+      Deadline sampledAt, Instant sampledInstant, long absoluteDeadlineMillis) {
+    long bracketMillis = -sampledAt.timeRemaining(TimeUnit.MILLISECONDS);
+    long wallRemainingMillis = absoluteDeadlineMillis - sampledInstant.toEpochMilli();
+    return bracketMillis > MAX_CLOCK_BRACKET_MILLIS
+        || (wallRemainingMillis > 0 && bracketMillis >= wallRemainingMillis);
+  }
+
+  /** Converts paired clock samples without resetting the invocation or incoming cap. */
+  static Deadline selectDeadline(
+      Deadline maximum,
+      Deadline sampledAt,
+      Deadline incoming,
+      long absoluteDeadlineMillis,
+      Instant sampledInstant) {
+    Duration maximumBudget =
+        Duration.ofSeconds(TenantCapacityAdmissionGrpcCodec.CALL_DEADLINE_SECONDS);
+    Duration remaining =
+        Duration.between(sampledInstant, Instant.ofEpochMilli(absoluteDeadlineMillis));
+    // Cap before converting to nanos: extreme epoch-millisecond deadlines may exceed long nanos.
+    long remainingNanos =
+        remaining.isNegative()
+            ? 0
+            : (remaining.compareTo(maximumBudget) > 0 ? maximumBudget : remaining).toNanos();
+    Deadline absoluteDeadline = sampledAt.offset(remainingNanos, TimeUnit.NANOSECONDS);
+    Deadline selected = maximum.minimum(absoluteDeadline);
+    return incoming == null ? selected : selected.minimum(incoming);
   }
 
   /** Exact Account domain refusal without a capacity commitment. */
@@ -120,12 +304,12 @@ public final class AccountTenantCapacityClient
       this.durableDenialId = refusal.durableDenialId();
     }
 
-    /** Replays a durable quota denial after the local owner verifies its exact retained binding. */
-    public static CapacityRefusedException retainedQuotaDenial(UUID denialId) {
-      return new CapacityRefusedException(
-          new TenantCapacityAdmissionGrpcCodec.Refusal(
-              TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED,
-              TenantCapacityAdmission.uuid(denialId)));
+    /** Replays a denial after the local owner verifies its exact retained binding. */
+    public static CapacityRefusedException retainedAdmissionDenial(Refusal denial) {
+      if (denial == null || denial.durableDenialId() == null) {
+        throw new IllegalArgumentException("A retained capacity denial requires its decision ID");
+      }
+      return new CapacityRefusedException(denial);
     }
 
     public TenantCapacityAdmissionGrpcCodec.Failure code() {
@@ -140,12 +324,63 @@ public final class AccountTenantCapacityClient
 
   @Override
   protected String configuredTarget(ServiceEndpointsProperties endpoints) {
-    return endpoints.getAccountService();
+    String target = endpoints.getAccountService();
+    if (target == null || target.isBlank()) {
+      return null;
+    }
+    // Supported targets are a plain host:port or dns:///host:port. Any other resolver scheme
+    // fails the address checks below and is refused.
+    boolean dnsTarget = target.regionMatches(true, 0, "dns:/", 0, 5);
+    // The gRPC DNS provider accepts only the lowercase scheme. A single-slash path has no
+    // authority, so write it in the canonical empty-authority form.
+    if (dnsTarget) target = "dns:" + (target.startsWith("//", 4) ? "" : "//") + target.substring(4);
+    try {
+      String endpoint = target;
+      if (dnsTarget) {
+        URI resolver = URI.create(target);
+        String path = resolver.getPath();
+        // The pinned gRPC DNS provider ignores a resolver authority, so refuse one.
+        if (resolver.getRawAuthority() != null
+            || path == null
+            || path.length() <= 1
+            || path.indexOf('/', 1) >= 0
+            || resolver.getRawQuery() != null
+            || resolver.getRawFragment() != null) {
+          return null;
+        }
+        endpoint = path.substring(1);
+      }
+      URI address = URI.create("grpc://" + endpoint);
+      int port = address.getPort();
+      if (address.getHost() != null
+          && address.getRawUserInfo() == null
+          && address.getRawPath().isEmpty()
+          && address.getRawQuery() == null
+          && address.getRawFragment() == null
+          && port > 0
+          && port <= 65535) {
+        // Give every bare address an explicit DNS target: the shared builder splits bare targets
+        // on colons (IPv6), and a host named like a scheme (dns:7443) would read as one.
+        if (!dnsTarget) {
+          return new URI("dns", "", "/" + endpoint, null).toASCIIString();
+        }
+        return target;
+      }
+    } catch (IllegalArgumentException | URISyntaxException ignored) {
+      // Treat a malformed address as an absent explicit target.
+    }
+    return null;
   }
 
   @Override
   protected String defaultTarget() {
-    return "account-service:6565";
+    throw new IllegalStateException("Explicit private Account capacity target is required");
+  }
+
+  @Override
+  protected boolean channelRetriesEnabled() {
+    // Even a trailers-only failure is indeterminate until the exact original is reconciled.
+    return false;
   }
 
   @Override

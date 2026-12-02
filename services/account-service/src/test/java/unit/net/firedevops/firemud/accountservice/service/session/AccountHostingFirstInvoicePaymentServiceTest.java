@@ -71,16 +71,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(candidate.validUntil()).thenReturn(Instant.EPOCH);
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
-    when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
         .thenReturn(false, true, true, true);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice))
-        .thenAnswer(
-            call -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-              return observed;
-            });
+        .thenAnswer(call -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          return observed;
+        });
     when(payments.retainSignedOutcome(event, observed))
         .thenReturn(new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, null));
     var committed = new TransitionResult(lifecycleRequestId, Outcome.COMMITTED, 5, null);
@@ -96,12 +97,24 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID subscriptionId = invoice.subscriptionId();
     when(current.subscriptionId()).thenReturn(subscriptionId);
     when(receipt.current()).thenReturn(current);
-    when(receipt.receiptRequestId()).thenReturn(lifecycleRequestId);
+    when(receipt.receiptRequestId()).thenReturn(UUID.randomUUID());
     when(lifecycle.readCurrent(invoice.tenantId())).thenReturn(receipt);
 
-    assertThat(service.completeSigned("signed", "header").state()).isEqualTo("COMMITTED");
-    assertThat(service.completeSigned("signed", "header").state()).isEqualTo("COMMITTED");
+    assertThatThrownBy(() -> service.completeSigned("signed", "header"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Independent first-invoice authority readback refused");
+    assertThat(service.completeSigned("signed", "header"))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentService.Completion(
+                "COMMITTED", candidate.requestId()));
     verify(lifecycle, times(1)).readCurrent(invoice.tenantId());
+    verify(lifecycle, times(1))
+        .reconcile(
+            lifecycleRequestId,
+            invoice.creationRequestId(),
+            expectedVersion,
+            invoice.providerSubscriptionId(),
+            null);
     verify(provider, times(1)).observe(invoice);
     verify(provider, times(0)).confirm(any(), any());
     verify(payments, times(1)).retainSignedOutcome(event, observed);
@@ -116,7 +129,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
-    when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
     when(provider.observe(invoice)).thenReturn(observed);
     when(payments.retainSignedOutcome(event, observed))
         .thenReturn(new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, null));
@@ -157,11 +172,15 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
 
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, false));
+
     assertThat(service.completeSigned("signed", "header"))
         .isEqualTo(new AccountHostingFirstInvoicePaymentService.Completion("IGNORED", null));
 
     verify(inbox).retainOrReplay(event);
-    verify(payments).candidateForSignedEvent(event);
+    verify(payments).classifySignedEvent(event);
     verifyNoInteractions(provider, lifecycle, actors, reauthentication);
   }
 
@@ -171,6 +190,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     UUID operator = UUID.randomUUID();
     when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
     when(payments.retainUnconsentedSignedSuccess(event)).thenReturn(operator);
     assertThat(service.completeSigned("signed", "header"))
         .isEqualTo(
@@ -187,6 +209,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     UUID cancellationId = UUID.randomUUID();
     when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
     when(payments.unconsentedCanceledInvoice(event)).thenReturn(invoice);
     when(provider.observe(invoice)).thenReturn(observed);
     when(payments.retainSignedOutcome(event, observed))
@@ -212,7 +237,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
-    when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(true);
     assertThat(service.completeSigned("signed", "header").state()).isEqualTo("COMMITTED");
     verifyNoInteractions(provider, lifecycle, actors, reauthentication);
@@ -243,13 +270,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account);
     when(actors.withCurrentAccount(eq("bearer"), any()))
-        .thenAnswer(
-            call -> {
-              java.util.function.Function<
-                      AccountControlUiActorService.AccountAuthenticatedActor, Object>
-                  action = call.getArgument(1);
-              return action.apply(actor);
-            });
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
     var proof = mock(AccountRecentReauthenticationEvidence.class);
     when(proof.billingContext())
         .thenReturn(mock(AccountRecentReauthenticationEvidence.BillingContext.class));
@@ -269,15 +295,14 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var noHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(noHandoff.clientSecret()).thenReturn(null);
     when(provider.confirm(eq(dispatch), any()))
-        .thenAnswer(
-            call -> {
-              java.util.function.Supplier<
-                      net.firedevops.firemud.accountservice.repository
-                          .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
-                  claim = call.getArgument(1);
-              assertThat(claim.get()).isNull();
-              return noHandoff;
-            });
+        .thenAnswer(call -> {
+          java.util.function.Supplier<
+                  net.firedevops.firemud.accountservice.repository
+                      .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
+              claim = call.getArgument(1);
+          assertThat(claim.get()).isNull();
+          return noHandoff;
+        });
     service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
     verify(reauthentication)
         .validateAndConsumeLocked(
@@ -297,13 +322,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account);
     when(actors.withCurrentAccount(eq("bearer"), any()))
-        .thenAnswer(
-            call -> {
-              java.util.function.Function<
-                      AccountControlUiActorService.AccountAuthenticatedActor, Object>
-                  action = call.getArgument(1);
-              return action.apply(actor);
-            });
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
     var proof = mock(AccountRecentReauthenticationEvidence.class);
     when(proof.evidenceId()).thenReturn(evidenceId);
     when(proof.billingContext())

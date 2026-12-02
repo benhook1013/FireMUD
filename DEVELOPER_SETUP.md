@@ -6,7 +6,7 @@ This guide explains how to configure a local development environment for the Fir
 
 Install the following tools before building the services:
 
-- **Java 21+** – required for all Spring Boot microservices.
+- **Java 25** – the build toolchain and production runtime. Gradle uses any installed Java 25 JDK and otherwise downloads the pinned Temurin 25 build, so a local JDK only has to start the wrapper (Gradle 9 needs 17 or newer).
 - **Node.js at the repository-pinned version** – needed if you plan to build the React frontend. The repository's exact Node version is declared once in [`.node-version`](.node-version) and consumed by both Gradle and CI.
 - **Docker** and **Docker Compose** – run the full stack locally.
 - **Git** – version control for cloning and contributing.
@@ -22,9 +22,19 @@ The following tools are not strictly required to build or run the stack, but the
 - **Redis CLI (`redis-cli`)** and **RedisInsight** – useful for inspecting transient gameplay/session state in the local Redis instance and browsing keys like `session:*`, `tick:*`, and `timer:*`.
 - **Kubernetes CLI (`kubectl`)** and optionally **Helm** – install `kubectl` if you work on `k8s/`, Kustomize overlays, or overlay validation CI. Local validation uses `kubectl kustomize`, so this is effectively required for Kubernetes-related changes.
 
-## Game Design Cross-Service Checks
+## Python Dependencies for Gradle Checks
 
-Local `:game-design-service:crossServiceTest` and `:game-design-service:check` runs require `python3` and PyYAML because the owner-composition test launches the runtime installation inventory producer. From the repository root, activate a Python virtual environment and install the existing pinned YAML profile with `python3 -m pip install --require-hashes -r config/python/yaml-requirements.txt`. Keep that environment active when invoking the [canonical Gradle wrapper](design/developer-workflows/validation-and-runtime-proof.md#local-gradle-execution), so the test can find `python3` and its dependencies. CI installs the same YAML profile through the repository setup action.
+Local `checkFlywayVersions` uses Python 3 to compare migration files. Local `:game-design-service:crossServiceTest` and `:game-design-service:check` also require PyYAML for the runtime installation inventory producer.
+
+From the repository root, create the virtual environment if needed, activate it, and install the pinned YAML profile:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install --require-hashes -r config/python/yaml-requirements.txt
+```
+
+Keep that environment active when invoking the [canonical Gradle wrapper](design/developer-workflows/validation-and-runtime-proof.md#local-gradle-execution) so the checks can find `python3` and its dependencies. CI installs the same YAML dependencies through the repository setup action.
 
 ## Windows + WSL Tooling
 

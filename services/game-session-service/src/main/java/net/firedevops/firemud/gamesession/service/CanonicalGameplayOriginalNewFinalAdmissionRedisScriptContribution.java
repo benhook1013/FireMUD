@@ -16,6 +16,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribu
   public static final String SCRIPT_ID = "game-session.original-new-final-admission.v1";
   public static final String RESOURCE_PATH =
       "redis/lua/game-session-original-new-final-admission.lua";
+  private static final String RECEIPT_DESCRIPTOR_PATH =
+      "/redis/scripts/game-session-region-transfer-receipt.json";
+  private static final String RECEIPT_SCRIPT_ID = "game-session.region-transfer-receipt.v1";
   private static final String DESCRIPTOR_PATH =
       "/redis/scripts/game-session-original-new-final-admission.json";
   private static final JsonMapper JSON =
@@ -32,22 +35,31 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribu
 
   @Override
   public Collection<RedisScriptDescriptor> descriptors() {
-    try (InputStream input = getClass().getResourceAsStream(DESCRIPTOR_PATH)) {
-      if (input == null) throw unavailable();
-      byte[] bytes = input.readNBytes(16 * 1024 + 1);
-      if (bytes.length == 0 || bytes.length > 16 * 1024) throw unavailable();
-      RedisScriptDescriptor descriptor = JSON.readValue(bytes, RedisScriptDescriptor.class);
-      if (!ownerId().equals(descriptor.owner()) || !SCRIPT_ID.equals(descriptor.scriptId())) {
-        throw unavailable();
-      }
-      return List.of(descriptor);
-    } catch (IOException | RuntimeException failure) {
-      throw unavailable();
-    }
+    return List.of(
+        load(DESCRIPTOR_PATH, SCRIPT_ID), load(RECEIPT_DESCRIPTOR_PATH, RECEIPT_SCRIPT_ID));
   }
 
-  private static IllegalStateException unavailable() {
+  /** Fails closed, naming the descriptor and keeping any parse or I/O cause. */
+  private RedisScriptDescriptor load(String path, String scriptId) {
+    final byte[] bytes;
+    final RedisScriptDescriptor descriptor;
+    try (InputStream input = getClass().getResourceAsStream(path)) {
+      bytes = input == null ? new byte[0] : input.readNBytes(16 * 1024 + 1);
+      descriptor =
+          bytes.length == 0 || bytes.length > 16 * 1024
+              ? null
+              : JSON.readValue(bytes, RedisScriptDescriptor.class);
+    } catch (IOException | RuntimeException failure) {
+      throw unavailable(path, failure);
+    }
+    if (descriptor == null
+        || !ownerId().equals(descriptor.owner())
+        || !scriptId.equals(descriptor.scriptId())) throw unavailable(path, null);
+    return descriptor;
+  }
+
+  private static IllegalStateException unavailable(String path, Throwable cause) {
     return new IllegalStateException(
-        "Original NEW final admission Redis descriptor is unavailable");
+        "Original NEW final admission Redis descriptor is unavailable: " + path, cause);
   }
 }

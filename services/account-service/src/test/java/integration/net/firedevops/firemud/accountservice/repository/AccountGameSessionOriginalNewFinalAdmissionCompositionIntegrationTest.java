@@ -5,6 +5,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.protobuf.ByteString;
+import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ClientInterceptors;
+import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
+import io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener;
+import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -14,9 +25,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Base64;
@@ -26,11 +40,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
+import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionResponse;
 import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionGrpcReadClient;
@@ -50,10 +66,12 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
+import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
@@ -75,6 +93,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
@@ -100,18 +120,21 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
   private static final String FAULT_FUNCTION = "actual_final_test_fail_confirmation";
   private static final String FAULT_TRIGGER = "actual_final_test_confirmation_fault";
+  private static final String FAULT_SEQUENCE = "actual_final_test_confirmation_calls";
+  private static final AccountPostgresIntegrationFixture POSTGRES =
+      new AccountPostgresIntegrationFixture(true);
   private final AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest accountFixtures =
-      new AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest();
+      AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.withPostgres(POSTGRES);
   @TempDir Path temporaryDirectory;
 
   @BeforeAll
   static void startPostgres() {
-    AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.startPostgres();
+    POSTGRES.start();
   }
 
   @AfterAll
   static void stopPostgres() {
-    AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.stopPostgres();
+    POSTGRES.stop();
   }
 
   @AfterEach
@@ -134,11 +157,62 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         byte[] sessionBytes = session.gs.physicalSession();
         assertPhysicalSession(sessionBytes, first);
         String rows = session.durableImage();
+        String capacity = session.capacityImage();
+        String decisions = session.capacityDecisionImage();
+        var reservation =
+            session.dsl.fetchSingle("SELECT state FROM account_tenant_capacity_reservations");
+        assertThat(reservation.get("state", String.class)).isEqualTo("RESERVED");
+        var retained =
+            session.capacityClient.commitWithSendBoundary(
+                session.capacityRequest,
+                CLOCK.millis() + 5_000L,
+                () -> AccountTenantCapacityClient.SendDisposition.READ_RETAINED);
+        assertThat(retained.identity()).isEqualTo(session.capacityRequest.identity());
+        assertThat(retained.admissionAttemptId())
+            .isEqualTo(session.capacityRequest.admissionAttemptId());
+        assertThat(retained.mutationDigest()).isEqualTo(session.capacityRequest.mutationDigest());
+        assertThat(session.durableImage()).isEqualTo(rows);
+        assertThat(session.capacityImage()).isEqualTo(capacity);
+        assertThat(session.capacityDecisionImage()).isEqualTo(decisions);
+        var physical = new java.util.TreeMap<>(session.gs.capacityStateImage());
+        var physicalLeases = session.gs.capacityLeaseOwnerImage();
+        var physicalWithoutLeaseValues = withoutLeaseValues(physical);
+        var regionFences = regionFenceImage(session);
+        session.stopCapacityServer();
         session.restartAccount();
+        int confirmationsBefore = session.confirmations.size();
         var retry = session.complete();
         assertThat(retry).isEqualTo(first);
+        // Replay requalifies against the exact retained attempt and reservation at Account.
+        var replayed =
+            session.confirmations.subList(confirmationsBefore, session.confirmations.size());
+        assertThat(replayed).isNotEmpty();
+        var selector =
+            net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec
+                .parseConfirmOriginalNewGameplayAdmissionRequest(replayed.get(replayed.size() - 1))
+                .committedCapacityRequest();
+        assertThat(selector).isNotNull();
+        var retainedExecution =
+            session
+                .gs
+                .dsl()
+                .fetchSingle(
+                    "SELECT admission_attempt_id, reservation_id, reservation_fence"
+                        + " FROM game_session_original_new_capacity_execution");
+        assertThat(selector.attempt().admissionAttemptId())
+            .isEqualTo(retainedExecution.get("admission_attempt_id", UUID.class));
+        assertThat(selector.reservationId())
+            .isEqualTo(retainedExecution.get("reservation_id", UUID.class));
+        assertThat(selector.reservationFence())
+            .isEqualTo(retainedExecution.get("reservation_fence", Long.class));
         assertThat(MessageDigest.isEqual(session.gs.physicalSession(), sessionBytes)).isTrue();
         assertThat(session.durableImage()).isEqualTo(rows);
+        assertThat(session.capacityImage()).isEqualTo(capacity);
+        assertThat(session.capacityDecisionImage()).isEqualTo(decisions);
+        var replayedPhysical = new java.util.TreeMap<>(session.gs.capacityStateImage());
+        assertThat(withoutLeaseValues(replayedPhysical)).isEqualTo(physicalWithoutLeaseValues);
+        assertThat(session.gs.capacityLeaseOwnerImage()).isEqualTo(physicalLeases);
+        assertThat(regionFenceImage(session)).isEqualTo(regionFences);
         try (OriginalNewCredential replay = session.issue()) {
           assertSameCredential(before, replay, handle);
         }
@@ -152,7 +226,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
-  void targetResolutionRefusesChangedRetainedSelectorsWithoutMutatingOwners() throws Exception {
+  void fixtureTargetResolverRefusesChangedSelectorsWithoutMutatingOwners() throws Exception {
     try (Session session = session()) {
       var before = session.durableImage();
       var request =
@@ -188,18 +262,35 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void productionEntitlementOwnerBindsTheResolvedRetainedTarget() throws Exception {
+    try (Session session = session()) {
+      Map<?, ?> target = (Map<?, ?>) session.capacityRequest.evidence().fields().get("target");
+      assertThat(target.get("targetClass")).isEqualTo("PUBLIC_PRODUCTION");
+      assertThat(target.get("targetNamespace")).isEqualTo(session.targetSelector.targetNamespace());
+      assertThat(target.get("tenantId")).isEqualTo(session.targetSelector.tenantId().toString());
+      assertThat(target.get("catalogRevision"))
+          .isEqualTo(Long.toString(session.targetSelector.catalogRevision()));
+      assertThat(target.get("pointerVersion"))
+          .isEqualTo(Long.toString(session.targetSelector.pointerVersion()));
+      assertThat(target.get("canonicalVersionId"))
+          .isEqualTo(session.gs.target().canonicalVersionId().toString());
+      assertThat(target.get("activeWorldEpoch"))
+          .isEqualTo(Long.toString(session.gs.target().activeWorldEpoch()));
+    }
+  }
+
+  @Test
   void missingCapacityInputRefusesBeforeAnyFinalSessionOrReservationMutation() throws Exception {
     try (Session session = session()) {
       byte[] candidate = session.gs.physicalSession();
-      assertThatThrownBy(
-              () ->
-                  session.gs.complete(
-                      session.client,
-                      session.jwks,
-                      session.jwt,
-                      System.currentTimeMillis() + 10_000L,
-                      session.capacityClient,
-                      null))
+      assertThatThrownBy(() ->
+              session.gs.complete(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  null))
           .isInstanceOf(IllegalStateException.class);
       assertThat(session.gs.physicalSession()).containsExactly(candidate);
       assertThat(
@@ -218,6 +309,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String changedKey = session.gs.setPhysicalSessionExpiryForFault();
       var after = new java.util.TreeMap<>(session.gs.capacityStateImage());
       assertThat(session.gs.physicalSession()).containsExactly(candidate);
+      assertThat(before).containsKey(changedKey);
+      assertThat(after).containsKey(changedKey);
       assertThat(after.get(changedKey)).isNotEqualTo(before.get(changedKey));
       before.remove(changedKey);
       after.remove(changedKey);
@@ -225,15 +318,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       var physical = session.gs.capacityStateImage();
       String capacity = session.capacityImage();
-      assertThatThrownBy(
-              () ->
-                  session.gs.complete(
-                      session.client,
-                      session.jwks,
-                      session.jwt,
-                      System.currentTimeMillis() + 10_000L,
-                      session.capacityClient,
-                      null))
+      assertThatThrownBy(() ->
+              session.gs.complete(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  null))
           .isInstanceOf(IllegalStateException.class);
       assertThat(session.gs.capacityStateImage()).isEqualTo(physical);
       assertThat(session.capacityImage()).isEqualTo(capacity);
@@ -247,6 +339,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       strings = {"catalogRevision", "pointerVersion", "activeWorldEpoch", "canonicalVersionId"})
   void changedTargetSnapshotRefusesBeforeAccountCapacityCommitment(String field) throws Exception {
     try (Session session = session()) {
+      session.capacityCommitRpcCalls.set(0);
       var original = session.capacityRequest;
       var target = (Map<?, ?>) original.evidence().fields().get("target");
       String changedValue =
@@ -262,15 +355,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String capacityBefore = session.capacityImage();
       var gsBefore = session.gs.capacityStateImage();
       byte[] candidate = session.gs.physicalSession();
-      assertThatThrownBy(
-              () ->
-                  session.gs.complete(
-                      session.client,
-                      session.jwks,
-                      session.jwt,
-                      System.currentTimeMillis() + 10_000L,
-                      session.capacityClient,
-                      changed))
+      assertThatThrownBy(() ->
+              session.gs.complete(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  changed))
           .isInstanceOf(IllegalStateException.class)
           .hasCauseInstanceOf(IllegalStateException.class)
           .hasRootCauseMessage("Original NEW capacity execution is indeterminate");
@@ -278,6 +370,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.capacityStateImage()).isEqualTo(gsBefore);
       assertThat(session.gs.physicalSession()).containsExactly(candidate);
       assertThat(session.gs.finalReadCalls()).isZero();
+      assertThat(session.capacityCommitRpcCalls)
+          .as("Account capacity commit RPC calls")
+          .hasValue(0);
       assertThat(
               session.dsl.fetchCount(
                   org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
@@ -310,39 +405,42 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String capacityBefore = session.capacityImage();
       var gsBefore = session.gs.capacityStateImage();
       for (int attempt = 0; attempt < 2; attempt++) {
-        assertThatThrownBy(
-                () ->
-                    session.gs.complete(
-                        session.client,
-                        session.jwks,
-                        session.jwt,
-                        System.currentTimeMillis() + 10_000L,
-                        session.capacityClient,
-                        mismatched))
+        assertThatThrownBy(() ->
+                session.gs.complete(
+                    session.client,
+                    session.jwks,
+                    session.jwt,
+                    System.currentTimeMillis() + 10_000L,
+                    session.capacityClient,
+                    mismatched))
             .isInstanceOf(IllegalStateException.class);
         assertThat(session.capacityImage()).isEqualTo(capacityBefore);
         assertThat(session.gs.capacityStateImage()).isEqualTo(gsBefore);
         assertThat(session.gs.finalReadCalls()).isZero();
+        assertThat(session.capacityCommitRpcCalls)
+            .as("Account capacity commit RPC calls")
+            .hasValue(0);
       }
 
       // A structurally valid non-creating observation reaches the real Account policy owner.
       var denied = session.retainControlledEvaluation(false, null);
       denied.requireStructurallyValid();
       String beforeDenial = session.capacityImage();
+      String beforeDenialDecision = session.capacityDecisionImage();
       byte[] candidate = session.gs.physicalSession();
-      assertThatThrownBy(
-              () ->
-                  session.gs.complete(
-                      session.client,
-                      session.jwks,
-                      session.jwt,
-                      System.currentTimeMillis() + 10_000L,
-                      session.capacityClient,
-                      denied))
+      assertThatThrownBy(() ->
+              session.gs.complete(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  denied))
           .isInstanceOfSatisfying(
               CapacityRefusedException.class,
               failure -> assertThat(failure.code()).isEqualTo(Failure.TENANT_BILLING_BLOCKED));
       assertThat(session.capacityImage()).isEqualTo(beforeDenial);
+      assertThat(session.capacityDecisionImage()).isEqualTo(beforeDenialDecision);
       assertProvisionalUnchanged(session, candidate);
     }
     try (Session session = session()) {
@@ -355,7 +453,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(fault.reservation().state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
       String committedCapacity = session.capacityImage();
       var movedGs = session.gs.capacityStateImage();
-      assertThatThrownBy(fault.bindOriginal()::run).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(fault.bindOriginal()::run)
+          .isExactlyInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate");
       assertThat(session.capacityImage()).isEqualTo(committedCapacity);
       assertThat(session.gs.capacityStateImage()).isEqualTo(movedGs);
       assertThat(session.gs.physicalSession()).containsExactly(candidate);
@@ -373,6 +473,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         session.installConfirmationFault();
         try {
           assertThatThrownBy(session::complete).isInstanceOf(IllegalStateException.class);
+          assertThat(session.confirmationFaultReached())
+              .as("SQL confirmation trigger reached")
+              .isTrue();
         } finally {
           session.removeConfirmationFault();
         }
@@ -391,6 +494,34 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(physical.path("admissionState").asText()).isEqualTo("COMPLETE");
         String gsReceipt = session.gsReceiptImage();
         session.restartAccount();
+        var original = session.capacityRequest;
+        var otherAttempt =
+            new TenantCapacityAdmission.Request(
+                    original.identity(),
+                    UUID.randomUUID(),
+                    original.capacityRearmFence(),
+                    original.targetNamespace(),
+                    original.context(),
+                    original.operation(),
+                    original.priorShape(),
+                    original.requestedShape(),
+                    original.evidence(),
+                    original.capacityDelta(),
+                    null)
+                .withDigest();
+        assertThatThrownBy(() -> session.complete(otherAttempt))
+            .isExactlyInstanceOf(IllegalStateException.class);
+        assertThat(session.gs.finalReadCalls()).isOne();
+        assertThat(session.genesis().confirmationReadbackSha256()).isNull();
+        assertThat(session.gsReceiptImage()).isEqualTo(gsReceipt);
+        var changedOriginal = session.retainControlledEvaluation(true, "0");
+        assertThat(changedOriginal.admissionAttemptId()).isEqualTo(original.admissionAttemptId());
+        assertThat(changedOriginal.mutationDigest()).isNotEqualTo(original.mutationDigest());
+        assertThatThrownBy(() -> session.complete(changedOriginal))
+            .isExactlyInstanceOf(IllegalStateException.class);
+        assertThat(session.gs.finalReadCalls()).isOne();
+        assertThat(session.genesis().confirmationReadbackSha256()).isNull();
+        assertThat(session.gsReceiptImage()).isEqualTo(gsReceipt);
         var recovered = session.complete();
         assertConfirmed(recovered, session.genesis());
         assertThat(session.gs.finalReadCalls()).isEqualTo(2);
@@ -419,7 +550,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       byte[] candidate = session.gs.physicalSession();
       session.gs.removeInitialBarrierForFault();
       String beforeRows = session.durableImage();
+      String beforeCapacity = session.capacityImage();
+      int commitsBefore = session.capacityCommitRpcCalls.get();
       assertThatThrownBy(session::complete).isInstanceOf(IllegalStateException.class);
+      // No capacity side effect either: no commit RPC and unchanged Account capacity state.
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
+      assertThat(session.capacityImage()).isEqualTo(beforeCapacity);
       assertThat(session.gs.initialBarrierAbsent()).isTrue();
       assertThat(MessageDigest.isEqual(session.gs.physicalSession(), candidate)).isTrue();
       assertThat(session.durableImage()).isEqualTo(beforeRows);
@@ -431,7 +567,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   .gs
                   .dsl()
                   .fetchSingle(
-                      "SELECT status FROM game_session_canonical_binding_transition WHERE transition_id = ?",
+                      "SELECT status FROM game_session_canonical_binding_transition WHERE"
+                          + " transition_id = ?",
                       session.gs.decisionId())
                   .get(0, String.class))
           .isEqualTo("PROVISIONAL");
@@ -446,6 +583,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       byte[] candidate = session.gs.physicalSession();
       assertThat(candidate).isNotNull();
       String before = session.capacityImage() + session.durableImage();
+      String beforeDecision = session.capacityDecisionImage();
       for (int attempt = 0; attempt < 2; attempt++) {
         CapacityRefusedException failure =
             assertThrows(
@@ -453,9 +591,41 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 () -> session.capacityClient.commit(denied, CLOCK.millis() + 5_000L));
         assertThat(failure.code()).isEqualTo(Failure.TENANT_BILLING_BLOCKED);
         assertThat(session.capacityImage() + session.durableImage()).isEqualTo(before);
+        assertThat(session.capacityDecisionImage()).isEqualTo(beforeDecision);
         assertProvisionalUnchanged(session, candidate);
       }
     }
+  }
+
+  // The fresh owner path takes the account row lock after retained-decision lookup;
+  // sequential replay never takes it. A second waiter may queue behind the first waiter.
+  private static void awaitCompetingFreshAccountDecisions(Connection connection, int blocker)
+      throws InterruptedException, SQLException {
+    var inspector = DSL.using(connection, SQLDialect.POSTGRES);
+    // Both RPCs have five-second deadlines; keep three seconds for the winner to commit and the
+    // loser to retry its serializable transaction.
+    long expiry = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    for (long remaining = expiry - System.nanoTime();
+        remaining > 0L;
+        remaining = expiry - System.nanoTime()) {
+      connection.setNetworkTimeout(
+          Runnable::run, (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
+      long waiting =
+          inspector
+              .fetchSingle(
+                  "WITH RECURSIVE blocked(pid) AS (SELECT CAST(? AS integer) UNION"
+                      + " SELECT activity.pid FROM pg_stat_activity activity JOIN blocked parent"
+                      + " ON parent.pid = ANY(pg_blocking_pids(activity.pid))"
+                      + " WHERE activity.datname = current_database())"
+                      + " SELECT count(*) FROM blocked WHERE pid <> ?",
+                  blocker,
+                  blocker)
+              .get(0, Long.class);
+      if (waiting >= 2) return;
+      TimeUnit.NANOSECONDS.sleep(
+          Math.min(TimeUnit.MILLISECONDS.toNanos(10), Math.max(0, expiry - System.nanoTime())));
+    }
+    throw new AssertionError("Both fresh Account decisions did not wait on the held owner row");
   }
 
   @Test
@@ -470,24 +640,51 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String before = session.capacityImage() + session.durableImage();
       UUID denialId;
       try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
-        var start = new CountDownLatch(1);
         java.util.concurrent.Callable<CapacityRefusedException> deny =
-            () -> {
-              if (!start.await(5, TimeUnit.SECONDS))
-                throw new IllegalStateException("Concurrent quota requests did not start");
-              return assertThrows(
-                  CapacityRefusedException.class,
-                  () -> session.capacityClient.commit(request, CLOCK.millis() + 5_000L));
-            };
-        var first = callers.submit(deny);
-        var second = callers.submit(deny);
-        start.countDown();
+            () ->
+                assertThrows(
+                    CapacityRefusedException.class,
+                    () -> session.capacityClient.commit(request, CLOCK.millis() + 5_000L));
+        java.util.concurrent.Future<CapacityRefusedException> first;
+        java.util.concurrent.Future<CapacityRefusedException> second;
+        var player = (TenantCapacityAdmission.PlayerContext) request.context();
+        try (var inspector = session.account.dataSource.getConnection();
+            var holder = session.account.dataSource.getConnection()) {
+          holder.setAutoCommit(false);
+          var locked = DSL.using(holder, SQLDialect.POSTGRES);
+          assertThat(
+                  locked.fetchOne(
+                      "SELECT account_uuid FROM accounts WHERE account_uuid = ? FOR UPDATE",
+                      player.accountId()))
+              .isNotNull();
+          int blocker = locked.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+          first = callers.submit(deny);
+          second = callers.submit(deny);
+          try {
+            awaitCompetingFreshAccountDecisions(inspector, blocker);
+            assertThat(first.isDone()).isFalse();
+            assertThat(second.isDone()).isFalse();
+          } finally {
+            holder.rollback();
+          }
+        }
         denialId = assertExactAccountQuotaDenial(session, request, first.get(6, TimeUnit.SECONDS));
         var repeated = second.get(6, TimeUnit.SECONDS);
         assertThat(repeated.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
         assertThat(repeated.durableDenialId()).isEqualTo(denialId);
       }
       String retainedDecision = session.capacityDecisionImage();
+      assertThrows(
+          net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository
+              .CapacityException.class,
+          () ->
+              session.serializable.execute(status ->
+                  new AccountCapacityRefusalBudgetRepository(session.dsl)
+                      .requireReady(request.identity().tenantId(), 1, 1)));
+      session.serializable.executeWithoutResult(status ->
+          new AccountCapacityRefusalBudgetRepository(session.dsl)
+              .provision(request.identity().tenantId(), 1));
+      assertThat(session.capacityDecisionImage()).isEqualTo(retainedDecision);
       var replay =
           assertThrows(
               CapacityRefusedException.class,
@@ -526,7 +723,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               .gs
               .dsl()
               .fetchSingle(
-                  "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                  "SELECT * FROM game_session_capacity_evidence_charge WHERE"
+                      + " admission_attempt_id=?",
                   request.admissionAttemptId());
       assertThat(charge.get("account_denial_id", UUID.class)).isEqualTo(denialId);
       assertThat(charge.get("tenant_id", UUID.class)).isEqualTo(request.identity().tenantId());
@@ -553,25 +751,850 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   .get(0, Long.class))
           .isZero();
       var settledState = new java.util.TreeMap<>(session.gs.capacityStateImage());
-      // The exact current owner can renew its ordinary private region lease during replay.
-      settledState.keySet().removeIf(key -> key.startsWith("redis:tick-executor-lease:"));
+      var settledLeases = session.gs.capacityLeaseOwnerImage();
+      var settledWithoutLeaseValues = withoutLeaseValues(settledState);
+      var regionFences = regionFenceImage(session);
       assertThat(settledState.keySet())
           .noneMatch(key -> key.startsWith("redis:session:game:capacity-execution:"));
 
       session.stopCapacityServer();
+      int commitsBefore = session.capacityCommitRpcCalls.get();
+      int outcomeReadsBefore = session.capacityOutcomeRpcCalls.get();
       var replay = assertThrows(CapacityRefusedException.class, () -> session.complete(request));
+      // A settled denial replays locally: no capacity RPC is even attempted.
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
+      assertThat(session.capacityOutcomeRpcCalls).hasValue(outcomeReadsBefore);
       assertThat(replay.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
       assertThat(replay.durableDenialId()).isEqualTo(denialId);
       assertThat(session.capacityImage()).isEqualTo(capacityBefore);
       assertThat(session.capacityDecisionImage()).isEqualTo(retainedDecision);
       assertThat(session.gsReceiptImage()).isEqualTo(transitionBefore);
       var replayState = new java.util.TreeMap<>(session.gs.capacityStateImage());
-      replayState.keySet().removeIf(key -> key.startsWith("redis:tick-executor-lease:"));
-      assertThat(replayState).isEqualTo(settledState);
+      assertThat(withoutLeaseValues(replayState)).isEqualTo(settledWithoutLeaseValues);
+      assertThat(session.gs.capacityLeaseOwnerImage()).isEqualTo(settledLeases);
+      assertThat(regionFenceImage(session)).isEqualTo(regionFences);
       assertThat(session.gs.finalReadCalls()).isZero();
       assertThat(session.genesis().tokenHash()).isEqualTo(credential.tokenSha256());
       assertThat(session.genesis().confirmedAdmissionAtMillis()).isNull();
       assertProvisionalUnchanged(session, candidate);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void localSettlementRollbackPreservesAccountRefusalAndAllowsExactRetry(boolean openExpired)
+      throws Exception {
+    try (Session session = session(CLOCK, 1, 2);
+        OriginalNewCredential credential = session.issue()) {
+      session.provisionCapacityRefusalBudget();
+      var request = session.retainControlledEvaluation(true, "0");
+      byte[] candidate = session.gs.physicalSession();
+      var sql = session.gs.dsl();
+      sql.execute("CREATE SEQUENCE controlled_settlement_rollback_attempt");
+      sql.execute(
+          "CREATE FUNCTION controlled_settlement_rollback() RETURNS trigger LANGUAGE plpgsql"
+              + " AS $$ BEGIN PERFORM nextval('controlled_settlement_rollback_attempt');"
+              + " RAISE EXCEPTION 'controlled settlement rollback'; END; $$");
+      sql.execute(
+          "CREATE TRIGGER controlled_settlement_rollback BEFORE UPDATE"
+              + " ON game_session_capacity_evidence_charge FOR EACH ROW"
+              + " WHEN (OLD.account_denial_id IS NULL AND NEW.account_denial_id IS NOT NULL)"
+              + " EXECUTE FUNCTION controlled_settlement_rollback()");
+      UUID denialId;
+      try {
+        var refusal = assertThrows(CapacityRefusedException.class, () -> session.complete(request));
+        denialId = assertExactAccountQuotaDenial(session, request, refusal);
+        assertThat(
+                session.capacityClient.readRetainedAdmissionDenial(
+                    request, CLOCK.millis() + 5_000L))
+            .isEqualTo(
+                new TenantCapacityAdmissionGrpcCodec.Refusal(
+                    Failure.CAPACITY_QUOTA_EXCEEDED, denialId));
+        assertThat(
+                sql.fetchSingle("SELECT is_called FROM controlled_settlement_rollback_attempt")
+                    .get(0, Boolean.class))
+            .isTrue();
+        assertThat(
+                sql.fetchSingle(
+                        "SELECT account_denial_id FROM game_session_capacity_evidence_charge WHERE"
+                            + " admission_attempt_id=?",
+                        request.admissionAttemptId())
+                    .get(0, UUID.class))
+            .isNull();
+        assertThat(
+                sql.fetchSingle("SELECT count(*) FROM game_session_original_new_capacity_execution")
+                    .get(0, Long.class))
+            .isZero();
+        assertProvisionalUnchanged(session, candidate);
+      } finally {
+        sql.execute(
+            "DROP TRIGGER controlled_settlement_rollback ON game_session_capacity_evidence_charge");
+        sql.execute("DROP FUNCTION controlled_settlement_rollback()");
+        sql.execute("DROP SEQUENCE controlled_settlement_rollback_attempt");
+      }
+      var beforeRetry = session.capacityDecisionImage();
+      int commitsBefore = session.capacityCommitRpcCalls.get();
+      int outcomeReadsBefore = session.capacityOutcomeRpcCalls.get();
+      int reservationReadsBefore = session.capacityReservationRpcCalls.get();
+      // Before or after OPEN expiry, the retry settles and replays the exact retained denial
+      // without a second commit.
+      var replay =
+          assertThrows(
+              CapacityRefusedException.class,
+              () -> {
+                if (openExpired) {
+                  session.gs.completeAfterInitialOpenWindow(
+                      session.client, session.jwks, session.jwt, session.capacityClient, request);
+                } else {
+                  session.complete(request);
+                }
+              });
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
+      assertThat(replay.durableDenialId()).isEqualTo(denialId);
+      // Expired OPEN reads only the exact outcome; current OPEN tries the reservation first.
+      assertThat(session.capacityOutcomeRpcCalls).hasValue(outcomeReadsBefore + 1);
+      assertThat(session.capacityReservationRpcCalls)
+          .hasValue(reservationReadsBefore + (openExpired ? 0 : 1));
+      assertThat(session.capacityDecisionImage()).isEqualTo(beforeRetry);
+      assertThat(
+              sql.fetchSingle(
+                      "SELECT account_denial_id FROM game_session_capacity_evidence_charge WHERE"
+                          + " admission_attempt_id=?",
+                      request.admissionAttemptId())
+                  .get(0, UUID.class))
+          .isEqualTo(denialId);
+      assertProvisionalUnchanged(session, candidate);
+      assertThat(session.genesis().tokenHash()).isEqualTo(credential.tokenSha256());
+    }
+  }
+
+  @Test
+  void retainedChargeWaitsForExactPositiveAccountOutcomeBeforeFinalAdmission() throws Exception {
+    try (Session session = session()) {
+      var request = session.capacityRequest;
+      byte[] candidate = session.gs.physicalSession();
+      session.gs.prechargeCapacityForControlledRecovery(request, CLOCK);
+      var held = session.gs.capacityStateImage();
+      session.gs.prechargeCapacityForControlledRecovery(request, CLOCK);
+      assertThat(session.gs.capacityStateImage()).isEqualTo(held);
+      session.gs.claimCapacitySendForControlledRecovery(request, CLOCK);
+      var claimed = session.gs.capacityStateImage();
+
+      var observed = new DropFirstCapacityCommitResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED);
+      session.startCapacityClient(observed.channels());
+
+      // Account has no decision yet: the outcome read is unavailable, not a typed denial.
+      var absent = assertThrows(IllegalStateException.class, () -> session.complete(request));
+      assertThat(absent).isNotInstanceOf(CapacityRefusedException.class);
+      assertThat(absent.getCause()).isInstanceOf(StatusRuntimeException.class);
+      assertCapacityFailure(
+          (StatusRuntimeException) absent.getCause(),
+          Status.Code.UNAVAILABLE,
+          "ENTITLEMENT_UNAVAILABLE");
+      assertThat(observed.calls.get()).isZero();
+      assertThat(observed.outcomeReads.get()).isOne();
+      assertThat(session.gs.capacityStateImage()).isEqualTo(claimed);
+      assertProvisionalUnchanged(session, candidate);
+
+      // Deliver the original request whose precharge the fixture retained.
+      var reservation = session.capacityClient.commit(request, CLOCK.millis() + 5_000L);
+      assertThat(reservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      reservation.requireBinding(request);
+      var retained =
+          session.dsl.fetchSingle(
+              "SELECT reservation_id, reservation_fence, admission_attempt_id, mutation_digest"
+                  + " FROM account_tenant_capacity_reservations WHERE tenant_uuid=? AND request_id=?"
+                  + " AND admission_id=?",
+              request.identity().tenantId(),
+              request.identity().requestId(),
+              request.identity().admissionId());
+      assertThat(reservation.reservationId()).isEqualTo(retained.get("reservation_id", UUID.class));
+      assertThat(reservation.reservationFence())
+          .isEqualTo(retained.get("reservation_fence", Long.class));
+      assertThat(reservation.admissionAttemptId())
+          .isEqualTo(retained.get("admission_attempt_id", UUID.class));
+      assertThat(reservation.mutationDigest())
+          .isEqualTo(retained.get("mutation_digest", String.class));
+      String retainedReservation = session.capacityImage();
+      String retainedOrigin = session.capacityDecisionImage();
+
+      // The delayed commitment completes admission: physical COMPLETE session and confirmed
+      // Account issuance for this attempt.
+      var receipt = session.complete(request);
+      assertConfirmed(receipt, session.genesis());
+      assertPhysicalSession(session.gs.physicalSession(), receipt);
+      assertThat(observed.calls.get()).isOne();
+      // The retry recovers the reservation through retained reads only, never a second commit.
+      assertThat(observed.outcomeReads.get() + observed.reservationReads.get()).isEqualTo(3);
+      assertThat(session.capacityDecisionImage()).isEqualTo(retainedOrigin);
+      assertThat(session.capacityImage()).isEqualTo(retainedReservation);
+    }
+  }
+
+  @Test
+  void lostSuccessfulCapacityCommitReusesExactReservationWithoutAnotherCommit() throws Exception {
+    try (Session session = session();
+        OriginalNewCredential credential = session.issue()) {
+      var request = session.capacityRequest;
+      var fault = new DropFirstCapacityCommitResponse(request, null);
+      var recoveredReservation =
+          new java.util.concurrent.atomic.AtomicReference<TenantCapacityAdmission.Result>();
+      fault.beforeOutcomeDelivery =
+          response ->
+              recoveredReservation.set(
+                  TenantCapacityAdmissionGrpcCodec.requireResponse(request, response));
+      session.startCapacityClient(fault.channels());
+      byte[] candidate = session.gs.physicalSession();
+
+      var uncertain = assertThrows(IllegalStateException.class, () -> session.complete(request));
+      assertThat(uncertain).isNotInstanceOf(CapacityRefusedException.class);
+      assertThat(uncertain.getCause())
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              status ->
+                  assertThat(status.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      assertThat(fault.successfullyDropped.get()).isTrue();
+      assertThat(fault.calls.get()).isOne();
+      assertThat(fault.outcomeReads.get()).isZero();
+      var reservation = fault.observedReservation.get();
+      assertThat(reservation).isNotNull();
+      assertThat(reservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      reservation.requireBinding(request);
+
+      var charge =
+          session
+              .gs
+              .dsl()
+              .fetchSingle(
+                  "SELECT account_denial_id, account_denial_kind, mutation_digest"
+                      + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                  request.admissionAttemptId());
+      assertThat(charge.get("account_denial_id", UUID.class)).isNull();
+      assertThat(charge.get("account_denial_kind", String.class)).isNull();
+      assertThat(charge.get("mutation_digest", String.class)).isEqualTo(request.mutationDigest());
+      assertThat(session.genesis().tokenHash()).isEqualTo(credential.tokenSha256());
+      assertThat(session.genesis().confirmedAdmissionAtMillis()).isNull();
+      assertProvisionalUnchanged(session, candidate);
+      String retainedReservation = session.capacityImage();
+      String retainedOrigin = session.capacityDecisionImage();
+
+      var recovered = session.complete(request);
+      assertConfirmed(recovered, session.genesis());
+      assertThat(fault.calls.get()).isOne();
+      // The possible send recovers through exactly one retained read, never a second commit.
+      assertThat(fault.reservationReads.get()).isOne();
+      assertThat(fault.outcomeReads.get()).isZero();
+      assertThat(recoveredReservation.get()).isEqualTo(reservation);
+      // Game Session retained the recovered reservation, not only Account's reply.
+      var execution =
+          session
+              .gs
+              .dsl()
+              .fetchSingle(
+                  "SELECT reservation_id, reservation_fence"
+                      + " FROM game_session_original_new_capacity_execution"
+                      + " WHERE admission_attempt_id=?",
+                  request.admissionAttemptId());
+      assertThat(execution.get("reservation_id", UUID.class))
+          .isEqualTo(reservation.reservationId());
+      assertThat(execution.get("reservation_fence", Long.class))
+          .isEqualTo(reservation.reservationFence());
+      assertThat(session.capacityDecisionImage()).isEqualTo(retainedOrigin);
+      assertThat(session.capacityImage()).isEqualTo(retainedReservation);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void lostCommittedQuotaResponseKeepsReserveUntilExactRetry(boolean afterOpen) throws Exception {
+    try (Session session = session(CLOCK, 1, 2);
+        OriginalNewCredential credential = session.issue()) {
+      session.provisionCapacityRefusalBudget();
+      var request = session.retainControlledEvaluation(true, "0");
+      var fault = new DropFirstCapacityCommitResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED);
+      // Preserve the real TLS server and channel setup; inject caller-side transport loss only.
+      session.startCapacityClient(fault.channels());
+      byte[] candidate = session.gs.physicalSession();
+      String capacityBefore = session.capacityImage();
+      String transitionsBefore = session.gsReceiptImage();
+
+      var uncertain = assertThrows(IllegalStateException.class, () -> session.complete(request));
+      assertThat(uncertain).isNotInstanceOf(CapacityRefusedException.class);
+      assertThat(uncertain.getCause())
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              status -> {
+                assertThat(status.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(status.getTrailers()).isNotNull();
+                assertThat(status.getTrailers().keys()).isEmpty();
+              });
+      assertThat(fault.successfullyDropped.get()).isTrue();
+      assertThat(fault.calls.get()).isEqualTo(1);
+      assertThat(fault.reservationReads.get()).isZero();
+      assertThat(fault.outcomeReads.get()).isZero();
+      UUID committedId = fault.observedDenial.get();
+      assertThat(committedId).isNotNull();
+      String decision = session.capacityDecisionImage();
+      var accountDenial =
+          session.dsl.fetchSingle(
+              "SELECT * FROM account_capacity_origin_decisions WHERE admission_attempt_id=?",
+              request.admissionAttemptId());
+      assertThat(accountDenial.get("decision_id", UUID.class)).isEqualTo(committedId);
+      assertThat(accountDenial.get("decision", String.class)).isEqualTo("NO_ACCEPT");
+      assertThat(accountDenial.get("refusal_code", String.class))
+          .isEqualTo("CAPACITY_QUOTA_EXCEEDED");
+      assertThat(accountDenial.get("canonical_payload", byte[].class))
+          .containsExactly(CapacityAdmissionDigest.preimage(request));
+      var active =
+          session
+              .gs
+              .dsl()
+              .fetchSingle(
+                  "SELECT account_denial_id, tenant_id, admission_id, mutation_digest"
+                      + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                  request.admissionAttemptId());
+      assertThat(active.get("tenant_id", UUID.class)).isEqualTo(request.identity().tenantId());
+      assertThat(active.get("admission_id", UUID.class))
+          .isEqualTo(request.identity().admissionId());
+      assertThat(active.get("account_denial_id", UUID.class)).isNull();
+      assertThat(active.get("mutation_digest", String.class)).isEqualTo(request.mutationDigest());
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchSingle("SELECT count(*) FROM game_session_original_new_capacity_execution")
+                  .get(0, Long.class))
+          .isZero();
+      assertThat(session.capacityImage()).isEqualTo(capacityBefore);
+      assertThat(session.gsReceiptImage()).isEqualTo(transitionsBefore);
+      assertProvisionalUnchanged(session, candidate);
+
+      // Restart the Account capacity receiver with a fresh owner and client. The exact
+      // denial must come from the retained database row after the lost response.
+      session.stopCapacityServer();
+      session.capacityOwner = session.account.capacityOwner(CLOCK);
+      session.startCapacityServer();
+      session.startCapacityClient(fault.channels());
+
+      session.gs.removeInitialBarrierForFault();
+      assertThat(session.gs.initialBarrierAbsent()).isTrue();
+      // Advance only the coordinator clock in the expired-OPEN case.
+      Clock retryClock = afterOpen ? Clock.offset(CLOCK, Duration.ofSeconds(60)) : CLOCK;
+      var exactRetry =
+          assertThrows(
+              CapacityRefusedException.class,
+              () ->
+                  session.gs.completeWithCoordinatorClock(
+                      session.client,
+                      session.jwks,
+                      session.jwt,
+                      retryClock.millis() + 10_000L,
+                      session.capacityClient,
+                      request,
+                      retryClock));
+      assertThat(session.gs.initialBarrierAbsent()).isTrue();
+      assertThat(assertExactAccountQuotaDenial(session, request, exactRetry))
+          .isEqualTo(committedId);
+      assertThat(fault.calls.get()).isEqualTo(1);
+      assertThat(fault.reservationReads.get()).isZero();
+      assertThat(fault.outcomeReads.get()).isEqualTo(1);
+      assertThat(session.capacityDecisionImage()).isEqualTo(decision);
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT account_denial_id FROM game_session_capacity_evidence_charge"
+                          + " WHERE admission_attempt_id=?",
+                      request.admissionAttemptId())
+                  .get(0, UUID.class))
+          .isEqualTo(committedId);
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT count(*) FROM game_session_capacity_evidence_charge"
+                          + " WHERE tenant_id=? AND account_denial_id IS NULL",
+                      request.identity().tenantId())
+                  .get(0, Long.class))
+          .isZero();
+
+      session.stopCapacityServer();
+      var replay =
+          assertThrows(
+              CapacityRefusedException.class,
+              () ->
+                  session.gs.completeWithCoordinatorClock(
+                      session.client,
+                      session.jwks,
+                      session.jwt,
+                      retryClock.millis() + 10_000L,
+                      session.capacityClient,
+                      request,
+                      retryClock));
+      assertThat(replay.durableDenialId()).isEqualTo(committedId);
+      assertThat(fault.calls.get()).isEqualTo(1);
+      assertThat(fault.reservationReads.get()).isZero();
+      assertThat(fault.outcomeReads.get()).isEqualTo(1);
+      assertThat(session.capacityDecisionImage()).isEqualTo(decision);
+      assertThat(session.capacityImage()).isEqualTo(capacityBefore);
+      assertThat(session.gsReceiptImage()).isEqualTo(transitionsBefore);
+      assertThat(session.genesis().tokenHash()).isEqualTo(credential.tokenSha256());
+      assertThat(session.genesis().confirmedAdmissionAtMillis()).isNull();
+      assertProvisionalUnchanged(session, candidate);
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void retainedDenialSettlementRequiresCurrentReserveFence(boolean advanceFence) throws Exception {
+    try (Session session = session(CLOCK, 1, 2);
+        OriginalNewCredential credential = session.issue()) {
+      session.provisionCapacityRefusalBudget();
+      var request = session.retainControlledEvaluation(true, "0");
+      var fault = new DropFirstCapacityCommitResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED);
+      session.startCapacityClient(fault.channels());
+      // Claim the original Game Session send and deliver exactly one request to Account.
+      session.gs.claimCapacitySendForControlledRecovery(request, CLOCK);
+      var lostResponse =
+          assertThrows(
+              StatusRuntimeException.class,
+              () -> session.capacityClient.commit(request, CLOCK.millis() + 5_000L));
+      assertThat(lostResponse.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+      assertThat(fault.successfullyDropped.get()).isTrue();
+      UUID denialId = fault.observedDenial.get();
+      assertExactAccountDenial(session, request, Failure.CAPACITY_QUOTA_EXCEEDED, denialId);
+
+      String accountBefore = session.capacityImage() + session.capacityDecisionImage();
+      var gsBefore = withoutLeaseValues(session.gs.capacityStateImage());
+      var leaseOwnersBefore = session.gs.capacityLeaseOwnerImage();
+      var fencesBefore = regionFenceImage(session);
+      assertThat(fencesBefore).hasSize(1);
+      String chargeSql =
+          "SELECT selected_owner_fence, account_denial_id, account_denial_kind"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      var activeCharge = session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId());
+      assertThat(activeCharge.get("selected_owner_fence", Long.class))
+          .isEqualTo(fencesBefore.getFirst());
+      assertThat(activeCharge.get("account_denial_id")).isNull();
+      assertThat(activeCharge.get("account_denial_kind")).isNull();
+
+      // Intercept the authenticated read response after the Account SELECT, before gRPC
+      // delivers it to the coordinator. Commit the controlled fence movement in that gap.
+      var delivery = new CompletableFuture<TenantCapacityAdmissionGrpcCodec.Refusal>();
+      String runtimeStatusKey = "sql:game_session_region_runtime_status";
+      var expectedAfterDelivery = new java.util.TreeMap<>(gsBefore);
+      fault.beforeOutcomeDelivery =
+          response -> {
+            try {
+              var denial =
+                  TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response)
+                      .orElseThrow();
+              if (advanceFence) {
+                assertThat(
+                        session
+                            .gs
+                            .dsl()
+                            .execute(
+                                "UPDATE game_session_region_runtime_status r SET executor_fence ="
+                                    + " r.executor_fence + 1 FROM"
+                                    + " game_session_canonical_binding_region_bridge_obligation b"
+                                    + " WHERE b.transition_id = ? AND r.tenant_id = b.tenant_id AND"
+                                    + " r.game_instance_id = b.game_instance_id AND r.region_id ="
+                                    + " b.region_id AND r.executor_fence = ?",
+                                session.gs.decisionId(),
+                                fencesBefore.getFirst()))
+                    .isOne();
+                // The fixture owns this one row update, including the changed PostgreSQL xmin.
+                // Use its committed image as the expected runtime status after settlement.
+                expectedAfterDelivery.put(
+                    runtimeStatusKey, session.gs.capacityStateImage().get(runtimeStatusKey));
+              }
+              delivery.complete(denial);
+            } catch (RuntimeException | AssertionError failure) {
+              delivery.completeExceptionally(failure);
+            }
+          };
+      Clock afterOpen = Clock.offset(CLOCK, Duration.ofSeconds(60));
+      var result =
+          assertThrows(
+              IllegalStateException.class,
+              () ->
+                  session.gs.completeWithCoordinatorClock(
+                      session.client,
+                      session.jwks,
+                      session.jwt,
+                      afterOpen.millis() + 10_000L,
+                      session.capacityClient,
+                      request,
+                      afterOpen));
+      assertThat(delivery.get(1, TimeUnit.SECONDS))
+          .isEqualTo(
+              new TenantCapacityAdmissionGrpcCodec.Refusal(
+                  Failure.CAPACITY_QUOTA_EXCEEDED, denialId));
+      assertThat(result)
+          .isInstanceOfSatisfying(
+              CapacityRefusedException.class,
+              refusal -> {
+                assertThat(refusal.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+                assertThat(refusal.durableDenialId()).isEqualTo(denialId);
+              });
+      if (advanceFence) {
+        assertThat(regionFenceImage(session)).containsExactly(fencesBefore.getFirst() + 1);
+        assertThat(expectedAfterDelivery.get(runtimeStatusKey))
+            .isNotEqualTo(gsBefore.get(runtimeStatusKey));
+        assertThat(withoutLeaseValues(session.gs.capacityStateImage()))
+            .isEqualTo(expectedAfterDelivery);
+        // The stale settlement refusal also leaves the region lease key and owner token intact.
+        assertThat(session.gs.capacityLeaseOwnerImage()).isEqualTo(leaseOwnersBefore);
+      } else {
+        assertThat(regionFenceImage(session)).isEqualTo(fencesBefore);
+        var settled = session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId());
+        assertThat(settled.get("account_denial_id", UUID.class)).isEqualTo(denialId);
+        assertThat(settled.get("account_denial_kind", String.class))
+            .isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED.name());
+      }
+      assertThat(fault.calls.get()).isOne();
+      assertThat(fault.outcomeReads.get()).isOne();
+      assertThat(session.capacityImage() + session.capacityDecisionImage())
+          .isEqualTo(accountBefore);
+      assertThat(session.genesis().tokenHash()).isEqualTo(credential.tokenSha256());
+      assertThat(session.genesis().confirmedAdmissionAtMillis()).isNull();
+      assertThat(session.gs.finalReadCalls()).isZero();
+    }
+  }
+
+  @Test
+  void lostExpiredEvaluationDenialSettlesThroughReadOnlyRecoveryAndReplaysOffline()
+      throws Exception {
+    try (Session session = session(CLOCK, 1, 2);
+        OriginalNewCredential credential = session.issue()) {
+      session.provisionCapacityRefusalBudget();
+      byte[] candidate = session.gs.physicalSession();
+      var request = session.capacityRequest;
+      String unchangedCapacity = session.capacityImage();
+      String transition = session.gsReceiptImage();
+      String chargeSql =
+          "SELECT account_denial_id, account_denial_kind, mutation_digest"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      var fault = dropExpiredCapacityDenial(session, request);
+      UUID denialId = fault.observedDenial.get();
+      assertExactAccountDenial(session, request, Failure.CAPACITY_EVALUATION_EXPIRED, denialId);
+      assertThat(session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId()).intoMap())
+          .containsEntry("account_denial_id", null)
+          .containsEntry("account_denial_kind", null)
+          .containsEntry("mutation_digest", request.mutationDigest());
+
+      session.stopCapacityServer();
+      session.capacityOwner = session.account.capacityOwner(CLOCK);
+      session.startCapacityServer();
+      session.startCapacityClient(fault.channels());
+      String retainedDecision = session.capacityDecisionImage();
+      Clock afterOpen = Clock.offset(CLOCK, Duration.ofSeconds(60));
+      Runnable retry =
+          () ->
+              session.gs.completeWithCoordinatorClock(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  afterOpen.millis() + 10_000L,
+                  session.capacityClient,
+                  request,
+                  afterOpen);
+      var recovered = assertThrows(CapacityRefusedException.class, retry::run);
+      assertThat(recovered.code()).isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
+      assertThat(recovered.durableDenialId()).isEqualTo(denialId);
+      var settled = session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId()).intoMap();
+      assertThat(settled)
+          .containsEntry("account_denial_id", denialId)
+          .containsEntry("account_denial_kind", Failure.CAPACITY_EVALUATION_EXPIRED.name())
+          .containsEntry("mutation_digest", request.mutationDigest());
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchSingle("SELECT count(*) FROM game_session_original_new_capacity_execution")
+                  .get(0, Long.class))
+          .isZero();
+
+      session.stopCapacityServer();
+      var offline = assertThrows(CapacityRefusedException.class, retry::run);
+      assertThat(offline.code()).isEqualTo(Failure.CAPACITY_EVALUATION_EXPIRED);
+      assertThat(offline.durableDenialId()).isEqualTo(denialId);
+      assertThat(fault.calls.get()).isOne();
+      assertThat(fault.outcomeReads.get()).isOne();
+      assertThat(session.gs.dsl().fetchSingle(chargeSql, request.admissionAttemptId()).intoMap())
+          .isEqualTo(settled);
+      assertThat(session.capacityImage()).isEqualTo(unchangedCapacity);
+      assertThat(session.capacityDecisionImage()).isEqualTo(retainedDecision);
+      assertThat(session.gsReceiptImage()).isEqualTo(transition);
+      assertThat(session.genesis().tokenHash()).isEqualTo(credential.tokenSha256());
+      assertThat(session.genesis().confirmedAdmissionAtMillis()).isNull();
+      assertProvisionalUnchanged(session, candidate);
+    }
+  }
+
+  @Test
+  void expiryWithoutRefusalBudgetKeepsExactGameSessionReserveUnsettled() throws Exception {
+    try (Session session = session();
+        OriginalNewCredential credential = session.issue();
+        var worker = Executors.newSingleThreadExecutor();
+        var lock = session.account.dataSource.getConnection()) {
+      var request = session.capacityRequest;
+      assertThat(request.evidence().permitsCreation()).isTrue();
+      byte[] candidate = session.gs.physicalSession();
+      String accountBefore = session.capacityImage() + session.capacityDecisionImage();
+      String transitionsBefore = session.gsReceiptImage();
+      String chargeLookup =
+          "SELECT tenant_id, admission_id, mutation_digest, account_denial_id"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      assertThat(session.gs.dsl().fetchOne(chargeLookup, request.admissionAttemptId())).isNull();
+
+      int blocker = lockGameSessionUsage(lock, request.identity().tenantId());
+      // Start the worker thread before narrowing the window for reaching the actual SQL lock.
+      worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
+      waitForDatabaseTime(session.dsl, request.evidence().expiresAt().minusSeconds(3));
+      var result = worker.submit(() -> session.complete(request));
+      try {
+        requireUsageWaitBeforeExpiry(session.dsl, blocker, request.evidence().expiresAt());
+        // The actual Account owner is waiting on the held row, after Game Session precharges.
+        assertThat(session.gs.dsl().fetchOne(chargeLookup, request.admissionAttemptId()))
+            .isNotNull();
+        waitForDatabaseTime(session.dsl, request.evidence().expiresAt());
+      } finally {
+        lock.rollback();
+      }
+      var uncertain =
+          assertThrows(
+                  java.util.concurrent.ExecutionException.class,
+                  () -> result.get(3, TimeUnit.SECONDS))
+              .getCause();
+      assertThat(uncertain)
+          .isInstanceOf(IllegalStateException.class)
+          .isNotInstanceOf(CapacityRefusedException.class);
+      assertThat(uncertain.getCause()).isInstanceOf(StatusRuntimeException.class);
+      assertCapacityFailure(
+          (StatusRuntimeException) uncertain.getCause(),
+          Status.Code.UNAVAILABLE,
+          "ENTITLEMENT_UNAVAILABLE");
+
+      var retained = session.gs.dsl().fetchSingle(chargeLookup, request.admissionAttemptId());
+      assertThat(retained.get("tenant_id", UUID.class)).isEqualTo(request.identity().tenantId());
+      assertThat(retained.get("admission_id", UUID.class))
+          .isEqualTo(request.identity().admissionId());
+      assertThat(retained.get("mutation_digest", String.class)).isEqualTo(request.mutationDigest());
+      assertThat(retained.get("account_denial_id", UUID.class)).isNull();
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchSingle("SELECT count(*) FROM game_session_original_new_capacity_execution")
+                  .get(0, Long.class))
+          .isZero();
+      assertThat(session.capacityImage() + session.capacityDecisionImage())
+          .isEqualTo(accountBefore);
+      assertThat(session.gsReceiptImage()).isEqualTo(transitionsBefore);
+      assertThat(session.genesis().tokenHash()).isEqualTo(credential.tokenSha256());
+      assertProvisionalUnchanged(session, candidate);
+    }
+  }
+
+  private static DropFirstCapacityCommitResponse dropExpiredCapacityDenial(
+      Session session, TenantCapacityAdmission.Request request) throws Exception {
+    assertThat(CLOCK.instant()).isBefore(request.evidence().expiresAt());
+    session.gs.claimCapacitySendForControlledRecovery(
+        request, Clock.fixed(request.evidence().evaluatedAt(), ZoneOffset.UTC));
+    // The creating send claim already committed. Delay delivery of the original request
+    // until both owner clocks establish expiry of the same retained evaluation.
+    Instant expiry = request.evidence().expiresAt();
+    long untilExpiryMillis = Math.max(0, expiry.toEpochMilli() - CLOCK.millis());
+    long clockWaitDeadline =
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(untilExpiryMillis + 5_000L);
+    Instant postgresTime = Instant.MIN;
+    // One dedicated connection, acquired before the deadline matters; each poll is then bounded
+    // by the remaining time, including its network wait.
+    try (var pollConnection = session.account.dataSource.getConnection()) {
+      var pollSql = DSL.using(pollConnection, SQLDialect.POSTGRES);
+      while (CLOCK.instant().isBefore(expiry) || postgresTime.isBefore(expiry)) {
+        long remainingNanos = clockWaitDeadline - System.nanoTime();
+        if (remainingNanos <= 0) {
+          throw new AssertionError(
+              "JVM and PostgreSQL clocks did not both reach capacity evidence expiry"
+                  + " (jvmTime="
+                  + CLOCK.instant()
+                  + ", postgresTime="
+                  + postgresTime
+                  + ")");
+        }
+        int queryTimeoutSeconds =
+            Math.max(1, (int) Math.ceil((double) remainingNanos / TimeUnit.SECONDS.toNanos(1)));
+        pollConnection.setNetworkTimeout(
+            Runnable::run, (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+        var clockQuery = pollSql.resultQuery("SELECT clock_timestamp()");
+        clockQuery.queryTimeout(queryTimeoutSeconds);
+        postgresTime =
+            Objects.requireNonNull(
+                    clockQuery.fetchOne(0, OffsetDateTime.class),
+                    "PostgreSQL clock returned no time")
+                .toInstant();
+        remainingNanos = clockWaitDeadline - System.nanoTime();
+        if (remainingNanos <= 0) {
+          throw new AssertionError(
+              "PostgreSQL clock poll exceeded the shared expiry wait deadline"
+                  + " (jvmTime="
+                  + CLOCK.instant()
+                  + ", postgresTime="
+                  + postgresTime
+                  + ")");
+        }
+        if (CLOCK.instant().isBefore(expiry) || postgresTime.isBefore(expiry)) {
+          TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(10), remainingNanos));
+        }
+      }
+    }
+    assertThat(CLOCK.instant()).isAfterOrEqualTo(expiry);
+    assertThat(postgresTime).isAfterOrEqualTo(expiry);
+    var fault = new DropFirstCapacityCommitResponse(request, Failure.CAPACITY_EVALUATION_EXPIRED);
+    session.startCapacityClient(fault.channels());
+    var lost =
+        assertThrows(
+            StatusRuntimeException.class,
+            () -> session.capacityClient.commit(request, CLOCK.millis() + 5_000L));
+    assertThat(lost.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(fault.successfullyDropped).isTrue();
+    return fault;
+  }
+
+  /** Changes one completed, exact authenticated response into plain caller-facing UNAVAILABLE. */
+  private static final class DropFirstCapacityCommitResponse implements ClientInterceptor {
+    private final TenantCapacityAdmission.Request exact;
+    // Null selects the exact successful reservation instead of a typed refusal.
+    private final Failure expectedKind;
+    private Consumer<CommitTenantCapacityAdmissionResponse> beforeOutcomeDelivery;
+    final java.util.concurrent.atomic.AtomicInteger calls =
+        new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger outcomeReads =
+        new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger reservationReads =
+        new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicReference<UUID> observedDenial =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    final java.util.concurrent.atomic.AtomicReference<TenantCapacityAdmission.Result>
+        observedReservation = new java.util.concurrent.atomic.AtomicReference<>();
+    final java.util.concurrent.atomic.AtomicBoolean successfullyDropped =
+        new java.util.concurrent.atomic.AtomicBoolean();
+
+    DropFirstCapacityCommitResponse(TenantCapacityAdmission.Request exact, Failure expectedKind) {
+      this.exact = exact;
+      this.expectedKind = expectedKind;
+    }
+
+    @Override
+    public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+        MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
+      var delegate = next.newCall(method, options);
+      boolean outcomeRead =
+          net.firedevops.firemud.account.v1.AccountServiceGrpc
+              .getReadTenantCapacityAdmissionOutcomeMethod()
+              .getFullMethodName()
+              .equals(method.getFullMethodName());
+      boolean reservationRead =
+          net.firedevops.firemud.account.v1.AccountServiceGrpc
+              .getReadTenantCapacityAdmissionReservationMethod()
+              .getFullMethodName()
+              .equals(method.getFullMethodName());
+      if (outcomeRead || reservationRead) {
+        (outcomeRead ? outcomeReads : reservationReads).incrementAndGet();
+        // Either retained read can return the original reservation to the recovering caller.
+        var beforeDelivery = beforeOutcomeDelivery;
+        if (beforeDelivery == null) return delegate;
+        return new SimpleForwardingClientCall<ReqT, RespT>(delegate) {
+          @Override
+          public void start(Listener<RespT> listener, Metadata headers) {
+            super.start(
+                new SimpleForwardingClientCallListener<RespT>(listener) {
+                  @Override
+                  public void onMessage(RespT message) {
+                    if (message instanceof CommitTenantCapacityAdmissionResponse response) {
+                      beforeDelivery.accept(response);
+                    }
+                    super.onMessage(message);
+                  }
+                },
+                headers);
+          }
+        };
+      }
+      if (!net.firedevops.firemud.account.v1.AccountServiceGrpc
+              .getCommitTenantCapacityAdmissionMethod()
+              .getFullMethodName()
+              .equals(method.getFullMethodName())
+          || calls.incrementAndGet() != 1) {
+        return delegate;
+      }
+      return new SimpleForwardingClientCall<ReqT, RespT>(delegate) {
+        @Override
+        public void start(Listener<RespT> listener, Metadata headers) {
+          super.start(
+              new SimpleForwardingClientCallListener<RespT>(listener) {
+                private UUID withheld;
+                private TenantCapacityAdmission.Result withheldReservation;
+
+                @Override
+                public void onMessage(RespT message) {
+                  if (message instanceof CommitTenantCapacityAdmissionResponse response) {
+                    var refusal =
+                        TenantCapacityAdmissionGrpcCodec.readRefusalDetails(exact, response);
+                    if (expectedKind == null && refusal.isEmpty()) {
+                      var reservation =
+                          TenantCapacityAdmissionGrpcCodec.requireResponse(exact, response);
+                      if (reservation.state() == TenantCapacityAdmission.State.RESERVED) {
+                        withheldReservation = reservation;
+                        return;
+                      }
+                    }
+                    if (refusal.isPresent()
+                        && refusal.orElseThrow().code() == expectedKind
+                        && refusal.orElseThrow().durableDenialId() != null) {
+                      withheld = refusal.orElseThrow().durableDenialId();
+                      return;
+                    }
+                  }
+                  super.onMessage(message);
+                }
+
+                @Override
+                public void onClose(Status status, Metadata trailers) {
+                  if (status.isOk() && (withheld != null || withheldReservation != null)) {
+                    observedDenial.set(withheld);
+                    observedReservation.set(withheldReservation);
+                    successfullyDropped.set(true);
+                    super.onClose(Status.UNAVAILABLE, new Metadata());
+                    return;
+                  }
+                  super.onClose(status, trailers);
+                }
+              },
+              headers);
+        }
+      };
+    }
+
+    GrpcChannelFactory channels() {
+      return new GrpcChannelFactory() {
+        @Override
+        public ManagedChannel buildChannelWithoutRetries(
+            String target,
+            int defaultPort,
+            CommonGrpcClientProperties properties,
+            boolean keepAlive)
+            throws javax.net.ssl.SSLException {
+          var channel =
+              super.buildChannelWithoutRetries(target, defaultPort, properties, keepAlive);
+          return withCapacityInterceptor(channel, DropFirstCapacityCommitResponse.this);
+        }
+      };
     }
   }
 
@@ -605,7 +1628,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               .gs
               .dsl()
               .fetchSingle(
-                  "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                  "SELECT * FROM game_session_capacity_evidence_charge WHERE"
+                      + " admission_attempt_id=?",
                   first.admissionAttemptId());
       assertThat(firstCharge.get("account_denial_id", UUID.class)).isEqualTo(denialId);
       assertProvisionalUnchanged(session, firstCandidate);
@@ -619,25 +1643,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       session.startCapacityServer();
       var second = session.gs.prepareSecondAdmission();
-      var secondLease =
-          session
-              .client
-              .acquire(
-                  second.requestId(),
-                  session.jwt,
-                  second.candidate(),
-                  session.gs.target(),
-                  second.generation())
-              .originalLeaseEvidence();
-      second.install(secondLease);
-      var scope = session.account.capacityScope(session.gs.target());
-      var secondRequest =
-          session.evaluateCapacity(
-              scope,
-              session.targetSelector(second.requestId(), scope),
-              second.candidate(),
-              second.decisionId());
-      session.finalizeLease(secondLease, second.decisionId());
+      assertThatThrownBy(session.gs::prepareSecondAdmission)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Second admission has already been prepared");
+      var secondRequest = session.prepareSecondCapacityRequest(second);
       assertThat(secondRequest.evidence().quota())
           .isPositive()
           .isEqualTo(session.capacityRequest.evidence().quota());
@@ -661,6 +1670,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.finalReadCalls()).isOne();
       assertProvisionalUnchanged(session, firstCandidate);
 
+      session.stopCapacityServer();
+      var replayAfterSlotReuse =
+          assertThrows(CapacityRefusedException.class, () -> session.complete(first));
+      assertThat(replayAfterSlotReuse.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+      assertThat(replayAfterSlotReuse.durableDenialId()).isEqualTo(denialId);
+
       var charges =
           session
               .gs
@@ -671,11 +1686,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(charges).hasSize(2).contains(firstCharge);
       var secondCharge =
           charges.stream()
-              .filter(
-                  charge ->
-                      secondRequest
-                          .admissionAttemptId()
-                          .equals(charge.get("admission_attempt_id", UUID.class)))
+              .filter(charge ->
+                  secondRequest
+                      .admissionAttemptId()
+                      .equals(charge.get("admission_attempt_id", UUID.class)))
               .findFirst()
               .orElseThrow();
       assertThat(secondCharge.get("account_denial_id", UUID.class)).isNull();
@@ -702,12 +1716,18 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       Session session, TenantCapacityAdmission.Request request, CapacityRefusedException denial) {
     assertThat(denial.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
     UUID denialId = denial.durableDenialId();
+    assertExactAccountDenial(session, request, denial.code(), denialId);
+    return denialId;
+  }
+
+  private static void assertExactAccountDenial(
+      Session session, TenantCapacityAdmission.Request request, Failure kind, UUID denialId) {
     assertThat(denialId).isNotNull();
     var decision =
         session.dsl.fetchSingle(
             "SELECT * FROM account_capacity_origin_decisions WHERE decision_id=?", denialId);
     assertThat(decision.get("decision", String.class)).isEqualTo("NO_ACCEPT");
-    assertThat(decision.get("refusal_code", String.class)).isEqualTo("CAPACITY_QUOTA_EXCEEDED");
+    assertThat(decision.get("refusal_code", String.class)).isEqualTo(kind.name());
     assertThat(decision.get("admission_attempt_id", UUID.class))
         .isEqualTo(request.admissionAttemptId());
     assertThat(decision.get("canonical_payload", byte[].class))
@@ -718,15 +1738,17 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 .fetchSingle("SELECT count(*) FROM account_tenant_capacity_reservations")
                 .get(0, Long.class))
         .isZero();
-    return denialId;
   }
 
   @Test
   void exactRetainedEvaluationOutsideOwnerWindowIsStaleWithoutOwnerMutation() throws Exception {
     try (Session session = session()) {
-      waitForDatabaseTime(session.dsl, session.capacityRequest.evidence().expiresAt());
+      // An expired creating evaluation instead needs a durable, budgeted NO_ACCEPT receipt.
+      var request = session.retainControlledEvaluation(false, null);
+      assertThat(request.evidence().permitsCreation()).isFalse();
+      waitForDatabaseTime(session.dsl, request.evidence().expiresAt());
       assertCapacityRefusalWithoutMutation(
-          session, session.capacityRequest, Status.Code.UNAVAILABLE, "CAPACITY_ADMISSION_STALE");
+          session, request, Status.Code.UNAVAILABLE, "CAPACITY_ADMISSION_STALE");
     }
   }
 
@@ -734,8 +1756,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   void capacityOwnerAcceptsFreshEvidenceWhenItsApplicationClockTrailsPostgres() throws Exception {
     try (Session session = session()) {
       var evidence = session.capacityRequest.evidence();
-      Clock behindEvidence = Clock.fixed(evidence.evaluatedAt().minusSeconds(1), ZoneOffset.UTC);
-      assertThat(behindEvidence.instant()).isBefore(evidence.evaluatedAt());
+      Instant callerNotBefore =
+          Instant.ofEpochSecond(
+              session.account.committedCandidate.identity().notBeforeEpochSecond());
+      Clock behindEvidence = Clock.fixed(evidence.evaluatedAt().minusNanos(1), ZoneOffset.UTC);
+      assertThat(behindEvidence.instant())
+          .isAfterOrEqualTo(callerNotBefore)
+          .isBefore(evidence.evaluatedAt());
       assertThat(AccountTenantCapacityRepository.databaseNow(session.dsl))
           .isAfterOrEqualTo(evidence.evaluatedAt());
 
@@ -754,62 +1781,139 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void applicationAuthorityCutoffAfterReservationStagingRollsBackWhileDatabaseEvidenceIsFresh()
+      throws Exception {
+    try (Session session = session()) {
+      var request = session.retainControlledEvaluation(true, null);
+      var evidence = request.evidence();
+      var caller = session.account.committedCandidate.identity();
+      Instant stillCurrent = evidence.evaluatedAt().minusNanos(1);
+      assertThat(stillCurrent)
+          .isAfterOrEqualTo(Instant.ofEpochSecond(caller.notBeforeEpochSecond()))
+          .isBefore(evidence.evaluatedAt());
+      Instant callerCutoff = Instant.ofEpochSecond(caller.expiresAtEpochSecond());
+      assertThat(stillCurrent).isBefore(callerCutoff);
+      assertThat(AccountTenantCapacityRepository.databaseNow(session.dsl))
+          .isBefore(evidence.expiresAt());
+      String before = session.capacityImage() + session.capacityDecisionImage();
+      var staged = new java.util.concurrent.atomic.AtomicBoolean();
+      Clock appClock = org.mockito.Mockito.mock(Clock.class);
+      org.mockito.Mockito.when(appClock.instant())
+          .thenAnswer(ignored -> {
+            if (!org.springframework.transaction.support.TransactionSynchronizationManager
+                .isActualTransactionActive()) return stillCurrent;
+            // session.dsl is backed by TransactionAwareDataSourceProxy over the very same data
+            // source used by capacityOwner; only the enlisted thread can see the staged row.
+            boolean reservationStaged =
+                session.dsl.fetchExists(
+                    DSL.selectOne()
+                        .from(DSL.table("account_tenant_capacity_reservations"))
+                        .where(
+                            DSL.field("request_id", UUID.class)
+                                .eq(request.identity().requestId())));
+            if (!reservationStaged) return stillCurrent;
+            assertThat(AccountTenantCapacityRepository.databaseNow(session.dsl))
+                .isBefore(evidence.expiresAt());
+            staged.set(true);
+            return callerCutoff;
+          });
+
+      assertThatThrownBy(() -> session.account.capacityOwner(appClock).commit(request, GS))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityRepository.CapacityException.class,
+              failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
+      assertThat(staged).isTrue();
+      assertThat(session.capacityImage() + session.capacityDecisionImage()).isEqualTo(before);
+
+      var stillEligible = session.account.capacityOwner(Clock.fixed(stillCurrent, ZoneOffset.UTC));
+      assertThat(stillEligible.commit(request, GS).state())
+          .isEqualTo(TenantCapacityAdmission.State.RESERVED);
+    }
+  }
+
+  @Test
   void actualUsageLockWaitAcrossExpiryCannotCreateAReservationEvenWithAFrozenOwnerClock()
       throws Exception {
     try (Session session = session();
         var worker = Executors.newSingleThreadExecutor();
         var lock = session.account.dataSource.getConnection()) {
+      // Exercise the same owner, transaction, and SQL path on the worker before timing the
+      // actual lock wait. Non-creating evidence makes the warm-up refuse without a reservation.
+      var warmup = session.retainControlledEvaluation(false, null);
+      session.provisionCapacityRefusalBudget();
+      var warmupOwner = session.account.capacityOwner(CLOCK);
+      assertThatThrownBy(
+              () -> worker.submit(() -> warmupOwner.commit(warmup, GS)).get(5, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(AccountTenantCapacityRepository.CapacityException.class)
+          .hasStackTraceContaining("TENANT_BILLING_BLOCKED");
+      int blocker = lockGameSessionUsage(lock, warmup.identity().tenantId());
       var request = session.retainControlledEvaluation(true, null);
-      // Wait outside the owner transaction so the actual lock wait fits its five-second budget.
-      waitForDatabaseTime(session.dsl, request.evidence().expiresAt().minusSeconds(2));
-      lock.setAutoCommit(false);
-      int blocker;
-      try (var statement = lock.createStatement();
-          var pid = statement.executeQuery("SELECT pg_backend_pid()")) {
-        assertThat(pid.next()).isTrue();
-        blocker = pid.getInt(1);
-      }
-      try (var statement =
-          lock.prepareStatement(
-              "SELECT * FROM account_tenant_capacity_usage WHERE tenant_uuid = ? "
-                  + "AND owner_service = 'game-session-service' FOR UPDATE")) {
-        statement.setObject(1, request.identity().tenantId());
-        try (var usage = statement.executeQuery()) {
-          assertThat(usage.next()).isTrue();
-        }
-      }
       String before = session.capacityImage();
       var owner =
           session.account.capacityOwner(
               Clock.fixed(request.evidence().evaluatedAt(), ZoneOffset.UTC));
+      // The owner has a five-second transaction budget. Start within it, with enough
+      // time for the physical row wait to register before the retained evidence expires.
+      var expiry = request.evidence().expiresAt();
+      waitForDatabaseTime(session.dsl, expiry.minusSeconds(3));
+      Instant beforeSubmit = AccountTenantCapacityRepository.databaseNow(session.dsl);
+      assertThat(beforeSubmit).as("database time before submitting the owner").isBefore(expiry);
       var result = worker.submit(() -> owner.commit(request, GS));
       try {
-        long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-        boolean waiting;
-        do {
-          waiting =
-              session
-                  .dsl
-                  .fetchSingle(
-                      "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
-                          + "? = ANY(pg_blocking_pids(pid)) "
-                          + "AND query LIKE 'SELECT * FROM account_tenant_capacity_usage%')",
-                      blocker)
-                  .get(0, boolean.class);
-          if (!waiting) Thread.sleep(10);
-        } while (!waiting && System.nanoTime() < waitUntil);
-        assertThat(waiting).as("the actual owner must wait on the held usage row").isTrue();
+        requireUsageWaitBeforeExpiry(session.dsl, blocker, request.evidence().expiresAt());
         waitForDatabaseTime(session.dsl, request.evidence().expiresAt());
       } finally {
         lock.rollback();
       }
       assertThatThrownBy(() -> result.get(3, TimeUnit.SECONDS))
           .hasCauseInstanceOf(AccountTenantCapacityRepository.CapacityException.class)
-          .hasStackTraceContaining("CAPACITY_ADMISSION_STALE");
+          .hasStackTraceContaining("CAPACITY_EVALUATION_EXPIRED");
       assertThat(session.capacityImage()).isEqualTo(before);
       assertThat(session.dsl.fetchCount(DSL.table("account_tenant_capacity_reservations")))
           .isZero();
     }
+  }
+
+  private static int lockGameSessionUsage(java.sql.Connection lock, UUID tenantId)
+      throws java.sql.SQLException {
+    lock.setAutoCommit(false);
+    int blocker;
+    try (var statement = lock.createStatement();
+        var pid = statement.executeQuery("SELECT pg_backend_pid()")) {
+      assertThat(pid.next()).isTrue();
+      blocker = pid.getInt(1);
+    }
+    try (var statement =
+        lock.prepareStatement(
+            "SELECT * FROM account_tenant_capacity_usage WHERE tenant_uuid = ? "
+                + "AND owner_service = 'game-session-service' FOR UPDATE")) {
+      statement.setObject(1, tenantId);
+      try (var usage = statement.executeQuery()) {
+        assertThat(usage.next()).isTrue();
+      }
+    }
+    return blocker;
+  }
+
+  private static void requireUsageWaitBeforeExpiry(DSLContext dsl, int blocker, Instant expiry)
+      throws InterruptedException {
+    long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    java.time.OffsetDateTime waitStartedAt;
+    do {
+      waitStartedAt =
+          dsl.fetchSingle(
+                  "SELECT min(waiter.waitstart) FROM pg_locks waiter "
+                      + "JOIN pg_stat_activity activity ON activity.pid = waiter.pid "
+                      + "WHERE NOT waiter.granted AND ? = ANY(pg_blocking_pids(waiter.pid)) "
+                      + "AND activity.query LIKE 'SELECT * FROM account_tenant_capacity_usage%'",
+                  blocker)
+              .get(0, java.time.OffsetDateTime.class);
+      if (waitStartedAt == null) Thread.sleep(10);
+    } while (waitStartedAt == null && System.nanoTime() < waitUntil);
+    assertThat(waitStartedAt).as("the actual owner must wait on the held usage row").isNotNull();
+    assertThat(waitStartedAt.toInstant())
+        .as("the database recorded the usage lock wait starting before expiry")
+        .isBefore(expiry);
   }
 
   private static void waitForDatabaseTime(DSLContext dsl, Instant target) {
@@ -829,6 +1933,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     byte[] candidate = session.gs.physicalSession();
     assertThat(candidate).isNotNull();
     String before = session.capacityImage() + session.durableImage();
+    String beforeDecision = session.capacityDecisionImage();
     assertCapacityFailure(
         assertThrows(
             StatusRuntimeException.class,
@@ -836,6 +1941,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         status,
         code);
     assertThat(session.capacityImage() + session.durableImage()).isEqualTo(before);
+    assertThat(session.capacityDecisionImage()).isEqualTo(beforeDecision);
     assertProvisionalUnchanged(session, candidate);
   }
 
@@ -866,23 +1972,22 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           session, quotaRefusal, Status.Code.ALREADY_EXISTS, "IDEMPOTENCY_CONFLICT");
       var player = (TenantCapacityAdmission.PlayerContext) session.capacityRequest.context();
       try (var replayCaller = Executors.newVirtualThreadPerTaskExecutor()) {
-        session.serializable.executeWithoutResult(
-            status -> {
-              assertThat(
-                      session.dsl.fetchOne(
-                          "SELECT account_uuid FROM accounts WHERE account_uuid = ? FOR UPDATE",
-                          player.accountId()))
-                  .isNotNull();
-              assertThat(
-                      CompletableFuture.supplyAsync(
-                              () ->
-                                  session.capacityClient.commit(
-                                      session.capacityRequest, CLOCK.millis() + 5_000L),
-                              replayCaller)
-                          .orTimeout(6L, TimeUnit.SECONDS)
-                          .join())
-                  .isEqualTo(first);
-            });
+        session.serializable.executeWithoutResult(status -> {
+          assertThat(
+                  session.dsl.fetchOne(
+                      "SELECT account_uuid FROM accounts WHERE account_uuid = ? FOR UPDATE",
+                      player.accountId()))
+              .isNotNull();
+          assertThat(
+                  CompletableFuture.supplyAsync(
+                          () ->
+                              session.capacityClient.commit(
+                                  session.capacityRequest, CLOCK.millis() + 5_000L),
+                          replayCaller)
+                      .orTimeout(6L, TimeUnit.SECONDS)
+                      .join())
+              .isEqualTo(first);
+        });
       }
       assertThat(session.capacityImage() + session.durableImage()).isEqualTo(before);
       assertThat(session.capacityDecisionImage()).isEqualTo(retainedDecision);
@@ -897,10 +2002,28 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 .gs
                 .dsl()
                 .fetchSingle(
-                    "SELECT status FROM game_session_canonical_binding_transition WHERE transition_id = ?",
+                    "SELECT status FROM game_session_canonical_binding_transition WHERE"
+                        + " transition_id = ?",
                     session.gs.decisionId())
                 .get(0, String.class))
         .isEqualTo("PROVISIONAL");
+  }
+
+  private static java.util.Map<String, String> withoutLeaseValues(
+      java.util.Map<String, String> image) {
+    var result = new java.util.TreeMap<>(image);
+    result.keySet().removeIf(key -> key.startsWith("redis:tick-executor-lease:"));
+    return result;
+  }
+
+  private static java.util.List<Long> regionFenceImage(Session session) {
+    return session
+        .gs
+        .dsl()
+        .fetch(
+            "SELECT executor_fence FROM game_session_region_runtime_status"
+                + " ORDER BY tenant_id, game_instance_id, region_id")
+        .getValues("executor_fence", Long.class);
   }
 
   private static void assertCapacityFailure(
@@ -925,6 +2048,159 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     return new Session(capacityClock, maximumActiveRecords, maximumRetainedRecords);
   }
 
+  private static ManagedChannel withCapacityInterceptor(
+      ManagedChannel channel, ClientInterceptor interceptor) {
+    Channel intercepted = ClientInterceptors.intercept(channel, interceptor);
+    return new ManagedChannel() {
+      @Override
+      public ManagedChannel shutdown() {
+        channel.shutdown();
+        return this;
+      }
+
+      @Override
+      public ManagedChannel shutdownNow() {
+        channel.shutdownNow();
+        return this;
+      }
+
+      @Override
+      public boolean isShutdown() {
+        return channel.isShutdown();
+      }
+
+      @Override
+      public boolean isTerminated() {
+        return channel.isTerminated();
+      }
+
+      @Override
+      public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+        return channel.awaitTermination(timeout, unit);
+      }
+
+      @Override
+      public String authority() {
+        return intercepted.authority();
+      }
+
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(
+          MethodDescriptor<ReqT, RespT> method, CallOptions options) {
+        return intercepted.newCall(method, options);
+      }
+    };
+  }
+
+  private static final class CapacityCommitCountingChannelFactory extends GrpcChannelFactory {
+    private final GrpcChannelFactory delegateFactory;
+    private final AtomicInteger commitCalls;
+    private final AtomicInteger outcomeCalls;
+    private final AtomicInteger reservationCalls;
+
+    CapacityCommitCountingChannelFactory(
+        GrpcChannelFactory delegateFactory,
+        AtomicInteger commitCalls,
+        AtomicInteger outcomeCalls,
+        AtomicInteger reservationCalls) {
+      this.delegateFactory = Objects.requireNonNull(delegateFactory);
+      this.commitCalls = Objects.requireNonNull(commitCalls);
+      this.outcomeCalls = Objects.requireNonNull(outcomeCalls);
+      this.reservationCalls = Objects.requireNonNull(reservationCalls);
+    }
+
+    @Override
+    public ManagedChannel buildChannelWithoutRetries(
+        String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
+        throws javax.net.ssl.SSLException {
+      ManagedChannel channel =
+          delegateFactory.buildChannelWithoutRetries(target, defaultPort, properties, keepAlive);
+      return withCapacityInterceptor(
+          channel,
+          new ClientInterceptor() {
+            @Override
+            public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
+              if (net.firedevops.firemud.account.v1.AccountServiceGrpc
+                  .getCommitTenantCapacityAdmissionMethod()
+                  .getFullMethodName()
+                  .equals(method.getFullMethodName())) {
+                commitCalls.incrementAndGet();
+              }
+              if (net.firedevops.firemud.account.v1.AccountServiceGrpc
+                  .getReadTenantCapacityAdmissionOutcomeMethod()
+                  .getFullMethodName()
+                  .equals(method.getFullMethodName())) {
+                outcomeCalls.incrementAndGet();
+              }
+              if (net.firedevops.firemud.account.v1.AccountServiceGrpc
+                  .getReadTenantCapacityAdmissionReservationMethod()
+                  .getFullMethodName()
+                  .equals(method.getFullMethodName())) {
+                reservationCalls.incrementAndGet();
+              }
+              return next.newCall(method, options);
+            }
+          });
+    }
+  }
+
+  /** Records each Account confirmation request the Game Session lease client sends. */
+  private static final class ConfirmationCapturingChannelFactory extends GrpcChannelFactory {
+    private final java.util.List<
+            net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest>
+        confirmations;
+
+    ConfirmationCapturingChannelFactory(
+        java.util.List<net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest>
+            confirmations) {
+      this.confirmations = Objects.requireNonNull(confirmations);
+    }
+
+    @Override
+    public ManagedChannel buildChannel(
+        String target,
+        int defaultPort,
+        CommonGrpcClientProperties properties,
+        boolean keepAlive,
+        net.firedevops.firemud.common.grpc.ResolvedGrpcTlsMaterial tlsMaterial)
+        throws javax.net.ssl.SSLException {
+      return capturing(super.buildChannel(target, defaultPort, properties, keepAlive, tlsMaterial));
+    }
+
+    @Override
+    public ManagedChannel buildChannelWithoutRetries(
+        String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
+        throws javax.net.ssl.SSLException {
+      return capturing(
+          super.buildChannelWithoutRetries(target, defaultPort, properties, keepAlive));
+    }
+
+    private ManagedChannel capturing(ManagedChannel channel) {
+      return withCapacityInterceptor(
+          channel,
+          new ClientInterceptor() {
+            @Override
+            public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
+              return new io.grpc.ForwardingClientCall.SimpleForwardingClientCall<>(
+                  next.newCall(method, options)) {
+                @Override
+                public void sendMessage(ReqT message) {
+                  if (message
+                      instanceof
+                      net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest
+                          confirmation) {
+                    confirmations.add(confirmation);
+                  }
+                  super.sendMessage(message);
+                }
+              };
+            }
+          });
+    }
+  }
+
   private final class Session implements AutoCloseable {
     private final AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.PhysicalRedisFixture
         redis =
@@ -935,7 +2211,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private CanonicalGameplayAdmissionDecisionReadClient reverse;
     private AccountOriginalNewFinalAdmissionGrpcReadClient finalRead;
     private AccountGameplayAdmissionLeaseClient client;
+    private final java.util.List<
+            net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest>
+        confirmations = new java.util.concurrent.CopyOnWriteArrayList<>();
     private AccountTenantCapacityClient capacityClient;
+    private final AtomicInteger capacityCommitRpcCalls = new AtomicInteger();
+    private final AtomicInteger capacityOutcomeRpcCalls = new AtomicInteger();
+    private final AtomicInteger capacityReservationRpcCalls = new AtomicInteger();
     private net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner capacityOwner;
     private net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
         capacityRequest;
@@ -1037,7 +2319,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             Files.createDirectory(
                 temporaryDirectory.resolve("actual-final-pki-" + UUID.randomUUID()));
         pki =
-            LoopbackMtlsTestPki.create(
+            LoopbackMtlsTestPki.createWithDirectSignedLeafRead(
                 pkiDirectory,
                 "Actual final composition test CA",
                 new LoopbackMtlsTestPki.IdentitySpec("account", ACCOUNT, true),
@@ -1068,10 +2350,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 .acquire(requestId, jwt, gs.candidate(), gs.target(), gs.generation())
                 .originalLeaseEvidence();
         gs.installActualCandidate(lease, maximumActiveRecords, maximumRetainedRecords);
+        // Finalize within the short lease; the slower capacity evaluation follows.
+        finalizeLease(lease, gs.decisionId());
         var scope = account.capacityScope(gs.target());
         targetSelector = targetSelector(requestId, scope);
         capacityRequest = evaluateCapacity(scope, targetSelector, gs.candidate(), gs.decisionId());
-        finalizeLease(lease, gs.decisionId());
       } catch (Exception | Error failure) {
         try {
           close();
@@ -1083,7 +2366,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
 
     private void startCapacityServer() throws Exception {
-      if (capacityClient != null) capacityClient.close();
       capacityServer =
           new net.firedevops.firemud.accountservice.service.impl.AccountTenantCapacityGrpcService(
                   capacityOwner, "test")
@@ -1092,13 +2374,22 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   pki.keyManagerFactory(pki.identity("account")),
                   pki.trustManagerFactory());
       capacityServer.start();
+      startCapacityClient(new GrpcChannelFactory());
+    }
+
+    private void startCapacityClient(GrpcChannelFactory channels) throws Exception {
+      if (capacityClient != null) capacityClient.close();
       var capacityEndpoints = new ServiceEndpointsProperties();
       capacityEndpoints.setAccountService("localhost:" + capacityServer.getPort());
       capacityClient =
           new AccountTenantCapacityClient(
               capacityEndpoints,
               pki.clientProperties(pkiDirectory, pki.identity("gs-client")),
-              new GrpcChannelFactory(),
+              new CapacityCommitCountingChannelFactory(
+                  channels,
+                  capacityCommitRpcCalls,
+                  capacityOutcomeRpcCalls,
+                  capacityReservationRpcCalls),
               "test",
               CLOCK);
       capacityClient.init();
@@ -1160,6 +2451,23 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .withDigest();
     }
 
+    private TenantCapacityAdmission.Request prepareSecondCapacityRequest(
+        CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture.SecondAdmission second) {
+      var secondLease =
+          client
+              .acquire(
+                  second.requestId(), jwt, second.candidate(), gs.target(), second.generation())
+              .originalLeaseEvidence();
+      second.install(secondLease);
+      finalizeLease(secondLease, second.decisionId());
+      var scope = account.capacityScope(gs.target());
+      return evaluateCapacity(
+          scope,
+          targetSelector(second.requestId(), scope),
+          second.candidate(),
+          second.decisionId());
+    }
+
     private void finalizeLease(
         AccountGameplayAdmissionLeaseEvidence originalLease, UUID decisionId) {
       var finalized =
@@ -1210,7 +2518,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           new AccountGameplayAdmissionLeaseClient(
               endpoints,
               pki.clientProperties(pkiDirectory, pki.identity("gs-client")),
-              new GrpcChannelFactory(),
+              new ConfirmationCapturingChannelFactory(confirmations),
               "test");
       client.init();
     }
@@ -1234,10 +2542,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
 
     private void provisionCapacityRefusalBudget() {
-      dsl.execute(
-          "INSERT INTO account_capacity_origin_refusal_budget (tenant_uuid,maximum_refusals) VALUES (?,?)",
-          capacityRequest.identity().tenantId(),
-          1);
+      serializable.executeWithoutResult(status -> {
+        var budgets = new AccountCapacityRefusalBudgetRepository(dsl);
+        budgets.provision(capacityRequest.identity().tenantId(), 1);
+        assertThat(budgets.requireReady(capacityRequest.identity().tenantId(), 1, 1)).isEqualTo(1);
+      });
     }
 
     private void stopCapacityServer() throws InterruptedException {
@@ -1250,10 +2559,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
 
     private Genesis genesis() {
-      return serializable.execute(
-          status ->
-              new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
-                  .readByLease(UUID.fromString((String) lease.carrier().get("leaseId"))));
+      return serializable.execute(status ->
+          new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
+              .readByLease(UUID.fromString((String) lease.carrier().get("leaseId"))));
     }
 
     /** Controlled evaluation inputs with actual immutable retention. */
@@ -1306,9 +2614,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               target,
               facts,
               (Map<String, Object>) fields.get("sourceReferences"),
-              CLOCK.instant());
-      serializable.executeWithoutResult(
-          ignored -> new AccountTenantCapacityRepository(dsl).retainPlayerEvaluation(evaluation));
+              // Account judges the evaluation lifetime on PostgreSQL time alone.
+              dsl.fetchSingle("SELECT clock_timestamp()")
+                  .get(0, java.time.OffsetDateTime.class)
+                  .toInstant());
+      serializable.executeWithoutResult(ignored ->
+          new AccountTenantCapacityRepository(dsl).retainPlayerEvaluation(evaluation, null));
       return new TenantCapacityAdmission.Request(
               original.identity(),
               original.admissionAttemptId(),
@@ -1337,7 +2648,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             .append(table)
             .append(
                 dsl.fetch(
-                        "SELECT (to_jsonb(t) || jsonb_build_object('_original_xmin', t.xmin::text))::text AS image FROM "
+                        "SELECT (to_jsonb(t) || jsonb_build_object('_original_xmin',"
+                            + " t.xmin::text))::text AS image FROM "
                             + table
                             + " t ORDER BY 1")
                     .getValues("image", String.class));
@@ -1356,70 +2668,96 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private String durableImage() {
       return gsReceiptImage()
           + dsl.fetch(
-                  "SELECT to_jsonb(t)::text AS image FROM account_original_new_bound_gameplay_issuances t ORDER BY 1")
+                  "SELECT to_jsonb(t)::text AS image FROM"
+                      + " account_original_new_bound_gameplay_issuances t ORDER BY 1")
               .getValues("image", String.class);
     }
 
     private String gsReceiptImage() {
       return gs.dsl()
           .fetch(
-              "SELECT to_jsonb(t)::text AS image FROM game_session_canonical_binding_transition t ORDER BY 1")
+              "SELECT to_jsonb(t)::text AS image FROM game_session_canonical_binding_transition t"
+                  + " ORDER BY 1")
           .getValues("image", String.class)
           .toString();
     }
 
     private void installConfirmationFault() {
+      // Sequence writes survive the deliberately aborted confirmation transaction.
+      dsl.execute("CREATE SEQUENCE " + FAULT_SEQUENCE);
       dsl.execute(
           "CREATE FUNCTION "
               + FAULT_FUNCTION
-              + "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
-              + "RAISE EXCEPTION 'controlled actual final confirmation SQL loss'; RETURN NEW; END; $$");
+              + "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('"
+              + FAULT_SEQUENCE
+              + "'); RAISE EXCEPTION 'controlled actual"
+              + " final confirmation SQL loss'; RETURN NEW; END; $$");
       dsl.execute(
           "CREATE TRIGGER "
               + FAULT_TRIGGER
-              + " BEFORE UPDATE ON account_original_new_bound_gameplay_issuances "
-              + "FOR EACH ROW WHEN (OLD.confirmed_admission_at_ms IS NULL AND NEW.confirmed_admission_at_ms IS NOT NULL) "
-              + "EXECUTE FUNCTION "
+              + " BEFORE UPDATE ON account_original_new_bound_gameplay_issuances FOR EACH ROW WHEN"
+              + " (OLD.confirmed_admission_at_ms IS NULL AND NEW.confirmed_admission_at_ms IS NOT"
+              + " NULL) EXECUTE FUNCTION "
               + FAULT_FUNCTION
               + "()");
+    }
+
+    private boolean confirmationFaultReached() {
+      return Boolean.TRUE.equals(dsl.fetchValue("SELECT is_called FROM " + FAULT_SEQUENCE));
     }
 
     private void removeConfirmationFault() {
       dsl.execute(
           "DROP TRIGGER " + FAULT_TRIGGER + " ON account_original_new_bound_gameplay_issuances");
       dsl.execute("DROP FUNCTION " + FAULT_FUNCTION + "()");
+      dsl.execute("DROP SEQUENCE " + FAULT_SEQUENCE);
     }
 
     @Override
     public void close() throws Exception {
-      try {
-        if (capacityClient != null) capacityClient.close();
-        stopCapacityServer();
-        if (client != null) client.close();
-      } finally {
-        try {
-          if (accountServer != null) {
-            accountServer.shutdownNow();
-            if (!accountServer.awaitTermination(5, TimeUnit.SECONDS))
-              throw new IllegalStateException("Account teardown timed out");
-          }
-        } finally {
-          try {
-            if (finalRead != null) finalRead.close();
-          } finally {
-            try {
-              if (reverse != null) reverse.close();
-            } finally {
-              try {
-                if (gs != null) gs.close();
-              } finally {
-                redis.close();
-              }
+      closeFixtureResources(
+          () -> {
+            if (capacityClient != null) capacityClient.close();
+          },
+          this::stopCapacityServer,
+          () -> {
+            if (client != null) client.close();
+          },
+          () -> {
+            if (accountServer != null) {
+              accountServer.shutdownNow();
+              if (!accountServer.awaitTermination(5, TimeUnit.SECONDS))
+                throw new IllegalStateException("Account teardown timed out");
             }
-          }
+          },
+          () -> {
+            if (finalRead != null) finalRead.close();
+          },
+          () -> {
+            if (reverse != null) reverse.close();
+          },
+          () -> {
+            if (gs != null) gs.close();
+          },
+          () -> redis.close());
+    }
+  }
+
+  private static void closeFixtureResources(AutoCloseable... resources) throws Exception {
+    Throwable firstFailure = null;
+    for (AutoCloseable resource : resources) {
+      try {
+        resource.close();
+      } catch (Exception | Error failure) {
+        if (firstFailure == null) {
+          firstFailure = failure;
+        } else if (failure != firstFailure) {
+          firstFailure.addSuppressed(failure);
         }
       }
     }
+    if (firstFailure instanceof Exception exception) throw exception;
+    if (firstFailure instanceof Error error) throw error;
   }
 
   private static void assertPhysicalSession(

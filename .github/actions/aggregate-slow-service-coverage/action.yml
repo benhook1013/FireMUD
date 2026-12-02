@@ -77,7 +77,7 @@ runs:
           --run-attempt "$GITHUB_RUN_ATTEMPT"
 
     - name: ⚙️ Set Up Java for ${{ inputs.module-label }} Coverage Aggregation
-      uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
       with:
         distribution: 'temurin'
         java-version: 25
@@ -88,7 +88,6 @@ runs:
         build-scan-publish: true
         build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
         build-scan-terms-of-use-agree: 'yes'
-        cache-read-only: false
 
     - name: Merge complete ${{ inputs.module-label }} JaCoCo coverage
       shell: bash

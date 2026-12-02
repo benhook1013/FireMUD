@@ -16,6 +16,11 @@ on:
       image_tag:
         required: true
         type: string
+      runtime_digests:
+        description: Exact registry digest for each runtime service
+        required: false
+        default: ""
+        type: string
   workflow_dispatch:
     inputs:
       action:
@@ -60,7 +65,7 @@ jobs:
       CHECKOUT_REF: ${{ inputs.checkout_ref != '' && inputs.checkout_ref || inputs.head_sha }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -75,18 +80,104 @@ jobs:
         with:
           requirements: smoke
 
+      - name: Set up canonical GitHub CLI
+        uses: ./.github/actions/setup-gh
+
+      - name: Checkout trusted smoke entrypoint and override
+        if: ${{ inputs.runtime_digests != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .trusted-runtime-workflow
+          persist-credentials: false
+
+      - name: Install the trusted digest-aware smoke override
+        if: ${{ inputs.runtime_digests != '' }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .trusted-runtime-workflow rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          install -T .trusted-runtime-workflow/docker/docker-compose.smoke-images.override.yml \
+            docker/docker-compose.smoke-images.override.yml
+
+      - name: Export exact runtime image references
+        if: ${{ inputs.runtime_digests != '' }}
+        env:
+          RUNTIME_DIGESTS: ${{ inputs.runtime_digests }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          runtime_services = {
+              "account-service",
+              "automation-scripting-service",
+              "entity-management-service",
+              "game-design-service",
+              "game-logic-service",
+              "game-session-service",
+              "logging-admin-service",
+              "social-groups-service",
+              "spring-cloud-gateway",
+              "tcp-proxy-service",
+              "world-management-service",
+          }
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("Duplicate key in runtime_digests")
+                  result[key] = value
+              return result
+
+          try:
+              digests = json.loads(os.environ["RUNTIME_DIGESTS"], object_pairs_hook=unique_object)
+          except ValueError:
+              raise SystemExit("runtime_digests must be valid JSON without duplicate keys")
+          if not isinstance(digests, dict) or digests.keys() != runtime_services:
+              raise SystemExit("runtime_digests must contain exactly the 11 runtime service names")
+          for service, digest in digests.items():
+              if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                  raise SystemExit(f"runtime_digests has an invalid digest for {service}")
+
+          refs = {
+              "SMOKE_IMAGE_REF_" + service.upper().replace("-", "_"): f"ghcr.io/benhook1013/{service}@{digest}"
+              for service, digest in digests.items()
+          }
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              for variable, image in refs.items():
+                  environment.write(f"{variable}={image}\n")
+          PY
+
       - name: Generate Dev Certificates
-        run: ./dev-tools/certs/generate-dev-certs.sh
+        env:
+          FIREMUD_SMOKE_RUNTIME_DIGESTS: ${{ inputs.runtime_digests }}
+        run: |
+          if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
+            ./.trusted-runtime-workflow/dev-tools/certs/generate-dev-certs.sh ./dev-tools/certs
+          else
+            ./dev-tools/certs/generate-dev-certs.sh
+          fi
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 🧪 Run Canonical Image Smoke Proof
-        run: SMOKE_IMAGE_TAG="${{ inputs.image_tag }}" bash ./dev-tools/verify-smoke-images.sh --keep-running
+        env:
+          FIREMUD_SMOKE_RUNTIME_DIGESTS: ${{ inputs.runtime_digests }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
+            FIREMUD_SMOKE_SOURCE_ROOT="$GITHUB_WORKSPACE" \
+              bash .trusted-runtime-workflow/dev-tools/verify-smoke-images.sh --keep-running
+          else
+            bash ./dev-tools/verify-smoke-images.sh --keep-running
+          fi
 
       - name: 📜 Dump Docker Compose Logs on Failure
         if: failure()
@@ -101,12 +192,34 @@ jobs:
 
       - name: 🧹 Stop Smoke Stack
         if: always()
+        env:
+          FIREMUD_SMOKE_RUNTIME_DIGESTS: ${{ inputs.runtime_digests }}
         run: |
-          source ./dev-tools/smoke/run-owned-compose.sh
-          if ! stop_run_owned_compose_project \
+          set -euo pipefail
+          tools_root=.
+          if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
+            tools_root=.trusted-runtime-workflow
+            test "$(git -C "$tools_root" rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          fi
+          source "$tools_root/dev-tools/smoke/run-owned-compose.sh"
+          # Restore the run-owned mount paths required to parse the startup Compose files.
+          _firemud_smoke_prepare
+          _firemud_smoke_initial_admission_context
+          export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
+          compose_files=(
             -f docker/docker-compose.yml \
             -f docker/docker-compose.override.yml \
-            -f docker/docker-compose.smoke-images.override.yml; then
+            -f docker/docker-compose.smoke-images.override.yml \
+            -f docker/docker-compose.grpc-mtls.override.yml
+          )
+          if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
+            protected_config="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.compose.json"
+            compose_files=(--project-directory "$PWD/docker" -f "$protected_config")
+          fi
+          if ! stop_run_owned_compose_project "${compose_files[@]}"; then
             echo "Unable to prove or release the smoke Compose project; refusing unowned teardown." >&2
             exit 1
+          fi
+          if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
+            rm -f -- "$protected_config"
           fi

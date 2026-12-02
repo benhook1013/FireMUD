@@ -205,11 +205,10 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
         .containsExactlyEntriesOf(Map.of(TENANT.toString(), "1"));
     assertThat(value.membershipSource().gameplayAdmissionAllowed()).isTrue();
     assertThat(value.membershipSource().sourceEvidence())
-        .anySatisfy(
-            source -> {
-              assertThat(source.eventId()).isEqualTo("membership-event-1");
-              assertThat(source.eventDigest()).startsWith("sha256:");
-            });
+        .anySatisfy(source -> {
+          assertThat(source.eventId()).isEqualTo("membership-event-1");
+          assertThat(source.eventDigest()).startsWith("sha256:");
+        });
     var order = inOrder(f.accounts, f.issuances, f.memberships, f.scopes, f.demos);
     order.verify(f.accounts).findByAccountUuidForUpdate(ACCOUNT);
     order.verify(f.issuances).readCurrentCommittedCandidateByJti(f.identity.tokenJti());
@@ -290,6 +289,73 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
         .containsExactly("begin", "commit", "begin", "commit", "begin", "rollback");
   }
 
+  @Test
+  void paidEvaluationRetainsOriginalAndTranslatedCutoffsWhenDatabaseTrails() throws Exception {
+    Fixture f = new Fixture(true);
+    var fence = mock(ReadFence.class);
+    var observed = mock(StripeHostingSubscriptionObserver.ObservedSubscription.class);
+    when(f.sources.readCurrentSourceSelection(TENANT))
+        .thenReturn(new SourceSelection(SourceKind.PAID_HOSTING, f.tenantEvent));
+    when(f.hosting.prepareCurrentRead(TENANT)).thenReturn(fence);
+    when(f.observer.observe(fence.binding())).thenReturn(observed);
+    var originalCutoff = NOW.plusSeconds(60).plusNanos(123_789);
+    var receipt = f.receipt(Status.ACTIVE, originalCutoff);
+    when(f.hosting.readCurrent(fence, observed)).thenReturn(receipt);
+    f.time.set(NOW.plusSeconds(12));
+    f.databaseTime.set(NOW);
+
+    var value = f.owner.evaluate(f.request, "controlled-token");
+
+    var sources = (Map<?, ?>) value.fields().get("sourceReferences");
+    assertThat(sources.get("paidReceiptValidUntil"))
+        .isEqualTo(originalCutoff.minusSeconds(12).toString());
+    assertThat(value.evaluatedAt()).isEqualTo(NOW);
+    var evaluation = f.retainedCapacity.get(value.fields().get("evaluationIdentity"));
+    assertThat(evaluation.get("canonical_evidence", byte[].class))
+        .containsExactly(value.canonicalBytes());
+    assertThat(evaluation.get("original_paid_cutoff", java.time.OffsetDateTime.class))
+        .isEqualTo(NOW.plusSeconds(60).plusNanos(123_000).atOffset(java.time.ZoneOffset.UTC));
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var repository = new AccountTenantCapacityRepository(f.dsl);
+    repository.retainPlayerEvaluation(value, originalCutoff);
+    assertThatThrownBy(
+            () -> repository.retainPlayerEvaluation(value, originalCutoff.plusSeconds(1)))
+        .isInstanceOf(AccountTenantCapacityRepository.CapacityException.class);
+    assertThat(f.retainedCapacity).hasSize(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2})
+  void paidCaptureFailsWhenOriginalAppReceiptExpiresDuringDatabaseRead(int expiringRead)
+      throws Exception {
+    Fixture f = new Fixture(true);
+    var fence = mock(ReadFence.class);
+    var observed = mock(StripeHostingSubscriptionObserver.ObservedSubscription.class);
+    when(f.sources.readCurrentSourceSelection(TENANT))
+        .thenReturn(new SourceSelection(SourceKind.PAID_HOSTING, f.tenantEvent));
+    when(f.hosting.prepareCurrentRead(TENANT)).thenReturn(fence);
+    when(f.observer.observe(fence.binding())).thenReturn(observed);
+    var receipt = f.receipt(Status.ACTIVE, NOW.plusSeconds(5));
+    when(f.hosting.readCurrent(fence, observed)).thenReturn(receipt);
+    var dbReads = new java.util.concurrent.atomic.AtomicInteger();
+    var stamp = mock(org.jooq.Record.class);
+    when(stamp.get("observed_at", java.time.OffsetDateTime.class))
+        .thenReturn(AccountTenantCapacityRepository.at(NOW));
+    when(f.dsl.fetchSingle("SELECT clock_timestamp() AS observed_at"))
+        .thenAnswer(invocation -> {
+          if (dbReads.incrementAndGet() == expiringRead) f.time.set(NOW.plusSeconds(5));
+          return stamp;
+        });
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class);
+    assertThat(dbReads).hasValue(expiringRead);
+    if (expiringRead == 1) {
+      assertThat(f.retainedCapacity).isEmpty();
+    }
+  }
+
   @ParameterizedTest
   @EnumSource(Status.class)
   void paidReadRunsProviderOutsideSqlThenCapturesCurrentReceiptAndPlayerInFinalTransaction(
@@ -300,25 +366,22 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     var fence = mock(ReadFence.class);
     var observed = mock(StripeHostingSubscriptionObserver.ObservedSubscription.class);
     when(f.hosting.prepareCurrentRead(TENANT))
-        .thenAnswer(
-            invocation -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-              return fence;
-            });
+        .thenAnswer(invocation -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          return fence;
+        });
     when(f.observer.observe(fence.binding()))
-        .thenAnswer(
-            invocation -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-              assertThat(f.accountLocks).isEmpty();
-              return observed;
-            });
+        .thenAnswer(invocation -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          assertThat(f.accountLocks).isEmpty();
+          return observed;
+        });
     when(f.hosting.readCurrent(fence, observed))
-        .thenAnswer(
-            invocation -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-              assertThat(f.accountLocks).containsExactly(BILLING_OWNER, ACCOUNT);
-              return f.receipt(status);
-            });
+        .thenAnswer(invocation -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          assertThat(f.accountLocks).containsExactly(BILLING_OWNER, ACCOUNT);
+          return f.receipt(status);
+        });
     var value = f.owner.evaluate(f.request, "controlled-token");
     assertThat(value.fields())
         .containsEntry("sourceKind", "PAID_HOSTING")
@@ -410,11 +473,10 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
       when(connection.getTransactionIsolation())
           .thenReturn(Connection.TRANSACTION_READ_COMMITTED, Connection.TRANSACTION_SERIALIZABLE);
       when(connection.prepareStatement(anyString()))
-          .thenAnswer(
-              invocation -> {
-                assertThat(invocation.getArgument(0, String.class)).endsWith("for update");
-                return statement;
-              });
+          .thenAnswer(invocation -> {
+            assertThat(invocation.getArgument(0, String.class)).endsWith("for update");
+            return statement;
+          });
       when(statement.execute()).thenThrow(new SQLTimeoutException("Controlled timeout", "57014"));
       // The real Spring proxy transfers the remaining transaction budget to jOOQ's JDBC statement.
       // The driver is controlled here; physical PostgreSQL cancellation is separate proof.
@@ -484,10 +546,9 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
             original.gameInstanceId(),
             original.catalogRevision(),
             original.pointerVersion());
-    assertThatThrownBy(
-            () ->
-                f.owner.evaluate(
-                    new Request(other, f.scope.connectScopeId(), PEER), "controlled-token"))
+    assertThatThrownBy(() ->
+            f.owner.evaluate(
+                new Request(other, f.scope.connectScopeId(), PEER), "controlled-token"))
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
     verifyNoInteractions(
         f.accounts,
@@ -554,8 +615,10 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
 
   @Test
   void callerDeadlineExpiresDuringFinalClockCommit() throws Exception {
-    Fixture f = new Fixture(false);
-    f.transactions.afterThirdCommit = () -> f.time.set(NOW.plusSeconds(60));
+    Instant callerDeadline = NOW.plusSeconds(30);
+    Fixture f = new Fixture(false, "SHARED", callerDeadline);
+    assertThat(callerDeadline).isBefore(Instant.parse(f.scope.connectScopeExpiresAt()));
+    f.transactions.afterThirdCommit = () -> f.time.set(callerDeadline);
     assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
     assertThat(f.transactions.events)
@@ -732,48 +795,47 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
 
   private static Stream<Arguments> protectedTargetFailures() {
     return Stream.of("resolve", "strict")
-        .flatMap(
-            stage -> {
-              Stream<RuntimeException> outages =
+        .flatMap(stage -> {
+          Stream<RuntimeException> outages =
+              Stream.of(
+                  new CanonicalGameplayAdmissionDecisionReadClient.ClientUnavailableException(
+                      new IllegalStateException("private target detail")),
+                  io.grpc.Status.UNAVAILABLE
+                      .withDescription("private target detail")
+                      .asRuntimeException(),
+                  io.grpc.Status.DEADLINE_EXCEEDED
+                      .withDescription("private target detail")
+                      .asRuntimeException(),
+                  io.grpc.Status.CANCELLED
+                      .withDescription("private target detail")
+                      .asRuntimeException(),
+                  io.grpc.Status.ABORTED
+                      .withDescription("private target detail")
+                      .asRuntimeException());
+          Stream<RuntimeException> unexpected =
+              Stream.of(
+                  io.grpc.Status.INVALID_ARGUMENT
+                      .withDescription("private target detail")
+                      .asRuntimeException(),
+                  new IllegalArgumentException("private target detail"),
+                  new IllegalStateException(
+                      "Game Session returned invalid current target evidence",
+                      new IllegalArgumentException("private target detail")),
+                  new NullPointerException("private target detail"));
+          return Stream.concat(
+              Stream.concat(
+                  outages.map(
+                      failure -> Arguments.of(stage, failure, io.grpc.Status.Code.UNAVAILABLE)),
                   Stream.of(
-                      new CanonicalGameplayAdmissionDecisionReadClient.ClientUnavailableException(
-                          new IllegalStateException("private target detail")),
-                      io.grpc.Status.UNAVAILABLE
-                          .withDescription("private target detail")
-                          .asRuntimeException(),
-                      io.grpc.Status.DEADLINE_EXCEEDED
-                          .withDescription("private target detail")
-                          .asRuntimeException(),
-                      io.grpc.Status.CANCELLED
-                          .withDescription("private target detail")
-                          .asRuntimeException(),
-                      io.grpc.Status.ABORTED
-                          .withDescription("private target detail")
-                          .asRuntimeException());
-              Stream<RuntimeException> unexpected =
-                  Stream.of(
-                      io.grpc.Status.INVALID_ARGUMENT
-                          .withDescription("private target detail")
-                          .asRuntimeException(),
-                      new IllegalArgumentException("private target detail"),
-                      new IllegalStateException(
-                          "Game Session returned invalid current target evidence",
-                          new IllegalArgumentException("private target detail")),
-                      new NullPointerException("private target detail"));
-              return Stream.concat(
-                  Stream.concat(
-                      outages.map(
-                          failure -> Arguments.of(stage, failure, io.grpc.Status.Code.UNAVAILABLE)),
-                      Stream.of(
-                          Arguments.of(
-                              stage,
-                              io.grpc.Status.FAILED_PRECONDITION
-                                  .withDescription("private target detail")
-                                  .asRuntimeException(),
-                              io.grpc.Status.Code.FAILED_PRECONDITION))),
-                  unexpected.map(
-                      failure -> Arguments.of(stage, failure, io.grpc.Status.Code.INTERNAL)));
-            });
+                      Arguments.of(
+                          stage,
+                          io.grpc.Status.FAILED_PRECONDITION
+                              .withDescription("private target detail")
+                              .asRuntimeException(),
+                          io.grpc.Status.Code.FAILED_PRECONDITION))),
+              unexpected.map(
+                  failure -> Arguments.of(stage, failure, io.grpc.Status.Code.INTERNAL)));
+        });
   }
 
   @Test
@@ -889,11 +951,10 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     var original = f.targets.readPublishedRealmAdmissionOwner(resolved.strictSelector());
     doReturn(resolved).when(f.targets).resolvePublishedRealmAdmissionTarget(f.request.target());
     when(f.targets.readPublishedRealmAdmissionOwner(resolved.strictSelector()))
-        .thenAnswer(
-            invocation -> {
-              when(original.currentTarget().characterCreationPolicy()).thenReturn("PLAYER_CREATED");
-              return original;
-            });
+        .thenAnswer(invocation -> {
+          when(original.currentTarget().characterCreationPolicy()).thenReturn("PLAYER_CREATED");
+          return original;
+        });
 
     assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
         .isExactlyInstanceOf(
@@ -950,91 +1011,83 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
   /** Controlled protected-client double: no physical GS/World source provenance is claimed. */
   private static void controlledTarget(CanonicalGameplayAdmissionDecisionReadClient targets) {
     when(targets.resolvePublishedRealmAdmissionTarget(any()))
-        .thenAnswer(
-            invocation -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-              var selector =
-                  invocation.getArgument(
-                      0,
-                      CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector.class);
-              var target = mock(CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target.class);
-              when(target.targetNamespace()).thenReturn(selector.targetNamespace());
-              when(target.canonicalTenantId()).thenReturn(selector.tenantId());
-              when(target.tenantSlug()).thenReturn(selector.tenantSlug());
-              when(target.worldSlug()).thenReturn(selector.worldSlug());
-              when(target.realmId()).thenReturn(selector.realmId());
-              when(target.realmSlug()).thenReturn(selector.realmSlug());
-              when(target.playableStateNamespaceId())
-                  .thenReturn(selector.playableStateNamespaceId());
-              when(target.playableStateScope()).thenReturn(selector.playableStateScope());
-              when(target.canonicalGameInstanceId()).thenReturn(selector.gameInstanceId());
-              when(target.catalogRevision()).thenReturn(selector.catalogRevision());
-              when(target.pointerVersion()).thenReturn(selector.pointerVersion());
-              when(target.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
-              when(target.ownerProofOutcome())
-                  .thenReturn(
-                      CanonicalGameplayAdmissionDecisionReadGrpcCodec.OwnerProofOutcome.COMMITTED);
-              UUID version = UUID.fromString("33333333-3333-4333-8333-333333333333");
-              when(target.canonicalVersionId()).thenReturn(version);
-              when(target.activeWorldEpoch()).thenReturn(5L);
-              var strict =
-                  new CanonicalGameplayRosterOwnerReadEvidence.Request(
-                      selector.readRequestId(),
-                      selector.accountId(),
-                      selector.targetNamespace(),
-                      selector.tenantId(),
-                      selector.worldSlug(),
-                      selector.realmId(),
-                      selector.realmSlug(),
-                      selector.playableStateNamespaceId(),
-                      selector.playableStateScope(),
-                      selector.gameInstanceId(),
-                      version,
-                      selector.catalogRevision(),
-                      selector.pointerVersion(),
-                      5L);
-              var resolved =
-                  mock(
-                      CanonicalGameplayAdmissionDecisionReadGrpcCodec.ResolvedPublishedTarget
-                          .class);
-              when(resolved.selector()).thenReturn(selector);
-              when(resolved.currentTarget()).thenReturn(target);
-              when(resolved.strictSelector()).thenReturn(strict);
-              var read =
-                  mock(
-                      CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence.class);
-              when(read.selector()).thenReturn(strict);
-              when(read.currentTarget()).thenReturn(target);
-              var source = mock(CanonicalGameplayRosterOwnerReadEvidence.class);
-              when(source.admissionPointerSnapshotDigest()).thenReturn("a".repeat(64));
-              var policies = mock(PublishedRealmEntryPolicySetEvidence.class);
-              when(policies.policySetDigest()).thenReturn("sha256:" + "b".repeat(64));
-              when(source.publishedPolicySetEvidence()).thenReturn(policies);
-              var ownerProof =
-                  mock(
-                      net.firedevops.firemud.common.world
-                          .GameSessionCanonicalInitialAdmissionOwnerProof.class);
-              when(ownerProof.proofDigest()).thenReturn("sha256:" + "c".repeat(64));
-              when(source.gameSessionOwnerProof()).thenReturn(ownerProof);
-              when(read.sourceEvidence()).thenReturn(source);
-              var world = mock(WorldCanonicalInstanceLifecycleEvidence.class);
-              when(world.canonicalBytes())
-                  .thenReturn(
-                      "controlled-complete-world-source"
-                          .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-              when(world.captureId())
-                  .thenReturn(UUID.fromString("44444444-4444-4444-8444-444444444444"));
-              when(world.rowVersion()).thenReturn(2L);
-              when(read.worldLifecycleEvidence()).thenReturn(world);
-              when(targets.readPublishedRealmAdmissionOwner(strict))
-                  .thenAnswer(
-                      readCall -> {
-                        assertThat(TransactionSynchronizationManager.isActualTransactionActive())
-                            .isFalse();
-                        return read;
-                      });
-              return resolved;
-            });
+        .thenAnswer(invocation -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          var selector =
+              invocation.getArgument(
+                  0, CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector.class);
+          var target = mock(CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target.class);
+          when(target.targetNamespace()).thenReturn(selector.targetNamespace());
+          when(target.canonicalTenantId()).thenReturn(selector.tenantId());
+          when(target.tenantSlug()).thenReturn(selector.tenantSlug());
+          when(target.worldSlug()).thenReturn(selector.worldSlug());
+          when(target.realmId()).thenReturn(selector.realmId());
+          when(target.realmSlug()).thenReturn(selector.realmSlug());
+          when(target.playableStateNamespaceId()).thenReturn(selector.playableStateNamespaceId());
+          when(target.playableStateScope()).thenReturn(selector.playableStateScope());
+          when(target.canonicalGameInstanceId()).thenReturn(selector.gameInstanceId());
+          when(target.catalogRevision()).thenReturn(selector.catalogRevision());
+          when(target.pointerVersion()).thenReturn(selector.pointerVersion());
+          when(target.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
+          when(target.ownerProofOutcome())
+              .thenReturn(
+                  CanonicalGameplayAdmissionDecisionReadGrpcCodec.OwnerProofOutcome.COMMITTED);
+          UUID version = UUID.fromString("33333333-3333-4333-8333-333333333333");
+          when(target.canonicalVersionId()).thenReturn(version);
+          when(target.activeWorldEpoch()).thenReturn(5L);
+          var strict =
+              new CanonicalGameplayRosterOwnerReadEvidence.Request(
+                  selector.readRequestId(),
+                  selector.accountId(),
+                  selector.targetNamespace(),
+                  selector.tenantId(),
+                  selector.worldSlug(),
+                  selector.realmId(),
+                  selector.realmSlug(),
+                  selector.playableStateNamespaceId(),
+                  selector.playableStateScope(),
+                  selector.gameInstanceId(),
+                  version,
+                  selector.catalogRevision(),
+                  selector.pointerVersion(),
+                  5L);
+          var resolved =
+              mock(CanonicalGameplayAdmissionDecisionReadGrpcCodec.ResolvedPublishedTarget.class);
+          when(resolved.selector()).thenReturn(selector);
+          when(resolved.currentTarget()).thenReturn(target);
+          when(resolved.strictSelector()).thenReturn(strict);
+          var read =
+              mock(CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence.class);
+          when(read.selector()).thenReturn(strict);
+          when(read.currentTarget()).thenReturn(target);
+          var source = mock(CanonicalGameplayRosterOwnerReadEvidence.class);
+          when(source.admissionPointerSnapshotDigest()).thenReturn("a".repeat(64));
+          var policies = mock(PublishedRealmEntryPolicySetEvidence.class);
+          when(policies.policySetDigest()).thenReturn("sha256:" + "b".repeat(64));
+          when(source.publishedPolicySetEvidence()).thenReturn(policies);
+          var ownerProof =
+              mock(
+                  net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof
+                      .class);
+          when(ownerProof.proofDigest()).thenReturn("sha256:" + "c".repeat(64));
+          when(source.gameSessionOwnerProof()).thenReturn(ownerProof);
+          when(read.sourceEvidence()).thenReturn(source);
+          var world = mock(WorldCanonicalInstanceLifecycleEvidence.class);
+          when(world.canonicalBytes())
+              .thenReturn(
+                  "controlled-complete-world-source"
+                      .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+          when(world.captureId())
+              .thenReturn(UUID.fromString("44444444-4444-4444-8444-444444444444"));
+          when(world.rowVersion()).thenReturn(2L);
+          when(read.worldLifecycleEvidence()).thenReturn(world);
+          when(targets.readPublishedRealmAdmissionOwner(strict))
+              .thenAnswer(readCall -> {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                return read;
+              });
+          return resolved;
+        });
   }
 
   private static final class Fixture {
@@ -1069,19 +1122,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     private final FreshTenantCreationEvidence source = source();
     private final TenantAuthorityEventV1Codec.Event tenantEvent = tenantEvent(source);
     private final CanonicalJoinScopeV2 scope;
-    private final AccountGameplayDelegationPendingIdentity identity =
-        new AccountGameplayDelegationPendingIdentity(
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            ACCOUNT,
-            PEER,
-            UUID.randomUUID(),
-            mock(AccountGameplayCredentialRequestBinding.class),
-            HASH,
-            UUID.randomUUID(),
-            NOW.minusSeconds(10).getEpochSecond(),
-            NOW.minusSeconds(10).getEpochSecond(),
-            NOW.plusSeconds(120).getEpochSecond());
+    private final AccountGameplayDelegationPendingIdentity identity;
     private final DemoTenantEntitlementSnapshot demo =
         new DemoTenantEntitlementSnapshot(
             TENANT,
@@ -1115,6 +1156,23 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     }
 
     private Fixture(boolean exists, String stateScope) throws Exception {
+      this(exists, stateScope, NOW.plusSeconds(120));
+    }
+
+    private Fixture(boolean exists, String stateScope, Instant callerDeadline) throws Exception {
+      identity =
+          new AccountGameplayDelegationPendingIdentity(
+              UUID.randomUUID(),
+              UUID.randomUUID(),
+              ACCOUNT,
+              PEER,
+              UUID.randomUUID(),
+              mock(AccountGameplayCredentialRequestBinding.class),
+              HASH,
+              UUID.randomUUID(),
+              NOW.minusSeconds(10).getEpochSecond(),
+              NOW.minusSeconds(10).getEpochSecond(),
+              callerDeadline.getEpochSecond());
       scope =
           new CanonicalJoinScopeV2(
               "private-bearer-" + UUID.randomUUID(),
@@ -1152,56 +1210,55 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
       controlledTarget(targets);
       // Controlled retention content, not physical atomicity or Account source authentication.
       when(dsl.execute(anyString(), any(Object[].class)))
-          .thenAnswer(
-              invocation -> {
-                String sql = invocation.getArgument(0, String.class);
-                if (!sql.startsWith("INSERT INTO account_tenant_capacity_evaluations "))
-                  throw new AssertionError(sql);
-                if (refuseCapacityRetention)
-                  throw new DataAccessException("Controlled capacity retention refusal");
-                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-                if (missingCapacityRetentionReadback) return 0;
-                Object[] values = (Object[]) invocation.getRawArguments()[1];
-                String id = (String) values[0];
-                if (retainedCapacity.containsKey(id)) return 0;
-                var row = mock(org.jooq.Record.class);
-                when(row.get("evaluation_identity", String.class)).thenReturn(id);
-                when(row.get("snapshot_identity", String.class)).thenReturn((String) values[1]);
-                when(row.get("tenant_uuid", UUID.class)).thenReturn((UUID) values[2]);
-                when(row.get("caller_workload", String.class)).thenReturn((String) values[3]);
-                when(row.get("owner_service", String.class)).thenReturn((String) values[4]);
-                when(row.get("canonical_evidence", byte[].class))
-                    .thenReturn(((byte[]) values[5]).clone());
-                when(row.get("evaluated_at", java.time.OffsetDateTime.class))
-                    .thenReturn((java.time.OffsetDateTime) values[6]);
-                when(row.get("expires_at", java.time.OffsetDateTime.class))
-                    .thenReturn((java.time.OffsetDateTime) values[7]);
-                retainedCapacity.put(id, row);
-                return 1;
-              });
+          .thenAnswer(invocation -> {
+            String sql = invocation.getArgument(0, String.class);
+            if (!sql.startsWith("INSERT INTO account_tenant_capacity_evaluations "))
+              throw new AssertionError(sql);
+            if (refuseCapacityRetention)
+              throw new DataAccessException("Controlled capacity retention refusal");
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            if (missingCapacityRetentionReadback) return 0;
+            Object[] values = (Object[]) invocation.getRawArguments()[1];
+            String id = (String) values[0];
+            if (retainedCapacity.containsKey(id)) return 0;
+            var row = mock(org.jooq.Record.class);
+            when(row.get("evaluation_identity", String.class)).thenReturn(id);
+            when(row.get("snapshot_identity", String.class)).thenReturn((String) values[1]);
+            when(row.get("tenant_uuid", UUID.class)).thenReturn((UUID) values[2]);
+            when(row.get("caller_workload", String.class)).thenReturn((String) values[3]);
+            when(row.get("owner_service", String.class)).thenReturn((String) values[4]);
+            when(row.get("canonical_evidence", byte[].class))
+                .thenReturn(((byte[]) values[5]).clone());
+            when(row.get("evaluated_at", java.time.OffsetDateTime.class))
+                .thenReturn((java.time.OffsetDateTime) values[6]);
+            when(row.get("expires_at", java.time.OffsetDateTime.class))
+                .thenReturn((java.time.OffsetDateTime) values[7]);
+            when(row.get("original_paid_cutoff", java.time.OffsetDateTime.class))
+                .thenReturn((java.time.OffsetDateTime) values[8]);
+            retainedCapacity.put(id, row);
+            return 1;
+          });
       when(dsl.fetchOne(anyString(), any(Object[].class)))
-          .thenAnswer(
-              invocation -> {
-                String sql = invocation.getArgument(0, String.class);
-                if (sql.startsWith(
-                    "SELECT owner_account_uuid FROM account_tenant_billing_owners ")) {
-                  var owner = mock(org.jooq.Record.class);
-                  when(owner.get("owner_account_uuid", UUID.class)).thenReturn(BILLING_OWNER);
-                  return owner;
-                }
-                if (sql.startsWith("SELECT account_uuid FROM accounts WHERE account_uuid = ?")) {
-                  Object[] values = (Object[]) invocation.getRawArguments()[1];
-                  UUID accountId = (UUID) values[0];
-                  accountLocks.add(accountId);
-                  var accountLock = mock(org.jooq.Record.class);
-                  when(accountLock.get("account_uuid", UUID.class)).thenReturn(accountId);
-                  return accountLock;
-                }
-                if (!sql.startsWith("SELECT * FROM account_tenant_capacity_evaluations "))
-                  throw new AssertionError(sql);
-                Object[] values = (Object[]) invocation.getRawArguments()[1];
-                return retainedCapacity.get((String) values[0]);
-              });
+          .thenAnswer(invocation -> {
+            String sql = invocation.getArgument(0, String.class);
+            if (sql.startsWith("SELECT owner_account_uuid FROM account_tenant_billing_owners ")) {
+              var owner = mock(org.jooq.Record.class);
+              when(owner.get("owner_account_uuid", UUID.class)).thenReturn(BILLING_OWNER);
+              return owner;
+            }
+            if (sql.startsWith("SELECT account_uuid FROM accounts WHERE account_uuid = ?")) {
+              Object[] values = (Object[]) invocation.getRawArguments()[1];
+              UUID accountId = (UUID) values[0];
+              accountLocks.add(accountId);
+              var accountLock = mock(org.jooq.Record.class);
+              when(accountLock.get("account_uuid", UUID.class)).thenReturn(accountId);
+              return accountLock;
+            }
+            if (!sql.startsWith("SELECT * FROM account_tenant_capacity_evaluations "))
+              throw new AssertionError(sql);
+            Object[] values = (Object[]) invocation.getRawArguments()[1];
+            return retainedCapacity.get((String) values[0]);
+          });
       var evaluationTime = mock(org.jooq.Record.class);
       when(evaluationTime.get("observed_at", java.time.OffsetDateTime.class))
           .thenAnswer(invocation -> AccountTenantCapacityRepository.at(databaseTime.get()));
@@ -1234,11 +1291,10 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
       when(caller.identity()).thenReturn(identity);
       when(caller.currentCandidate()).thenReturn(candidate);
       when(callers.verifyPresentedCompactToken("controlled-token"))
-          .thenAnswer(
-              invocation -> {
-                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-                return caller;
-              });
+          .thenAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return caller;
+          });
       Account account = new Account();
       account.setId(10L);
       account.setAccountUuid(ACCOUNT);
@@ -1301,6 +1357,10 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     }
 
     private AccountHostingSubscriptionCurrentReceipt receipt(Status status) {
+      return receipt(status, NOW.plusSeconds(60));
+    }
+
+    private AccountHostingSubscriptionCurrentReceipt receipt(Status status, Instant validUntil) {
       var current = mock(AccountSubscriptionCurrentRecord.class);
       when(current.tenantId()).thenReturn(TENANT);
       when(current.subscriptionId()).thenReturn(UUID.randomUUID());
@@ -1327,7 +1387,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
           null,
           null,
           NOW,
-          NOW.plusSeconds(60));
+          validUntil);
     }
 
     private Snapshot snapshot(boolean exists) {
