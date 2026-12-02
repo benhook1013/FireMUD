@@ -307,8 +307,15 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (!valid) throw refused();
   }
 
-  private static IllegalStateException refused() {
-    return new IllegalStateException("Exact existing first-invoice provider binding refused");
+  private static ProviderEvidenceRefused refused() {
+    return new ProviderEvidenceRefused();
+  }
+
+  /** Invalid or incomplete Stripe evidence; safe for the original provisioning claim to defer. */
+  public static final class ProviderEvidenceRefused extends IllegalStateException {
+    private ProviderEvidenceRefused() {
+      super("Exact existing first-invoice provider binding refused");
+    }
   }
 
   /** Contains no client secret, and is not payment or entitlement authority. */

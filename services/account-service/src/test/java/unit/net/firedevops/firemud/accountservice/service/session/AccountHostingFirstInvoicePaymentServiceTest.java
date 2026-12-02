@@ -4,7 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -12,6 +15,7 @@ import static org.mockito.Mockito.when;
 
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
@@ -73,7 +77,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
-        .thenReturn(false, true, true, true);
+        .thenReturn(false, true);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice))
         .thenAnswer(call -> {
@@ -97,11 +101,22 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(lifecycle.readCurrent(invoice.tenantId())).thenReturn(receipt);
 
     assertThat(service.completeSigned("signed", "header").state()).isEqualTo("COMMITTED");
-    assertThat(service.completeSigned("signed", "header").state()).isEqualTo("COMMITTED");
-    verify(lifecycle, times(1)).readCurrent(invoice.tenantId());
-    verify(provider, times(1)).observe(invoice);
-    verify(provider, times(0)).confirm(any(), any());
-    verify(payments, times(1)).retainSignedSuccess(event, observed);
+    var delivery = inOrder(inbox, payments, provider, lifecycle);
+    delivery.verify(inbox).retainOrReplay(event);
+    delivery.verify(payments).completed(subscriptionId, lifecycleRequestId);
+    delivery.verify(provider).observe(invoice);
+    delivery.verify(payments).retainSignedSuccess(event, observed);
+    delivery
+        .verify(lifecycle)
+        .reconcile(
+            lifecycleRequestId,
+            invoice.creationRequestId(),
+            expectedVersion,
+            invoice.providerSubscriptionId(),
+            null);
+    delivery.verify(lifecycle).readCurrent(invoice.tenantId());
+    delivery.verify(payments).completed(subscriptionId, lifecycleRequestId);
+    verify(provider, never()).confirm(any(), any());
     verifyNoInteractions(actors, reauthentication);
   }
 
@@ -117,6 +132,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(true);
     assertThat(service.completeSigned("signed", "header").state()).isEqualTo("COMMITTED");
     verifyNoInteractions(provider, lifecycle, actors, reauthentication);
+    verify(inbox).retainOrReplay(event);
+    verify(payments, never()).retainSignedSuccess(any(), any());
     verify(payments, times(2)).completed(invoice.subscriptionId(), lifecycleRequestId);
   }
 
@@ -171,9 +188,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                       .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
               claim = call.getArgument(1);
           assertThat(claim.get()).isNull();
-          return null;
+          return mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
         });
-    service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
+    assertThat(
+            service
+                .renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple")
+                .clientSecret())
+        .isNull();
     verify(reauthentication)
         .validateAndConsumeLocked(
             proof, account, AccountRecentReauthenticationPolicy.BILLING_PURPOSE, authorization);
@@ -181,6 +202,60 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .requireCurrentBillingEvidenceLocked(evidenceId, account, authorization);
     verify(payments).claimCommand(dispatch, account);
     verifyNoInteractions(inbox, lifecycle, verifier);
+  }
+
+  @Test
+  void secretHandoffIsWithheldWhenAuthorizationChangesDuringProviderRead() throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
+        .thenReturn(proof);
+    var dispatch = mock(ConfirmationDispatch.class);
+    when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
+    when(dispatch.authorizationRequestId()).thenReturn(requestId);
+    when(dispatch.authorizationVersion()).thenReturn(1L);
+    when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", proof))
+        .thenReturn(dispatch);
+    when(payments.readDispatch(dispatch, account)).thenReturn(dispatch);
+    var providerHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+    when(providerHandoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
+    var currentAuthorizationVersion = new AtomicLong(1);
+    when(provider.confirm(eq(dispatch), any()))
+        .thenAnswer(call -> {
+          currentAuthorizationVersion.incrementAndGet();
+          return providerHandoff;
+        });
+    doAnswer(call -> {
+          if (dispatch.authorizationVersion() != currentAuthorizationVersion.get()) {
+            throw new IllegalStateException("authorization superseded");
+          }
+          return null;
+        })
+        .when(payments)
+        .validateHandoffAuthorization(dispatch, account, proof);
+
+    assertThatThrownBy(
+            () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("authorization superseded");
+
+    var handoff = inOrder(payments, provider);
+    handoff.verify(payments).readDispatch(dispatch, account);
+    handoff.verify(provider).confirm(eq(dispatch), any());
+    handoff.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
+    verify(payments, never()).claimCommand(any(), any());
   }
 
   private static ConfirmationDispatch signedCandidate() {

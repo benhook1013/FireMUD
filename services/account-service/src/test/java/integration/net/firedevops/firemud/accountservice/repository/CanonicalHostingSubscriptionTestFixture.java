@@ -302,8 +302,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
   }
 
   /** Separate factory for protected HTTPS owner tests that supply their own genuine actor. */
-  public static Fixture createAwaitingPayment(DataSource source, Account account) {
+  public static Fixture createAwaitingPayment(
+      DataSource source, Account account, Path custodyRoot) {
     var fixture = create(source, account);
+    fixture.custodyRoot = custodyRoot;
     fixture.awaitFirstInvoice();
     fixture.providerStatus("incomplete");
     return fixture;
@@ -341,8 +343,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
       AccountSubscriptionCreationRecord creation,
       AccountPaymentInstrumentRecord instrument,
       String providerId,
-      Clock clock,
-      AccountHostingSubscriptionLifecycleRepository lifecycle) {
+      MutableClock clock,
+      AccountHostingSubscriptionLifecycleRepository lifecycle,
+      Path custodyRoot) {
     in(
         transaction,
         () -> {
@@ -360,6 +363,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         });
     var claim =
         in(transaction, () -> lifecycle.claim(creation.requestId(), 1, UUID.randomUUID()).claim());
+    clock.advanceToAtLeast(claim.claimedAt());
     var prepared =
         in(transaction, () -> lifecycle.prepareProviderDispatch(claim, UUID.randomUUID()));
     var dispatch = in(transaction, () -> lifecycle.readProviderDispatch(prepared));
@@ -400,6 +404,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final StripeHostingWebhookVerifier verifier;
     private final AccountRecentReauthenticationService reauthentication;
     private final AccountRepository accounts;
+    private String signedSuccessPayload;
 
     private FirstInvoiceCheckout(
         DataSource source,
@@ -455,7 +460,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
               null,
               manager);
       try {
-        Path custody = Files.createTempDirectory("hosting-first-invoice-test-only-custody-");
+        Path custody =
+            Files.createTempDirectory(custodyRoot, "hosting-first-invoice-test-only-custody-");
         for (String purpose : List.of("encryption", "request-mac")) {
           byte[] bytes = new byte[32];
           Arrays.fill(bytes, (byte) (purpose.equals("encryption") ? 11 : 29));
@@ -580,15 +586,18 @@ public final class CanonicalHostingSubscriptionTestFixture {
       }
     }
 
-    public SignedSuccess signedSuccess() {
-      String payload =
-          "{\"id\":\"evt_"
-              + invoice.paymentIntentId().substring(3)
-              + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
-              + clock.instant().getEpochSecond()
-              + ",\"livemode\":false,\"data\":{\"object\":"
-              + transport.intent("succeeded")
-              + "}}";
+    public synchronized SignedSuccess signedSuccess() {
+      if (signedSuccessPayload == null) {
+        signedSuccessPayload =
+            "{\"id\":\"evt_"
+                + invoice.paymentIntentId().substring(3)
+                + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
+                + clock.instant().getEpochSecond()
+                + ",\"livemode\":false,\"data\":{\"object\":"
+                + transport.intent("succeeded")
+                + "}}";
+      }
+      String payload = signedSuccessPayload;
       String timestamp = Long.toString(clock.instant().getEpochSecond());
       try {
         Mac mac = Mac.getInstance("HmacSHA256");
@@ -752,6 +761,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final AccountHostingSubscriptionLifecycleRepository lifecycleRepository;
     private final StripeHostingSubscriptionObserver observer;
     private final DataSource source;
+    private Path custodyRoot;
     private FirstInvoiceCheckout checkout;
 
     private Fixture(
@@ -874,7 +884,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 instrument,
                 providerId,
                 clock,
-                lifecycleRepository);
+                lifecycleRepository,
+                Objects.requireNonNull(custodyRoot, "JUnit-owned custody root"));
       return checkout;
     }
 
@@ -957,12 +968,16 @@ public final class CanonicalHostingSubscriptionTestFixture {
   public static final class MutableClock extends Clock {
     private volatile Instant current;
 
-    private MutableClock(Instant current) {
+    public MutableClock(Instant current) {
       this.current = current;
     }
 
     public void advance(Duration duration) {
       current = current.plus(duration);
+    }
+
+    public void advanceToAtLeast(Instant target) {
+      if (current.isBefore(target)) current = target;
     }
 
     @Override

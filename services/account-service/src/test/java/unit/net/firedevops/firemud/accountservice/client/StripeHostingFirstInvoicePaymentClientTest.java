@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.stripe.model.StripeObject;
@@ -173,9 +174,33 @@ class StripeHostingFirstInvoicePaymentClientTest {
             intent("requires_confirmation").replace("\"amount\":2400", "\"amount\":2500"));
     assertThatThrownBy(() ->
             client(transport)
-                .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
+                .confirm(
+                    dispatch(),
+                    () -> {
+                      throw new AssertionError("Mismatched intent reached the command claim");
+                    }))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
+  void actionResponseArrivingAtConsentExpiryDoesNotReturnHandoff() {
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW);
+    var transport =
+        new Transport(
+            invoice("requires_confirmation"),
+            intent("requires_confirmation"),
+            intent("requires_action"));
+    transport.afterProviderResponse = () -> when(clock.instant()).thenReturn(NOW.plusSeconds(120));
+
+    assertThatThrownBy(() ->
+            client(transport, clock)
+                .confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact existing first-invoice provider binding refused");
+    assertThat(transport.methods)
+        .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
   }
 
   @Test
@@ -273,6 +298,44 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
+  void renewedAuthorizationCanClaimUnsentOriginalWithItsOriginalKey() throws Exception {
+    var transport =
+        new Transport(
+            invoice("requires_confirmation"),
+            intent("requires_confirmation"),
+            invoice("requires_confirmation"),
+            intent("requires_confirmation"),
+            intent("requires_action"));
+    var provider = client(transport);
+    var original = dispatch();
+    var renewed = dispatch();
+    UUID originalRequestId = UUID.randomUUID();
+    when(original.requestId()).thenReturn(originalRequestId);
+    when(renewed.requestId()).thenReturn(originalRequestId);
+    when(original.authorizationVersion()).thenReturn(1L);
+    when(renewed.authorizationVersion()).thenReturn(2L);
+    when(renewed.authorizationRequestId()).thenReturn(UUID.randomUUID());
+    assertThat(renewed.authorizationRequestId()).isNotEqualTo(renewed.requestId());
+    assertThat(renewed.authorizationVersion()).isGreaterThan(original.authorizationVersion());
+
+    // The original owner does not commit a claim, so the first authorization never sends.
+    assertThat(provider.confirm(original, () -> null).status())
+        .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+
+    var renewedClaim = claim();
+    assertThat(provider.confirm(renewed, () -> renewedClaim).status()).isEqualTo("requires_action");
+    verify(renewedClaim).takePermission(renewed);
+    assertThat(transport.methods)
+        .containsExactly(
+            RequestMethod.GET, RequestMethod.GET, RequestMethod.GET, RequestMethod.GET,
+            RequestMethod.POST);
+    assertThat(transport.paths.getLast()).isEqualTo("/v1/payment_intents/pi_exact/confirm");
+    assertThat(transport.options.getLast().getIdempotencyKey())
+        .isEqualTo(original.providerIdempotencyId().toString());
+  }
+
+  @Test
   void failedOrUncertainDurableClaimNeverSendsProviderCommand() {
     var transport =
         new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
@@ -288,9 +351,13 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   private static StripeHostingFirstInvoicePaymentClient client(Transport transport) {
+    return client(transport, Clock.fixed(NOW, ZoneOffset.UTC));
+  }
+
+  private static StripeHostingFirstInvoicePaymentClient client(Transport transport, Clock clock) {
     return new StripeHostingFirstInvoicePaymentClient(
         new com.stripe.StripeClient(transport),
-        Clock.fixed(NOW, ZoneOffset.UTC),
+        clock,
         Duration.ofMillis(250),
         Duration.ofSeconds(1));
   }
@@ -323,6 +390,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
   private static final class Transport implements StripeResponseGetter {
     private final List<String> responses;
     private boolean loseConfirmationResponse;
+    private Runnable afterProviderResponse = () -> {};
     private final List<String> paths = new ArrayList<>();
     private final List<RequestMethod> methods = new ArrayList<>();
     private final List<Map<String, Object>> params = new ArrayList<>();
@@ -354,7 +422,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
         throw new com.stripe.exception.ApiConnectionException(
             "Controlled lost confirmation response");
       }
-      return (T) com.stripe.net.ApiResource.GSON.fromJson(responses.get(index), type);
+      T response = (T) com.stripe.net.ApiResource.GSON.fromJson(responses.get(index), type);
+      if (method == RequestMethod.POST) afterProviderResponse.run();
+      return response;
     }
 
     @Override

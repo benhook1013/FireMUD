@@ -184,18 +184,33 @@ public final class AccountHostingFirstInvoicePaymentService {
               return payments.readDispatch(prepared, actor.accountId());
             });
     outsideSql();
-    return provider.confirm(
-        dispatch,
-        () ->
-            actors.withCurrentAccount(
-                bearer,
-                actor -> {
-                  reauthentication.requireCurrentBillingEvidenceLocked(
-                      dispatch.reauthenticationEvidenceId(),
-                      actor.accountId(),
-                      dispatch.authorizationRequestId());
-                  return payments.claimCommand(dispatch, actor.accountId());
-                }));
+    Handoff handoff =
+        provider.confirm(
+            dispatch,
+            () ->
+                actors.withCurrentAccount(
+                    bearer,
+                    actor -> {
+                      reauthentication.requireCurrentBillingEvidenceLocked(
+                          dispatch.reauthenticationEvidenceId(),
+                          actor.accountId(),
+                          dispatch.authorizationRequestId());
+                      return payments.claimCommand(dispatch, actor.accountId());
+                    }));
+    if (handoff.clientSecret() != null) {
+      actors.withCurrentAccount(
+          bearer,
+          actor -> {
+            var evidence =
+                reauthentication.requireCurrentBillingEvidenceLocked(
+                    dispatch.reauthenticationEvidenceId(),
+                    actor.accountId(),
+                    dispatch.authorizationRequestId());
+            payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
+            return null;
+          });
+    }
+    return handoff;
   }
 
   /** Immutable intake commits separately. A failed fulfillment resumes this exact completion. */

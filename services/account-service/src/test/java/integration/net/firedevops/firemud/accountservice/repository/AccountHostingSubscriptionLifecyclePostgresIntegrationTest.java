@@ -13,13 +13,14 @@ import com.stripe.net.RequestOptions;
 import com.stripe.net.StripeResponseGetter;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
+import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture.MutableClock;
 import java.io.InputStream;
 import java.lang.reflect.Type;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -55,6 +56,7 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -75,6 +77,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final AtomicLong ROWS = new AtomicLong(10_000);
+
+  @TempDir static Path custodyRoot;
 
   @Container
   private static final PostgreSQLContainer<?> POSTGRES =
@@ -332,7 +336,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.instrument(),
             f.providerId(),
             f.clock(),
-            f.owner());
+            f.owner(),
+            custodyRoot);
     var authorized = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     var generations = new AccountAuthorityGenerationRepository(c.dsl());
     var accountScope =
@@ -1485,7 +1490,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.instrument(),
             f.providerId(),
             f.clock(),
-            f.owner());
+            f.owner(),
+            custodyRoot);
     var authorized =
         checkout.authorizeAndRetainSuccess(
             CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
@@ -2318,33 +2324,6 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       AccountHostingSubscriptionLifecycleRepository owner,
       StripeHostingSubscriptionObserver observer,
       AccountHostingSubscriptionLifecycleService service) {}
-
-  private static final class MutableClock extends Clock {
-    private Instant current;
-
-    MutableClock(Instant current) {
-      this.current = current;
-    }
-
-    void advance(Duration amount) {
-      current = current.plus(amount);
-    }
-
-    @Override
-    public ZoneId getZone() {
-      return ZoneOffset.UTC;
-    }
-
-    @Override
-    public Clock withZone(ZoneId zone) {
-      return this;
-    }
-
-    @Override
-    public Instant instant() {
-      return current;
-    }
-  }
 
   private static final class ControlledTransport implements StripeResponseGetter {
     private String json;
