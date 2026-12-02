@@ -99,12 +99,6 @@ class StripeHostingFirstInvoicePaymentClientTest {
         new Transport(
             subscription(binding, created.getEpochSecond()), invoice("requires_confirmation"));
     var dispatch = provisioningDispatch(binding);
-    var claim = mock(ProvisioningClaim.class);
-    var creation = mock(AccountSubscriptionCreationRecord.class);
-    when(dispatch.claim()).thenReturn(claim);
-    when(claim.creation()).thenReturn(creation);
-    when(creation.planQuote())
-        .thenReturn(new AccountHostingPlanQuote("basic", binding.providerPriceId(), 1, 1, 1, 1));
 
     var observation = client(transport).capture(dispatch, "sub_exact");
 
@@ -570,6 +564,27 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @ParameterizedTest
+  @MethodSource("invalidPaymentIntentIds")
+  void invalidPaymentIntentIdReturnsTypedProviderRefusalDuringCapture(String paymentIntentId) {
+    var binding = initialBinding();
+    var transport =
+        new Transport(
+            subscription(binding, NOW.minusSeconds(60).getEpochSecond()),
+            invoice("requires_confirmation")
+                .replace("\"id\":\"pi_exact\"", "\"id\":\"" + paymentIntentId + "\""));
+
+    assertThatThrownBy(() -> client(transport).capture(provisioningDispatch(binding), "sub_exact"))
+        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(transport.paths)
+        .containsExactly("/v1/subscriptions/sub_exact", "/v1/invoices/in_exact");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  static Stream<String> invalidPaymentIntentIds() {
+    return Stream.of("ch_exact", "pi_bad-id", "pi_" + "a".repeat(252));
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"", ",\"status\":\"unexpected\""})
   void missingOrUnsupportedIntentStatusReturnsTypedProviderRefusal(String statusField) {
     var transport =
@@ -857,6 +872,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
     var dispatch = mock(ProviderDispatch.class);
     when(dispatch.readyForProviderIo()).thenReturn(true);
     when(dispatch.expectedBinding(binding.providerSubscriptionId())).thenReturn(binding);
+    var claim = mock(ProvisioningClaim.class);
+    var creation = mock(AccountSubscriptionCreationRecord.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(claim.creation()).thenReturn(creation);
+    when(creation.planQuote())
+        .thenReturn(new AccountHostingPlanQuote("basic", binding.providerPriceId(), 1, 1, 1, 1));
     return dispatch;
   }
 

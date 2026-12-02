@@ -27,6 +27,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -366,6 +367,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       MutableClock clock,
       AccountHostingSubscriptionLifecycleRepository lifecycle) {
     Objects.requireNonNull(checkoutDirectory, "test-owned checkout directory required");
+    AccountControlUiKeyring keyring = createCheckoutKeyring(checkoutDirectory);
     in(
         transaction,
         () -> {
@@ -383,11 +385,12 @@ public final class CanonicalHostingSubscriptionTestFixture {
         });
     var claim =
         in(transaction, () -> lifecycle.claim(creation.requestId(), 1, UUID.randomUUID()).claim());
-    clock.advanceToAtLeast(claim.claimedAt());
+    clock.alignToClaim(claim.claimedAt());
     var prepared =
         in(transaction, () -> lifecycle.prepareProviderDispatch(claim, UUID.randomUUID()));
     var dispatch = in(transaction, () -> lifecycle.readProviderDispatch(prepared));
-    var transport = new ControlledFirstInvoiceTransport(creation, instrument, providerId);
+    var transport =
+        new ControlledFirstInvoiceTransport(creation, instrument, providerId, false, clock);
     var provider =
         new StripeHostingFirstInvoicePaymentClient(
             new com.stripe.StripeClient(transport),
@@ -404,17 +407,30 @@ public final class CanonicalHostingSubscriptionTestFixture {
       var invoice =
           in(transaction, () -> payments.retainAwaitingPayment(dispatch, providerId, observed));
       return new FirstInvoiceCheckout(
-          checkoutDirectory,
-          source,
-          dsl,
-          transaction,
-          clock,
-          payments,
-          provider,
-          transport,
-          invoice);
+          source, dsl, transaction, clock, payments, provider, transport, invoice, keyring);
     } catch (StripeException failure) {
       throw new IllegalStateException("Controlled existing-invoice capture failed", failure);
+    }
+  }
+
+  private static AccountControlUiKeyring createCheckoutKeyring(Path custodyRoot) {
+    try {
+      Path custody =
+          Files.createTempDirectory(custodyRoot, "hosting-first-invoice-test-only-custody-");
+      for (String purpose : List.of("encryption", "request-mac")) {
+        byte[] bytes = new byte[32];
+        Arrays.fill(bytes, (byte) (purpose.equals("encryption") ? 11 : 29));
+        Files.createDirectories(custody.resolve(purpose));
+        Files.writeString(
+            custody.resolve(purpose).resolve("keyring"),
+            "firemud-account-response-envelope-keyring-v1\nactive test1 "
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+                + "\n");
+      }
+      return new AccountControlUiKeyring(custody);
+    } catch (IOException failure) {
+      // JUnit owns any files created before the test keyrings were ready.
+      throw new IllegalStateException("Test-only custody setup failed", failure);
     }
   }
 
@@ -432,10 +448,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final StripeHostingWebhookVerifier verifier;
     private final AccountRecentReauthenticationService reauthentication;
     private final AccountRepository accounts;
-    private String signedSuccessPayload;
 
     private FirstInvoiceCheckout(
-        Path checkoutDirectory,
         DataSource source,
         DSLContext dsl,
         TransactionTemplate transaction,
@@ -443,7 +457,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
         AccountHostingFirstInvoicePaymentRepository payments,
         StripeHostingFirstInvoicePaymentClient provider,
         ControlledFirstInvoiceTransport transport,
-        AccountHostingFirstInvoicePayment invoice) {
+        AccountHostingFirstInvoicePayment invoice,
+        AccountControlUiKeyring keyring) {
       this.dsl = dsl;
       this.transaction = transaction;
       this.clock = clock;
@@ -488,33 +503,16 @@ public final class CanonicalHostingSubscriptionTestFixture {
               null,
               null,
               manager);
-      try {
-        Path custody = Files.createTempDirectory(checkoutDirectory, "hosting-first-invoice-");
-        for (String purpose : List.of("encryption", "request-mac")) {
-          byte[] bytes = new byte[32];
-          Arrays.fill(bytes, (byte) (purpose.equals("encryption") ? 11 : 29));
-          Files.createDirectories(custody.resolve(purpose));
-          Files.writeString(
-              custody.resolve(purpose).resolve("keyring"),
-              "firemud-account-response-envelope-keyring-v1\nactive test1 "
-                  + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-                  + "\n");
-        }
-        reauthentication =
-            new AccountRecentReauthenticationService(
-                primary,
-                accounts,
-                generations,
-                new AccountRecentReauthenticationRepository(dsl),
-                new AccountRecentReauthenticationPolicyRepository(dsl),
-                manager,
-                clock,
-                new AccountControlUiResponseCryptography(
-                    new AccountControlUiKeyring(custody), clock));
-      } catch (IOException failure) {
-        // JUnit owns the containing directory even when checkout construction does not finish.
-        throw new IllegalStateException("Test-only custody setup failed", failure);
-      }
+      reauthentication =
+          new AccountRecentReauthenticationService(
+              primary,
+              accounts,
+              generations,
+              new AccountRecentReauthenticationRepository(dsl),
+              new AccountRecentReauthenticationPolicyRepository(dsl),
+              manager,
+              clock,
+              new AccountControlUiResponseCryptography(keyring, clock));
     }
 
     public AccountHostingFirstInvoicePayment invoice() {
@@ -535,6 +533,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public void status(String status) {
       transport.status = status;
+      if ("succeeded".equals(status)) {
+        transport.retainProviderSuccess(transport.intent(status));
+      }
     }
 
     public int confirmations() {
@@ -576,9 +577,6 @@ public final class CanonicalHostingSubscriptionTestFixture {
         assertThat(transport.confirmations).isOne();
         assertThat(transport.lastConfirmationIdempotencyKey)
             .isEqualTo(dispatch.providerIdempotencyId().toString());
-        // Fix the event's provider creation time at the successful command response. Later
-        // delivery can sign these same event bytes with a fresh webhook timestamp.
-        signedSuccess();
         return dispatch;
       } catch (StripeException failure) {
         throw new IllegalStateException("Controlled confirmation failed", failure);
@@ -727,29 +725,23 @@ public final class CanonicalHostingSubscriptionTestFixture {
       }
     }
 
-    public synchronized SignedSuccess signedSuccess() {
-      if (signedSuccessPayload == null) {
-        signedSuccessPayload = payloadAt(clock.instant());
-      }
-      return signWebhookPayload(signedSuccessPayload);
+    public SignedSuccess signedSuccess() {
+      String payload = transport.confirmedSuccessPayload;
+      long deliveryTime = clock.instant().getEpochSecond();
+      return signWebhookPayload(
+          payload == null ? transport.syntheticSuccessEvent(deliveryTime) : payload, deliveryTime);
     }
 
     public SignedSuccess signedSuccessAt(Instant createdAt) {
-      return signWebhookPayload(payloadAt(createdAt));
-    }
-
-    private String payloadAt(Instant createdAt) {
-      return "{\"id\":\"evt_"
-          + invoice.paymentIntentId().substring(3)
-          + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
-          + createdAt.getEpochSecond()
-          + ",\"livemode\":false,\"data\":{\"object\":"
-          + transport.intent("succeeded")
-          + "}}";
+      return signWebhookPayload(transport.syntheticSuccessEvent(createdAt.getEpochSecond()));
     }
 
     public SignedSuccess signWebhookPayload(String payload) {
-      String timestamp = Long.toString(clock.instant().getEpochSecond());
+      return signWebhookPayload(payload, clock.instant().getEpochSecond());
+    }
+
+    private SignedSuccess signWebhookPayload(String payload, long deliveryTime) {
+      String timestamp = Long.toString(deliveryTime);
       try {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(WEBHOOK_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
@@ -774,6 +766,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final AccountPaymentInstrumentRecord instrument;
     private final String providerId, invoiceId, intentId;
     private final boolean terminalReadOnly;
+    private final Clock clock;
     private String status = "requires_confirmation";
     private String terminalInvoiceStatus = "void";
     private String terminalIntentStatus = "canceled";
@@ -789,23 +782,27 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private String confirmationStatus = "succeeded";
     private boolean loseNextConfirmationResponse;
     private String lastConfirmationIdempotencyKey;
-
-    private ControlledFirstInvoiceTransport(
-        AccountSubscriptionCreationRecord creation,
-        AccountPaymentInstrumentRecord instrument,
-        String providerId) {
-      this(creation, instrument, providerId, false);
-    }
+    private volatile String confirmedSuccessPayload;
 
     public ControlledFirstInvoiceTransport(
         AccountSubscriptionCreationRecord creation,
         AccountPaymentInstrumentRecord instrument,
         String providerId,
         boolean terminalReadOnly) {
+      this(creation, instrument, providerId, terminalReadOnly, Clock.systemUTC());
+    }
+
+    private ControlledFirstInvoiceTransport(
+        AccountSubscriptionCreationRecord creation,
+        AccountPaymentInstrumentRecord instrument,
+        String providerId,
+        boolean terminalReadOnly,
+        Clock clock) {
       this.creation = creation;
       this.instrument = instrument;
       this.providerId = providerId;
       this.terminalReadOnly = terminalReadOnly;
+      this.clock = clock;
       String suffix = creation.subscriptionId().toString().replace("-", "");
       invoiceId = "in_" + suffix;
       intentId = "pi_" + suffix;
@@ -934,12 +931,15 @@ public final class CanonicalHostingSubscriptionTestFixture {
             .containsEntry("use_stripe_sdk", true);
         assertThat(++confirmations).isOne();
         status = confirmationStatus;
+        json = intent(status);
+        if ("succeeded".equals(status)) {
+          retainProviderSuccess(json);
+        }
         if (loseNextConfirmationResponse) {
           loseNextConfirmationResponse = false;
           throw new com.stripe.exception.ApiConnectionException(
               "Controlled accepted confirmation response was lost");
         }
-        json = intent(status);
       } else {
         throw new AssertionError("Unexpected controlled Stripe call: " + path);
       }
@@ -980,6 +980,29 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + "\",\"amount\":2400,\"amount_received\":"
           + terminalAmountReceived
           + ",\"currency\":\"usd\"}";
+    }
+
+    private synchronized void retainProviderSuccess(String paymentIntentJson) {
+      // An accepted confirmation can produce an event even if its response is lost.
+      if (confirmedSuccessPayload == null) {
+        confirmedSuccessPayload =
+            successEvent("evt_", clock.instant().getEpochSecond(), paymentIntentJson);
+      }
+    }
+
+    private String syntheticSuccessEvent(long createdAt) {
+      return successEvent("evt_synthetic_" + createdAt + "_", createdAt, intent("succeeded"));
+    }
+
+    private String successEvent(String idPrefix, long createdAt, String paymentIntentJson) {
+      return "{\"id\":\""
+          + idPrefix
+          + intentId.substring(3)
+          + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
+          + createdAt
+          + ",\"livemode\":false,\"data\":{\"object\":"
+          + paymentIntentJson
+          + "}}";
     }
 
     private String intent(String state) {
@@ -1275,6 +1298,11 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public void advanceToAtLeast(Instant instant) {
       if (instant.isAfter(current)) current = instant;
+    }
+
+    private void alignToClaim(Instant claimedAt) {
+      Instant postgresTime = current.truncatedTo(ChronoUnit.MICROS);
+      current = postgresTime.isBefore(claimedAt) ? claimedAt : postgresTime;
     }
 
     @Override
