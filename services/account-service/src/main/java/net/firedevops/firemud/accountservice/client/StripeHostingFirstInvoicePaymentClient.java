@@ -9,6 +9,7 @@ import com.stripe.net.RequestOptions;
 import com.stripe.param.InvoiceRetrieveParams;
 import com.stripe.param.PaymentIntentConfirmParams;
 import java.time.Clock;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
@@ -70,6 +71,12 @@ public final class StripeHostingFirstInvoicePaymentClient {
                 .equals(subscription.getMetadata().get("firemud_subscription_id")));
     String invoiceId = subscription.getLatestInvoice();
     require(invoiceId != null && invoiceId.matches("in_[A-Za-z0-9]+"));
+    Instant expiry;
+    try {
+      expiry = Instant.ofEpochSecond(subscription.getCreated()).plus(Duration.ofHours(23));
+    } catch (DateTimeException invalidCreated) {
+      throw refused();
+    }
     var result =
         readInvoice(
                 invoiceId,
@@ -80,7 +87,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
                 binding.providerPriceId(),
                 binding.expectedQuantity(),
                 started,
-                Instant.ofEpochSecond(subscription.getCreated()).plus(Duration.ofHours(23)),
+                expiry,
                 true)
             .observation();
     require(!"succeeded".equals(result.status()));
