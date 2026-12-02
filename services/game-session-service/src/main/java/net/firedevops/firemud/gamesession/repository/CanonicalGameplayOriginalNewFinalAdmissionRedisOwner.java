@@ -571,18 +571,19 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       // Translate the local mutation budget to this Redis connection's clock before SQL claims.
       // Sample order accounts for clock offset. The Redis side still needs continuity after TIME.
       // Monotonic anchor taken before the Redis sample bounds the SQL claim below.
+      boolean mayMutate = "PREPARE".equals(action) || "APPLY_ONCE".equals(action);
       long monotonicBeforeSample = System.nanoTime();
-      long redisNow = redisTimeMillis(awaitCommand(commands::time));
+      // The wire still requires a positive cutoff for OBSERVE, which never mutates.
+      long redisNow = mayMutate ? redisTimeMillis(awaitCommand(commands::time)) : 1L;
       long localAfterSample = clock.millis();
       long mutationDeadline = Math.min(deadline, operationDeadlineMillis);
-      boolean mayMutate = "PREPARE".equals(action) || "APPLY_ONCE".equals(action);
       if (mayMutate) mutationDeadline = Math.min(mutationDeadline, dispatch.observationExpiry());
       // The monotonic budget also caps the cutoff, so a wall-clock step cannot extend it.
       long remaining = mutationDeadline - localAfterSample;
       if (remainingCommandMillis != null)
         remaining = Math.min(remaining, remainingCommandMillis.getAsLong());
       // Refuse before consuming a single-use SQL claim that Redis could no longer honour.
-      if (mayMutate && remaining <= 1) throw unavailable();
+      if ("PREPARE".equals(action) && remaining <= 1) throw unavailable();
       // Redis TIME is truncated to milliseconds. Reserve one millisecond in the monotonic SQL
       // cutoff to cover the discarded fraction, independent of wall-clock steps.
       long claimCutoffNanos =
@@ -601,7 +602,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       } else {
         nonce = dispatch.sealedNonce();
         if ("APPLY_ONCE".equals(action))
-          actualAction = dispatch.claimApply(claimCutoffNanos) ? "APPLY" : "OBSERVE";
+          // Once the mutation window closes, an exact applied receipt can still be observed.
+          actualAction =
+              remaining > 1 && dispatch.claimApply(claimCutoffNanos) ? "APPLY" : "OBSERVE";
       }
       final String submittedAction = actualAction;
       final long submittedDeadline = remaining <= 0 ? redisNow : Math.addExact(redisNow, remaining);

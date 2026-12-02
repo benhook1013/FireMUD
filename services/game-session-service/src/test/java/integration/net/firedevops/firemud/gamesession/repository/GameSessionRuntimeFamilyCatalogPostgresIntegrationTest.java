@@ -88,7 +88,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(16);
+      assertThat(catalog.catalogEpoch()).isEqualTo(17);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -199,7 +199,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.0.18",
               "catalog-installation:1065.0.19",
               "catalog-installation:1065.0.20",
-              "catalog-installation:1065.0.21")
+              "catalog-installation:1065.0.21",
+              "catalog-installation:1065.0.22")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -216,7 +217,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.0.18:")
                   || identity.contains(":1065.0.19:")
                   || identity.contains(":1065.0.20:")
-                  || identity.contains(":1065.0.21:"));
+                  || identity.contains(":1065.0.21:")
+                  || identity.contains(":1065.0.22:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -753,7 +755,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(16);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(17);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -913,7 +915,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.0.18",
               "1065.0.19",
               "1065.0.20",
-              "1065.0.21")) {
+              "1065.0.21",
+              "1065.0.22")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -958,7 +961,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(16);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(17);
     }
   }
 
@@ -1672,8 +1675,15 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void genuineV1065Point0Point15UpgradeRetainsCatalogAndSealsCapacitySendBoundary() {
-    try (Fixture f = fixture("1065.0.15")) {
+    try (Fixture f = fixture("1065.0.14")) {
       f.populatePredecessor();
+      var preparation = f.owner().capture(request());
+      assertThat(preparation.catalog().catalogEpoch()).isEqualTo(10);
+      assertThat(f.owner().readExact(preparation.request())).isEqualTo(preparation);
+
+      var successor = migration(f.source, f.schema, f.history, "1065.0.15");
+      assertThat(successor.migrate().migrationsExecuted).isEqualTo(1);
+      successor.validate();
       var original = f.owner().capture(request());
       assertThat(original.catalog().catalogEpoch()).isEqualTo(11);
       // The SQL generator projects the installed schema and migration inventory.
@@ -1856,6 +1866,30 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               List.of("t.admission_request_id=NEW.request_id"),
               "settle_gs_capacity_evidence_charge()",
               List.of("t.admission_request_id=OLD.request_id")),
+          Map.of());
+    }
+  }
+
+  @Test
+  void capacitySendAndOwnerReplacementUpgradePreservesPopulatedCatalog() {
+    try (Fixture f = fixture("1065.0.21")) {
+      assertCapacityCatalogGuardUpgrade(
+          f,
+          "1065.0.22",
+          16,
+          "V1065.0.22__serialize_capacity_send_and_owner_replacement.sql",
+          Map.of(
+              "settle_gs_capacity_evidence_charge()",
+              List.of("t.status='PROVISIONAL'", "FOR SHARE", "statement_timestamp()"),
+              "require_gs_region_owner_transfer_custody()",
+              List.of(
+                  "c.account_send_state IS NULL OR c.account_send_state='MAY_HAVE_SENT'",
+                  "Region owner replacement requires an advancing executor fence",
+                  "Unsettled Account send prevents region owner replacement"),
+              "preserve_gs_region_dispatch_apply()",
+              List.of("OR NEW.fence_readback IS NOT NULL"),
+              "guard_gs_region_owner_transfer()",
+              List.of("Region transfer completion requires READ COMMITTED", "FOR UPDATE")),
           Map.of());
     }
   }

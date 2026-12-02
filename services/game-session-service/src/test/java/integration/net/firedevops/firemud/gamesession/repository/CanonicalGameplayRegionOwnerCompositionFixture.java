@@ -2236,6 +2236,15 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                     + " FROM game_session_canonical_binding_inventory_clock clock"
                     + " ORDER BY singleton_id")
             .getValues("image", String.class),
+        dsl.fetch(
+                "SELECT (to_jsonb(transfer) || jsonb_build_object('xmin', transfer.xmin::text))::text"
+                    + " AS image FROM game_session_region_owner_transfer transfer"
+                    + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?"
+                    + " ORDER BY transfer_id",
+                tenantId,
+                gameInstanceId,
+                regionId)
+            .getValues("image", String.class),
         // nextval is not rolled back, so a refused replacement must not consume a fence either.
         dsl.fetch(
                 "SELECT last_value::text || ':' || is_called AS image"

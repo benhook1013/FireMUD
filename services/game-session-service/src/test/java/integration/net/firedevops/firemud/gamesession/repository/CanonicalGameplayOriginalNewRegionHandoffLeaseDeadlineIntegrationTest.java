@@ -482,20 +482,36 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
           });
       long blockedDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
       boolean statusReadBlocked = false;
-      while (System.nanoTime() < blockedDeadline && !statusReadBlocked && !handoff.isDone()) {
-        statusReadBlocked =
-            fixture
-                    .dsl()
-                    .fetchOne(
-                        "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
-                            + " AND ? = ANY(pg_blocking_pids(pid))"
-                            + " AND query LIKE '%game_session_region_runtime_status%' LIMIT 1",
-                        blockerPid)
-                != null;
-        if (!statusReadBlocked) Thread.sleep(20L);
+      var probes = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+      try {
+        while (System.nanoTime() < blockedDeadline && !statusReadBlocked && !handoff.isDone()) {
+          var probe =
+              probes.submit(() ->
+                  fixture
+                          .dsl()
+                          .fetchOne(
+                              "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
+                                  + " AND ? = ANY(pg_blocking_pids(pid))"
+                                  + " AND query LIKE '%game_session_region_runtime_status%' LIMIT 1",
+                              blockerPid)
+                      != null);
+          try {
+            statusReadBlocked =
+                probe.get(
+                    Math.max(1, blockedDeadline - System.nanoTime()),
+                    java.util.concurrent.TimeUnit.NANOSECONDS);
+          } catch (java.util.concurrent.TimeoutException expired) {
+            probe.cancel(true);
+            break;
+          }
+          if (!statusReadBlocked) Thread.sleep(10);
+        }
+      } finally {
+        // A stalled connection acquisition must not prevent release of the table lock.
+        probes.shutdownNow();
       }
-      var result = handoff.get(7, java.util.concurrent.TimeUnit.SECONDS);
       assertThat(statusReadBlocked).as("handoff reached the blocked region status read").isTrue();
+      var result = handoff.get(7, java.util.concurrent.TimeUnit.SECONDS);
       assertThat(result.failedClosed()).as("bounded status read fails closed").isTrue();
       assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(result.elapsedNanos()))
           .as("five-second handoff cap plus 750 ms scheduling allowance")
@@ -688,7 +704,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     Duration handoffBudget = Duration.ofMillis(1500);
     long handoffDeadline = CLOCK.millis() + handoffBudget.toMillis();
     long started = System.nanoTime();
-    long cutoffNanos = started + handoffBudget.toNanos();
+    var originalCutoff =
+        io.grpc.Deadline.after(handoffBudget.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
     // Spend part of the original budget before dispatch to distinguish a reset from propagation.
     Thread.sleep(Duration.ofMillis(150));
     assertThatThrownBy(() ->
@@ -707,12 +724,13 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 assertThat(failure.getStatus().getCode())
                     .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
     assertThat(sources.withheldReadEntered.getCount()).isZero();
-    var observed = sources.withheldReadDeadline;
-    assertThat(observed).isNotNull();
-    assertThat(observed.remainingNanos()).isPositive();
-    assertThat(observed.observedAtNanos() + observed.remainingNanos())
-        .as("World RPC must honor the original handoff cutoff")
-        .isLessThanOrEqualTo(cutoffNanos + Duration.ofMillis(25).toNanos());
+    var dispatched = sources.dispatchedWorldReadDeadline;
+    assertThat(dispatched).isNotNull();
+    assertThat(
+            dispatched.compareTo(
+                originalCutoff.offset(25, java.util.concurrent.TimeUnit.MILLISECONDS)))
+        .as("outgoing World RPC deadline honors the original handoff cutoff")
+        .isLessThanOrEqualTo(0);
     // Watchdog only; the deadline assertion above is the bound.
     assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
         .isLessThan(3500);

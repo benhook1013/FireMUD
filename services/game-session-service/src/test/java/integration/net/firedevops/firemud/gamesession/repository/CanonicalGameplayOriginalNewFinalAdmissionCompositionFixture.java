@@ -874,7 +874,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         capacityClient.commitWithSendBoundary(
             request,
             deadline,
-            () -> executionOwner.authorizeAccountSend(source, request, selected, deadline));
+            sendClaimDeadline ->
+                executionOwner.authorizeAccountSend(source, request, selected, sendClaimDeadline));
     var execution = executionOwner.bind(source, request, reservation, deadline, selected);
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -935,6 +936,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             binding.dsl(), CLOCK, repository, executionOwner, receiver);
     var original = regionInstallation;
     var successor = composeRegionLeaseOwner("final-owner-handoff");
+    if (CLOCK.millis() >= deadline)
+      throw new IllegalStateException("Region handoff deadline elapsed");
     administration.sync().pexpire(ascii(original.grant.key()), 0);
     regionInstallation =
         successor.installForTransition(
@@ -1024,8 +1027,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     }
   }
 
-  /** Actual Account commit followed by a controlled selected-owner movement before GS binding. */
-  public OwnerMovementFault commitThenMoveSelectedOwnerForFault(
+  /** Actual Account commit and a test-owned attempt to replace the unsettled selected owner. */
+  public OwnerMovementFault commitBeforeOwnerReplacement(
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient client,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
       long deadline) {
@@ -1041,25 +1044,25 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         client.commitWithSendBoundary(
             request,
             deadline,
-            () -> executionOwner.authorizeAccountSend(source, request, selected, deadline));
+            sendClaimDeadline ->
+                executionOwner.authorizeAccountSend(source, request, selected, sendClaimDeadline));
     var identity = source.candidate().bindingIdentity();
-    if (binding
-            .dsl()
-            .execute(
-                "UPDATE game_session_region_runtime_status SET executor_fence = executor_fence + 1 WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
-                identity.tenantId(),
-                identity.gameInstanceId(),
-                identity.regionId())
-        != 1)
-      throw new IllegalStateException("Controlled owner movement did not affect the selected row");
     return new OwnerMovementFault(
         result,
-        () -> executionOwner.bind(source, request, result, CLOCK.millis() + 10_000L, selected));
+        () ->
+            binding
+                .dsl()
+                .execute(
+                    "UPDATE game_session_region_runtime_status SET executor_fence = executor_fence + 1"
+                        + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                    identity.tenantId(),
+                    identity.gameInstanceId(),
+                    identity.regionId()));
   }
 
   public record OwnerMovementFault(
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Result reservation,
-      Runnable bindOriginal) {}
+      Runnable replaceOwner) {}
 
   /** Read-only images of the isolated fixture's actual admission SQL and Redis state. */
   public java.util.Map<String, String> capacityStateImage() {

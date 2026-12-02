@@ -545,7 +545,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       Objects.requireNonNull(operation, "operation");
       Objects.requireNonNull(exitObserver, "exitObserver");
       CompletableFuture<Void> workLifetime = new CompletableFuture<>();
-      workLifetime.whenComplete((ignored, failure) -> exitObserver.complete(null));
+      workLifetime.whenCompleteAsync((ignored, failure) -> exitObserver.complete(null));
       CanonicalGameplayOriginalNewCapacityExecutionBudget retainedBudget;
       boolean ownsRetainedWork = false;
       try {

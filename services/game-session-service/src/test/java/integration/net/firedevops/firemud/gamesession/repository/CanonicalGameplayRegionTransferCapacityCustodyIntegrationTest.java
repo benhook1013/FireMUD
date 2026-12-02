@@ -313,14 +313,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                   deadline,
                   budget -> {
                     var before =
-                        proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+                        proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
                     var dispatch = broken.fenceDispatch(item, before);
                     return proof
                         .capacity(proof.sql)
                         .forTransferBudget(budget)
                         .fenceForTransfer(item, dispatch, deadline);
                   }))
-          .isInstanceOf(RuntimeException.class);
+          .isInstanceOf(RuntimeException.class)
+          .hasStackTraceContaining("Controlled lost APPLY issuance commit acknowledgement");
       assertThat(failed).isTrue();
       assertThat(
               proof
@@ -343,14 +344,46 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   void competingOwnersIssueApplyExactlyOnce() throws Exception {
     var issued = new java.util.concurrent.atomic.AtomicInteger();
     var applied = new java.util.concurrent.atomic.AtomicInteger();
+    var claimUpdated = new java.util.concurrent.CountDownLatch(1);
+    var releaseClaim = new java.util.concurrent.CountDownLatch(1);
+    var claimBackendPid = new java.util.concurrent.atomic.AtomicInteger();
     var listener =
         new DefaultExecuteListener() {
+          @Override
+          public void executeStart(ExecuteContext context) {
+            String statement = context.sql();
+            if (statement != null && statement.contains("SET fence_apply_issued=true")) {
+              try (var query = context.connection().createStatement();
+                  var rows = query.executeQuery("SELECT pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                claimBackendPid.compareAndSet(0, rows.getInt(1));
+              } catch (java.sql.SQLException failure) {
+                throw new IllegalStateException(
+                    "Could not identify the APPLY claim connection", failure);
+              }
+            }
+          }
+
           @Override
           public void executeEnd(ExecuteContext context) {
             String statement = context.sql();
             if (statement != null
                 && statement.contains("SET fence_apply_issued=true")
-                && context.rows() == 1) issued.incrementAndGet();
+                && context.rows() == 1) {
+              issued.incrementAndGet();
+              if (claimUpdated.getCount() != 0) {
+                claimUpdated.countDown();
+                try {
+                  if (!releaseClaim.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw new AssertionError("APPLY claim transaction was not released");
+                  }
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                  throw new AssertionError(
+                      "APPLY claim transaction wait was interrupted", interrupted);
+                }
+              }
+            }
           }
         };
     try (var proof = new TransferSqlProof(listener)) {
@@ -370,42 +403,84 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var item =
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.capture(id).getFirst());
+      var sealed =
+          proof.transfers.within(
+              transferDeadline(),
+              budget -> {
+                var before =
+                    proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+                var first = proof.transfers.fenceDispatch(item, before);
+                var redisOwner =
+                    new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                        proof.redis,
+                        proof.scripts,
+                        proof.clock,
+                        proof.tags.forCapacityExecution(budget),
+                        () ->
+                            CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
+                                proof.redis, budget),
+                        budget::remainingMillis,
+                        budget::awaitAsyncClose);
+                var prepared =
+                    redisOwner.prepareTransferReceipt(
+                        item.execution(),
+                        item.candidate(),
+                        item.assignment(),
+                        first,
+                        budget.absoluteDeadlineMillis());
+                first.seal(prepared);
+                var second = proof.transfers.fenceDispatch(item, before);
+                assertThat(second.sealedNonce()).isEqualTo(first.sealedNonce());
+                return java.util.List.of(first, second);
+              });
       var ready = new java.util.concurrent.CountDownLatch(2);
       var start = new java.util.concurrent.CountDownLatch(1);
       try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
-        java.util.concurrent.Callable<Boolean> race =
-            () -> {
-              ready.countDown();
-              if (!start.await(10, java.util.concurrent.TimeUnit.SECONDS))
-                throw new AssertionError("race start timed out");
-              try {
-                long deadline = transferDeadline();
-                proof.transfers.within(
-                    deadline,
-                    budget -> {
-                      var before =
-                          proof.receiver.observeForRegionOwnerTransfer(
-                              id, item.ordinal(), deadline);
-                      var dispatch = proof.transfers.fenceDispatch(item, before);
-                      var actual =
-                          capacity
-                              .forTransferBudget(budget)
-                              .fenceForTransfer(item, dispatch, deadline);
-                      var after =
-                          proof.receiver.observeForRegionOwnerTransfer(
-                              id, item.ordinal(), deadline);
-                      proof.transfers.retainFence(item, actual, before, after);
-                      return null;
-                    });
-                return true;
-              } catch (IllegalStateException held) {
-                return false;
-              }
-            };
-        var first = executor.submit(race);
-        var second = executor.submit(race);
+        java.util.function.Function<
+                CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch,
+                java.util.concurrent.Callable<Boolean>>
+            race =
+                dispatch ->
+                    () -> {
+                      ready.countDown();
+                      if (!start.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                        throw new AssertionError("race start timed out");
+                      try {
+                        long deadline = transferDeadline();
+                        proof.transfers.within(
+                            deadline,
+                            budget -> {
+                              var before =
+                                  proof.receiver.observeForRegionOwnerTransfer(
+                                      id, item.ordinal(), deadline);
+                              var actual =
+                                  capacity
+                                      .forTransferBudget(budget)
+                                      .fenceForTransfer(item, dispatch, deadline);
+                              var after =
+                                  proof.receiver.observeForRegionOwnerTransfer(
+                                      id, item.ordinal(), deadline);
+                              proof.transfers.retainFence(item, actual, before, after);
+                              return null;
+                            });
+                        return true;
+                      } catch (IllegalStateException held) {
+                        return false;
+                      }
+                    };
+        var first = executor.submit(race.apply(sealed.getFirst()));
+        var second = executor.submit(race.apply(sealed.getLast()));
         assertThat(ready.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
         start.countDown();
+        try {
+          assertThat(claimUpdated.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+          assertThat(claimBackendPid.get()).isPositive();
+          assertDatabaseWaitsFor(proof.sql, claimBackendPid.get());
+          assertThat(first.isDone()).isFalse();
+          assertThat(second.isDone()).isFalse();
+        } finally {
+          releaseClaim.countDown();
+        }
         boolean firstCompleted = first.get(15, java.util.concurrent.TimeUnit.SECONDS);
         boolean secondCompleted = second.get(15, java.util.concurrent.TimeUnit.SECONDS);
         assertThat(firstCompleted || secondCompleted).isTrue();
@@ -1862,8 +1937,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({
-    "admissionAt,1",
-    "continuityExpiresAt,1",
+    "admissionAt,+1",
+    "continuityExpiresAt,-1",
     "sessionSha1,0000000000000000000000000000000000000000"
   })
   void committedTransferRejectsPhysicalMetadataDrift(String field, String replacement)
@@ -1912,7 +1987,36 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           byte[] name = field.getBytes(StandardCharsets.UTF_8);
           byte[] prior = connection.sync().hget(key, name);
           assertThat(prior).isNotNull();
-          connection.sync().hset(key, name, replacement.getBytes(StandardCharsets.UTF_8));
+          String changedValue = replacement;
+          if (field.equals("admissionAt") || field.equals("continuityExpiresAt")) {
+            byte[] admissionAtBytes =
+                connection.sync().hget(key, "admissionAt".getBytes(StandardCharsets.UTF_8));
+            byte[] continuityExpiresAtBytes =
+                connection.sync().hget(key, "continuityExpiresAt".getBytes(StandardCharsets.UTF_8));
+            assertThat(admissionAtBytes).isNotNull();
+            assertThat(continuityExpiresAtBytes).isNotNull();
+            long admissionAt = Long.parseLong(new String(admissionAtBytes, StandardCharsets.UTF_8));
+            long continuityExpiresAt =
+                Long.parseLong(new String(continuityExpiresAtBytes, StandardCharsets.UTF_8));
+            assertThat(continuityExpiresAt - admissionAt)
+                .as("original continuity window remains within receipt shape bounds")
+                .isBetween(1L, 300_000L);
+            changedValue =
+                Long.toString(
+                    field.equals("admissionAt")
+                        ? admissionAt + Long.parseLong(replacement)
+                        : continuityExpiresAt + Long.parseLong(replacement));
+            long changedAdmissionAt =
+                field.equals("admissionAt") ? Long.parseLong(changedValue) : admissionAt;
+            long changedContinuityExpiresAt =
+                field.equals("continuityExpiresAt")
+                    ? Long.parseLong(changedValue)
+                    : continuityExpiresAt;
+            assertThat(changedContinuityExpiresAt - changedAdmissionAt)
+                .as("changed timestamp still passes receipt shape validation")
+                .isBetween(1L, 300_000L);
+          }
+          connection.sync().hset(key, name, changedValue.getBytes(StandardCharsets.UTF_8));
           assertThatThrownBy(
                   () -> proof.capacity(proof.sql).readTransferFence(item, transferDeadline()))
               .isInstanceOf(IllegalStateException.class);
@@ -1942,8 +2046,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(captured).hasSize(1);
       lock.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
       lock.setAutoCommit(false);
+      int blockerPid;
       try (var statement = lock.createStatement()) {
         statement.execute("LOCK TABLE game_session_region_owner_transfer IN ACCESS EXCLUSIVE MODE");
+        try (var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+          assertThat(rows.next()).isTrue();
+          blockerPid = rows.getInt(1);
+        }
       }
       var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
       try (AutoCloseable shutdown =
@@ -1953,27 +2062,40 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 .as("bounded SQL observation caller termination")
                 .isTrue();
           }) {
-        long start = System.nanoTime();
+        var elapsedNanos = new AtomicLong();
         var pending =
-            worker.submit(() ->
+            worker.submit(() -> {
+              long started = System.nanoTime();
+              try {
                 proof.receiver.observeForRegionOwnerTransfer(
-                    id, captured.getFirst().ordinal(), proof.clock.millis() + 500L));
+                    id, captured.getFirst().ordinal(), proof.clock.millis() + 500L);
+              } finally {
+                elapsedNanos.set(System.nanoTime() - started);
+              }
+            });
         try (AutoCloseable cancel = () -> pending.cancel(true);
             AutoCloseable rollback = lock::rollback) {
+          assertDatabaseWaitsFor(proof.sql, blockerPid);
           assertThatThrownBy(() -> pending.get(3, java.util.concurrent.TimeUnit.SECONDS))
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
-          assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(3));
+          assertThat(Duration.ofNanos(elapsedNanos.get()))
+              .as("500 ms observation cutoff with scheduling allowance")
+              .isBetween(Duration.ofMillis(400), Duration.ofSeconds(1));
         }
       }
-      assertThat(
-              proof
-                  .receiver
-                  .observeForRegionOwnerTransfer(
-                      id, captured.getFirst().ordinal(), transferDeadline())
-                  .regionOwnerTransferContext()
-                  .transferId())
-          .isEqualTo(id);
+      org.awaitility.Awaitility.await()
+          .atMost(Duration.ofSeconds(5))
+          .ignoreException(ObservationUnavailableException.class)
+          .untilAsserted(() ->
+              assertThat(
+                      proof
+                          .receiver
+                          .observeForRegionOwnerTransfer(
+                              id, captured.getFirst().ordinal(), proof.clock.millis() + 500L)
+                          .regionOwnerTransferContext()
+                          .transferId())
+                  .isEqualTo(id));
     }
   }
 
@@ -2414,9 +2536,26 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             budget -> {
               var before =
                   proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
-              var dispatch = proof.transfers.fenceDispatch(item, before);
-              UUID submission = dispatch.takeSubmission(item);
-              assertThat(submission).isNotNull();
+              // Recreate only the retained shape from before preparation nonces existed.
+              assertThat(
+                      proof.sql.execute(
+                          "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
+                          before.incarnationDigest(),
+                          id))
+                  .isEqualTo(1);
+              UUID submission = UUID.randomUUID();
+              assertThat(
+                      proof.sql.execute(
+                          "UPDATE game_session_region_owner_transfer_item SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
+                              + " WHERE transfer_id=? AND target_ordinal=?",
+                          submission,
+                          before.incarnationDigest(),
+                          id,
+                          item.ordinal()))
+                  .isEqualTo(1);
+              var resumed = proof.transfers.fenceDispatch(item, before);
+              assertThat(resumed.hasReceipt(item)).isFalse();
+              assertThat(resumed.takeSubmission(item)).isNull();
               finalOwner.fenceCapacityExecutionOnce(
                   item.execution(), item.candidate(), item.assignment(), submission, deadline);
               // Simulate process loss after terminal Redis observation but before SQL retention.
@@ -2436,7 +2575,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         proof.recreateTransferOwners();
         proof.fence(item);
         assertThat(proof.itemImage(id))
-            .contains(retainedDispatch.toString())
+            .contains(
+                retainedDispatch.toString(),
+                "\"fence_prepare_ids\": null",
+                "\"fence_apply_issued\": false")
             .doesNotContain("\"fence_readback\": null");
         assertThat(proof.executionState(proof.execution))
             .isEqualTo(committed ? "COMMITTED" : "CLOSED");

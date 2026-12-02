@@ -166,7 +166,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             session.capacityClient.commitWithSendBoundary(
                 session.capacityRequest,
                 CLOCK.millis() + 5_000L,
-                () -> AccountTenantCapacityClient.SendDisposition.READ_RETAINED);
+                ignored -> AccountTenantCapacityClient.SendDisposition.READ_RETAINED);
         assertThat(retained.identity()).isEqualTo(session.capacityRequest.identity());
         assertThat(retained.admissionAttemptId())
             .isEqualTo(session.capacityRequest.admissionAttemptId());
@@ -447,17 +447,17 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var request = session.capacityRequest;
       byte[] candidate = session.gs.physicalSession();
       var fault =
-          session.gs.commitThenMoveSelectedOwnerForFault(
+          session.gs.commitBeforeOwnerReplacement(
               session.capacityClient, request, System.currentTimeMillis() + 10_000L);
       fault.reservation().requireBinding(request);
       assertThat(fault.reservation().state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
       String committedCapacity = session.capacityImage();
-      var movedGs = session.gs.capacityStateImage();
-      assertThatThrownBy(fault.bindOriginal()::run)
-          .isExactlyInstanceOf(IllegalStateException.class)
-          .hasMessage("Original NEW capacity execution is indeterminate");
+      var retainedGs = session.gs.capacityStateImage();
+      assertThatThrownBy(fault.replaceOwner()::run)
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Unsettled Account send prevents region owner replacement");
       assertThat(session.capacityImage()).isEqualTo(committedCapacity);
-      assertThat(session.gs.capacityStateImage()).isEqualTo(movedGs);
+      assertThat(session.gs.capacityStateImage()).isEqualTo(retainedGs);
       assertThat(session.gs.physicalSession()).containsExactly(candidate);
       assertThat(session.gs.finalReadCalls()).isZero();
     }

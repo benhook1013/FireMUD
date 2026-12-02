@@ -138,20 +138,28 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     if (state == null || "MAY_HAVE_SENT".equals(state)) return SendDisposition.READ_RETAINED;
     if (!"UNCLAIMED".equals(state) && !"RELEASED_UNSENT".equals(state)) throw unavailable();
 
+    if ("UNCLAIMED".equals(state)) {
+      // Use the same statement-time expiry witness as the release trigger.
+      Record claimed =
+          tx.fetchOne(
+              "UPDATE game_session_capacity_evidence_charge SET account_send_state = CASE"
+                  + " WHEN account_send_evidence_expires_at <= statement_timestamp()"
+                  + " THEN 'RELEASED_UNSENT' ELSE 'MAY_HAVE_SENT' END"
+                  + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'"
+                  + " RETURNING account_send_state",
+              request.admissionAttemptId());
+      if (claimed == null) throw unavailable();
+      return "RELEASED_UNSENT".equals(claimed.get("account_send_state", String.class))
+          ? SendDisposition.EXPIRED_UNSENT
+          : SendDisposition.AUTHORIZE_NEW;
+    }
     var expiry = charge.get("account_send_evidence_expires_at", OffsetDateTime.class);
     var sqlNow = tx.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
-    if (expiry == null) throw unavailable();
     var released = charge.get("account_unsent_released_at", OffsetDateTime.class);
+    if (expiry == null || released == null) throw unavailable();
     // A release made at or after expiry stays final even if the database clock steps back.
-    boolean releasedAfterExpiry =
-        "RELEASED_UNSENT".equals(state) && released != null && !released.isBefore(expiry);
-    if (releasedAfterExpiry || !expiry.isAfter(sqlNow)) {
-      // The tenant and region owner locks serialize this still-unsent proof against first send.
-      if ("UNCLAIMED".equals(state)) {
-        transitionSendState(tx, request.admissionAttemptId(), state, "RELEASED_UNSENT");
-      }
+    if (!released.isBefore(expiry) || !expiry.isAfter(sqlNow))
       return SendDisposition.EXPIRED_UNSENT;
-    }
     transitionSendState(tx, request.admissionAttemptId(), state, "MAY_HAVE_SENT");
     return SendDisposition.AUTHORIZE_NEW;
   }

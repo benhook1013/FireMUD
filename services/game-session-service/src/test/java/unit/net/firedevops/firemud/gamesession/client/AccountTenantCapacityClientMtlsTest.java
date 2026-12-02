@@ -868,14 +868,24 @@ class AccountTenantCapacityClientMtlsTest {
       observedNanos.set(0);
       channelFactory.resetCapturedDeadline();
       var earliest = Deadline.after(expectedMaximumMillis, TimeUnit.MILLISECONDS);
+      var sendClaimDeadline = new AtomicLong();
+      long now = CapacityAdmissionTestFixture.NOW.toEpochMilli();
       try (var context =
           Context.current().withDeadlineAfter(incomingMillis, TimeUnit.MILLISECONDS, scheduler)) {
         var result =
             context.call(() ->
-                client.commit(
-                    request, CapacityAdmissionTestFixture.NOW.toEpochMilli() + explicitMillis));
+                client.commitWithSendBoundary(
+                    request,
+                    now + explicitMillis,
+                    deadline -> {
+                      sendClaimDeadline.set(deadline);
+                      return AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW;
+                    }));
         assertThat(result.identity()).isEqualTo(request.identity());
       }
+      assertThat(sendClaimDeadline.get())
+          .isGreaterThan(now)
+          .isLessThanOrEqualTo(now + expectedMaximumMillis);
       assertThat(calls).hasValue(2);
       // Delivery can consume any portion of the budget; the controlled ticker asserts selection.
       assertThat(observedNanos.get())
