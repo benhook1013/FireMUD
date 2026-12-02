@@ -76,8 +76,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
-    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
-        .thenReturn(false, true);
+    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false, true);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice))
         .thenAnswer(call -> {
@@ -237,12 +236,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           currentAuthorizationVersion.incrementAndGet();
           return providerHandoff;
         });
-    doAnswer(call -> {
-          if (dispatch.authorizationVersion() != currentAuthorizationVersion.get()) {
-            throw new IllegalStateException("authorization superseded");
-          }
-          return null;
-        })
+    doAnswer(
+            call -> {
+              if (dispatch.authorizationVersion() != currentAuthorizationVersion.get()) {
+                throw new IllegalStateException("authorization superseded");
+              }
+              return null;
+            })
         .when(payments)
         .validateHandoffAuthorization(dispatch, account, proof);
 

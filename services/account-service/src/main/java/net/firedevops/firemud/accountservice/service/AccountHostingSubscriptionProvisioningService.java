@@ -78,8 +78,8 @@ public final class AccountHostingSubscriptionProvisioningService {
       try {
         retained =
             Objects.requireNonNull(
-                transaction.execute(status ->
-                    firstInvoices.retainAwaitingPayment(dispatch, providerId, observed)));
+                transaction.execute(
+                    status -> firstInvoices.retainAwaitingPayment(dispatch, providerId, observed)));
       } catch (FenceRejectedException refused) {
         // The exact claim may already have mapped the provider invoice. Check before deferring.
       }
@@ -97,7 +97,8 @@ public final class AccountHostingSubscriptionProvisioningService {
       StripeHostingFirstInvoicePaymentClient.Observation observed,
       AccountHostingFirstInvoicePayment retained) {
     var unconfirmed =
-        new StripeHostingSubscriptionProvisioner.Pending("FIRST_INVOICE_READBACK_UNCONFIRMED", null);
+        new StripeHostingSubscriptionProvisioner.Pending(
+            "FIRST_INVOICE_READBACK_UNCONFIRMED", null);
     AccountHostingFirstInvoicePayment readback;
     try {
       readback = readRetained(claim);

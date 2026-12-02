@@ -60,7 +60,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (retained != null) {
       if (!retained.providerSubscriptionId().equals(providerId)
           || !retained.invoiceId().equals(observation.invoiceId())
-          || !retained.paymentIntentId().equals(observation.paymentIntentId())) throw awaitingPaymentRefused();
+          || !retained.paymentIntentId().equals(observation.paymentIntentId()))
+        throw awaitingPaymentRefused();
       return retained;
     }
     var current =

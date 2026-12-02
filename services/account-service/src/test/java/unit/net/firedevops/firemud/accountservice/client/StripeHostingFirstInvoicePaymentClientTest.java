@@ -328,7 +328,10 @@ class StripeHostingFirstInvoicePaymentClientTest {
     verify(renewedClaim).takePermission(renewed);
     assertThat(transport.methods)
         .containsExactly(
-            RequestMethod.GET, RequestMethod.GET, RequestMethod.GET, RequestMethod.GET,
+            RequestMethod.GET,
+            RequestMethod.GET,
+            RequestMethod.GET,
+            RequestMethod.GET,
             RequestMethod.POST);
     assertThat(transport.paths.getLast()).isEqualTo("/v1/payment_intents/pi_exact/confirm");
     assertThat(transport.options.getLast().getIdempotencyKey())

@@ -384,7 +384,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       var invoice =
           in(transaction, () -> payments.retainAwaitingPayment(dispatch, providerId, observed));
       return new FirstInvoiceCheckout(
-          source, dsl, transaction, clock, payments, provider, transport, invoice);
+          source, dsl, transaction, clock, payments, provider, transport, invoice, custodyRoot);
     } catch (StripeException failure) {
       throw new IllegalStateException("Controlled existing-invoice capture failed", failure);
     }
@@ -414,7 +414,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
         AccountHostingFirstInvoicePaymentRepository payments,
         StripeHostingFirstInvoicePaymentClient provider,
         ControlledFirstInvoiceTransport transport,
-        AccountHostingFirstInvoicePayment invoice) {
+        AccountHostingFirstInvoicePayment invoice,
+        Path custodyRoot) {
       this.dsl = dsl;
       this.transaction = transaction;
       this.clock = clock;

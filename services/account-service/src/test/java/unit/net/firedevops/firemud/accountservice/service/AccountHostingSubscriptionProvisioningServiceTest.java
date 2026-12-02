@@ -189,7 +189,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           .thenReturn(mock(AccountHostingFirstInvoicePayment.class));
     } else {
       when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
-          .thenThrow(new FenceRejectedException("Invoice does not match the retained billing policy"));
+          .thenThrow(
+              new FenceRejectedException("Invoice does not match the retained billing policy"));
       when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
     }
 
@@ -199,8 +200,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                 Disposition.WAITING,
                 new StripeHostingSubscriptionProvisioner.Pending(
                     "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
-    verify(repository, times(writeCommitted ? 0 : 1))
-        .deferUnresolved(claim);
+    verify(repository, times(writeCommitted ? 0 : 1)).deferUnresolved(claim);
     verify(provider).provision(dispatch);
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
   }
