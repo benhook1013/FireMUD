@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
@@ -69,15 +70,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     var policy = policies.requireCurrent(creation.planQuote());
     Instant databaseNow =
         dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-    Instant now = now();
+    Instant now = clock.instant();
     if (!dispatch.readyForProviderIo()
         || !"provisioning".equals(current.status())
         || current.providerSubscriptionId() != null
         || !databaseNow.isBefore(dispatch.claim().expiresAt())
         || !now.isBefore(observation.expiresAt())
-        || now.isBefore(observation.observedAt())
+        || !isFreshObservation(observation, now)
         || observation.readStartedAt().isBefore(dispatch.claim().claimedAt())
-        || Duration.between(observation.readStartedAt(), now).compareTo(Duration.ofSeconds(20)) >= 0
         || !providerId.equals(observation.providerSubscriptionId())
         || !creation.providerCustomerId().equals(observation.providerCustomerId())
         || !dispatch.providerPaymentMethodId().equals(observation.providerPaymentMethodId())
@@ -116,7 +116,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         creation.subscriptionId(),
         creation.requestId(),
         creation.subscriptionProvisioningRequestId(),
-        utc(now),
+        utc(invoice.capturedAt()),
         invoice.digest());
     dsl.execute(
         "INSERT INTO subscription_first_invoices (subscription_id, creation_request_id, tenant_id, account_uuid, payment_instrument_id, "
@@ -633,9 +633,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || invoice.amount() != observed.amount()
         || !invoice.currency().equals(observed.currency())
         || observed.readStartedAt().isBefore(verified.receivedAt())
-        || now().isBefore(observed.observedAt())
-        || Duration.between(observed.readStartedAt(), now()).compareTo(Duration.ofSeconds(20)) >= 0)
-      throw refused();
+        || !isFreshObservation(observed, clock.instant())) throw refused();
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
     dsl.execute(
         "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id, provider_event_id, event_payload_digest, tuple_digest, observed_at) "
@@ -645,7 +643,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         intake.providerEventId(),
         intake.payloadSha256(),
         invoice.digest(),
-        utc(observed.observedAt()));
+        utc(observed.observedAt().truncatedTo(ChronoUnit.MICROS)));
     return dispatch(row, invoice, true, false);
   }
 
@@ -746,8 +744,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         .get("id", Long.class);
   }
 
+  private static boolean isFreshObservation(Observation observation, Instant now) {
+    return !now.isBefore(observation.observedAt())
+        && Duration.between(observation.readStartedAt(), now).compareTo(Duration.ofSeconds(20)) < 0;
+  }
+
   private Instant now() {
-    return clock.instant().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    return clock.instant().truncatedTo(ChronoUnit.MICROS);
   }
 
   private static Instant instant(Record row, String field) {

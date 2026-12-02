@@ -4,10 +4,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -15,16 +18,27 @@ import static org.mockito.Mockito.when;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.OperationType;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
+import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
+import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationPolicy;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class AccountHostingFirstInvoicePaymentRepositoryTest {
@@ -87,6 +101,112 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
           .isInstanceOf(IllegalStateException.class);
     }
     verifyNoInteractions(dsl);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"0, 0, true", "0, 1, false", "19999999999, 0, true", "20000000000, 0, false"})
+  void retainsOnlyFreshFirstInvoiceObservationsWithoutLosingClockPrecision(
+      long readAgeNanos, long observationOffsetNanos, boolean fresh) {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var now = Instant.parse("2026-11-07T00:01:00.123456789Z");
+    var storedNow = now.truncatedTo(ChronoUnit.MICROS).atOffset(ZoneOffset.UTC);
+    var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
+    var intents = mock(AccountSubscriptionIntentRepository.class);
+    var repository =
+        spy(
+            new AccountHostingFirstInvoicePaymentRepository(
+                dsl, intents, Clock.fixed(now, ZoneOffset.UTC)));
+    var creation = mock(AccountSubscriptionCreationRecord.class);
+    var dispatch = mock(ProviderDispatch.class);
+    var claim = mock(ProvisioningClaim.class);
+    var quote = new AccountHostingPlanQuote("basic", "price_exact", 1, 1, 1, 1);
+    var providerOperationId = UUID.randomUUID();
+    when(creation.requestId()).thenReturn(invoice.creationRequestId());
+    when(creation.subscriptionId()).thenReturn(invoice.subscriptionId());
+    when(creation.tenantId()).thenReturn(invoice.tenantId());
+    when(creation.owner())
+        .thenReturn(new OwnerFence(invoice.ownerAccountId(), 1, UUID.randomUUID()));
+    when(creation.paymentInstrumentId()).thenReturn(invoice.paymentInstrumentId());
+    when(creation.reservedInstrumentVersion()).thenReturn(invoice.instrumentVersion());
+    when(creation.providerCustomerId()).thenReturn("cus_exact");
+    when(creation.subscriptionProvisioningRequestId()).thenReturn(providerOperationId);
+    when(creation.planQuote()).thenReturn(quote);
+    when(claim.creation()).thenReturn(creation);
+    when(claim.claimedAt()).thenReturn(now.minusSeconds(30));
+    when(claim.expiresAt()).thenReturn(now.plusSeconds(30));
+    when(claim.attemptId()).thenReturn(UUID.randomUUID());
+    when(claim.subscriptionRowVersion()).thenReturn(1L);
+    when(dispatch.claim()).thenReturn(claim);
+    when(dispatch.readyForProviderIo()).thenReturn(true);
+    when(dispatch.providerPaymentMethodId()).thenReturn("pm_exact");
+    when(dispatch.expectedBinding("sub_exact"))
+        .thenReturn(
+            new ExpectedBinding(
+                "sub_exact",
+                invoice.subscriptionId(),
+                "cus_exact",
+                "pm_exact",
+                "price_exact",
+                1,
+                OperationType.SUBSCRIPTION_PROVISIONING,
+                providerOperationId,
+                false));
+    var current = mock(AccountSubscriptionCurrentRecord.class);
+    when(current.status()).thenReturn("provisioning");
+    when(current.rowVersion()).thenReturn(1L);
+    when(intents.lockForLifecycle(invoice.creationRequestId(), 1)).thenReturn(current);
+    when(dsl.fetchOne(anyString(), eq("price_exact")))
+        .thenReturn(
+            RenewalFixture.row(
+                Map.of(
+                    "provider_price_id",
+                    "price_exact",
+                    "policy_version",
+                    1L,
+                    "quantity",
+                    1L,
+                    "amount",
+                    2400L,
+                    "currency",
+                    "usd")));
+    var databaseClock = mock(Record.class);
+    when(databaseClock.get(0, java.time.OffsetDateTime.class)).thenReturn(storedNow);
+    when(dsl.fetchSingle("SELECT clock_timestamp()")).thenReturn(databaseClock);
+    doReturn(null).when(repository).findAwaitingPayment(claim);
+    doReturn(invoice).when(repository).find(invoice.subscriptionId());
+    when(dsl.execute(anyString(), any(Object[].class))).thenReturn(1);
+
+    var observation = mock(Observation.class);
+    when(observation.expiresAt()).thenReturn(invoice.expiresAt());
+    when(observation.observedAt()).thenReturn(now.plusNanos(observationOffsetNanos));
+    when(observation.readStartedAt()).thenReturn(now.minusNanos(readAgeNanos));
+    when(observation.providerSubscriptionId()).thenReturn("sub_exact");
+    when(observation.providerCustomerId()).thenReturn("cus_exact");
+    when(observation.providerPaymentMethodId()).thenReturn("pm_exact");
+    when(observation.providerPriceId()).thenReturn("price_exact");
+    when(observation.providerQuantity()).thenReturn(1L);
+    when(observation.invoiceId()).thenReturn("in_exact");
+    when(observation.paymentIntentId()).thenReturn("pi_exact");
+    when(observation.amount()).thenReturn(2400L);
+    when(observation.currency()).thenReturn("usd");
+
+    if (fresh) {
+      assertThat(repository.retainAwaitingPayment(dispatch, "sub_exact", observation))
+          .isSameAs(invoice);
+      verify(dsl)
+          .execute(
+              startsWith("INSERT INTO subscription_provider_history"),
+              eq("sub_exact"),
+              eq(invoice.subscriptionId()),
+              eq(invoice.creationRequestId()),
+              eq(providerOperationId),
+              eq(storedNow),
+              anyString());
+    } else {
+      assertThatThrownBy(() -> repository.retainAwaitingPayment(dispatch, "sub_exact", observation))
+          .isInstanceOf(FenceRejectedException.class);
+      verify(dsl, never()).execute(anyString(), any(Object[].class));
+    }
   }
 
   @Test
