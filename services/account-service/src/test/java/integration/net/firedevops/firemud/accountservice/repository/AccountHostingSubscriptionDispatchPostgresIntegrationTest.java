@@ -570,8 +570,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void displayRefreshAfterClaimRefusesDispatchButRetainedWorkReachesOperatorDeadline() {
-    Fixture f = fixture("1032", Duration.ofSeconds(5));
-    var provisioning = service(f);
+    Fixture f = fixture("1041", Duration.ofSeconds(5));
+    var provisioning = composeProvisioning(f);
     var original = claim(f, 1);
     var originalRows = f.dsl().fetch("SELECT * FROM subscription_create_operations").intoMaps();
     var reservation =
@@ -837,16 +837,22 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   private static AccountHostingSubscriptionProvisioningService service(Fixture f) {
     migrate(f.source(), f.schema(), "1041");
-    f.dsl()
-        .execute(
-            "INSERT INTO account_hosting_billing_policy_values (provider_price_id, policy_version, quantity, amount, currency) "
-                + "VALUES (?, 1, ?, 2400, 'usd') ON CONFLICT DO NOTHING",
-            f.creation().planQuote().providerPriceId(),
-            f.creation().planQuote().providerQuantity());
-    f.dsl()
-        .execute(
-            "INSERT INTO account_hosting_billing_policy_current VALUES (?, 1) ON CONFLICT DO NOTHING",
-            f.creation().planQuote().providerPriceId());
+    seedBillingPolicy(f.dsl(), f.creation().planQuote());
+    return composeProvisioning(f);
+  }
+
+  private static void seedBillingPolicy(DSLContext dsl, AccountHostingPlanQuote quote) {
+    dsl.execute(
+        "INSERT INTO account_hosting_billing_policy_values (provider_price_id, policy_version, quantity, amount, currency) "
+            + "VALUES (?, 1, ?, 2400, 'usd') ON CONFLICT DO NOTHING",
+        quote.providerPriceId(),
+        quote.providerQuantity());
+    dsl.execute(
+        "INSERT INTO account_hosting_billing_policy_current VALUES (?, 1) ON CONFLICT DO NOTHING",
+        quote.providerPriceId());
+  }
+
+  private static AccountHostingSubscriptionProvisioningService composeProvisioning(Fixture f) {
     var stripe = new com.stripe.StripeClient(f.transport());
     return new AccountHostingSubscriptionProvisioningService(
         f.owner(),
@@ -878,6 +884,9 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             List.of(
                 new AccountHostingPlanCatalog.ConfiguredPlan(
                     "hosting", "price_controlled", "1", "100", "2", "1048576")));
+    if ("1041".equals(target)) {
+      seedBillingPolicy(dsl, catalog.resolve("hosting"));
+    }
     var intents = new AccountSubscriptionIntentRepository(dsl, catalog);
     long row = GAME_ROWS.incrementAndGet();
     UUID accountUuid = enroll(dsl, transaction, row);
@@ -1260,6 +1269,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         }
         response = subscription();
       } else if (path.equals("/v1/invoices/in_exact")) {
+        assertThat(method).isEqualTo(RequestMethod.GET);
+        assertThat(params).containsEntry("expand", List.of("payments.data.payment.payment_intent"));
         if (failInvoiceRead) {
           throw mock(StripeException.class);
         }
