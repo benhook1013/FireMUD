@@ -308,10 +308,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             .find(original.source)
             .orElseThrow();
     assertThat(durable.executorFence()).isGreaterThan(original.status.executorFence());
+    String transferByOriginalFence =
+        "SELECT state, transfer_id FROM game_session_region_owner_transfer WHERE old_owner_fence=?";
     var completed =
-        fixture
-            .dsl()
-            .fetchSingle("SELECT state, transfer_id FROM game_session_region_owner_transfer");
+        fixture.dsl().fetchSingle(transferByOriginalFence, original.status.executorFence());
     assertThat(completed.get("state", String.class)).isEqualTo("COMPLETED");
     assertThatThrownBy(() ->
             successor.installForTransition(
@@ -320,10 +320,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var recovered = successor.resumeCompletedTransfer(failure, deadline());
     assertThat(recovered.status).isEqualTo(durable);
     assertThat(recovered.grant.tokenCorrelation()).isEqualTo(durable.leaseTokenCorrelation());
-    assertThat(
-            fixture
-                .dsl()
-                .fetchSingle("SELECT state, transfer_id FROM game_session_region_owner_transfer"))
+    assertThat(fixture.dsl().fetchSingle(transferByOriginalFence, original.status.executorFence()))
         .isEqualTo(completed);
     var completedSql = sqlImage();
     assertThat(successor.resumeCompletedTransfer(failure, deadline()).status).isEqualTo(durable);
@@ -349,10 +346,14 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThatThrownBy(() -> restarted.resumeCompletedTransfer(failure, deadline()))
         .isInstanceOf(IllegalStateException.class);
     byte[] leaseKey = ascii(recovered.grant.key());
-    assertThatThrownBy(() ->
-            restarted.installForTransition(
-                null, original.transitionId, original.worldRequest, transfer, deadline()))
-        .isInstanceOf(IllegalStateException.class);
+    // A new object with the same stable runtime identity may recover only this exact live,
+    // SQL-correlated grant; the process-local pending continuation above remains unavailable.
+    var liveGrantRecovery =
+        restarted.installForTransition(
+            null, original.transitionId, original.worldRequest, transfer, deadline());
+    assertThat(liveGrantRecovery.status).isEqualTo(durable);
+    assertThat(liveGrantRecovery.grant.tokenCorrelation())
+        .isEqualTo(recovered.grant.tokenCorrelation());
     assertThat(sqlImage()).isEqualTo(completedSql);
     admin.pexpire(leaseKey, 0);
     assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, deadline()))
@@ -1176,19 +1177,15 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(successor.evidence)
         .as("committed continuation grants no provisional bridge authority")
         .isNull();
-    // The old epoch cannot reacquire the lease after the successor advances the timeline.
-    assertThatThrownBy(() ->
-            CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-                fixture.dsl(),
-                ownerClient,
-                ownerUri,
-                catalog,
-                original,
-                sources.resolver,
-                transfer,
-                deadline()))
+    var leases = new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog);
+    byte[] successorLease = admin.get(ascii(successor.grant.key()));
+    assertThat(successorLease).isNotNull();
+    // Present the actual predecessor grant to the same renewal path used by an incumbent.
+    assertThatThrownBy(() -> leases.renew(original.grant, Duration.ofSeconds(30)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Canonical Game Session region lease is unavailable");
+    assertThat(admin.get(ascii(successor.grant.key()))).containsExactly(successorLease);
+    leases.requireCurrent(successor.grant);
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
         .contains(successor.status);

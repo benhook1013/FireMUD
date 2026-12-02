@@ -348,6 +348,13 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       throw new ObservationUnavailableException("Protected observation source returned no bytes");
     }
     VerifiedPayload payload = verifyObservation(signed, request, before);
+    long receivedAt = clock.millis();
+    if (receivedAt >= absoluteDeadlineMillis) {
+      throw new ObservationUnavailableException("Protected observation deadline expired");
+    }
+    if (receivedAt < issuedAt || receivedAt >= expiresAt) {
+      throw new ObservationRejectedException("Protected observation is expired or out of window");
+    }
     CurrentContext after = reload.get();
     if (!before.equals(after)) {
       throw new ObservationRejectedException("Protected observation owner context changed");

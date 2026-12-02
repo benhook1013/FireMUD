@@ -66,7 +66,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   <T> T within(
       long deadline, Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> work) {
     noSql();
-    if (admitted.get() != null) return work.apply(admitted.get());
+    var current = admitted.get();
+    if (current != null) {
+      if (deadline < current.absoluteDeadlineMillis()) throw unavailable();
+      return work.apply(current);
+    }
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
         clock,
         deadline,
@@ -405,6 +409,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
+          tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           Record transfer = current(tx, item.transferId(), true);
           requireObservation(readCurrent(tx, item.transferId(), item.ordinal()), before);
           String incarnation = transfer.get("incarnation_digest", String.class);
@@ -498,6 +503,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
+          tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           current(tx, dispatch.item.transferId(), true);
           Record row = lockedDispatch(tx, dispatch);
           UUID[] issued = row.get("fence_prepare_ids", UUID[].class);
@@ -543,6 +549,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     sql()
         .transaction(configuration -> {
           var tx = DSL.using(configuration);
+          tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           current(tx, dispatch.item.transferId(), true);
           Record row = lockedDispatch(tx, dispatch);
           UUID[] issued = row.get("fence_prepare_ids", UUID[].class);
@@ -572,6 +579,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     return sql()
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
+          tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           current(tx, dispatch.item.transferId(), true);
           Record row = lockedDispatch(tx, dispatch);
           if (!dispatch.sealedNonce().equals(row.get("fence_prepare_seal", UUID.class)))

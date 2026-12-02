@@ -340,6 +340,7 @@ class CapacityAdmissionDigestTest {
             "owner\t",
             "worker east",
             "game-session/worker α",
+            "owner-α",
             "a".repeat(121),
             "bad\u0000id")) {
       assertThatThrownBy(() ->

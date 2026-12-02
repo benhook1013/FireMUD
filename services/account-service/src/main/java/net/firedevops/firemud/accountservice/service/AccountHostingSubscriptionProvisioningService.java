@@ -3,7 +3,9 @@ package net.firedevops.firemud.accountservice.service;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
+import net.firedevops.firemud.accountservice.repository.AccountHostingBillingPolicyRepository.CurrentPolicyRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
@@ -48,10 +50,10 @@ public final class AccountHostingSubscriptionProvisioningService {
     Objects.requireNonNull(claim, "Existing genuine owner provisioning claim is required");
     requireUuid(dispatchId);
     requireNoAmbientTransaction();
-    // retainAwaitingPayment may commit before its independent invoice readback or caller response
-    // is lost. Recover that exact retained outcome before attempting to claim or contact Stripe.
-    var replay = transaction.execute(status -> firstInvoices.findAwaitingPayment(claim));
-    if (replay != null) return new AwaitingPayment(replay);
+    // Retention can commit before the independent readback or caller response is lost.
+    var existing = readRetained(claim);
+    if (existing != null) return new AwaitingPayment(existing);
+
     ProviderDispatch dispatch;
     try {
       var prepared =
@@ -62,76 +64,112 @@ public final class AccountHostingSubscriptionProvisioningService {
               transaction.execute(status -> repository.readProviderDispatch(prepared)));
     } catch (FenceRejectedException refused) {
       // Retention may have committed after the first read but before dispatch was fenced.
-      replay = transaction.execute(status -> firstInvoices.findAwaitingPayment(claim));
-      if (replay != null) return new AwaitingPayment(replay);
-      // Dispatch remains strictly fenced. A new local transaction may only settle the same retained
-      // work; stale/current-owner/reservation mismatches still reject there before any write.
-      return deferUnresolved(
+      return recoverOrDefer(
           claim, new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null));
     }
     requireNoAmbientTransaction();
     var located = provider.provision(dispatch);
     if (!(located instanceof StripeHostingSubscriptionProvisioner.Located actual)) {
-      return deferUnresolved(dispatch.claim(), located);
+      return deferOrRecover(dispatch.claim(), located);
     }
+
     // DEFAULT_INCOMPLETE only locates an existing invoice. Provisioning never confirms or grants.
+    String providerId = actual.providerSubscriptionId();
     StripeHostingFirstInvoicePaymentClient.Observation observed;
     try {
-      observed = firstInvoiceProvider.capture(dispatch, actual.providerSubscriptionId());
-    } catch (StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused unresolved) {
+      observed = firstInvoiceProvider.capture(dispatch, providerId);
+    } catch (ProviderEvidenceRefused unresolved) {
       return deferFirstInvoice(dispatch, null);
     } catch (com.stripe.exception.StripeException unresolved) {
       return deferFirstInvoice(dispatch, unresolved);
     }
 
+    AccountHostingFirstInvoicePayment retained = null;
+    String pendingReason = "FIRST_INVOICE_READBACK_UNCONFIRMED";
     try {
-      var retained =
+      retained =
           Objects.requireNonNull(
-              transaction.execute(status ->
-                  firstInvoices.retainAwaitingPayment(
-                      dispatch, actual.providerSubscriptionId(), observed)));
-      var readback =
-          transaction.execute(status -> firstInvoices.findAwaitingPayment(dispatch.claim()));
-      if (!retained.equals(readback))
-        throw new IllegalStateException("Independent awaiting-payment readback mismatch");
-      return new AwaitingPayment(readback);
+              transaction.execute(
+                  status -> firstInvoices.retainAwaitingPayment(dispatch, providerId, observed)));
     } catch (FenceRejectedException refused) {
-      return recoverRetainedInvoice(dispatch.claim(), refused);
+      // The exact claim may already have mapped the provider invoice. Check before deferring.
+    } catch (CurrentPolicyRefused refused) {
+      // Retention rolled back. Check for an exact winner before deferring on this claim.
+      pendingReason = "FIRST_INVOICE_BILLING_POLICY_UNAVAILABLE";
     }
+    return qualifyFirstInvoice(dispatch.claim(), providerId, observed, retained, pendingReason);
+  }
+
+  private Result qualifyFirstInvoice(
+      ProvisioningClaim claim,
+      String providerId,
+      StripeHostingFirstInvoicePaymentClient.Observation observed,
+      AccountHostingFirstInvoicePayment retained,
+      String pendingReason) {
+    var unconfirmed = new StripeHostingSubscriptionProvisioner.Pending(pendingReason, null);
+    AccountHostingFirstInvoicePayment readback;
+    try {
+      readback = readRetained(claim);
+    } catch (FenceRejectedException refused) {
+      return new Pending(Disposition.WAITING, unconfirmed);
+    }
+    if (retained == null && readback == null) {
+      var deferred = deferOrRecover(claim, unconfirmed);
+      if (!(deferred instanceof AwaitingPayment recovered)
+          || sameProviderInvoice(recovered.invoice(), providerId, observed)) return deferred;
+    } else if (sameProviderInvoice(readback, providerId, observed)
+        && (retained == null || retained.equals(readback))) {
+      return new AwaitingPayment(readback);
+    }
+    // A mapped or conflicting commitment remains held for independent observation.
+    return new Pending(Disposition.WAITING, unconfirmed);
   }
 
   private Result deferFirstInvoice(
-      ProviderDispatch dispatch, com.stripe.exception.StripeException providerFailure) {
-    return deferUnresolved(
+      ProviderDispatch dispatch, com.stripe.exception.StripeException failure) {
+    return recoverOrDefer(
         dispatch.claim(),
-        new StripeHostingSubscriptionProvisioner.Pending(
-            "FIRST_INVOICE_UNRESOLVED", providerFailure));
+        new StripeHostingSubscriptionProvisioner.Pending("FIRST_INVOICE_UNRESOLVED", failure));
   }
 
-  private Result deferUnresolved(
-      ProvisioningClaim claim, StripeHostingSubscriptionProvisioner.Result providerResult) {
+  private AccountHostingFirstInvoicePayment readRetained(ProvisioningClaim claim) {
+    return transaction.execute(status -> firstInvoices.findAwaitingPayment(claim));
+  }
+
+  private Result recoverOrDefer(
+      ProvisioningClaim claim, StripeHostingSubscriptionProvisioner.Result pendingResult) {
+    var retained = readRetained(claim);
+    if (retained != null) return new AwaitingPayment(retained);
+    return deferOrRecover(claim, pendingResult);
+  }
+
+  private Result deferOrRecover(
+      ProvisioningClaim claim, StripeHostingSubscriptionProvisioner.Result pendingResult) {
     try {
       var disposition =
           Objects.requireNonNull(transaction.execute(status -> repository.deferUnresolved(claim)));
-      return new Pending(disposition, providerResult);
+      return new Pending(disposition, pendingResult);
     } catch (FenceRejectedException refused) {
-      return recoverRetainedInvoice(claim, refused);
+      AccountHostingFirstInvoicePayment retained;
+      try {
+        retained = readRetained(claim);
+      } catch (FenceRejectedException mismatch) {
+        if (refused != mismatch) refused.addSuppressed(mismatch);
+        throw refused;
+      }
+      if (retained != null) return new AwaitingPayment(retained);
+      throw refused;
     }
   }
 
-  private AwaitingPayment recoverRetainedInvoice(
-      ProvisioningClaim claim, FenceRejectedException refused) {
-    // A sibling may have retained the invoice after our previous read. Read the exact claim in a
-    // fresh transaction after the rejected transaction has ended.
-    AccountHostingFirstInvoicePayment winner;
-    try {
-      winner = transaction.execute(status -> firstInvoices.findAwaitingPayment(claim));
-    } catch (FenceRejectedException mismatch) {
-      if (refused != mismatch) refused.addSuppressed(mismatch);
-      throw refused;
-    }
-    if (winner == null) throw refused;
-    return new AwaitingPayment(winner);
+  private static boolean sameProviderInvoice(
+      AccountHostingFirstInvoicePayment invoice,
+      String providerId,
+      StripeHostingFirstInvoicePaymentClient.Observation observed) {
+    return invoice != null
+        && providerId.equals(invoice.providerSubscriptionId())
+        && observed.invoiceId().equals(invoice.invoiceId())
+        && observed.paymentIntentId().equals(invoice.paymentIntentId());
   }
 
   private static void requireUuid(UUID value) {

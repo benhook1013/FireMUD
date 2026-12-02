@@ -57,25 +57,28 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   public AccountHostingFirstInvoicePayment retainAwaitingPayment(
       ProviderDispatch dispatch, String providerId, Observation observation) {
     transaction();
-    if (!dispatch.readyForProviderIo()) throw refused();
+    if (!dispatch.readyForProviderIo()) throw awaitingPaymentRefused();
     var claim = dispatch.claim();
     var creation = claim.creation();
     AccountHostingFirstInvoicePayment retained = findAwaitingPayment(claim);
     if (retained != null) {
       if (!retained.providerSubscriptionId().equals(providerId)
           || !retained.invoiceId().equals(observation.invoiceId())
-          || !retained.paymentIntentId().equals(observation.paymentIntentId())) throw refused();
+          || !retained.paymentIntentId().equals(observation.paymentIntentId()))
+        throw awaitingPaymentRefused();
       return retained;
     }
     var current = intents.lockForLifecycle(creation.requestId(), claim.subscriptionRowVersion());
     var policy = policies.requireCurrent(creation.planQuote());
+    Instant databaseNow =
+        dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
     Instant now = now();
     if (!"provisioning".equals(current.status())
         || current.providerSubscriptionId() != null
-        || !now.isBefore(dispatch.claim().expiresAt())
+        || !databaseNow.isBefore(claim.expiresAt())
         || !now.isBefore(observation.expiresAt())
         || now.isBefore(observation.observedAt())
-        || observation.readStartedAt().isBefore(dispatch.claim().claimedAt())
+        || observation.readStartedAt().isBefore(claim.claimedAt())
         || Duration.between(observation.readStartedAt(), now).compareTo(Duration.ofSeconds(20)) >= 0
         || !providerId.equals(observation.providerSubscriptionId())
         || !creation.providerCustomerId().equals(observation.providerCustomerId())
@@ -84,7 +87,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !creation.planQuote().providerPriceId().equals(observation.providerPriceId())
         || creation.planQuote().providerQuantity() != observation.providerQuantity()
         || policy.amount() != observation.amount()
-        || !policy.currency().equals(observation.currency())) throw refused();
+        || !policy.currency().equals(observation.currency())) throw awaitingPaymentRefused();
     var invoice =
         new AccountHostingFirstInvoicePayment(
             creation.subscriptionId(),
@@ -150,13 +153,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             providerId,
             creation.subscriptionId(),
             current.rowVersion())
-        != 1) throw refused();
+        != 1) throw awaitingPaymentRefused();
     if (dsl.execute(
             "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version = row_version + 1 "
                 + "WHERE request_id = ? AND phase = 'CLAIMED' AND last_attempt_id = ?",
             creation.requestId(),
-            dispatch.claim().attemptId())
-        != 1) throw refused();
+            claim.attemptId())
+        != 1) throw awaitingPaymentRefused();
     return Objects.requireNonNull(find(invoice.subscriptionId()));
   }
 
@@ -164,7 +167,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
    * Read-only recovery of the exact invoice retained by this original provisioning claim. A
    * committed AWAITING_PAYMENT work row cannot be claimed or dispatched again; recovery only
    * returns its immutable invoice after rechecking the original claim, dispatch, owner and
-   * reservation fences.
+   * reservation fences and provider history.
    */
   public AccountHostingFirstInvoicePayment findAwaitingPayment(ProvisioningClaim claim) {
     transaction();
@@ -715,8 +718,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             : BillingAuthorizationPurpose.FOLLOWUP_RENEWAL;
     if (!dispatch.independentlyRead()
         || !dispatch.invoice().equals(current.invoice())
+        || !dispatch.requestId().equals(current.confirmation().get("request_id", UUID.class))
+        || !dispatch
+            .invoice()
+            .subscriptionId()
+            .equals(current.confirmation().get("subscription_id", UUID.class))
         || dispatch.expectedRowVersion()
             != current.confirmation().get("expected_row_version", Long.class)
+        || !dispatch
+            .authorizationRequestId()
+            .equals(current.authorization().get("authorization_request_id", UUID.class))
+        || !dispatch
+            .invoice()
+            .subscriptionId()
+            .equals(current.authorization().get("subscription_id", UUID.class))
         || dispatch.authorizationVersion()
             != current.authorization().get("authorization_version", Long.class)
         || !dispatch
@@ -724,6 +739,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             .equals(current.authorization().get("reauthentication_evidence_id", UUID.class))
         || !dispatch.validUntil().equals(instant(current.authorization(), "valid_until"))
         || !evidence.evidenceId().equals(dispatch.reauthenticationEvidenceId())
+        || !actor.equals(evidence.accountId())
         || !dispatch.requestId().equals(context.originalRequestId())
         || dispatch.expectedRowVersion() != context.expectedRowVersion()
         || !dispatch.authorizationRequestId().equals(context.authorizationRequestId())

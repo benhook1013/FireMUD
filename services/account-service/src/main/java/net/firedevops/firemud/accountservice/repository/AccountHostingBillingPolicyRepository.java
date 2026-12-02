@@ -26,7 +26,7 @@ public final class AccountHostingBillingPolicyRepository {
                 + "WHERE c.provider_price_id = ? FOR SHARE OF c",
             quote.providerPriceId());
     if (row == null)
-      throw new IllegalStateException("Explicit current hosting billing policy unavailable");
+      throw new CurrentPolicyRefused("Explicit current hosting billing policy unavailable");
     var result =
         new Policy(
             row.get("provider_price_id", String.class),
@@ -35,7 +35,7 @@ public final class AccountHostingBillingPolicyRepository {
             row.get("amount", Long.class),
             row.get("currency", String.class));
     if (result.quantity() != quote.providerQuantity())
-      throw new IllegalStateException("Hosting policy quantity mismatch");
+      throw new CurrentPolicyRefused("Hosting policy quantity mismatch");
     return result;
   }
 
@@ -57,6 +57,14 @@ public final class AccountHostingBillingPolicyRepository {
   private static void requireTransaction() {
     if (!TransactionSynchronizationManager.isActualTransactionActive())
       throw new IllegalStateException("Account owner transaction required");
+  }
+
+  public static final class CurrentPolicyRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private CurrentPolicyRefused(String message) {
+      super(message);
+    }
   }
 
   public record Policy(

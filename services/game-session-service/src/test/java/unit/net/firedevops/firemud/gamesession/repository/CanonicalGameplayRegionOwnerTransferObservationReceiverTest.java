@@ -38,6 +38,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   private static final String KEY_ID = "controlled-transfer-key";
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final String OTHER_DIGEST = "sha256:" + "e".repeat(64);
+  private static final String ACL_DIGEST = "sha256:" + "b".repeat(64);
+  private static final String REDIS_CONFIGURATION_DIGEST = "sha256:" + "c".repeat(64);
   private static final String TRANSFER_INTENT_DIGEST = "sha256:" + "1".repeat(64);
   private static final String FROZEN_SOURCE_DIGEST = "sha256:" + "2".repeat(64);
   private static final String EXECUTION_DIGEST = "sha256:" + "3".repeat(64);
@@ -837,7 +839,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               completionDigest);
       current = new AtomicReference<>(original);
       when(clock.millis()).thenAnswer(invocation -> now.get());
-      when(tags.assignmentForTransition(original.transitionId())).thenReturn(assignment);
+      when(tags.forCapacityExecution(org.mockito.ArgumentMatchers.any())).thenReturn(tags);
+      when(tags.readAssignmentForRetainedCapacityExecution(original.transitionId()))
+          .thenReturn(assignment);
       when(assignment.isBindingTransition()).thenReturn(true);
       when(assignment.transitionId()).thenReturn(original.transitionId());
       when(assignment.accountId()).thenReturn(original.accountId());
@@ -908,8 +912,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           DIGEST,
           Map.of(KEY_ID, (RSAPublicKey) KEYS.getPublic()),
           evidence,
-          DIGEST,
-          DIGEST,
+          ACL_DIGEST,
+          REDIS_CONFIGURATION_DIGEST,
           16 * 1024,
           2,
           ttl);
@@ -918,6 +922,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private CanonicalGameplayProtectedIncarnationReceiver.SignedObservation signed(
         CanonicalGameplayProtectedIncarnationReceiver.ObservationRequest request) {
       channelCalls.incrementAndGet();
+      assertThat(request.coordOpsRoAclDigest()).isEqualTo(ACL_DIGEST);
+      assertThat(request.coordRedisConfigObservedDigest()).isEqualTo(REDIS_CONFIGURATION_DIGEST);
       Map<String, Object> root = payload(request);
       mutation.accept(root);
       try {

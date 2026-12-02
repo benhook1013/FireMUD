@@ -192,7 +192,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           .hasMessage("Original NEW capacity execution budget is unavailable");
       assertThat(TimeUnit.NANOSECONDS.toMillis(outcome.elapsedNanos()))
           .as("elapsed caller time for the 300 ms budget, including scheduling allowance")
-          .isBetween(250L, 1_000L);
+          .isBetween(250L, 600L);
     } finally {
       blockedSource.release.countDown();
     }
@@ -970,6 +970,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         var entered = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
         var releasedConnection = new java.util.concurrent.CountDownLatch(1);
+        var providerReleaseFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
         var block = new java.util.concurrent.atomic.AtomicBoolean(true);
         var originalProvider = testSchema.dsl().configuration().connectionProvider();
         var originals =
@@ -1028,8 +1029,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
           @Override
           public void release(Connection connection) {
+            try {
+              originalProvider.release(originals.remove(connection));
+            } catch (RuntimeException | Error failure) {
+              providerReleaseFailure.compareAndSet(null, failure);
+              throw failure;
+            }
             releasedConnection.countDown();
-            originalProvider.release(originals.remove(connection));
           }
 
           @Override
@@ -1063,6 +1069,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         method.setAccessible(true);
         var lifetime = new java.util.concurrent.CompletableFuture<Void>();
         var outcome = new java.util.concurrent.CompletableFuture<Throwable>();
+        var callerStartedAt = new java.util.concurrent.atomic.AtomicLong();
+        var callerReturnedAt = new java.util.concurrent.atomic.AtomicLong();
         Thread caller = null;
         try (var context = io.grpc.Context.current().withCancellation();
             var session =
@@ -1072,6 +1080,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               Thread.ofVirtual()
                   .start(() ->
                       context.run(() -> {
+                        callerStartedAt.set(System.nanoTime());
                         try {
                           CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
                               Clock.systemUTC(),
@@ -1104,20 +1113,27 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                                         }
                                       },
                                       lifetime));
+                          callerReturnedAt.set(System.nanoTime());
                           outcome.complete(new AssertionError("cancelled outer worker completed"));
                         } catch (Throwable failure) {
+                          callerReturnedAt.set(System.nanoTime());
                           outcome.complete(failure);
                         }
                       }));
           assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
           context.cancel(new IllegalStateException("cancel outer installation"));
           assertThat(outcome.get(5, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class);
+          assertThat(callerReturnedAt.get() - callerStartedAt.get())
+              .as("caller cancellation returns before the five-second operation cutoff")
+              .isGreaterThan(0L)
+              .isLessThan(TimeUnit.SECONDS.toNanos(4));
           caller.join(5000);
           assertThat(caller.isAlive()).isFalse();
           assertThat(lifetime.isDone()).isFalse();
           assertThat(releasedConnection.await(300, TimeUnit.MILLISECONDS)).isFalse();
           release.countDown();
           lifetime.get(5, TimeUnit.SECONDS);
+          assertThat(providerReleaseFailure.get()).isNull();
           assertThat(releasedConnection.await(5, TimeUnit.SECONDS)).isTrue();
         } finally {
           release.countDown();
@@ -2404,7 +2420,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             .isEqualTo(proof.acknowledgedBridge().executorFence());
         assertThat(proof.takeoverRefused()).isTrue();
         assertThat(proof.refusalMessage())
-            .isEqualTo("Canonical Game Session region lease is unavailable");
+            .isEqualTo(
+                "Canonical Game Session region owner requires current exact assignment and lease evidence");
         assertThat(proof.acknowledgementRowPreserved()).isTrue();
         assertThat(proof.inventoryStatePreserved()).isTrue();
         assertThat(proof.physicalBridgeStatePreserved()).isTrue();
