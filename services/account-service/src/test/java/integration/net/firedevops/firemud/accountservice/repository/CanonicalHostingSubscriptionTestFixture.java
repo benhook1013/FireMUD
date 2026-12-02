@@ -576,6 +576,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
         assertThat(transport.confirmations).isOne();
         assertThat(transport.lastConfirmationIdempotencyKey)
             .isEqualTo(dispatch.providerIdempotencyId().toString());
+        // Fix the event's provider creation time at the successful command response. Later
+        // delivery can sign these same event bytes with a fresh webhook timestamp.
+        signedSuccess();
         return dispatch;
       } catch (StripeException failure) {
         throw new IllegalStateException("Controlled confirmation failed", failure);

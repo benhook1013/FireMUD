@@ -277,6 +277,32 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void freshAuthorizationAfterExpiredConsentKeepsClaimedOriginalCommandUnrepeatable() {
+    var f = new RenewalFixture();
+    Instant priorAuthorizationExpiry = RenewalFixture.NOW.plusSeconds(115);
+    f.seedAuthorization(UUID.randomUUID(), 1, priorAuthorizationExpiry);
+    when(f.clock.instant()).thenReturn(priorAuthorizationExpiry.plusSeconds(1));
+    when(f.evidence.issuedAt()).thenReturn(priorAuthorizationExpiry.plusSeconds(1));
+    f.commandClaimed = true;
+    assertThat(priorAuthorizationExpiry).isBefore(f.clock.instant());
+
+    var prepared = f.renew();
+    assertThat(prepared.requestId()).isEqualTo(f.originalId);
+    assertThat(prepared.providerIdempotencyId()).isEqualTo(f.providerId);
+    assertThat(prepared.lifecycleRequestId()).isEqualTo(f.lifecycleId);
+    assertThat(prepared.authorizationRequestId()).isEqualTo(f.authorizationId);
+    assertThat(prepared.authorizationVersion()).isEqualTo(2);
+
+    var renewed = f.repository.readDispatch(prepared, f.invoice.ownerAccountId());
+    assertThat(renewed.requestId()).isEqualTo(f.originalId);
+    assertThat(renewed.providerIdempotencyId()).isEqualTo(f.providerId);
+    assertThat(renewed.lifecycleRequestId()).isEqualTo(f.lifecycleId);
+    assertThat(renewed.authorizationRequestId()).isEqualTo(f.authorizationId);
+    assertThat(f.repository.claimCommand(renewed, f.invoice.ownerAccountId())).isNull();
+    assertThat(f.authorizations).hasSize(2);
+  }
+
+  @Test
   void authorizationAndOriginalInvoiceExactDeadlinesCannotBeExtendedByRenewal() {
     var f = new RenewalFixture();
     var prepared = f.renew();
@@ -286,6 +312,15 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     when(f.clock.instant()).thenReturn(f.invoice.expiresAt());
     when(f.evidence.issuedAt()).thenReturn(f.invoice.expiresAt());
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void freshRenewalThirtySecondsBeforeInvoiceExpiryIsCappedAtOriginalInvoiceExpiry() {
+    var invoiceBound = new RenewalFixture(RenewalFixture.NOW.plusSeconds(30));
+    var capped = invoiceBound.renew();
+    assertThat(invoiceBound.evidence.issuedAt().plusSeconds(115L))
+        .isAfter(invoiceBound.invoice.expiresAt());
+    assertThat(capped.validUntil()).isEqualTo(invoiceBound.invoice.expiresAt());
   }
 
   /** Controlled SQL results exercise the owner methods, not physical PostgreSQL constraints. */
@@ -310,6 +345,10 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     boolean commandClaimed;
 
     RenewalFixture() {
+      this(NOW.plusSeconds(23 * 60 * 60));
+    }
+
+    RenewalFixture(Instant invoiceExpiresAt) {
       TransactionSynchronizationManager.setActualTransactionActive(true);
       var policy =
           new AccountHostingBillingPolicyRepository.Policy("price_exact", 1, 1, 2400, "usd");
@@ -336,7 +375,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               policy.digest(),
               false,
               base.capturedAt(),
-              base.expiresAt());
+              invoiceExpiresAt);
       repository = spy(new AccountHostingFirstInvoicePaymentRepository(dsl, intents, clock));
       when(clock.instant()).thenReturn(NOW);
       doReturn(invoice)
@@ -475,6 +514,30 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
           1,
           invoice.digest(),
           evidence);
+    }
+
+    void seedAuthorization(UUID requestId, long version, Instant validUntil) {
+      authorizations.put(
+          requestId,
+          row(
+              Map.of(
+                  "authorization_request_id",
+                  requestId,
+                  "request_id",
+                  originalId,
+                  "subscription_id",
+                  invoice.subscriptionId(),
+                  "authorization_version",
+                  version,
+                  "reauthentication_evidence_id",
+                  UUID.randomUUID(),
+                  "consented_at",
+                  NOW.minusSeconds(115),
+                  "valid_until",
+                  validUntil,
+                  "created_transaction_id",
+                  98L)));
+      latestVersion = version;
     }
 
     @SuppressWarnings("unchecked")

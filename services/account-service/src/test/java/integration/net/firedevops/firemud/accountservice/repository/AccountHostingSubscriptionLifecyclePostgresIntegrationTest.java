@@ -358,6 +358,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.clock(),
             f.owner());
     var authorized = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    var successEventAtProviderSuccess = checkout.signedSuccess();
+    long eventCreatedAt = f.clock().instant().getEpochSecond();
+    assertThat(successEventAtProviderSuccess.payload()).contains("\"created\":" + eventCreatedAt);
     var generations = new AccountAuthorityGenerationRepository(c.dsl());
     var accountScope =
         AccountAuthorityGenerationRepository.AuthorityScope.account(
@@ -382,6 +385,11 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     // consumed exact payment authorization or prevent read-only signed outcome reconciliation.
     f.clock().advance(Duration.ofSeconds(301));
     assertThat(f.clock().instant()).isAfter(authorized.validUntil());
+    var redeliveredSuccessEvent = checkout.signedSuccess();
+    assertThat(redeliveredSuccessEvent.payload())
+        .isEqualTo(successEventAtProviderSuccess.payload());
+    assertThat(redeliveredSuccessEvent.signature())
+        .contains("t=" + f.clock().instant().getEpochSecond());
     var success = checkout.retainSignedSuccess();
     assertThat(success.requestId()).isEqualTo(authorized.requestId());
     assertThat(success.providerIdempotencyId()).isEqualTo(authorized.providerIdempotencyId());
@@ -3226,21 +3234,51 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var claim = claim(f);
     UUID request = UUID.randomUUID();
     f.transport().json = response(f, "active").replace("price_controlled", "price_wrong");
+    AccountHostingSubscriptionLifecycleRepository.TransitionResult firstTerminal = null;
     for (int attempt = 1; attempt <= 3; attempt++) {
-      var outcome =
+      var result =
           f.service()
-              .reconcile(request, f.creation().requestId(), 2, f.providerId(), claim.attemptId())
-              .outcome();
-      assertThat(outcome).isEqualTo(attempt == 3 ? Outcome.TERMINAL_FAILURE : Outcome.RECONCILING);
+              .reconcile(request, f.creation().requestId(), 2, f.providerId(), claim.attemptId());
+      assertThat(result.outcome())
+          .isEqualTo(attempt == 3 ? Outcome.TERMINAL_FAILURE : Outcome.RECONCILING);
+      if (attempt == 3) firstTerminal = result;
       f.clock().advance(Duration.ofSeconds(2));
     }
     int reads = f.transport().reads;
-    assertThat(
-            f.service()
-                .reconcile(request, f.creation().requestId(), 2, f.providerId(), claim.attemptId())
-                .outcome())
-        .isEqualTo(Outcome.TERMINAL_FAILURE);
+    var terminal = Objects.requireNonNull(firstTerminal);
+    assertThat(terminal.reason()).isEqualTo("ATTEMPT_OR_STALL_BUDGET");
+    long observationCount =
+        one(
+                c,
+                "SELECT count(*) AS observations FROM subscription_lifecycle_observations WHERE request_id = ?",
+                request)
+            .get("observations", Long.class);
+    var retainedObservation =
+        one(
+            c,
+            "SELECT raw_status, mapping_reason FROM subscription_lifecycle_observations WHERE request_id = ? ORDER BY observed_at DESC LIMIT 1",
+            request);
+    assertThat(retainedObservation.get("mapping_reason", String.class))
+        .isNotEqualTo(terminal.reason());
+    var replay =
+        f.service()
+            .reconcile(request, f.creation().requestId(), 2, f.providerId(), claim.attemptId());
+    assertThat(replay).isEqualTo(terminal);
+    assertThat(replay.reason()).isEqualTo("ATTEMPT_OR_STALL_BUDGET");
     assertThat(f.transport().reads).isEqualTo(reads);
+    assertThat(
+            one(
+                    c,
+                    "SELECT count(*) AS observations FROM subscription_lifecycle_observations WHERE request_id = ?",
+                    request)
+                .get("observations", Long.class))
+        .isEqualTo(observationCount);
+    assertThat(
+            one(
+                c,
+                "SELECT raw_status, mapping_reason FROM subscription_lifecycle_observations WHERE request_id = ? ORDER BY observed_at DESC LIMIT 1",
+                request))
+        .isEqualTo(retainedObservation);
     assertThat(count(c, "subscription_lifecycle_operator_outbox")).isOne();
     assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();

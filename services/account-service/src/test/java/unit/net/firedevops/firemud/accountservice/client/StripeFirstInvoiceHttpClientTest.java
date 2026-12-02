@@ -128,6 +128,7 @@ class StripeFirstInvoiceHttpClientTest {
     var exchangeStartedNanos = new AtomicLong();
     var latestBodyByteNanos = new AtomicLong();
     var lateBodyDelivered = new CountDownLatch(1);
+    var bodyCompletionDue = new CompletableFuture<Long>();
     try (var bodyExecutor = Executors.newSingleThreadScheduledExecutor()) {
       var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), Duration.ofSeconds(4));
       var observedTransport = mock(HttpClient.class);
@@ -184,6 +185,19 @@ class StripeFirstInvoiceHttpClientTest {
                 },
                 2,
                 TimeUnit.SECONDS);
+            bodyExecutor.schedule(
+                () -> {
+                  bodyCompletionDue.complete(System.nanoTime());
+                  if (canceled.get()) return;
+                  subscriber.onNext(
+                      List.of(
+                          ByteBuffer.wrap(
+                              "\"object\":\"invoice\",\"id\":\"in_exact\"}"
+                                  .getBytes(StandardCharsets.UTF_8))));
+                  subscriber.onComplete();
+                },
+                5,
+                TimeUnit.SECONDS);
             return exchange;
           });
       ReflectionTestUtils.setField(client, "transport", observedTransport);
@@ -205,9 +219,17 @@ class StripeFirstInvoiceHttpClientTest {
       assertThat(lateBodyDelivered.await(1, TimeUnit.SECONDS))
           .as("a controlled body callback arrived late in the still-open exchange")
           .isTrue();
-      assertThat(latestBodyByteNanos.get() - exchangeStartedNanos.get())
+      long lateBodyByte = latestBodyByteNanos.get();
+      assertThat(lateBodyByte - exchangeStartedNanos.get())
           .as("the controlled late callback occurred before the four-second deadline")
           .isBetween(TimeUnit.SECONDS.toNanos(1), TimeUnit.MILLISECONDS.toNanos(3500));
+      long completionDue = bodyCompletionDue.get(2, TimeUnit.SECONDS);
+      assertThat(completionDue - exchangeStartedNanos.get())
+          .as("the body would have completed after the original deadline")
+          .isGreaterThan(TimeUnit.SECONDS.toNanos(4));
+      assertThat(completionDue - lateBodyByte)
+          .as("the body would have completed before a timeout restarted by the late byte")
+          .isLessThan(TimeUnit.SECONDS.toNanos(4));
       verify(observedTransport)
           .sendAsync(
               any(HttpRequest.class),

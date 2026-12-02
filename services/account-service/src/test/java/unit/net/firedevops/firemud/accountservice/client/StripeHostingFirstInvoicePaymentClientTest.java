@@ -325,7 +325,11 @@ class StripeHostingFirstInvoicePaymentClientTest {
     when(original.takeInitialCommandPermission()).thenReturn(false);
     assertThat(
             client(transport)
-                .confirm(original, StripeHostingFirstInvoicePaymentClientTest::claim)
+                .confirm(
+                    original,
+                    () -> {
+                      throw new AssertionError("Exact replay must not claim the provider command");
+                    })
                 .status())
         .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
@@ -846,6 +850,11 @@ class StripeHostingFirstInvoicePaymentClientTest {
         ApiMode mode)
         throws com.stripe.exception.StripeException {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+      if (path.startsWith("/v1/invoices/")) {
+        assertThat(method).isEqualTo(RequestMethod.GET);
+        assertThat(parameters)
+            .containsEntry("expand", List.of("payments.data.payment.payment_intent"));
+      }
       int index = paths.size();
       paths.add(path);
       methods.add(method);
