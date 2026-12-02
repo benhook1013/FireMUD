@@ -827,8 +827,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox"))).isZero();
     int providerRequests = f.transport().requests;
     assertThat(provisioning.provision(second, UUID.randomUUID())).isEqualTo(result);
-    assertThatThrownBy(() -> provisioning.provision(first, UUID.randomUUID()))
-        .isInstanceOf(FenceRejectedException.class);
+    assertThat(provisioning.provision(first, UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.WAITING,
+                new StripeHostingSubscriptionProvisioner.Pending(
+                    "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
     var invoices = new AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock());
     var observation = mock(Observation.class);
     when(observation.invoiceId()).thenReturn(result.invoice().invoiceId());
