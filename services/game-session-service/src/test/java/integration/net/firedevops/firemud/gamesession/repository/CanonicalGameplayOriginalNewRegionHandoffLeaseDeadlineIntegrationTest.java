@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RestoreArgs;
 import io.lettuce.core.ScriptOutputType;
@@ -16,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -114,10 +116,15 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     org.mockito.Mockito.doAnswer(
             call -> {
               long budget = call.getArgument(0);
+              Deadline cutoff = call.getArgument(1);
+              assertThat(
+                      cutoff.isBefore(Deadline.after(leaseTtl.toMillis(), TimeUnit.MILLISECONDS)))
+                  .isTrue();
               java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, Object>
-                  action = call.getArgument(1);
-              return actualTransfer.withStatusRepository(
+                  action = call.getArgument(2);
+              return actualTransfer.withInstallationStatusRepository(
                   budget,
+                  cutoff,
                   real -> {
                     var observed = org.mockito.Mockito.spy(real);
                     org.mockito.Mockito.doAnswer(
@@ -143,8 +150,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                   });
             })
         .when(transfer)
-        .withStatusRepository(
-            org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any());
+        .withInstallationStatusRepository(
+            org.mockito.ArgumentMatchers.anyLong(),
+            org.mockito.ArgumentMatchers.any(Deadline.class),
+            org.mockito.ArgumentMatchers.any());
     // Use a grant shorter than the handoff budget to exercise expiry inside the final SQL scope.
     var owner =
         new CanonicalGameplayRegionLeaseOwner(
@@ -184,6 +193,26 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(
             fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
         .isZero();
+  }
+
+  @Test
+  void installationBudgetKeepsSampledMonotonicCutoffWhenWallClockMovesBack() {
+    long renewalStartedAt = CLOCK.millis();
+    long wallDeadline = renewalStartedAt + 5_000L;
+    Deadline renewalCutoff = Deadline.after(3, TimeUnit.SECONDS);
+    java.time.Clock rewound =
+        java.time.Clock.fixed(
+            java.time.Instant.ofEpochMilli(renewalStartedAt - 60_000L), java.time.ZoneOffset.UTC);
+    var repository =
+        new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), rewound, tags);
+
+    Deadline admitted =
+        repository.within(
+            wallDeadline,
+            renewalCutoff,
+            CanonicalGameplayOriginalNewCapacityExecutionBudget::operationDeadline);
+
+    assertThat(renewalCutoff.isBefore(admitted)).isFalse();
   }
 
   private static net.firedevops.firemud.common.runtime.RuntimeIdentity deadlineTestIdentity(

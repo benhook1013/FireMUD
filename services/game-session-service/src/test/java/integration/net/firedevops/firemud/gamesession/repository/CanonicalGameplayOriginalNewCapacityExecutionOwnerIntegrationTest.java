@@ -25,10 +25,13 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -518,7 +521,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   }
 
   @Test
-  void sqlCommitResultAbandonedBeforeAccountCanSendRetainsTheExactSkippedClaim() throws Exception {
+  void abandonedAccountSendClaimSettlesWhileAllOperationSlotsAreOccupied() throws Exception {
     repairAccountMember();
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -530,60 +533,90 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var claimUpdated = new AtomicBoolean();
     var crossedCommit = new AtomicBoolean();
     var transientSettlement = new AtomicBoolean();
-    try (var caller = Context.current().withCancellation()) {
-      TransactionListener delayedResult =
-          new TransactionListener() {
-            @Override
-            public void commitEnd(TransactionContext context) {
-              if (claimUpdated.get() && crossedCommit.compareAndSet(false, true)) {
-                caller.cancel(
-                    new TimeoutException("Controlled loss after acknowledged SQL commit"));
+    int otherSlots =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1;
+    var otherSlotsAdmitted = new CountDownLatch(otherSlots);
+    var releaseOtherSlots = new CompletableFuture<Void>();
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+        var caller = Context.current().withCancellation()) {
+      try {
+        var busy = new ArrayList<Future<Void>>();
+        for (int slot = 0; slot < otherSlots; slot++) {
+          busy.add(
+              workers.submit(() ->
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                      CLOCK,
+                      Long.MAX_VALUE,
+                      operation -> {
+                        otherSlotsAdmitted.countDown();
+                        releaseOtherSlots.join();
+                        return null;
+                      })));
+        }
+        assertThat(otherSlotsAdmitted.await(2, TimeUnit.SECONDS)).isTrue();
+        TransactionListener delayedResult =
+            new TransactionListener() {
+              @Override
+              public void commitEnd(TransactionContext context) {
+                if (claimUpdated.get() && crossedCommit.compareAndSet(false, true)) {
+                  caller.cancel(
+                      new TimeoutException("Controlled loss after acknowledged SQL commit"));
+                }
               }
-            }
-          };
-      var transientFailure =
-          new DefaultExecuteListener() {
-            @Override
-            public void executeEnd(ExecuteContext context) {
-              String sql = context.sql();
-              if (sql != null
-                  && sql.contains("WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'")
-                  && sql.contains("RETURNING account_send_state")) {
-                claimUpdated.set(true);
+            };
+        var transientFailure =
+            new DefaultExecuteListener() {
+              @Override
+              public void executeEnd(ExecuteContext context) {
+                String sql = context.sql();
+                if (sql != null
+                    && sql.contains(
+                        "WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'")
+                    && sql.contains("RETURNING account_send_state")) {
+                  claimUpdated.set(true);
+                }
               }
-            }
 
-            @Override
-            public void executeStart(ExecuteContext context) {
-              String sql = context.sql();
-              if (sql != null
-                  && sql.contains("account_send_skipped_at=clock_timestamp()")
-                  && transientSettlement.compareAndSet(false, true)) {
-                throw new org.jooq.exception.DataAccessException("Controlled local SQL failure");
+              @Override
+              public void executeStart(ExecuteContext context) {
+                String sql = context.sql();
+                if (sql != null
+                    && sql.contains("account_send_skipped_at=clock_timestamp()")
+                    && transientSettlement.compareAndSet(false, true)) {
+                  throw new org.jooq.exception.DataAccessException("Controlled local SQL failure");
+                }
               }
-            }
-          };
-      var hooked = DSL.using(raw.configuration().derive(delayedResult).derive(transientFailure));
-      var owner =
-          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-              hooked, ownerClient, catalog, CLOCK, tags);
-      assertThatThrownBy(() ->
-              caller.call(() -> owner.authorizeAccountSend(source, request, selected, deadline())))
-          .isInstanceOf(IllegalStateException.class);
-      org.awaitility.Awaitility.await()
-          .atMost(5, TimeUnit.SECONDS)
-          .untilAsserted(() ->
-              assertThat(
-                      raw.fetchSingle(
-                              "SELECT account_send_state, account_send_skipped_at, account_denial_id"
-                                  + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id = ?",
-                              request.admissionAttemptId())
-                          .intoMap())
-                  .containsEntry("account_send_state", "RELEASED_UNSENT")
-                  .containsEntry("account_denial_id", null)
-                  .satisfies(row -> assertThat(row.get("account_send_skipped_at")).isNotNull()));
-      assertThat(crossedCommit).isTrue();
-      assertThat(transientSettlement).isTrue();
+            };
+        var hooked = DSL.using(raw.configuration().derive(delayedResult).derive(transientFailure));
+        var owner =
+            new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                hooked, ownerClient, catalog, CLOCK, tags);
+        assertThatThrownBy(() ->
+                caller.call(
+                    () -> owner.authorizeAccountSend(source, request, selected, deadline())))
+            .isInstanceOf(IllegalStateException.class);
+        org.awaitility.Awaitility.await()
+            .atMost(5, TimeUnit.SECONDS)
+            .untilAsserted(() ->
+                assertThat(
+                        raw.fetchSingle(
+                                "SELECT account_send_state, account_send_skipped_at, account_denial_id"
+                                    + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id = ?",
+                                request.admissionAttemptId())
+                            .intoMap())
+                    .containsEntry("account_send_state", "RELEASED_UNSENT")
+                    .containsEntry("account_denial_id", null)
+                    .satisfies(row -> assertThat(row.get("account_send_skipped_at")).isNotNull()));
+        assertThat(crossedCommit).isTrue();
+        assertThat(transientSettlement).isTrue();
+        assertThat(busy).allSatisfy(worker -> assertThat(worker.isDone()).isFalse());
+        releaseOtherSlots.complete(null);
+        for (var worker : busy) {
+          worker.get(2, TimeUnit.SECONDS);
+        }
+      } finally {
+        releaseOtherSlots.complete(null);
+      }
     }
   }
 

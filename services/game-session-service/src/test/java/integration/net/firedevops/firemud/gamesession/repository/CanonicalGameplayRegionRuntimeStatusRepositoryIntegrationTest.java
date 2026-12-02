@@ -93,7 +93,7 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
-  void exactOwnerRetryReplacesFenceWithoutResettingRegionTimeline() {
+  void replacementGrantPreservesRegionTimelineAndRefusesStaleOwner() {
     var initial =
         repository.installOwner(
             source,

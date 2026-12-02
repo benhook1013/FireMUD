@@ -374,6 +374,29 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     }
   }
 
+  /** Settles only a typed Account denial for the exact still-fenced predecessor charge. */
+  Refusal settlePredecessorDenial(
+      CanonicalGameplayAdmissionDecision originalDecision,
+      TenantCapacityAdmission.Request request,
+      long absoluteDeadlineMillis) {
+    requireNoAmbientSql();
+    requireDeadline(absoluteDeadlineMillis);
+    OriginalNewCapacityExecution.requireOriginalNewRequest(request);
+    var source = inventory.readOriginalNewFinalAdmissionSource(originalDecision);
+    requireOriginalSource(source, originalDecision);
+    if (source.transitionStatus()
+        != CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL) {
+      throw unavailable();
+    }
+    var selected = capacityExecution.requireRequestBinding(source, request, absoluteDeadlineMillis);
+    capacityExecution.requireClaimedDenialSource(source, request, selected, absoluteDeadlineMillis);
+    Refusal denial = capacityClient.readRetainedAdmissionDenial(request, absoluteDeadlineMillis);
+    requireDeadline(absoluteDeadlineMillis);
+    capacityExecution.settleClaimedDeniedCharge(
+        source, request, selected, denial, absoluteDeadlineMillis);
+    return denial;
+  }
+
   private Refusal reconcileAbortedDenial(
       CanonicalGameplayAdmissionDecision decision,
       TenantCapacityAdmission.Request request,

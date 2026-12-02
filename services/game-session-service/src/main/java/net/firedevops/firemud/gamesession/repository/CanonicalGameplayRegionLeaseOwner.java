@@ -569,10 +569,10 @@ final class CanonicalGameplayRegionLeaseOwner {
               worldDeadline);
       requireSameSource(source, afterAcquire);
       // Response and SQL latency consume the renewed grant, never extend its authority.
-      long installDeadline =
+      var installDeadline =
           transferOwner == null
-              ? handoffDeadline
-              : renewedGrantDeadline(clock.millis(), leaseTtl, handoffDeadline);
+              ? new InstallationDeadline(handoffDeadline, null)
+              : renewedInstallationDeadline(handoffDeadline, worldDeadline);
       if (!recoveringRetainedGrant) {
         if (transferOwner == null && prior == null && admittedDeadline != null) {
           // Redis begins renewal after this observation, so its earliest expiry must
@@ -598,10 +598,11 @@ final class CanonicalGameplayRegionLeaseOwner {
                   grant.tokenCorrelation(),
                   grant.ownerService(),
                   grant.ownerInstanceId(),
-                  installDeadline)
+                  installDeadline.wallMillis(),
+                  installDeadline.monotonic())
               : recoveringRetainedGrant
                   ? prior
-                  : withTransferStatusRepository(
+                  : withInstallationStatusRepository(
                       statusRepository,
                       transferOwner,
                       installDeadline,
@@ -714,14 +715,14 @@ final class CanonicalGameplayRegionLeaseOwner {
                   pending.source(), current))) throw unavailable();
       // PendingTransfer is created only after advance has qualified the frozen transfer.
       // Install rechecks its exact retained ID, phase and complete inventory before replacing it.
-      long installDeadline = renewedGrantDeadline(clock.millis(), leaseTtl, deadline);
-      var installRedisOwner = redisOwner.forHandoffDeadline(clock, installDeadline);
+      var installDeadline = renewedInstallationDeadline(deadline, worldDeadline);
+      var installRedisOwner = redisOwner.forHandoffDeadline(clock, installDeadline.wallMillis());
       installRedisOwner.renew(grant, leaseTtl);
       installRedisOwner.requireCurrent(grant);
       try {
         installed =
             transferId == null
-                ? withTransferStatusRepository(
+                ? withInstallationStatusRepository(
                     statusRepository,
                     transferOwner,
                     installDeadline,
@@ -741,7 +742,8 @@ final class CanonicalGameplayRegionLeaseOwner {
                     grant.tokenCorrelation(),
                     grant.ownerService(),
                     grant.ownerInstanceId(),
-                    installDeadline);
+                    installDeadline.wallMillis(),
+                    installDeadline.monotonic());
       } catch (RuntimeException installFailure) {
         if (transferId == null) throw installFailure;
         try {
@@ -1378,7 +1380,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         : bindingInventory.withinTransferRead(clock, handoffDeadline, read);
   }
 
-  private <T> T readInstallationInventory(
+  <T> T readInstallationInventory(
       CanonicalGameplayBindingInventoryRepository bindingInventory,
       CanonicalGameplayRegionOwnerTransferCoordinator transferOwner,
       long handoffDeadline,
@@ -1404,7 +1406,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         : transferOwner.withStatusRepository(handoffDeadline, operation);
   }
 
-  private <T> T withTransferStatusRepository(
+  <T> T withTransferStatusRepository(
       CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
       CanonicalGameplayRegionOwnerTransferCoordinator transferOwner,
       long handoffDeadline,
@@ -1526,6 +1528,37 @@ final class CanonicalGameplayRegionLeaseOwner {
         || !java.util.Arrays.equals(expected.canonicalBytes(), actual.canonicalBytes())) {
       throw unavailable();
     }
+  }
+
+  private record InstallationDeadline(long wallMillis, Deadline monotonic) {}
+
+  private InstallationDeadline renewedInstallationDeadline(
+      long handoffDeadline, Deadline handoffMonotonicDeadline) {
+    // Sample before the wall clock and before sending renew. Neither response latency nor a
+    // backward wall step can restart the lease budget when SQL begins.
+    Deadline renewalStarted = Deadline.after(0, TimeUnit.NANOSECONDS);
+    long renewalStartedAt = clock.millis();
+    long wallDeadline = renewedGrantDeadline(renewalStartedAt, leaseTtl, handoffDeadline);
+    Deadline renewalCutoff =
+        renewalStarted.offset(
+            wallDeadline <= renewalStartedAt ? 0L : wallDeadline - renewalStartedAt,
+            TimeUnit.MILLISECONDS);
+    return new InstallationDeadline(
+        wallDeadline,
+        handoffMonotonicDeadline == null
+            ? renewalCutoff
+            : renewalCutoff.minimum(handoffMonotonicDeadline));
+  }
+
+  private static <T> T withInstallationStatusRepository(
+      CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
+      CanonicalGameplayRegionOwnerTransferCoordinator transferOwner,
+      InstallationDeadline deadline,
+      java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, T> operation) {
+    return transferOwner == null
+        ? operation.apply(statusRepository)
+        : transferOwner.withInstallationStatusRepository(
+            deadline.wallMillis(), deadline.monotonic(), operation);
   }
 
   static long renewedGrantDeadline(long renewalStartedAt, Duration leaseTtl, long deadline) {

@@ -42,8 +42,6 @@ import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -53,8 +51,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * Missing/interrupted installation never permits replacement installation or no-commit evidence.
  */
 public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
-  private static final Logger LOG =
-      LoggerFactory.getLogger(CanonicalGameplayOriginalNewCapacityExecutionOwner.class);
   private static final String TABLE = "game_session_original_new_capacity_execution";
   static final int MAX_IN_FLIGHT_CONNECTS = 4;
   // Shared across recreated manual owners. A non-interruptible connect occupies one of four
@@ -356,20 +352,24 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       noSql();
       // A returned SQL result proves commit. A result abandoned by the caller cannot
       // have authorized stub entry and may settle exactly that local claim.
-      return CanonicalGameplayOriginalNewCapacityExecutionBudget.runOwned(
+      return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithAbandonedSettlement(
           clock,
           deadline,
           scoped ->
               new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                       dsl, redis, scripts, clock, tags, scoped, null)
                   .authorizeAccountSend(source, request, selected, deadline),
-          abandoned -> {
-            if (abandoned == SendDisposition.AUTHORIZE_NEW) {
-              try {
-                settleKnownSkippedSend(source, request, selected);
-              } catch (RuntimeException failure) {
-                LOG.warn("Committed Account send permission was abandoned; settlement unconfirmed");
-              }
+          disposition -> disposition == SendDisposition.AUTHORIZE_NEW,
+          (settlement, abandoned) -> {
+            var owner =
+                new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                    dsl, redis, scripts, clock, tags, settlement, null);
+            long settlementDeadline = settlement.absoluteDeadlineMillis();
+            try {
+              owner.retainSkippedSend(source, request, selected, settlementDeadline);
+            } catch (DataAccessException failure) {
+              // Replay the same local CAS within the transferred permit and deadline.
+              owner.retainSkippedSend(source, request, selected, settlementDeadline);
             }
           });
     }
@@ -415,12 +415,62 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         });
   }
 
+  void requireClaimedDenialSource(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      long deadline) {
+    withDenialCharge(
+        source,
+        request,
+        selected,
+        deadline,
+        (tx, tag) ->
+            CanonicalGameplayCapacityEvidenceBudget.requireClaimedDenialSource(
+                tx, request, source.candidateDigest(), selected, tag));
+  }
+
+  void settleClaimedDeniedCharge(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      Refusal denial,
+      long deadline) {
+    withDenialCharge(
+        source,
+        request,
+        selected,
+        deadline,
+        (tx, tag) -> {
+          CanonicalGameplayCapacityEvidenceBudget.requireClaimedDenialSource(
+              tx, request, source.candidateDigest(), selected, tag);
+          CanonicalGameplayCapacityEvidenceBudget.settleDenied(
+              tx, request, source.candidateDigest(), selected, tag, denial);
+        });
+  }
+
   void settleDeniedCharge(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       CurrentOwner selected,
       Refusal denial,
       long deadline) {
+    withDenialCharge(
+        source,
+        request,
+        selected,
+        deadline,
+        (tx, tag) ->
+            CanonicalGameplayCapacityEvidenceBudget.settleDenied(
+                tx, request, source.candidateDigest(), selected, tag, denial));
+  }
+
+  private void withDenialCharge(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      long deadline,
+      java.util.function.BiConsumer<DSLContext, String> operation) {
     within(
         deadline,
         owner -> {
@@ -437,13 +487,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 var tx = DSL.using(configuration);
                 tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
                 requireSelectedOwner(tx, candidate, selected);
-                CanonicalGameplayCapacityEvidenceBudget.settleDenied(
-                    tx,
-                    request,
-                    source.candidateDigest(),
-                    selected,
-                    assignment.tenantGameplayTag(),
-                    denial);
+                operation.accept(tx, assignment.tenantGameplayTag());
               });
           return null;
         });
