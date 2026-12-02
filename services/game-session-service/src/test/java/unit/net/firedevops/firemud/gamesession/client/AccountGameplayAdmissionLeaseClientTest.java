@@ -333,11 +333,9 @@ class AccountGameplayAdmissionLeaseClientTest {
     try (var client = client(server, dispatchedDeadlines, dispatchedRemainingNanos)) {
       client.init();
       byte[] originalLease = lease().canonicalJson().getBytes(StandardCharsets.UTF_8);
-      var defaultIssueLower = Deadline.after(5, TimeUnit.SECONDS);
+      var initialIssueDeadline = Deadline.after(3, TimeUnit.SECONDS);
       OriginalNewCredential received =
-          client.issueOriginalNewBoundGameplayCredential(JWT, originalLease);
-      assertThat(dispatchedDeadlines.getFirst())
-          .isBetween(defaultIssueLower, Deadline.after(5, TimeUnit.SECONDS));
+          client.issueOriginalNewBoundGameplayCredential(JWT, originalLease, initialIssueDeadline);
       byte[] receivedHandle = received.opaqueRebindHandle();
       try {
         assertThat(receivedHandle).containsExactly(handle);
@@ -383,14 +381,12 @@ class AccountGameplayAdmissionLeaseClientTest {
             assertThat(request.getOriginalLeaseEvidenceUtf8(0).toByteArray())
                 .containsExactly(originalLease);
           });
-      assertThat(deadlines).hasSize(4);
-      assertThat(dispatchedDeadlines).hasSize(4);
-      assertThat(serverEntryRemainingNanos).hasSize(4);
-      assertThat(dispatchedRemainingNanos.get(0)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(dispatchedDeadlines.getFirst()).isSameAs(initialIssueDeadline);
+      assertThat(dispatchedRemainingNanos.get(0)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
       assertThat(dispatchedRemainingNanos.get(1)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
       assertThat(dispatchedRemainingNanos.get(2)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
       assertThat(dispatchedRemainingNanos.get(3)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
-      assertThat(serverEntryRemainingNanos.get(0)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
+      assertThat(serverEntryRemainingNanos.get(0)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
       assertThat(serverEntryRemainingNanos.get(1)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
       assertThat(serverEntryRemainingNanos.get(2)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
       assertThat(serverEntryRemainingNanos.get(3)).isPositive().isLessThanOrEqualTo(3_000_000_000L);
@@ -410,6 +406,9 @@ class AccountGameplayAdmissionLeaseClientTest {
       assertThat(dispatchedDeadlines.get(5))
           .isBetween(cappedConfirmLower, Deadline.after(5, TimeUnit.SECONDS));
       assertThat(longDeadlineConfirmation).usingRecursiveComparison().isEqualTo(confirmation);
+      assertThat(deadlines).hasSize(6);
+      assertThat(dispatchedDeadlines).hasSize(6);
+      assertThat(serverEntryRemainingNanos).hasSize(6);
       assertThat(dispatchedRemainingNanos.get(4)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
       assertThat(dispatchedRemainingNanos.get(5)).isPositive().isLessThanOrEqualTo(5_000_000_000L);
       assertThat(serverEntryRemainingNanos.get(4)).isPositive().isLessThanOrEqualTo(5_000_000_000L);

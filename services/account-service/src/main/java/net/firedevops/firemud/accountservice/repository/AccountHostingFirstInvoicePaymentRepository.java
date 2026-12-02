@@ -1077,6 +1077,25 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || invoice.livemode() != verified.livemode()) throw refused();
   }
 
+  private static void requireSignedTuple(
+      VerifiedEvent verified, Instant capturedAt, AccountHostingFirstInvoicePayment invoice) {
+    Objects.requireNonNull(capturedAt, "original invoice capture time is required");
+    if (verified.eventCreatedAtEpochSeconds() < capturedAt.getEpochSecond()) throw refused();
+    requireSignedTuple(verified, invoice);
+  }
+
+  private static void requireSignedTuple(
+      VerifiedEvent verified, Record confirmation, AccountHostingFirstInvoicePayment invoice) {
+    if (!invoice.subscriptionId().equals(confirmation.get("subscription_id", UUID.class))
+        || !invoice.digest().equals(confirmation.get("tuple_digest", String.class)))
+      throw refused();
+    OffsetDateTime consentedAt = confirmation.get("consented_at", OffsetDateTime.class);
+    if (consentedAt == null) throw refused();
+    Instant consentFloor = consentedAt.toInstant();
+    if (invoice.capturedAt().isAfter(consentFloor)) consentFloor = invoice.capturedAt();
+    requireSignedTuple(verified, consentFloor, invoice);
+  }
+
   public AccountHostingFirstInvoicePayment find(UUID subscriptionId) {
     transaction();
     Record row =

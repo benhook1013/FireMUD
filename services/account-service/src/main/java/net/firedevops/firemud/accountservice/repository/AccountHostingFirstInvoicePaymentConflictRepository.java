@@ -402,7 +402,8 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     if (retainedPayload == null
         || !sha256(retainedPayload).equals(digest)
         || !digest.equals(winner.get("event_payload_digest", String.class))
-        || !sameSignedSuccessTuple(retainedPayload, verified.rawPayload())) throw refused();
+        || !sameSignedSuccessTuple(decodeUtf8(retainedPayload), verified.rawPayload()))
+      throw refused();
   }
 
   private Record exactCommittedCancellation(AccountHostingFirstInvoicePayment invoice) {
@@ -494,13 +495,7 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
   private static boolean samePaidIntentTuple(String retainedPayload, String incomingPayload) {
     SignedSuccessTuple retained = signedSuccessTuple(retainedPayload);
     SignedSuccessTuple incoming = signedSuccessTuple(incomingPayload);
-    return retained.paymentIntentId().equals(incoming.paymentIntentId())
-        && retained.customerId().equals(incoming.customerId())
-        && retained.paymentMethodId().equals(incoming.paymentMethodId())
-        && retained.amount() == incoming.amount()
-        && retained.amountReceived() == incoming.amountReceived()
-        && retained.currency().equals(incoming.currency())
-        && retained.livemode() == incoming.livemode();
+    return retained.payment().equals(incoming.payment());
   }
 
   private static SignedSuccessTuple signedSuccessTuple(String payload) {

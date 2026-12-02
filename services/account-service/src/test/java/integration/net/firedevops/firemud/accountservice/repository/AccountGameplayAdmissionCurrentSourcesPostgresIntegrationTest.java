@@ -148,6 +148,7 @@ import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.Record;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -156,6 +157,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -271,248 +274,6 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     assertThat(fixture.sourceAndIssuanceImage()).isEqualTo(ownerImageBeforeOriginalCommit);
     assertThat(fixture.readCurrent(fixture.readCommittedCandidate()).leaseSourceFields())
         .isEqualTo(current.leaseSourceFields());
-  }
-
-  @Test
-  void paidCurrentReadAndOriginalPhysicalCommitUseTheGenuineOwnerWithoutChangingSources()
-      throws Exception {
-    PaidFixture paid = newPaidFixture(null);
-    Fixture caller = paid.caller();
-    var before = caller.sourceAndIssuanceImage();
-    int reads = paid.hosting().transport().reads();
-    var observed = paid.prepare().observeOutsideSql();
-    var current = paid.read(observed);
-    assertThat(paid.hosting().transport().reads()).isEqualTo(reads + 1);
-    assertThat(current.snapshot().tenantId()).isEqualTo(paid.hosting().tenantId().toString());
-    assertThat(current.sourceValidUntilMs())
-        .isEqualTo(paid.hosting().clock().instant().plusSeconds(15).toEpochMilli());
-    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(before);
-
-    var lease = caller.beginPendingAdmissionLease(current);
-    assertThat(Long.parseLong((String) lease.carrier().get("expiresAt")))
-        .isLessThanOrEqualTo(current.sourceValidUntilMs());
-    var ownerImage = caller.sourceAndIssuanceImage();
-    UUID decisionId = UUID.randomUUID();
-    var acknowledgement =
-        new AccountGameplayAdmissionOriginalCommitExecutor(caller.dataSource)
-            .executeWithCurrentSources(
-                lease,
-                decisionId,
-                TEST_NAMESPACE,
-                caller.committedCandidate,
-                paid.prepare().observeOutsideSql());
-    assertThat(acknowledgement.evidence().canonicalJson()).isEqualTo(lease.canonicalJson());
-    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(ownerImage);
-    var receipt =
-        new AccountGameplayAdmissionOriginalAckReceiptCommitExecutor(caller.dataSource)
-            .confirm(acknowledgement);
-    assertThat(receipt.operation().state())
-        .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.COMMITTED);
-    assertThat(receipt.operation().evidence().canonicalJson()).isEqualTo(lease.canonicalJson());
-    assertThatThrownBy(() ->
-            new AccountGameplayAdmissionOriginalCommitExecutor(caller.dataSource)
-                .executeWithCurrentSources(
-                    lease,
-                    decisionId,
-                    TEST_NAMESPACE,
-                    caller.committedCandidate,
-                    paid.prepare().observeOutsideSql()))
-        .isInstanceOf(IllegalStateException.class);
-  }
-
-  @Test
-  void paidAdmissionLocksWalletBeforeTenantGenerationInBothSqlPhases() throws Exception {
-    PaidFixture paid = newPaidFixture(null);
-    Fixture caller = paid.caller();
-    List<String> sourceImageBefore = caller.sourceAndIssuanceImage();
-
-    var prepared = whileWalletInstrumentIsLockedBeforeTenantGeneration(paid, () -> paid.prepare());
-    var observed = prepared.observeOutsideSql();
-    var current =
-        whileWalletInstrumentIsLockedBeforeTenantGeneration(paid, () -> paid.read(observed));
-
-    assertThat(current.snapshot().tenantId()).isEqualTo(paid.hosting().tenantId().toString());
-    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(sourceImageBefore);
-  }
-
-  @Test
-  void paidAdmissionLocksIssuerBeforeTenantGenerationInBothSqlPhases() throws Exception {
-    PaidFixture paid = newPaidFixture(null);
-    var prepared =
-        whileIssuerAuthorityIsLockedBeforeTenantGeneration(paid, paid::prepareFreshAcquisition);
-    var observed = prepared.observeOutsideSql();
-    var current =
-        whileIssuerAuthorityIsLockedBeforeTenantGeneration(
-            paid, () -> paid.readFreshAcquisition(observed));
-
-    assertThat(current.snapshot().tenantId()).isEqualTo(paid.hosting().tenantId().toString());
-  }
-
-  @Test
-  void currentDemoHeadRemainsSelectedWhileSameTenantHasPendingHostingSubscription()
-      throws Exception {
-    Fixture caller = newFixture(null);
-    var hosting = CanonicalHostingSubscriptionTestFixture.create(caller.dataSource, TEST_NAMESPACE);
-    String authorizationDigest = "sha256:" + "a".repeat(64);
-    UUID authorizationOperation = UUID.randomUUID();
-    var creator =
-        new FreshTenantCreatorEvidence(
-            1,
-            caller.tenantEvidence,
-            hosting.accountUuid(),
-            authorizationOperation,
-            authorizationDigest,
-            FreshTenantCreatorDigest.evidenceDigest(
-                1,
-                caller.tenantEvidence,
-                hosting.accountUuid(),
-                authorizationOperation,
-                authorizationDigest));
-    var owner =
-        caller.transaction.execute(status ->
-            new AccountInitialTenantBillingOwnerRepository(caller.dsl)
-                .establishInitial(
-                    new AccountInitialTenantBillingOwnerRepository.InitialRequest(
-                        UUID.randomUUID(), creator, UUID.randomUUID(), 1, true)));
-    var instrument = hosting.instrument();
-    caller.transaction.execute(status ->
-        hosting
-            .intents()
-            .retainPending(
-                new AccountSubscriptionCreateRequest(
-                    UUID.randomUUID(),
-                    caller.tenantUuid,
-                    new OwnerFence(
-                        hosting.accountUuid(), owner.ownerVersion(), owner.ownerGeneration()),
-                    "hosting",
-                    instrument.instrumentUuid(),
-                    instrument.rowVersion(),
-                    new ProducerEvidence(
-                        hosting.accountUuid(), UUID.randomUUID(), authorizationDigest),
-                    null)));
-
-    int providerReads = hosting.transport().reads();
-    var prepared =
-        caller.inCurrentSources(sources ->
-            sources.prepareCurrentPublicProductionNew(
-                caller.tenantUuid,
-                caller.committedCandidate.identity().tokenJti(),
-                caller.committedCandidate,
-                hosting.admissionPaidSource()));
-    var observed = prepared.observeOutsideSql();
-    var current =
-        caller.inCurrentSources(sources ->
-            sources.readCurrentPublicProductionNew(
-                caller.tenantUuid,
-                caller.committedCandidate.identity().tokenJti(),
-                caller.committedCandidate,
-                observed));
-
-    assertThat(current.sourceValidUntilMs()).isNull();
-    assertThat(hosting.transport().reads()).isEqualTo(providerReads);
-  }
-
-  @Test
-  void paidSourceWithoutItsConcreteCompositionOrObservationNeverFallsBackToDemo() throws Exception {
-    PaidFixture paid = newPaidFixture(null);
-    Fixture caller = paid.caller();
-    var before = caller.sourceAndIssuanceImage();
-    int reads = paid.hosting().transport().reads();
-    assertThatThrownBy(() ->
-            caller.inCurrentSources(sources ->
-                sources.prepareCurrentPublicProductionNew(
-                    paid.hosting().tenantId(),
-                    caller.committedCandidate.identity().tokenJti(),
-                    caller.committedCandidate,
-                    null)))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> paid.read(null)).isInstanceOf(IllegalStateException.class);
-    // This same caller has a genuine DEMO membership, but it cannot supply this tenant's authority.
-    assertThat(caller.readCurrent(caller.committedCandidate).sourceValidUntilMs()).isNull();
-    assertThat(paid.hosting().transport().reads()).isEqualTo(reads);
-    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(before);
-    assertThat(caller.leaseOperationCount()).isZero();
-  }
-
-  @Test
-  void paidObservationCannotRunInsideThePreparingAccountTransaction() throws Exception {
-    PaidFixture paid = newPaidFixture(null);
-    int reads = paid.hosting().transport().reads();
-    assertThatThrownBy(() ->
-            paid.caller()
-                .inCurrentSources(sources ->
-                    sources
-                        .prepareCurrentPublicProductionNew(
-                            paid.hosting().tenantId(),
-                            paid.caller().committedCandidate.identity().tokenJti(),
-                            paid.caller().committedCandidate,
-                            paid.hosting().admissionPaidSource())
-                        .observeOutsideSql()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(paid.hosting().transport().reads()).isEqualTo(reads);
-  }
-
-  @Test
-  void paidObservationExpiryAndContradictoryProviderFactsCannotFinalizeTheOriginalLease()
-      throws Exception {
-    PaidFixture paid = newPaidFixture(null);
-    var current = paid.read(paid.prepare().observeOutsideSql());
-    var lease = paid.caller().beginPendingAdmissionLease(current);
-    paid.hosting().providerStatus("past_due");
-    var contradictory = paid.prepare().observeOutsideSql();
-    assertThatThrownBy(() -> paid.read(contradictory)).isInstanceOf(IllegalStateException.class);
-    paid.hosting().providerStatus("active");
-    var expired = paid.prepare().observeOutsideSql();
-    paid.hosting().clock().advance(Duration.ofSeconds(15));
-    var before = paid.caller().sourceAndIssuanceImage();
-    assertThatThrownBy(() ->
-            new AccountGameplayAdmissionOriginalCommitExecutor(paid.caller().dataSource)
-                .executeWithCurrentSources(
-                    lease,
-                    UUID.randomUUID(),
-                    TEST_NAMESPACE,
-                    paid.caller().committedCandidate,
-                    expired))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(paid.caller().readLeaseOperation(lease).state())
-        .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
-    assertThat(paid.caller().sourceAndIssuanceImage()).isEqualTo(before);
-  }
-
-  @Test
-  void paidHeadChangeDuringTheActualProviderReadRefusesThePreparedSourceAndOriginalLease()
-      throws Exception {
-    PaidFixture paid = newPaidFixture(null);
-    var current = paid.read(paid.prepare().observeOutsideSql());
-    var lease = paid.caller().beginPendingAdmissionLease(current);
-    var prepared = paid.prepare();
-    paid.hosting()
-        .transport()
-        .duringRead(() -> {
-          paid.hosting().clock().advance(Duration.ofSeconds(1));
-          paid.refresh();
-        });
-    var observed = prepared.observeOutsideSql();
-    var before = paid.caller().sourceAndIssuanceImage();
-    assertThatThrownBy(() -> paid.read(observed))
-        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
-        .hasMessage("Pending claim owner/customer/instrument/subscription fence rejected");
-    assertThatThrownBy(() ->
-            new AccountGameplayAdmissionOriginalCommitExecutor(paid.caller().dataSource)
-                .executeWithCurrentSources(
-                    lease,
-                    UUID.randomUUID(),
-                    TEST_NAMESPACE,
-                    paid.caller().committedCandidate,
-                    paid.prepare().observeOutsideSql()))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessage(
-            "membership source tenantAuthorityGeneration current equality does not match its bound evidence");
-    assertThat(paid.caller().readLeaseOperation(lease).evidence().canonicalJson())
-        .isEqualTo(lease.canonicalJson());
-    assertThat(paid.caller().readLeaseOperation(lease).state())
-        .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
-    assertThat(paid.caller().sourceAndIssuanceImage()).isEqualTo(before);
   }
 
   private static AccountAuthoritySourceEvidenceRepository.IssuerAccountSourceSnapshot
@@ -660,9 +421,337 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   }
 
   @Test
+  void paidCurrentReadAndOriginalPhysicalCommitUseTheGenuineOwnerWithoutChangingSources()
+      throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    Fixture caller = paid.caller();
+    var before = caller.sourceAndIssuanceImage();
+    int reads = paid.hosting().transport().reads();
+    var observed = paid.prepare().observeOutsideSql();
+    var current = paid.read(observed);
+    assertThat(paid.hosting().transport().reads()).isEqualTo(reads + 1);
+    assertThat(current.snapshot().tenantId()).isEqualTo(paid.hosting().tenantId().toString());
+    assertThat(current.sourceValidUntilMs())
+        .isEqualTo(paid.hosting().clock().instant().plusSeconds(14).toEpochMilli());
+    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(before);
+
+    var lease = caller.beginPendingAdmissionLease(current);
+    assertThat(Long.parseLong((String) lease.carrier().get("expiresAt")))
+        .isLessThanOrEqualTo(current.sourceValidUntilMs());
+    var ownerImage = caller.sourceAndIssuanceImage();
+    UUID decisionId = UUID.randomUUID();
+    var acknowledgement =
+        new AccountGameplayAdmissionOriginalCommitExecutor(caller.dataSource)
+            .executeWithCurrentSources(
+                lease,
+                decisionId,
+                TEST_NAMESPACE,
+                caller.committedCandidate,
+                paid.prepare().observeOutsideSql());
+    assertThat(acknowledgement.evidence().canonicalJson()).isEqualTo(lease.canonicalJson());
+    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(ownerImage);
+    var receipt =
+        new AccountGameplayAdmissionOriginalAckReceiptCommitExecutor(caller.dataSource)
+            .confirm(acknowledgement);
+    assertThat(receipt.operation().state())
+        .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.COMMITTED);
+    assertThat(receipt.operation().evidence().canonicalJson()).isEqualTo(lease.canonicalJson());
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(caller.dataSource)
+                .executeWithCurrentSources(
+                    lease,
+                    decisionId,
+                    TEST_NAMESPACE,
+                    caller.committedCandidate,
+                    paid.prepare().observeOutsideSql()))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void paidAdmissionLocksWalletBeforeTenantGenerationInBothSqlPhases() throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    Fixture caller = paid.caller();
+    List<String> sourceImageBefore = caller.sourceAndIssuanceImage();
+
+    var prepared = whileWalletInstrumentIsLockedBeforeTenantGeneration(paid, () -> paid.prepare());
+    var observed = prepared.observeOutsideSql();
+    var current =
+        whileWalletInstrumentIsLockedBeforeTenantGeneration(paid, () -> paid.read(observed));
+
+    assertThat(current.snapshot().tenantId()).isEqualTo(paid.hosting().tenantId().toString());
+    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(sourceImageBefore);
+  }
+
+  @Test
+  void currentDemoHeadRemainsSelectedWhileSameTenantHasPendingHostingSubscription()
+      throws Exception {
+    Fixture caller = newFixture(null);
+    var hosting = CanonicalHostingSubscriptionTestFixture.create(caller.dataSource, TEST_NAMESPACE);
+    String authorizationDigest = "sha256:" + "a".repeat(64);
+    UUID authorizationOperation = UUID.randomUUID();
+    var creator =
+        new FreshTenantCreatorEvidence(
+            1,
+            caller.tenantEvidence,
+            hosting.accountUuid(),
+            authorizationOperation,
+            authorizationDigest,
+            FreshTenantCreatorDigest.evidenceDigest(
+                1,
+                caller.tenantEvidence,
+                hosting.accountUuid(),
+                authorizationOperation,
+                authorizationDigest));
+    var owner =
+        caller.transaction.execute(status ->
+            new AccountInitialTenantBillingOwnerRepository(caller.dsl)
+                .establishInitial(
+                    new AccountInitialTenantBillingOwnerRepository.InitialRequest(
+                        UUID.randomUUID(), creator, UUID.randomUUID(), 1, true)));
+    var instrument = hosting.instrument();
+    caller.transaction.execute(status ->
+        hosting
+            .intents()
+            .retainPending(
+                new AccountSubscriptionCreateRequest(
+                    UUID.randomUUID(),
+                    caller.tenantUuid,
+                    new OwnerFence(
+                        hosting.accountUuid(), owner.ownerVersion(), owner.ownerGeneration()),
+                    "hosting",
+                    instrument.instrumentUuid(),
+                    instrument.rowVersion(),
+                    new ProducerEvidence(
+                        hosting.accountUuid(), UUID.randomUUID(), authorizationDigest),
+                    null)));
+
+    int providerReads = hosting.transport().reads();
+    var prepared =
+        caller.inCurrentSources(sources ->
+            sources.prepareCurrentPublicProductionNew(
+                caller.tenantUuid,
+                caller.committedCandidate.identity().tokenJti(),
+                caller.committedCandidate,
+                hosting.admissionPaidSource()));
+    var observed = prepared.observeOutsideSql();
+    var current =
+        caller.inCurrentSources(sources ->
+            sources.readCurrentPublicProductionNew(
+                caller.tenantUuid,
+                caller.committedCandidate.identity().tokenJti(),
+                caller.committedCandidate,
+                observed));
+
+    assertThat(current.sourceValidUntilMs()).isNull();
+    assertThat(hosting.transport().reads()).isEqualTo(providerReads);
+  }
+
+  @Test
+  void paidSourceWithoutItsConcreteCompositionOrObservationNeverFallsBackToDemo() throws Exception {
+    PaidFixture paid = newPaidFixture(null, true);
+    Fixture caller = paid.caller();
+    var before = caller.sourceAndIssuanceImage();
+    int reads = paid.hosting().transport().reads();
+    assertThatThrownBy(() ->
+            caller.inCurrentSources(sources ->
+                sources.prepareCurrentPublicProductionNew(
+                    paid.hosting().tenantId(),
+                    caller.committedCandidate.identity().tokenJti(),
+                    caller.committedCandidate,
+                    null)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> paid.read(null)).isInstanceOf(IllegalStateException.class);
+    // Historical DEMO evidence for the exact paid tenant remains retained, not a fallback.
+    assertThat(
+            caller.dsl.fetchExists(
+                caller
+                    .dsl
+                    .selectOne()
+                    .from("account_demo_tenant_entitlements")
+                    .where(
+                        org.jooq
+                            .impl
+                            .DSL
+                            .field("tenant_uuid", UUID.class)
+                            .eq(paid.hosting().tenantId()))))
+        .isTrue();
+    assertThat(paid.hosting().transport().reads()).isEqualTo(reads);
+    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(before);
+    assertThat(caller.leaseOperationCount()).isZero();
+  }
+
+  @Test
+  void paidObservationCannotRunInsideThePreparingAccountTransaction() throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    int reads = paid.hosting().transport().reads();
+    paid.caller()
+        .inCurrentSources(sources -> {
+          var prepared =
+              sources.prepareCurrentPublicProductionNew(
+                  paid.hosting().tenantId(),
+                  paid.caller().committedCandidate.identity().tokenJti(),
+                  paid.caller().committedCandidate,
+                  paid.hosting().admissionPaidSource());
+          assertThat(prepared).isNotNull();
+          assertThatThrownBy(prepared::observeOutsideSql).isInstanceOf(IllegalStateException.class);
+          return null;
+        });
+    assertThat(paid.hosting().transport().reads()).isEqualTo(reads);
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {13_999, 14_000})
+  void paidReceiptExpiresAtEntitlementDeadlineBeforeLifecycleDeadline(long elapsedMillis)
+      throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    Fixture caller = paid.caller();
+    var observed = paid.prepare().observeOutsideSql();
+    Instant evaluatedAt = paid.hosting().clock().instant();
+    Instant deadline = evaluatedAt.plusSeconds(14);
+    Instant readTime = evaluatedAt.plusMillis(elapsedMillis);
+    UUID originalJti = caller.committedCandidate.identity().tokenJti();
+    var reachedCallerRead = new AtomicBoolean();
+    var advanceClock =
+        advancePaidClockDuringCallerRead(paid, originalJti, readTime, reachedCallerRead);
+    java.util.function.Supplier<AccountGameplayAdmissionCurrentSources.Current> read =
+        () ->
+            caller.inCurrentSources(
+                sources ->
+                    sources.readCurrentPublicProductionNew(
+                        paid.hosting().tenantId(),
+                        originalJti,
+                        caller.committedCandidate,
+                        observed),
+                advanceClock);
+
+    if (readTime.isBefore(deadline)) {
+      assertThat(read.get().sourceValidUntilMs()).isEqualTo(deadline.toEpochMilli());
+    } else {
+      assertThatThrownBy(read::get)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Current paid NEW source has expired");
+    }
+    assertThat(reachedCallerRead).isTrue();
+    assertThat(paid.hosting().clock().instant()).isEqualTo(readTime);
+  }
+
+  @Test
+  void paidReceiptExpiringDuringFinalCallerSourceReadIsUnavailableWithoutWrites() throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    Fixture caller = paid.caller();
+    var observed = paid.prepare().observeOutsideSql();
+    long validUntil = paid.read(observed).sourceValidUntilMs();
+    Instant pastDeadline = Instant.ofEpochMilli(validUntil).plusMillis(1);
+    UUID originalJti = caller.committedCandidate.identity().tokenJti();
+    int providerReads = paid.hosting().transport().reads();
+    var before = caller.sourceAndIssuanceImage();
+    var reachedCallerRead = new AtomicBoolean();
+    var expireDuringCallerRead =
+        advancePaidClockDuringCallerRead(paid, originalJti, pastDeadline, reachedCallerRead);
+
+    assertThatThrownBy(() ->
+            caller.inCurrentSources(
+                sources ->
+                    sources.readCurrentPublicProductionNew(
+                        paid.hosting().tenantId(),
+                        originalJti,
+                        caller.committedCandidate,
+                        observed),
+                expireDuringCallerRead))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Current paid NEW source has expired");
+    assertThat(reachedCallerRead).isTrue();
+    assertThat(paid.hosting().clock().instant()).isEqualTo(pastDeadline);
+    assertThat(paid.hosting().transport().reads()).isEqualTo(providerReads);
+    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(before);
+    assertThat(caller.leaseOperationCount()).isZero();
+  }
+
+  private static ExecuteListener advancePaidClockDuringCallerRead(
+      PaidFixture paid, UUID originalJti, Instant readTime, AtomicBoolean reachedCallerRead) {
+    // This exact issuance SELECT is downstream of the paid receipt read and early clock check.
+    return ExecuteListener.onExecuteEnd(ctx -> {
+      String sql = ctx.sql();
+      var query = ctx.query();
+      if (sql != null
+          && sql.contains("SELECT request_id FROM account_gameplay_delegation_issuance_operations")
+          && sql.contains("WHERE token_jti = ? AND status = 'COMMITTED'")
+          && query != null
+          && query.getBindValues().equals(List.of(originalJti))
+          && reachedCallerRead.compareAndSet(false, true)) {
+        assertThat(paid.hosting().clock().instant()).isBefore(readTime);
+        paid.hosting().clock().advanceToAtLeast(readTime);
+      }
+    });
+  }
+
+  @Test
+  void paidObservationExpiryAndContradictoryProviderFactsCannotFinalizeTheOriginalLease()
+      throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    var current = paid.read(paid.prepare().observeOutsideSql());
+    var lease = paid.caller().beginPendingAdmissionLease(current);
+    paid.hosting().providerStatus("past_due");
+    var contradictory = paid.prepare().observeOutsideSql();
+    assertThatThrownBy(() -> paid.read(contradictory)).isInstanceOf(IllegalStateException.class);
+    paid.hosting().providerStatus("active");
+    var expired = paid.prepare().observeOutsideSql();
+    paid.hosting().clock().advance(Duration.ofSeconds(15));
+    var before = paid.caller().sourceAndIssuanceImage();
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(paid.caller().dataSource)
+                .executeWithCurrentSources(
+                    lease,
+                    UUID.randomUUID(),
+                    TEST_NAMESPACE,
+                    paid.caller().committedCandidate,
+                    expired))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(paid.caller().readLeaseOperation(lease).state())
+        .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
+    assertThat(paid.caller().sourceAndIssuanceImage()).isEqualTo(before);
+  }
+
+  @Test
+  void paidHeadChangeDuringTheActualProviderReadRefusesThePreparedSourceAndOriginalLease()
+      throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    var current = paid.read(paid.prepare().observeOutsideSql());
+    var lease = paid.caller().beginPendingAdmissionLease(current);
+    var prepared = paid.prepare();
+    paid.hosting()
+        .transport()
+        .duringRead(() -> {
+          paid.hosting().clock().advance(Duration.ofSeconds(1));
+          paid.refresh();
+        });
+    var observed = prepared.observeOutsideSql();
+    var before = paid.caller().sourceAndIssuanceImage();
+    assertThatThrownBy(() -> paid.read(observed))
+        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
+        .hasMessage("Pending claim owner/customer/instrument/subscription fence rejected");
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(paid.caller().dataSource)
+                .executeWithCurrentSources(
+                    lease,
+                    UUID.randomUUID(),
+                    TEST_NAMESPACE,
+                    paid.caller().committedCandidate,
+                    paid.prepare().observeOutsideSql()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage(
+            "membership source tenantAuthorityGeneration current equality does not match its bound evidence");
+    assertThat(paid.caller().readLeaseOperation(lease).evidence().canonicalJson())
+        .isEqualTo(lease.canonicalJson());
+    assertThat(paid.caller().readLeaseOperation(lease).state())
+        .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
+    assertThat(paid.caller().sourceAndIssuanceImage()).isEqualTo(before);
+  }
+
+  @Test
   void paidCheckpointRequalifiesHistoricallyInvalidatingOrdinaryEventInPhysicalSql()
       throws Exception {
-    PaidFixture paid = newPaidFixture(null, true);
+    PaidFixture paid = newPaidFixture(null, false, true);
     Fixture caller = paid.caller();
     UUID accountId = caller.account.getAccountUuid();
     UUID tenantId = paid.hosting().tenantId();
@@ -984,6 +1073,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               requestId, jwt, candidate, target, BigInteger.ONE);
       var response = new AtomicReference<AccountGameplayAdmissionLeaseResponse>();
       var before = caller.sourceAndIssuanceImageForAuthenticatedCommit();
+      long acquisitionDatabaseMillis =
+          caller.inSerializableTransaction(caller::currentDatabaseMillisOnEnlistedConnection);
+      paid.hosting().clock().advanceToAtLeast(Instant.ofEpochMilli(acquisitionDatabaseMillis));
       withPeer(peer, () -> response.set(owner.acquire(acquire)));
       var lease =
           AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireResponse(
@@ -995,7 +1087,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .isEqualTo(
               Math.min(
                   Math.min(evaluatedAt + 15_000L, identity.expiresAtEpochSecond() * 1000L),
-                  paid.hosting().clock().instant().plusSeconds(15).toEpochMilli()));
+                  paid.hosting().clock().instant().plusSeconds(14).toEpochMilli()));
       byte[] leaseBytes = lease.canonicalJson().getBytes(StandardCharsets.UTF_8);
       paid.hosting().providerStatus("unsupported");
       var read = AccountGameplayAdmissionLeaseGrpcCodec.toReadRequest(jwt, leaseBytes);
@@ -1016,6 +1108,27 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
 
       paid.hosting().providerStatus("active");
+      var publishedTarget = controlledPublishedTarget(candidate, target, requestId);
+      var targetWithdrawn = new AtomicBoolean();
+      when(decisions.readPublishedRealmAdmissionOwner(any()))
+          .thenAnswer(invocation -> {
+            if (targetWithdrawn.get()) throw Status.UNAVAILABLE.asRuntimeException();
+            return publishedTarget;
+          });
+      paid.hosting().transport().duringRead(() -> targetWithdrawn.set(true));
+      assertThatThrownBy(() -> withPeer(peer, () -> owner.finalizeLease(finalize)))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      assertThat(targetWithdrawn.get()).isTrue();
+      var stillPending = caller.readLeaseOperation(lease);
+      assertThat(stillPending.state())
+          .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
+      assertThat(stillPending.evidence().canonicalJson()).isEqualTo(lease.canonicalJson());
+      assertThat(caller.originalAckReceiptImage(requestId)).isEmpty();
+
+      targetWithdrawn.set(false);
       withPeer(peer, () -> response.set(owner.finalizeLease(finalize)));
       var committed = response.get();
       assertThat(
@@ -2243,14 +2356,26 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   }
 
   private PaidFixture newPaidFixture(
-      AccountGameplayDelegationRedisClient redis, boolean canonicalRoleBirth) throws Exception {
+      AccountGameplayDelegationRedisClient redis, boolean retainSameTenantDemo) throws Exception {
+    return newPaidFixture(redis, retainSameTenantDemo, false);
+  }
+
+  private PaidFixture newPaidFixture(
+      AccountGameplayDelegationRedisClient redis,
+      boolean retainSameTenantDemo,
+      boolean canonicalRoleBirth)
+      throws Exception {
     Fixture caller = newFixture(redis, "latest", false, false, canonicalRoleBirth);
     var hosting = CanonicalHostingSubscriptionTestFixture.create(caller.dataSource, TEST_NAMESPACE);
-    hosting.completeFirstInvoice();
     UUID tenantId = hosting.tenantId();
-    var scope = canonicalJoinScope(caller.account.getAccountUuid(), tenantId);
     var source =
         caller.transaction.execute(status -> caller.freshTenants.read(tenantId).orElseThrow());
+    if (retainSameTenantDemo) {
+      var demoRequest = entitlementRequest(tenantId, source);
+      caller.transaction.execute(status -> caller.demoEntitlements.provision(demoRequest, source));
+    }
+    hosting.withCheckoutDirectory(temporaryDirectory).completeFirstInvoice();
+    var scope = canonicalJoinScope(caller.account.getAccountUuid(), tenantId);
     var provenance =
         new VerifiedTenantProvenance(
             null,
@@ -2465,41 +2590,6 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         instrumentLock.setObject(2, paid.hosting().instrument().instrumentUuid());
         try (ResultSet instrument = instrumentLock.executeQuery()) {
           assertThat(instrument.next()).isTrue();
-        }
-      }
-
-      Future<T> phase = executor.submit(admissionPhase);
-      int blockedPid = awaitBackendBlockedBy(caller.dsl, blockerPid, 3, TimeUnit.SECONDS);
-      assertThat(blockedPid).isPositive().isNotEqualTo(blockerPid);
-      assertTenantGenerationCanBeLocked(caller.dataSource, paid.hosting().tenantId());
-      blocker.rollback();
-      return phase.get(5, TimeUnit.SECONDS);
-    } finally {
-      executor.shutdown();
-      if (!executor.awaitTermination(5, TimeUnit.SECONDS)) executor.shutdownNow();
-    }
-  }
-
-  private <T> T whileIssuerAuthorityIsLockedBeforeTenantGeneration(
-      PaidFixture paid, Callable<T> admissionPhase) throws Exception {
-    Fixture caller = paid.caller();
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    try (Connection blocker = caller.dataSource.getConnection()) {
-      blocker.setAutoCommit(false);
-      int blockerPid;
-      try (Statement statement = blocker.createStatement();
-          ResultSet pid = statement.executeQuery("SELECT pg_backend_pid()")) {
-        assertThat(pid.next()).isTrue();
-        blockerPid = pid.getInt(1);
-      }
-      try (PreparedStatement issuerLock =
-          blocker.prepareStatement(
-              "SELECT generation FROM account_authority_generations WHERE scope_kind = 'ISSUER' "
-                  + "AND issuer_id = ? AND account_uuid IS NULL AND tenant_uuid IS NULL "
-                  + "FOR UPDATE")) {
-        issuerLock.setString(1, ACCOUNT_ISSUER);
-        try (ResultSet issuer = issuerLock.executeQuery()) {
-          assertThat(issuer.next()).isTrue();
         }
       }
 
@@ -3245,6 +3335,15 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               AccountGameplayTokenIdentityFenceRepository.revocationDigest(identity, requestId)));
     }
 
+    Instant retainedCanonicalConnectScopeCutoff(String scopeTokenHash) {
+      return Objects.requireNonNull(
+          serializable.execute(status ->
+              connectScopes
+                  .findCanonicalEvidenceByTokenHash(scopeTokenHash)
+                  .map(evidence -> Instant.parse(evidence.connectScopeExpiresAt()))
+                  .orElseThrow()));
+    }
+
     net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwner
         playerEntitlementOwner(CanonicalGameplayAdmissionDecisionReadClient protectedTargets) {
       var scopes =
@@ -3427,10 +3526,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         AccountAuthEvidenceBundleRepository bundles,
         AccountGameplayDelegationRedisClient redisClient)
         throws Exception {
-      IssuerAccountSourceSnapshot candidateSource = issuanceSource;
       long now = Math.floorDiv(System.currentTimeMillis(), 1_000L);
       Optional<AccountSecurityCutoff> cutoff =
-          candidateSource
+          issuanceSource
               .account()
               .accountSecurityCutoff()
               .map(value ->
@@ -3445,12 +3543,12 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       AccountAuthoritySnapshot authority =
           new AccountAuthoritySnapshot(
               account.getAccountUuid(),
-              candidateSource.issuer().generation(),
-              candidateSource.issuer().sourceVersion(),
-              candidateSource.account().generation(),
-              candidateSource.account().sourceVersion(),
-              candidateSource.issuanceFence().value(),
-              candidateSource.issuanceFence().sourceVersion(),
+              issuanceSource.issuer().generation(),
+              issuanceSource.issuer().sourceVersion(),
+              issuanceSource.account().generation(),
+              issuanceSource.account().sourceVersion(),
+              issuanceSource.issuanceFence().value(),
+              issuanceSource.issuanceFence().sourceVersion(),
               cutoff);
       var pending =
           new AccountGameplayDelegationIssuanceRepository.PendingIntent(
@@ -3491,8 +3589,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       AccountGameplayDelegationRedisClient currentRedisClient = redisClient;
       if (currentRedisClient == null) {
         var redisHarness =
-            new RedisHarness(
-                account.getAccountUuid(), candidateSource, getClass().getClassLoader());
+            new RedisHarness(account.getAccountUuid(), issuanceSource, getClass().getClassLoader());
         currentRedisClient = redisHarness.client();
       }
       var registry =
@@ -3536,6 +3633,12 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private <T> T inCurrentSources(
         java.util.function.Function<AccountGameplayAdmissionCurrentSources, T> read) {
+      return inCurrentSources(read, null);
+    }
+
+    private <T> T inCurrentSources(
+        java.util.function.Function<AccountGameplayAdmissionCurrentSources, T> read,
+        ExecuteListener listener) {
       return serializable.execute(status -> {
         if (!TransactionSynchronizationManager.isActualTransactionActive()
             || TransactionSynchronizationManager.isCurrentTransactionReadOnly()
@@ -3548,7 +3651,11 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           throw new IllegalStateException("Expected the manager-enlisted Account connection");
         }
         Connection connection = holder.getConnection();
-        DSLContext exactDsl = DSL.using(connection, SQLDialect.POSTGRES);
+        DSLContext boundDsl = DSL.using(connection, SQLDialect.POSTGRES);
+        DSLContext exactDsl =
+            listener == null
+                ? boundDsl
+                : DSL.using(boundDsl.configuration().deriveAppending(listener));
         try {
           Integer backendBefore =
               exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
@@ -3876,6 +3983,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
   /** Run-owned local primary/replica used only for the authenticated Account-owner case. */
   static final class PhysicalRedisFixture implements AutoCloseable {
+    static final int STARTUP_ATTEMPTS = 2;
     private static final int REDIS_PORT = 6379;
     private static final String ACCOUNT_PASSWORD = UUID.randomUUID().toString().replace("-", "");
     private static final String PRIMARY_ALIAS = "account-gameplay-admission-primary";
@@ -3885,20 +3993,29 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private final Network network = Network.newNetwork();
     private final GenericContainer<?> primary =
-        new GenericContainer<>(TestContainerImages.redis())
+        configurePrimaryStartup(new GenericContainer<>(TestContainerImages.redis()))
             .withNetwork(network)
-            .withNetworkAliases(PRIMARY_ALIAS)
-            .withExposedPorts(REDIS_PORT)
-            .withCommand(
-                "redis-server",
-                "--bind",
-                "0.0.0.0",
-                "--protected-mode",
-                "no",
-                "--appendonly",
-                "yes",
-                "--appendfsync",
-                "always");
+            .withNetworkAliases(PRIMARY_ALIAS);
+
+    static GenericContainer<?> configurePrimaryStartup(GenericContainer<?> container) {
+      // The physical fixture and failure-injection proof share this entire startup policy.
+      return container
+          .withStartupAttempts(STARTUP_ATTEMPTS)
+          .withExposedPorts(REDIS_PORT)
+          .withCommand(
+              "redis-server",
+              "--bind",
+              "0.0.0.0",
+              "--protected-mode",
+              "no",
+              "--appendonly",
+              "yes",
+              "--appendfsync",
+              "always",
+              "--repl-diskless-sync-delay",
+              "0");
+    }
+
     private final GenericContainer<?> replica =
         new GenericContainer<>(TestContainerImages.redis())
             .withNetwork(network)

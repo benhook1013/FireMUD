@@ -170,17 +170,21 @@ public final class AccountGameplayAdmissionCurrentSources {
     } else {
       lockExactAccountFirst(accountId);
     }
-    var currentCandidate = readCommittedCandidate(originalTokenJti, candidate);
+    CallerSources caller = null;
+    SourceSelection selected;
+    if (!hasPaidCandidate || !requalifyPaidMembership) {
+      caller = readCallerSources(tenantId, originalTokenJti, candidate, accountId);
+      selected = caller.selection();
+    } else {
+      readCommittedCandidate(originalTokenJti, candidate);
+      selected = tenantAuthorityEvents.readCurrentSourceSelection(tenantId);
+    }
+    if (hasPaidCandidate != (selected.kind() == SourceKind.PAID_HOSTING)) throw unavailable();
+    if (caller != null && !hasPaidCandidate) {
+      requireCurrentDemo(caller.snapshot(), tenantId, selected.checkpoint());
+    }
     var paidPreparation =
         hasPaidCandidate ? paidSource.prepare(dsl, workloadNamespace, tenantId) : null;
-    SourceSelection selected = tenantAuthorityEvents.readCurrentSourceSelection(tenantId);
-    if (hasPaidCandidate != (selected.kind() == SourceKind.PAID_HOSTING)) throw unavailable();
-    if (!hasPaidCandidate || !requalifyPaidMembership) {
-      Snapshot snapshot = membershipSnapshots.readCurrent(accountId, tenantId);
-      requireCurrentActiveMembership(snapshot, accountId, tenantId);
-      requireCandidateAuthorityMatchesSnapshot(currentCandidate, snapshot, accountId);
-      if (!hasPaidCandidate) requireCurrentDemo(snapshot, tenantId, selected.checkpoint());
-    }
     return new Prepared(selected, paidSource, paidPreparation);
   }
 
@@ -229,18 +233,32 @@ public final class AccountGameplayAdmissionCurrentSources {
     } else {
       lockExactAccountFirst(accountId);
     }
-    // Match composite snapshot order: lock the issuer and caller before tenant source generations.
-    CommittedCandidateVerificationData candidate =
-        readCommittedCandidate(expectedOriginalTokenJti, expectedCommittedCandidate);
-    AccountHostingSubscriptionCurrentReceipt paidReceipt =
-        hasPaidObservation
-            ? observed.paidSource.readCurrent(dsl, workloadNamespace, observed.paidObservation)
-            : null;
-    SourceSelection selected = tenantAuthorityEvents.readCurrentSourceSelection(targetTenantId);
+    AccountHostingSubscriptionCurrentReceipt paidReceipt = null;
+    if (hasPaidObservation) {
+      paidReceipt =
+          observed.paidSource.readCurrent(dsl, workloadNamespace, observed.paidObservation);
+    }
+    CallerSources caller = null;
+    CommittedCandidateVerificationData candidate;
+    SourceSelection selected;
+    Snapshot snapshot = null;
+    if (requalifyPaidMembership) {
+      // A paid acquisition may repair the exact retained membership checkpoint from its current
+      // verified paid receipt. The candidate and source are still independently read and checked
+      // after that repair, inside this same Account transaction.
+      candidate = readCommittedCandidate(expectedOriginalTokenJti, expectedCommittedCandidate);
+      selected = tenantAuthorityEvents.readCurrentSourceSelection(targetTenantId);
+    } else {
+      caller =
+          readCallerSources(
+              targetTenantId, expectedOriginalTokenJti, expectedCommittedCandidate, accountId);
+      candidate = caller.candidate();
+      selected = caller.selection();
+      snapshot = caller.snapshot();
+    }
     if (observed != null
         && (selected.kind() != observed.selected.kind()
             || !observed.selected.matches(selected.checkpoint()))) throw unavailable();
-    Snapshot snapshot;
     Long sourceValidUntilMs = null;
     DemoTenantEntitlementEventV1Codec.Event typedTenantEvent = null;
     if (selected.kind() == SourceKind.PAID_HOSTING) {
@@ -260,13 +278,13 @@ public final class AccountGameplayAdmissionCurrentSources {
       snapshot =
           requalifyPaidMembership
               ? membershipSnapshots.requalifyPaidAcquisition(accountId, targetTenantId, receipt)
-              : membershipSnapshots.readCurrent(accountId, targetTenantId);
+              : Objects.requireNonNull(snapshot);
       requireSupportedPublicTenantTuple(
           snapshot, targetTenantId, event, receipt.tenantBillingSequence());
-      sourceValidUntilMs = receipt.validUntil().toEpochMilli();
+      sourceValidUntilMs = observed.paidSource.requireReceiptStillCurrent(receipt).toEpochMilli();
     } else {
       if (paidReceipt != null) throw unavailable();
-      snapshot = membershipSnapshots.readCurrent(accountId, targetTenantId);
+      if (snapshot == null) snapshot = membershipSnapshots.readCurrent(accountId, targetTenantId);
       typedTenantEvent = requireCurrentDemo(snapshot, targetTenantId, selected.checkpoint());
     }
     requireCurrentActiveMembership(snapshot, accountId, targetTenantId);
@@ -296,6 +314,21 @@ public final class AccountGameplayAdmissionCurrentSources {
       throw unavailable();
     }
     return currentCommittedCandidate;
+  }
+
+  private CallerSources readCallerSources(
+      UUID targetTenantId,
+      UUID expectedOriginalTokenJti,
+      CommittedCandidateVerificationData expectedCommittedCandidate,
+      UUID accountId) {
+    Snapshot snapshot = membershipSnapshots.readCurrent(accountId, targetTenantId);
+    var selected = tenantAuthorityEvents.readCurrentSourceSelection(targetTenantId);
+    requireCurrentActiveMembership(snapshot, accountId, targetTenantId);
+    CommittedCandidateVerificationData currentCommittedCandidate =
+        readCommittedCandidate(expectedOriginalTokenJti, expectedCommittedCandidate);
+    requireCandidateAuthorityMatchesSnapshot(currentCommittedCandidate, snapshot, accountId);
+
+    return new CallerSources(snapshot, selected, currentCommittedCandidate);
   }
 
   private UUID verifiedCallerAccountId(
@@ -683,6 +716,9 @@ public final class AccountGameplayAdmissionCurrentSources {
       }
     }
   }
+
+  private record CallerSources(
+      Snapshot snapshot, SourceSelection selection, CommittedCandidateVerificationData candidate) {}
 
   static final class Prepared {
     private final SourceSelection selected;

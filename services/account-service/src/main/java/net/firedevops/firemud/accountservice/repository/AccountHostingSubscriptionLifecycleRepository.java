@@ -498,16 +498,14 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     }
     TransitionResult applied = apply(prepared, observed, true);
     if (applied.outcome() == Outcome.COMMITTED) {
-      requireTerminalUnpaidFreshnessAtCommit(terminalUnpaidCutoff(unpaid));
+      Instant readStartedAt =
+          unpaid == null
+              ? observed.readStartedAt()
+              : earlier(observed.readStartedAt(), unpaid.readStartedAt());
+      requireTerminalUnpaidFreshnessAtCommit(
+          readStartedAt.truncatedTo(ChronoUnit.MICROS).plus(policy.maximumObservationAge()));
     }
     return applied;
-  }
-
-  private Instant terminalUnpaidCutoff(TerminalUnpaidObservation unpaid) {
-    return unpaid
-        .readStartedAt()
-        .truncatedTo(ChronoUnit.MICROS)
-        .plus(policy.maximumObservationAge());
   }
 
   private void requireTerminalUnpaidFreshnessAtCommit(Instant cutoff) {
@@ -1503,7 +1501,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       throw new FenceRejectedException(
           "ENTITLEMENT_UNAVAILABLE: provider facts differ from the committed receipt");
     }
-    Instant evaluatedAt = now();
+    Instant preciseEvaluatedAt = clock.instant();
+    Instant evaluatedAt = preciseEvaluatedAt.truncatedTo(ChronoUnit.MICROS);
     var lifecyclePolicy = retainedPolicy(operation);
     boolean retainedIncompleteExpiredCancellation =
         retainedIncompleteExpiredCancellation(
@@ -1511,9 +1510,9 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     var decision =
         retainedIncompleteExpiredCancellation
             ? lifecyclePolicy.evaluateIncompleteExpiredFirstInvoiceCancellation(
-                observed, evaluatedAt)
+                observed, preciseEvaluatedAt)
             : lifecyclePolicy.evaluate(
-                observed, evaluatedAt, nullableInstant(receipt, "past_due_since"));
+                observed, preciseEvaluatedAt, nullableInstant(receipt, "past_due_since"));
     if (!decision.resolved() || !decision.status().storageValue().equals(current.status())) {
       throw new FenceRejectedException(
           "ENTITLEMENT_UNAVAILABLE: lifecycle/period requires reconciliation");
