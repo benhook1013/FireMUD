@@ -28,17 +28,14 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
 import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionBirthSource.Category;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
-import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.ProducerEvidence;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
-import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionProvisioningService;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
@@ -147,11 +144,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provider_dispatch_claim"))).isZero();
     var first = claim(f, 1);
     assertThat(first.attemptNumber()).isOne();
-    f.transport().duringCreate = f.transport()::confirmFirstInvoice;
     var result =
-        (AccountHostingSubscriptionProvisioningService.Committed)
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
             service(f).provision(first, UUID.randomUUID(), UUID.randomUUID());
-    assertThat(result.current().current().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(result.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
     assertThat(f.transport().creates).isOne();
     assertThat(
             Objects.requireNonNull(
@@ -338,13 +336,11 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var first = claim(f, 1);
     awaitProvisioningTime(f, "retry_at");
     var second = claim(f, first.subscriptionRowVersion());
-    f.transport().duringCreate = f.transport()::confirmFirstInvoice;
     var result =
-        (AccountHostingSubscriptionProvisioningService.Committed)
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
             service(f).provision(second, UUID.randomUUID(), UUID.randomUUID());
-    assertThat(result.current().current().providerSubscriptionId()).isEqualTo("sub_exact");
-    assertThat(result.current().current().subscriptionId())
-        .isEqualTo(f.creation().subscriptionId());
+    assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(result.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
     assertThat(f.transport().creates).isEqualTo(1);
     var dispatch =
         Objects.requireNonNull(
@@ -377,69 +373,41 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   @Test
-  void paymentRequiredSdkCreateCannotCommitUntilProviderConfirmsFirstInvoice() {
+  void realInitialSdkCreateOnlyLinksAwaitingInvoiceAndCannotCommitHostingAuthority() {
     Fixture f = fixture("1032");
-    var first = claim(f, 1);
-    UUID lifecycleRequest = UUID.randomUUID();
-    var pending =
-        (AccountHostingSubscriptionProvisioningService.Reconciling)
-            service(f).provision(first, UUID.randomUUID(), lifecycleRequest);
-    assertThat(pending.transition().outcome()).isEqualTo(Outcome.RECONCILING);
-    assertThat(pending.transition().reason()).isEqualTo("UNMAPPED_PROVIDER_STATUS");
+    var result =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            service(f).provision(claim(f, 1), UUID.randomUUID(), UUID.randomUUID());
+    assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(result.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
+    assertThat(f.transport().creates).isEqualTo(1);
+    assertThat(f.transport().subscriptionReads).isGreaterThanOrEqualTo(2);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
     assertThat(
+            Objects.requireNonNull(f.dsl().fetchOne("SELECT status FROM subscription"))
+                .get("status", String.class))
+        .isEqualTo("provisioning");
+    assertThat(
             Objects.requireNonNull(
-                    f.dsl()
-                        .fetchOne(
-                            "SELECT status, provider_subscription_id FROM subscription WHERE subscription_id = ?",
-                            f.creation().subscriptionId()))
-                .intoMap())
-        .containsEntry("status", "provisioning")
-        .containsEntry("provider_subscription_id", null);
-    assertThat(f.transport().creates).isOne();
-
-    f.transport().confirmFirstInvoice();
-    f.clock().now = f.clock().instant().plusSeconds(1);
-    var lifecycle = lifecycle(f, new com.stripe.StripeClient(f.transport()));
-    var transition =
-        lifecycle.reconcile(
-            lifecycleRequest,
-            f.creation().requestId(),
-            first.subscriptionRowVersion(),
-            "sub_exact",
-            first.attemptId());
-    assertThat(transition.outcome()).isEqualTo(Outcome.COMMITTED);
-    var current = lifecycle.readCurrent(f.creation().tenantId()).current();
-    assertThat(current.providerSubscriptionId()).isEqualTo("sub_exact");
-    assertThat(current.subscriptionId()).isEqualTo(f.creation().subscriptionId());
-    assertThat(current.status()).isEqualTo("active");
-    assertThat(f.transport().creates).isEqualTo(1);
-    assertThat(f.transport().subscriptionReads).isGreaterThanOrEqualTo(3);
+                    f.dsl().fetchOne("SELECT phase FROM subscription_provisioning_work"))
+                .get("phase", String.class))
+        .isEqualTo("AWAITING_PAYMENT");
   }
 
   @Test
-  void committedTransitionSurvivesUnavailableIndependentReadback() {
+  void unavailableInvoiceAfterProviderCreationLeavesWorkWithoutHostingAuthority() {
     Fixture f = fixture("1032");
-    f.transport().duringCreate = f.transport()::confirmFirstInvoice;
-    // The first two reads locate the subscription and supply the lifecycle observation.
-    f.transport().failSubscriptionRead = 3;
-    UUID lifecycleRequest = UUID.randomUUID();
+    f.transport().failInvoiceRead = true;
 
     var result =
-        (AccountHostingSubscriptionProvisioningService.ReadbackUnavailable)
-            service(f).provision(claim(f, 1), UUID.randomUUID(), lifecycleRequest);
+        (AccountHostingSubscriptionProvisioningService.Pending)
+            service(f).provision(claim(f, 1), UUID.randomUUID(), UUID.randomUUID());
 
-    assertThat(result.transition().requestId()).isEqualTo(lifecycleRequest);
-    assertThat(result.transition().outcome()).isEqualTo(Outcome.COMMITTED);
-    assertThat(f.transport().subscriptionReads).isEqualTo(3);
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isOne();
-
-    var current =
-        lifecycle(f, new com.stripe.StripeClient(f.transport()))
-            .readCurrent(f.creation().tenantId());
-    assertThat(current.receiptRequestId()).isEqualTo(lifecycleRequest);
-    assertThat(current.current().rowVersion()).isEqualTo(result.transition().committedRowVersion());
-    assertThat(current.current().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
+    assertThat(((StripeHostingSubscriptionProvisioner.Pending) result.providerResult()).reason())
+        .isEqualTo("FIRST_INVOICE_UNRESOLVED");
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoices"))).isZero();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
     assertThat(f.transport().creates).isOne();
   }
 
@@ -467,17 +435,16 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
           assertThat(competing.claim()).isNull();
           assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox")))
               .isZero();
-          f.transport().confirmFirstInvoice();
         };
 
     var result =
-        (AccountHostingSubscriptionProvisioningService.Committed)
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
             service(f).provision(finalClaim, UUID.randomUUID(), UUID.randomUUID());
-    assertThat(result.current().current().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
     assertThat(f.transport().creates).isOne();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isEqualTo(3);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox"))).isZero();
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isOne();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
   }
 
   @Test
@@ -492,14 +459,13 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(((StripeHostingSubscriptionProvisioner.Pending) lost.providerResult()).reason())
         .isEqualTo("PROVIDER_OUTCOME_UNKNOWN");
     assertThat(f.transport().creates).isEqualTo(1);
-    f.transport().confirmFirstInvoice();
     f.transport().emptySearchesRemaining = 1;
     awaitProvisioningTime(f, "retry_at");
     var second = claim(f, first.subscriptionRowVersion());
     var result =
-        (AccountHostingSubscriptionProvisioningService.Committed)
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
             service(f).provision(second, UUID.randomUUID(), UUID.randomUUID());
-    assertThat(result.current().current().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
     assertThat(f.transport().creates).isEqualTo(1);
     assertThat(f.transport().searches).isEqualTo(2);
     assertThat(f.transport().lists).isEqualTo(1);
@@ -845,21 +811,26 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   private static AccountHostingSubscriptionProvisioningService service(Fixture f) {
+    migrate(f.source(), f.schema(), "1041");
+    f.dsl()
+        .execute(
+            "INSERT INTO account_hosting_billing_policy_values (provider_price_id, policy_version, quantity, amount, currency) "
+                + "VALUES (?, 1, ?, 2400, 'usd') ON CONFLICT DO NOTHING",
+            f.creation().planQuote().providerPriceId(),
+            f.creation().planQuote().providerQuantity());
+    f.dsl()
+        .execute(
+            "INSERT INTO account_hosting_billing_policy_current VALUES (?, 1) ON CONFLICT DO NOTHING",
+            f.creation().planQuote().providerPriceId());
     var stripe = new com.stripe.StripeClient(f.transport());
     return new AccountHostingSubscriptionProvisioningService(
         f.owner(),
         new StripeHostingSubscriptionProvisioner(
             stripe, f.clock(), false, Duration.ofMillis(250), Duration.ofSeconds(1)),
-        lifecycle(f, stripe),
-        new DataSourceTransactionManager(f.source()));
-  }
-
-  private static AccountHostingSubscriptionLifecycleService lifecycle(
-      Fixture f, com.stripe.StripeClient stripe) {
-    return new AccountHostingSubscriptionLifecycleService(
-        f.owner(),
-        new StripeHostingSubscriptionObserver(
+        new net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient(
             stripe, f.clock(), Duration.ofMillis(250), Duration.ofSeconds(1)),
+        new net.firedevops.firemud.accountservice.repository
+            .AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock()),
         new DataSourceTransactionManager(f.source()));
   }
 
@@ -1012,7 +983,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             false);
     var transport = new Transport(creation, instrument.providerPaymentMethodId(), clock);
     return new Fixture(
-        source, schema, dsl, transaction, creation, lifecycleOwner, clock, transport);
+        source, schema, dsl, intents, transaction, creation, lifecycleOwner, clock, transport);
   }
 
   private static UUID enroll(DSLContext dsl, TransactionTemplate tx, long suffix) {
@@ -1123,6 +1094,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
       DriverManagerDataSource source,
       String schema,
       DSLContext dsl,
+      AccountSubscriptionIntentRepository intents,
       TransactionTemplate tx,
       AccountSubscriptionCreationRecord creation,
       AccountHostingSubscriptionLifecycleRepository owner,
@@ -1157,7 +1129,6 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     private final String paymentMethod;
     private final Clock clock;
     private boolean exists;
-    private boolean firstInvoiceConfirmed;
     private boolean loseCreateResponse;
     private Runnable duringCreate;
     private int emptySearchesRemaining;
@@ -1166,7 +1137,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     private int lists;
     private int creates;
     private int subscriptionReads;
-    private int failSubscriptionRead;
+    private boolean failInvoiceRead;
 
     private Transport(
         AccountSubscriptionCreationRecord creation, String paymentMethod, Clock clock) {
@@ -1258,12 +1229,29 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         if (loseCreateResponse) {
           throw org.mockito.Mockito.mock(StripeException.class);
         }
-        response = subscription("incomplete");
-      } else if (path.equals("/v1/subscriptions/sub_exact")) {
-        subscriptionReads++;
-        if (subscriptionReads == failSubscriptionRead) {
+        response = subscription();
+      } else if (path.equals("/v1/invoices/in_exact")) {
+        if (failInvoiceRead) {
           throw mock(StripeException.class);
         }
+        response =
+            "{\"object\":\"invoice\",\"id\":\"in_exact\",\"customer\":\""
+                + creation.providerCustomerId()
+                + "\",\"livemode\":false,\"billing_reason\":\"subscription_create\",\"parent\":{\"subscription_details\":{\"subscription\":\"sub_exact\"}},"
+                + "\"total\":2400,\"starting_balance\":0,\"amount_due\":2400,\"amount_paid\":0,\"amount_remaining\":2400,\"currency\":\"usd\",\"status\":\"open\","
+                + "\"lines\":{\"has_more\":false,\"data\":[{\"object\":\"line_item\",\"amount\":2400,\"currency\":\"usd\",\"quantity\":"
+                + creation.planQuote().providerQuantity()
+                + ",\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\""
+                + creation.planQuote().providerPriceId()
+                + "\"}}}]},\"payments\":{\"has_more\":false,\"data\":[{\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":{"
+                + "\"object\":\"payment_intent\",\"id\":\"pi_exact\",\"customer\":\""
+                + creation.providerCustomerId()
+                + "\",\"payment_method\":\""
+                + paymentMethod
+                + "\",\"livemode\":false,\"amount\":2400,\"currency\":\"usd\","
+                + "\"confirmation_method\":\"automatic\",\"status\":\"requires_confirmation\"}}}]}}";
+      } else if (path.equals("/v1/subscriptions/sub_exact")) {
+        subscriptionReads++;
         response = subscription();
       } else {
         throw new AssertionError("Unexpected provider path " + path);
@@ -1271,23 +1259,14 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
       return (T) com.stripe.net.ApiResource.GSON.fromJson(response, type);
     }
 
-    private void confirmFirstInvoice() {
-      assertThat(exists).isTrue();
-      firstInvoiceConfirmed = true;
-    }
-
     private String subscription() {
-      return subscription(firstInvoiceConfirmed ? "active" : "incomplete");
-    }
-
-    private String subscription(String status) {
       return "{\"object\":\"subscription\",\"id\":\"sub_exact\",\"customer\":\""
           + creation.providerCustomerId()
           + "\",\"default_payment_method\":\""
           + paymentMethod
-          + "\",\"livemode\":false,\"status\":\""
-          + status
-          + "\",\"cancel_at_period_end\":false,"
+          + "\",\"livemode\":false,\"status\":\"incomplete\",\"latest_invoice\":\"in_exact\",\"created\":"
+          + clock.instant().getEpochSecond()
+          + ",\"cancel_at_period_end\":false,"
           + "\"metadata\":{\"firemud_metadata_schema_version\":\"1\",\"firemud_operation_type\":\"subscription_provisioning\","
           + "\"firemud_operation_id\":\""
           + creation.subscriptionProvisioningRequestId()
