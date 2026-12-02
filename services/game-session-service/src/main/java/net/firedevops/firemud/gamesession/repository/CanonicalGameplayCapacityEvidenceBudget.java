@@ -201,6 +201,22 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     return new RetainedCharge(denial, possibleSend);
   }
 
+  static void requireClaimedDenialSource(
+      DSLContext tx,
+      Request request,
+      String candidateDigest,
+      CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selected,
+      String tag) {
+    var charge = exactCharge(tx, request, candidateDigest, selected, tag);
+    if (charge == null
+        || !"MAY_HAVE_SENT".equals(charge.get("account_send_state", String.class))
+        || tx.fetchOne(
+                "SELECT 1 FROM game_session_original_new_capacity_execution"
+                    + " WHERE admission_attempt_id=?",
+                request.admissionAttemptId())
+            != null) throw unavailable();
+  }
+
   static void settleDenied(
       DSLContext tx,
       Request request,

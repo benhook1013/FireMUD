@@ -68,15 +68,22 @@ final class CanonicalGameplayRegionOwnerTransferRepository
 
   <T> T within(
       long deadline, Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> work) {
+    return within(deadline, null, work);
+  }
+
+  <T> T within(
+      long deadline,
+      Deadline monotonicDeadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> work) {
     noSql();
     var current = admitted.get();
     if (current != null) {
-      if (deadline < current.absoluteDeadlineMillis()) throw unavailable();
+      // Installation must admit its own renewal cutoff before issuing SQL.
+      if (monotonicDeadline != null || deadline < current.absoluteDeadlineMillis())
+        throw unavailable();
       return work.apply(current);
     }
-    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-        clock,
-        deadline,
+    Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> scoped =
         budget -> {
           admitted.set(budget);
           try {
@@ -84,7 +91,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           } finally {
             admitted.remove();
           }
-        });
+        };
+    return monotonicDeadline == null
+        ? CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(clock, deadline, scoped)
+        : CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+            clock, deadline, monotonicDeadline, scoped, null);
   }
 
   @Override

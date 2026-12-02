@@ -815,6 +815,34 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest,
       Clock coordinatorClock) {
+    var result =
+        coordinator(account, jwks, capacityClient, coordinatorClock)
+            .completeOriginalNew(
+                admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
+    return new Receipt(
+        result.transitionId(),
+        result.admissionAtMillis(),
+        result.continuityExpiresAtMillis(),
+        result.canonicalSessionDurationMillis(),
+        result.finalSessionSha256());
+  }
+
+  public net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal
+      settlePredecessorDenial(
+          AccountGameplayAdmissionLeaseClient account,
+          AccountPublicJwksCache jwks,
+          net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+          net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+          Clock coordinatorClock) {
+    return coordinator(account, jwks, capacityClient, coordinatorClock)
+        .settlePredecessorDenial(decision, request, coordinatorClock.millis() + 5_000L);
+  }
+
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator coordinator(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      Clock coordinatorClock) {
     // Recreate the coordinator and its SQL/INITIAL/issuer/final owners on every invocation.
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -824,29 +852,19 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             new CanonicalGameplayIssuerAdmissionBarrierRepository(
                 binding.dsl(), tags, issuerSource),
             issuerSource);
-    var coordinator =
-        new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
-            new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
-            account,
-            initialOwner(),
-            issuer,
-            region,
-            new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
-            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                coordination, scripts, CLOCK, tags),
-            coordinatorClock,
-            capacityClient,
-            new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-                binding.dsl(), coordination, scripts, CLOCK, tags));
-    var result =
-        coordinator.completeOriginalNew(
-            admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
-    return new Receipt(
-        result.transitionId(),
-        result.admissionAtMillis(),
-        result.continuityExpiresAtMillis(),
-        result.canonicalSessionDurationMillis(),
-        result.finalSessionSha256());
+    return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
+        account,
+        initialOwner(),
+        issuer,
+        region,
+        new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+            coordination, scripts, CLOCK, tags),
+        coordinatorClock,
+        capacityClient,
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            binding.dsl(), coordination, scripts, CLOCK, tags));
   }
 
   public Candidate candidate() {
@@ -1150,6 +1168,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         });
     commands.srem(ascii(candidateInstallation.accountTenantIndexKey()), sessionId);
     commands.srem(ascii(candidateInstallation.tenantIndexKey()), sessionId);
+  }
+
+  public void expirePrivateRegionGrantForFault() {
+    administration.sync().pexpire(ascii(regionInstallation.grant.key()), 0);
   }
 
   public void removeInitialBarrierForFault() {
