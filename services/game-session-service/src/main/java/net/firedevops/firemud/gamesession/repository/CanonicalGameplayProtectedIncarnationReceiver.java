@@ -366,7 +366,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     if (receivedAt >= absoluteDeadlineMillis) {
       throw new ObservationUnavailableException("Protected observation deadline expired");
     }
-    if (receivedAt < issuedAt || receivedAt >= expiresAt || observationDeadline.isExpired()) {
+    if (receivedAt < issuedAt
+        || receivedAt >= expiresAt
+        || payload.observedAtEpochMillis() > receivedAt
+        || observationDeadline.isExpired()) {
       throw new ObservationRejectedException("Protected observation is expired or out of window");
     }
     CurrentContext after = reload.get();

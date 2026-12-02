@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
+import io.grpc.Deadline;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -27,6 +29,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.accountservice.entity.Account;
@@ -121,7 +126,7 @@ class AccountTenantCapacityOwnerTest {
   }
 
   @Test
-  void retainedReservationReadAcceptsExactFenceAboveOneReadOnly() throws Exception {
+  void retainedReservationReadAcceptsExactFenceAboveOneWithinRemainingBudget() throws Exception {
     Request request =
         requestWithCapacityRearmFence(CapacityAdmissionTestFixture.playerRequest(), 2);
     var f = new Fixture(false, request);
@@ -129,11 +134,19 @@ class AccountTenantCapacityOwnerTest {
     f.readOnlyTransaction = true;
     f.readOnlyConnection = true;
 
-    var result =
-        f.owner.readRetainedAdmissionReservation(request, request.evidence().callerWorkload());
+    var elapsed = new AtomicLong();
+    f.onTransactionStart = () -> elapsed.addAndGet(TimeUnit.SECONDS.toNanos(1));
+    try (var caller = controlledDeadline(elapsed)) {
+      var result =
+          caller.call(() ->
+              f.owner.readRetainedAdmissionReservation(
+                  request, request.evidence().callerWorkload()));
 
-    assertThat(result.capacityRearmFence()).isEqualTo(2);
-    assertThat(result.mutationDigest()).isEqualTo(request.mutationDigest());
+      assertThat(result.capacityRearmFence()).isEqualTo(2);
+      assertThat(result.mutationDigest()).isEqualTo(request.mutationDigest());
+    }
+    assertThat(f.timeouts).containsExactly(2);
+    assertThat(f.statementTimeouts).containsExactly("SET LOCAL statement_timeout = 900");
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
   }
@@ -826,29 +839,13 @@ class AccountTenantCapacityOwnerTest {
     f.existing = false;
     var aborted = serializationFailure();
     var elapsed = new AtomicLong();
-    var ticker =
-        new io.grpc.Deadline.Ticker() {
-          @Override
-          public long nanoTime() {
-            return elapsed.get();
-          }
-        };
     // Each aborted attempt spends one controlled second of the caller's 1.9 s budget.
     when(f.accounts.findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT))
         .thenAnswer(ignored -> {
-          elapsed.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
+          elapsed.addAndGet(TimeUnit.SECONDS.toNanos(1));
           throw aborted;
         });
-    // The cancellation callback never runs; only the controlled deadline ends the retries.
-    var scheduler = mock(java.util.concurrent.ScheduledExecutorService.class);
-    org.mockito.Mockito.doReturn(mock(java.util.concurrent.ScheduledFuture.class))
-        .when(scheduler)
-        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
-    try (var caller =
-        Context.current()
-            .withDeadline(
-                io.grpc.Deadline.after(1900, java.util.concurrent.TimeUnit.MILLISECONDS, ticker),
-                scheduler)) {
+    try (var caller = controlledDeadline(elapsed)) {
       caller.run(() ->
           assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
               .isSameAs(aborted));
@@ -858,6 +855,23 @@ class AccountTenantCapacityOwnerTest {
     assertThat(f.statementTimeouts)
         .containsExactly("SET LOCAL statement_timeout = 1900", "SET LOCAL statement_timeout = 900");
     assertThat(f.timeouts).containsExactly(2, 1);
+  }
+
+  private static Context.CancellableContext controlledDeadline(AtomicLong elapsed) {
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    // The ticker controls expiration independently of the real-time cancellation callback.
+    var scheduler = mock(ScheduledExecutorService.class);
+    doReturn(mock(ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
+    return Context.current()
+        .withDeadline(Deadline.after(1900, TimeUnit.MILLISECONDS, ticker), scheduler);
   }
 
   private static org.jooq.exception.DataAccessException serializationFailure() {
@@ -1358,6 +1372,7 @@ class AccountTenantCapacityOwnerTest {
     private long retainedReservationFence = 1;
     private boolean readOnlyTransaction;
     private boolean readOnlyConnection;
+    private Runnable onTransactionStart = () -> {};
     private Record originDecision;
     private Record pendingOriginDecision;
 
@@ -1512,6 +1527,7 @@ class AccountTenantCapacityOwnerTest {
       fixture.timeouts.add(definition.getTimeout());
       assertThat(definition.isReadOnly()).isEqualTo(fixture.readOnlyTransaction);
       fixture.transactionEvents.add("begin");
+      fixture.onTransactionStart.run();
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.setActualTransactionActive(true);
       TransactionSynchronizationManager.setCurrentTransactionReadOnly(fixture.readOnlyTransaction);

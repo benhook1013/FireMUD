@@ -146,7 +146,7 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             repository.installOwner(
                 source,
                 1L,
-                initial,
+                current,
                 FIRST_LEASE_CORRELATION,
                 "game-session-service",
                 "instance-a",

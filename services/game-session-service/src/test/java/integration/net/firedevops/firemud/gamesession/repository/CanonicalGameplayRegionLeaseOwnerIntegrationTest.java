@@ -195,7 +195,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           .hasMessage("Original NEW capacity execution budget is unavailable");
       assertThat(TimeUnit.NANOSECONDS.toMillis(outcome.elapsedNanos()))
           .as("elapsed caller time for the %s ms budget", suppliedMillis)
-          .isBetween(suppliedMillis - 50L, suppliedMillis + 600L);
+          .isBetween(suppliedMillis - 50L, suppliedMillis + 300L);
     } finally {
       blockedSource.release.countDown();
     }
