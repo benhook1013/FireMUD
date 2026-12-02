@@ -78,8 +78,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.classifySignedEvent(event))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
-    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
-        .thenReturn(false, true);
+    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false, true);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice))
         .thenAnswer(call -> {
@@ -138,8 +137,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.classifySignedEvent(event))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
-    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
-        .thenReturn(false, true);
+    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false, true);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice)).thenReturn(observed);
     when(payments.retainSignedOutcome(event, observed))

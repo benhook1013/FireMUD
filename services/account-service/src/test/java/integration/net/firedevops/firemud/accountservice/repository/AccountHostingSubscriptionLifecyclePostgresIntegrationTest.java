@@ -422,6 +422,77 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
+  void exactPaidInvoiceAfterConsentCompletesWithoutLocalCommandClaimOrProviderPost()
+      throws Exception {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    var dispatch =
+        checkout.prepareConfirmationDispatch(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    var consent =
+        one(
+                c,
+                "SELECT consented_at FROM subscription_first_invoice_confirmations WHERE request_id = ?",
+                dispatch.requestId())
+            .get(0, OffsetDateTime.class)
+            .toInstant();
+
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+    assertThat(checkout.confirmations()).isZero();
+    f.clock().advance(Duration.ofSeconds(2));
+    checkout.status("succeeded");
+    var signed = checkout.signedSuccess();
+    var verified = checkout.verifier().verify(signed.payload(), signed.signature());
+    assertThat(Instant.ofEpochSecond(verified.eventCreatedAtEpochSeconds())).isAfter(consent);
+
+    var owner =
+        new net.firedevops.firemud.accountservice.service.session
+            .AccountHostingFirstInvoicePaymentService(
+            mock(
+                net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService
+                    .class),
+            mock(
+                net.firedevops.firemud.accountservice.service.session
+                    .AccountRecentReauthenticationService.class),
+            checkout.payments(),
+            new StripeEventInboxRepository(c.dsl()),
+            checkout.provider(),
+            checkout.verifier(),
+            f.service(),
+            new DataSourceTransactionManager(c.source()));
+    var completion = owner.completeSigned(signed.payload(), signed.signature());
+
+    assertThat(completion.state()).isEqualTo("COMMITTED");
+    assertThat(completion.requestId()).isEqualTo(dispatch.requestId());
+    assertThat(checkout.confirmations()).isZero();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+    assertThat(count(c, "subscription_first_invoice_success_evidence")).isOne();
+    assertThat(count(c, "subscription_first_invoice_completions")).isOne();
+    assertThat(count(c, "subscription_lifecycle_receipts")).isOne();
+    assertThat(f.service().readCurrent(f.creation().tenantId()).receiptRequestId())
+        .isEqualTo(dispatch.lifecycleRequestId());
+    assertThat(
+            in(
+                c,
+                () ->
+                    checkout
+                        .payments()
+                        .completed(f.creation().subscriptionId(), dispatch.lifecycleRequestId())))
+        .isTrue();
+  }
+
+  @Test
   void firstInvoiceConsentHonorsTheConfiguredIssuingClockSkew() {
     Context c = context("latest");
     Fixture f = fixture(c);

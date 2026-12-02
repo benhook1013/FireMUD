@@ -87,8 +87,8 @@ public final class AccountHostingSubscriptionProvisioningService {
     try {
       retained =
           Objects.requireNonNull(
-              transaction.execute(status ->
-                  firstInvoices.retainAwaitingPayment(dispatch, providerId, observed)));
+              transaction.execute(
+                  status -> firstInvoices.retainAwaitingPayment(dispatch, providerId, observed)));
     } catch (FenceRejectedException refused) {
       // The exact claim may already have mapped the provider invoice. Check before deferring.
     }

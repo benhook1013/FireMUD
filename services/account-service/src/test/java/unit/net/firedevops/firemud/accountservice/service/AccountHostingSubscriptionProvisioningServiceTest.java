@@ -69,16 +69,35 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     var failure = new FenceRejectedException("concurrent capture advanced version");
     when(firstInvoices.retainAwaitingPayment(dispatch, "sub_original", observed))
         .thenThrow(failure);
+    when(observed.invoiceId()).thenReturn("in_original");
+    when(observed.paymentIntentId()).thenReturn("pi_original");
     var winner = mock(AccountHostingFirstInvoicePayment.class);
+    when(winner.providerSubscriptionId()).thenReturn("sub_original");
+    when(winner.invoiceId()).thenReturn("in_original");
+    when(winner.paymentIntentId()).thenReturn("pi_original");
     when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, retainedWinner ? winner : null);
+    if (!retainedWinner) {
+      when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
+    }
+
+    var result = service.provision(claim, UUID.randomUUID());
+
     if (retainedWinner) {
-      assertThat(service.provision(claim, UUID.randomUUID()))
+      assertThat(result)
           .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(winner));
+      verify(repository, never()).deferUnresolved(claim);
     } else {
-      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID())).isSameAs(failure);
+      assertThat(result)
+          .isEqualTo(
+              new AccountHostingSubscriptionProvisioningService.Pending(
+                  Disposition.WAITING,
+                  new StripeHostingSubscriptionProvisioner.Pending(
+                      "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+      verify(repository).deferUnresolved(claim);
     }
     verify(provider).provision(dispatch);
     verify(firstInvoiceProvider).capture(dispatch, "sub_original");
+    verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_original", observed);
     verify(firstInvoices, times(2)).findAwaitingPayment(claim);
   }
 
@@ -226,7 +245,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(provider.provision(dispatch)).thenReturn(located);
       when(firstInvoiceProvider.capture(dispatch, "sub_original"))
           .thenThrow(mock(StripeException.class));
-      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, winner);
+      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, null, winner);
     } else {
       when(repository.prepareProviderDispatch(any(), any()))
           .thenThrow(new FenceRejectedException("dispatch refused"));
@@ -236,7 +255,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     assertThat(service.provision(claim, UUID.randomUUID()))
         .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(winner));
     verify(repository).deferUnresolved(claim);
-    verify(firstInvoices, times(captureFailure ? 2 : 3)).findAwaitingPayment(claim);
+    verify(firstInvoices, times(3)).findAwaitingPayment(claim);
     verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
     if (captureFailure) {
       verify(provider).provision(any());

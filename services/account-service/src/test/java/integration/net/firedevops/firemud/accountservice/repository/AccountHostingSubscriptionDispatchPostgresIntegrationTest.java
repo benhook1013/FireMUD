@@ -624,6 +624,60 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   @Test
+  void awaitingPaymentRequiresExactFirstInvoiceInTheSameCommit() {
+    Fixture f = fixture(null);
+    var provisioning = migratedService(f);
+    var originalClaim = claim(f, 1);
+    var workBefore = f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps();
+    var subscriptionBefore = f.dsl().fetch("SELECT * FROM subscription").intoMaps();
+
+    assertThatThrownBy(() ->
+            f.tx()
+                .executeWithoutResult(status ->
+                    assertThat(
+                            f.dsl()
+                                .execute(
+                                    "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', "
+                                        + "row_version = row_version + 1 WHERE request_id = ?",
+                                    f.creation().requestId()))
+                        .isOne()))
+        .hasStackTraceContaining("Awaiting payment requires its exact retained first invoice")
+        .rootCause()
+        .isInstanceOfSatisfying(
+            java.sql.SQLException.class,
+            error -> assertThat(error.getSQLState()).isEqualTo("23514"));
+    assertThat(f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps())
+        .isEqualTo(workBefore);
+    assertThat(f.dsl().fetch("SELECT * FROM subscription").intoMaps())
+        .isEqualTo(subscriptionBefore);
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoices"))).isZero();
+    assertThat(f.transport().creates).isZero();
+
+    var awaiting =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            provisioning.provision(originalClaim, UUID.randomUUID());
+    var linked =
+        f.dsl()
+            .fetchSingle(
+                "SELECT w.phase, s.status, i.provider_subscription_id, i.invoice_id, i.payment_intent_id "
+                    + "FROM subscription_provisioning_work w "
+                    + "JOIN subscription s ON (s.creation_request_id, s.subscription_id) = (w.request_id, w.subscription_id) "
+                    + "JOIN subscription_first_invoices i ON "
+                    + "(i.creation_request_id, i.subscription_id, i.provider_subscription_id) "
+                    + "= (w.request_id, w.subscription_id, s.provider_subscription_id) WHERE w.request_id = ?",
+                f.creation().requestId());
+    assertThat(linked.get("phase", String.class)).isEqualTo("AWAITING_PAYMENT");
+    assertThat(linked.get("status", String.class)).isEqualTo("provisioning");
+    assertThat(linked.get("provider_subscription_id", String.class))
+        .isEqualTo(awaiting.invoice().providerSubscriptionId());
+    assertThat(linked.get("invoice_id", String.class)).isEqualTo(awaiting.invoice().invoiceId());
+    assertThat(linked.get("payment_intent_id", String.class))
+        .isEqualTo(awaiting.invoice().paymentIntentId());
+    assertThat(f.transport().creates).isOne();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
+  }
+
+  @Test
   void lostProvisionResponseReplaysRetainedInvoiceWithoutProviderIo() {
     Fixture f = fixture("1032");
     var provisioning = service(f);

@@ -443,8 +443,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         AccountHostingFirstInvoicePaymentRepository payments,
         StripeHostingFirstInvoicePaymentClient provider,
         ControlledFirstInvoiceTransport transport,
-        AccountHostingFirstInvoicePayment invoice,
-        Path custodyRoot) {
+        AccountHostingFirstInvoicePayment invoice) {
       this.dsl = dsl;
       this.transaction = transaction;
       this.clock = clock;
@@ -737,14 +736,13 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     private String payloadAt(Instant createdAt) {
-      return
-          "{\"id\":\"evt_"
-              + invoice.paymentIntentId().substring(3)
-              + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
-              + createdAt.getEpochSecond()
-              + ",\"livemode\":false,\"data\":{\"object\":"
-              + transport.intent("succeeded")
-              + "}}";
+      return "{\"id\":\"evt_"
+          + invoice.paymentIntentId().substring(3)
+          + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
+          + createdAt.getEpochSecond()
+          + ",\"livemode\":false,\"data\":{\"object\":"
+          + transport.intent("succeeded")
+          + "}}";
     }
 
     public SignedSuccess signWebhookPayload(String payload) {

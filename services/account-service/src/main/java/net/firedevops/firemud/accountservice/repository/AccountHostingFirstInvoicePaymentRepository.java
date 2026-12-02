@@ -719,13 +719,18 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (!dispatch.independentlyRead()
         || !dispatch.invoice().equals(current.invoice())
         || !dispatch.requestId().equals(current.confirmation().get("request_id", UUID.class))
-        || !dispatch.invoice().subscriptionId()
+        || !dispatch
+            .invoice()
+            .subscriptionId()
             .equals(current.confirmation().get("subscription_id", UUID.class))
         || dispatch.expectedRowVersion()
             != current.confirmation().get("expected_row_version", Long.class)
-        || !dispatch.authorizationRequestId()
+        || !dispatch
+            .authorizationRequestId()
             .equals(current.authorization().get("authorization_request_id", UUID.class))
-        || !dispatch.invoice().subscriptionId()
+        || !dispatch
+            .invoice()
+            .subscriptionId()
             .equals(current.authorization().get("subscription_id", UUID.class))
         || dispatch.authorizationVersion()
             != current.authorization().get("authorization_version", Long.class)
