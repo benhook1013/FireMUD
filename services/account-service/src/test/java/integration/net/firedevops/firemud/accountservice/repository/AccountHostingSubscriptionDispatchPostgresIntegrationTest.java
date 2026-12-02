@@ -400,10 +400,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   void unavailableInvoiceAfterProviderCreationLeavesWorkWithoutHostingAuthority() {
     Fixture f = fixture("1032");
     f.transport().failInvoiceRead = true;
+    var provisioning = service(f);
+    var firstClaim = claim(f, 1);
 
     var result =
         (AccountHostingSubscriptionProvisioningService.Pending)
-            service(f).provision(claim(f, 1), UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(firstClaim, UUID.randomUUID(), UUID.randomUUID());
 
     assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(((StripeHostingSubscriptionProvisioner.Pending) result.providerResult()).reason())
@@ -411,6 +413,18 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoices"))).isZero();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
     assertThat(f.transport().creates).isOne();
+
+    f.transport().failInvoiceRead = false;
+    awaitProvisioningTime(f, "retry_at");
+    var retryClaim = claim(f, firstClaim.subscriptionRowVersion());
+    var recovered =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            provisioning.provision(retryClaim, UUID.randomUUID(), UUID.randomUUID());
+
+    assertThat(recovered.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
+    assertThat(recovered.invoice().invoiceId()).isEqualTo("in_exact");
+    assertThat(f.transport().creates).isOne();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
   }
 
   @Test

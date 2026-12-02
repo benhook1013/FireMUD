@@ -8,6 +8,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -94,6 +95,7 @@ import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -166,6 +168,7 @@ class AccountApplicationIntegrationTest {
   private org.springframework.data.redis.core.RedisTemplate<String, Object> redisTemplate;
 
   private final JsonMapper jsonMapper = JsonMapper.builder().build();
+  @TempDir private Path checkoutCustodyRoot;
 
   @MockitoBean private EntityManagementClient entityManagementClient;
   @MockitoBean private GameSessionClient gameSessionClient;
@@ -1414,7 +1417,7 @@ class AccountApplicationIntegrationTest {
       if (usePaid) {
         paid =
             integration.net.firedevops.firemud.accountservice.repository
-                .CanonicalHostingSubscriptionTestFixture.create(dataSource);
+                .CanonicalHostingSubscriptionTestFixture.create(dataSource, checkoutCustodyRoot);
         paid.completeFirstInvoice();
         hosting = paid.lifecycleRepository();
         observer = paid.observer();

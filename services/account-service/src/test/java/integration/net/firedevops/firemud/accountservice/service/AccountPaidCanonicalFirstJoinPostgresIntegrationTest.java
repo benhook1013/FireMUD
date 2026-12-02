@@ -9,6 +9,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +48,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -63,6 +65,7 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
   private final Set<String> schemas = ConcurrentHashMap.newKeySet();
+  @TempDir private Path custodyRoot;
 
   @BeforeAll
   static void start() {
@@ -193,7 +196,8 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
         .locations("classpath:db/migration")
         .load()
         .migrate();
-    return new Context(CanonicalHostingSubscriptionTestFixture.create(source), wrongPolicy);
+    return new Context(
+        CanonicalHostingSubscriptionTestFixture.create(source, custodyRoot), wrongPolicy);
   }
 
   private static final class Context {

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.Map;
 import java.util.Objects;
@@ -22,6 +23,7 @@ import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Cod
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -34,6 +36,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
+  @TempDir private Path custodyRoot;
+
   @Container
   private static final PostgreSQLContainer<?> POSTGRES =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
@@ -92,7 +96,7 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
 
   @Test
   void paidCommitReplacesHeadWithoutDeletingOrSelectingTheRetainedDemoFamily() {
-    Context c = context();
+    Context c = context(custodyRoot);
     var f = c.fixture();
     DemoTenantEntitlementSnapshot demo = c.provisionDemo(null, true);
     SourceSelection oldSelection = c.select();
@@ -158,7 +162,7 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
 
   @Test
   void immutableBillingReceiptAndHeadGuardsRejectMalformedOrMismatchingReplacement() {
-    Context c = context();
+    Context c = context(custodyRoot);
     var f = c.fixture();
     c.activatePaid();
     SourceSelection original = c.select();
@@ -250,7 +254,11 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
     throw new AssertionError("Expected PostgreSQL guard refusal", failure);
   }
 
-  private static Context context() {
+  private Context context() {
+    return context(null);
+  }
+
+  private Context context(Path checkoutCustodyRoot) {
     String schema = "source_selection_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -264,7 +272,10 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
         .locations("classpath:db/migration", "classpath:db/migration/saga")
         .load()
         .migrate();
-    var f = CanonicalHostingSubscriptionTestFixture.create(source);
+    var f =
+        checkoutCustodyRoot == null
+            ? CanonicalHostingSubscriptionTestFixture.create(source)
+            : CanonicalHostingSubscriptionTestFixture.create(source, checkoutCustodyRoot);
     var identities = new FreshTenantIdentityAssociationRepository(f.dsl(), "prod");
     var generations = new AccountAuthorityGenerationRepository(f.dsl());
     var billing = new AccountTenantEntitlementOutboxRepository(f.dsl());

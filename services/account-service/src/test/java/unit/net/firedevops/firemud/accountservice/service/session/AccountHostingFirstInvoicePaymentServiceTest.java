@@ -120,6 +120,44 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
+  void terminalLifecycleFailureReturnsItsExactStoredReason() throws Exception {
+    var candidate = signedCandidate();
+    var invoice = candidate.invoice();
+    UUID lifecycleRequestId = candidate.lifecycleRequestId();
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    String reason = "RETRY_BUDGET_EXHAUSTED";
+    when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
+    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false);
+    when(provider.observe(invoice)).thenReturn(observed);
+    when(lifecycle.reconcile(
+            lifecycleRequestId,
+            invoice.creationRequestId(),
+            candidate.expectedRowVersion(),
+            invoice.providerSubscriptionId(),
+            null))
+        .thenReturn(new TransitionResult(lifecycleRequestId, Outcome.TERMINAL_FAILURE, 0, reason));
+
+    var completion = service.completeSigned("signed", "header");
+    var repeated = service.completeSigned("signed", "header");
+
+    assertThat(completion.state()).isEqualTo("TERMINAL_FAILURE");
+    assertThat(completion.requestId()).isEqualTo(candidate.requestId());
+    assertThat(completion.reason()).isEqualTo(reason);
+    assertThat(repeated).isEqualTo(completion);
+    verify(lifecycle, never()).readCurrent(invoice.tenantId());
+    verify(payments, times(2)).completed(invoice.subscriptionId(), lifecycleRequestId);
+    verify(lifecycle, times(2))
+        .reconcile(
+            lifecycleRequestId,
+            invoice.creationRequestId(),
+            candidate.expectedRowVersion(),
+            invoice.providerSubscriptionId(),
+            null);
+  }
+
+  @Test
   void alreadyCommittedPaymentReplaySurvivesLaterLifecycleAdvanceWithoutNewProviderRead()
       throws Exception {
     var candidate = signedCandidate();
@@ -180,6 +218,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .thenReturn(prepared);
     when(payments.readDispatch(prepared, account)).thenReturn(dispatch);
     when(payments.claimCommand(dispatch, account)).thenReturn(null);
+    var noHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+    when(noHandoff.status()).thenReturn("AUTHORIZED_NOT_CONFIRMED");
+    when(noHandoff.clientSecret()).thenReturn(null);
     when(provider.confirm(eq(dispatch), any()))
         .thenAnswer(call -> {
           java.util.function.Supplier<
@@ -187,19 +228,19 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                       .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
               claim = call.getArgument(1);
           assertThat(claim.get()).isNull();
-          return mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+          return noHandoff;
         });
-    assertThat(
-            service
-                .renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple")
-                .clientSecret())
-        .isNull();
+    var result =
+        service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
+    assertThat(result.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(result.clientSecret()).isNull();
     verify(reauthentication)
         .validateAndConsumeLocked(
             proof, account, AccountRecentReauthenticationPolicy.BILLING_PURPOSE, authorization);
     verify(reauthentication, times(3))
         .requireCurrentBillingEvidenceLocked(evidenceId, account, authorization);
     verify(payments).claimCommand(dispatch, account);
+    verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
 

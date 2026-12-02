@@ -239,8 +239,12 @@ public final class AccountHostingFirstInvoicePaymentService {
               candidate.expectedRowVersion(),
               candidate.invoice().providerSubscriptionId(),
               null);
-      if (transition.outcome() != Outcome.COMMITTED)
-        return new Completion("RECONCILING", candidate.requestId());
+      if (transition.outcome() == Outcome.TERMINAL_FAILURE) {
+        return new Completion("TERMINAL_FAILURE", candidate.requestId(), transition.reason());
+      }
+      if (transition.outcome() != Outcome.COMMITTED) {
+        return new Completion("RECONCILING", candidate.requestId(), transition.reason());
+      }
     }
     // A later cancellation/authority checkpoint cannot erase the immutable paid outcome.
     // Newly committed fulfillment additionally proves the independent current authority read.
@@ -257,7 +261,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                 candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())))) {
       throw new IllegalStateException("Independent first-invoice fulfillment readback refused");
     }
-    return new Completion("COMMITTED", candidate.requestId());
+    return new Completion("COMMITTED", candidate.requestId(), null);
   }
 
   private static void outsideSql() {
@@ -281,5 +285,5 @@ public final class AccountHostingFirstInvoicePaymentService {
       UUID confirmationRequestId,
       long authorizationVersion) {}
 
-  public record Completion(String state, UUID requestId) {}
+  public record Completion(String state, UUID requestId, String reason) {}
 }

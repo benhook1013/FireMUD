@@ -114,6 +114,18 @@ public final class CanonicalHostingSubscriptionTestFixture {
     return createInternal(source, null, "prod");
   }
 
+  /** Uses a JUnit-owned root for the fixture's retained first-invoice checkout artifacts. */
+  public static Fixture create(DataSource source, Path custodyRoot) {
+    return create(source, "prod", custodyRoot);
+  }
+
+  /** Uses the caller's namespace and a JUnit-owned checkout artifact root. */
+  public static Fixture create(DataSource source, String namespace, Path custodyRoot) {
+    Fixture fixture = createInternal(source, null, namespace);
+    fixture.custodyRoot = Objects.requireNonNull(custodyRoot, "JUnit-owned custody root");
+    return fixture;
+  }
+
   /** Uses the caller's explicit workload namespace without changing controlled source custody. */
   public static Fixture create(DataSource source, String namespace) {
     return createInternal(source, null, namespace);

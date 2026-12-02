@@ -3,6 +3,8 @@ package net.firedevops.firemud.accountservice.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -13,13 +15,18 @@ import static org.mockito.Mockito.when;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
+import net.firedevops.firemud.accountservice.repository.AccountHostingBillingPolicyRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountHostingPlanQuote;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
+import org.jooq.DSLContext;
+import org.jooq.Record;
+import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -203,6 +210,69 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     verify(repository, times(writeCommitted ? 0 : 1)).deferUnresolved(claim);
     verify(provider).provision(dispatch);
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
+    verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"absent", "wrong quantity", "query failure"})
+  void onlyExpectedBillingPolicyRefusalDefersOriginalClaimAfterRollback(String policyState)
+      throws Exception {
+    ProviderDispatch dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(provider.provision(dispatch)).thenReturn(located);
+    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
+
+    var quote = mock(AccountHostingPlanQuote.class);
+    when(quote.providerPriceId()).thenReturn("price_exact");
+    when(quote.providerQuantity()).thenReturn(1L);
+    var policySql = mock(DSLContext.class);
+    var policyFailure = new DataAccessException("controlled policy query failure");
+    if ("query failure".equals(policyState)) {
+      when(policySql.fetchOne(anyString(), eq("price_exact"))).thenThrow(policyFailure);
+    } else if ("wrong quantity".equals(policyState)) {
+      Record row = mock(Record.class);
+      when(row.get("provider_price_id", String.class)).thenReturn("price_exact");
+      when(row.get("policy_version", Long.class)).thenReturn(1L);
+      when(row.get("quantity", Long.class)).thenReturn(2L);
+      when(row.get("amount", Long.class)).thenReturn(2400L);
+      when(row.get("currency", String.class)).thenReturn("usd");
+      when(policySql.fetchOne(anyString(), eq("price_exact"))).thenReturn(row);
+    }
+    var policies = new AccountHostingBillingPolicyRepository(policySql);
+    when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
+        .thenAnswer(call -> {
+          policies.requireCurrent(quote);
+          throw new AssertionError("Unusable fixture policy unexpectedly qualified");
+        });
+
+    if ("query failure".equals(policyState)) {
+      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+          .isSameAs(policyFailure);
+      verify(firstInvoices).findAwaitingPayment(claim);
+      verify(repository, never()).deferUnresolved(any());
+    } else {
+      when(repository.deferUnresolved(claim))
+          .thenAnswer(call -> {
+            assertThat(transactions.rollbacks).isOne();
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            return Disposition.WAITING;
+          });
+      assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+          .isEqualTo(
+              new AccountHostingSubscriptionProvisioningService.Pending(
+                  Disposition.WAITING,
+                  new StripeHostingSubscriptionProvisioner.Pending(
+                      "FIRST_INVOICE_BILLING_POLICY_UNAVAILABLE", null)));
+      verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+      verify(repository).deferUnresolved(claim);
+    }
+    assertThat(transactions.rollbacks).isOne();
+    verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);
   }
 
   @Test
@@ -219,6 +289,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
   private static final class LocalTransactions extends AbstractPlatformTransactionManager {
     private int commits;
+    private int rollbacks;
 
     @Override
     protected Object doGetTransaction() {
@@ -234,6 +305,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     }
 
     @Override
-    protected void doRollback(DefaultTransactionStatus status) {}
+    protected void doRollback(DefaultTransactionStatus status) {
+      rollbacks++;
+    }
   }
 }

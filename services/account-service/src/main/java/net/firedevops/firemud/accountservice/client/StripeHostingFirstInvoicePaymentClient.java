@@ -276,6 +276,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && method.equals(intent.getPaymentMethod())
             && Boolean.valueOf(live).equals(intent.getLivemode())
             && "automatic".equals(intent.getConfirmationMethod())
+            && intent.getStatus() != null
             && java.util.Set.of(
                     "requires_confirmation",
                     "requires_payment_method",

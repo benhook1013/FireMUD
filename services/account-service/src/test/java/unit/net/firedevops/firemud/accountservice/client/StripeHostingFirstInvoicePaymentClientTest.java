@@ -235,6 +235,19 @@ class StripeHostingFirstInvoicePaymentClientTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"", ",\"status\":\"unexpected\""})
+  void missingOrUnsupportedIntentStatusReturnsTypedProviderRefusal(String statusField) {
+    var transport =
+        new Transport(
+            invoice("requires_confirmation")
+                .replace(",\"status\":\"requires_confirmation\"", statusField));
+
+    assertThatThrownBy(() -> client(transport).observe(INVOICE))
+        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(transport.methods).containsExactly(RequestMethod.GET);
+  }
+
   @Test
   void forgedUncommittedDispatchAndAmbientSqlRefuseBeforeProviderIo() {
     var transport = new Transport();
@@ -319,8 +332,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
     assertThat(renewed.authorizationVersion()).isGreaterThan(original.authorizationVersion());
 
     // The original owner does not commit a claim, so the first authorization never sends.
-    assertThat(provider.confirm(original, () -> null).status())
-        .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    var notConfirmed = provider.confirm(original, () -> null);
+    assertThat(notConfirmed.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(notConfirmed.clientSecret()).isNull();
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
 
     var renewedClaim = claim();
