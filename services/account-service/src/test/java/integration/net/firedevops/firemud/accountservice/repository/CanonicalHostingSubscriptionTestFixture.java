@@ -30,12 +30,15 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.crypto.Mac;
@@ -539,7 +542,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public int confirmations() {
-      return transport.confirmations;
+      return transport.confirmations();
     }
 
     public int providerReads() {
@@ -574,7 +577,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
                                 () -> payments.claimCommand(dispatch, invoice.ownerAccountId())))
                     .status())
             .isEqualTo("succeeded");
-        assertThat(transport.confirmations).isOne();
+        assertThat(transport.confirmations()).isOne();
         assertThat(transport.lastConfirmationIdempotencyKey)
             .isEqualTo(dispatch.providerIdempotencyId().toString());
         return dispatch;
@@ -726,7 +729,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public SignedSuccess signedSuccess() {
-      String payload = transport.confirmedSuccessPayload;
+      String payload = transport.confirmedSuccessPayload.get();
       long deliveryTime = clock.instant().getEpochSecond();
       return signWebhookPayload(
           payload == null ? transport.syntheticSuccessEvent(deliveryTime) : payload, deliveryTime);
@@ -771,18 +774,16 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private String terminalInvoiceStatus = "void";
     private String terminalIntentStatus = "canceled";
     private String terminalDirectIntentId;
-    private boolean terminalIntentUnassigned;
-    private long terminalAmountPaid;
-    private long terminalAmountRemaining;
-    private long terminalAmountReceived;
-    private int reads;
-    private final List<String> readPaths = new java.util.ArrayList<>();
+    private volatile boolean terminalIntentUnassigned;
+    private volatile TerminalAmounts terminalAmounts = new TerminalAmounts(0, 0, 0);
+    private final List<String> readPaths =
+        Collections.synchronizedList(new java.util.ArrayList<>());
     private Runnable duringRead;
-    private int confirmations;
+    private final AtomicInteger confirmations = new AtomicInteger();
     private String confirmationStatus = "succeeded";
     private boolean loseNextConfirmationResponse;
     private String lastConfirmationIdempotencyKey;
-    private volatile String confirmedSuccessPayload;
+    private final AtomicReference<String> confirmedSuccessPayload = new AtomicReference<>();
 
     public ControlledFirstInvoiceTransport(
         AccountSubscriptionCreationRecord creation,
@@ -810,11 +811,11 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public int reads() {
-      return reads;
+      return readPaths.size();
     }
 
     public int confirmations() {
-      return confirmations;
+      return confirmations.get();
     }
 
     public List<String> readPaths() {
@@ -838,9 +839,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public void terminalAmounts(long paid, long remaining, long received) {
-      terminalAmountPaid = paid;
-      terminalAmountRemaining = remaining;
-      terminalAmountReceived = received;
+      terminalAmounts = new TerminalAmounts(paid, remaining, received);
     }
 
     public void duringRead(Runnable action) {
@@ -862,7 +861,6 @@ public final class CanonicalHostingSubscriptionTestFixture {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       String json;
       if (method == RequestMethod.GET) {
-        reads++;
         readPaths.add(path);
       }
       if (terminalReadOnly) {
@@ -929,7 +927,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         assertThat(params)
             .containsEntry("payment_method", instrument.providerPaymentMethodId())
             .containsEntry("use_stripe_sdk", true);
-        assertThat(++confirmations).isOne();
+        assertThat(confirmations.incrementAndGet()).isOne();
         status = confirmationStatus;
         json = intent(status);
         if ("succeeded".equals(status)) {
@@ -947,6 +945,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     private String terminalInvoice() {
+      var amounts = terminalAmounts;
       return "{\"id\":\""
           + invoiceId
           + "\",\"object\":\"invoice\",\"customer\":\""
@@ -954,9 +953,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + "\",\"livemode\":false,\"billing_reason\":\"subscription_create\",\"status\":\""
           + terminalInvoiceStatus
           + "\",\"amount_due\":2400,\"total\":2400,\"starting_balance\":0,\"amount_paid\":"
-          + terminalAmountPaid
+          + amounts.paid()
           + ",\"amount_remaining\":"
-          + terminalAmountRemaining
+          + amounts.remaining()
           + ",\"currency\":\"usd\",\"parent\":{\"subscription_details\":{\"subscription\":\""
           + providerId
           + "\"}},\"lines\":{\"has_more\":false,\"data\":[{\"object\":\"line_item\",\"amount\":2400,\"currency\":\"usd\",\"quantity\":"
@@ -964,11 +963,15 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + ",\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\""
           + creation.planQuote().providerPriceId()
           + "\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
-          + terminalIntent(intentId)
+          + terminalIntent(intentId, amounts)
           + "}}]}}";
     }
 
     private String terminalIntent(String id) {
+      return terminalIntent(id, terminalAmounts);
+    }
+
+    private String terminalIntent(String id, TerminalAmounts amounts) {
       return "{\"id\":\""
           + id
           + "\",\"object\":\"payment_intent\",\"customer\":\""
@@ -978,16 +981,16 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + ",\"livemode\":false,\"confirmation_method\":\"automatic\",\"status\":\""
           + terminalIntentStatus
           + "\",\"amount\":2400,\"amount_received\":"
-          + terminalAmountReceived
+          + amounts.received()
           + ",\"currency\":\"usd\"}";
     }
 
+    private record TerminalAmounts(long paid, long remaining, long received) {}
+
     private synchronized void retainProviderSuccess(String paymentIntentJson) {
       // An accepted confirmation can produce an event even if its response is lost.
-      if (confirmedSuccessPayload == null) {
-        confirmedSuccessPayload =
-            successEvent("evt_", clock.instant().getEpochSecond(), paymentIntentJson);
-      }
+      confirmedSuccessPayload.compareAndSet(
+          null, successEvent("evt_", clock.instant().getEpochSecond(), paymentIntentJson));
     }
 
     private String syntheticSuccessEvent(long createdAt) {
