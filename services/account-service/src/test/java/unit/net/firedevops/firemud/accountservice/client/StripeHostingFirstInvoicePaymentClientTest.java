@@ -22,11 +22,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Stream;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.OperationType;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
+import net.firedevops.firemud.accountservice.repository.AccountHostingPlanQuote;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
+import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreationRecord;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -63,6 +71,45 @@ class StripeHostingFirstInvoicePaymentClientTest {
     TransactionSynchronizationManager.setActualTransactionActive(false);
   }
 
+  @ParameterizedTest
+  @MethodSource("invalidSubscriptionCreationTimes")
+  void invalidSubscriptionCreationTimeReturnsTypedRefusalBeforeInvoiceRead(Long created) {
+    var binding = initialBinding();
+    var transport = new Transport(subscription(binding, created));
+
+    assertThatThrownBy(() -> client(transport).capture(provisioningDispatch(binding), "sub_exact"))
+        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(transport.paths).containsExactly("/v1/subscriptions/sub_exact");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET);
+  }
+
+  static Stream<Long> invalidSubscriptionCreationTimes() {
+    return Stream.of(null, Long.MIN_VALUE, Long.MAX_VALUE, Instant.MAX.getEpochSecond());
+  }
+
+  @Test
+  void validSubscriptionCreationTimeSetsOriginalTwentyThreeHourExpiry() throws Exception {
+    var binding = initialBinding();
+    var created = NOW.minusSeconds(60);
+    var transport =
+        new Transport(
+            subscription(binding, created.getEpochSecond()), invoice("requires_confirmation"));
+    var dispatch = provisioningDispatch(binding);
+    var claim = mock(ProvisioningClaim.class);
+    var creation = mock(AccountSubscriptionCreationRecord.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(claim.creation()).thenReturn(creation);
+    when(creation.planQuote())
+        .thenReturn(new AccountHostingPlanQuote("basic", binding.providerPriceId(), 1, 1, 1, 1));
+
+    var observation = client(transport).capture(dispatch, "sub_exact");
+
+    assertThat(observation.expiresAt()).isEqualTo(created.plus(Duration.ofHours(23)));
+    assertThat(transport.paths)
+        .containsExactly("/v1/subscriptions/sub_exact", "/v1/invoices/in_exact");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
   @Test
   void exactExistingIntentIsConfirmedOnlyAfterReadWithRetainedKeyAndSelectedMethod()
       throws Exception {
@@ -97,7 +144,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
       throws Exception {
     var transport = new Transport(invoice(status), intent(status));
     var handoff =
-        client(transport).confirm(dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim);
+        client(transport)
+            .confirm(
+                dispatch(),
+                () -> {
+                  throw new AssertionError("Provider recovery must not claim the command");
+                });
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
     assertThat(handoff.status()).isEqualTo(status);
     assertThat(handoff.clientSecret())
@@ -381,6 +433,34 @@ class StripeHostingFirstInvoicePaymentClientTest {
         clock,
         Duration.ofMillis(250),
         Duration.ofSeconds(1));
+  }
+
+  private static ExpectedBinding initialBinding() {
+    return new ExpectedBinding(
+        "sub_exact",
+        INVOICE.subscriptionId(),
+        "cus_exact",
+        "pm_exact",
+        "price_exact",
+        1,
+        OperationType.SUBSCRIPTION_PROVISIONING,
+        KEY,
+        false);
+  }
+
+  private static ProviderDispatch provisioningDispatch(ExpectedBinding binding) {
+    var dispatch = mock(ProviderDispatch.class);
+    when(dispatch.readyForProviderIo()).thenReturn(true);
+    when(dispatch.expectedBinding(binding.providerSubscriptionId())).thenReturn(binding);
+    return dispatch;
+  }
+
+  private static String subscription(ExpectedBinding binding, Long created) {
+    return ("{\"object\":\"subscription\",\"id\":\"sub_exact\",\"customer\":\"cus_exact\","
+            + "\"default_payment_method\":\"pm_exact\",\"livemode\":false,\"status\":\"incomplete\","
+            + "\"latest_invoice\":\"in_exact\",\"created\":%s,"
+            + "\"metadata\":{\"firemud_operation_id\":\"%s\",\"firemud_subscription_id\":\"%s\"}}")
+        .formatted(created, binding.operationId(), binding.subscriptionId());
   }
 
   private static String intent(String status) {
