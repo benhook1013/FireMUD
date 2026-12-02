@@ -498,6 +498,23 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   @Test
+  void unavailableInvoiceAfterProviderCreationLeavesWorkWithoutHostingAuthority() {
+    Fixture f = fixture("1032");
+    f.transport().failInvoiceRead = true;
+
+    var result =
+        (AccountHostingSubscriptionProvisioningService.Pending)
+            service(f).provision(claim(f, 1), UUID.randomUUID(), UUID.randomUUID());
+
+    assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
+    assertThat(((StripeHostingSubscriptionProvisioner.Pending) result.providerResult()).reason())
+        .isEqualTo("FIRST_INVOICE_UNRESOLVED");
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoices"))).isZero();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
+    assertThat(f.transport().creates).isOne();
+  }
+
+  @Test
   void recoveredUndispatchedAttemptMayOwnFirstDispatchButReplayAndExpiredReadbackCannot() {
     Fixture f = fixture("1032");
     var first = claim(f, 1);

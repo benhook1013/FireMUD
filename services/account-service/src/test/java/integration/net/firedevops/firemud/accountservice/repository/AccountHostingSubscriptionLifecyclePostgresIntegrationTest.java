@@ -1117,6 +1117,41 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
+  void rawSqlActiveMappingWithoutGenuineClaimAndReceiptCannotBecomeAReadOrLifecycleSource() {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    c.tx()
+        .executeWithoutResult(s -> {
+          c.dsl()
+              .execute(
+                  "INSERT INTO subscription_provider_history (provider_subscription_id, subscription_id, operation_kind, request_id, "
+                      + "provider_operation_id, role, effective_at, evidence_digest) VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical', ?::timestamptz, ?)",
+                  f.providerId(),
+                  f.creation().subscriptionId(),
+                  f.creation().requestId(),
+                  f.creation().subscriptionProvisioningRequestId(),
+                  f.clock().instant().atOffset(ZoneOffset.UTC),
+                  DIGEST);
+          c.dsl()
+              .execute(
+                  "UPDATE subscription SET status = 'active', provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ?",
+                  f.providerId(),
+                  f.creation().subscriptionId());
+        });
+    assertThat(c.intents().findCurrentByTenant(f.creation().tenantId()).orElseThrow().status())
+        .isEqualTo("active");
+    assertThatThrownBy(() -> f.service().readCurrent(f.creation().tenantId()))
+        .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
+    assertThatThrownBy(() ->
+            f.service()
+                .reconcile(UUID.randomUUID(), f.creation().requestId(), 2, f.providerId(), null))
+        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
+    assertThat(f.transport().reads).isZero();
+    assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
+    assertThat(count(c, "account_tenant_authority_source_records")).isZero();
+  }
+
+  @Test
   void hostingExtendsExistingDemoStreamsWithoutRewritingOrReinterpretingDemoEvidence() {
     Context c = context("latest");
     Fixture f = fixture(c);

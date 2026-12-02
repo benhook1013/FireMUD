@@ -295,6 +295,41 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
   }
 
   @Test
+  void newReservationCannotOutliveItsOtherwiseLiveEvaluation() {
+    try (var database = database()) {
+      var capacity = populateCapacity(database.dsl(), database.write());
+      configureFlyway(database.data(), database.schema(), "1046.9.0.9").migrate();
+      String evaluationIdentity = "sha256:" + hex('e');
+      database
+          .dsl()
+          .execute(
+              "INSERT INTO account_tenant_capacity_evaluations "
+                  + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at) "
+                  + "SELECT ?, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, "
+                  + "clock_timestamp(), clock_timestamp() + INTERVAL '30 seconds' "
+                  + "FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
+              evaluationIdentity,
+              capacity.evaluationIdentity());
+      var before = capacityFreshnessTableImages(database.dsl());
+
+      assertThatThrownBy(() ->
+              database
+                  .write()
+                  .executeWithoutResult(ignored -> {
+                    incrementUsage(database.dsl(), capacity);
+                    insertReservationAttempt(database.dsl(), capacity, evaluationIdentity, false);
+                  }))
+          .satisfies(failure -> {
+            PSQLException postgresFailure = postgresFailure(failure);
+            assertThat(postgresFailure.getSQLState()).isEqualTo("23514");
+            assertThat(postgresFailure.getServerErrorMessage().getConstraint())
+                .isEqualTo("account_tenant_capacity_attempt_freshness");
+          });
+      assertThat(capacityFreshnessTableImages(database.dsl())).isEqualTo(before);
+    }
+  }
+
+  @Test
   void expiryAfterInsertionStillRollsBackTheHoldUsingCommitTimeRatherThanTransactionStart() {
     try (var database = database()) {
       var capacity = populateCapacity(database.dsl(), database.write());
