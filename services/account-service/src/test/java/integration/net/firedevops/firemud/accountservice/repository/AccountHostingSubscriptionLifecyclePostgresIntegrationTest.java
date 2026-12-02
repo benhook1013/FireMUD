@@ -3000,8 +3000,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
   }
 
-  @Test
-  void paidFirstInvoiceWithCanceledProviderKeepsCustodyAndRecordsOperatorWork() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void paidFirstInvoiceWithCanceledProviderKeepsCustodyAndRecordsOperatorWork(
+      boolean effectiveCancellation) throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -3015,21 +3017,40 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.providerId(),
             f.clock(),
             f.owner());
-    var paid =
-        checkout.authorizeAndRetainSuccess(
-            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    f.transport().json = response(f, "canceled");
+    var paid = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    f.transport().json =
+        effectiveCancellation
+            ? response(f, "active")
+                .replace(
+                    "\"cancel_at\":null", "\"cancel_at\":" + f.clock().instant().getEpochSecond())
+            : response(f, "canceled");
+    var owner =
+        new net.firedevops.firemud.accountservice.service.session
+            .AccountHostingFirstInvoicePaymentService(
+            mock(
+                net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService
+                    .class),
+            mock(
+                net.firedevops.firemud.accountservice.service.session
+                    .AccountRecentReauthenticationService.class),
+            checkout.payments(),
+            new StripeEventInboxRepository(c.dsl()),
+            checkout.provider(),
+            checkout.verifier(),
+            f.service(),
+            new DataSourceTransactionManager(c.source()));
+    var signed = checkout.signedSuccess();
+    var result = owner.completeSigned(signed.payload(), signed.signature());
+    assertThat(result.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
+    assertThat(result.requestId()).isEqualTo(paid.requestId());
 
-    var result =
-        f.service()
-            .reconcile(
-                paid.lifecycleRequestId(),
-                f.creation().requestId(),
-                paid.expectedRowVersion(),
-                f.providerId(),
-                null);
-
-    assertThat(result.outcome()).isEqualTo(Outcome.TERMINAL_FAILURE);
+    f.clock().advance(Duration.ofSeconds(1));
+    var redelivery = checkout.signedSuccess();
+    assertThat(redelivery.payload()).isEqualTo(signed.payload());
+    assertThat(owner.completeSigned(redelivery.payload(), redelivery.signature()))
+        .isEqualTo(result);
+    assertThat(checkout.confirmations()).isOne();
+    assertThat(count(c, "subscription_lifecycle_operator_outbox")).isOne();
     assertThat(
             one(
                     c,
