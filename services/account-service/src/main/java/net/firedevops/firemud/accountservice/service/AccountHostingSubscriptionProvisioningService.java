@@ -101,7 +101,8 @@ public final class AccountHostingSubscriptionProvisioningService {
       StripeHostingFirstInvoicePaymentClient.Observation observed,
       AccountHostingFirstInvoicePayment retained) {
     var unconfirmed =
-        new StripeHostingSubscriptionProvisioner.Pending("FIRST_INVOICE_READBACK_UNCONFIRMED", null);
+        new StripeHostingSubscriptionProvisioner.Pending(
+            "FIRST_INVOICE_READBACK_UNCONFIRMED", null);
     AccountHostingFirstInvoicePayment readback;
     try {
       readback = readRetained(claim);

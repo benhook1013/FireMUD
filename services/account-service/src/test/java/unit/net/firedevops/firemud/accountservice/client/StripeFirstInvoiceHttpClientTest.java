@@ -90,7 +90,8 @@ class StripeFirstInvoiceHttpClientTest {
             HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
             exchangeStartedNanos.set(System.nanoTime());
             return transport.sendAsync(
-                request, response -> observeBodyBytes(handler.apply(response), latestBodyByteNanos));
+                request,
+                response -> observeBodyBytes(handler.apply(response), latestBodyByteNanos));
           });
       ReflectionTestUtils.setField(client, "transport", observedTransport);
       var stripe =

@@ -443,7 +443,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
         AccountHostingFirstInvoicePaymentRepository payments,
         StripeHostingFirstInvoicePaymentClient provider,
         ControlledFirstInvoiceTransport transport,
-        AccountHostingFirstInvoicePayment invoice) {
+        AccountHostingFirstInvoicePayment invoice,
+        Path custodyRoot) {
       this.dsl = dsl;
       this.transaction = transaction;
       this.clock = clock;

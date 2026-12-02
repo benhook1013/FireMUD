@@ -438,12 +438,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           currentAuthorizationVersion.incrementAndGet();
           return providerHandoff;
         });
-    doAnswer(call -> {
-          if (dispatch.authorizationVersion() != currentAuthorizationVersion.get()) {
-            throw new IllegalStateException("authorization superseded");
-          }
-          return null;
-        })
+    doAnswer(
+            call -> {
+              if (dispatch.authorizationVersion() != currentAuthorizationVersion.get()) {
+                throw new IllegalStateException("authorization superseded");
+              }
+              return null;
+            })
         .when(payments)
         .validateHandoffAuthorization(dispatch, account, proof);
 
