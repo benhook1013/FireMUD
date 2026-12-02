@@ -657,8 +657,10 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             .orElseThrow();
     var waiterContext = fixtures.getFirst().context;
     var waiter = waiterContext.dsl;
-    var retainedReservations = fixtures.stream().map(
-        AccountTenantCreationCompletionPostgresIntegrationTest::capacityReservationImage).toList();
+    var retainedReservations =
+        fixtures.stream()
+            .map(AccountTenantCreationCompletionPostgresIntegrationTest::capacityReservationImage)
+            .toList();
     assertThat(
             waiter
                 .fetchSingle(
@@ -919,7 +921,8 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                   evidence.expiresAt()));
           var reservation =
               repository
-                  .createWithLockedUsageIfQuotaAvailable(request, repository.usage(request), evidence.expiresAt())
+                  .createWithLockedUsageIfQuotaAvailable(
+                      request, repository.usage(request), evidence.expiresAt())
                   .orElseThrow();
           return Map.entry(request, reservation);
         });

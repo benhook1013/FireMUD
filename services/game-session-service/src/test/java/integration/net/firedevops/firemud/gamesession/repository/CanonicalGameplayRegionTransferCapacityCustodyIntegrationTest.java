@@ -211,12 +211,18 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           budget -> {
             var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
             var dispatch = proof.transfers.fenceDispatch(item, before);
-            var submission = dispatch.issuePreparation();
+            String beforeExpiredClaim = proof.itemImage(id);
+            assertThatThrownBy(() -> dispatch.issuePreparation(System.nanoTime()))
+                .isInstanceOf(IllegalStateException.class);
+            assertThat(proof.itemImage(id)).isEqualTo(beforeExpiredClaim);
+            long claimCutoff =
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budget.remainingMillis());
+            var submission = dispatch.issuePreparation(claimCutoff);
             assertThat(submission.takeSubmission(item, dispatch.receiptId())).isNotNull();
             assertThatThrownBy(() -> submission.takeSubmission(item, dispatch.receiptId()))
                 .isInstanceOf(IllegalStateException.class);
             for (int index = 1; index < 15; index++) {
-              assertThat(dispatch.issuePreparation()).isNotNull();
+              assertThat(dispatch.issuePreparation(claimCutoff)).isNotNull();
             }
             var finalOwner =
                 new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
@@ -232,7 +238,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             var lastPrepared =
                 finalOwner.prepareTransferReceipt(
                     item.execution(), item.candidate(), item.assignment(), dispatch, deadline);
-            assertThat(dispatch.issuePreparation()).isNull();
+            assertThat(dispatch.issuePreparation(claimCutoff)).isNull();
             var recovered =
                 finalOwner.prepareTransferReceipt(
                     item.execution(), item.candidate(), item.assignment(), dispatch, deadline);
@@ -336,6 +342,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   @Test
   void competingOwnersIssueApplyExactlyOnce() throws Exception {
     var issued = new java.util.concurrent.atomic.AtomicInteger();
+    var applied = new java.util.concurrent.atomic.AtomicInteger();
     var listener =
         new DefaultExecuteListener() {
           @Override
@@ -348,6 +355,17 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         };
     try (var proof = new TransferSqlProof(listener)) {
       proof.seedUndeliveredDispatch(proof.execution);
+      var observedRedis = mock(RedisClient.class);
+      org.mockito.Mockito.when(observedRedis.connect(ByteArrayCodec.INSTANCE))
+          .thenAnswer(ignored ->
+              recordingReceiptSubmission(
+                  proof.redis.connect(ByteArrayCodec.INSTANCE),
+                  (action, cutoff) -> {
+                    if (action == ReceiptAction.APPLY) applied.incrementAndGet();
+                  }));
+      var capacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       UUID id = proof.begin();
       var item =
           proof.transfers.within(
@@ -361,7 +379,24 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               if (!start.await(10, java.util.concurrent.TimeUnit.SECONDS))
                 throw new AssertionError("race start timed out");
               try {
-                proof.fence(item);
+                long deadline = transferDeadline();
+                proof.transfers.within(
+                    deadline,
+                    budget -> {
+                      var before =
+                          proof.receiver.observeForRegionOwnerTransfer(
+                              id, item.ordinal(), deadline);
+                      var dispatch = proof.transfers.fenceDispatch(item, before);
+                      var actual =
+                          capacity
+                              .forTransferBudget(budget)
+                              .fenceForTransfer(item, dispatch, deadline);
+                      var after =
+                          proof.receiver.observeForRegionOwnerTransfer(
+                              id, item.ordinal(), deadline);
+                      proof.transfers.retainFence(item, actual, before, after);
+                      return null;
+                    });
                 return true;
               } catch (IllegalStateException held) {
                 return false;
@@ -376,6 +411,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         assertThat(firstCompleted || secondCompleted).isTrue();
       }
       assertThat(issued.get()).isEqualTo(1);
+      assertThat(applied.get()).isEqualTo(1);
       assertThat(proof.physicalExecutionExists(item.execution())).isTrue();
       assertThat(proof.itemImage(id)).contains("\"fence_apply_issued\": true");
     }
@@ -598,6 +634,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   private enum ReceiptAction {
     PREPARE,
+    READ_PREPARED,
     APPLY,
     OBSERVE
   }
@@ -873,6 +910,95 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void expiredAccountAbortReleasesOnlyProvenUnsentCapacity(boolean accountSendWasAuthorized)
+      throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      var original = proof.execution;
+      if (accountSendWasAuthorized) proof.authorizeAccountSend(original);
+      var ownerBeforeAbort = proof.currentOwner();
+      String retainedChargeIdentity =
+          proof
+              .sql
+              .fetchSingle(
+                  "SELECT (to_jsonb(c) - 'account_send_state' - 'account_unsent_released_at'"
+                      + " - 'account_denial_id' - 'account_denial_kind')::text"
+                      + " FROM game_session_capacity_evidence_charge c"
+                      + " WHERE admission_attempt_id=?",
+                  original.request().admissionAttemptId())
+              .get(0, String.class);
+
+      proof.sql.fetchSingle(
+          "SELECT pg_sleep(greatest(0,extract(epoch FROM account_send_evidence_expires_at"
+              + " - clock_timestamp()))) FROM game_session_capacity_evidence_charge"
+              + " WHERE admission_attempt_id=?",
+          original.request().admissionAttemptId());
+
+      if (accountSendWasAuthorized) {
+        assertThatThrownBy(() -> proof.fixture.recordOriginalAccountAbort())
+            .hasMessageContaining("waits for its undispatched capacity charge to settle");
+        assertThat(
+                proof
+                    .sql
+                    .fetchSingle(
+                        "SELECT account_send_state,account_denial_id,account_unsent_released_at"
+                            + " FROM game_session_capacity_evidence_charge"
+                            + " WHERE admission_attempt_id=?",
+                        original.request().admissionAttemptId())
+                    .intoMap())
+            .containsEntry("account_send_state", "MAY_HAVE_SENT")
+            .containsEntry("account_denial_id", null)
+            .containsEntry("account_unsent_released_at", null);
+        assertThat(
+                proof
+                    .sql
+                    .fetchSingle(
+                        "SELECT status FROM game_session_canonical_binding_transition"
+                            + " WHERE transition_id=?",
+                        original.transitionId())
+                    .get(0, String.class))
+            .isEqualTo("PROVISIONAL");
+      } else {
+        assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
+        assertThat(
+                proof
+                    .sql
+                    .fetchSingle(
+                        "SELECT account_send_state,account_denial_id,account_unsent_released_at"
+                            + " FROM game_session_capacity_evidence_charge"
+                            + " WHERE admission_attempt_id=?",
+                        original.request().admissionAttemptId())
+                    .intoMap())
+            .containsEntry("account_send_state", "RELEASED_UNSENT")
+            .containsEntry("account_denial_id", null)
+            .satisfies(row -> assertThat(row.get("account_unsent_released_at")).isNotNull());
+        assertThat(
+                proof
+                    .sql
+                    .fetchSingle(
+                        "SELECT status FROM game_session_canonical_binding_transition"
+                            + " WHERE transition_id=?",
+                        original.transitionId())
+                    .get(0, String.class))
+            .isEqualTo("ABORTED");
+      }
+
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT (to_jsonb(c) - 'account_send_state' - 'account_unsent_released_at'"
+                          + " - 'account_denial_id' - 'account_denial_kind')::text"
+                          + " FROM game_session_capacity_evidence_charge c"
+                          + " WHERE admission_attempt_id=?",
+                      original.request().admissionAttemptId())
+                  .get(0, String.class))
+          .isEqualTo(retainedChargeIdentity);
+      assertThat(proof.currentOwner()).isEqualTo(ownerBeforeAbort);
+    }
+  }
+
   @Test
   void retainedDenialReleasesTheLastSlotAndCannotRaceAStoredDispatch() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
@@ -935,8 +1061,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void postgresSerializesTheLastEvidenceChargeAcrossConcurrentAttempts() throws Exception {
-    // Three retained rows, so only the two active slots can refuse the losing attempt.
-    try (var proof = new TransferSqlProof(2, 2_097_152L, 3);
+    // The byte and retention limits can hold three charges. Only the two active slots bind.
+    try (var proof = new TransferSqlProof(2, 3_145_728L, 3);
         var callers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
       var first = proof.newIndependentControlledOriginExecution();
       var second = proof.newIndependentControlledOriginExecution();
@@ -1481,7 +1607,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       () -> dispatch.claimApply(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)))
                   .isInstanceOf(IllegalStateException.class);
             } else {
-              assertThatThrownBy(dispatch::issuePreparation)
+              assertThatThrownBy(() ->
+                      dispatch.issuePreparation(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)))
                   .isInstanceOf(IllegalStateException.class);
             }
             assertThat(proof.itemImage(id)).isEqualTo(retainedItem);
@@ -1549,11 +1676,24 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
-  @SuppressWarnings("unchecked")
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptDeadline(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.EnumMap<ReceiptAction, Long> deadlines) {
+    return recordingReceiptSubmission(
+        real,
+        (action, cutoff) -> {
+          if (deadlines.putIfAbsent(action, cutoff) != null) {
+            throw new AssertionError("Transfer receipt action was submitted more than once");
+          }
+        });
+  }
+
+  @SuppressWarnings("unchecked")
+  private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
+      recordingReceiptSubmission(
+          io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
+          java.util.function.BiConsumer<ReceiptAction, Long> onSubmission) {
     var actual = real.async();
     Object observed =
         java.lang.reflect.Proxy.newProxyInstance(
@@ -1568,9 +1708,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 var action =
                     ReceiptAction.valueOf(new String(values[0], StandardCharsets.US_ASCII));
                 long expires = Long.parseLong(new String(values[6], StandardCharsets.US_ASCII));
-                if (deadlines.putIfAbsent(action, expires) != null) {
-                  throw new AssertionError("Transfer receipt action was submitted more than once");
-                }
+                onSubmission.accept(action, expires);
               }
               return invokeRedis(actual, method, arguments);
             });

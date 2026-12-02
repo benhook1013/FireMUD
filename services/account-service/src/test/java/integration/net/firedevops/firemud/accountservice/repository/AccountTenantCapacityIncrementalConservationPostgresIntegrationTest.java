@@ -71,10 +71,13 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         List<String> triggers = triggerImages(dsl);
 
         var flyway = configureFlyway(database.data(), database.schema(), "1044");
-        flyway.migrate();
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1044");
 
         assertThat(capacityImage(dsl)).isEqualTo(rows);
-        assertThat(historyImages(dsl)).isEqualTo(history);
+        assertThat(historyImages(dsl))
+            .hasSize(history.size() + 1)
+            .startsWith(history.toArray(String[]::new));
         assertThat(triggerImages(dsl)).containsAll(triggers);
         assertThat(flyway.validateWithResult().validationSuccessful).isTrue();
         assertThat(flyway.getConfiguration().isOutOfOrder()).isFalse();
@@ -99,10 +102,13 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
 
       var flyway = configureFlyway(database.data(), database.schema(), "1046.9.0.1");
       assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+      assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1046.9.0.1");
       assertThat(flyway.validateWithResult().validationSuccessful).isTrue();
       assertThat(capacityImage(dsl)).isEqualTo(capacityBefore);
       assertThat(conservationImages(dsl)).isEqualTo(conservationBefore);
-      assertThat(historyImages(dsl)).startsWith(historyBefore.toArray(String[]::new));
+      assertThat(historyImages(dsl))
+          .hasSize(historyBefore.size() + 1)
+          .startsWith(historyBefore.toArray(String[]::new));
       assertThat(triggerImages(dsl))
           .containsExactlyInAnyOrderElementsOf(
               triggersBefore.stream()
@@ -414,9 +420,10 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
                     + "(tenant_uuid, request_id, admission_id, reservation_id, owner_service, caller_workload, admission_attempt_id, "
                     + "capacity_rearm_fence, reservation_fence, mutation_digest, canonical_payload, evaluation_identity, capacity_delta, "
                     + "expires_at, state, execution_status, reconcile_deadline) "
-                    + "VALUES (?, ?, ?, ?, 'game-session-service', ?, ?, 1, 1, ?, ?, ?, 1, "
-                    + "CURRENT_TIMESTAMP + INTERVAL '5 minutes', 'RESERVED', 'OWNER_EXECUTION_PENDING', "
-                    + "CURRENT_TIMESTAMP + INTERVAL '10 minutes')",
+                    + "SELECT ?, ?, ?, ?, 'game-session-service', ?, ?, 1, 1, ?, ?, evaluation_identity, 1, "
+                    + "expires_at, 'RESERVED', 'OWNER_EXECUTION_PENDING', "
+                    + "CURRENT_TIMESTAMP + INTERVAL '10 minutes' "
+                    + "FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
                 capacity.tenantUuid(),
                 requestId,
                 admissionId,
@@ -463,8 +470,9 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
             + "(tenant_uuid, request_id, admission_id, reservation_id, owner_service, caller_workload, admission_attempt_id, "
             + "capacity_rearm_fence, reservation_fence, mutation_digest, canonical_payload, evaluation_identity, capacity_delta, "
             + "expires_at, state, execution_status, reconcile_deadline) "
-            + "VALUES (?, ?, ?, ?, 'game-session-service', ?, ?, 1, 1, ?, ?, ?, ?, CURRENT_TIMESTAMP + INTERVAL '5 minutes', "
-            + "'RESERVED', 'OWNER_EXECUTION_PENDING', CURRENT_TIMESTAMP - INTERVAL '1 second')",
+            + "SELECT ?, ?, ?, ?, 'game-session-service', ?, ?, 1, 1, ?, ?, evaluation_identity, ?, expires_at, "
+            + "'RESERVED', 'OWNER_EXECUTION_PENDING', CURRENT_TIMESTAMP - INTERVAL '1 second' "
+            + "FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
         capacity.tenantUuid(),
         request,
         admission,
@@ -473,8 +481,8 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         attempt,
         mutationDigest,
         canonicalPayload,
-        capacity.evaluationIdentity(),
-        delta);
+        delta,
+        capacity.evaluationIdentity());
     return new CapacityFixture(
         capacity.tenantUuid(),
         request,
@@ -655,7 +663,7 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
   private static List<String> historyImages(DSLContext dsl) {
     return dsl.fetch(
             "SELECT (to_jsonb(history) || jsonb_build_object('_original_xmin', history.xmin::text))::text AS image "
-                + "FROM flyway_schema_history history WHERE version IS DISTINCT FROM '1044' ORDER BY installed_rank")
+                + "FROM flyway_schema_history history ORDER BY installed_rank")
         .getValues("image", String.class);
   }
 

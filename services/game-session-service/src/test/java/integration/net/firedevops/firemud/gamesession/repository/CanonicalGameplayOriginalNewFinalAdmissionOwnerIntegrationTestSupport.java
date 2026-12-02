@@ -24,6 +24,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
+import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -60,6 +61,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
 
   @BeforeEach
   void setUp() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgresContainer());
     administrator = client(null, null);
     adminConnection = administrator.connect(ByteArrayCodec.INSTANCE);
     admin = adminConnection.sync();

@@ -685,8 +685,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     String beforeSql = sqlImage();
     Map<String, String> beforeRedis = physicalImage();
     sources.withholdWorldRead = stalledRead;
+    Duration handoffBudget = Duration.ofMillis(1500);
+    long handoffDeadline = CLOCK.millis() + handoffBudget.toMillis();
     long started = System.nanoTime();
-    long handoffDeadline = CLOCK.millis() + 1500;
+    long cutoffNanos = started + handoffBudget.toNanos();
+    // Spend part of the original budget before dispatch to distinguish a reset from propagation.
+    Thread.sleep(Duration.ofMillis(150));
     assertThatThrownBy(() ->
             CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
                 fixture.dsl(),
@@ -703,8 +707,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 assertThat(failure.getStatus().getCode())
                     .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
     assertThat(sources.withheldReadEntered.getCount()).isZero();
-    // The World read carries the incoming 1.5 s handoff deadline, never a longer one.
-    assertThat(sources.withheldReadDeadlineMillis.get()).isBetween(0L, 1500L);
+    var observed = sources.withheldReadDeadline;
+    assertThat(observed).isNotNull();
+    assertThat(observed.remainingNanos()).isPositive();
+    assertThat(observed.observedAtNanos() + observed.remainingNanos())
+        .as("World RPC must honor the original handoff cutoff")
+        .isLessThanOrEqualTo(cutoffNanos + Duration.ofMillis(25).toNanos());
     // Watchdog only; the deadline assertion above is the bound.
     assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
         .isLessThan(3500);

@@ -163,18 +163,35 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     String markerImage =
         f.dsl()
             .fetchSingle(
-                "SELECT row_to_json(m)::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
+                "SELECT to_jsonb(m)::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
             .get(0, String.class);
     migrate(source, Objects.requireNonNull(source.getSchema()), null);
     assertThat(
             f.dsl()
                 .fetchSingle(
-                    "SELECT row_to_json(m)::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
+                    "SELECT (to_jsonb(m) - 'original_creation_proven')::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
                 .get(0, String.class))
         .isEqualTo(markerImage);
 
+    assertThat(
+            f.dsl()
+                .fetchSingle(
+                    "SELECT original_creation_proven FROM subscription_first_invoice_expired_before_post")
+                .get(0, Boolean.class))
+        .isFalse();
+
     var another = CanonicalHostingSubscriptionTestFixture.create(source);
     var open = another.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
+    Instant databaseNow =
+        another
+            .dsl()
+            .fetchSingle("SELECT clock_timestamp()")
+            .get(0, OffsetDateTime.class)
+            .toInstant();
+    // Keep the grace period short while letting the database itself witness expiry.
+    another
+        .clock()
+        .advance(Duration.between(another.clock().instant(), databaseNow.minusSeconds(265)));
     var dispatch =
         open.prepareConfirmationDispatch(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     in(
@@ -188,6 +205,11 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                 dispatch.requestId())
             .get(0, Long.class);
 
+    another
+        .dsl()
+        .execute(
+            "SELECT pg_sleep_until(?::timestamptz)",
+            dispatch.validUntil().atOffset(ZoneOffset.UTC));
     another
         .transaction()
         .executeWithoutResult(status -> {
@@ -504,7 +526,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     var result =
         (AccountHostingSubscriptionProvisioningService.Pending)
-            service(f).provision(claim(f, 1), UUID.randomUUID(), UUID.randomUUID());
+            service(f).provision(claim(f, 1), UUID.randomUUID());
 
     assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(((StripeHostingSubscriptionProvisioner.Pending) result.providerResult()).reason())
@@ -1420,6 +1442,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     private boolean exists;
     private Instant providerCreatedAt;
     private boolean loseCreateResponse;
+    private boolean failInvoiceRead;
     private Runnable duringCreate;
     private int emptySearchesRemaining;
     private int emptyListsRemaining;
@@ -1524,6 +1547,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         }
         response = subscription();
       } else if (path.equals("/v1/invoices/in_exact")) {
+        if (failInvoiceRead) throw org.mockito.Mockito.mock(StripeException.class);
         response =
             "{\"object\":\"invoice\",\"id\":\"in_exact\",\"customer\":\""
                 + creation.providerCustomerId()

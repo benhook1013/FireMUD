@@ -568,9 +568,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           "{" + assignment.tenantGameplayTag() + "}:" + execution.request().admissionAttemptId();
       if (connection.getOptions() == null || connection.getOptions().isAutoReconnect())
         throw unavailable();
-      // Translate the local mutation budget into Redis's clock on this exact connection before any
-      // SQL claim is consumed. The Redis sample precedes the local reading, so the cutoff is
-      // conservative whichever way the two clocks differ.
+      // Translate the local mutation budget to this Redis connection's clock before SQL claims.
+      // Sample order accounts for clock offset. The Redis side still needs continuity after TIME.
       // Monotonic anchor taken before the Redis sample bounds the SQL claim below.
       long monotonicBeforeSample = System.nanoTime();
       long redisNow = redisTimeMillis(awaitCommand(commands::time));
@@ -583,15 +582,15 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       if (remainingCommandMillis != null)
         remaining = Math.min(remaining, remainingCommandMillis.getAsLong());
       // Refuse before consuming a single-use SQL claim that Redis could no longer honour.
-      if (mayMutate && remaining <= 0) throw unavailable();
-      // Earliest monotonic instant at which the Redis cutoff can pass: the SQL claim must precede
-      // it, independent of wall-clock steps.
+      if (mayMutate && remaining <= 1) throw unavailable();
+      // Redis TIME is truncated to milliseconds. Reserve one millisecond in the monotonic SQL
+      // cutoff to cover the discarded fraction, independent of wall-clock steps.
       long claimCutoffNanos =
-          monotonicBeforeSample + TimeUnit.MILLISECONDS.toNanos(Math.max(0, remaining));
+          monotonicBeforeSample + TimeUnit.MILLISECONDS.toNanos(Math.max(0, remaining - 1));
       String actualAction = action;
       UUID nonce;
       if ("PREPARE".equals(action)) {
-        var submission = dispatch.issuePreparation();
+        var submission = dispatch.issuePreparation(claimCutoffNanos);
         if (submission == null) {
           // SQL issued all available nonces. Inspect only an existing prepared winner.
           nonce = dispatch.receiptId();

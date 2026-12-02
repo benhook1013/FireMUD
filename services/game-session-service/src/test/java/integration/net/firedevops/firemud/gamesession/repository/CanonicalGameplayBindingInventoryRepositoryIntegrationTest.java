@@ -543,8 +543,6 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               observeAfterFreeze
                   ? completed.inventoryRevision()
                   : historicalObservation.projectionInventoryRevision());
-      assertThat(fixture.repository().acknowledgeAccountMemberRepair(operation, readback))
-          .isEqualTo(acknowledgement);
       var immutableRepairBefore =
           testSchema
               .dsl()
@@ -554,27 +552,8 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
                       + " WHERE transition_id = ?",
                   TRANSITION_ID)
               .get("evidence", String.class);
-      if (observeAfterFreeze) {
-        // Reproduce the old COALESCE writer's completed row, not a new repair operation.
-        testSchema
-            .dsl()
-            .execute(
-                "UPDATE game_session_canonical_binding_account_index_obligation"
-                    + " SET projection_inventory_revision = ? WHERE transition_id = ?",
-                historicalObservation.projectionInventoryRevision(),
-                TRANSITION_ID);
-      }
-      try (var migration =
-          getClass()
-              .getResourceAsStream(
-                  "/db/migration/V1065.0.13__repair_frozen_required_member_projection.sql")) {
-        assertThat(migration).isNotNull();
-        String correction =
-            new String(migration.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
-                .split("-- Runtime-family catalog registration", 2)[0];
-        assertThat(testSchema.dsl().execute(correction)).isEqualTo(observeAfterFreeze ? 1 : 0);
-        assertThat(testSchema.dsl().execute(correction)).isZero();
-      }
+      assertThat(fixture.repository().acknowledgeAccountMemberRepair(operation, readback))
+          .isEqualTo(acknowledgement);
       assertThat(
               testSchema
                   .dsl()

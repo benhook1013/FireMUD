@@ -1743,9 +1743,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void exactRetainedEvaluationOutsideOwnerWindowIsStaleWithoutOwnerMutation() throws Exception {
     try (Session session = session()) {
-      waitForDatabaseTime(session.dsl, session.capacityRequest.evidence().expiresAt());
+      // An expired creating evaluation instead needs a durable, budgeted NO_ACCEPT receipt.
+      var request = session.retainControlledEvaluation(false, null);
+      assertThat(request.evidence().permitsCreation()).isFalse();
+      waitForDatabaseTime(session.dsl, request.evidence().expiresAt());
       assertCapacityRefusalWithoutMutation(
-          session, session.capacityRequest, Status.Code.UNAVAILABLE, "CAPACITY_ADMISSION_STALE");
+          session, request, Status.Code.UNAVAILABLE, "CAPACITY_ADMISSION_STALE");
     }
   }
 
@@ -2615,8 +2618,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               dsl.fetchSingle("SELECT clock_timestamp()")
                   .get(0, java.time.OffsetDateTime.class)
                   .toInstant());
-      serializable.executeWithoutResult(
-          ignored -> new AccountTenantCapacityRepository(dsl).retainPlayerEvaluation(evaluation, null));
+      serializable.executeWithoutResult(ignored ->
+          new AccountTenantCapacityRepository(dsl).retainPlayerEvaluation(evaluation, null));
       return new TenantCapacityAdmission.Request(
               original.identity(),
               original.admissionAttemptId(),

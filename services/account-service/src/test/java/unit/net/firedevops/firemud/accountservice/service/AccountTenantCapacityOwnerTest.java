@@ -126,6 +126,41 @@ class AccountTenantCapacityOwnerTest {
   }
 
   @Test
+  void retainedReservationReadAcceptsExactFenceAboveOneReadOnly() throws Exception {
+    Request request =
+        requestWithCapacityRearmFence(CapacityAdmissionTestFixture.playerRequest(), 2);
+    var f = new Fixture(false, request);
+    f.retainedReservationFence = 2;
+    f.readOnlyTransaction = true;
+    f.readOnlyConnection = true;
+
+    var result =
+        f.owner.readRetainedAdmissionReservation(request, request.evidence().callerWorkload());
+
+    assertThat(result.capacityRearmFence()).isEqualTo(2);
+    assertThat(result.mutationDigest()).isEqualTo(request.mutationDigest());
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+    verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
+  }
+
+  @Test
+  void retainedReservationReadRejectsDifferentFenceWithoutMutation() throws Exception {
+    Request request =
+        requestWithCapacityRearmFence(CapacityAdmissionTestFixture.playerRequest(), 2);
+    var f = new Fixture(false, request);
+    f.retainedReservationFence = 3;
+    f.readOnlyTransaction = true;
+    f.readOnlyConnection = true;
+
+    assertThatThrownBy(() ->
+            f.owner.readRetainedAdmissionReservation(request, request.evidence().callerWorkload()))
+        .hasMessage("ENTITLEMENT_UNAVAILABLE");
+
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+    verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
+  }
+
+  @Test
   void genericNoAcceptCannotReplayAsQuotaDenial() throws Exception {
     var f = new Fixture(false);
     f.existing = false;
@@ -1401,6 +1436,9 @@ class AccountTenantCapacityOwnerTest {
     var f = new Fixture(false, qualifiedRequest(true));
     f.retained = true;
     qualifySources(f);
+    org.mockito.Mockito.doReturn(mock(Record.class))
+        .when(f.dsl)
+        .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
     var cutoff = sourceTokenExpiry(f.request);
     var next =
         new Request(
@@ -1485,11 +1523,10 @@ class AccountTenantCapacityOwnerTest {
   }
 
   @Test
-  void applicationCutoffDuringSourceQualificationRefusesBeforeFreshCapacityDecision() throws Exception {
+  void applicationCutoffDuringSourceQualificationRefusesBeforeFreshCapacityDecision()
+      throws Exception {
     var expiresAt = CapacityAdmissionTestFixture.NOW.plusSeconds(2);
-    var f =
-        new Fixture(
-            false, qualifiedRequest(true, expiresAt.minusMillis(500)));
+    var f = new Fixture(false, qualifiedRequest(true, expiresAt.minusMillis(500)));
     f.existing = false;
     f.retained = true;
     var scope = qualifySources(f).scope();
@@ -1516,11 +1553,10 @@ class AccountTenantCapacityOwnerTest {
   }
 
   @Test
-  void applicationCutoffWhileRetainingQuotaDenialRollsBackWithFreshDatabaseClock() throws Exception {
+  void applicationCutoffWhileRetainingQuotaDenialRollsBackWithFreshDatabaseClock()
+      throws Exception {
     var expiresAt = CapacityAdmissionTestFixture.NOW.plusSeconds(2);
-    var f =
-        new Fixture(
-            false, qualifiedRequest(true, expiresAt.minusMillis(500)));
+    var f = new Fixture(false, qualifiedRequest(true, expiresAt.minusMillis(500)));
     f.existing = false;
     f.retained = true;
     qualifySources(f);
@@ -1632,6 +1668,21 @@ class AccountTenantCapacityOwnerTest {
         .withDigest();
   }
 
+  private static Request requestWithCapacityRearmFence(Request request, long fence) {
+    return new Request(
+            request.identity(),
+            request.admissionAttemptId(),
+            fence,
+            request.targetNamespace(),
+            request.context(),
+            request.operation(),
+            request.priorShape(),
+            request.requestedShape(),
+            request.evidence(),
+            request.capacityDelta(),
+            null)
+        .withDigest();
+  }
 
   /** The exact connect scope expires at the same instant as the capacity evaluation. */
   @SuppressWarnings("unchecked")
@@ -1744,6 +1795,9 @@ class AccountTenantCapacityOwnerTest {
     private boolean databaseExpired;
     private boolean databaseRejectsDeferredCommit;
     private boolean pendingReservation;
+    private long retainedReservationFence = 1;
+    private boolean readOnlyTransaction;
+    private boolean readOnlyConnection;
     private Record originDecision;
     private Record pendingOriginDecision;
 
@@ -1774,9 +1828,11 @@ class AccountTenantCapacityOwnerTest {
           mock(
               Connection.class,
               invocation ->
-                  invocation.getMethod().getName().equals("createStatement")
-                      ? statement
-                      : org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation));
+                  switch (invocation.getMethod().getName()) {
+                    case "createStatement" -> statement;
+                    case "isReadOnly" -> readOnlyConnection;
+                    default -> org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation);
+                  });
       when(connection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_SERIALIZABLE);
       doAnswer(
               invocation -> {
@@ -1791,7 +1847,8 @@ class AccountTenantCapacityOwnerTest {
       when(row.get("admission_id", UUID.class)).thenReturn(request.identity().admissionId());
       when(row.get("admission_attempt_id", UUID.class)).thenReturn(request.admissionAttemptId());
       when(row.get("reservation_id", UUID.class)).thenReturn(reservation);
-      when(row.get("capacity_rearm_fence", Long.class)).thenReturn(1L);
+      when(row.get("capacity_rearm_fence", Long.class))
+          .thenAnswer(ignored -> retainedReservationFence);
       when(row.get("reservation_fence", Long.class)).thenReturn(1L);
       when(row.get("mutation_digest", String.class)).thenReturn(request.mutationDigest());
       when(row.get("canonical_payload", byte[].class))
@@ -1818,7 +1875,9 @@ class AccountTenantCapacityOwnerTest {
           .thenReturn(AccountTenantCapacityRepository.at(evidence.expiresAt()));
       when(evaluation.get("original_paid_cutoff", java.time.OffsetDateTime.class))
           .thenAnswer(ignored ->
-              originalPaidCutoff == null ? null : AccountTenantCapacityRepository.at(originalPaidCutoff));
+              originalPaidCutoff == null
+                  ? null
+                  : AccountTenantCapacityRepository.at(originalPaidCutoff));
       when(dsl.fetchOne(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             String sql = invocation.getArgument(0, String.class);
@@ -1865,14 +1924,7 @@ class AccountTenantCapacityOwnerTest {
           });
       owner =
           new AccountTenantCapacityOwner(
-              dsl,
-              accounts,
-              memberships,
-              issuances,
-              scopes,
-              transactions,
-              clock,
-              namespace);
+              dsl, accounts, memberships, issuances, scopes, transactions, clock, namespace);
     }
   }
 
@@ -1890,16 +1942,20 @@ class AccountTenantCapacityOwnerTest {
         @org.jspecify.annotations.Nullable TransactionDefinition definition) {
       assertThat(definition).isNotNull();
       assertThat(definition.getIsolationLevel())
-          .isEqualTo(TransactionDefinition.ISOLATION_SERIALIZABLE);
+          .isEqualTo(
+              fixture.readOnlyTransaction
+                  ? TransactionDefinition.ISOLATION_REPEATABLE_READ
+                  : TransactionDefinition.ISOLATION_SERIALIZABLE);
       assertThat(definition.getPropagationBehavior())
           .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
       assertThat(definition.getTimeout()).isBetween(1, 5);
       fixture.timeouts.add(definition.getTimeout());
-      assertThat(definition.isReadOnly()).isFalse();
+      assertThat(definition.isReadOnly()).isEqualTo(fixture.readOnlyTransaction);
       fixture.transactionEvents.add("begin");
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.setActualTransactionActive(true);
       TransactionSynchronizationManager.initSynchronization();
+      TransactionSynchronizationManager.setCurrentTransactionReadOnly(fixture.readOnlyTransaction);
       return new SimpleTransactionStatus();
     }
 
@@ -1907,7 +1963,8 @@ class AccountTenantCapacityOwnerTest {
     public void commit(TransactionStatus status) {
       try {
         beforeCommit.run();
-        TransactionSynchronizationUtils.triggerBeforeCommit(false);
+        TransactionSynchronizationUtils.triggerBeforeCommit(
+            TransactionSynchronizationManager.isCurrentTransactionReadOnly());
       } catch (RuntimeException refusal) {
         rollback(status);
         throw refusal;
@@ -1928,6 +1985,7 @@ class AccountTenantCapacityOwnerTest {
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.clearSynchronization();
       TransactionSynchronizationManager.setActualTransactionActive(false);
+      TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
     }
 
     @Override
@@ -1937,6 +1995,7 @@ class AccountTenantCapacityOwnerTest {
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.clearSynchronization();
       TransactionSynchronizationManager.setActualTransactionActive(false);
+      TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
     }
   }
 }
