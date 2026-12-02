@@ -30,6 +30,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
   private static final String TABLE = "game_session_region_runtime_status";
   private static final String PREPARATION_TABLE = "game_session_region_timeline_preparation";
   private static final String FENCE_SEQUENCE = "game_session_region_executor_fence_seq";
+  private final DSLContext sourceDsl;
   private final DSLContext dsl;
 
   private final CanonicalGameplayOriginalNewCapacityExecutionBudget installationBudget;
@@ -40,13 +41,14 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
 
   private CanonicalGameplayRegionRuntimeStatusRepository(
       DSLContext dsl, CanonicalGameplayOriginalNewCapacityExecutionBudget installationBudget) {
-    this.dsl = Objects.requireNonNull(dsl, "dsl");
+    this.sourceDsl = Objects.requireNonNull(dsl, "dsl");
     this.installationBudget = installationBudget;
+    this.dsl = installationBudget == null ? dsl : installationBudget.sql(dsl);
   }
 
   CanonicalGameplayRegionRuntimeStatusRepository forBudget(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return new CanonicalGameplayRegionRuntimeStatusRepository(budget.sql(dsl), budget);
+    return new CanonicalGameplayRegionRuntimeStatusRepository(sourceDsl, budget);
   }
 
   Optional<CanonicalGameplayRegionRuntimeStatus> find(Source source) {
@@ -335,8 +337,12 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     requireNoAmbientTransaction();
     Objects.requireNonNull(preparation, "preparation");
     Objects.requireNonNull(now, "now");
-    // A failed or ambiguous claim never returns its permit; the INITIALIZING row stays held.
-    return dsl.transactionResult(configuration -> {
+    DSLContext claimSql =
+        installationBudget == null
+            ? dsl
+            : installationBudget.sqlWithCommitGuard(sourceDsl, beforeClaim);
+    // A failed or ambiguous commit never returns its permit.
+    return claimSql.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       // Match bridge authorization: inventory and instance runtime before region, then binding.
       if (bindingInventory != null) {

@@ -8,7 +8,7 @@ import static net.firedevops.firemud.gamesession.repository.CanonicalGameplayOri
 import static net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.CAPACITY_EXECUTION_FENCED_INDETERMINATE;
 import static net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED;
 
-import io.grpc.Context;
+import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.CommittedCapacityRequest;
@@ -35,7 +36,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.St
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
-import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaim;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
@@ -348,31 +349,49 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Request request,
       CurrentOwner selected,
       long deadline) {
-    if (budget == null) {
-      noSql();
-      // A returned SQL result proves commit. A result abandoned by the caller cannot
-      // have authorized stub entry and may settle exactly that local claim.
-      return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithAbandonedSettlement(
-          clock,
-          deadline,
-          scoped ->
-              new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-                      dsl, redis, scripts, clock, tags, scoped, null)
-                  .authorizeAccountSend(source, request, selected, deadline),
-          disposition -> disposition == SendDisposition.AUTHORIZE_NEW,
-          (settlement, abandoned) -> {
-            var owner =
+    var claim = claimAccountSend(source, request, selected, deadline, null);
+    if (claim.disposition() == SendDisposition.AUTHORIZE_NEW) claim.finish().accept(true);
+    return claim.disposition();
+  }
+
+  SendClaim claimAccountSend(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      long deadline,
+      Deadline rpcDeadline) {
+    noSql();
+    var finish = new AtomicReference<Consumer<Boolean>>(ignored -> {});
+    SendDisposition disposition =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithAbandonedSettlement(
+            clock,
+            deadline,
+            scoped ->
                 new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-                    dsl, redis, scripts, clock, tags, settlement, null);
-            long settlementDeadline = settlement.absoluteDeadlineMillis();
-            try {
-              owner.retainSkippedSend(source, request, selected, settlementDeadline);
-            } catch (DataAccessException failure) {
-              // Replay the same local CAS within the transferred permit and deadline.
-              owner.retainSkippedSend(source, request, selected, settlementDeadline);
-            }
-          });
-    }
+                        dsl, redis, scripts, clock, tags, scoped, null)
+                    .retainAccountSendClaim(source, request, selected),
+            rpcDeadline,
+            result -> result == SendDisposition.AUTHORIZE_NEW,
+            (settlement, abandoned) -> {
+              var owner =
+                  new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                      dsl, redis, scripts, clock, tags, settlement, null);
+              long settlementDeadline = settlement.absoluteDeadlineMillis();
+              try {
+                owner.retainSkippedSend(source, request, selected, settlementDeadline);
+              } catch (DataAccessException failure) {
+                // Replay the same local CAS within the transferred permit and deadline.
+                owner.retainSkippedSend(source, request, selected, settlementDeadline);
+              }
+            },
+            finish::set);
+    return new SendClaim(disposition, finish.get());
+  }
+
+  private SendDisposition retainAccountSendClaim(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected) {
     budget.check();
     OriginalNewCapacityExecution.requireOriginalNewRequest(request);
     var candidate = source.candidate();
@@ -491,40 +510,6 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
               });
           return null;
         });
-  }
-
-  void settleSkippedSend(
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
-      Request request,
-      CurrentOwner selected,
-      SendClaimNotInvoked skipped) {
-    if (budget != null || !skipped.matches(request)) throw unavailable();
-    settleKnownSkippedSend(source, request, selected);
-  }
-
-  private void settleKnownSkippedSend(
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
-      Request request,
-      CurrentOwner selected) {
-    OriginalNewCapacityExecution.requireOriginalNewRequest(request);
-    // The Account budget has already expired. Only the exact local settlement gets a new budget.
-    Context recovery = Context.current().fork();
-    Context previous = recovery.attach();
-    try {
-      long deadline =
-          Math.addExact(
-              clock.millis(),
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS);
-      try {
-        retainSkippedSend(source, request, selected, deadline);
-      } catch (DataAccessException failure) {
-        // The exact scoped CAS is replay-safe even when the first local commit outcome is lost.
-        if (clock.millis() >= deadline) throw failure;
-        retainSkippedSend(source, request, selected, deadline);
-      }
-    } finally {
-      recovery.detach(previous);
-    }
   }
 
   private void retainSkippedSend(

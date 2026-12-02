@@ -265,8 +265,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Clock clock,
       long explicitDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
+      Deadline enclosingDeadline,
       Predicate<T> needsSettlement,
-      BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> settleAbandoned) {
+      BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> settleAbandoned,
+      Consumer<Consumer<Boolean>> exposePermit) {
     return run(
         clock,
         explicitDeadline,
@@ -280,8 +282,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                   return null;
                 }),
             true,
-            needsSettlement),
-        null);
+            needsSettlement,
+            exposePermit),
+        null,
+        enclosingDeadline);
   }
 
   static <T extends StatefulConnection<?, ?>> T runOwnedRedisConnection(
@@ -301,11 +305,12 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private record OwnedResult<T>(
       BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
       boolean awaitPhysicalRelease,
-      Predicate<T> needsSettlement) {
+      Predicate<T> needsSettlement,
+      Consumer<Consumer<Boolean>> exposePermit) {
     private OwnedResult(
         BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
         boolean awaitPhysicalRelease) {
-      this(disposeAbandoned, awaitPhysicalRelease, null);
+      this(disposeAbandoned, awaitPhysicalRelease, null, null);
     }
   }
 
@@ -411,6 +416,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     budget.onPhysicalRelease = onPhysicalRelease;
     boolean deferRelease = ownedResult != null && ownedResult.needsSettlement() != null;
     budget.releaseDeferred = deferRelease;
+    boolean permitExposed = false;
     var resultClaimed = ownedResult == null ? null : new CompletableFuture<Boolean>();
     Context.CancellationListener listener = ignored -> budget.cancel();
     budget.caller.addListener(listener, Runnable::run);
@@ -489,6 +495,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         // The slot stays reserved until exposure or abandonment wins this deadline check.
         budget.resourcesDrained.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
         budget.check();
+        if (ownedResult.exposePermit() != null && ownedResult.needsSettlement().test(value)) {
+          ownedResult.exposePermit().accept(budget::finishSendClaim);
+          permitExposed = true;
+        }
         resultClaimed.complete(true);
       } else if (resultClaimed != null) {
         resultClaimed.complete(true);
@@ -519,13 +529,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     } finally {
       if (resultClaimed != null) resultClaimed.complete(false);
       budget.caller.removeListener(listener);
-      if (deferRelease) {
-        synchronized (budget.lifecycle) {
-          budget.releaseDeferred = false;
-          if (resultClaimed.join()) budget.settleAfterDrain = null;
-          budget.releaseIfFinished();
-        }
-      }
+      if (deferRelease && !permitExposed) budget.finishSendClaim(resultClaimed.join());
+    }
+  }
+
+  private void finishSendClaim(boolean enteringStub) {
+    synchronized (lifecycle) {
+      if (!releaseDeferred) throw new IllegalStateException("Account send claim already finished");
+      releaseDeferred = false;
+      if (enteringStub) settleAfterDrain = null;
+      releaseIfFinished();
     }
   }
 

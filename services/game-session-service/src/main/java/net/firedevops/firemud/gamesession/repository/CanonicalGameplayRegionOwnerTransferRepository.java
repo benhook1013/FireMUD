@@ -623,7 +623,13 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   }
 
   private boolean claimApply(FenceDispatch dispatch, long claimCutoffNanos) {
-    return sql()
+    var issued = new java.util.concurrent.atomic.AtomicBoolean();
+    return budget()
+        .sqlWithCommitGuard(
+            dsl,
+            () -> {
+              if (issued.get()) requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
+            })
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
@@ -632,8 +638,8 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           if (!dispatch.sealedNonce().equals(row.get("fence_prepare_seal", UUID.class)))
             throw unavailable();
           if (Boolean.TRUE.equals(row.get("fence_apply_issued", Boolean.class))) return false;
-          // Recheck after the locks and again after the write, before commit: a claim that Redis
-          // could no longer honour stays unissued. Only commit latency remains.
+          // Check after acquiring the locks. The guarded connection checks again at commit
+          // admission; once COMMIT enters the driver, an uncertain outcome stays held.
           requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
           if (tx.execute(
                   "UPDATE "
@@ -642,7 +648,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   dispatch.item.transferId(),
                   dispatch.item.ordinal())
               != 1) throw unavailable();
-          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
+          issued.set(true);
           // Only the acknowledged issuer may submit APPLY. Every reconstructed owner observes
           // only.
           return true;
