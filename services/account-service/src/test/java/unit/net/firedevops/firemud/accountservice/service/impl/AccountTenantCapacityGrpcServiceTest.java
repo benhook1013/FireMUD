@@ -562,6 +562,10 @@ class AccountTenantCapacityGrpcServiceTest {
     var request = CapacityAdmissionTestFixture.playerRequest();
     DSLContext dsl = mock();
     Connection connection = mock();
+    boolean connectionRejected =
+        retainedReservation == RetainedReservation.WRITABLE_CONNECTION
+            || retainedReservation == RetainedReservation.AUTOCOMMIT_CONNECTION;
+    if (!connectionRejected) when(connection.createStatement()).thenReturn(mock());
     when(connection.isReadOnly())
         .thenReturn(retainedReservation != RetainedReservation.WRITABLE_CONNECTION);
     when(connection.getAutoCommit())
@@ -678,9 +682,6 @@ class AccountTenantCapacityGrpcServiceTest {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
     verify(dsl).connection(any(ConnectionRunnable.class));
-    boolean connectionRejected =
-        retainedReservation == RetainedReservation.WRITABLE_CONNECTION
-            || retainedReservation == RetainedReservation.AUTOCOMMIT_CONNECTION;
     if (connectionRejected) verify(dsl, never()).fetchOne(reservationSql, reservationKey);
     else verify(dsl).fetchOne(reservationSql, reservationKey);
     verifyNoMoreInteractions(observer);

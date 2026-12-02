@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -702,26 +703,45 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     sources.withholdWorldRead = stalledRead;
     Duration handoffBudget = Duration.ofMillis(1500);
     long handoffDeadline = CLOCK.millis() + handoffBudget.toMillis();
-    long started = System.nanoTime();
-    var originalCutoff =
-        io.grpc.Deadline.after(handoffBudget.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
+    var watchdog = Deadline.after(3500, TimeUnit.MILLISECONDS);
+    var originalCutoff = Deadline.after(handoffBudget.toNanos(), TimeUnit.NANOSECONDS);
     // Spend part of the original budget before dispatch to distinguish a reset from propagation.
     Thread.sleep(Duration.ofMillis(150));
-    assertThatThrownBy(() ->
-            CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-                fixture.dsl(),
-                ownerClient,
-                ownerUri,
-                catalog,
-                original,
-                sources.resolver,
-                transfer,
-                handoffDeadline))
-        .isInstanceOfSatisfying(
-            io.grpc.StatusRuntimeException.class,
-            failure ->
-                assertThat(failure.getStatus().getCode())
-                    .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
+    var workers = Executors.newVirtualThreadPerTaskExecutor();
+    try (var context = Context.ROOT.withCancellation()) {
+      var handoff =
+          workers.submit(
+              context.wrap(() -> {
+                return CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
+                    fixture.dsl(),
+                    ownerClient,
+                    ownerUri,
+                    catalog,
+                    original,
+                    sources.resolver,
+                    transfer,
+                    handoffDeadline);
+              }));
+      try {
+        assertThatThrownBy(() ->
+                handoff.get(watchdog.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS))
+            .as("handoff reports the World RPC deadline before the independent watchdog expires")
+            .isInstanceOf(ExecutionException.class)
+            .cause()
+            .isInstanceOfSatisfying(
+                io.grpc.StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode())
+                        .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
+      } finally {
+        context.cancel(null);
+        handoff.cancel(true);
+        workers.shutdownNow();
+        assertThat(workers.awaitTermination(5, TimeUnit.SECONDS))
+            .as("handoff caller exits before fixture teardown")
+            .isTrue();
+      }
+    }
     assertThat(sources.withheldReadEntered.getCount()).isZero();
     var dispatched = sources.dispatchedWorldReadDeadline;
     assertThat(dispatched).isNotNull();
@@ -730,9 +750,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 originalCutoff.offset(25, java.util.concurrent.TimeUnit.MILLISECONDS)))
         .as("outgoing World RPC deadline honors the original handoff cutoff")
         .isLessThanOrEqualTo(0);
-    // Watchdog only; the deadline assertion above is the bound.
-    assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
-        .isLessThan(3500);
     assertThat(sqlImage()).isEqualTo(beforeSql);
     assertThat(physicalImage()).isEqualTo(beforeRedis);
     assertThat(admin.get(regionLeaseKey)).isNull();

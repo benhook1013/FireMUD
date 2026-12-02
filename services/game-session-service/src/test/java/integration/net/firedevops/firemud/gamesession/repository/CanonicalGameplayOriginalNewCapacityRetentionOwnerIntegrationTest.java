@@ -60,6 +60,12 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
             "sha256:" + "0".repeat(64),
             controlledCapacity.selectedOwnerId(),
             controlledCapacity.selectedOwnerFence());
+    assertThat(changed.transitionId()).isEqualTo(source.candidate().bindingDecisionId());
+    assertThat(changed.request().identity().tenantId())
+        .isEqualTo(source.candidate().bindingIdentity().tenantId());
+    assertThat(changed.candidateDigest())
+        .isNotEqualTo(
+            CanonicalGameplayIssuerMemberV2Codec.sha256(source.candidate().canonicalBytes()));
     String retained = sqlImage();
     Map<String, String> physical = physicalImage();
 
@@ -70,14 +76,19 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     var sealedDispatch = mock(CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch.class);
     when(sealedDispatch.sealed()).thenReturn(true);
 
+    String bindingCheck =
+        CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.class.getName()
+            + ".requireExecutionBinding(";
     assertThatThrownBy(() ->
             redisOwner.prepareTransferReceipt(
                 changed, source.candidate(), assignment, preparedDispatch, deadline()))
-        .isInstanceOf(IllegalStateException.class);
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(bindingCheck);
     assertThatThrownBy(() ->
             redisOwner.applyTransferReceipt(
                 changed, source.candidate(), assignment, sealedDispatch, deadline()))
-        .isInstanceOf(IllegalStateException.class);
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(bindingCheck);
     verifyNoInteractions(noRedis);
     assertThat(admin.type(ascii(capacityKey(assignment)))).isEqualTo("none");
     assertThat(sqlImage()).isEqualTo(retained);
