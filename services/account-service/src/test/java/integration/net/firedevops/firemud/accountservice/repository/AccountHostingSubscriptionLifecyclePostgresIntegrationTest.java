@@ -556,12 +556,20 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.clock(),
             f.owner());
     var databaseNow = one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-    f.clock().advance(Duration.between(f.clock().instant(), databaseNow.minusSeconds(300)));
+    // Keep the original dispatch valid at issuance, then let only the database clock advance.
+    f.clock().advance(Duration.between(f.clock().instant(), databaseNow.minusSeconds(245)));
     var dispatch =
         checkout.prepareConfirmationDispatch(
             CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    assertThat(dispatch.validUntil()).isAfter(databaseNow);
+    org.awaitility.Awaitility.await()
+        .atMost(Duration.ofSeconds(40))
+        .until(() ->
+            !one(c, "SELECT clock_timestamp()")
+                .get(0, OffsetDateTime.class)
+                .toInstant()
+                .isBefore(dispatch.validUntil()));
     assertThat(f.clock().instant()).isBefore(dispatch.validUntil());
-    assertThat(dispatch.validUntil()).isBefore(databaseNow);
     assertSqlState(
         "23514",
         "First-invoice command authorization expired before database claim",
