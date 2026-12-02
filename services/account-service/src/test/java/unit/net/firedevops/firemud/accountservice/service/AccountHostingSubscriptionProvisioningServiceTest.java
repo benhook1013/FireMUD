@@ -381,8 +381,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         });
 
     if ("query failure".equals(policyState)) {
-      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID()))
-          .isSameAs(policyFailure);
+      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID())).isSameAs(policyFailure);
       verify(firstInvoices).findAwaitingPayment(claim);
       verify(repository, never()).deferUnresolved(any());
     } else {
