@@ -1066,30 +1066,41 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
 
   private void assertCommittedTopologyReadsWithoutWaitingOnTheInventoryClock(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource original)
-      throws java.sql.SQLException {
+      throws Exception {
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
     try (var blocker =
         java.sql.DriverManager.getConnection(
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
       blocker.setSchema(schema);
       blocker.setAutoCommit(false);
+      var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
       try (var statement = blocker.createStatement()) {
         statement
             .executeQuery(
                 "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
                     + " WHERE singleton_id=1 FOR UPDATE")
             .close();
-        var observed =
-            inventory.withinTransferRead(
-                CLOCK,
-                deadline(),
-                repository ->
-                    repository.readRegionTransferOriginalSource(fixture.transitionId(), original));
+        var pending =
+            worker.submit(() ->
+                inventory.withinTransferRead(
+                    CLOCK,
+                    deadline(),
+                    repository ->
+                        repository.readRegionTransferOriginalSource(
+                            fixture.transitionId(), original)));
+        var observed = pending.get(6, java.util.concurrent.TimeUnit.SECONDS);
         assertThat(observed.transitionStatus())
             .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
         assertThat(observed.finalReceipt()).isPresent();
       } finally {
-        blocker.rollback();
+        try {
+          blocker.rollback();
+        } finally {
+          worker.shutdownNow();
+          assertThat(worker.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
+              .as("committed topology reader exits before fixture teardown")
+              .isTrue();
+        }
       }
     }
   }

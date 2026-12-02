@@ -19,7 +19,6 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransi
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
-import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -154,7 +153,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
           // The authenticated read can settle a durable denial without waiting for Redis.
           // A positive result is only retained evidence until OPEN and currentness are proved.
           retainedReservation =
-              capacityClient.readRetainedAdmissionOutcome(capacityRequest, absoluteDeadlineMillis);
+              capacityClient.readRetainedAdmissionOutcomeWithinCaller(
+                  capacityRequest, absoluteDeadlineMillis);
         } catch (CapacityRefusedException refusal) {
           // Settlement is deadline-bounded and best effort; the authenticated refusal is kept.
           // Only a durable denial can settle the charge; any other refusal is rethrown as is.
@@ -243,23 +243,15 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
             } else if (precharge) {
               var sendSource = source;
               reservation =
-                  capacityClient.commitWithSendBoundary(
+                  capacityClient.commitWithOwnedSendBoundary(
                       capacityRequest,
                       absoluteDeadlineMillis,
-                      sendClaimDeadline ->
-                          capacityExecution.authorizeAccountSend(
-                              sendSource, capacityRequest, selectedOwner, sendClaimDeadline));
+                      (wall, monotonic) ->
+                          capacityExecution.claimAccountSend(
+                              sendSource, capacityRequest, selectedOwner, wall, monotonic));
             } else {
               reservation = capacityClient.commit(capacityRequest, absoluteDeadlineMillis);
             }
-          } catch (SendClaimNotInvoked skipped) {
-            try {
-              capacityExecution.settleSkippedSend(source, capacityRequest, selectedOwner, skipped);
-            } catch (RuntimeException settlementFailure) {
-              LOG.warn(
-                  "Original NEW Account send was skipped; local evidence settlement unconfirmed");
-            }
-            throw skipped;
           } catch (CapacityRefusedException refusal) {
             if (precharge
                 && refusal.code().supportsDurableDenial()

@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.LongFunction;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc.AccountServiceBlockingStub;
@@ -94,6 +95,24 @@ public final class AccountTenantCapacityClient
   /** Selects exactly one creating send only after its durable local claim has committed. */
   public Result commitWithSendBoundary(
       Request request, long absoluteDeadlineMillis, LongFunction<SendDisposition> authorize) {
+    return commitWithOwnedSendBoundary(
+        request,
+        absoluteDeadlineMillis,
+        (wall, monotonic) -> new SendClaim(authorize.apply(wall), ignored -> {}));
+  }
+
+  /** A creating claim carries the admitted slot until the client decides whether to invoke. */
+  public record SendClaim(SendDisposition disposition, Consumer<Boolean> finish) {
+    public SendClaim {
+      Objects.requireNonNull(disposition);
+      Objects.requireNonNull(finish);
+    }
+  }
+
+  public Result commitWithOwnedSendBoundary(
+      Request request,
+      long absoluteDeadlineMillis,
+      BiFunction<Long, Deadline, SendClaim> authorize) {
     return invoke(
         request,
         absoluteDeadlineMillis,
@@ -109,16 +128,23 @@ public final class AccountTenantCapacityClient
           if (Context.current().isCancelled()) throw Status.CANCELLED.asRuntimeException();
           long sendClaimDeadlineMillis =
               Math.min(absoluteDeadlineMillis, Math.addExact(sampledMillis, remainingMillis));
-          SendDisposition disposition = authorize.apply(sendClaimDeadlineMillis);
-          Status stopped =
-              rpcDeadline.isExpired()
-                  ? Status.DEADLINE_EXCEEDED
-                  : Contexts.statusFromCancelled(Context.current());
-          if (stopped != null) {
-            if (disposition == SendDisposition.AUTHORIZE_NEW) {
-              throw new SendClaimNotInvoked(request, stopped);
+          SendClaim claim = authorize.apply(sendClaimDeadlineMillis, rpcDeadline);
+          SendDisposition disposition = claim.disposition();
+          boolean enteringStub = false;
+          try {
+            Status stopped =
+                rpcDeadline.isExpired()
+                    ? Status.DEADLINE_EXCEEDED
+                    : Contexts.statusFromCancelled(Context.current());
+            if (stopped != null) {
+              if (disposition == SendDisposition.AUTHORIZE_NEW) {
+                throw new SendClaimNotInvoked(request, stopped);
+              }
+              throw stopped.asRuntimeException();
             }
-            throw stopped.asRuntimeException();
+            enteringStub = true;
+          } finally {
+            if (disposition == SendDisposition.AUTHORIZE_NEW) claim.finish().accept(enteringStub);
           }
           return switch (disposition) {
             case AUTHORIZE_NEW ->
@@ -199,17 +225,22 @@ public final class AccountTenantCapacityClient
   public Result readRetainedAdmissionOutcome(Request request, long absoluteDeadlineMillis) {
     Context recovery = Context.current().fork();
     Context previous = recovery.attach();
-    final CommitTenantCapacityAdmissionResponse response;
     try {
-      response =
-          invoke(
-              request,
-              absoluteDeadlineMillis,
-              AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome);
+      return readRetainedAdmissionOutcomeWithinCaller(request, absoluteDeadlineMillis);
     } finally {
       recovery.detach(previous);
     }
-    return readRetainedOutcome(request, response);
+  }
+
+  /** Live admission must respect the incoming cancellation and deadline. */
+  public Result readRetainedAdmissionOutcomeWithinCaller(
+      Request request, long absoluteDeadlineMillis) {
+    return readRetainedOutcome(
+        request,
+        invoke(
+            request,
+            absoluteDeadlineMillis,
+            AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome));
   }
 
   private static Result readRetainedOutcome(

@@ -100,15 +100,13 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     // Real expiry of the incumbent Redis lease, followed by actual grant acquisition and protected
     // installation.
     admin.pexpire(ascii(original.grant.key()), 0);
+    boolean useNativeHandoff = abortAfterCapture || originalReservationExpired;
     var installed =
-        abortAfterCapture && !originalReservationExpired
-            ? resumeAbortedOriginalWithLeaseOwner(transfer, original)
+        useNativeHandoff
+            ? resumeAbortedOriginalWithLeaseOwner(transfer, original, transferClock)
             : installAbortedTransferSuccessor(transfer, original, resumed, transferClock);
     assertThat(installed.ownerInstanceId())
-        .isEqualTo(
-            abortAfterCapture && !originalReservationExpired
-                ? "final-owner-handoff"
-                : "aborted-original-successor");
+        .isEqualTo(useNativeHandoff ? "final-owner-handoff" : "aborted-original-successor");
     assertThat(installed.executorFence()).isGreaterThan(original.status.executorFence());
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
@@ -1336,7 +1334,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
   private net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus
       resumeAbortedOriginalWithLeaseOwner(
           CanonicalGameplayRegionOwnerTransferCoordinator transfer,
-          CanonicalGameplayRegionLeaseOwner.Installation original) {
+          CanonicalGameplayRegionLeaseOwner.Installation original,
+          Clock transferClock) {
     var resumed =
         CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
             fixture.dsl(),
@@ -1346,7 +1345,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             original,
             sources.resolver,
             transfer,
-            deadline());
+            transferClock.millis() + 5000L,
+            transferClock);
     assertThat(resumed.evidence).isNull();
     return resumed.status;
   }

@@ -1545,7 +1545,6 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   @Test
   void freshCapacityBaselineSealsExactDispatchGuardsAndCompleteTriggerEvents() {
     try (Fixture f = fixture("1065")) {
-      var current = f.owner().capture(request());
       var constraints = f.constraints();
       String receiptBinding =
           constraints.get(
@@ -1624,41 +1623,46 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                           "s.executor_fence=NEW.new_owner_fence",
                           "s.lease_token_correlation=NEW.new_lease_correlation",
                           "FOR UPDATE"));
-      Map<String, Integer> expectedEventMasks =
-          Map.of(
-              "game_session_region_owner_transfer_item.gs_region_owner_transfer_item_guard", 31,
-              "game_session_region_owner_transfer.gs_region_transfer_successor_installation", 17,
-              "game_session_original_new_capacity_execution.gs_original_new_capacity_execution_no_truncate",
-                  34);
-      var triggerFacts =
-          f.dsl.fetch(
-              "SELECT c.relname||'.'||t.tgname AS identity,t.tgtype::integer AS event_mask,"
-                  + " t.tgenabled::text AS enabled,t.tgdeferrable,t.tginitdeferred,"
-                  + " 'sha256:'||encode(sha256(convert_to(jsonb_build_array("
-                  + " pg_get_triggerdef(t.oid,true),t.tgenabled,t.tgtype,t.tgdeferrable,t.tginitdeferred"
-                  + " )::text,'UTF8')),'hex') AS digest"
-                  + " FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid"
-                  + " JOIN pg_namespace n ON n.oid=c.relnamespace"
-                  + " WHERE n.nspname=? AND NOT t.tgisinternal",
-              f.schema);
-      expectedEventMasks.forEach((identity, eventMask) -> {
-        var trigger =
-            triggerFacts.stream()
-                .filter(row -> identity.equals(row.get("identity", String.class)))
-                .findFirst()
-                .orElseThrow();
-        boolean deferred = identity.endsWith(".gs_region_transfer_successor_installation");
-        assertThat(trigger.get("event_mask", Integer.class)).isEqualTo(eventMask);
-        assertThat(trigger.get("enabled", String.class)).isEqualTo("O");
-        assertThat(trigger.get("tgdeferrable", Boolean.class)).isEqualTo(deferred);
-        assertThat(trigger.get("tginitdeferred", Boolean.class)).isEqualTo(deferred);
-        assertThat(current.catalog().schemaFacts())
-            .filteredOn(fact -> fact.kind() == FactKind.TRIGGER && fact.identity().equals(identity))
-            .singleElement()
-            .satisfies(fact ->
-                assertThat(fact.definitionDigest()).isEqualTo(trigger.get("digest", String.class)));
-      });
+      assertCapacityTransferTriggerShapes(f);
     }
+  }
+
+  private static void assertCapacityTransferTriggerShapes(Fixture f) {
+    var current = f.owner().capture(request());
+    Map<String, Integer> expectedEventMasks =
+        Map.of(
+            "game_session_region_owner_transfer_item.gs_region_owner_transfer_item_guard", 31,
+            "game_session_region_owner_transfer.gs_region_transfer_successor_installation", 17,
+            "game_session_original_new_capacity_execution.gs_original_new_capacity_execution_no_truncate",
+                34);
+    var triggerFacts =
+        f.dsl.fetch(
+            "SELECT c.relname||'.'||t.tgname AS identity,t.tgtype::integer AS event_mask,"
+                + " t.tgenabled::text AS enabled,t.tgdeferrable,t.tginitdeferred,"
+                + " 'sha256:'||encode(sha256(convert_to(jsonb_build_array("
+                + " pg_get_triggerdef(t.oid,true),t.tgenabled,t.tgtype,t.tgdeferrable,t.tginitdeferred"
+                + " )::text,'UTF8')),'hex') AS digest"
+                + " FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid"
+                + " JOIN pg_namespace n ON n.oid=c.relnamespace"
+                + " WHERE n.nspname=? AND NOT t.tgisinternal",
+            f.schema);
+    expectedEventMasks.forEach((identity, eventMask) -> {
+      var trigger =
+          triggerFacts.stream()
+              .filter(row -> identity.equals(row.get("identity", String.class)))
+              .findFirst()
+              .orElseThrow();
+      boolean deferred = identity.endsWith(".gs_region_transfer_successor_installation");
+      assertThat(trigger.get("event_mask", Integer.class)).isEqualTo(eventMask);
+      assertThat(trigger.get("enabled", String.class)).isEqualTo("O");
+      assertThat(trigger.get("tgdeferrable", Boolean.class)).isEqualTo(deferred);
+      assertThat(trigger.get("tginitdeferred", Boolean.class)).isEqualTo(deferred);
+      assertThat(current.catalog().schemaFacts())
+          .filteredOn(fact -> fact.kind() == FactKind.TRIGGER && fact.identity().equals(identity))
+          .singleElement()
+          .satisfies(fact ->
+              assertThat(fact.definitionDigest()).isEqualTo(trigger.get("digest", String.class)));
+    });
   }
 
   @Test
@@ -1913,6 +1917,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               List.of(
                   "c.account_send_state='RELEASED_UNSENT'",
                   "c.account_send_skipped_at IS NOT NULL")));
+      assertCapacityTransferTriggerShapes(f);
       var insertGuard = f.routines().get("guard_gs_capacity_evidence_charge()");
       assertThat(insertGuard).doesNotContain("game_session_original_new_capacity_execution");
       var sendGuard = f.routines().get("settle_gs_capacity_evidence_charge()");

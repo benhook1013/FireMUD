@@ -204,6 +204,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                 bindingInventory,
                 transferOwner,
                 handoffDeadline,
+                worldDeadline,
                 inventory ->
                     inventory.readRegionTransferOriginal(
                         transitionId, frozenOriginal == null ? null : frozenOriginal.candidate()));
@@ -216,6 +217,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                 bindingInventory,
                 transferOwner,
                 handoffDeadline,
+                worldDeadline,
                 inventory -> readCurrentProvisionalEvidence(inventory, transitionId));
     ResolvedBridgeSource initialResolved =
         retainedOriginal != null
@@ -378,6 +380,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               bindingInventory,
               transferOwner,
               handoffDeadline,
+              worldDeadline,
               inventory -> readCurrentProvisionalEvidence(inventory, transitionId)));
       var redisInitializedPreparation = preparation;
       preparation =
@@ -497,6 +500,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                   bindingInventory,
                   transferOwner,
                   handoffDeadline,
+                  worldDeadline,
                   inventory ->
                       inventory.readRegionTransferOriginalCandidate(transitionId, evidence));
         }
@@ -528,6 +532,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                   bindingInventory,
                   transferOwner,
                   handoffDeadline,
+                  worldDeadline,
                   inventory ->
                       inventory.readRegionTransferOriginal(transitionId, pinnedTransferCandidate));
           transferTopologyCandidate = observed.abortedCandidate();
@@ -682,6 +687,7 @@ final class CanonicalGameplayRegionLeaseOwner {
             bindingInventory,
             transferOwner,
             deadline,
+            worldDeadline,
             inventory ->
                 inventory.readRegionTransferOriginal(
                     pending.transitionId(), pending.transferCandidate()));
@@ -764,6 +770,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               bindingInventory,
               pending.transferOwner(),
               deadline,
+              worldDeadline,
               inventory ->
                   inventory.readRegionTransferOriginal(
                       pending.transitionId(), pending.transferCandidate()));
@@ -1339,6 +1346,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                 bindingInventory,
                 transferOwner,
                 handoffDeadline,
+                worldDeadline,
                 inventory ->
                     inventory
                         .readRegionTransferAbortedCandidate(
@@ -1353,6 +1361,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               bindingInventory,
               transferOwner,
               handoffDeadline,
+              worldDeadline,
               inventory ->
                   readCurrentProvisionalEvidence(inventory, original.transition().transitionId()));
       return resolveExactBridgeSource(request, current.candidate().identity(), worldDeadline)
@@ -1363,6 +1372,7 @@ final class CanonicalGameplayRegionLeaseOwner {
             bindingInventory,
             transferOwner,
             handoffDeadline,
+            worldDeadline,
             inventory ->
                 inventory.readRegionTransferOriginalSource(
                     transferSource.candidate().bindingDecisionId(), transferSource));
@@ -1374,10 +1384,11 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayBindingInventoryRepository bindingInventory,
       CanonicalGameplayRegionOwnerTransferCoordinator transferOwner,
       long handoffDeadline,
+      Deadline enclosingDeadline,
       java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
     return transferOwner == null
         ? read.apply(bindingInventory)
-        : bindingInventory.withinTransferRead(clock, handoffDeadline, read);
+        : bindingInventory.withinTransferRead(clock, handoffDeadline, enclosingDeadline, read);
   }
 
   <T> T readInstallationInventory(
