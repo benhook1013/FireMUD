@@ -679,44 +679,46 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
 
     private ManagedChannel observeWorldReadDeadline(ManagedChannel channel) {
       return new ManagedChannel() {
+        private volatile ManagedChannel delegate = channel;
+
         @Override
         public <RequestT, ResponseT> ClientCall<RequestT, ResponseT> newCall(
             MethodDescriptor<RequestT, ResponseT> method, CallOptions options) {
           if (method.getBareMethodName().equals(withholdWorldRead.rpcMethod))
             dispatchedWorldReadDeadline = options.getDeadline();
-          return channel.newCall(method, options);
+          return delegate.newCall(method, options);
         }
 
         @Override
         public String authority() {
-          return channel.authority();
+          return delegate.authority();
         }
 
         @Override
         public ManagedChannel shutdown() {
-          channel.shutdown();
+          delegate = delegate.shutdown();
           return this;
         }
 
         @Override
         public ManagedChannel shutdownNow() {
-          channel.shutdownNow();
+          delegate = delegate.shutdownNow();
           return this;
         }
 
         @Override
         public boolean isShutdown() {
-          return channel.isShutdown();
+          return delegate.isShutdown();
         }
 
         @Override
         public boolean isTerminated() {
-          return channel.isTerminated();
+          return delegate.isTerminated();
         }
 
         @Override
         public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
-          return channel.awaitTermination(timeout, unit);
+          return delegate.awaitTermination(timeout, unit);
         }
       };
     }
