@@ -155,20 +155,15 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     when(current.status()).thenReturn("provisioning");
     when(current.rowVersion()).thenReturn(1L);
     when(intents.lockForLifecycle(invoice.creationRequestId(), 1)).thenReturn(current);
-    when(dsl.fetchOne(anyString(), eq("price_exact")))
-        .thenReturn(
-            RenewalFixture.row(
-                Map.of(
-                    "provider_price_id",
-                    "price_exact",
-                    "policy_version",
-                    1L,
-                    "quantity",
-                    1L,
-                    "amount",
-                    2400L,
-                    "currency",
-                    "usd")));
+    var policyRow =
+        RenewalFixture.row(
+            Map.of(
+                "provider_price_id", "price_exact",
+                "policy_version", 1L,
+                "quantity", 1L,
+                "amount", 2400L,
+                "currency", "usd"));
+    when(dsl.fetchOne(anyString(), eq("price_exact"))).thenReturn(policyRow);
     var databaseClock = mock(Record.class);
     when(databaseClock.get(0, java.time.OffsetDateTime.class)).thenReturn(storedNow);
     when(dsl.fetchSingle("SELECT clock_timestamp()")).thenReturn(databaseClock);
