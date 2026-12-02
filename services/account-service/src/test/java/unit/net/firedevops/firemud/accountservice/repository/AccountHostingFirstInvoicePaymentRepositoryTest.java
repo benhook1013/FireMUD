@@ -51,6 +51,25 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .isNotEqualTo(invoice("in_exact", "pi_exact", 2500, "usd").digest());
     assertThat(invoice.digest())
         .isNotEqualTo(invoice("in_exact", "pi_exact", 2400, "eur").digest());
+    assertThat(invoice.digest())
+        .isNotEqualTo(
+            invoice("in_exact", "pi_exact", 2400, "usd", "pm_other", 1, invoice.expiresAt())
+                .digest());
+    assertThat(invoice.digest())
+        .isNotEqualTo(
+            invoice("in_exact", "pi_exact", 2400, "usd", "pm_exact", 2, invoice.expiresAt())
+                .digest());
+    assertThat(invoice.digest())
+        .isNotEqualTo(
+            invoice(
+                    "in_exact",
+                    "pi_exact",
+                    2400,
+                    "usd",
+                    "pm_exact",
+                    1,
+                    invoice.expiresAt().plusSeconds(1))
+                .digest());
   }
 
   @Test
@@ -476,6 +495,18 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
 
   private static AccountHostingFirstInvoicePayment invoice(
       String invoice, String intent, long amount, String currency) {
+    return invoice(
+        invoice, intent, amount, currency, "pm_exact", 1, Instant.parse("2026-11-07T23:00:00Z"));
+  }
+
+  private static AccountHostingFirstInvoicePayment invoice(
+      String invoice,
+      String intent,
+      long amount,
+      String currency,
+      String paymentMethod,
+      long billingPolicyVersion,
+      Instant expiresAt) {
     UUID id = UUID.fromString("d4bc0143-4bf9-48ac-86a7-88f422146cfa");
     return new AccountHostingFirstInvoicePayment(
         id,
@@ -486,7 +517,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         1,
         "sub_exact",
         "cus_exact",
-        "pm_exact",
+        paymentMethod,
         invoice,
         intent,
         amount,
@@ -494,10 +525,10 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         "sha256:" + "a".repeat(64),
         "price_exact",
         1,
-        1,
+        billingPolicyVersion,
         "sha256:" + "b".repeat(64),
         false,
         Instant.parse("2026-11-07T00:00:00Z"),
-        Instant.parse("2026-11-07T23:00:00Z"));
+        expiresAt);
   }
 }

@@ -45,6 +45,25 @@ class StripeFirstInvoiceHttpClientTest {
         var transport = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
       server.setSoTimeout(5_000);
+      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), Duration.ofSeconds(2));
+      var observedTransport = mock(HttpClient.class);
+      when(observedTransport.sendAsync(
+              any(HttpRequest.class),
+              org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
+          .thenAnswer(invocation -> {
+            HttpRequest request = invocation.getArgument(0);
+            HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
+            return transport.sendAsync(
+                request, response -> observeBodyBytes(handler.apply(response), bodyBytesObserved));
+          });
+      ReflectionTestUtils.setField(client, "transport", observedTransport);
+      var stripe =
+          com.stripe.StripeClient.builder()
+              .setApiKey("sk_test_controlled")
+              .setApiBase("http://127.0.0.1:" + server.getLocalPort())
+              .setMaxNetworkRetries(0)
+              .setHttpClient(client)
+              .build();
       var peerClosed =
           serverExecutor.submit(() -> {
             try (var peer = server.accept()) {
@@ -96,25 +115,6 @@ class StripeFirstInvoiceHttpClientTest {
               return false;
             }
           });
-      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), Duration.ofSeconds(2));
-      var observedTransport = mock(HttpClient.class);
-      when(observedTransport.sendAsync(
-              any(HttpRequest.class),
-              org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
-          .thenAnswer(invocation -> {
-            HttpRequest request = invocation.getArgument(0);
-            HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
-            return transport.sendAsync(
-                request, response -> observeBodyBytes(handler.apply(response), bodyBytesObserved));
-          });
-      ReflectionTestUtils.setField(client, "transport", observedTransport);
-      var stripe =
-          com.stripe.StripeClient.builder()
-              .setApiKey("sk_test_controlled")
-              .setApiBase("http://127.0.0.1:" + server.getLocalPort())
-              .setMaxNetworkRetries(0)
-              .setHttpClient(client)
-              .build();
       assertTimeoutPreemptively(
           Duration.ofSeconds(5),
           () ->

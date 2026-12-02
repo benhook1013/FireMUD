@@ -230,9 +230,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
     require(
         payment.getPayment() != null && "payment_intent".equals(payment.getPayment().getType()));
     PaymentIntent intent = payment.getPayment().getPaymentIntentObject();
-    if (intent == null) throw refused();
-    require(payment.getPayment().getPaymentIntent().equals(intent.getId()));
     validateIntent(intent, customerId, methodId, livemode);
+    require(intent.getId().equals(payment.getPayment().getPaymentIntent()));
     require(
         invoice.getAmountDue() != null
             && invoice.getAmountDue() > 0
@@ -279,6 +278,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
         intent != null
             && "payment_intent".equals(intent.getObject())
             && intent.getId() != null
+            && intent.getId().matches("pi_[A-Za-z0-9]{1,251}")
             && customer.equals(intent.getCustomer())
             && method.equals(intent.getPaymentMethod())
             && Boolean.valueOf(live).equals(intent.getLivemode())
