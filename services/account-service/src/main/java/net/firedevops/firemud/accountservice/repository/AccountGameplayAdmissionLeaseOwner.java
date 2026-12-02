@@ -220,9 +220,8 @@ public final class AccountGameplayAdmissionLeaseOwner {
 
     // Complete the paid observation outside SQL before reading either Game Session authority.
     // The decision or published target can change while the provider read is in flight.
-    AccountGameplayAdmissionCurrentSources.Observed observed;
     try {
-      observed = prepareCurrentSources(caller, tenantId(lease));
+      prepareCurrentSources(caller, tenantId(lease));
       Evidence decision = decisionReadClient.read(request.bindingDecisionId(), lease);
       requireDecisionMatchesLease(decision, request.bindingDecisionId(), lease, caller, peer);
       PublishedRealmEvidence published =
