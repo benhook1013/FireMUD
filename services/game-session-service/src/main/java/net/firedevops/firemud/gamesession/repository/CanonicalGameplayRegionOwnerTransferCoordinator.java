@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import java.time.Clock;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -160,20 +161,13 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           var verifiedInstallation = new AtomicReference<CanonicalGameplayRegionRuntimeStatus>();
           owner.withTransferReadback(reader -> {
             var before = observe(first.getFirst(), budget);
-            // Keep one authenticated non-reconnecting connection through the full inventory
-            // check, SQL commit and completed readback.
-            var page = first;
-            while (!page.isEmpty()) {
-              budget.check();
-              for (var item : page) {
-                var actual = reader.readTransferFence(item, budget.absoluteDeadlineMillis());
-                repository.requireRetainedPhysical(item, actual);
-              }
-              page = repository.page(transferId, page.getLast().ordinal());
-            }
-            var after = observe(first.getFirst(), budget);
-            var proof =
-                repository.qualify(transferId, before, after, budget.absoluteDeadlineMillis());
+            // Keep one authenticated non-reconnecting connection across verification and SQL
+            // commit.
+            var inventory =
+                readProtectedInventory(
+                    first, ordinal -> repository.page(transferId, ordinal), before, budget, reader);
+            var after = inventory.primaryAfter();
+            var proof = repository.qualify(transferId, before, after, inventory.freshUntil());
             var installed =
                 new CanonicalGameplayRegionRuntimeStatusRepository(
                         budget.sqlWithCommitGuard(dsl, proof::requireFresh))
@@ -231,26 +225,77 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
     var first = firstPage.getFirst();
     var before = observe(first, budget);
     if (!before.incarnationDigest().equals(completed.incarnationDigest())) throw held();
-    var page = firstPage;
-    while (!page.isEmpty()) {
-      for (var item : page) {
-        budget.check();
-        repository.requireRetainedPhysical(
-            item, reader.readTransferFence(item, budget.absoluteDeadlineMillis()));
-      }
-      page = repository.completedPage(transferId, page.getLast().ordinal());
-    }
-    var after = observe(first, budget);
-    if (!after.incarnationDigest().equals(completed.incarnationDigest())
+    var inventory =
+        readProtectedInventory(
+            firstPage,
+            ordinal -> repository.completedPage(transferId, ordinal),
+            before,
+            budget,
+            reader);
+    if (!inventory.primaryAfter().incarnationDigest().equals(completed.incarnationDigest())
         || !completed.equals(
             repository.completedSuccessor(
                 transferId,
                 completed.status().ownerInstanceId(),
                 completed.status().leaseTokenCorrelation()))
         // The final observation must still be live when the successor is accepted.
-        || clock.millis() >= after.expiresAtEpochMillis()) {
+        || clock.millis() >= inventory.freshUntil()) {
       throw held();
     }
+  }
+
+  private record NamespaceAnchor(
+      CanonicalGameplayRegionOwnerTransferRepository.Item item,
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before) {}
+
+  private record ProtectedInventory(
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation primaryAfter,
+      long freshUntil) {}
+
+  private ProtectedInventory readProtectedInventory(
+      List<CanonicalGameplayRegionOwnerTransferRepository.Item> firstPage,
+      Function<Long, List<CanonicalGameplayRegionOwnerTransferRepository.Item>> nextPage,
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation primaryBefore,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      CanonicalGameplayOriginalNewCapacityExecutionOwner reader) {
+    var primary = firstPage.getFirst();
+    String primaryNamespace = primary.assignment().workloadNamespace();
+    var scopes = new LinkedHashMap<String, NamespaceAnchor>();
+    scopes.put(primaryNamespace, new NamespaceAnchor(primary, primaryBefore));
+    var page = firstPage;
+    while (!page.isEmpty()) {
+      for (var item : page) {
+        budget.check();
+        String namespace = item.assignment().workloadNamespace();
+        if (!scopes.containsKey(namespace)) {
+          var before = observe(item, budget);
+          if (!before.incarnationDigest().equals(primaryBefore.incarnationDigest())) throw held();
+          scopes.put(namespace, new NamespaceAnchor(item, before));
+        }
+        // Each item still needs its exact retained SQL and physical receipt. Namespace evidence
+        // brackets these reads on the same authenticated non-reconnecting Redis connection.
+        repository.requireRetainedPhysical(
+            item, reader.readTransferFence(item, budget.absoluteDeadlineMillis()));
+      }
+      page = nextPage.apply(page.getLast().ordinal());
+    }
+    long freshUntil = budget.absoluteDeadlineMillis();
+    CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation primaryAfter = null;
+    for (var entry : scopes.entrySet()) {
+      var anchor = entry.getValue();
+      var after = observe(anchor.item(), budget);
+      if (!after.incarnationDigest().equals(primaryBefore.incarnationDigest())
+          || !after
+              .regionOwnerTransferContext()
+              .equals(anchor.before().regionOwnerTransferContext())) throw held();
+      freshUntil =
+          Math.min(
+              freshUntil,
+              Math.min(anchor.before().expiresAtEpochMillis(), after.expiresAtEpochMillis()));
+      if (primaryNamespace.equals(entry.getKey())) primaryAfter = after;
+    }
+    if (clock.millis() >= freshUntil) throw held();
+    return new ProtectedInventory(Objects.requireNonNull(primaryAfter), freshUntil);
   }
 
   private CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation observe(
