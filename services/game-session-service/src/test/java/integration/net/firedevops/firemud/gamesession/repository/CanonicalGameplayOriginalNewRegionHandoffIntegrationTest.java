@@ -624,8 +624,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-  void committedOriginalStartsHandoffWithoutAnExistingTransfer(boolean lostConfirmation)
+  @org.junit.jupiter.params.provider.EnumSource(EmptyHandoffFault.class)
+  void committedOriginalStartsHandoffWithoutAnExistingTransfer(EmptyHandoffFault fault)
       throws Exception {
     repairAccountMember();
     bridge();
@@ -655,7 +655,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     byte[] session = admin.get(ascii(installation.sessionKey()));
 
     admin.pexpire(ascii(original.grant.key()), 0);
-    var successor = lostConfirmation ? recoverEmptyTransfer(original) : actualTransferHandoff();
+    var successor =
+        fault == EmptyHandoffFault.NONE
+            ? actualTransferHandoff()
+            : recoverEmptyTransfer(original, fault);
 
     assertThat(successor.evidence).isNull();
     assertThat(successor.status.executorFence()).isGreaterThan(original.status.executorFence());
@@ -669,29 +672,57 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         .containsExactly(terminal.canonicalReadback());
   }
 
+  private enum EmptyHandoffFault {
+    NONE,
+    BEFORE_INSTALL_COMMIT,
+    AFTER_INSTALL_COMMIT
+  }
+
   private CanonicalGameplayRegionLeaseOwner.Installation recoverEmptyTransfer(
-      CanonicalGameplayRegionLeaseOwner.Installation original) throws Exception {
+      CanonicalGameplayRegionLeaseOwner.Installation original, EmptyHandoffFault fault)
+      throws Exception {
     var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
     var failedOnce = new java.util.concurrent.atomic.AtomicBoolean();
     CanonicalGameplayRegionIncarnationSource incarnation =
         scope -> {
           var current = statusRepository.find(original.source).orElseThrow();
-          if (current.executorFence().compareTo(original.status.executorFence()) > 0
+          if (fault == EmptyHandoffFault.AFTER_INSTALL_COMMIT
+              && current.executorFence().compareTo(original.status.executorFence()) > 0
               && failedOnce.compareAndSet(false, true)) {
             throw new IllegalStateException("Controlled post-install verification unavailable");
           }
           return original.incarnation;
         };
-    var repository = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
+    var installerSql =
+        org.jooq.impl.DSL.using(
+            fixture
+                .dsl()
+                .configuration()
+                .derive(
+                    new DefaultExecuteListener() {
+                      @Override
+                      public void executeStart(org.jooq.ExecuteContext context) {
+                        String sql = context.sql();
+                        if (fault == EmptyHandoffFault.BEFORE_INSTALL_COMMIT
+                            && sql != null
+                            && sql.startsWith(
+                                "UPDATE game_session_region_runtime_status SET executor_fence")
+                            && failedOnce.compareAndSet(false, true)) {
+                          throw new IllegalStateException(
+                              "Controlled refusal before empty owner installation");
+                        }
+                      }
+                    }));
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(installerSql, CLOCK, tags);
     var receiver =
         new CanonicalGameplayControlledRegionTransferObservationFixture()
             .receiver(repository, tags);
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
-            fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
+            installerSql, CLOCK, repository, capacityOwner(), receiver);
     var owner =
         CanonicalGameplayRegionLeaseOwnerFactory.compose(
-            fixture.dsl(),
+            installerSql,
             ownerClient,
             ownerUri,
             catalog,
@@ -716,7 +747,12 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(failedOnce).isTrue();
     var installed = statusRepository.find(original.source).orElseThrow();
     var successor = owner.resumeCompletedTransfer(interrupted, deadline());
-    assertThat(successor.status).isEqualTo(installed);
+    if (fault == EmptyHandoffFault.BEFORE_INSTALL_COMMIT) {
+      assertThat(installed).isEqualTo(original.status);
+      assertThat(successor.status.executorFence()).isGreaterThan(installed.executorFence());
+    } else {
+      assertThat(successor.status).isEqualTo(installed);
+    }
     assertThat(
             fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
         .isZero();

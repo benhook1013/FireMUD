@@ -154,6 +154,24 @@ BEGIN
 END;
 $$;
 
+-- A proven local skipped send is terminal even while the original send window remains open.
+CREATE OR REPLACE FUNCTION gs_region_has_unsettled_capacity_charge(
+    p_tenant UUID, p_game UUID, p_region UUID)
+RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=p_tenant AND b.game_instance_id=p_game AND b.region_id=p_region
+          AND c.account_denial_id IS NULL
+          AND NOT COALESCE(c.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
+              AND (c.account_send_evidence_expires_at <= clock_timestamp()
+                  OR c.account_unsent_released_at >= c.account_send_evidence_expires_at
+                  OR (c.account_send_state='RELEASED_UNSENT' AND c.account_send_skipped_at IS NOT NULL)), false)
+          AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id));
+$$;
+
 -- Runtime-family catalog registration
 CREATE OR REPLACE FUNCTION gs_runtime_family_catalog_installers()
 RETURNS TABLE (version TEXT, script TEXT)

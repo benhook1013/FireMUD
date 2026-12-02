@@ -412,6 +412,35 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void cancellationAtTheLocalSendGateKeepsExactClaimProofWithoutCallingAccount() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    try (var client = client(server);
+        var context = Context.current().withCancellation()) {
+      client.init();
+      var request = CapacityAdmissionTestFixture.playerRequest();
+      assertThatThrownBy(() ->
+              context.call(() ->
+                  client.commitWithSendBoundary(
+                      request,
+                      deadline(),
+                      ignored -> {
+                        context.cancel(null);
+                        return AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW;
+                      })))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityClient.SendClaimNotInvoked.class,
+              proof -> {
+                assertThat(proof.matches(request)).isTrue();
+                assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+              });
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void deadlineFromInvokedCommitDoesNotSupplyAnUninvokedClaimWitness() throws Exception {
     var calls = new AtomicInteger();
     Server server =

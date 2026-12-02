@@ -147,15 +147,24 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
         budget -> {
           var first = repository.page(transferId, -1);
           if (first.isEmpty()) {
-            return new CanonicalGameplayRegionRuntimeStatusRepository(budget.sql(dsl))
-                .installOwner(
-                    source,
-                    prior.regionEpoch(),
-                    prior,
-                    leaseCorrelation,
-                    ownerService,
-                    ownerInstanceId,
-                    clock.instant());
+            var proof = repository.qualifyTerminalOnly(transferId, source, prior, budget);
+            var installed =
+                new CanonicalGameplayRegionRuntimeStatusRepository(
+                        budget.sqlWithCommitGuard(dsl, proof::requireFresh))
+                    .installOwner(
+                        source,
+                        prior.regionEpoch(),
+                        prior,
+                        leaseCorrelation,
+                        ownerService,
+                        ownerInstanceId,
+                        clock.instant(),
+                        proof);
+            var completed =
+                repository.completedSuccessor(transferId, ownerInstanceId, leaseCorrelation);
+            if (!installed.equals(completed.status())) throw held();
+            repository.requireTerminalOnlyCompletion(transferId, completed);
+            return installed;
           }
           var owner = capacity.forTransferBudget(budget);
           var verifiedInstallation = new AtomicReference<CanonicalGameplayRegionRuntimeStatus>();
@@ -167,7 +176,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                 readProtectedInventory(
                     first, ordinal -> repository.page(transferId, ordinal), before, budget, reader);
             var after = inventory.primaryAfter();
-            var proof = repository.qualify(transferId, before, after, inventory.freshUntil());
+            var proof = repository.qualify(transferId, before, after, inventory.freshness());
             var installed =
                 new CanonicalGameplayRegionRuntimeStatusRepository(
                         budget.sqlWithCommitGuard(dsl, proof::requireFresh))
@@ -238,8 +247,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                 transferId,
                 completed.status().ownerInstanceId(),
                 completed.status().leaseTokenCorrelation()))
-        // The final observation must still be live when the successor is accepted.
-        || clock.millis() >= inventory.freshUntil()) {
+        || inventory.freshness().isExpired(clock)) {
       throw held();
     }
   }
@@ -250,7 +258,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
 
   private record ProtectedInventory(
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation primaryAfter,
-      long freshUntil) {}
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness freshness) {}
 
   private ProtectedInventory readProtectedInventory(
       List<CanonicalGameplayRegionOwnerTransferRepository.Item> firstPage,
@@ -279,7 +287,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       }
       page = nextPage.apply(page.getLast().ordinal());
     }
-    long freshUntil = budget.absoluteDeadlineMillis();
+    var freshness = CanonicalGameplayRegionOwnerTransferRepository.Freshness.forOperation(budget);
     CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation primaryAfter = null;
     for (var entry : scopes.entrySet()) {
       var anchor = entry.getValue();
@@ -288,14 +296,11 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           || !after
               .regionOwnerTransferContext()
               .equals(anchor.before().regionOwnerTransferContext())) throw held();
-      freshUntil =
-          Math.min(
-              freshUntil,
-              Math.min(anchor.before().expiresAtEpochMillis(), after.expiresAtEpochMillis()));
+      freshness = freshness.limitTo(anchor.before()).limitTo(after);
       if (primaryNamespace.equals(entry.getKey())) primaryAfter = after;
     }
-    if (clock.millis() >= freshUntil) throw held();
-    return new ProtectedInventory(Objects.requireNonNull(primaryAfter), freshUntil);
+    if (freshness.isExpired(clock)) throw held();
+    return new ProtectedInventory(Objects.requireNonNull(primaryAfter), freshness);
   }
 
   private CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation observe(

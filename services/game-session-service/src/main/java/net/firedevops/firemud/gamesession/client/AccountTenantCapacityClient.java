@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.client;
 
 import io.grpc.Context;
+import io.grpc.Contexts;
 import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
@@ -105,14 +106,19 @@ public final class AccountTenantCapacityClient
           if (remainingMillis <= 0) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
+          if (Context.current().isCancelled()) throw Status.CANCELLED.asRuntimeException();
           long sendClaimDeadlineMillis =
               Math.min(absoluteDeadlineMillis, Math.addExact(sampledMillis, remainingMillis));
           SendDisposition disposition = authorize.apply(sendClaimDeadlineMillis);
-          if (rpcDeadline.isExpired()) {
+          Status stopped =
+              rpcDeadline.isExpired()
+                  ? Status.DEADLINE_EXCEEDED
+                  : Contexts.statusFromCancelled(Context.current());
+          if (stopped != null) {
             if (disposition == SendDisposition.AUTHORIZE_NEW) {
-              throw new SendClaimNotInvoked(request);
+              throw new SendClaimNotInvoked(request, stopped);
             }
-            throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+            throw stopped.asRuntimeException();
           }
           return switch (disposition) {
             case AUTHORIZE_NEW ->
@@ -128,8 +134,8 @@ public final class AccountTenantCapacityClient
     private final UUID attemptId;
     private final String mutationDigest;
 
-    private SendClaimNotInvoked(Request request) {
-      super(Status.DEADLINE_EXCEEDED);
+    private SendClaimNotInvoked(Request request, Status stopped) {
+      super(stopped);
       attemptId = request.admissionAttemptId();
       mutationDigest = request.mutationDigest();
     }
