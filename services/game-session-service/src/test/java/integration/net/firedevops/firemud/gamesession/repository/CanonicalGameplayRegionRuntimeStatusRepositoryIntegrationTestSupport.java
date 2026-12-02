@@ -378,6 +378,18 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       this(new DefaultExecuteListener());
     }
 
+    TransferSqlProof(Duration accountEvidenceRemainingWindow) throws Exception {
+      this(
+          new DefaultExecuteListener(),
+          TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+          TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+          TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+          TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS,
+          TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
+          false,
+          accountEvidenceRemainingWindow);
+    }
+
     TransferSqlProof(boolean useTypedCapacityLease) throws Exception {
       this(
           new DefaultExecuteListener(),
@@ -386,7 +398,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
           TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS,
           TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
-          useTypedCapacityLease);
+          useTypedCapacityLease,
+          null);
     }
 
     TransferSqlProof(int maximumRecords, long maximumBindingBytes, int maximumRetainedRecords)
@@ -440,7 +453,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           maximumRetainedRecords,
           maximumTransfers,
           maximumItems,
-          false);
+          false,
+          null);
     }
 
     private TransferSqlProof(
@@ -450,7 +464,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         int maximumRetainedRecords,
         int maximumTransfers,
         int maximumItems,
-        boolean useTypedCapacityLease)
+        boolean useTypedCapacityLease,
+        Duration accountEvidenceRemainingWindow)
         throws Exception {
       String password = UUID.randomUUID().toString();
       try (var administrator =
@@ -605,7 +620,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
             assignment.tenantId(),
             maximumTransfers,
             maximumItems);
-        execution = newControlledExecution();
+        execution = newControlledExecution(accountEvidenceRemainingWindow);
         if (useTypedCapacityLease) {
           assertThat(execution.request().evidence().fields().get("authorityTuple"))
               .isEqualTo(admission.candidate().leaseEvidence().carrier().get("authorityTuple"));
@@ -635,9 +650,26 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     }
 
     OriginalNewCapacityExecution newControlledExecution() {
+      return newControlledExecution(null);
+    }
+
+    private OriginalNewCapacityExecution newControlledExecution(
+        Duration accountEvidenceRemainingWindow) {
+      Clock evidenceClock = clock;
+      if (accountEvidenceRemainingWindow != null) {
+        if (accountEvidenceRemainingWindow.isZero()
+            || accountEvidenceRemainingWindow.isNegative()
+            || accountEvidenceRemainingWindow.compareTo(Duration.ofSeconds(15)) >= 0) {
+          throw new IllegalArgumentException("A shorter positive evidence window is required");
+        }
+        // The controlled capacity factory evaluates evidence at the supplied time and gives it
+        // a 15-second maximum lifetime.
+        evidenceClock =
+            Clock.offset(clock, accountEvidenceRemainingWindow.minus(Duration.ofSeconds(15)));
+      }
       var controlled =
           CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(
-              admission, clock);
+              admission, evidenceClock);
       return withSelectedOwner(controlled);
     }
 
@@ -996,21 +1028,21 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     }
 
     void verifyPage(UUID id) {
-      long cursor =
-          transfers.within(transferDeadline(), ignored -> transfers.verificationCursor(id));
-      var page = transfers.within(transferDeadline(), ignored -> transfers.page(id, cursor));
-      assertThat(page.size()).isLessThanOrEqualTo(32);
-      for (var item : page) {
-        var before = receiver.observeForRegionOwnerTransfer(id, item.ordinal(), transferDeadline());
-        var actual = capacity(sql).readTransferFence(item, transferDeadline());
-        var after = receiver.observeForRegionOwnerTransfer(id, item.ordinal(), transferDeadline());
-        transfers.within(
-            transferDeadline(),
-            ignored -> {
+      transfers.within(
+          transferDeadline(),
+          budget -> {
+            long cursor = transfers.verificationCursor(id);
+            var page = transfers.page(id, cursor);
+            assertThat(page.size()).isLessThanOrEqualTo(32);
+            var owner = capacity(sql).forTransferBudget(budget);
+            for (var item : page) {
+              var before = receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+              var actual = owner.readTransferFence(item, budget.absoluteDeadlineMillis());
+              var after = receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
               transfers.retainVerification(item, actual, before, after);
-              return null;
-            });
-      }
+            }
+            return null;
+          });
     }
 
     CanonicalGameplayRegionRuntimeStatus install(UUID id) {

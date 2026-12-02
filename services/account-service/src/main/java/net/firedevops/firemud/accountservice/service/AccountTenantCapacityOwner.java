@@ -167,21 +167,27 @@ public final class AccountTenantCapacityOwner {
     request.requireStructurallyValid();
     requireSupportedShape(request);
     if (!request.evidence().permitsCreation()) throw unavailable();
+    Context caller = Context.current();
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()
-        || Context.current().isCancelled()) throw unavailable();
+        || caller.isCancelled()) throw unavailable();
+    Deadline deadline = transactionDeadline(caller);
     try {
+      var read = withTimeout(retainedAdmissionReadTransaction, remainingMillis(deadline));
       Result result =
-          retainedAdmissionReadTransaction.execute(status -> {
-            if (Context.current().isCancelled()) throw unavailable();
+          read.execute(status -> {
+            if (caller.isCancelled() || deadline.isExpired()) throw unavailable();
             dsl.connection(connection -> {
-              if (connection.getAutoCommit() || !connection.isReadOnly()) throw unavailable();
+              if (connection.getAutoCommit() || !connection.isReadOnly() || caller.isCancelled())
+                throw unavailable();
+              setStatementTimeout(connection, remainingMillis(deadline));
             });
+            if (caller.isCancelled() || deadline.isExpired()) throw unavailable();
             Record reservation = capacity.findForReplayReadOnly(request.identity());
             if (reservation == null) throw unavailable();
             return capacity.exactReadOnly(request, reservation);
           });
-      if (result == null) throw unavailable();
+      if (result == null || caller.isCancelled() || deadline.isExpired()) throw unavailable();
       return result;
     } catch (CapacityException failure) {
       // A mismatch is not exact reservation evidence.
@@ -530,15 +536,7 @@ public final class AccountTenantCapacityOwner {
 
   private <T> T commitWithFreshSnapshot(Supplier<T> action) {
     Context caller = Context.current();
-    Deadline localDeadline = Deadline.after(TRANSACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-    Deadline incoming = caller.getDeadline();
-    // Pick the sooner deadline without comparing their tickers.
-    Deadline retryDeadline =
-        incoming != null
-                && incoming.timeRemaining(TimeUnit.NANOSECONDS)
-                    < localDeadline.timeRemaining(TimeUnit.NANOSECONDS)
-            ? incoming
-            : localDeadline;
+    Deadline retryDeadline = transactionDeadline(caller);
     if (caller.isCancelled() || retryDeadline.isExpired()) throw unavailable();
     for (int attempt = 1; ; attempt++) {
       try {
@@ -613,15 +611,8 @@ public final class AccountTenantCapacityOwner {
   private <T> T inTransaction(Supplier<T> action, Deadline budget) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
-    long remainingMillis = budget.timeRemaining(TimeUnit.MILLISECONDS);
-    if (remainingMillis <= 0) throw unavailable();
-    var attempt =
-        new TransactionTemplate(
-            Objects.requireNonNull(transaction.getTransactionManager()), transaction);
-    // Spring times statements only in whole seconds, so it is a backstop; PostgreSQL bounds
-    // each statement by the remaining milliseconds.
-    attempt.setTimeout(
-        (int) Math.min(TRANSACTION_TIMEOUT_SECONDS, Math.ceilDiv(remainingMillis, 1000)));
+    long remainingMillis = remainingMillis(budget);
+    var attempt = withTimeout(transaction, remainingMillis);
     try {
       return Objects.requireNonNull(
           attempt.execute(status -> {
@@ -631,9 +622,7 @@ public final class AccountTenantCapacityOwner {
                   || connection.isReadOnly()
                   || connection.getTransactionIsolation() != Connection.TRANSACTION_SERIALIZABLE)
                 throw unavailable();
-              try (var statement = connection.createStatement()) {
-                statement.execute("SET LOCAL statement_timeout = " + remainingMillis);
-              }
+              setStatementTimeout(connection, remainingMillis);
             });
             return action.get();
           }));
@@ -641,6 +630,40 @@ public final class AccountTenantCapacityOwner {
       if (capacityAttemptFreshnessFailure(failure))
         throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
       throw failure;
+    }
+  }
+
+  private static Deadline transactionDeadline(Context caller) {
+    Deadline local = Deadline.after(TRANSACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    Deadline incoming = caller.getDeadline();
+    // Pick the sooner deadline without comparing their tickers.
+    return incoming != null
+            && incoming.timeRemaining(TimeUnit.NANOSECONDS)
+                < local.timeRemaining(TimeUnit.NANOSECONDS)
+        ? incoming
+        : local;
+  }
+
+  private static long remainingMillis(Deadline budget) {
+    long remaining = budget.timeRemaining(TimeUnit.MILLISECONDS);
+    if (remaining <= 0) throw unavailable();
+    return remaining;
+  }
+
+  private static TransactionTemplate withTimeout(
+      TransactionTemplate template, long remainingMillis) {
+    var attempt =
+        new TransactionTemplate(Objects.requireNonNull(template.getTransactionManager()), template);
+    // Spring's whole-second timeout is a backstop for PostgreSQL's millisecond statement timeout.
+    attempt.setTimeout(
+        (int) Math.min(TRANSACTION_TIMEOUT_SECONDS, Math.ceilDiv(remainingMillis, 1000)));
+    return attempt;
+  }
+
+  private static void setStatementTimeout(Connection connection, long remainingMillis)
+      throws SQLException {
+    try (var statement = connection.createStatement()) {
+      statement.execute("SET LOCAL statement_timeout = " + remainingMillis);
     }
   }
 }

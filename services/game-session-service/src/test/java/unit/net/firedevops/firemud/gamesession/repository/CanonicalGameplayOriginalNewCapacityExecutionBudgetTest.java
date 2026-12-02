@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -220,36 +221,69 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
-  void scopedCommitGuardRechecksDeadlineAfterCallback() throws SQLException {
+  void scopedCommitGuardRechecksDeadlineAfterCallback() throws Exception {
     ConnectionProvider provider = mock();
     Connection raw = mock();
     when(provider.acquire()).thenReturn(raw);
     var wall = new AtomicLong(10_000L);
     Clock clock = mock();
     when(clock.millis()).thenAnswer(ignored -> wall.get());
-    long deadlineMillis = wall.get() + 2_000L;
+    long deadlineMillis = wall.get() + 5_000L;
     DSLContext source = source(provider);
+    var guardEntered = new CompletableFuture<Thread>();
+    var expireGuard = new CountDownLatch(1);
+    var commitFailure = new CompletableFuture<Throwable>();
+    var callerFailure = new CompletableFuture<Throwable>();
 
-    assertThatThrownBy(() ->
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                clock,
-                deadlineMillis,
-                budget -> {
-                  ConnectionProvider scoped =
-                      budget
-                          .sqlWithCommitGuard(source, () -> wall.set(deadlineMillis))
-                          .configuration()
-                          .connectionProvider();
-                  Connection connection = java.util.Objects.requireNonNull(scoped.acquire());
-                  assertThatThrownBy(connection::commit)
-                      .isInstanceOf(
-                          CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable
-                              .class);
-                  org.assertj.core.api.Assertions.assertThatCode(connection::rollback)
-                      .doesNotThrowAnyException();
-                  scoped.release(connection);
-                  return null;
-                }))
+    var caller =
+        Thread.ofVirtual()
+            .start(() ->
+                callerFailure.complete(
+                    catchThrowable(() ->
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                            clock,
+                            deadlineMillis,
+                            budget -> {
+                              ConnectionProvider scoped =
+                                  budget
+                                      .sqlWithCommitGuard(
+                                          source,
+                                          () -> {
+                                            guardEntered.complete(Thread.currentThread());
+                                            awaitUninterruptibly(expireGuard);
+                                            wall.set(deadlineMillis);
+                                          })
+                                      .configuration()
+                                      .connectionProvider();
+                              Connection connection =
+                                  java.util.Objects.requireNonNull(scoped.acquire());
+                              try {
+                                commitFailure.complete(catchThrowable(connection::commit));
+                                org.assertj.core.api.Assertions.assertThatCode(connection::rollback)
+                                    .doesNotThrowAnyException();
+                              } finally {
+                                scoped.release(connection);
+                              }
+                              return null;
+                            }))));
+    Thread worker;
+    try {
+      worker = guardEntered.get(2, TimeUnit.SECONDS);
+      Awaitility.await()
+          .atMost(2, TimeUnit.SECONDS)
+          .until(() ->
+              caller.getState() == Thread.State.TIMED_WAITING
+                  && java.util.Arrays.stream(caller.getStackTrace())
+                      .anyMatch(frame ->
+                          frame.getClassName().equals(CompletableFuture.class.getName())
+                              && frame.getMethodName().equals("timedGet")));
+    } finally {
+      expireGuard.countDown();
+    }
+    assertThat(callerFailure.get(2, TimeUnit.SECONDS))
+        .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+    assertThat(worker.join(Duration.ofSeconds(2))).as("physical SQL cleanup finished").isTrue();
+    assertThat(commitFailure.get(2, TimeUnit.SECONDS))
         .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
 
     verify(raw, never()).commit();
@@ -1124,7 +1158,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                       budget -> {
                         owner
                             .forTransferBudget(budget)
-                            .withTransferReadback(ignored -> readbackReturned.countDown());
+                            .withTransferReadback(ignored -> {
+                              readbackReturned.countDown();
+                              return null;
+                            });
                         return true;
                       },
                       physicallyReleased::countDown)));

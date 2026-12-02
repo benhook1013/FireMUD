@@ -24,11 +24,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -552,19 +554,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var releaseOtherSlots = new CompletableFuture<Void>();
     try (var workers = Executors.newVirtualThreadPerTaskExecutor();
         var caller = Context.current().withCancellation()) {
+      var busy = new ArrayList<SlotHolder>();
       try {
-        var busy = new ArrayList<Future<Void>>();
         for (int slot = 0; slot < otherSlots; slot++) {
-          busy.add(
-              workers.submit(() ->
-                  CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                      CLOCK,
-                      Long.MAX_VALUE,
-                      operation -> {
-                        otherSlotsAdmitted.countDown();
-                        releaseOtherSlots.join();
-                        return null;
-                      })));
+          busy.add(startSlotHolder(workers, otherSlotsAdmitted, releaseOtherSlots));
         }
         assertThat(otherSlotsAdmitted.await(2, TimeUnit.SECONDS)).isTrue();
         TransactionListener delayedResult =
@@ -650,15 +643,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     .containsEntry("account_send_state", "RELEASED_UNSENT")
                     .containsEntry("account_denial_id", null)
                     .satisfies(row -> assertThat(row.get("account_send_skipped_at")).isNotNull()));
-        releaseOtherSlots.complete(null);
-        for (var worker : busy) {
-          worker.get(2, TimeUnit.SECONDS);
-        }
       } finally {
         allowCommitReturn.countDown();
         allowSettlementRetry.countDown();
         releaseOtherSlots.complete(null);
       }
+      for (var holder : busy) holder.awaitExit();
     }
   }
 
@@ -695,20 +685,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       var releaseOtherSlots = new CompletableFuture<Void>();
       try (var workers = Executors.newVirtualThreadPerTaskExecutor();
           var context = Context.current().withCancellation()) {
-        var busy = new ArrayList<Future<Void>>();
+        var busy = new ArrayList<SlotHolder>();
         var probe = new AtomicReference<RuntimeException>();
         try {
           for (int slot = 0; slot < 3; slot++) {
-            busy.add(
-                workers.submit(() ->
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                        CLOCK,
-                        Long.MAX_VALUE,
-                        operation -> {
-                          otherSlotsAdmitted.countDown();
-                          releaseOtherSlots.join();
-                          return null;
-                        })));
+            busy.add(startSlotHolder(workers, otherSlotsAdmitted, releaseOtherSlots));
           }
           assertThat(otherSlotsAdmitted.await(2, TimeUnit.SECONDS)).isTrue();
           assertThatThrownBy(() ->
@@ -763,7 +744,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         } finally {
           releaseOtherSlots.complete(null);
         }
-        for (var worker : busy) worker.get(2, TimeUnit.SECONDS);
+        for (var holder : busy) holder.awaitExit();
       }
       assertThat(owner.authorizeAccountSend(source, request, selected, deadline()))
           .isEqualTo(SendDisposition.EXPIRED_UNSENT);
@@ -776,6 +757,38 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               request.identity().tenantId());
       assertThat(counts.get(0, Long.class)).isEqualTo(1L);
       assertThat(counts.get(1, Long.class)).isZero();
+    }
+  }
+
+  private static SlotHolder startSlotHolder(
+      ExecutorService workers, CountDownLatch admitted, CompletableFuture<Void> release) {
+    var callbackThread = new CompletableFuture<Thread>();
+    var caller =
+        workers.submit(() -> {
+          try {
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                CLOCK,
+                Long.MAX_VALUE,
+                operation -> {
+                  callbackThread.complete(Thread.currentThread());
+                  admitted.countDown();
+                  release.join();
+                  return null;
+                });
+          } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
+            // The caller can time out while the entered callback still owns its permit.
+            if (!callbackThread.isDone()) throw expired;
+          }
+        });
+    return new SlotHolder(caller, callbackThread);
+  }
+
+  private record SlotHolder(Future<?> caller, CompletableFuture<Thread> callbackThread) {
+    void awaitExit() throws Exception {
+      caller.get(2, TimeUnit.SECONDS);
+      assertThat(callbackThread.get(2, TimeUnit.SECONDS).join(Duration.ofSeconds(2)))
+          .as("physical slot holder exited after release")
+          .isTrue();
     }
   }
 

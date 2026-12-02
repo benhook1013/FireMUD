@@ -173,7 +173,12 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     String retained = sqlImage();
     admin.pexpire(ascii(original.grant.key()), 0);
     assertThatThrownBy(() -> installAbortedTransferSuccessor(transfer, original, id, CLOCK))
-        .isInstanceOf(IllegalStateException.class);
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Original NEW capacity execution is indeterminate")
+        .hasNoCause()
+        .hasStackTraceContaining(
+            CanonicalGameplayOriginalNewCapacityExecutionOwner.class.getName()
+                + ".readTransferFence");
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
         .contains(original.status);
