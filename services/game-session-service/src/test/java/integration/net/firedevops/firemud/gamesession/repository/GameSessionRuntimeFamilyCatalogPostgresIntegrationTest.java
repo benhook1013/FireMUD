@@ -1903,11 +1903,15 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               List.of("t.admission_request_id=NEW.request_id", "FOR SHARE"),
               "settle_gs_capacity_evidence_charge()",
               List.of(
-                  "FOR SHARE",
-                  "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN")));
+                  "FOR SHARE", "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN"),
+              "gs_region_has_unsettled_capacity_charge(p_tenant uuid, p_game uuid, p_region uuid)",
+              List.of(
+                  "c.account_send_state='RELEASED_UNSENT'",
+                  "c.account_send_skipped_at IS NOT NULL")));
       var insertGuard = f.routines().get("guard_gs_capacity_evidence_charge()");
       assertThat(insertGuard).doesNotContain("game_session_original_new_capacity_execution");
       var sendGuard = f.routines().get("settle_gs_capacity_evidence_charge()");
+      assertThat(sendGuard).contains("require_gs_capacity_evidence_active_room(");
       assertThat(
               sendGuard.indexOf(
                   "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN"))

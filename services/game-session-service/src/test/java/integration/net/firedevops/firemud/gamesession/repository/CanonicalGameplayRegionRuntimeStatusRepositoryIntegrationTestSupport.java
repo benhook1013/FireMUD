@@ -748,6 +748,9 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                   new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
                       original.selectedOwnerId(), original.selectedOwnerFence()),
                   transferDeadline());
+      if (disposition
+          == net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
+              .EXPIRED_UNSENT) return disposition;
       var sendState =
           sql.fetchSingle(
                   "SELECT account_send_state,selected_owner_id,selected_owner_fence,candidate_digest"

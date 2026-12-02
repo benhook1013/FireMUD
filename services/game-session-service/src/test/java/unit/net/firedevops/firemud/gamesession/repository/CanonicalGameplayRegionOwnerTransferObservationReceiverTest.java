@@ -27,6 +27,7 @@ import java.util.function.Consumer;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -35,6 +36,9 @@ import tools.jackson.databind.json.JsonMapper;
 /** Real RSA verification with controlled local signing custody, not deployed attestor proof. */
 class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   private static final String SCHEMA = "firemud.gs.protected-region-owner-transfer-read/v1";
+  private static final String ACCOUNT_SCHEMA = "firemud.gs.protected-incarnation-read/v1";
+  private static final String INITIAL_SCHEMA =
+      "firemud.gs.protected-initial-account-barrier-read/v1";
   private static final String KEY_ID = "controlled-transfer-key";
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final String OTHER_DIGEST = "sha256:" + "e".repeat(64);
@@ -85,8 +89,14 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   void configuredObservationTtlShorterThanTheOperationBudgetWinsAndUsesFreshNonce() {
     var fixture = new Fixture();
     fixture.ttl = Duration.ofSeconds(2);
-    var first = fixture.observe(NOW + 60_000L);
-    var second = fixture.observe(NOW + 60_000L);
+    var receiver = fixture.receiver();
+    var transfer = fixture.original;
+    var first =
+        receiver.observeForRegionOwnerTransfer(
+            transfer.transferId(), transfer.targetOrdinal(), NOW + 60_000L);
+    var second =
+        receiver.observeForRegionOwnerTransfer(
+            transfer.transferId(), transfer.targetOrdinal(), NOW + 60_000L);
     assertThat(first.expiresAtEpochMillis()).isEqualTo(NOW + 2_000L);
     assertThat(second.observationNonce()).isNotEqualTo(first.observationNonce());
     assertThat(second.incarnationDigest()).isEqualTo(first.incarnationDigest());
@@ -101,11 +111,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   }
 
   @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "firemud.gs.protected-incarnation-read/v1",
-        "firemud.gs.protected-initial-account-barrier-read/v1"
-      })
+  @ValueSource(strings = {ACCOUNT_SCHEMA, INITIAL_SCHEMA})
   void accountAndInitialSignedSchemasCannotBeReplayedAsTransfer(String schema) {
     var fixture = new Fixture();
     fixture.mutation = root -> root.put("schema", schema);
@@ -153,11 +159,17 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     var receiver =
         new CanonicalGameplayProtectedIncarnationReceiver(
             repository, fixture.tags, fixture::signed, fixture.trust(), fixture.clock);
+    assertThat(
+            receiver
+                .observeForFenceTarget(context.transferId(), context.targetOrdinal())
+                .ownerKind())
+        .isEqualTo(CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.ACCOUNT_FENCE);
+    fixture.mutation = root -> root.put("schema", SCHEMA);
     assertThatThrownBy(
             () -> receiver.observeForFenceTarget(context.transferId(), context.targetOrdinal()))
         .isInstanceOf(
             CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException.class);
-    assertThat(fixture.channelCalls).hasValue(1);
+    assertThat(fixture.channelCalls).hasValue(2);
   }
 
   @Test
@@ -190,10 +202,13 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     var receiver =
         new CanonicalGameplayProtectedIncarnationReceiver(
             repository, fixture.tags, fixture::signed, fixture.trust(), fixture.clock);
+    assertThat(receiver.observeForInitialAccountBarrier(context.requestId()).ownerKind())
+        .isEqualTo(CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.INITIAL_ACCOUNT_BARRIER);
+    fixture.mutation = root -> root.put("schema", SCHEMA);
     assertThatThrownBy(() -> receiver.observeForInitialAccountBarrier(context.requestId()))
         .isInstanceOf(
             CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException.class);
-    assertThat(fixture.channelCalls).hasValue(1);
+    assertThat(fixture.channelCalls).hasValue(2);
   }
 
   @ParameterizedTest
@@ -510,18 +525,25 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
         };
     var peer =
         Thread.ofVirtual()
-            .start(() ->
+            .start(() -> {
+              try {
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
                     Clock.systemUTC(),
-                    System.currentTimeMillis() + 5_000L,
+                    Long.MAX_VALUE,
                     budget -> {
                       peerEntered.countDown();
                       awaitRelease(peerRelease);
                       return null;
-                    }));
+                    });
+              } catch (
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
+                // The peer caller can expire while its physical worker still holds a permit.
+              }
+            });
     try {
       assertThat(peerEntered.await(2, TimeUnit.SECONDS)).isTrue();
-      long deadline = NOW + 2_000L;
+      long deadline =
+          NOW + CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS;
       var stopped = new java.util.concurrent.CompletableFuture<Void>();
       Thread.ofVirtual()
           .start(() -> {
@@ -536,8 +558,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
             }
           });
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(stopped).isNotDone();
       fixture.now.set(deadline);
-      stopped.get(3, TimeUnit.SECONDS);
+      stopped.get(7, TimeUnit.SECONDS);
       // Both stalled workers still hold their permits; none was released early.
       var heldPermits =
           (Semaphore)
@@ -565,15 +588,15 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
       assertThat(backgroundPermits.tryAcquire(slots, 2, TimeUnit.SECONDS)).isTrue();
       backgroundPermits.release(slots);
-      // Once the stalled worker has exited, it still made exactly one source read.
-      assertThat(fixture.sourceReads).hasValue(1);
     }
+    // Once the stalled worker has exited, it still made exactly one source read.
+    assertThat(fixture.sourceReads).hasValue(1);
   }
 
   private static void awaitRelease(CountDownLatch release) {
     try {
-      // The stalled worker must not self-release before the caller's 3-second watchdog.
-      if (!release.await(8, TimeUnit.SECONDS)) {
+      // Both workers must stay stalled through setup and the caller's completion watchdog.
+      if (!release.await(15, TimeUnit.SECONDS)) {
         throw new IllegalStateException("Controlled observation was not released");
       }
     } catch (InterruptedException interrupted) {
@@ -608,12 +631,39 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   }
 
   @ParameterizedTest
-  @ValueSource(
-      strings = {"signature", "unpinned", "noncanonical", "duplicate", "oversized", "utf8"})
-  void cryptographicCanonicalParsingAndSizeFailuresRefuse(String mode) {
+  @CsvSource({
+    "signature, Protected observation signature is invalid",
+    "unpinned, Protected observation key is not pinned",
+    "noncanonical, Protected observation JSON is not canonical",
+    "duplicate, Protected observation JSON is invalid",
+    "utf8, Protected observation is not valid UTF-8"
+  })
+  void cryptographicAndParsingFailuresRefuseAtTheirOwnCheck(String mode, String message) {
     var fixture = new Fixture();
     fixture.encodingFailure = mode;
-    assertRejected(fixture);
+    assertThatThrownBy(() -> fixture.observe(NOW + 1_000L))
+        .isInstanceOf(
+            CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException.class)
+        .hasMessage(message);
+  }
+
+  @Test
+  void signedByteLimitIncludesBothValidPayloadAndSignature() {
+    var fixture = new Fixture();
+    fixture.observe(NOW + 1_000L);
+    int signedBytes = fixture.signedBytes.get();
+
+    fixture.maxSignedBytes = signedBytes;
+    assertThat(fixture.observe(NOW + 1_000L).regionOwnerTransferContext())
+        .isSameAs(fixture.original);
+    assertThat(fixture.signedBytes).hasValue(signedBytes);
+
+    fixture.maxSignedBytes = signedBytes - 1;
+    assertThatThrownBy(() -> fixture.observe(NOW + 1_000L))
+        .isInstanceOf(
+            CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException.class)
+        .hasMessage("Protected observation exceeds configured bounds");
+    assertThat(fixture.signedBytes).hasValue(signedBytes);
   }
 
   @Test
@@ -794,6 +844,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private final Clock clock = mock(Clock.class);
     private final AtomicInteger sourceReads = new AtomicInteger();
     private final AtomicInteger channelCalls = new AtomicInteger();
+    private final AtomicInteger signedBytes = new AtomicInteger();
     private final CanonicalGameplayRegionOwnerTransferObservationSource.Context original;
     private final AtomicReference<CanonicalGameplayRegionOwnerTransferObservationSource.Context>
         current;
@@ -805,6 +856,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private Runnable afterSign = () -> {};
     private Runnable onSourceRead = () -> {};
     private Duration ttl = Duration.ofSeconds(30);
+    private int maxSignedBytes = 16 * 1024;
     private boolean sourceUnavailable;
     private String encodingFailure = "";
 
@@ -855,24 +907,28 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
 
     private CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation observe(
         long deadline) {
-      return CanonicalGameplayProtectedIncarnationReceiver.forRegionOwnerTransfer(
-              (transferId, ordinal) -> {
-                assertThat(transferId).isEqualTo(original.transferId());
-                assertThat(ordinal).isEqualTo(original.targetOrdinal());
-                sourceReads.incrementAndGet();
-                onSourceRead.run();
-                if (sourceUnavailable) {
-                  throw new CanonicalGameplayProtectedIncarnationReceiver
-                      .ObservationUnavailableException(
-                      "Controlled current SQL transfer source became unavailable");
-                }
-                return current.get();
-              },
-              tags,
-              this::signed,
-              trust(),
-              clock)
+      return receiver()
           .observeForRegionOwnerTransfer(original.transferId(), original.targetOrdinal(), deadline);
+    }
+
+    private CanonicalGameplayProtectedIncarnationReceiver receiver() {
+      return CanonicalGameplayProtectedIncarnationReceiver.forRegionOwnerTransfer(
+          (transferId, ordinal) -> {
+            assertThat(transferId).isEqualTo(original.transferId());
+            assertThat(ordinal).isEqualTo(original.targetOrdinal());
+            sourceReads.incrementAndGet();
+            onSourceRead.run();
+            if (sourceUnavailable) {
+              throw new CanonicalGameplayProtectedIncarnationReceiver
+                  .ObservationUnavailableException(
+                  "Controlled current SQL transfer source became unavailable");
+            }
+            return current.get();
+          },
+          tags,
+          this::signed,
+          trust(),
+          clock);
     }
 
     private void breakAssignment(String field) {
@@ -914,7 +970,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           evidence,
           ACL_DIGEST,
           REDIS_CONFIGURATION_DIGEST,
-          16 * 1024,
+          maxSignedBytes,
           2,
           ttl);
     }
@@ -925,20 +981,17 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       assertThat(request.coordOpsRoAclDigest()).isEqualTo(ACL_DIGEST);
       assertThat(request.coordRedisConfigObservedDigest()).isEqualTo(REDIS_CONFIGURATION_DIGEST);
       Map<String, Object> root = payload(request);
+      String keyId = "unpinned".equals(encodingFailure) ? "unknown-key" : KEY_ID;
+      root.put("attestorKeyId", keyId);
       mutation.accept(root);
       try {
         byte[] bytes = Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(root));
         switch (encodingFailure) {
-          case "noncanonical" ->
-              bytes =
-                  (new String(bytes, StandardCharsets.UTF_8) + " ")
-                      .getBytes(StandardCharsets.UTF_8);
           case "duplicate" ->
               bytes =
                   ("{\"schema\":\"duplicate\","
                           + new String(bytes, StandardCharsets.UTF_8).substring(1))
                       .getBytes(StandardCharsets.UTF_8);
-          case "oversized" -> bytes = new byte[17 * 1024];
           case "utf8" -> bytes = new byte[] {(byte) 0xc3, (byte) 0x28};
           default -> {}
         }
@@ -946,17 +999,22 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
         signer.initSign(KEYS.getPrivate());
         signer.update(bytes);
         byte[] signature = signer.sign();
+        if ("noncanonical".equals(encodingFailure)) {
+          // The unchanged signature is valid for the normalized JSON.
+          bytes =
+              (new String(bytes, StandardCharsets.UTF_8) + " ").getBytes(StandardCharsets.UTF_8);
+        }
         if ("signature".equals(encodingFailure)) signature[0] ^= 1;
+        signedBytes.set(bytes.length + signature.length);
         afterSign.run();
         return new CanonicalGameplayProtectedIncarnationReceiver.SignedObservation(
-            "unpinned".equals(encodingFailure) ? "unknown-key" : KEY_ID, bytes, signature);
+            keyId, bytes, signature);
       } catch (java.security.GeneralSecurityException | java.io.IOException failure) {
         throw new IllegalStateException("Controlled transfer signing failed", failure);
       }
     }
 
-    private Map<String, Object> payload(
-        CanonicalGameplayProtectedIncarnationReceiver.ObservationRequest request) {
+    private Map<String, Object> transferOwner() {
       var c = original;
       Map<String, Object> owner = new LinkedHashMap<>();
       owner.put("ownerKind", "REGION_OWNER_TRANSFER");
@@ -975,13 +1033,24 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       owner.put("candidateDigest", c.candidateDigest());
       owner.put("controlState", c.controlState());
       owner.put("completionDigest", c.completionDigest());
+      return owner;
+    }
+
+    private Map<String, Object> payload(
+        CanonicalGameplayProtectedIncarnationReceiver.ObservationRequest request) {
+      var context = request.context();
       Map<String, Object> target = new LinkedHashMap<>();
-      target.put("targetOrdinal", c.targetOrdinal());
-      target.put("tenantId", c.tenantId().toString());
-      target.put("playableStateNamespaceId", c.playableStateNamespaceId().toString());
-      target.put("tenantGameplayTag", c.tenantGameplayTag());
-      target.put("workloadNamespace", c.workloadNamespace());
-      target.put("allocationVersion", c.allocationVersion());
+      target.put(
+          "targetOrdinal",
+          context.ownerKind()
+                  == CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.INITIAL_ACCOUNT_BARRIER
+              ? 0L
+              : original.targetOrdinal());
+      target.put("tenantId", original.tenantId().toString());
+      target.put("playableStateNamespaceId", original.playableStateNamespaceId().toString());
+      target.put("tenantGameplayTag", original.tenantGameplayTag());
+      target.put("workloadNamespace", original.workloadNamespace());
+      target.put("allocationVersion", original.allocationVersion());
       var e = request.expectedEvidence();
       Map<String, Object> evidence = new LinkedHashMap<>();
       evidence.put("deploymentIdentity", e.deploymentIdentity());
@@ -996,15 +1065,50 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       evidence.put("storageGeneration", e.storageGeneration());
       evidence.put("aofGeneration", e.aofGeneration());
       Map<String, Object> root = new LinkedHashMap<>();
-      root.put("schema", SCHEMA);
+      root.put(
+          "schema",
+          switch (context.ownerKind()) {
+            case ACCOUNT_FENCE -> ACCOUNT_SCHEMA;
+            case INITIAL_ACCOUNT_BARRIER -> INITIAL_SCHEMA;
+            case REGION_OWNER_TRANSFER -> SCHEMA;
+          });
       root.put("attestorBinding", request.attestorBinding());
-      root.put("attestorKeyId", KEY_ID);
       root.put("acceptedAttestationDigest", request.acceptedAttestationDigest());
       root.put("observationNonce", request.nonce());
       root.put("observationIssuedAtEpochMillis", request.issuedAtEpochMillis());
       root.put("observationObservedAtEpochMillis", request.issuedAtEpochMillis());
       root.put("observationExpiresAtEpochMillis", request.expiresAtEpochMillis());
-      root.put("owner", owner);
+      root.put(
+          "owner",
+          switch (context.ownerKind()) {
+            case ACCOUNT_FENCE ->
+                Map.of(
+                    "operationId", context.operationId().toString(),
+                    "requestId", context.requestId().toString(),
+                    "accountId", context.accountId().toString(),
+                    "operationFence", context.operationFence(),
+                    "plannedAccountAdmissionFence",
+                        context.plannedAccountAdmissionFence().toString(),
+                    "inventorySnapshotRevision", context.inventorySnapshotRevision(),
+                    "cohortDigest", context.cohortDigest(),
+                    "barrierTargetDigest", context.barrierTargetDigest());
+            case INITIAL_ACCOUNT_BARRIER ->
+                Map.ofEntries(
+                    Map.entry("ownerKind", context.ownerKind().name()),
+                    Map.entry("initializerId", context.operationId().toString()),
+                    Map.entry("originalRequestId", context.requestId().toString()),
+                    Map.entry(
+                        "originalCallerContextId", context.originalCallerContextId().toString()),
+                    Map.entry("originalAttemptFence", context.originalAttemptFence()),
+                    Map.entry("accountId", context.accountId().toString()),
+                    Map.entry("sourceControlState", context.sourceControlState()),
+                    Map.entry("sourceControlEpoch", context.sourceControlEpoch()),
+                    Map.entry("inventorySnapshotRevision", context.inventorySnapshotRevision()),
+                    Map.entry("accountLoginEvidenceDigest", context.accountLoginEvidenceDigest()),
+                    Map.entry("sourceControlDigest", context.sourceControlDigest()),
+                    Map.entry("targetDigest", context.barrierTargetDigest()));
+            case REGION_OWNER_TRANSFER -> transferOwner();
+          });
       root.put("target", target);
       root.put("targetDeploymentEvidence", evidence);
       root.put("coordOpsRoAclDigest", request.coordOpsRoAclDigest());

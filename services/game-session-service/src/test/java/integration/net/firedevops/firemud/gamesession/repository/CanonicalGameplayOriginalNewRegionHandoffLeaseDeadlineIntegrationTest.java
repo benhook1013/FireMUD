@@ -779,6 +779,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var blocked = new java.util.concurrent.atomic.AtomicBoolean();
     var completed = new java.util.concurrent.CountDownLatch(1);
     var reads = new java.util.concurrent.atomic.AtomicInteger();
+    var inventoryReadDeadline = new java.util.concurrent.atomic.AtomicLong();
+    var blockedReadDeadline = new java.util.concurrent.atomic.AtomicLong();
     try (var lock =
         java.sql.DriverManager.getConnection(
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
@@ -808,6 +810,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 statement.execute(
                     "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
                         + " WHERE singleton_id=1 FOR UPDATE");
+                blockedReadDeadline.set(inventoryReadDeadline.get());
                 blocked.set(true);
               } catch (java.sql.SQLException failure) {
                 throw new IllegalStateException(failure);
@@ -830,22 +833,42 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                   .dsl()
                   .configuration()
                   .derive(new org.jooq.impl.DefaultExecuteListenerProvider(observer)));
+      var observedInventory =
+          org.mockito.Mockito.spy(new CanonicalGameplayBindingInventoryRepository(successorSql));
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                inventoryReadDeadline.set(invocation.getArgument(1));
+                return invocation.callRealMethod();
+              })
+          .when(observedInventory)
+          .withinTransferRead(
+              org.mockito.ArgumentMatchers.eq(CLOCK),
+              org.mockito.ArgumentMatchers.anyLong(),
+              org.mockito.ArgumentMatchers.any());
+      var successor =
+          new CanonicalGameplayRegionLeaseOwner(
+              observedInventory,
+              new CanonicalGameplayRegionRuntimeStatusRepository(successorSql),
+              new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog),
+              CanonicalGameplayRegionOwnerCompositionFixture::controlledStableIncarnation,
+              sources.resolver,
+              deadlineTestIdentity("final-owner-handoff"),
+              Duration.ofSeconds(30),
+              CLOCK,
+              true);
       admin.pexpire(ascii(original.grant.key()), 0);
       long started = System.nanoTime();
       long handoffDeadline = CLOCK.millis() + 4000;
       try {
         assertThatThrownBy(() ->
-                CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-                    successorSql,
-                    ownerClient,
-                    ownerUri,
-                    catalog,
-                    original,
-                    sources.resolver,
-                    transfer,
-                    handoffDeadline))
+                successor.installForTransition(
+                    null, original.transitionId, original.worldRequest, transfer, handoffDeadline))
             .isInstanceOf(IllegalStateException.class);
         assertThat(blocked).as("exact committed inventory read reached").isTrue();
+        assertThat(blockedReadDeadline)
+            .as("blocked inventory read retains the original handoff cutoff")
+            .hasValue(handoffDeadline);
+        // Watchdog only; the captured read deadline above is the handoff bound.
         assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
             .isLessThan(6500);
         assertThat(completed.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();

@@ -36,10 +36,14 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrp
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -49,6 +53,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * Missing/interrupted installation never permits replacement installation or no-commit evidence.
  */
 public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(CanonicalGameplayOriginalNewCapacityExecutionOwner.class);
   private static final String TABLE = "game_session_original_new_capacity_execution";
   static final int MAX_IN_FLIGHT_CONNECTS = 4;
   // Shared across recreated manual owners. A non-interruptible connect occupies one of four
@@ -341,15 +347,31 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         });
   }
 
-  net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
-      authorizeAccountSend(
-          CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
-          Request request,
-          CurrentOwner selected,
-          long deadline) {
+  SendDisposition authorizeAccountSend(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      long deadline) {
     if (budget == null) {
-      return within(
-          deadline, owner -> owner.authorizeAccountSend(source, request, selected, deadline));
+      noSql();
+      // A returned SQL result proves commit. A result abandoned by the caller cannot
+      // have authorized stub entry and may settle exactly that local claim.
+      return CanonicalGameplayOriginalNewCapacityExecutionBudget.runOwned(
+          clock,
+          deadline,
+          scoped ->
+              new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                      dsl, redis, scripts, clock, tags, scoped, null)
+                  .authorizeAccountSend(source, request, selected, deadline),
+          abandoned -> {
+            if (abandoned == SendDisposition.AUTHORIZE_NEW) {
+              try {
+                settleKnownSkippedSend(source, request, selected);
+              } catch (RuntimeException failure) {
+                LOG.warn("Committed Account send permission was abandoned; settlement unconfirmed");
+              }
+            }
+          });
     }
     budget.check();
     OriginalNewCapacityExecution.requireOriginalNewRequest(request);
@@ -433,6 +455,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CurrentOwner selected,
       SendClaimNotInvoked skipped) {
     if (budget != null || !skipped.matches(request)) throw unavailable();
+    settleKnownSkippedSend(source, request, selected);
+  }
+
+  private void settleKnownSkippedSend(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected) {
     OriginalNewCapacityExecution.requireOriginalNewRequest(request);
     // The Account budget has already expired. Only the exact local settlement gets a new budget.
     Context recovery = Context.current().fork();
@@ -442,31 +471,45 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           Math.addExact(
               clock.millis(),
               CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS);
-      within(
-          deadline,
-          owner -> {
-            var candidate = source.candidate();
-            var assignment =
-                owner.scopedTags().assignmentForTransition(candidate.bindingDecisionId());
-            owner
-                .sql()
-                .transaction(configuration -> {
-                  var tx = DSL.using(configuration);
-                  tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-                  requireSelectedOwner(tx, candidate, selected);
-                  requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
-                  CanonicalGameplayCapacityEvidenceBudget.settleSkippedSend(
-                      tx,
-                      request,
-                      source.candidateDigest(),
-                      selected,
-                      assignment.tenantGameplayTag());
-                });
-            return null;
-          });
+      try {
+        retainSkippedSend(source, request, selected, deadline);
+      } catch (DataAccessException failure) {
+        // The exact scoped CAS is replay-safe even when the first local commit outcome is lost.
+        if (clock.millis() >= deadline) throw failure;
+        retainSkippedSend(source, request, selected, deadline);
+      }
     } finally {
       recovery.detach(previous);
     }
+  }
+
+  private void retainSkippedSend(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      long deadline) {
+    within(
+        deadline,
+        owner -> {
+          var candidate = source.candidate();
+          var assignment =
+              owner.scopedTags().assignmentForTransition(candidate.bindingDecisionId());
+          owner
+              .sql()
+              .transaction(configuration -> {
+                var tx = DSL.using(configuration);
+                tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                requireSelectedOwner(tx, candidate, selected);
+                requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
+                CanonicalGameplayCapacityEvidenceBudget.settleSkippedSend(
+                    tx,
+                    request,
+                    source.candidateDigest(),
+                    selected,
+                    assignment.tenantGameplayTag());
+              });
+          return null;
+        });
   }
 
   /** Returns only after independently reading the already-installed exact execution record. */
