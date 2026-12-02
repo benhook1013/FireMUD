@@ -212,6 +212,30 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
+  void claimLeavingOnlyTheProviderTimeoutBudgetPreventsConfirm() throws Exception {
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW);
+    var transport =
+        new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
+    var dispatch = dispatch();
+    var claim = claim();
+    var atMargin = dispatch.validUntil().minusMillis(1_250);
+    var handoff =
+        client(transport, clock)
+            .confirm(
+                dispatch,
+                () -> {
+                  when(clock.instant()).thenReturn(atMargin);
+                  return claim;
+                });
+
+    verify(claim).takePermission(dispatch);
+    assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(handoff.clientSecret()).isNull();
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
   void lostConfirmationResponseRecoversExistingActionWithoutRepeatingProviderPost()
       throws Exception {
     var transport =

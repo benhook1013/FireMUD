@@ -22,10 +22,8 @@ import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
-import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionCurrentReceipt;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
-import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCurrentRecord;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
 import org.junit.jupiter.api.AfterEach;
@@ -92,13 +90,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             invoice.providerSubscriptionId(),
             null))
         .thenReturn(committed);
-    var receipt = mock(AccountHostingSubscriptionCurrentReceipt.class);
-    var current = mock(AccountSubscriptionCurrentRecord.class);
     UUID subscriptionId = invoice.subscriptionId();
-    when(current.subscriptionId()).thenReturn(subscriptionId);
-    when(receipt.current()).thenReturn(current);
-    when(receipt.receiptRequestId()).thenReturn(lifecycleRequestId);
-    when(lifecycle.readCurrent(invoice.tenantId())).thenReturn(receipt);
 
     assertThat(service.completeSigned("signed", "header").state()).isEqualTo("COMMITTED");
     var delivery = inOrder(inbox, payments, provider, lifecycle);
@@ -114,10 +106,35 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             expectedVersion,
             invoice.providerSubscriptionId(),
             null);
-    delivery.verify(lifecycle).readCurrent(invoice.tenantId());
+    verify(lifecycle, never()).readCurrent(invoice.tenantId());
     delivery.verify(payments).completed(subscriptionId, lifecycleRequestId);
     verify(provider, never()).confirm(any(), any());
     verifyNoInteractions(actors, reauthentication);
+  }
+
+  @Test
+  void ownerReadsCommittedOriginalConfirmationWithoutReauthenticationOrProviderWork() {
+    var candidate = signedCandidate();
+    var invoice = candidate.invoice();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    when(payments.hasCompleted(invoice.subscriptionId())).thenReturn(true);
+    when(payments.confirmationRequestId(invoice.subscriptionId())).thenReturn(candidate.requestId());
+
+    var result = service.describeOwner("bearer", invoice.subscriptionId());
+
+    assertThat(result.state()).isEqualTo("COMMITTED");
+    assertThat(result.confirmationRequestId()).isEqualTo(candidate.requestId());
+    verifyNoInteractions(reauthentication, provider, lifecycle);
   }
 
   @Test

@@ -248,15 +248,7 @@ public final class AccountHostingFirstInvoicePaymentService {
         return new Completion("RECONCILING", candidate.requestId(), transition.reason());
       }
     }
-    // A later cancellation/authority checkpoint cannot erase the immutable paid outcome.
-    // Newly committed fulfillment additionally proves the independent current authority read.
-    if (!alreadyCompleted) {
-      var current = lifecycle.readCurrent(candidate.invoice().tenantId());
-      if (!candidate.invoice().subscriptionId().equals(current.current().subscriptionId())
-          || !candidate.lifecycleRequestId().equals(current.receiptRequestId())) {
-        throw new IllegalStateException("Independent first-invoice authority readback refused");
-      }
-    }
+    // Read the exact immutable receipt and completion even if current authority has advanced.
     if (!Boolean.TRUE.equals(
         transaction.execute(status ->
             payments.completed(

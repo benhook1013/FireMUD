@@ -133,15 +133,17 @@ CREATE TABLE subscription_first_invoice_completions (
 CREATE FUNCTION account_first_invoice_authorization_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE consent subscription_first_invoice_confirmations%ROWTYPE; auth account_recent_reauthentication_evidence%ROWTYPE; invoice subscription_first_invoices%ROWTYPE; current_row RECORD; latest BIGINT;
 BEGIN
+    SELECT * INTO STRICT invoice FROM subscription_first_invoices WHERE subscription_id = NEW.subscription_id;
     SELECT s.status, s.row_version, s.provider_subscription_id, w.phase INTO STRICT current_row
         FROM subscription s JOIN subscription_provisioning_work w ON w.subscription_id = s.subscription_id
-        WHERE s.subscription_id = NEW.subscription_id AND s.superseded_at IS NULL FOR UPDATE OF s;
+        WHERE s.subscription_id = NEW.subscription_id AND w.request_id = invoice.creation_request_id
+            AND s.superseded_at IS NULL FOR UPDATE OF s FOR SHARE OF w;
     SELECT * INTO STRICT consent FROM subscription_first_invoice_confirmations WHERE request_id = NEW.request_id;
-    SELECT * INTO STRICT invoice FROM subscription_first_invoices WHERE subscription_id = NEW.subscription_id;
     SELECT * INTO STRICT auth FROM account_recent_reauthentication_evidence WHERE evidence_id = NEW.reauthentication_evidence_id;
     SELECT COALESCE(MAX(authorization_version), 0) INTO latest FROM subscription_first_invoice_authorizations WHERE subscription_id = NEW.subscription_id;
     IF consent.subscription_id <> NEW.subscription_id OR current_row.status <> 'provisioning' OR current_row.phase <> 'AWAITING_PAYMENT'
-        OR current_row.row_version <> consent.expected_row_version OR current_row.provider_subscription_id <> invoice.provider_subscription_id
+        OR current_row.row_version <> consent.expected_row_version
+        OR current_row.provider_subscription_id IS DISTINCT FROM invoice.provider_subscription_id
         OR NEW.authorization_version <> latest + 1
         OR (NEW.authorization_version = 1 AND (NEW.authorization_request_id <> NEW.request_id OR NEW.reauthentication_evidence_id <> consent.reauthentication_evidence_id OR consent.created_transaction_id <> txid_current()))
         OR (NEW.authorization_version > 1 AND NEW.authorization_request_id = NEW.request_id)
@@ -170,7 +172,8 @@ BEGIN
     SELECT MAX(authorization_version) INTO latest FROM subscription_first_invoice_authorizations WHERE subscription_id = NEW.subscription_id;
     IF auth.authorization_version <> latest OR auth.created_transaction_id = txid_current()
         OR current_row.status <> 'provisioning' OR current_row.phase <> 'AWAITING_PAYMENT' OR current_row.row_version <> consent.expected_row_version
-        OR NEW.claimed_at < auth.consented_at OR NEW.claimed_at >= auth.valid_until THEN
+        OR NEW.claimed_at < auth.consented_at OR NEW.claimed_at >= auth.valid_until
+        OR clock_timestamp() >= auth.valid_until THEN
         RAISE EXCEPTION 'First-invoice command requires independently read latest unexpired authorization' USING ERRCODE = '23514';
     END IF;
     NEW.created_transaction_id := txid_current();
@@ -495,7 +498,8 @@ DECLARE consent subscription_first_invoice_confirmations%ROWTYPE;
 BEGIN
     SELECT * INTO STRICT consent FROM subscription_first_invoice_confirmations WHERE request_id = NEW.request_id;
     IF consent.subscription_id <> NEW.subscription_id OR consent.created_transaction_id <> txid_current()
-        OR NEW.authorized_at < consent.consented_at OR NEW.authorized_at >= consent.valid_until THEN
+        OR NEW.authorized_at < consent.consented_at OR NEW.authorized_at >= consent.valid_until
+        OR clock_timestamp() >= consent.valid_until THEN
         RAISE EXCEPTION 'Initial payment dispatch must commit atomically with original current exact consent' USING ERRCODE = '23514';
     END IF;
     NEW.created_transaction_id := txid_current();

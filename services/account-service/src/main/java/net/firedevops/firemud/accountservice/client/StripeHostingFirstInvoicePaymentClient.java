@@ -145,7 +145,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
       outsideSql();
       if (claim == null || !claim.takePermission(dispatch))
         return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
-      require(clock.instant().isBefore(dispatch.validUntil()));
+      if (!claimWindowAvailable(dispatch.validUntil()))
+        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
       intent =
           stripe
               .paymentIntents()
