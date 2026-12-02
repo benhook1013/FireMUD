@@ -2,7 +2,11 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
+import io.lettuce.core.RedisClient;
 import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
@@ -59,13 +63,22 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     String retained = sqlImage();
     Map<String, String> physical = physicalImage();
 
-    var noRedis = org.mockito.Mockito.mock(io.lettuce.core.RedisClient.class);
+    var noRedis = mock(RedisClient.class);
+    var redisOwner =
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(noRedis, catalog, CLOCK, tags);
+    var preparedDispatch = mock(CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch.class);
+    var sealedDispatch = mock(CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch.class);
+    when(sealedDispatch.sealed()).thenReturn(true);
+
     assertThatThrownBy(() ->
-            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(noRedis, catalog, CLOCK, tags)
-                .fenceCapacityExecutionOnce(
-                    changed, source.candidate(), assignment, UUID.randomUUID(), deadline()))
+            redisOwner.prepareTransferReceipt(
+                changed, source.candidate(), assignment, preparedDispatch, deadline()))
         .isInstanceOf(IllegalStateException.class);
-    org.mockito.Mockito.verifyNoInteractions(noRedis);
+    assertThatThrownBy(() ->
+            redisOwner.applyTransferReceipt(
+                changed, source.candidate(), assignment, sealedDispatch, deadline()))
+        .isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(noRedis);
     assertThat(admin.type(ascii(capacityKey(assignment)))).isEqualTo("none");
     assertThat(sqlImage()).isEqualTo(retained);
     assertThat(physicalImage()).isEqualTo(physical);

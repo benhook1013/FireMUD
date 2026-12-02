@@ -839,6 +839,15 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         String status,
         byte[] terminalReadback) {
       requireExactSendWitness(context, original);
+      insertRawExecution(context, original, status, terminalReadback);
+    }
+
+    /** Reaches PostgreSQL's own INSERT guard in negative custody tests. */
+    void insertRawExecution(
+        DSLContext context,
+        OriginalNewCapacityExecution original,
+        String status,
+        byte[] terminalReadback) {
       context.execute(
           "INSERT INTO game_session_original_new_capacity_execution"
               + " (tenant_id,request_id,admission_id,admission_attempt_id,transition_id,capacity_rearm_fence,"
@@ -962,6 +971,12 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     }
 
     void fence(CanonicalGameplayRegionOwnerTransferRepository.Item item) {
+      fence(item, capacity(sql));
+    }
+
+    void fence(
+        CanonicalGameplayRegionOwnerTransferRepository.Item item,
+        CanonicalGameplayOriginalNewCapacityExecutionOwner owner) {
       long deadline = transferDeadline();
       transfers.within(
           deadline,
@@ -969,8 +984,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
             var before =
                 receiver.observeForRegionOwnerTransfer(item.transferId(), item.ordinal(), deadline);
             var dispatch = transfers.fenceDispatch(item, before);
-            var actual =
-                capacity(sql).forTransferBudget(budget).fenceForTransfer(item, dispatch, deadline);
+            var actual = owner.forTransferBudget(budget).fenceForTransfer(item, dispatch, deadline);
             var after =
                 receiver.observeForRegionOwnerTransfer(item.transferId(), item.ordinal(), deadline);
             transfers.retainFence(item, actual, before, after);

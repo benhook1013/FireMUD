@@ -578,8 +578,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       long localAfterSample = clock.millis();
       long mutationDeadline = Math.min(deadline, operationDeadlineMillis);
       if (mayMutate) mutationDeadline = Math.min(mutationDeadline, dispatch.observationExpiry());
-      // The monotonic budget also caps the cutoff, so a wall-clock step cannot extend it.
       long remaining = mutationDeadline - localAfterSample;
+      // Use both original monotonic lifetimes, rather than extending either via a new wall sample.
+      if (mayMutate) remaining = Math.min(remaining, dispatch.remainingObservationMillis());
       if (remainingCommandMillis != null)
         remaining = Math.min(remaining, remainingCommandMillis.getAsLong());
       // Refuse before consuming a single-use SQL claim that Redis could no longer honour.

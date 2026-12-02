@@ -71,6 +71,28 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     return Optional.of(status);
   }
 
+  /** Finds the exact completed transfer for a current installed owner generation. */
+  Optional<UUID> findCompletedTransfer(CanonicalGameplayRegionRuntimeStatus installed) {
+    requireNoAmbientTransaction();
+    Record row =
+        dsl.fetchOne(
+            "SELECT transfer_id,new_owner_id,new_lease_correlation"
+                + " FROM game_session_region_owner_transfer"
+                + " WHERE tenant_id=? AND game_instance_id=? AND region_id=? AND region_epoch=?"
+                + " AND state='COMPLETED' AND new_owner_fence=?",
+            installed.tenantId(),
+            installed.gameInstanceId(),
+            installed.regionId(),
+            installed.regionEpoch(),
+            installed.executorFence().longValueExact());
+    if (row == null) return Optional.empty();
+    if (!installed.ownerInstanceId().equals(row.get("new_owner_id", String.class))
+        || !installed
+            .leaseTokenCorrelation()
+            .equals(row.get("new_lease_correlation", String.class))) throw unavailable();
+    return Optional.of(row.get("transfer_id", UUID.class));
+  }
+
   /** Persists the original nonadmitting first-timeline operation before any Redis mutation. */
   TimelinePreparation prepareInitialTimeline(
       CanonicalGameplayBindingProvisionalCasEvidence evidence,

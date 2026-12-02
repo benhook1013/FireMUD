@@ -338,10 +338,12 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
-  void lostCommitReplyRecoversExactRetainedReservationWithoutAnotherCommit() throws Exception {
+  void lostCommitReplyRecoversExactRetainedReservationFromFallbackWithoutAnotherCommit()
+      throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var commits = new AtomicInteger();
-    var reads = new AtomicInteger();
+    var reservationReads = new AtomicInteger();
+    var outcomeReads = new AtomicInteger();
     var retainedResponse = new AtomicReference<CommitTenantCapacityAdmissionResponse>();
     var retainedResult =
         new TenantCapacityAdmission.Result(
@@ -373,10 +375,20 @@ class AccountTenantCapacityClientMtlsTest {
               }
 
               @Override
+              public void readTenantCapacityAdmissionReservation(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
+                reservationReads.incrementAndGet();
+                observer.onError(Status.UNAVAILABLE.asRuntimeException());
+              }
+
+              @Override
               public void readTenantCapacityAdmissionOutcome(
                   CommitTenantCapacityAdmissionRequest wire,
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
-                reads.incrementAndGet();
+                assertThat(reservationReads).hasValue(1);
+                outcomeReads.incrementAndGet();
                 assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
                 observer.onNext(Objects.requireNonNull(retainedResponse.get()));
                 observer.onCompleted();
@@ -389,10 +401,45 @@ class AccountTenantCapacityClientMtlsTest {
               StatusRuntimeException.class,
               failure ->
                   assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
-      assertThat(client.readRetainedAdmissionOutcome(request, deadline()))
+      assertThat(client.readRetainedReservationOrDenial(request, deadline()))
           .isEqualTo(retainedResult);
       assertThat(commits).hasValue(1);
-      assertThat(reads).hasValue(1);
+      assertThat(reservationReads).hasValue(1);
+      assertThat(outcomeReads).hasValue(1);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void deadlineFromInvokedCommitDoesNotSupplyAnUninvokedClaimWitness() throws Exception {
+    var calls = new AtomicInteger();
+    Server server =
+        startServer(
+            "account",
+            new AccountServiceGrpc.AccountServiceImplBase() {
+              @Override
+              public void commitTenantCapacityAdmission(
+                  CommitTenantCapacityAdmissionRequest request,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                calls.incrementAndGet();
+                observer.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());
+              }
+            });
+    try (var client = client(server)) {
+      client.init();
+      assertThatThrownBy(() ->
+              client.commitWithSendBoundary(
+                  CapacityAdmissionTestFixture.playerRequest(),
+                  deadline(),
+                  ignored -> AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW))
+          .isNotInstanceOf(AccountTenantCapacityClient.SendClaimNotInvoked.class)
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      assertThat(calls).hasValue(1);
     } finally {
       stop(server);
     }
@@ -857,11 +904,25 @@ class AccountTenantCapacityClientMtlsTest {
     AtomicInteger calls = new AtomicInteger();
     AtomicLong observedNanos = new AtomicLong();
     var channelFactory = new CallOptionsCapturingChannelFactory();
+    var beforeBudgetSample = new AtomicReference<Deadline>();
+    var atClaimCallback = new AtomicReference<Deadline>();
+    var clock = mock(Clock.class);
+    long now = CapacityAdmissionTestFixture.NOW.toEpochMilli();
+    when(clock.instant()).thenReturn(CapacityAdmissionTestFixture.NOW);
+    when(clock.millis())
+        .thenAnswer(invocation -> {
+          beforeBudgetSample.set(Deadline.after(0, TimeUnit.NANOSECONDS));
+          return now;
+        });
     // Warm the channel, then reset the sample before the measured RPC.
     Server server = server("account", calls, false, observedNanos, new AtomicBoolean(true));
     var scheduler = Executors.newSingleThreadScheduledExecutor();
     try (var client =
-        client(server, pki.clientProperties(directory, pki.identity("client")), channelFactory)) {
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
       client.init();
       var request = CapacityAdmissionTestFixture.playerRequest();
       client.commit(request, deadline());
@@ -869,7 +930,6 @@ class AccountTenantCapacityClientMtlsTest {
       channelFactory.resetCapturedDeadline();
       var earliest = Deadline.after(expectedMaximumMillis, TimeUnit.MILLISECONDS);
       var sendClaimDeadline = new AtomicLong();
-      long now = CapacityAdmissionTestFixture.NOW.toEpochMilli();
       try (var context =
           Context.current().withDeadlineAfter(incomingMillis, TimeUnit.MILLISECONDS, scheduler)) {
         var result =
@@ -878,6 +938,7 @@ class AccountTenantCapacityClientMtlsTest {
                     request,
                     now + explicitMillis,
                     deadline -> {
+                      atClaimCallback.set(Deadline.after(0, TimeUnit.NANOSECONDS));
                       sendClaimDeadline.set(deadline);
                       return AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW;
                     }));
@@ -896,6 +957,13 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(captured).isNotNull();
       assertThat(captured.isBefore(earliest)).isFalse();
       assertThat(latest.isBefore(captured)).isFalse();
+      // The budget sample lies between the wall-clock read and the callback. Milliseconds
+      // can truncate less than one millisecond of the selected RPC budget.
+      long claimMillis = sendClaimDeadline.get() - now;
+      var earliestClaim = beforeBudgetSample.get().offset(claimMillis, TimeUnit.MILLISECONDS);
+      var latestClaim = atClaimCallback.get().offset(claimMillis + 1, TimeUnit.MILLISECONDS);
+      assertThat(captured.isBefore(earliestClaim)).isFalse();
+      assertThat(latestClaim.isBefore(captured)).isFalse();
     } finally {
       scheduler.shutdownNow();
       stop(server);

@@ -7,7 +7,10 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.ExecuteContext;
 import org.jooq.exception.DataAccessException;
@@ -246,27 +249,11 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     bridge();
     var original = regionBinding.installation();
     var repository = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
-    var failAfterCommit = new java.util.concurrent.atomic.AtomicBoolean(true);
-    var observationSource =
-        new CanonicalGameplayRegionOwnerTransferObservationSource() {
-          @Override
-          public Context readCurrent(UUID transferId, long targetOrdinal) {
-            var context = repository.readCurrent(transferId, targetOrdinal);
-            if ("COMPLETED".equals(context.controlState()) && failAfterCommit.getAndSet(false)) {
-              throw new IllegalStateException("Controlled completed observation failure");
-            }
-            return context;
-          }
-
-          @Override
-          public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-              UUID transitionId, CanonicalGameplayTenantGameplayTagRepository sourceTags) {
-            return repository.readAssignment(transitionId, sourceTags);
-          }
-        };
+    var failAfterCommit = new AtomicBoolean(true);
+    var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
     var receiver =
         new CanonicalGameplayControlledRegionTransferObservationFixture()
-            .receiver(observationSource, tags);
+            .receiver(repository, tags);
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
@@ -282,6 +269,20 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     CanonicalGameplayRegionIncarnationSource incarnation =
         scope -> {
           assertThat(scope).isEqualTo(original.incarnation.scope());
+          if (failAfterCommit.get()) {
+            var current = statusRepository.find(original.source).orElseThrow();
+            if (current.executorFence().compareTo(original.status.executorFence()) > 0
+                && current
+                    .executorFence()
+                    .equals(
+                        statusRepository
+                            .findTimelinePreparation(original.source)
+                            .orElseThrow()
+                            .executorFence())
+                && failAfterCommit.compareAndSet(true, false)) {
+              throw new IllegalStateException("Controlled post-marker verification failure");
+            }
+          }
           return original.incarnation;
         };
     var successor =
@@ -313,16 +314,17 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var completed =
         fixture.dsl().fetchSingle(transferByOriginalFence, original.status.executorFence());
     assertThat(completed.get("state", String.class)).isEqualTo("COMPLETED");
-    assertThatThrownBy(() ->
-            successor.installForTransition(
-                null, original.transitionId, original.worldRequest, transfer, deadline()))
+    assertThatThrownBy(
+            () -> successor.installForTransition(original.transitionId, original.worldRequest))
         .isInstanceOf(IllegalStateException.class);
+    var completedSql = sqlImage();
     var recovered = successor.resumeCompletedTransfer(failure, deadline());
     assertThat(recovered.status).isEqualTo(durable);
     assertThat(recovered.grant.tokenCorrelation()).isEqualTo(durable.leaseTokenCorrelation());
     assertThat(fixture.dsl().fetchSingle(transferByOriginalFence, original.status.executorFence()))
         .isEqualTo(completed);
-    var completedSql = sqlImage();
+    assertThat(fixture.dsl().fetchOne(transferByOriginalFence, durable.executorFence())).isNull();
+    assertThat(sqlImage()).isEqualTo(completedSql);
     assertThat(successor.resumeCompletedTransfer(failure, deadline()).status).isEqualTo(durable);
     assertThat(sqlImage()).isEqualTo(completedSql);
     var restarted =
@@ -355,6 +357,20 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(liveGrantRecovery.grant.tokenCorrelation())
         .isEqualTo(recovered.grant.tokenCorrelation());
     assertThat(sqlImage()).isEqualTo(completedSql);
+
+    byte[] fenceKey = ascii(capacityKey(tags.assignmentForTransition(original.transitionId)));
+    byte[] retainedFence = admin.dump(fenceKey);
+    assertThat(retainedFence).isNotNull();
+    assertThat(admin.pexpire(fenceKey, 0L)).isTrue();
+    assertThatThrownBy(() ->
+            restarted.installForTransition(
+                null, original.transitionId, original.worldRequest, transfer, deadline()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(
+            "CanonicalGameplayRegionOwnerTransferCoordinator.requireCompletedInventory");
+    assertThat(sqlImage()).isEqualTo(completedSql);
+    assertThat(admin.restore(fenceKey, 0L, retainedFence)).isEqualTo("OK");
+
     admin.pexpire(leaseKey, 0);
     assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, deadline()))
         .isInstanceOf(IllegalStateException.class);
@@ -488,6 +504,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var recovered = successor.resumeCompletedTransfer(interrupted, deadline());
     assertThat(recovered.status).isEqualTo(durable);
     assertThat(recovered.grant.tokenCorrelation()).isEqualTo(durable.leaseTokenCorrelation());
+    assertThat(recovered.evidence).isNull();
     assertThat(inventory.readRegionTransferAbortedCandidate(original.transitionId, pinnedCandidate))
         .contains(pinnedCandidate);
     assertThatThrownBy(() -> inventory.readProvisionalCasEvidence(original.transitionId))
@@ -495,6 +512,89 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         .hasMessageContaining("not a retryable provisional operation");
     assertThatThrownBy(() -> successor.revalidateBeforeBridge(recovered))
         .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void frozenAbortSelectsRearmedUnresolvedExecutionOverRetainedClosure() throws Exception {
+    repairAccountMember();
+    bridge();
+    var original = regionBinding.installation();
+    var capacity = capacityOwner();
+    capacity.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
+    assertThat(
+            capacity
+                .readExact(controlledCapacity.request(), controlledCapacity.reservation())
+                .disposition())
+        .isEqualTo("NOT_EXECUTED_AFTER_AUTHORIZATION");
+
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var fresh =
+        CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(source, CLOCK);
+    var proof = fresh.request();
+    // Controlled equivalent of Account's exact rearm, changing only the attempt and fences.
+    var request =
+        new TenantCapacityAdmission.Request(
+                proof.identity(),
+                proof.admissionAttemptId(),
+                controlledCapacity.request().capacityRearmFence() + 1,
+                proof.targetNamespace(),
+                proof.context(),
+                proof.operation(),
+                proof.priorShape(),
+                proof.requestedShape(),
+                proof.evidence(),
+                proof.capacityDelta(),
+                null)
+            .withDigest();
+    var prior = controlledCapacity.reservation();
+    var result =
+        new TenantCapacityAdmission.Result(
+            request.identity(),
+            request.admissionAttemptId(),
+            request.capacityRearmFence(),
+            request.mutationDigest(),
+            prior.reservationId(),
+            prior.reservationFence() + 1,
+            proof.evidence().expiresAt(),
+            TenantCapacityAdmission.State.RESERVED,
+            proof.evidence().snapshotIdentity(),
+            proof.evidence().evaluationIdentity());
+    var next =
+        new OriginalNewCapacityExecution(
+            request,
+            result,
+            controlledCapacity.transitionId(),
+            source.candidateDigest(),
+            controlledCapacity.selectedOwnerId(),
+            controlledCapacity.selectedOwnerFence());
+    var owner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+            next.selectedOwnerId(), next.selectedOwnerFence());
+    capacity.precharge(source, request, owner, deadline());
+    assertThat(capacity.authorizeAccountSend(source, request, owner, deadline()))
+        .isEqualTo(SendDisposition.AUTHORIZE_NEW);
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var raw = credential.template();
+        var bound = raw.bindCapacityExecution(next)) {
+      capacity.authorize(source, bound, controlledAccountOpen(), issuerOpen(), next, deadline());
+    }
+
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
+    UUID transfer =
+        repository.within(
+            deadline(), ignored -> repository.begin(original.source, original.status));
+    assertThat(transfer).isNotNull();
+    assertThat(fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
+    var observed = inventory.readRegionTransferOriginal(original.transitionId, source.candidate());
+    assertThat(observed.abortedCandidate()).isEqualTo(source.candidate());
+    assertThat(observed.committedSource()).isNull();
+    var frozen =
+        repository.within(deadline(), ignored -> repository.frozenOriginal(original.transitionId));
+    assertThat(frozen)
+        .isEqualTo(
+            new CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal(
+                transfer, next.digest(), source.candidate()));
   }
 
   @Test
