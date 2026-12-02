@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Clock;
@@ -96,6 +97,20 @@ public final class CanonicalGameplayBindingInventoryRepository {
         clock,
         absoluteDeadlineMillis,
         budget -> read.apply(new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl))));
+  }
+
+  <T> T withinTransferRead(
+      Clock clock,
+      long absoluteDeadlineMillis,
+      Deadline enclosingDeadline,
+      java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
+    requireNoAmbientTransaction();
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+        clock,
+        absoluteDeadlineMillis,
+        enclosingDeadline,
+        budget -> read.apply(new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl))),
+        null);
   }
 
   /** Reuses a retained handoff permit while keeping this read's scoped SQL provider. */
@@ -2242,6 +2257,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
+      transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
       BigInteger currentRevision = lockInventoryRevision(transaction);
       UUID transitionId = expectedSource.transition().transitionId();
       CanonicalGameplayAdmissionAbortSource beforeRuntimeLock =

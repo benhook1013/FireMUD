@@ -429,73 +429,70 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var item =
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.capture(id).getFirst());
-      var sealed =
-          proof.transfers.within(
-              transferDeadline(),
-              budget -> {
-                var before =
-                    proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
-                var first = proof.transfers.fenceDispatch(item, before);
-                var redisOwner =
-                    new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                        proof.redis,
-                        proof.scripts,
-                        proof.clock,
-                        proof.tags.forCapacityExecution(budget),
-                        () ->
-                            CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
-                                proof.redis, budget),
-                        budget::remainingMillis,
-                        budget::awaitAsyncClose);
-                var prepared =
-                    redisOwner.prepareTransferReceipt(
-                        item.execution(),
-                        item.candidate(),
-                        item.assignment(),
-                        first,
-                        budget.absoluteDeadlineMillis());
-                first.seal(prepared);
-                var second = proof.transfers.fenceDispatch(item, before);
-                assertThat(second.sealedNonce()).isEqualTo(first.sealedNonce());
-                return java.util.List.of(first, second);
-              });
+      proof.transfers.within(
+          transferDeadline(),
+          budget -> {
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+            var first = proof.transfers.fenceDispatch(item, before);
+            var redisOwner =
+                new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                    proof.redis,
+                    proof.scripts,
+                    proof.clock,
+                    proof.tags.forCapacityExecution(budget),
+                    () ->
+                        CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
+                            proof.redis, budget),
+                    budget::remainingMillis,
+                    budget::awaitAsyncClose);
+            var prepared =
+                redisOwner.prepareTransferReceipt(
+                    item.execution(),
+                    item.candidate(),
+                    item.assignment(),
+                    first,
+                    budget.absoluteDeadlineMillis());
+            first.seal(prepared);
+            return null;
+          });
       var ready = new java.util.concurrent.CountDownLatch(2);
       var start = new java.util.concurrent.CountDownLatch(1);
       try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
-        java.util.function.Function<
-                CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch,
-                java.util.concurrent.Callable<Boolean>>
-            race =
-                dispatch ->
-                    () -> {
+        java.util.concurrent.Callable<Boolean> race =
+            () -> {
+              try {
+                long deadline = transferDeadline();
+                proof.transfers.within(
+                    deadline,
+                    budget -> {
+                      var before =
+                          proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+                      var dispatch = proof.transfers.fenceDispatch(item, before);
+                      assertThat(dispatch.sealed()).isTrue();
                       ready.countDown();
-                      if (!start.await(10, java.util.concurrent.TimeUnit.SECONDS))
-                        throw new AssertionError("race start timed out");
                       try {
-                        long deadline = transferDeadline();
-                        proof.transfers.within(
-                            deadline,
-                            budget -> {
-                              var before =
-                                  proof.receiver.observeForRegionOwnerTransfer(
-                                      id, item.ordinal(), deadline);
-                              var actual =
-                                  capacity
-                                      .forTransferBudget(budget)
-                                      .fenceForTransfer(item, dispatch, deadline);
-                              var after =
-                                  proof.receiver.observeForRegionOwnerTransfer(
-                                      id, item.ordinal(), deadline);
-                              proof.transfers.retainFence(item, actual, before, after);
-                              return null;
-                            });
-                        return true;
-                      } catch (IllegalStateException held) {
-                        return false;
+                        if (!start.await(budget.remainingMillis(), TimeUnit.MILLISECONDS))
+                          throw new AssertionError("race start timed out");
+                      } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("race start was interrupted", interrupted);
                       }
-                    };
-        var first = executor.submit(race.apply(sealed.getFirst()));
-        var second = executor.submit(race.apply(sealed.getLast()));
+                      var actual =
+                          capacity
+                              .forTransferBudget(budget)
+                              .fenceForTransfer(item, dispatch, deadline);
+                      var after =
+                          proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+                      proof.transfers.retainFence(item, actual, before, after);
+                      return null;
+                    });
+                return true;
+              } catch (IllegalStateException held) {
+                return false;
+              }
+            };
+        var first = executor.submit(race);
+        var second = executor.submit(race);
         assertThat(ready.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
         start.countDown();
         try {
@@ -1712,16 +1709,35 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({
-    "false, false",
-    "true, false",
-    "false, true",
-    "true, true"
+    "false, false, false",
+    "true, false, false",
+    "false, true, false",
+    "true, true, false",
+    "true, false, true"
   })
   void expiredProtectedObservationCannotIssueTransferMutation(
-      boolean prepareBeforeExpiry, boolean unchangedWallClock) throws Exception {
-    try (var proof = new TransferSqlProof()) {
+      boolean prepareBeforeExpiry, boolean unchangedWallClock, boolean expireAfterApplyUpdate)
+      throws Exception {
+    var wall = new AtomicLong();
+    var expires = new AtomicLong();
+    var issued = new AtomicBoolean();
+    var listener =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String statement = context.sql();
+            if (expireAfterApplyUpdate
+                && statement != null
+                && statement.contains("SET fence_apply_issued=true")
+                && context.rows() == 1) {
+              issued.set(true);
+              wall.set(expires.get());
+            }
+          }
+        };
+    try (var proof = new TransferSqlProof(listener)) {
       proof.seedUndeliveredDispatch(proof.execution);
-      var wall = new AtomicLong(proof.clock.millis());
+      wall.set(proof.clock.millis());
       Clock clock = org.mockito.Mockito.mock(Clock.class);
       org.mockito.Mockito.when(clock.millis()).thenAnswer(ignored -> wall.get());
       org.mockito.Mockito.when(clock.instant())
@@ -1740,6 +1756,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             var item = transfers.capture(id).getFirst();
             var before = observations.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
             var dispatch = transfers.fenceDispatch(item, before);
+            expires.set(before.expiresAtEpochMillis());
             if (prepareBeforeExpiry) {
               var owner =
                   new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
@@ -1762,19 +1779,28 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                   .atMost(Duration.ofSeconds(4))
                   .until(before.observationDeadline()::isExpired);
               assertThat(wall.get()).isLessThan(before.expiresAtEpochMillis());
-            } else {
+            } else if (!expireAfterApplyUpdate) {
               wall.set(before.expiresAtEpochMillis());
             }
             assertThat(wall.get()).isLessThan(deadline);
             if (prepareBeforeExpiry) {
-              assertThatThrownBy(
-                      () -> dispatch.claimApply(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)))
-                  .isInstanceOf(IllegalStateException.class);
+              var refusal =
+                  assertThatThrownBy(
+                      () -> dispatch.claimApply(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)));
+              if (expireAfterApplyUpdate) {
+                refusal
+                    .isInstanceOf(org.jooq.exception.DataAccessException.class)
+                    .hasStackTraceContaining("requireBeforeFenceClaimCutoff");
+              } else {
+                refusal.isInstanceOf(IllegalStateException.class);
+              }
             } else {
               assertThatThrownBy(() ->
                       dispatch.issuePreparation(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)))
                   .isInstanceOf(IllegalStateException.class);
             }
+            assertThat(issued.get()).isEqualTo(expireAfterApplyUpdate);
+            assertThat(wall.get()).isLessThan(budget.absoluteDeadlineMillis());
             assertThat(proof.itemImage(id)).isEqualTo(retainedItem);
             return null;
           });
@@ -1811,7 +1837,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                         recordingReceiptDeadline(
                             CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
                                 proof.redis, budget),
-                            wireDeadlines),
+                            wireDeadlines,
+                            proof.clock),
                     budget::remainingMillis,
                     budget::awaitAsyncClose);
             dispatch.seal(
@@ -1823,16 +1850,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 .isEqualTo(
                     CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
                         .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
-            // The wire cutoff is the observation expiry translated into Redis time: Redis TIME
-            // plus the local budget left after that sample. It can be earlier than the expiry by
-            // the sampling delay, and never later (both clocks share this host).
+            // The controlled Redis TIME sample and the local clock share the same coordinates.
+            // Sampling and monotonic rounding can only move the wire cutoff earlier.
             assertThat(wireDeadlines).containsOnlyKeys(ReceiptAction.PREPARE, ReceiptAction.APPLY);
             assertThat(wireDeadlines.values())
                 .allSatisfy(cutoff ->
                     assertThat(cutoff)
                         .isBetween(
-                            before.expiresAtEpochMillis() - 2_000L,
-                            before.expiresAtEpochMillis() + 5L));
+                            before.expiresAtEpochMillis() - 2_000L, before.expiresAtEpochMillis()));
             return null;
           });
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
@@ -1843,21 +1868,24 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptDeadline(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
-          java.util.EnumMap<ReceiptAction, Long> deadlines) {
-    return recordingReceiptSubmission(
+          java.util.EnumMap<ReceiptAction, Long> deadlines,
+          java.time.Clock sampleClock) {
+    return recordingTransferSubmission(
         real,
         (action, cutoff) -> {
           if (deadlines.putIfAbsent(action, cutoff) != null) {
             throw new AssertionError("Transfer receipt action was submitted more than once");
           }
-        });
+        },
+        () -> {},
+        sampleClock);
   }
 
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptSubmission(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.function.BiConsumer<ReceiptAction, Long> onSubmission) {
-    return recordingTransferSubmission(real, onSubmission, () -> {});
+    return recordingTransferSubmission(real, onSubmission, () -> {}, null);
   }
 
   private static RedisClient recordingTransferRedis(
@@ -1868,7 +1896,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     org.mockito.Mockito.when(observed.connect(ByteArrayCodec.INSTANCE))
         .thenAnswer(ignored ->
             recordingTransferSubmission(
-                real.connect(ByteArrayCodec.INSTANCE), onSubmission, onLegacyFence));
+                real.connect(ByteArrayCodec.INSTANCE), onSubmission, onLegacyFence, null));
     return observed;
   }
 
@@ -1877,13 +1905,28 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       recordingTransferSubmission(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.function.BiConsumer<ReceiptAction, Long> onSubmission,
-          Runnable onLegacyFence) {
+          Runnable onLegacyFence,
+          java.time.Clock sampleClock) {
     var actual = real.async();
     Object observed =
         java.lang.reflect.Proxy.newProxyInstance(
             io.lettuce.core.api.async.RedisAsyncCommands.class.getClassLoader(),
             new Class<?>[] {io.lettuce.core.api.async.RedisAsyncCommands.class},
             (proxy, method, arguments) -> {
+              if (sampleClock != null && "time".equals(method.getName())) {
+                long now = sampleClock.millis();
+                io.lettuce.core.RedisFuture<List<byte[]>> sample =
+                    mock(io.lettuce.core.RedisFuture.class);
+                org.mockito.Mockito.when(
+                        sample.get(
+                            org.mockito.ArgumentMatchers.anyLong(),
+                            org.mockito.ArgumentMatchers.eq(TimeUnit.MILLISECONDS)))
+                    .thenReturn(
+                        List.of(
+                            ascii(Long.toString(now / 1_000L)),
+                            ascii(Long.toString((now % 1_000L) * 1_000L))));
+                return sample;
+              }
               if ("evalsha".equals(method.getName())
                   && arguments.length == 4
                   && arguments[3] instanceof byte[][] values) {
@@ -2211,6 +2254,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           }) {
         var elapsedNanos = new AtomicLong();
         observeStatement.set(true);
+        // The backend gets 500 ms of scheduling margin from the original admission boundary.
+        long backendStopCutoff = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3_500);
         long absoluteCutoff = proof.clock.millis() + 3_000L;
         var pending =
             worker.submit(() -> {
@@ -2251,8 +2296,11 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           assertThat(Duration.ofNanos(elapsedNanos.get()))
               .as("blocked observation watchdog")
               .isLessThan(Duration.ofMillis(4_500));
+          long remainingBackendWait = backendStopCutoff - System.nanoTime();
+          assertThat(remainingBackendWait).as("original backend cancellation window").isPositive();
           org.awaitility.Awaitility.await()
-              .atMost(Duration.ofSeconds(2))
+              .pollDelay(Duration.ZERO)
+              .atMost(Duration.ofNanos(remainingBackendWait))
               .pollInterval(Duration.ofMillis(10))
               .untilAsserted(() ->
                   assertThat(
@@ -2265,6 +2313,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                               .get(0, Boolean.class))
                       .as("the blocked observation stops before releasing its table lock")
                       .isFalse());
+          assertThat(System.nanoTime() - backendStopCutoff)
+              .as("backend observation completed within the original cutoff and margin")
+              .isNegative();
         }
       }
       org.awaitility.Awaitility.await()

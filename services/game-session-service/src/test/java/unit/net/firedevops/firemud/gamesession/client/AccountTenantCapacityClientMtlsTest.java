@@ -415,18 +415,24 @@ class AccountTenantCapacityClientMtlsTest {
   void cancellationAtTheLocalSendGateKeepsExactClaimProofWithoutCallingAccount() throws Exception {
     var calls = new AtomicInteger();
     var server = server("account", calls, false);
-    try (var client = client(server);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var enteringStub = new AtomicReference<Boolean>();
+    try (var client =
+            client(
+                server, pki.clientProperties(directory, pki.identity("client")), channelFactory);
         var context = Context.current().withCancellation()) {
       client.init();
       var request = CapacityAdmissionTestFixture.playerRequest();
       assertThatThrownBy(() ->
               context.call(() ->
-                  client.commitWithSendBoundary(
+                  client.commitWithOwnedSendBoundary(
                       request,
                       deadline(),
-                      ignored -> {
+                      (wall, monotonic) -> {
                         context.cancel(null);
-                        return AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW;
+                        return new AccountTenantCapacityClient.SendClaim(
+                            AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW,
+                            enteringStub::set);
                       })))
           .isInstanceOfSatisfying(
               AccountTenantCapacityClient.SendClaimNotInvoked.class,
@@ -434,6 +440,8 @@ class AccountTenantCapacityClientMtlsTest {
                 assertThat(proof.matches(request)).isTrue();
                 assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
               });
+      assertThat(enteringStub).hasValue(false);
+      assertThat(channelFactory.callsCreated).hasValue(0);
       assertThat(calls).hasValue(0);
     } finally {
       stop(server);
@@ -796,6 +804,15 @@ class AccountTenantCapacityClientMtlsTest {
           try (var expired =
               io.grpc.Context.current().withDeadlineAfter(0, TimeUnit.NANOSECONDS, scheduler)) {
             assertThat(expired.isCancelled()).isTrue();
+            assertThatThrownBy(() ->
+                    expired.call(() ->
+                        restarted.readRetainedAdmissionOutcomeWithinCaller(request, readDeadline)))
+                .isInstanceOfSatisfying(
+                    StatusRuntimeException.class,
+                    failure ->
+                        assertThat(failure.getStatus().getCode())
+                            .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+            assertThat(reads).hasValue(0);
             assertThat(
                     expired.call(
                         () -> restarted.readRetainedAdmissionDenial(request, readDeadline)))
@@ -934,6 +951,7 @@ class AccountTenantCapacityClientMtlsTest {
     AtomicLong observedNanos = new AtomicLong();
     var channelFactory = new CallOptionsCapturingChannelFactory();
     var beforeBudgetSample = new AtomicReference<Deadline>();
+    var claimMonotonicDeadline = new AtomicReference<Deadline>();
     var atClaimCallback = new AtomicReference<Deadline>();
     var clock = mock(Clock.class);
     long now = CapacityAdmissionTestFixture.NOW.toEpochMilli();
@@ -963,13 +981,15 @@ class AccountTenantCapacityClientMtlsTest {
           Context.current().withDeadlineAfter(incomingMillis, TimeUnit.MILLISECONDS, scheduler)) {
         var result =
             context.call(() ->
-                client.commitWithSendBoundary(
+                client.commitWithOwnedSendBoundary(
                     request,
                     now + explicitMillis,
-                    deadline -> {
+                    (deadline, monotonic) -> {
+                      claimMonotonicDeadline.set(monotonic);
                       atClaimCallback.set(Deadline.after(0, TimeUnit.NANOSECONDS));
                       sendClaimDeadline.set(deadline);
-                      return AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW;
+                      return new AccountTenantCapacityClient.SendClaim(
+                          AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, ignored -> {});
                     }));
         assertThat(result.identity()).isEqualTo(request.identity());
       }
@@ -983,7 +1003,7 @@ class AccountTenantCapacityClientMtlsTest {
           .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(expectedMaximumMillis));
       var latest = Deadline.after(expectedMaximumMillis, TimeUnit.MILLISECONDS);
       var captured = channelFactory.capturedDeadline.get();
-      assertThat(captured).isNotNull();
+      assertThat(captured).isNotNull().isSameAs(claimMonotonicDeadline.get());
       assertThat(captured.isBefore(earliest)).isFalse();
       assertThat(latest.isBefore(captured)).isFalse();
       // The budget sample lies between the wall-clock read and the callback. Milliseconds

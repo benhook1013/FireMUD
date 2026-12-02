@@ -889,11 +889,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var selected = executionOwner.requireRequestBinding(source, request, deadline);
     executionOwner.precharge(source, request, selected, deadline);
     var reservation =
-        capacityClient.commitWithSendBoundary(
+        capacityClient.commitWithOwnedSendBoundary(
             request,
             deadline,
-            sendClaimDeadline ->
-                executionOwner.authorizeAccountSend(source, request, selected, sendClaimDeadline));
+            (wall, monotonic) ->
+                executionOwner.claimAccountSend(source, request, selected, wall, monotonic));
     var execution = executionOwner.bind(source, request, reservation, deadline, selected);
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -1059,11 +1059,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var selected = executionOwner.requireRequestBinding(source, request, deadline);
     executionOwner.precharge(source, request, selected, deadline);
     var result =
-        client.commitWithSendBoundary(
+        client.commitWithOwnedSendBoundary(
             request,
             deadline,
-            sendClaimDeadline ->
-                executionOwner.authorizeAccountSend(source, request, selected, sendClaimDeadline));
+            (wall, monotonic) ->
+                executionOwner.claimAccountSend(source, request, selected, wall, monotonic));
     var identity = source.candidate().bindingIdentity();
     return new OwnerMovementFault(
         result,

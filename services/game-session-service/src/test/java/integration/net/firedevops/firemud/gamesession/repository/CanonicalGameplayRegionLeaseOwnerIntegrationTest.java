@@ -148,9 +148,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             new LoopbackMtlsTestPki.IdentitySpec("entity-server", ENTITY_SERVER_PEER, true));
   }
 
-  @Test
-  void transferInstallationIncarnationReadReturnsByFrozenDeadlineWhenSourceStalls()
-      throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(longs = {300L, 1_800L})
+  void transferInstallationIncarnationReadReturnsByFrozenDeadlineWhenSourceStalls(
+      long suppliedMillis) throws Exception {
     WorldFixture world = WorldFixture.open();
     var operationClock = Clock.fixed(NOW, ZoneOffset.UTC);
     var blockedSource = new BlockingStableIncarnationSource();
@@ -172,7 +173,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             Duration.ofSeconds(30),
             operationClock);
     var source = source(world.originalEvidence());
-    long deadline = operationClock.millis() + 300L;
+    long deadline = operationClock.millis() + suppliedMillis;
     var transferOwner = mock(CanonicalGameplayRegionOwnerTransferCoordinator.class);
     record ReadOutcome(Throwable failure, long elapsedNanos) {}
     var read =
@@ -187,14 +188,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     try {
       assertThat(blockedSource.entered.await(2, TimeUnit.SECONDS)).isTrue();
       // The latch keeps the source unavailable; this longer wait is only a test watchdog.
-      var outcome = read.get(2, TimeUnit.SECONDS);
+      var outcome = read.get(4, TimeUnit.SECONDS);
       assertThat(blockedSource.release.getCount()).isEqualTo(1L);
       assertThat(outcome.failure())
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity execution budget is unavailable");
       assertThat(TimeUnit.NANOSECONDS.toMillis(outcome.elapsedNanos()))
-          .as("elapsed caller time for the 300 ms budget, including scheduling allowance")
-          .isBetween(250L, 1_500L);
+          .as("elapsed caller time for the %s ms budget", suppliedMillis)
+          .isBetween(suppliedMillis - 50L, suppliedMillis + 600L);
     } finally {
       blockedSource.release.countDown();
     }
@@ -223,13 +224,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       org.mockito.Mockito.doAnswer(
               invocation -> {
                 java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
-                    read = invocation.getArgument(2);
+                    read = invocation.getArgument(3);
                 return read.apply(bindingInventory);
               })
           .when(bindingInventory)
           .withinTransferRead(
               org.mockito.ArgumentMatchers.any(Clock.class),
               org.mockito.ArgumentMatchers.anyLong(),
+              org.mockito.ArgumentMatchers.any(Deadline.class),
               org.mockito.ArgumentMatchers.any());
       var transferCandidate = mock(CanonicalGameplayOriginalNewCandidate.class);
       when(bindingInventory.readRegionTransferOriginalCandidate(TRANSITION_ID, bindingEvidence))
@@ -1476,14 +1478,34 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
   }
 
-  @Test
-  void installationRefusesTheClaimOnceTheFrozenRedisCutoffHasPassed() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest(name = "expire after claim UPDATE: {0}")
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void installationRefusesTheClaimOnceTheFrozenRedisCutoffHasPassed(boolean afterUpdate)
+      throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
     try (RedisFixture redis = RedisFixture.open();
         var pool = newCompositionPool(testSchema)) {
+      var expireAfterUpdate = new AtomicReference<Runnable>();
+      var claimListener =
+          new org.jooq.impl.DefaultExecuteListener() {
+            @Override
+            public void executeEnd(org.jooq.ExecuteContext context) {
+              String statement = context.sql();
+              if (afterUpdate
+                  && statement != null
+                  && statement.contains("SET phase = 'INITIALIZING'")
+                  && context.rows() == 1) {
+                java.util.Objects.requireNonNull(expireAfterUpdate.get()).run();
+              }
+            }
+          };
+      var configuration = DSL.using(pool, SQLDialect.POSTGRES).configuration();
       var statusRepository =
-          new CanonicalGameplayRegionRuntimeStatusRepository(DSL.using(pool, SQLDialect.POSTGRES));
+          new CanonicalGameplayRegionRuntimeStatusRepository(
+              DSL.using(
+                  configuration.derive(
+                      new org.jooq.impl.DefaultExecuteListenerProvider(claimListener))));
       var redisOwner = redis.owner();
       WorldFixture world = WorldFixture.open();
       var incarnationSource = new ControlledStableIncarnationSource();
@@ -1509,16 +1531,16 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var preparation =
           prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
       var deadlineObservation = new PreparedTimelineDeadlineObservation(redis.ownerClient(), true);
-      world.resetReads();
-      // The second source read occurs after Redis preflight, before the irreversible SQL claim.
-      // Record on the test thread that the cutoff was really crossed before the claim.
-      var observedAfterCutoff = new java.util.concurrent.atomic.AtomicLong();
-      world.setAfterRead(
-          2,
+      var observedAfterCutoff = new AtomicLong();
+      Runnable expire =
           () -> {
             awaitRedisTimelineCutoff(redis.admin(), deadlineObservation.probeCutoff());
             observedAfterCutoff.set(redisTimeMillis(redis.admin()));
-          });
+          };
+      if (afterUpdate) expireAfterUpdate.set(expire);
+      world.resetReads();
+      // The second World read runs after PROBE but before the sole permission can be claimed.
+      if (!afterUpdate) world.setAfterRead(2, expire);
       var owner =
           new CanonicalGameplayRegionLeaseOwner(
               inventory,
@@ -1574,11 +1596,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       try (deadlineObservation) {
         var failedInstall =
             catchThrowable(() -> owner.installForTransition(TRANSITION_ID, world.request()));
-        assertThat(failedInstall).isInstanceOf(IllegalStateException.class);
-        // The frozen Redis cutoff passed before the SQL claim, so the single-use permission is
-        // never taken and no INITIALIZE is sent.
+        if (afterUpdate) {
+          assertThat(failedInstall).isInstanceOf(org.jooq.exception.DataAccessException.class);
+        } else {
+          assertThat(failedInstall).isInstanceOf(IllegalStateException.class);
+        }
+        // The cutoff prevents a committed permission and no INITIALIZE is sent.
         assertThat(initialize.get())
-            .as("no INITIALIZE after a pre-claim Redis cutoff; install refusal: %s", failedInstall)
+            .as("no INITIALIZE after Redis cutoff; install refusal: %s", failedInstall)
             .isNull();
         assertThat(completed).isNotDone();
         // PROBE succeeded, Redis time had passed the cutoff, and the SQL gate refused.

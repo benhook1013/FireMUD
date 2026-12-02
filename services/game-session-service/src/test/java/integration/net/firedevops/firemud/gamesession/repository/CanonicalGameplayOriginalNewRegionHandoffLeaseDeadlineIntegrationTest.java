@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Context;
 import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RestoreArgs;
@@ -17,7 +18,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -484,74 +489,36 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     bridge();
     var original = regionBinding.installation();
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
-    record HandoffResult(boolean failedClosed, long elapsedNanos) {}
-    java.util.concurrent.CompletableFuture<HandoffResult> handoff = null;
-    try (var lock =
-        java.sql.DriverManager.getConnection(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+    var workers = Executors.newVirtualThreadPerTaskExecutor();
+    try (var context = Context.ROOT.withCancellation();
+        var lock =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
       lock.setSchema(schema);
       lock.setAutoCommit(false);
-      int blockerPid;
-      try (var statement = lock.createStatement()) {
-        statement.execute("LOCK TABLE game_session_region_runtime_status IN ACCESS EXCLUSIVE MODE");
-        try (var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
-          rows.next();
-          blockerPid = rows.getInt(1);
-        }
-      }
-
-      handoff =
-          java.util.concurrent.CompletableFuture.supplyAsync(() -> {
-            long started = System.nanoTime();
-            try {
-              actualTransferHandoff();
-              return new HandoffResult(false, System.nanoTime() - started);
-            } catch (IllegalStateException unavailable) {
-              return new HandoffResult(true, System.nanoTime() - started);
-            } catch (Exception failure) {
-              throw new IllegalStateException(failure);
-            }
-          });
-      long blockedDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
-      boolean statusReadBlocked = false;
-      var probes = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
       try {
-        while (System.nanoTime() < blockedDeadline && !statusReadBlocked && !handoff.isDone()) {
-          var probe =
-              probes.submit(() ->
-                  fixture
-                          .dsl()
-                          .fetchOne(
-                              "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
-                                  + " AND ? = ANY(pg_blocking_pids(pid))"
-                                  + " AND query LIKE '%game_session_region_runtime_status%' LIMIT 1",
-                              blockerPid)
-                      != null);
-          try {
-            statusReadBlocked =
-                probe.get(
-                    Math.max(1, blockedDeadline - System.nanoTime()),
-                    java.util.concurrent.TimeUnit.NANOSECONDS);
-          } catch (java.util.concurrent.TimeoutException expired) {
-            probe.cancel(true);
-            break;
-          }
-          if (!statusReadBlocked) Thread.sleep(10);
-        }
+        lockTable(lock, "game_session_region_runtime_status");
+        var handoff =
+            workers.submit(
+                context.wrap(() -> {
+                  long started = System.nanoTime();
+                  assertThatThrownBy(this::actualTransferHandoff)
+                      .isInstanceOf(IllegalStateException.class);
+                  return System.nanoTime() - started;
+                }));
+        assertThat(
+                awaitBlockedQuery(
+                    backendPid(lock), "game_session_region_runtime_status", handoff, 2_000))
+            .as("handoff reached the blocked region status read")
+            .isTrue();
+        assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(7, TimeUnit.SECONDS)))
+            .as("five-second handoff cap plus 750 ms scheduling allowance")
+            .isLessThanOrEqualTo(5750);
       } finally {
-        // A stalled connection acquisition must not prevent release of the table lock.
-        probes.shutdownNow();
+        releaseLockAndDrainHandoff(lock, context, workers);
       }
-      assertThat(statusReadBlocked).as("handoff reached the blocked region status read").isTrue();
-      var result = handoff.get(7, java.util.concurrent.TimeUnit.SECONDS);
-      assertThat(result.failedClosed()).as("bounded status read fails closed").isTrue();
-      assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(result.elapsedNanos()))
-          .as("five-second handoff cap plus 750 ms scheduling allowance")
-          .isLessThanOrEqualTo(5750);
     } finally {
-      if (handoff != null && !handoff.isDone()) {
-        assertThat(handoff.get(7, java.util.concurrent.TimeUnit.SECONDS).failedClosed()).isTrue();
-      }
+      workers.shutdownNow();
     }
 
     var current =
@@ -774,6 +741,19 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .isZero();
   }
 
+  @Test
+  void transferInventoryReadDoesNotStartAfterTheEnclosingMonotonicDeadline() {
+    var operations = new AtomicInteger();
+    assertThatThrownBy(() ->
+            inventory.withinTransferRead(
+                CLOCK,
+                deadline(),
+                Deadline.after(0, TimeUnit.NANOSECONDS),
+                unused -> operations.incrementAndGet()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(operations).hasValue(0);
+  }
+
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2})
   void blockedCommittedSelectionOrPreInstallRevalidationCannotOutliveHandoffDeadline(
@@ -805,26 +785,29 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, transferRepository, capacityOwner(), receiver);
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
-    var blocked = new java.util.concurrent.atomic.AtomicBoolean();
-    var completed = new java.util.concurrent.CountDownLatch(1);
-    var reads = new java.util.concurrent.atomic.AtomicInteger();
-    var inventoryReadDeadline = new java.util.concurrent.atomic.AtomicLong();
-    var blockedReadDeadline = new java.util.concurrent.atomic.AtomicLong();
-    try (var lock =
-        java.sql.DriverManager.getConnection(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+    var selected = new CountDownLatch(1);
+    var locked = new CountDownLatch(1);
+    var completed = new CountDownLatch(1);
+    var reads = new AtomicInteger();
+    var workers = Executors.newVirtualThreadPerTaskExecutor();
+    try (var context = Context.ROOT.withCancellation();
+        var lock =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
       lock.setSchema(schema);
       lock.setAutoCommit(false);
       var observer =
           new org.jooq.impl.DefaultExecuteListener() {
+            private org.jooq.ExecuteContext blockedStatement;
+
             @Override
             public void executeStart(org.jooq.ExecuteContext context) {
               String sql = context.sql();
               if (sql == null
                   || !sql.contains("game_session_canonical_binding_inventory_clock")
                   || sql.contains("FOR UPDATE")) return;
-              // This derived observer belongs only to the successor inventory/status context.
-              // The independently composed transfer has already retained the positive winner.
+              // This provider is only for successor inventory/status reads. Wait until the
+              // independently composed transfer has retained the positive winner.
               String status =
                   fixture
                       .dsl()
@@ -834,27 +817,26 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                           controlledCapacity.digest())
                       .get(0, String.class);
               if (!"COMMITTED".equals(status) || reads.incrementAndGet() != blockedRead) return;
-              try (var statement = lock.createStatement()) {
-                statement.setQueryTimeout(2);
-                // A table lock can stall a non-locking snapshot read.
-                statement.execute(
-                    "LOCK TABLE game_session_canonical_binding_inventory_clock"
-                        + " IN ACCESS EXCLUSIVE MODE");
-                blockedReadDeadline.set(inventoryReadDeadline.get());
-                blocked.set(true);
-              } catch (java.sql.SQLException failure) {
-                throw new IllegalStateException(failure);
+              blockedStatement = context;
+              selected.countDown();
+              try {
+                if (!locked.await(2, TimeUnit.SECONDS)) {
+                  throw new IllegalStateException("Timed out setting up the fixture table lock");
+                }
+              } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
               }
             }
 
             @Override
             public void exception(org.jooq.ExecuteContext context) {
-              if (blocked.get()) completed.countDown();
+              if (blockedStatement == context) completed.countDown();
             }
 
             @Override
             public void executeEnd(org.jooq.ExecuteContext context) {
-              if (blocked.get()) completed.countDown();
+              if (blockedStatement == context) completed.countDown();
             }
           };
       var successorSql =
@@ -863,21 +845,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                   .dsl()
                   .configuration()
                   .derive(new org.jooq.impl.DefaultExecuteListenerProvider(observer)));
-      var observedInventory =
-          org.mockito.Mockito.spy(new CanonicalGameplayBindingInventoryRepository(successorSql));
-      org.mockito.Mockito.doAnswer(
-              invocation -> {
-                inventoryReadDeadline.set(invocation.getArgument(1));
-                return invocation.callRealMethod();
-              })
-          .when(observedInventory)
-          .withinTransferRead(
-              org.mockito.ArgumentMatchers.eq(CLOCK),
-              org.mockito.ArgumentMatchers.anyLong(),
-              org.mockito.ArgumentMatchers.any());
       var successor =
           new CanonicalGameplayRegionLeaseOwner(
-              observedInventory,
+              new CanonicalGameplayBindingInventoryRepository(successorSql),
               new CanonicalGameplayRegionRuntimeStatusRepository(successorSql),
               new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog),
               CanonicalGameplayRegionOwnerCompositionFixture::controlledStableIncarnation,
@@ -887,24 +857,51 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               CLOCK,
               true);
       admin.pexpire(ascii(original.grant.key()), 0);
-      long started = System.nanoTime();
-      long handoffDeadline = CLOCK.millis() + 4000;
       try {
-        assertThatThrownBy(() ->
-                successor.installForTransition(
-                    null, original.transitionId, original.worldRequest, transfer, handoffDeadline))
-            .isInstanceOf(IllegalStateException.class);
-        assertThat(blocked).as("exact committed inventory read reached").isTrue();
-        assertThat(blockedReadDeadline)
-            .as("blocked inventory read retains the original handoff cutoff")
-            .hasValue(handoffDeadline);
-        // Watchdog only; the captured read deadline above is the handoff bound.
-        assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
-            .isLessThan(6500);
-        assertThat(completed.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        var handoff =
+            workers.submit(
+                context.wrap(() -> {
+                  long started = System.nanoTime();
+                  long handoffDeadline = CLOCK.millis() + 4000;
+                  assertThatThrownBy(() ->
+                          successor.installForTransition(
+                              null,
+                              original.transitionId,
+                              original.worldRequest,
+                              transfer,
+                              handoffDeadline))
+                      .isInstanceOf(IllegalStateException.class);
+                  return System.nanoTime() - started;
+                }));
+        assertThat(selected.await(4, TimeUnit.SECONDS))
+            .as("handoff reached the selected committed inventory statement")
+            .isTrue();
+        // A table lock can stall a non-locking snapshot read.
+        lockTable(lock, "game_session_canonical_binding_inventory_clock");
+        int blockerPid = backendPid(lock);
+        locked.countDown();
+        assertThat(
+                awaitBlockedQuery(
+                    blockerPid, "game_session_canonical_binding_inventory_clock", handoff, 2_000))
+            .as("PostgreSQL blocked the selected committed inventory read")
+            .isTrue();
+        assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(6, TimeUnit.SECONDS)))
+            .as("four-second handoff cutoff plus 650 ms scheduling allowance")
+            .isLessThanOrEqualTo(4650);
       } finally {
-        lock.rollback();
+        try {
+          releaseLockAndDrainHandoff(lock, context, workers);
+        } finally {
+          locked.countDown();
+          if (selected.getCount() == 0) {
+            assertThat(completed.await(2, TimeUnit.SECONDS))
+                .as("blocked inventory statement exits before fixture teardown")
+                .isTrue();
+          }
+        }
       }
+    } finally {
+      workers.shutdownNow();
     }
     assertThat(
             fixture
@@ -918,6 +915,64 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 .fetchSingle("SELECT state FROM game_session_region_owner_transfer")
                 .get(0, String.class))
         .isEqualTo("FROZEN");
+  }
+
+  private static void lockTable(java.sql.Connection lock, String table)
+      throws java.sql.SQLException {
+    try (var statement = lock.createStatement()) {
+      statement.setQueryTimeout(2);
+      statement.execute("LOCK TABLE " + table + " IN ACCESS EXCLUSIVE MODE");
+    }
+  }
+
+  private static int backendPid(java.sql.Connection connection) throws java.sql.SQLException {
+    try (var statement = connection.createStatement()) {
+      statement.setQueryTimeout(2);
+      try (var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+        rows.next();
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static boolean awaitBlockedQuery(
+      int blockerPid, String table, Future<?> handoff, long waitMillis) throws Exception {
+    long stopAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis);
+    try (var connection =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var probe =
+            connection.prepareStatement(
+                "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
+                    + " AND ? = ANY(pg_blocking_pids(pid))"
+                    + " AND position(? in query) > 0 LIMIT 1")) {
+      probe.setQueryTimeout(1);
+      probe.setInt(1, blockerPid);
+      probe.setString(2, table);
+      while (System.nanoTime() < stopAt && !handoff.isDone()) {
+        try (var rows = probe.executeQuery()) {
+          if (rows.next()) return true;
+        }
+        Thread.sleep(10);
+      }
+      return false;
+    }
+  }
+
+  private static void releaseLockAndDrainHandoff(
+      java.sql.Connection lock,
+      Context.CancellableContext context,
+      java.util.concurrent.ExecutorService workers)
+      throws Exception {
+    try {
+      lock.rollback();
+    } finally {
+      context.cancel(null);
+      workers.shutdownNow();
+      assertThat(workers.awaitTermination(5, TimeUnit.SECONDS))
+          .as("handoff caller exits before fixture teardown")
+          .isTrue();
+    }
   }
 
   @Test

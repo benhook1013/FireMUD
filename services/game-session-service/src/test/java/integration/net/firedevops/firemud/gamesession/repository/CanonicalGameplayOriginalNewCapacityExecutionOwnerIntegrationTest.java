@@ -24,7 +24,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
-import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.UUID;
@@ -500,8 +499,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             });
     assertThat(
             dsl.execute(
-                "UPDATE game_session_capacity_evidence_charge SET account_send_state='RELEASED_UNSENT'"
-                    + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'",
+                "UPDATE game_session_capacity_evidence_charge SET"
+                    + " account_send_state='RELEASED_UNSENT' WHERE admission_attempt_id=? AND"
+                    + " account_send_state='UNCLAIMED'",
                 attempt))
         .isEqualTo(1);
     String retainedChargeSql =
@@ -518,6 +518,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               assertThat(failure).hasMessageContaining("Capacity evidence source is unavailable");
             });
     assertThat(dsl.fetchSingle(retainedChargeSql, tenant).intoMap()).isEqualTo(released.intoMap());
+    insertChargeForRequest(
+        otherAttempt, controlledCapacity.request().identity().requestId(), attempt);
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT account_send_state FROM game_session_capacity_evidence_charge"
+                        + " WHERE admission_attempt_id = ?",
+                    otherAttempt)
+                .get(0, String.class))
+        .isEqualTo("UNCLAIMED");
   }
 
   @Test
@@ -597,7 +606,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   }
                   settlementRetryEntered.countDown();
                   try {
-                    allowSettlementRetry.await(2, TimeUnit.SECONDS);
+                    if (!allowSettlementRetry.await(4, TimeUnit.SECONDS))
+                      throw new AssertionError("Exact settlement saturation gate was not released");
                   } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(
@@ -681,56 +691,82 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             request.targetNamespace(),
             CLOCK)) {
       client.init();
-      try (var context = Context.current().withCancellation()) {
-        assertThatThrownBy(() ->
-                context.call(() ->
-                    client.commitWithSendBoundary(
-                        request,
-                        deadline(),
-                        claimDeadline -> {
-                          var disposition =
-                              owner.authorizeAccountSend(source, request, selected, claimDeadline);
-                          assertThat(disposition).isEqualTo(SendDisposition.AUTHORIZE_NEW);
-                          context.cancel(new TimeoutException("Controlled expiry after commit"));
-                          return disposition;
-                        })))
-            .isInstanceOfSatisfying(
-                SendClaimNotInvoked.class,
-                skipped -> {
-                  assertThat(skipped.getStatus().getCode())
-                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED);
-                  assertThat(
-                          dsl.fetchSingle(rowSql, request.admissionAttemptId())
-                              .get("account_send_state"))
-                      .isEqualTo("MAY_HAVE_SENT");
-                  context.run(() -> owner.settleSkippedSend(source, request, selected, skipped));
-                  var released = dsl.fetchSingle(rowSql, request.admissionAttemptId());
-                  assertThat(released.get("account_send_state")).isEqualTo("RELEASED_UNSENT");
-                  assertThat(released.get("account_send_skipped_at", OffsetDateTime.class))
-                      .isNotNull();
-                  assertThat(released.get("account_denial_id")).isNull();
-                  var wrongFence =
-                      new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
-                          selected.instanceId(), selected.fence() + 1);
-                  assertThatThrownBy(
-                          () -> owner.settleSkippedSend(source, request, wrongFence, skipped))
-                      .isInstanceOf(IllegalStateException.class);
-                  assertThat(owner.authorizeAccountSend(source, request, selected, deadline()))
-                      .isEqualTo(SendDisposition.EXPIRED_UNSENT);
-                  assertThatThrownBy(() ->
-                          dsl.execute(
-                              "UPDATE game_session_capacity_evidence_charge"
-                                  + " SET account_send_state='MAY_HAVE_SENT'"
-                                  + " WHERE admission_attempt_id=?",
-                              request.admissionAttemptId()))
-                      .isInstanceOfSatisfying(
-                          org.jooq.exception.DataAccessException.class,
-                          failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
-                  owner.settleSkippedSend(source, request, selected, skipped);
-                  assertThat(dsl.fetchSingle(rowSql, request.admissionAttemptId()).intoMap())
-                      .isEqualTo(released.intoMap());
-                });
+      var otherSlotsAdmitted = new CountDownLatch(3);
+      var releaseOtherSlots = new CompletableFuture<Void>();
+      try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+          var context = Context.current().withCancellation()) {
+        var busy = new ArrayList<Future<Void>>();
+        var probe = new AtomicReference<RuntimeException>();
+        try {
+          for (int slot = 0; slot < 3; slot++) {
+            busy.add(
+                workers.submit(() ->
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                        CLOCK,
+                        Long.MAX_VALUE,
+                        operation -> {
+                          otherSlotsAdmitted.countDown();
+                          releaseOtherSlots.join();
+                          return null;
+                        })));
+          }
+          assertThat(otherSlotsAdmitted.await(2, TimeUnit.SECONDS)).isTrue();
+          assertThatThrownBy(() ->
+                  context.call(() ->
+                      client.commitWithOwnedSendBoundary(
+                          request,
+                          deadline(),
+                          (wall, monotonic) -> {
+                            var claim =
+                                owner.claimAccountSend(source, request, selected, wall, monotonic);
+                            try {
+                              CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                                  CLOCK, Long.MAX_VALUE, operation -> null);
+                            } catch (RuntimeException saturated) {
+                              probe.set(saturated);
+                            }
+                            context.cancel(new TimeoutException("Controlled expiry after commit"));
+                            return claim;
+                          })))
+              .isInstanceOfSatisfying(
+                  SendClaimNotInvoked.class,
+                  skipped -> {
+                    assertThat(skipped.getStatus().getCode())
+                        .isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+                    assertThat(skipped.matches(request)).isTrue();
+                    org.awaitility.Awaitility.await()
+                        .atMost(5, TimeUnit.SECONDS)
+                        .untilAsserted(() ->
+                            assertThat(
+                                    dsl.fetchSingle(rowSql, request.admissionAttemptId()).intoMap())
+                                .containsEntry("account_send_state", "RELEASED_UNSENT")
+                                .containsEntry("account_denial_id", null)
+                                .satisfies(row ->
+                                    assertThat(row.get("account_send_skipped_at")).isNotNull()));
+                    var released = dsl.fetchSingle(rowSql, request.admissionAttemptId());
+
+                    assertThatThrownBy(() ->
+                            dsl.execute(
+                                "UPDATE game_session_capacity_evidence_charge"
+                                    + " SET account_send_state='MAY_HAVE_SENT'"
+                                    + " WHERE admission_attempt_id=?",
+                                request.admissionAttemptId()))
+                        .isInstanceOfSatisfying(
+                            org.jooq.exception.DataAccessException.class,
+                            failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
+                    assertThat(dsl.fetchSingle(rowSql, request.admissionAttemptId()).intoMap())
+                        .isEqualTo(released.intoMap());
+                  });
+          assertThat(probe.get())
+              .isInstanceOf(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+        } finally {
+          releaseOtherSlots.complete(null);
+        }
+        for (var worker : busy) worker.get(2, TimeUnit.SECONDS);
       }
+      assertThat(owner.authorizeAccountSend(source, request, selected, deadline()))
+          .isEqualTo(SendDisposition.EXPIRED_UNSENT);
       verify(channel, never()).newCall(any(), any());
       var counts =
           dsl.fetchSingle(
@@ -752,7 +788,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 + " capacity_rearm_fence, mutation_digest, candidate_digest,"
                 + " selected_owner_id, selected_owner_fence, reserved_binding_bytes,"
                 + " account_send_state, account_send_evidence_expires_at)"
-                + " SELECT ?, tenant_id, ?, admission_id, capacity_rearm_fence,"
+                + " SELECT ?, tenant_id, ?, admission_id, capacity_rearm_fence + 1,"
                 + " mutation_digest, candidate_digest, selected_owner_id,"
                 + " selected_owner_fence, reserved_binding_bytes,"
                 + " 'UNCLAIMED', clock_timestamp() + INTERVAL '5 seconds'"

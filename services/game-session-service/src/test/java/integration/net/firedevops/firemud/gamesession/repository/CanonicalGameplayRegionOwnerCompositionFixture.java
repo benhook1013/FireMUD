@@ -144,6 +144,29 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         deadline);
   }
 
+  static CanonicalGameplayRegionLeaseOwner.Installation handoffExistingOriginal(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog catalog,
+      CanonicalGameplayRegionLeaseOwner.Installation original,
+      CanonicalInitialPlayerLocationRegionResolver resolver,
+      CanonicalGameplayRegionOwnerTransferCoordinator transfer,
+      long deadline,
+      Clock clock) {
+    return handoffExistingOriginal(
+        dsl,
+        coordinationRedis,
+        coordinationUri,
+        catalog,
+        original,
+        resolver,
+        new ControlledStableIncarnationSource(),
+        transfer,
+        deadline,
+        clock);
+  }
+
   /** Rechecks the same explicit current incarnation source used by the original installation. */
   static CanonicalGameplayRegionLeaseOwner.Installation handoffExistingOriginal(
       DSLContext dsl,
@@ -155,12 +178,36 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalGameplayRegionIncarnationSource incarnationSource,
       CanonicalGameplayRegionOwnerTransferCoordinator transfer,
       long deadline) {
+    return handoffExistingOriginal(
+        dsl,
+        coordinationRedis,
+        coordinationUri,
+        catalog,
+        original,
+        resolver,
+        incarnationSource,
+        transfer,
+        deadline,
+        Clock.systemUTC());
+  }
+
+  static CanonicalGameplayRegionLeaseOwner.Installation handoffExistingOriginal(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog catalog,
+      CanonicalGameplayRegionLeaseOwner.Installation original,
+      CanonicalInitialPlayerLocationRegionResolver resolver,
+      CanonicalGameplayRegionIncarnationSource incarnationSource,
+      CanonicalGameplayRegionOwnerTransferCoordinator transfer,
+      long deadline,
+      Clock clock) {
     var identity =
         new RuntimeIdentity(
             "game-session-service",
             "final-owner-handoff",
             "localhost",
-            Instant.now(),
+            clock.instant(),
             "test",
             "test",
             "controlled-test-image");
@@ -174,7 +221,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             resolver,
             identity,
             Duration.ofSeconds(30),
-            Clock.systemUTC());
+            clock);
     return successor.installForTransition(
         null, original.transitionId, original.worldRequest, transfer, deadline);
   }
