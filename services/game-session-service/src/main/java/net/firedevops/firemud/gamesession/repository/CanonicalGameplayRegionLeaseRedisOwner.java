@@ -1188,8 +1188,12 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     String value = identity.serviceInstanceId();
     // Same owner-id shape as the capacity execution selected_owner_id, so an installed owner can
     // always be selected for capacity execution.
-    if (value == null || !value.matches("[A-Za-z0-9._:-]{1,120}")) throw unavailable();
+    if (!isCanonicalOwnerInstance(value)) throw unavailable();
     return value;
+  }
+
+  static boolean isCanonicalOwnerInstance(String value) {
+    return value != null && value.matches("[A-Za-z0-9._:-]{1,120}");
   }
 
   private static void requirePrincipal(String principal) {

@@ -1364,10 +1364,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       throw unavailable();
     String instance = current.get("owner_instance_id", String.class);
     Long fence = current.get("executor_fence", Long.class);
-    if (instance == null
-        || instance.isBlank()
-        || !instance.equals(instance.trim())
-        || instance.codePointCount(0, instance.length()) > 120
+    if (!CanonicalGameplayRegionLeaseRedisOwner.isCanonicalOwnerInstance(instance)
         || fence == null
         || fence <= 0) throw unavailable();
     return new CurrentOwner(instance, fence);

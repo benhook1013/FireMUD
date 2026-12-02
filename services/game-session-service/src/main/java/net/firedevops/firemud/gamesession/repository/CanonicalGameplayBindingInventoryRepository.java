@@ -960,7 +960,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
           candidate,
           digest,
           requireOriginalNewFinalRegionAcknowledgement(
-              transaction, candidate, aborted.transition(), aborted.candidate()));
+              transaction, candidate, aborted.transition(), aborted.candidate(), true));
     } finally {
       if (bytes != null) Arrays.fill(bytes, (byte) 0);
     }
@@ -1009,11 +1009,20 @@ public final class CanonicalGameplayBindingInventoryRepository {
     requireNoAmbientTransaction();
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
-      BigInteger revision = lockInventoryRevision(transaction);
+      boolean topologyOnly = purpose == OriginalNewSourcePurpose.REGION_TOPOLOGY;
+      if (topologyOnly) {
+        transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      }
+      String lock = topologyOnly ? "" : " FOR UPDATE";
+      BigInteger revision =
+          topologyOnly
+              ? readCurrentInventoryRevision(transaction)
+              : lockInventoryRevision(transaction);
       Record accountControl =
           transaction.fetchOne(
               "SELECT * FROM game_session_canonical_account_coverage_control "
-                  + "WHERE account_id = ? FOR UPDATE",
+                  + "WHERE account_id = ?"
+                  + lock,
               originalDecision.candidate().accountId());
       if (accountControl == null) {
         throw conflict("Account coverage control row is missing; absence is not no-active proof");
@@ -1023,11 +1032,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
             toAccountCoverageControl(accountControl, originalDecision.candidate().accountId()));
       }
       String runtimeStatus =
-          lockLeaseBoundRuntimeBeforeTransition(
+          readLeaseBoundRuntimeBeforeTransition(
               transaction,
               originalDecision.bindingDecisionId(),
               originalDecision.candidate().bindingRef().bytes(),
-              originalDecision.targetEvidence());
+              originalDecision.targetEvidence(),
+              !topologyOnly);
       // This capability feeds final CAS/recovery, including COMMITTED retries. Historical
       // receipt retention alone cannot mint current admission source for a stopped runtime.
       if (!"RUNNING".equals(runtimeStatus)) {
@@ -1036,12 +1046,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
       Record row =
           transaction.fetchOne(
-              "SELECT * FROM " + TRANSITION + " WHERE transition_id = ? FOR UPDATE",
+              "SELECT * FROM " + TRANSITION + " WHERE transition_id = ?" + lock,
               originalDecision.bindingDecisionId());
       if (row == null) throw conflict("Original NEW transition is missing");
       String status = row.get("status", String.class);
       boolean committed = "COMMITTED".equals(status);
-      if (purpose == OriginalNewSourcePurpose.REGION_TOPOLOGY && !committed) {
+      if (topologyOnly && !committed) {
         throw conflict("Region topology observation requires a committed original NEW");
       }
       if (!committed && !"PROVISIONAL".equals(status)) {
@@ -1052,14 +1062,14 @@ public final class CanonicalGameplayBindingInventoryRepository {
       }
       Record inventoryRow =
           transaction.fetchOne(
-              "SELECT * FROM " + INVENTORY + " WHERE binding_ref = ? FOR UPDATE",
+              "SELECT * FROM " + INVENTORY + " WHERE binding_ref = ?" + lock,
               originalDecision.candidate().bindingRef().bytes());
       UUID reservationId = row.get("issuer_reservation_id", UUID.class);
       Record reservationRow =
           reservationId == null
               ? null
               : transaction.fetchOne(
-                  "SELECT * FROM " + RESERVATION + " WHERE reservation_id = ? FOR UPDATE",
+                  "SELECT * FROM " + RESERVATION + " WHERE reservation_id = ?" + lock,
                   reservationId);
       if (inventoryRow == null || reservationRow == null) {
         throw conflict("Original NEW candidate or reservation is missing");
@@ -1158,7 +1168,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
           }
         }
 
-        var obligations = loadAccountIndexObligations(transaction, transition.transitionId(), true);
+        var obligations =
+            loadAccountIndexObligations(transaction, transition.transitionId(), !topologyOnly);
         if (obligations.size() != 1) {
           throw conflict("Original NEW account obligation is not exact");
         }
@@ -1167,14 +1178,15 @@ public final class CanonicalGameplayBindingInventoryRepository {
             transition,
             entry,
             obligations.getFirst(),
-            purpose == OriginalNewSourcePurpose.REGION_TOPOLOGY,
+            topologyOnly,
             accountControl,
             revision);
         CanonicalGameplayIssuerBindingLocalAcknowledgement issuerAcknowledgement =
             requireOriginalNewFinalIssuerAcknowledgement(
-                transaction, candidate, transition, committed);
+                transaction, candidate, transition, committed, !topologyOnly);
         CanonicalGameplayBindingRegionBridgeObligation regionAcknowledgement =
-            requireOriginalNewFinalRegionAcknowledgement(transaction, candidate, transition, entry);
+            requireOriginalNewFinalRegionAcknowledgement(
+                transaction, candidate, transition, entry, !topologyOnly);
 
         Optional<OriginalNewFinalAdmissionReceipt> receipt;
         if (committed) {
@@ -3171,12 +3183,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
           transaction, transition, entry, obligations.getFirst());
       CanonicalGameplayIssuerBindingLocalAcknowledgement issuerAcknowledgement =
           requireOriginalNewFinalIssuerAcknowledgement(
-              transaction, candidate, transition, committed);
+              transaction, candidate, transition, committed, true);
       if (!Arrays.equals(
           source.issuerAcknowledgement().exactBytes(), issuerAcknowledgement.exactBytes())) {
         throw conflict("Final issuer acknowledgement differs from the retained original source");
       }
-      requireOriginalNewFinalRegionAcknowledgement(transaction, candidate, transition, entry);
+      requireOriginalNewFinalRegionAcknowledgement(transaction, candidate, transition, entry, true);
       if (committed) {
         requireOriginalNewFinalReceipt(row, verified, decision);
         CanonicalGameplayOriginalNewCapacityExecutionOwner.retainCommittedInTransaction(
@@ -3327,10 +3339,14 @@ public final class CanonicalGameplayBindingInventoryRepository {
           DSLContext transaction,
           CanonicalGameplayOriginalNewCandidate candidate,
           CanonicalGameplayBindingTransitionSnapshot transition,
-          CanonicalGameplayBindingInventoryEntry entry) {
+          CanonicalGameplayBindingInventoryEntry entry,
+          boolean forUpdate) {
     Record regionRow =
         transaction.fetchOne(
-            "SELECT * FROM " + REGION_OBLIGATION + " WHERE transition_id = ? FOR UPDATE",
+            "SELECT * FROM "
+                + REGION_OBLIGATION
+                + " WHERE transition_id = ?"
+                + (forUpdate ? " FOR UPDATE" : ""),
             transition.transitionId());
     if (regionRow == null) throw conflict("Original NEW region acknowledgement is missing");
     var region = toRegionObligation(regionRow);
@@ -3357,10 +3373,14 @@ public final class CanonicalGameplayBindingInventoryRepository {
           DSLContext transaction,
           CanonicalGameplayOriginalNewCandidate candidate,
           CanonicalGameplayBindingTransitionSnapshot transition,
-          boolean committed) {
+          boolean committed,
+          boolean forUpdate) {
     Record obligation =
         transaction.fetchOne(
-            "SELECT * FROM " + ISSUER_OBLIGATION + " WHERE transition_id = ? FOR UPDATE",
+            "SELECT * FROM "
+                + ISSUER_OBLIGATION
+                + " WHERE transition_id = ?"
+                + (forUpdate ? " FOR UPDATE" : ""),
             transition.transitionId());
     if (obligation == null
         || !Arrays.equals(
@@ -3383,7 +3403,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
     Record receipt =
         transaction.fetchOne(
             "SELECT * FROM game_session_canonical_issuer_binding_local_acknowledgement"
-                + " WHERE transition_id = ? FOR SHARE",
+                + " WHERE transition_id = ?"
+                + (forUpdate ? " FOR SHARE" : ""),
             transition.transitionId());
     if (receipt == null) throw conflict("Original NEW has no native issuer acknowledgement");
     CanonicalGameplayIssuerBindingLocalAcknowledgement acknowledgement =
@@ -3472,6 +3493,16 @@ public final class CanonicalGameplayBindingInventoryRepository {
       UUID transitionId,
       byte[] candidateBindingRef,
       CanonicalPlayableTarget expectedTarget) {
+    return readLeaseBoundRuntimeBeforeTransition(
+        transaction, transitionId, candidateBindingRef, expectedTarget, true);
+  }
+
+  private static String readLeaseBoundRuntimeBeforeTransition(
+      DSLContext transaction,
+      UUID transitionId,
+      byte[] candidateBindingRef,
+      CanonicalPlayableTarget expectedTarget,
+      boolean forUpdate) {
     // Keep the runtime-before-transition lock order: resolve without row locks, then acquire only
     // the exact candidate runtime row before CAS evidence locks the transition. The V34 trigger
     // rechecks the complete launch tuple when the transition is updated. Return the locked row's
@@ -3555,7 +3586,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
     Record runtime =
         transaction.fetchOne(
             "SELECT id, status FROM game_instances"
-                + " WHERE tenant_id = ? AND id = ? AND game_instance_uuid = ? FOR UPDATE",
+                + " WHERE tenant_id = ? AND id = ? AND game_instance_uuid = ?"
+                + (forUpdate ? " FOR UPDATE" : ""),
             gameSessionTenantId,
             gameInstanceId,
             canonicalGameInstanceId);
@@ -4518,12 +4550,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
         .equals(acknowledgement.member())) {
       throw conflict("Completed member repair lost its exact monotonic projection readback");
     }
-    if (currentInventoryRevision != null
-        && (completedRevision.compareTo(operation.inventorySnapshotRevision()) <= 0
-            || completedRevision.compareTo(currentInventoryRevision) > 0
-            || (operation.originalObligation().projectionState()
-                    == CanonicalGameplayBindingAccountIndexObligation.ProjectionState.REQUIRED
-                && !completedRevision.equals(obligation.projectionInventoryRevision())))) {
+    if (completedRevision.compareTo(operation.inventorySnapshotRevision()) <= 0
+        || (currentInventoryRevision != null
+            && completedRevision.compareTo(currentInventoryRevision) > 0)
+        || (operation.originalObligation().projectionState()
+                == CanonicalGameplayBindingAccountIndexObligation.ProjectionState.REQUIRED
+            && !completedRevision.equals(obligation.projectionInventoryRevision()))) {
       throw conflict("Completed member repair lost its exact monotonic projection readback");
     }
     if (regionTopologyOnly) {
@@ -4593,7 +4625,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
                   "SELECT operation_id, account_id, operation_fence,"
                       + " planned_account_admission_fence, intent_state"
                       + " FROM game_session_canonical_account_admission_fence_intent"
-                      + " WHERE operation_id = ? AND account_id = ? FOR SHARE",
+                      + " WHERE operation_id = ? AND account_id = ?",
                   intentId,
                   accountId);
       if (intent == null
@@ -4644,7 +4676,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
             "SELECT operation_id, account_id, lifecycle, operation_fence, coverage_fence,"
                 + " account_admission_fence, historical_account_admission_fence"
                 + " FROM game_session_canonical_account_coverage_operation "
-                + "WHERE operation_id = ? AND account_id = ? FOR SHARE",
+                + "WHERE operation_id = ? AND account_id = ?",
             operationId,
             accountId);
     if (operation == null

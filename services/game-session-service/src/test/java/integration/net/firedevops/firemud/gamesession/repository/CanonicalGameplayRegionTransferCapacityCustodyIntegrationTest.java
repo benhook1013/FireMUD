@@ -383,21 +383,6 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     var listener =
         new DefaultExecuteListener() {
           @Override
-          public void executeStart(ExecuteContext context) {
-            String statement = context.sql();
-            if (statement != null && statement.contains("SET fence_apply_issued=true")) {
-              try (var query = context.connection().createStatement();
-                  var rows = query.executeQuery("SELECT pg_backend_pid()")) {
-                assertThat(rows.next()).isTrue();
-                claimBackendPid.compareAndSet(0, rows.getInt(1));
-              } catch (java.sql.SQLException failure) {
-                throw new IllegalStateException(
-                    "Could not identify the APPLY claim connection", failure);
-              }
-            }
-          }
-
-          @Override
           public void executeEnd(ExecuteContext context) {
             String statement = context.sql();
             if (statement != null
@@ -405,6 +390,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 && context.rows() == 1) {
               issued.incrementAndGet();
               if (claimUpdated.getCount() != 0) {
+                try (var query = context.connection().createStatement();
+                    var rows = query.executeQuery("SELECT pg_backend_pid()")) {
+                  assertThat(rows.next()).isTrue();
+                  claimBackendPid.set(rows.getInt(1));
+                } catch (java.sql.SQLException failure) {
+                  throw new IllegalStateException(
+                      "Could not identify the APPLY claim connection", failure);
+                }
                 claimUpdated.countDown();
                 try {
                   if (!releaseClaim.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
@@ -2309,6 +2302,75 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.seedUndeliveredDispatch(proof.execution);
       assertThat(proof.executionState(proof.execution)).isEqualTo("INSTALL_DISPATCHED");
       assertThat(proof.physicalExecutionExists(proof.execution)).isFalse();
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void firstFenceReceiptRequiresApplyIssuanceInAnEarlierCommittedTransaction(boolean savepoint)
+      throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID id = proof.insertRawFrozenTransfer(proof.sql);
+      proof.insertRawTransferItem(proof.sql, id, 0);
+      String incarnation = "sha256:" + "a".repeat(64);
+      UUID nonce = UUID.randomUUID();
+      proof.sql.execute(
+          "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
+          incarnation,
+          id);
+      String update = "UPDATE game_session_region_owner_transfer_item SET ";
+      assertThat(
+              proof.sql.execute(
+                  update
+                      + "fence_dispatch_id=?,fence_dispatch_incarnation=?,fence_prepare_ids=ARRAY[]::uuid[]"
+                      + " WHERE transfer_id=?",
+                  UUID.randomUUID(),
+                  incarnation,
+                  id))
+          .isEqualTo(1);
+      assertThat(
+              proof.sql.execute(
+                  update + "fence_prepare_ids=ARRAY[?]::uuid[] WHERE transfer_id=?", nonce, id))
+          .isEqualTo(1);
+      assertThat(proof.sql.execute(update + "fence_prepare_seal=? WHERE transfer_id=?", nonce, id))
+          .isEqualTo(1);
+
+      String issue = update + "fence_apply_issued=true WHERE transfer_id=?";
+      String retain =
+          update
+              + "fence_readback=?,incarnation_digest=?,before_payload_digest=?,after_payload_digest=?"
+              + " WHERE transfer_id=?";
+      byte[] readback = {1};
+      String prepared = proof.itemImage(id);
+      assertThatThrownBy(() ->
+              proof.sql.transaction(configuration -> {
+                var tx = DSL.using(configuration);
+                if (savepoint) tx.execute("SAVEPOINT apply_issuance");
+                assertThat(tx.execute(issue, id)).isEqualTo(1);
+                if (savepoint) tx.execute("RELEASE SAVEPOINT apply_issuance");
+                tx.execute(retain, readback, incarnation, incarnation, incarnation, id);
+              }))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Effect retention requires previously committed apply issuance");
+      assertThat(proof.itemImage(id)).isEqualTo(prepared);
+
+      assertThat(proof.sql.execute(issue, id)).isEqualTo(1);
+      assertThatThrownBy(() ->
+              proof.sql.execute(update + "fence_apply_issuance_xid=NULL WHERE transfer_id=?", id))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Apply issuance transaction is SQL-owned and immutable");
+      assertThat(proof.sql.execute(retain, readback, incarnation, incarnation, incarnation, id))
+          .isEqualTo(1);
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT fence_readback FROM game_session_region_owner_transfer_item"
+                          + " WHERE transfer_id=?",
+                      id)
+                  .get("fence_readback", byte[].class))
+          .isEqualTo(readback);
     }
   }
 
