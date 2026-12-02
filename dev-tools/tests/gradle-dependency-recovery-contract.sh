@@ -143,9 +143,47 @@ assert_output_contains() {
 }
 
 assert_no_retry() {
+  if [[ " $GENERIC_429_CASES " == *" ${CASE_DIR##*/} "* ]]; then
+    assert_generic_429_retries
+    return
+  fi
   assert_call_count 1
   [[ ! -s "$CASE_DIR/sleeps" ]] || fail "$CASE_DIR unexpectedly delayed before retry"
 }
+
+# A persistent pure Maven Central 429 gets two retries of the unchanged
+# command, each after a growing back-off, and then keeps its failure.
+assert_generic_429_retries() {
+  local first second
+  assert_call_count 3
+  [[ "$(sort -u "$CASE_DIR/calls" | wc -l)" -eq 1 ]] || fail "$CASE_DIR changed the Gradle command for a throttling retry"
+  [[ "$(wc -l < "$CASE_DIR/sleeps")" -eq 2 ]] || fail "$CASE_DIR expected two throttling back-offs"
+  first="$(sed -n 1p "$CASE_DIR/sleeps")"
+  second="$(sed -n 2p "$CASE_DIR/sleeps")"
+  [[ "$first" =~ ^(1[5-9]|2[0-9]|30)$ && "$second" =~ ^(3[0-9]|[45][0-9]|60)$ ]] ||
+    fail "$CASE_DIR expected 15-30 then 30-60 second back-offs, got '$first' '$second'"
+  assert_output_contains "Recognized Maven Central HTTP 429 throttling"
+}
+
+# Mutations of the exact 429 shapes below that remain pure Maven Central
+# throttling (every response 429, every GET on Maven Central, each cause
+# nested, no failed task or compile/test work) take the generic retry.
+GENERIC_429_CASES="annotation-processor-maven-429-wrong-artifact annotation-processor-maven-429-truncated-chain
+compile-classpath-429-wrong-module compile-classpath-429-unterminated-configuration compile-classpath-429-unrelated-guava-artifact
+compile-classpath-pom-429-wrong-project compile-classpath-pom-429-wrong-extra-requester compile-classpath-pom-429-wrong-coordinate
+compile-classpath-pom-429-wrong-pom compile-classpath-pom-429-malformed-path compile-classpath-pom-429-task-started
+compile-classpath-disabled-repository-429-wrong-module compile-classpath-disabled-repository-429-wrong-coordinate
+compile-classpath-disabled-repository-429-wrong-repository compile-classpath-disabled-repository-429-wrong-pom
+compile-classpath-disabled-repository-429-missing-duplicate
+annotation-processor-disabled-repository-429-wrong-resolver annotation-processor-disabled-repository-429-wrong-project
+annotation-processor-disabled-repository-429-other-coordinate annotation-processor-disabled-repository-429-wrong-pom
+annotation-processor-disabled-repository-429-wrong-summary annotation-processor-disabled-repository-429-task-started
+cold-jars-buildsrc-invalid-owner cold-jars-buildsrc-invalid-configuration cold-jars-buildsrc-wrong-jar
+cold-jars-buf-invalid-owner cold-jars-buf-invalid-configuration cold-jars-buf-wrong-jar
+cold-jars-checkstyle-invalid-owner cold-jars-checkstyle-invalid-configuration cold-jars-checkstyle-wrong-jar
+cold-jars-checkstyle-wrong-field cold-jars-checkstyle-wrong-type cold-jars-checkstyle-wrong-classifier
+cold-jars-checkstyle-wrong-classifier-coordinate"
+GENERIC_429_CASES="${GENERIC_429_CASES//$'\n'/ }"
 
 # The successful cache path keeps the full-check invocation unchanged and does
 # not ask repositories to revalidate every dependency.
@@ -452,7 +490,7 @@ write_annotation_processor_429_cause
 write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; echo refreshed-annotation-processors; exit 0'
 run_case common-platform-core 0
 assert_call_count 2
-assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :common-platform-core:check -PfullCheck --profile --info --console=plain"
+assert_call 2 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :common-platform-core:check -PfullCheck --profile --info --console=plain"
 assert_rate_limit_delay
 
 for mutation in auth wrong-origin wrong-artifact truncated-chain extra-coordinate compile-started; do
@@ -520,7 +558,7 @@ write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exi
 run_case account-service 0
 assert_call_count 2
 assert_rate_limit_delay
-assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
+assert_call 2 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
 assert_output_contains "refreshed-compile-classpath"
 
 # The same-task cache summary entry inside the body is not an extra cause.
@@ -541,6 +579,53 @@ for mutation in auth wrong-module unterminated-configuration compile-started unr
     unterminated-configuration) sed -i "s/:account-service:compileClasspath'\./:account-service:compileClasspathX./" "$CASE_DIR/cause.log" ;;
     compile-started) sed -i '1i > Task :account-service:compileJava FAILED' "$CASE_DIR/cause.log" ;;
     unrelated-guava-artifact) sed -i 's/guava-33.6.0-jre.jar/guava-33.6.0-unrelated.jar/g' "$CASE_DIR/cause.log" ;;
+  esac
+  # shellcheck disable=SC2016
+  write_wrapper 'cat "$CASE_DIR/cause.log"; exit 1'
+  run_case account-service 1
+  assert_no_retry
+done
+
+# CI shape from #3520: a jOOQ codegen JAR behind a disabled repository whose
+# earlier POM read was throttled, wrapped in a configuration-cache failure.
+write_jooq_codegen_disabled_429_cause() {
+  cat > "$CASE_DIR/cause.log" <<'LOG'
+> Task :buildSrc:jar
+FAILURE: Build failed with an exception.
+* What went wrong:
+Configuration cache state could not be cached: field `classpath` of `org.gradle.process.internal.DefaultJavaExecSpec_Decorated` bean found in field `javaExecSpec` of task `:account-service:generateJooq` of type `org.gradle.api.tasks.JavaExec`: error writing value of type 'org.gradle.api.internal.file.collections.DefaultConfigurableFileCollection'
+> Could not resolve all files for configuration ':account-service:jooqCodegen'.
+   > Could not download jooq-codegen-3.21.10.jar (org.jooq:jooq-codegen:3.21.10): Repository MavenRepo is disabled due to earlier error below:
+      > Could not resolve org.springframework.boot:spring-boot-starter-mail:4.2.0.
+         > Could not get resource 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-starter-mail/4.2.0/spring-boot-starter-mail-4.2.0.pom'.
+            > Could not GET 'https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-starter-mail/4.2.0/spring-boot-starter-mail-4.2.0.pom'.
+               > Received status code 429 from server: Too Many Requests
+> There are 8 more failures with identical causes.
+* Try:
+> Run with --stacktrace option to get the stack trace.
+LOG
+}
+
+new_case jooq-codegen-disabled-repository-429
+write_jooq_codegen_disabled_429_cause
+# shellcheck disable=SC2016
+write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
+run_case account-service 0
+assert_call_count 2
+assert_call 2 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :account-service:check -PfullCheck --profile --info --console=plain"
+assert_rate_limit_delay
+assert_output_contains "Recognized Maven Central HTTP 429 throttling"
+
+for mutation in auth other-get-host other-resource-host bare-cause failed-task test-started; do
+  new_case "jooq-codegen-disabled-repository-429-$mutation"
+  write_jooq_codegen_disabled_429_cause
+  case "$mutation" in
+    auth) sed -i 's/429 from server: Too Many Requests/403 from server: Forbidden/' "$CASE_DIR/cause.log" ;;
+    other-get-host) sed -i '/Could not GET/s/repo.maven.apache.org/repository.invalid/' "$CASE_DIR/cause.log" ;;
+    other-resource-host) sed -i '/Could not get resource/s/repo.maven.apache.org/repository.invalid/' "$CASE_DIR/cause.log" ;;
+    bare-cause) sed -i '/^[*] Try:/i > Could not resolve com.example:missing:1.0.' "$CASE_DIR/cause.log" ;;
+    failed-task) sed -i '1i > Task :account-service:generateJooq FAILED' "$CASE_DIR/cause.log" ;;
+    test-started) sed -i '1i > Task :account-service:test' "$CASE_DIR/cause.log" ;;
   esac
   # shellcheck disable=SC2016
   write_wrapper 'cat "$CASE_DIR/cause.log"; exit 1'
@@ -643,11 +728,13 @@ for retry_status in 0 1; do
   # shellcheck disable=SC2016
   write_wrapper 'if [[ "$call_count" -eq 1 || '"$retry_status"' -ne 0 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
   run_case spring-cloud-gateway "$retry_status"
-  assert_call_count 2
-  for attempt in 1 2; do
-    assert_call "$attempt" "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :spring-cloud-gateway:check -PfullCheck --profile --info --console=plain"
-  done
-  assert_rate_limit_delay
+  if [[ "$retry_status" -eq 0 ]]; then
+    assert_call_count 2
+    assert_rate_limit_delay
+  else
+    assert_generic_429_retries
+  fi
+  assert_call 1 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :spring-cloud-gateway:check -PfullCheck --profile --info --console=plain"
   assert_output_contains "with cached dependency metadata"
 done
 
@@ -683,13 +770,23 @@ done
 assert_rate_limit_delay
 assert_output_contains "with cached dependency metadata"
 
+# CI also throttles the Spring Boot BOM POM behind the same disabled repository.
+new_case annotation-processor-disabled-repository-429-bom
+write_disabled_processor_pom_429_cause
+sed -i 's/spring-boot-starter-validation/spring-boot-dependencies/g' "$CASE_DIR/cause.log"
+# shellcheck disable=SC2016
+write_wrapper 'if [[ "$call_count" -eq 1 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
+run_case common-saga 0
+assert_call_count 2
+assert_output_contains "with cached dependency metadata"
+
 for mutation in wrong-resolver wrong-project other-coordinate wrong-origin wrong-pom incomplete-chain auth wrong-summary mixed-cause task-started; do
   new_case "annotation-processor-disabled-repository-429-$mutation"
   write_disabled_processor_pom_429_cause
   case "$mutation" in
     wrong-resolver) sed -i 's/:common-platform-core:annotationProcessor/:common-saga:annotationProcessor/' "$CASE_DIR/cause.log" ;;
     wrong-project) sed -i "/project '/s/:common-platform-core/:common-saga/" "$CASE_DIR/cause.log" ;;
-    other-coordinate) sed -i 's/spring-boot-starter-validation/spring-boot-starter-web/g' "$CASE_DIR/cause.log" ;;
+    other-coordinate) sed -i '/^ *> Could not resolve org.springframework/s/spring-boot-starter-validation/spring-boot-starter-web/' "$CASE_DIR/cause.log" ;;
     wrong-origin) sed -i 's/repo.maven.apache.org/repository.invalid/g' "$CASE_DIR/cause.log" ;;
     wrong-pom) sed -i '/Could not GET/s/-4\.2\.0\.pom/-4.2.1.pom/' "$CASE_DIR/cause.log" ;;
     incomplete-chain) sed -i '/Could not GET/d' "$CASE_DIR/cause.log" ;;
@@ -1149,7 +1246,7 @@ write_buildsrc_wrapper
 run_case logging-admin-service 0
 assert_call_count 2
 assert_call 1 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :logging-admin-service:check -PfullCheck --profile --info --console=plain"
-assert_call 2 "--refresh-dependencies --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :logging-admin-service:check -PfullCheck --profile --info --console=plain"
+assert_call 2 "--max-workers=2 -Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8 :logging-admin-service:check -PfullCheck --profile --info --console=plain"
 assert_rate_limit_delay
 assert_output_contains "buildsrc-refresh-result"
 
@@ -1179,20 +1276,28 @@ for cause in 'Compilation failed' '> Access denied by repository policy' '> Unkn
   assert_no_retry
 done
 
-# Wrapper context cannot turn another project, configuration or unpinned
-# dependency into an eligible buildSrc retry.
-for boundary in project classpath pin; do
-  new_case "buildsrc-invalid-$boundary"
+# Another project or configuration is still pure Maven Central throttling.
+for boundary in project classpath; do
+  new_case "buildsrc-generic-$boundary"
   write_buildsrc_429_cause
   case "$boundary" in
     project) sed -i 's/:buildSrc/:otherProject/g' "$CASE_DIR/buildsrc-cause.log" ;;
     classpath) sed -i 's/configuration '\''classpath'\''/configuration '\''runtimeClasspath'\''/' "$CASE_DIR/buildsrc-cause.log" ;;
-    pin) sed -i 's/:2.4.10\./:2.+./g' "$CASE_DIR/buildsrc-cause.log" ;;
   esac
   write_buildsrc_wrapper
-  run_case logging-admin-service 1
-  assert_no_retry
+  run_case logging-admin-service 0
+  assert_call_count 2
+  assert_rate_limit_delay
+  assert_output_contains "Recognized Maven Central HTTP 429 throttling"
 done
+
+# Wrapper context cannot turn an unpinned dependency into an eligible retry.
+new_case buildsrc-invalid-pin
+write_buildsrc_429_cause
+sed -i 's/:2.4.10\./:2.+./g' "$CASE_DIR/buildsrc-cause.log"
+write_buildsrc_wrapper
+run_case logging-admin-service 1
+assert_no_retry
 
 new_case buildsrc-refresh-failure
 write_buildsrc_429_cause
@@ -1317,12 +1422,15 @@ for scope in buildsrc buf checkstyle; do
     # shellcheck disable=SC2016
     write_wrapper 'if [[ "$call_count" -eq 1 || "$FIXTURE_RETRY_EXIT" -ne 0 ]]; then cat "$CASE_DIR/cause.log"; exit 1; fi; exit 0'
     FIXTURE_RETRY_EXIT="$expected_status" run_case "$module" "$expected_status"
-    if [[ "$scenario" == recovered || "$scenario" == recovered-test-fixtures || "$scenario" == repeated ]]; then
+    if [[ "$scenario" == recovered || "$scenario" == recovered-test-fixtures ]]; then
       assert_call_count 2
       assert_call 1 "$original_command"
       assert_call 2 "$original_command"
       assert_rate_limit_delay
       assert_output_contains "with cached dependency metadata"
+    elif [[ "$scenario" == repeated ]]; then
+      assert_call 1 "$original_command"
+      assert_generic_429_retries
     else
       assert_no_retry
     fi
@@ -1686,7 +1794,7 @@ run_jacoco_case() (
   bash ./dev-tools/tests/jacoco-combined-report-contract.sh > "$CASE_DIR/output" 2>&1
 )
 
-# An eligible first graph gets one refresh. The real script then checks
+# An eligible first graph gets one cached-metadata retry. The real script then checks
 # all six graphs, including failures in the graph content itself.
 for report_result in valid invalid; do
   prepare_jacoco_case "jacoco-task-graph-recovered-$report_result"
@@ -1721,7 +1829,7 @@ esac'
   fi
   assert_call_count 7
   assert_call 1 ":common-saga:test -PfullCheck --dry-run --no-configuration-cache"
-  assert_call 2 "--refresh-dependencies :common-saga:test -PfullCheck --dry-run --no-configuration-cache"
+  assert_call 2 ":common-saga:test -PfullCheck --dry-run --no-configuration-cache"
   assert_call 3 ":common-saga:check -PfullCheck --dry-run --no-configuration-cache"
   assert_call 4 ":common-saga:jacocoTestReport -PfullCheck --dry-run --no-configuration-cache"
   aggregate_call=5
@@ -1729,7 +1837,7 @@ esac'
     assert_call "$aggregate_call" ":$aggregate:jacocoTestReport -PfullCheck -PslowServiceCiCoverageAggregate=$aggregate -PslowServiceCiCoverageClassesDirectory=build/slow-service-ci-verified-classes --dry-run --configuration-cache --configuration-cache-problems=fail"
     aggregate_call=$((aggregate_call + 1))
   done
-  [[ "$(grep -c '^--refresh-dependencies ' "$CASE_DIR/calls")" -eq 1 ]] || fail "JaCoCo repeated dependency refresh"
+  ! grep -q '^--refresh-dependencies ' "$CASE_DIR/calls" || fail "JaCoCo refreshed dependencies for Maven Central throttling"
   assert_rate_limit_delay
   cmp "$CASE_DIR/calls" "$CASE_DIR/locked-calls" || fail "JaCoCo bypassed the existing locked runner"
 done
