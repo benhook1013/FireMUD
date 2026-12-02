@@ -24,6 +24,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
   private final StripeClient stripe;
   private final Clock clock;
   private final RequestOptions options;
+  private final Duration claimSafetyMargin;
 
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -33,10 +34,13 @@ public final class StripeHostingFirstInvoicePaymentClient {
       StripeClient stripe, Clock clock, Duration connect, Duration read) {
     this.stripe = Objects.requireNonNull(stripe);
     this.clock = Objects.requireNonNull(clock);
+    int connectMillis = timeout(connect);
+    int readMillis = timeout(read);
+    claimSafetyMargin = Duration.ofMillis((long) connectMillis + readMillis);
     options =
         RequestOptions.builder()
-            .setConnectTimeout(timeout(connect))
-            .setReadTimeout(timeout(read))
+            .setConnectTimeout(connectMillis)
+            .setReadTimeout(readMillis)
             .setMaxNetworkRetries(0)
             .build();
   }
@@ -133,6 +137,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && dispatch.invoice().currency().equals(intent.getCurrency()));
     if ("requires_confirmation".equals(intent.getStatus())
         || "requires_payment_method".equals(intent.getStatus())) {
+      if (!claimWindowAvailable(dispatch.validUntil()))
+        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
       if (!dispatch.takeInitialCommandPermission())
         return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
       CommandClaim claim = claimCommand.get();
@@ -302,6 +308,14 @@ public final class StripeHostingFirstInvoicePaymentClient {
       throw new IllegalArgumentException("Bounded whole-millisecond provider timeout required");
     }
     return Math.toIntExact(value.toMillis());
+  }
+
+  private boolean claimWindowAvailable(Instant validUntil) {
+    try {
+      return clock.instant().plus(claimSafetyMargin).isBefore(validUntil);
+    } catch (DateTimeException | ArithmeticException expired) {
+      return false;
+    }
   }
 
   private static void outsideSql() {

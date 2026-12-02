@@ -27,6 +27,7 @@ import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.OperationType;
+import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
@@ -101,6 +102,20 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
           .isInstanceOf(IllegalStateException.class);
     }
     verifyNoInteractions(dsl);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"pi_renewal", "pi_unrelated"})
+  void signedIntentWithoutFirstInvoiceConfirmationHasNoCandidate(String intentId) {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var event = mock(VerifiedEvent.class);
+    when(event.eventType()).thenReturn("payment_intent.succeeded");
+    when(event.rawPayload()).thenReturn("{\"data\":{\"object\":{\"id\":\"" + intentId + "\"}}}");
+
+    assertThat(payments.candidateForSignedEvent(event)).isEmpty();
+    assertThatThrownBy(() -> payments.retainSignedSuccess(event, null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
   }
 
   @ParameterizedTest

@@ -192,6 +192,26 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
+  void nearExpiryExistingConfirmationReturnsNotConfirmedBeforeClaimOrProviderConfirm()
+      throws Exception {
+    var transport =
+        new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
+    var dispatch = dispatch();
+    when(dispatch.validUntil()).thenReturn(NOW.plusSeconds(1));
+
+    assertThat(
+            client(transport)
+                .confirm(
+                    dispatch,
+                    () -> {
+                      throw new AssertionError("Near-expiry confirmation must not claim");
+                    }))
+        .extracting(StripeHostingFirstInvoicePaymentClient.Handoff::status)
+        .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
   void lostConfirmationResponseRecoversExistingActionWithoutRepeatingProviderPost()
       throws Exception {
     var transport =

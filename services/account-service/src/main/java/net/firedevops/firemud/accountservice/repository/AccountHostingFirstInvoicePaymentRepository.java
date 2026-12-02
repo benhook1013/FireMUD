@@ -7,6 +7,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
@@ -566,20 +567,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (!now().isBefore(invoice.expiresAt())) throw refused();
   }
 
-  public ConfirmationDispatch candidateForSignedEvent(VerifiedEvent verified) {
+  public Optional<ConfirmationDispatch> candidateForSignedEvent(VerifiedEvent verified) {
     transaction();
     if (!"payment_intent.succeeded".equals(verified.eventType())) throw refused();
     String intent =
         JSON.readTree(verified.rawPayload()).path("data").path("object").path("id").asText();
     Record row =
-        Objects.requireNonNull(
-            dsl.fetchOne(
-                "SELECT c.* FROM subscription_first_invoice_confirmations c "
-                    + "JOIN subscription_first_invoices i USING (subscription_id) WHERE i.payment_intent_id = ?",
-                intent));
+        dsl.fetchOne(
+            "SELECT c.* FROM subscription_first_invoice_confirmations c "
+                + "JOIN subscription_first_invoices i USING (subscription_id) WHERE i.payment_intent_id = ?",
+            intent);
+    if (row == null) return Optional.empty();
     var invoice = Objects.requireNonNull(find(row.get("subscription_id", UUID.class)));
     requireSignedTuple(verified, row, invoice);
-    return dispatch(row, invoice, false, false);
+    return Optional.of(dispatch(row, invoice, false, false));
   }
 
   public boolean completed(UUID subscriptionId, UUID lifecycleRequestId) {

@@ -14,6 +14,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Instant;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
@@ -75,7 +76,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(candidate.validUntil()).thenReturn(Instant.EPOCH);
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
-    when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
+    when(payments.candidateForSignedEvent(event)).thenReturn(Optional.of(candidate));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false, true);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice))
@@ -128,7 +129,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     String reason = "RETRY_BUDGET_EXHAUSTED";
     when(verifier.verify("signed", "header")).thenReturn(event);
-    when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
+    when(payments.candidateForSignedEvent(event)).thenReturn(Optional.of(candidate));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false);
     when(provider.observe(invoice)).thenReturn(observed);
     when(lifecycle.reconcile(
@@ -165,13 +166,29 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
-    when(payments.candidateForSignedEvent(event)).thenReturn(candidate);
+    when(payments.candidateForSignedEvent(event)).thenReturn(Optional.of(candidate));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(true);
     assertThat(service.completeSigned("signed", "header").state()).isEqualTo("COMMITTED");
     verifyNoInteractions(provider, lifecycle, actors, reauthentication);
     verify(inbox).retainOrReplay(event);
     verify(payments, never()).retainSignedSuccess(any(), any());
     verify(payments, times(2)).completed(invoice.subscriptionId(), lifecycleRequestId);
+  }
+
+  @Test
+  void unmatchedSignedSuccessRetainsIntakeWithoutProviderOrFulfillment() throws Exception {
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.candidateForSignedEvent(event)).thenReturn(Optional.empty());
+
+    assertThat(service.completeSigned("signed", "header"))
+        .isEqualTo(new AccountHostingFirstInvoicePaymentService.Completion("IGNORED", null, null));
+
+    var intake = inOrder(inbox, payments);
+    intake.verify(inbox).retainOrReplay(event);
+    intake.verify(payments).candidateForSignedEvent(event);
+    verifyNoInteractions(provider, lifecycle, actors, reauthentication);
+    verify(payments, never()).retainSignedSuccess(any(), any());
   }
 
   @Test

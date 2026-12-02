@@ -219,9 +219,11 @@ public final class AccountHostingFirstInvoicePaymentService {
     outsideSql();
     var event = verifier.verify(payload, signature);
     transaction.executeWithoutResult(status -> inbox.retainOrReplay(event));
-    var candidate =
+    var matching =
         Objects.requireNonNull(
             transaction.execute(status -> payments.candidateForSignedEvent(event)));
+    if (matching.isEmpty()) return new Completion("IGNORED", null, null);
+    var candidate = matching.orElseThrow();
     boolean alreadyCompleted =
         Boolean.TRUE.equals(
             transaction.execute(status ->

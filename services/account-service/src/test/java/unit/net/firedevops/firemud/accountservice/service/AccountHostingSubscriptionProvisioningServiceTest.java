@@ -167,6 +167,44 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @Test
+  void refusedInitialRetainedReadReturnsWaitingBeforeDispatch() {
+    when(firstInvoices.findAwaitingPayment(claim))
+        .thenThrow(new FenceRejectedException("retained read refused"));
+
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.WAITING,
+                new StripeHostingSubscriptionProvisioner.Pending(
+                    "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+    verifyNoInteractions(repository, provider, firstInvoiceProvider);
+    verify(firstInvoices).findAwaitingPayment(claim);
+  }
+
+  @Test
+  void refusedRecoveryRetainedReadReturnsWaitingWithoutRethrowing() {
+    ProviderDispatch dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var providerResult = new StripeHostingSubscriptionProvisioner.Pending("UNKNOWN", null);
+    when(provider.provision(dispatch)).thenReturn(providerResult);
+    when(firstInvoices.findAwaitingPayment(claim))
+        .thenReturn(null)
+        .thenThrow(new FenceRejectedException("retained recovery read refused"));
+    when(repository.deferUnresolved(claim))
+        .thenThrow(new FenceRejectedException("deferral fenced"));
+
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.WAITING, providerResult));
+    verify(provider).provision(dispatch);
+    verify(repository).deferUnresolved(claim);
+    verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+  }
+
+  @Test
   void failedIndependentReadbackNeverCallsProvider() {
     ProviderDispatch prepared = mock(ProviderDispatch.class);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(prepared);
