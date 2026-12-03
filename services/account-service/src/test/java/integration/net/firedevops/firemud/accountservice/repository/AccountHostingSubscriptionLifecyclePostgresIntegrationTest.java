@@ -2010,7 +2010,28 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                         .execute(
                             "UPDATE subscription_provisioning_work SET phase = 'CANCELED', row_version = row_version + 1 WHERE request_id = ?",
                             creationId)));
+    configuration(c).target("1046.9.0.11").load().migrate();
+    var linkedCheckout = firstInvoiceImage(c);
     configuration(c).load().migrate();
+    assertThat(firstInvoiceImage(c)).isEqualTo(linkedCheckout);
+    assertSqlState(
+        "23514",
+        "Provisioning identity, limits or terminal fence rejected",
+        () ->
+            c.tx()
+                .executeWithoutResult(ignored ->
+                    c.dsl()
+                        .execute(
+                            """
+                            UPDATE subscription_provisioning_work
+                            SET phase = 'BILLING_RECONCILIATION_TERMINAL_FAILURE',
+                                row_version = row_version + 1,
+                                failure_reason = 'STALLED_WITHOUT_COMMITTED_PROGRESS',
+                                terminal_at = clock_timestamp()
+                            WHERE request_id = ?
+                            """,
+                            creationId)));
+    assertThat(firstInvoiceImage(c)).isEqualTo(linkedCheckout);
     for (String providerState : List.of("active", "incomplete", "canceled")) {
       f.transport().json = response(f, providerState);
       f.terminalInvoiceTransport().terminalInvoiceStatus("open");
