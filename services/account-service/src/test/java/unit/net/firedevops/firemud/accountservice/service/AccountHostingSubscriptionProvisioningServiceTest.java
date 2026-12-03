@@ -294,7 +294,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
   @Test
   void refusedInitialRetainedReadReturnsWaitingBeforeDispatch() {
-    when(firstInvoices.findAwaitingPayment(claim))
+    when(firstInvoices.findPayableAwaitingPayment(claim))
         .thenThrow(new FenceRejectedException("retained read refused"));
 
     assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
@@ -304,7 +304,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                 new StripeHostingSubscriptionProvisioner.Pending(
                     "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
     verifyNoInteractions(repository, provider, firstInvoiceProvider);
-    verify(firstInvoices).findAwaitingPayment(claim);
+    verify(firstInvoices).findPayableAwaitingPayment(claim);
   }
 
   @Test
@@ -315,7 +315,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
     var providerResult = new StripeHostingSubscriptionProvisioner.Pending("UNKNOWN", null);
     when(provider.provision(dispatch)).thenReturn(providerResult);
-    when(firstInvoices.findAwaitingPayment(claim))
+    when(firstInvoices.findPayableAwaitingPayment(claim))
         .thenReturn(null)
         .thenThrow(new FenceRejectedException("retained recovery read refused"));
     when(repository.deferUnresolved(claim))
@@ -327,7 +327,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                 Disposition.WAITING, providerResult));
     verify(provider).provision(dispatch);
     verify(repository).deferUnresolved(claim);
-    verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+    verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
   }
 
   @Test
@@ -477,14 +477,14 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             throw new FenceRejectedException("Invoice does not match the retained billing policy");
           });
     }
+    var readback = retainedInvoice(scopeId, readbackAmount, readbackCurrency);
     if (hasReadback) {
       when(observed.invoiceId()).thenReturn("in_exact");
       when(observed.paymentIntentId()).thenReturn("pi_exact");
       when(observed.amount()).thenReturn(observedAmount);
       when(observed.currency()).thenReturn("usd");
-      var readback = retainedInvoice(scopeId, readbackAmount, readbackCurrency);
       assertThat(readback).isNotSameAs(mapping);
-      when(firstInvoices.findAwaitingPayment(claim))
+      when(firstInvoices.findPayableAwaitingPayment(claim))
           .thenAnswer(call -> {
             if (readbacks.incrementAndGet() == 2) {
               assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
@@ -499,7 +499,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             return readbacks.get() == 1 ? null : readback;
           });
     } else {
-      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null);
+      when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null);
     }
     boolean shouldDefer = !retentionWriteSucceeded && !hasReadback;
     if (shouldDefer) {
@@ -512,7 +512,9 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         && observedAmount == readbackAmount
         && readbackCurrency.equals("usd")) {
       assertThat(result)
-          .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(mapping));
+          .isInstanceOfSatisfying(
+              AccountHostingSubscriptionProvisioningService.AwaitingPayment.class,
+              awaitingPayment -> assertThat(awaitingPayment.invoice()).isSameAs(readback));
     } else {
       assertThat(result)
           .isEqualTo(
@@ -521,7 +523,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                   new StripeHostingSubscriptionProvisioner.Pending(
                       "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
     }
-    verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+    verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
     verify(repository, times(shouldDefer ? 1 : 0)).deferUnresolved(claim);
     verify(provider).provision(dispatch);
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
@@ -583,7 +585,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         .thenReturn("invoice".equals(changedIdentity) ? "in_other" : "in_exact");
     when(mapping.paymentIntentId())
         .thenReturn("payment intent".equals(changedIdentity) ? "pi_other" : "pi_exact");
-    when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, mapping);
+    when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null, mapping);
 
     var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
 
@@ -593,7 +595,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                 Disposition.WAITING,
                 new StripeHostingSubscriptionProvisioner.Pending(
                     "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
-    verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+    verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
     verify(repository, never()).deferUnresolved(any());
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
   }
@@ -639,7 +641,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     if ("query failure".equals(policyState)) {
       assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
           .isSameAs(policyFailure);
-      verify(firstInvoices).findAwaitingPayment(claim);
+      verify(firstInvoices).findPayableAwaitingPayment(claim);
       verify(repository, never()).deferUnresolved(any());
     } else {
       when(repository.deferUnresolved(claim))
@@ -654,7 +656,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                   Disposition.WAITING,
                   new StripeHostingSubscriptionProvisioner.Pending(
                       "FIRST_INVOICE_BILLING_POLICY_UNAVAILABLE", null)));
-      verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+      verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
       verify(repository).deferUnresolved(claim);
     }
     assertThat(transactions.rollbacks).isOne();

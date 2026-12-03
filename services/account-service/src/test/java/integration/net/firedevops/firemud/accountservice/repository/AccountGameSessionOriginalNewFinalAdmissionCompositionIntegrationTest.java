@@ -167,10 +167,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         int outcomeReadsBefore = session.capacityOutcomeRpcCalls.get();
         int reservationReadsBefore = session.capacityReservationRpcCalls.get();
         var retained =
-            session.capacityClient.commitWithSendBoundary(
+            session.capacityClient.commitWithOwnedSendBoundary(
                 session.capacityRequest,
                 CLOCK.millis() + 5_000L,
-                ignored -> AccountTenantCapacityClient.SendDisposition.READ_RETAINED);
+                (wall, monotonic) ->
+                    new AccountTenantCapacityClient.SendClaim(
+                        AccountTenantCapacityClient.SendDisposition.READ_RETAINED,
+                        sent -> {
+                          throw new AssertionError("Retained read must not finish a creating send");
+                        }));
         assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
         assertThat(session.capacityOutcomeRpcCalls).hasValue(outcomeReadsBefore);
         assertThat(session.capacityReservationRpcCalls).hasValue(reservationReadsBefore + 1);
@@ -1104,8 +1109,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       session.startCapacityServer();
       session.startCapacityClient(fault.channels());
 
-      session.gs.removeInitialBarrierForFault();
-      assertThat(session.gs.initialBarrierAbsent()).isTrue();
+      if (afterOpen) session.gs.removeInitialBarrierForFault();
+      assertThat(session.gs.initialBarrierAbsent()).isEqualTo(afterOpen);
       // Advance only the coordinator clock in the expired-OPEN case.
       Clock retryClock = afterOpen ? Clock.offset(CLOCK, Duration.ofSeconds(60)) : CLOCK;
       var exactRetry =
@@ -1120,7 +1125,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       session.capacityClient,
                       request,
                       retryClock));
-      assertThat(session.gs.initialBarrierAbsent()).isTrue();
+      assertThat(session.gs.initialBarrierAbsent()).isEqualTo(afterOpen);
       assertThat(assertExactAccountQuotaDenial(session, request, exactRetry))
           .isEqualTo(committedId);
       assertThat(fault.calls.get()).isEqualTo(1);
@@ -1433,9 +1438,24 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     long clockWaitDeadline =
         System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(untilExpiryMillis + 5_000L);
     Instant postgresTime = Instant.MIN;
-    // One dedicated connection, acquired before the deadline matters; each poll is then bounded
-    // by the remaining time, including its network wait.
-    try (var pollConnection = session.account.dataSource.getConnection()) {
+    var source = session.account.dataSource;
+    var pollSource =
+        new org.springframework.jdbc.datasource.DriverManagerDataSource(
+            source.getUrl(), source.getUsername(), source.getPassword());
+    pollSource.setSchema(source.getSchema());
+    var connectionProperties = new java.util.Properties();
+    if (source.getConnectionProperties() != null) {
+      connectionProperties.putAll(source.getConnectionProperties());
+    }
+    long setupSeconds = TimeUnit.NANOSECONDS.toSeconds(clockWaitDeadline - System.nanoTime());
+    assertThat(setupSeconds).as("remaining time to connect for the expiry poll").isPositive();
+    String setupTimeout = Long.toString(setupSeconds);
+    connectionProperties.setProperty("loginTimeout", setupTimeout);
+    connectionProperties.setProperty("connectTimeout", setupTimeout);
+    connectionProperties.setProperty("socketTimeout", setupTimeout);
+    pollSource.setConnectionProperties(connectionProperties);
+    // Each query then uses the remaining part of the same wait budget.
+    try (var pollConnection = pollSource.getConnection()) {
       var pollSql = DSL.using(pollConnection, SQLDialect.POSTGRES);
       while (CLOCK.instant().isBefore(expiry) || postgresTime.isBefore(expiry)) {
         long remainingNanos = clockWaitDeadline - System.nanoTime();

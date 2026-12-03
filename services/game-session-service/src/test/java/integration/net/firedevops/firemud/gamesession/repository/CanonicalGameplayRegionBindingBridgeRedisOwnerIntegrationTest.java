@@ -235,7 +235,10 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
           .isInstanceOf(IllegalStateException.class);
       assertThat(redis.admin().type(key)).isEqualTo("none");
 
-      assertThat(applyWithRedisCutoff.applyAsLong(positiveCutoff)).isEqualTo(1L);
+      long liveRedisSecond =
+          Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII));
+      long livePositiveCutoff = liveRedisSecond * 1_000L + 10_000L;
+      assertThat(applyWithRedisCutoff.applyAsLong(livePositiveCutoff)).isEqualTo(1L);
       byte[] applied = redis.admin().dump(key);
       assertThat(applied).isNotNull();
       assertThat(applyWithRedisCutoff.applyAsLong(elapsedCutoff)).isEqualTo(2L);

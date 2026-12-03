@@ -685,7 +685,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 checkout
                     .payments()
                     .claimCommand(
-                        dispatch, dispatch.invoice().ownerAccountId(), authorizationWindow));
+                        dispatch,
+                        dispatch.invoice().ownerAccountId(),
+                        authorizationWindow,
+                        dispatch.validUntil().plusSeconds(60)));
     assertThat(refused).isNull();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
     assertThat(
@@ -697,7 +700,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                         .claimCommand(
                             dispatch,
                             dispatch.invoice().ownerAccountId(),
-                            checkout.provider().confirmationTransportBudget())))
+                            checkout.provider().confirmationTransportBudget(),
+                            dispatch.validUntil().plusSeconds(60))))
         .isNotNull();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
   }
@@ -746,7 +750,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 checkout
                     .payments()
                     .claimCommand(
-                        dispatch, dispatch.invoice().ownerAccountId(), authorizationWindow));
+                        dispatch,
+                        dispatch.invoice().ownerAccountId(),
+                        authorizationWindow,
+                        dispatch.validUntil().plusSeconds(60)));
     assertThat(refused).isNull();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
     assertThat(f.clock().instant()).isBefore(dispatch.validUntil());
@@ -779,7 +786,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     .claimCommand(
                         dispatch,
                         dispatch.invoice().ownerAccountId(),
-                        checkout.provider().confirmationTransportBudget()));
+                        checkout.provider().confirmationTransportBudget(),
+                        dispatch.validUntil().plusSeconds(60)));
     assertThat(claim).isNotNull();
     assertThat(claim.takePermission(dispatch)).isTrue();
 
@@ -1103,7 +1111,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThatThrownBy(() -> f.service().readCurrent(f.creation().tenantId()))
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
     assertThat(f.transport().reads).isZero();
-    f.transport().json = response(f, "active");
+    f.transport().json = response(f, "trialing");
     var emptyCatalogRepository =
         new AccountSubscriptionIntentRepository(c.dsl(), new AccountHostingPlanCatalog(List.of()));
     var owner = owner(c, f.clock(), emptyCatalogRepository);
@@ -1126,19 +1134,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     new AccountHostingFirstInvoicePaymentRepository(c.dsl(), c.intents(), f.clock())
                         .completed(f.creation().subscriptionId(), claim.lifecycleRequestId())))
         .isTrue();
-    f.transport().json = response(f, "trialing");
-    long currentVersion =
-        c.intents().findCurrentByTenant(f.creation().tenantId()).orElseThrow().rowVersion();
-    assertThat(
-            service
-                .reconcile(
-                    UUID.randomUUID(),
-                    f.creation().requestId(),
-                    currentVersion,
-                    f.providerId(),
-                    null)
-                .outcome())
-        .isEqualTo(Outcome.COMMITTED);
+    assertThat(count(c, "subscription_lifecycle_receipts")).isOne();
+    var firstReceipt =
+        one(
+            c,
+            "SELECT status, plan_quote_digest FROM subscription_lifecycle_receipts WHERE request_id = ?",
+            claim.lifecycleRequestId());
+    assertThat(firstReceipt.get("status", String.class)).isEqualTo("trialing");
+    assertThat(firstReceipt.get("plan_quote_digest", String.class))
+        .isEqualTo(f.creation().planQuote().digest());
     assertThat(service.readCurrent(f.creation().tenantId()).subscriptionStatus())
         .isEqualTo(Status.TRIALING);
     assertThat(service.readCurrent(f.creation().tenantId()).current().planQuote())
@@ -1224,7 +1228,11 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       Context c = context("latest");
       Fixture f = fixture(c);
       f.transport().json = response(f, status);
-      activate(f);
+      if ("canceled".equals(status)) {
+        commitInitialProviderCancellation(f);
+      } else {
+        activate(f);
+      }
       List<String> before = firstInvoiceImage(c);
       inspectRetainedPositivePrerequisite(f);
       assertThat(firstInvoiceImage(c)).isEqualTo(before);
@@ -3571,7 +3579,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                                     .claimCommand(
                                         dispatch,
                                         checkout.invoice().ownerAccountId(),
-                                        checkout.provider().confirmationTransportBudget())),
+                                        checkout.provider().confirmationTransportBudget(),
+                                        dispatch.validUntil().plusSeconds(60))),
                     claim -> {
                       throw new AssertionError(
                           "Unavailable instrument must not authorize dispatch");
@@ -4811,12 +4820,6 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       Fixture fixture, Request request, String failureImage, long auditRowsBefore) {}
 
   private void activate(Fixture f) {
-    // Terminal initial provider evidence may release a hold without authorizing a payment.
-    boolean terminal = f.transport().json.contains("\"status\":\"canceled\"");
-    if (terminal) {
-      commitInitialProviderCancellation(f);
-      return;
-    }
     var payment = paidClaim(f);
     assertThat(
             f.service()

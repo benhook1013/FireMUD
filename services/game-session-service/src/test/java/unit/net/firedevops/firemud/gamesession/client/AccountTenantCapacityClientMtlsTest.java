@@ -760,6 +760,7 @@ class AccountTenantCapacityClientMtlsTest {
     var finishes = new CopyOnWriteArrayList<Boolean>();
     var request = CapacityAdmissionTestFixture.playerRequest();
     var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(4));
+    var rpcDeadlineLiveAtSendGate = new AtomicBoolean();
     long cutoff = request.evidence().expiresAt().minusSeconds(1).toEpochMilli();
     var clock = mock(Clock.class);
     when(clock.instant()).thenAnswer(ignored -> now.get());
@@ -778,10 +779,11 @@ class AccountTenantCapacityClientMtlsTest {
               client.commitWithOwnedSendBoundary(
                   request,
                   cutoff,
-                  (wall, monotonic) ->
-                      new AccountTenantCapacityClient.SendClaim(
-                          AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW,
-                          finishes::add)))
+                  (wall, monotonic) -> {
+                    rpcDeadlineLiveAtSendGate.set(!monotonic.isExpired());
+                    return new AccountTenantCapacityClient.SendClaim(
+                        AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, finishes::add);
+                  }))
           .isInstanceOfSatisfying(
               AccountTenantCapacityClient.SendClaimNotInvoked.class,
               proof -> {
@@ -789,7 +791,7 @@ class AccountTenantCapacityClientMtlsTest {
                 assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
               });
       assertThat(now.get()).isBefore(request.evidence().expiresAt());
-      assertThat(channelFactory.capturedDeadline.get().isExpired()).isFalse();
+      assertThat(rpcDeadlineLiveAtSendGate.get()).isTrue();
       assertThat(finishes).containsExactly(false);
       assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(bodies).hasValue(0);

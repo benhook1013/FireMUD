@@ -66,7 +66,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (!dispatch.readyForProviderIo()) throw awaitingPaymentRefused();
     var claim = dispatch.claim();
     var creation = claim.creation();
-    AccountHostingFirstInvoicePayment retained = findAwaitingPayment(claim);
+    AccountHostingFirstInvoicePayment retained = findPayableAwaitingPayment(claim);
     if (retained != null) {
       if (!retained.providerSubscriptionId().equals(providerId)
           || !retained.invoiceId().equals(observation.invoiceId())
@@ -75,6 +75,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       return retained;
     }
     var current = intents.lockForLifecycle(creation.requestId(), claim.subscriptionRowVersion());
+    if (!isCurrentReservedInstrument(
+        creation.owner().accountUuid(),
+        creation.paymentInstrumentId(),
+        creation.reservedInstrumentVersion(),
+        creation.providerCustomerId(),
+        dispatch.providerPaymentMethodId())) throw awaitingPaymentRefused();
     var policy = policies.requireCurrent(creation.planQuote());
     Instant databaseNow =
         dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
@@ -174,6 +180,16 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             utc(claim.expiresAt()))
         != 1) throw awaitingPaymentRefused();
     return Objects.requireNonNull(find(invoice.subscriptionId()));
+  }
+
+  /**
+   * Projects a retained invoice as payable only with the same reserved wallet fence as
+   * confirmation.
+   */
+  public AccountHostingFirstInvoicePayment findPayableAwaitingPayment(ProvisioningClaim claim) {
+    var retained = findAwaitingPayment(claim);
+    if (retained != null && !isCurrentReservedInstrument(retained)) throw awaitingPaymentRefused();
+    return retained;
   }
 
   /**
@@ -434,6 +450,35 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                 + " subscription_id = ?",
             subscriptionId);
     return row != null && completed(subscriptionId, row.get("lifecycle_request_id", UUID.class));
+  }
+
+  /** Reads cancellation following the exact paid failure while the current owner fence is held. */
+  public boolean hasCommittedCancellationForPaidFailure(
+      AccountHostingFirstInvoicePayment invoice, UUID failedRequestId) {
+    transaction();
+    return dsl.fetchOne(
+            """
+            SELECT 1 FROM subscription_lifecycle_terminal_resolutions resolution
+            JOIN subscription s ON s.subscription_id = resolution.subscription_id
+               AND s.creation_request_id = resolution.creation_request_id
+               AND s.current_receipt_request_id = resolution.resolution_request_id
+            JOIN subscription_lifecycle_receipts receipt
+              ON receipt.request_id = resolution.resolution_request_id
+             AND receipt.subscription_id = resolution.subscription_id
+             AND receipt.receipt_digest = resolution.receipt_digest
+             AND receipt.subscription_row_version = resolution.result_row_version
+            WHERE resolution.failed_request_id = ? AND resolution.subscription_id = ?
+              AND resolution.creation_request_id = ? AND resolution.tenant_id = ?
+              AND resolution.state = 'COMMITTED' AND receipt.status = 'canceled'
+              AND s.account_uuid = ? AND s.superseded_at IS NULL AND s.status = 'canceled'
+              AND s.terminal_resolution_id IS NOT NULL
+            """,
+            failedRequestId,
+            invoice.subscriptionId(),
+            invoice.creationRequestId(),
+            invoice.tenantId(),
+            invoice.ownerAccountId())
+        != null;
   }
 
   /** Durable payment evidence for the original confirmation and its exact lifecycle operation. */
@@ -848,7 +893,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
    * later POSTs permanently; provider observation/signed completion must resolve that outcome.
    */
   public CommandClaim claimCommand(
-      ConfirmationDispatch dispatch, UUID actor, Duration transportBudget) {
+      ConfirmationDispatch dispatch,
+      UUID actor,
+      Duration transportBudget,
+      Instant bearerExpiresAt) {
     transaction();
     long budgetMillis = requireTransportBudgetMillis(transportBudget);
     var invoice = requireOwner(dispatch.invoice().subscriptionId(), actor);
@@ -868,14 +916,16 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !dispatch.validUntil().equals(validUntil)
         || !now().isBefore(validUntil)) throw refused();
     // Preserve the consent clock for the journal and enforce the transport budget with database
-    // wall time.
+    // wall time. A claim requires the same headroom under the original bearer before spending the
+    // only command permission. Fresh authorization is still required at the final dispatch guard.
     int inserted =
         dsl.execute(
             """
             INSERT INTO subscription_first_invoice_command_claims
                 (request_id, subscription_id, authorization_request_id, claimed_at, transport_budget_millis)
             SELECT ?, ?, ?, ?::timestamptz, ?
-            WHERE clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz
+            WHERE clock_timestamp() + (?::bigint * interval '1 millisecond')
+                < LEAST(?::timestamptz, ?::timestamptz)
             ON CONFLICT (request_id) DO NOTHING
             """,
             dispatch.requestId(),
@@ -884,7 +934,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             utc(now()),
             budgetMillis,
             budgetMillis,
-            utc(validUntil));
+            utc(validUntil),
+            utc(Objects.requireNonNull(bearerExpiresAt)));
     return inserted == 1 ? new CommandClaim(dispatch) : null;
   }
 
@@ -1005,14 +1056,23 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
   /** The lifecycle owner read already holds the wallet lock for this original reservation. */
   private void requireCurrentReservedInstrument(AccountHostingFirstInvoicePayment invoice) {
-    if (dsl.fetchOne(
-            CURRENT_RESERVED_INSTRUMENT_SQL,
-            invoice.ownerAccountId(),
-            invoice.paymentInstrumentId(),
-            invoice.instrumentVersion(),
-            invoice.providerCustomerId(),
-            invoice.providerPaymentMethodId())
-        == null) throw refused();
+    if (!isCurrentReservedInstrument(invoice)) throw refused();
+  }
+
+  private boolean isCurrentReservedInstrument(AccountHostingFirstInvoicePayment invoice) {
+    return isCurrentReservedInstrument(
+        invoice.ownerAccountId(),
+        invoice.paymentInstrumentId(),
+        invoice.instrumentVersion(),
+        invoice.providerCustomerId(),
+        invoice.providerPaymentMethodId());
+  }
+
+  private boolean isCurrentReservedInstrument(
+      UUID owner, UUID instrument, long version, String customer, String method) {
+    return dsl.fetchOne(
+            CURRENT_RESERVED_INSTRUMENT_SQL, owner, instrument, version, customer, method)
+        != null;
   }
 
   private static long requireTransportBudgetMillis(Duration transportBudget) {

@@ -123,7 +123,7 @@ public final class AccountHostingSubscriptionProvisioningService {
       readback =
           Objects.requireNonNull(
               transaction.execute(status -> {
-                var invoice = firstInvoices.findAwaitingPayment(claim);
+                var invoice = firstInvoices.findPayableAwaitingPayment(claim);
                 return invoice != null
                     ? new DispatchFenceReadback(invoice, null)
                     : new DispatchFenceReadback(
@@ -231,7 +231,7 @@ public final class AccountHostingSubscriptionProvisioningService {
   }
 
   private AccountHostingFirstInvoicePayment readRetained(ProvisioningClaim claim) {
-    return transaction.execute(status -> firstInvoices.findAwaitingPayment(claim));
+    return transaction.execute(status -> firstInvoices.findPayableAwaitingPayment(claim));
   }
 
   private Result recoverOrDefer(

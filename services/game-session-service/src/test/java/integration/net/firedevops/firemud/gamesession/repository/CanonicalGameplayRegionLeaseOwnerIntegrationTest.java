@@ -295,6 +295,17 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               org.mockito.ArgumentMatchers.anyLong(),
               org.mockito.ArgumentMatchers.any(Deadline.class),
               org.mockito.ArgumentMatchers.any());
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
+                    read = invocation.getArgument(1);
+                return read.apply(bindingInventory);
+              })
+          .when(bindingInventory)
+          .withinTransferRead(
+              org.mockito.ArgumentMatchers.any(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
+              org.mockito.ArgumentMatchers.any());
       var transferCandidate = mock(CanonicalGameplayOriginalNewCandidate.class);
       when(bindingInventory.readRegionTransferOriginalCandidate(TRANSITION_ID, bindingEvidence))
           .thenReturn(transferCandidate);
@@ -701,7 +712,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
       assertThat(redis.admin().pexpire(redisKey, 0L)).isTrue();
       world.resetReads();
-      // Explicit transfer adds a pre-freeze source read; inject after SQL installation.
+      // Refuse changed World state at the final successor commit check.
       world.replaceOnRead(4, changed);
       var fifthOwner =
           ownerWithLiveClock(
@@ -715,12 +726,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               fifthOwner.installForTransition(
                   null, TRANSITION_ID, world.request(), transfer, transferClock.millis() + 5_000L))
           .isInstanceOf(IllegalStateException.class);
-      var installedBeforeChangedSourceGate = statusRepository.find(qualifiedSource).orElseThrow();
-      assertThat(installedBeforeChangedSourceGate.executorFence())
-          .isGreaterThan(thirdStatus.executorFence());
-      assertThat(installedBeforeChangedSourceGate.lastCommittedTickId()).isEqualTo(8L);
-      assertThat(installedBeforeChangedSourceGate.ownerInstanceId()).isEqualTo("instance-e");
-      assertThat(redis.admin().pexpire(redisKey, 0L)).isTrue();
+      assertThat(statusRepository.find(qualifiedSource)).contains(thirdStatus);
+      redis.admin().pexpire(redisKey, 0L);
 
       world.resetReads();
       var ownerStatusBeforeSqlOutage = statusRepository.find(qualifiedSource).orElseThrow();
@@ -1155,11 +1162,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         var operationCutoff = new AtomicReference<Deadline>();
         var returnedAt = new AtomicReference<Deadline>();
         Thread caller = null;
-        try (AutoCloseable drainCompanion =
-                () -> {
-                  if (companionInvoked.get()) lifetime.get(5, TimeUnit.SECONDS);
-                };
-            var context = io.grpc.Context.current().withCancellation();
+        try (var context = io.grpc.Context.current().withCancellation();
             var session =
                 deadlineBoundRedisOwner.prepareTimelineInitialization(
                     preparation, Duration.ofSeconds(30), identity)) {
@@ -1242,6 +1245,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 .as("retained caller exited before fixture teardown")
                 .isFalse();
           }
+          if (companionInvoked.get()) lifetime.get(5, TimeUnit.SECONDS);
         }
       }
     } finally {

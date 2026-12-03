@@ -35,6 +35,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * or runtime route is registered. Stored status rows alone are never a positive internal read.
  */
 public final class AccountHostingSubscriptionLifecycleRepository {
+  public static final String PAID_FIRST_INVOICE_PROVIDER_CANCELED = "PAID_FIRST_INVOICE_PROVIDER_CANCELED";
   private final DSLContext dsl;
   private final AccountSubscriptionIntentRepository intents;
   private final Clock clock;
@@ -1111,7 +1112,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       throw new FenceRejectedException("Lifecycle operation lost its current fence");
     }
     if (paidFirstInvoiceCancellation) {
-      String reason = "PAID_FIRST_INVOICE_PROVIDER_CANCELED";
+      String reason = PAID_FIRST_INVOICE_PROVIDER_CANCELED;
       terminalLifecycle(operation, reason, now);
       return new TransitionResult(prepared.requestId(), Outcome.TERMINAL_FAILURE, 0, reason);
     }

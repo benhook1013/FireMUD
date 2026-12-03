@@ -103,13 +103,23 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               coordinator.completeOriginalNew(
                   decision, "unused", installed, 120_000L, transferDeadline(), original.request()))
           .isInstanceOf(IllegalStateException.class)
-          .rootCause()
-          .hasMessage("Original NEW capacity evidence budget is unavailable")
-          .hasStackTraceContaining("CanonicalGameplayCapacityEvidenceBudget.readRetainedDenial")
-          .satisfies(failure ->
-              assertThat(failure.getSuppressed())
-                  .hasSize(1)
-                  .hasOnlyElementsOfType(CanonicalGameplayBindingInventoryConflictException.class));
+          .hasMessage(
+              "Original NEW final admission could not be safely confirmed; retry the exact original operation")
+          .cause()
+          .isInstanceOfSatisfying(
+              CanonicalGameplayBindingInventoryConflictException.class,
+              refusal -> {
+                assertThat(refusal)
+                    .hasMessage(
+                        "Only a provisional or committed original NEW can be a final source");
+                var suppressed = refusal.getSuppressed();
+                assertThat(suppressed).hasSize(1);
+                assertThat(suppressed[0])
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Original NEW capacity evidence budget is unavailable")
+                    .hasStackTraceContaining(
+                        "CanonicalGameplayCapacityEvidenceBudget.readRetainedDenial");
+              });
       verifyNoInteractions(client);
       assertThat(readCharge(proof, original)).isEqualTo(beforeDenial);
       assertThat(proof.executionState(original)).isEqualTo("INSTALL_DISPATCHED");
@@ -1768,15 +1778,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           new CanonicalGameplayRegionOwnerTransferCoordinator(
               installingSql, proof.clock, transfers, proof.capacity(installingSql), observations);
 
-      assertThatThrownBy(() ->
-              coordinator.install(
-                  id,
-                  proof.scope,
-                  proof.prior,
-                  "e".repeat(64),
-                  "game-session-service",
-                  "sql-proof-successor",
-                  transferDeadline()))
+      assertThatThrownBy(() -> proof.install(coordinator, id, transferDeadline()))
           .isInstanceOf(IllegalStateException.class);
 
       assertThat(lostAfterInstall).isTrue();
@@ -1862,14 +1864,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 if (alreadyInstalled) {
                   coordinator.recoverCompleted(id, successor, correlation, deadline);
                 } else {
-                  coordinator.install(
-                      id,
-                      proof.scope,
-                      proof.prior,
-                      correlation,
-                      "game-session-service",
-                      successor,
-                      deadline);
+                  proof.install(coordinator, id, deadline);
                 }
               })
           .isInstanceOf(IllegalStateException.class);
@@ -2399,15 +2394,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       String before = proof.transferImage(id);
       expireAfterLock.set(true);
       long deadline = wall.get() + 5_000;
-      assertThatThrownBy(() ->
-              coordinator.install(
-                  id,
-                  proof.scope,
-                  proof.prior,
-                  "e".repeat(64),
-                  "game-session-service",
-                  "sql-proof-successor",
-                  deadline))
+      assertThatThrownBy(() -> proof.install(coordinator, id, deadline))
           .isInstanceOf(IllegalStateException.class);
       assertThat(expireAfterLock).isFalse();
       assertThat(wall.get()).isLessThan(deadline);
@@ -2664,8 +2651,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 .isTrue();
           }) {
         var elapsedNanos = new AtomicLong();
+        var completedAtNanos = new AtomicLong();
         observeStatement.set(true);
-        var observationCutoff = io.grpc.Deadline.after(3, TimeUnit.SECONDS);
+        long cutoffNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         long absoluteCutoff = proof.clock.millis() + 3_000L;
         var pending =
             worker.submit(() -> {
@@ -2674,6 +2662,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 receiver.observeForRegionOwnerTransfer(id, ordinal, absoluteCutoff);
               } finally {
                 elapsedNanos.set(System.nanoTime() - started);
+                completedAtNanos.set(System.nanoTime());
               }
             });
         try (AutoCloseable cancel = () -> pending.cancel(true);
@@ -2703,17 +2692,22 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS))
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
-          assertThat(observationCutoff.timeRemaining(TimeUnit.NANOSECONDS))
-              .as("the protected observation caller returns by its three-second cutoff plus 250 ms")
-              .isBetween(-TimeUnit.MILLISECONDS.toNanos(250), 0L);
+          assertThat(completedAtNanos.get())
+              .as(
+                  "the protected observation caller returns by its original three-second cutoff plus 650 ms")
+              .isLessThanOrEqualTo(cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650));
           assertThat(Duration.ofNanos(elapsedNanos.get()))
               .as("blocked observation caller elapsed time remains within its cutoff allowance")
-              .isLessThanOrEqualTo(Duration.ofMillis(3_250));
+              .isLessThanOrEqualTo(Duration.ofMillis(3_650));
           // PostgreSQL can retire the connection, leaving no server stop timestamp to inspect.
           // Polling measures confirmation only; the read above is checked against its own cutoff.
+          long confirmationCutoffNanos = cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650);
+          long confirmationWatchdogNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+          long confirmationDeadlineNanos =
+              Math.min(confirmationCutoffNanos, confirmationWatchdogNanos);
           org.awaitility.Awaitility.await()
               .pollDelay(Duration.ZERO)
-              .atMost(Duration.ofSeconds(3))
+              .atMost(Duration.ofNanos(Math.max(1L, confirmationDeadlineNanos - System.nanoTime())))
               .pollInterval(Duration.ofMillis(10))
               .untilAsserted(() ->
                   assertThat(

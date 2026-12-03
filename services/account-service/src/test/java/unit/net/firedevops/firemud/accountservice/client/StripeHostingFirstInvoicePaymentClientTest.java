@@ -39,6 +39,7 @@ import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreat
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -458,20 +459,10 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @ParameterizedTest
-  @ValueSource(
-      strings = {"pm_other", "cus_other", "eur", "manual", "in_other", "sub_other", "price_other"})
-  void mismatchedProviderTupleCannotReachConfirmation(String replacement) {
+  @MethodSource("mismatchedProviderTuples")
+  void mismatchedProviderTupleCannotReachConfirmation(String needle, String replacement) {
     String response = invoice("requires_confirmation");
-    String needle =
-        switch (replacement) {
-          case "pm_other" -> "pm_exact";
-          case "cus_other" -> "cus_exact";
-          case "eur" -> "usd";
-          case "manual" -> "automatic";
-          case "in_other" -> "in_exact";
-          case "price_other" -> "price_exact";
-          default -> "sub_exact";
-        };
+    assertThat(response).contains(needle);
     var transport = new Transport(response.replace(needle, replacement));
     assertThatThrownBy(() ->
             client(transport)
@@ -479,6 +470,22 @@ class StripeHostingFirstInvoicePaymentClientTest {
                     dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim, claim -> {}))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods).containsExactly(RequestMethod.GET);
+  }
+
+  static Stream<Arguments> mismatchedProviderTuples() {
+    return Stream.of(
+        Arguments.of("pm_exact", "pm_other"),
+        Arguments.of(
+            "\"id\":\"in_exact\",\"customer\":\"cus_exact\"",
+            "\"id\":\"in_exact\",\"customer\":\"cus_other\""),
+        Arguments.of(
+            "\"id\":\"pi_exact\",\"customer\":\"cus_exact\"",
+            "\"id\":\"pi_exact\",\"customer\":\"cus_other\""),
+        Arguments.of("usd", "eur"),
+        Arguments.of("automatic", "manual"),
+        Arguments.of("in_exact", "in_other"),
+        Arguments.of("sub_exact", "sub_other"),
+        Arguments.of("price_exact", "price_other"));
   }
 
   @Test

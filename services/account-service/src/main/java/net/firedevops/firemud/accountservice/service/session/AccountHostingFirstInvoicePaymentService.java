@@ -1,5 +1,7 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import static net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.PAID_FIRST_INVOICE_PROVIDER_CANCELED;
+
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
 import java.sql.SQLException;
@@ -95,13 +97,10 @@ public final class AccountHostingFirstInvoicePaymentService {
           String state;
           if (completed) {
             state = "COMMITTED";
-          } else if (canceled) {
-            state =
-                payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)
-                    ? "OPERATOR_RECONCILIATION_REQUIRED"
-                    : "CANCELED";
+          } else if (canceled && payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)) {
+            state = "OPERATOR_RECONCILIATION_REQUIRED";
           } else {
-            state = uncompletedOwnerState(subscriptionId);
+            state = uncompletedOwnerState(invoice, canceled);
           }
           return new OwnerView(
               invoice.subscriptionId(),
@@ -122,12 +121,20 @@ public final class AccountHostingFirstInvoicePaymentService {
         });
   }
 
-  private String uncompletedOwnerState(UUID subscriptionId) {
+  private String uncompletedOwnerState(AccountHostingFirstInvoicePayment invoice, boolean canceled) {
     return payments
-        .retainedSuccess(subscriptionId)
-        .map(success ->
-            success.terminalFailure() ? "OPERATOR_RECONCILIATION_REQUIRED" : "RECONCILING")
-        .orElse("AWAITING_PAYMENT");
+        .retainedSuccess(invoice.subscriptionId())
+        .map(success -> {
+          if (success.terminalFailure() && PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(success.failureReason())) {
+            return canceled
+                    && payments.hasCommittedCancellationForPaidFailure(invoice, success.lifecycleRequestId())
+                ? "CANCELED"
+                : "OPERATOR_RECONCILIATION_REQUIRED";
+          }
+          if (canceled) return "CANCELED";
+          return success.terminalFailure() ? "OPERATOR_RECONCILIATION_REQUIRED" : "RECONCILING";
+        })
+        .orElse(canceled ? "CANCELED" : "AWAITING_PAYMENT");
   }
 
   /** Genuine reauthentication bound to one exact invoice and its intended authorization attempt. */
@@ -306,7 +313,8 @@ public final class AccountHostingFirstInvoicePaymentService {
                               "Exact first-invoice billing binding required");
                         }
                         return payments.claimCommand(
-                            dispatch, actor.accountId(), provider.confirmationTransportBudget());
+                            dispatch, actor.accountId(), provider.confirmationTransportBudget(),
+                            actor.expiresAt());
                       }),
               claim -> authorizeDispatch(bearer, dispatch, claim));
       if (handoff.clientSecret() != null) {
