@@ -2470,8 +2470,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             .isEqualTo(proof.acknowledgedBridge().executorFence());
         assertThat(proof.takeoverRefused()).isTrue();
         assertThat(proof.refusalMessage())
-            .isEqualTo(
-                "Canonical Game Session region owner requires current exact assignment and lease evidence");
+            .isEqualTo(CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED);
         assertThat(proof.acknowledgementRowPreserved()).isTrue();
         assertThat(proof.inventoryStatePreserved()).isTrue();
         assertThat(proof.physicalBridgeStatePreserved()).isTrue();
@@ -2839,8 +2838,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   void laterPlacementWithoutPrivateGrantRefusesCompatibilityTakeover() {
     assertThatThrownBy(() -> bridgeLaterPlacement(false, true))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessage(
-            "Canonical Game Session region owner requires current exact assignment and lease evidence");
+        .hasMessage(CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED);
   }
 
   @org.junit.jupiter.params.ParameterizedTest

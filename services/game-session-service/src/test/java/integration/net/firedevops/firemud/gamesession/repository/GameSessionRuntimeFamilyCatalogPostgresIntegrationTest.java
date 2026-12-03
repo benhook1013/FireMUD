@@ -1928,7 +1928,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "guard_gs_original_capacity_abort()",
               List.of(
                   "current_setting('transaction_isolation') <> 'read committed'",
-                  "c.account_send_state='MAY_HAVE_SENT'",
+                  "(c.account_send_state IS NULL OR c.account_send_state='MAY_HAVE_SENT')",
                   "Original capacity abort requires settlement of its possible send")));
       assertCapacityTransferTriggerShapes(f);
       var insertGuard = f.routines().get("guard_gs_capacity_evidence_charge()");

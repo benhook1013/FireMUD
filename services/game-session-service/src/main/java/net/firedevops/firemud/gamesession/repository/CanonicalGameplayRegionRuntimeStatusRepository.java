@@ -22,6 +22,7 @@ import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocation
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -55,7 +56,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     requireNoAmbientTransaction();
     Objects.requireNonNull(source, "source");
     Record row =
-        dsl.fetchOne(
+        fetchStatus(
             "SELECT * FROM "
                 + TABLE
                 + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
@@ -77,7 +78,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
   Optional<UUID> findCompletedTransfer(CanonicalGameplayRegionRuntimeStatus installed) {
     requireNoAmbientTransaction();
     Record row =
-        dsl.fetchOne(
+        fetchStatus(
             "SELECT transfer_id,new_owner_id,new_lease_correlation"
                 + " FROM game_session_region_owner_transfer"
                 + " WHERE tenant_id=? AND game_instance_id=? AND region_id=? AND region_epoch=?"
@@ -93,6 +94,23 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
             .leaseTokenCorrelation()
             .equals(row.get("new_lease_correlation", String.class))) throw unavailable();
     return Optional.of(row.get("transfer_id", UUID.class));
+  }
+
+  private Record fetchStatus(String query, Object... parameters) {
+    if (installationBudget == null) return dsl.fetchOne(query, parameters);
+    try {
+      return dsl.transactionResult(configuration -> {
+        DSLContext transaction = DSL.using(configuration);
+        transaction.execute("SET TRANSACTION READ ONLY");
+        installationBudget.boundReadOnlyTransaction(transaction);
+        return transaction.fetchOne(query, parameters);
+      });
+    } catch (DataAccessException failure) {
+      if ("57014".equals(failure.sqlState()) || "25P04".equals(failure.sqlState())) {
+        throw CanonicalGameplayOriginalNewCapacityExecutionBudget.unavailable();
+      }
+      throw failure;
+    }
   }
 
   /** Persists the original nonadmitting first-timeline operation before any Redis mutation. */

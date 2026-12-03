@@ -1445,31 +1445,48 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     original.configuration().set(sharedTransactions);
     var inventory = new CanonicalGameplayBindingInventoryRepository(original);
     AtomicLong wall = new AtomicLong(CLOCK.millis());
-    Clock clock = mock();
-    when(clock.millis()).thenAnswer(ignored -> wall.get());
     long deadline = wall.get() + 2000;
-    boolean read =
-        inventory.withinTransferRead(
-            clock,
-            deadline,
-            scoped -> {
-              var sql = (DSLContext) ReflectionTestUtils.getField(scoped, "dsl");
-              assertThat(sql).isNotNull();
-              assertThat(sql.configuration().connectionProvider())
-                  .isNotSameAs(provider)
-                  .isNotSameAs(installedProvider);
-              assertThat(sql.configuration().transactionProvider()).isNotSameAs(sharedTransactions);
-              return sql.transactionResult(
-                  transaction -> DSL.using(transaction).connectionResult(owned -> Boolean.TRUE));
-            });
-    assertThat(read).isTrue();
-    verify(provider).acquire();
-    verify(provider).release(connection);
-    verifyNoInteractions(sharedTransactions);
+    var expiredWorker = new AtomicReference<Thread>();
+    Clock clock = mock();
+    when(clock.millis())
+        .thenAnswer(
+            ignored -> Thread.currentThread() == expiredWorker.get() ? deadline : wall.get());
+    var secondTransactionFailure = new AtomicReference<Throwable>();
+    assertThatThrownBy(() ->
+            inventory.withinTransferRead(
+                clock,
+                deadline,
+                scoped -> {
+                  var sql = (DSLContext) ReflectionTestUtils.getField(scoped, "dsl");
+                  assertThat(sql).isNotNull();
+                  assertThat(sql.configuration().connectionProvider())
+                      .isNotSameAs(provider)
+                      .isNotSameAs(installedProvider);
+                  assertThat(sql.configuration().transactionProvider())
+                      .isNotSameAs(sharedTransactions);
+                  boolean read =
+                      sql.transactionResult(transaction ->
+                          DSL.using(transaction).connectionResult(owned -> Boolean.TRUE));
+                  assertThat(read).isTrue();
+
+                  // Only the worker's clock expires here. The caller can observe the exact
+                  // refusal instead of cancelling the scope before it tries the second transaction.
+                  expiredWorker.set(Thread.currentThread());
+                  secondTransactionFailure.set(
+                      catchThrowable(() ->
+                          sql.transactionResult(transaction ->
+                              DSL.using(transaction).connectionResult(owned -> Boolean.TRUE))));
+                  return read;
+                }))
+        .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+    assertThat(secondTransactionFailure.get())
+        .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
     wall.set(deadline);
     assertThatThrownBy(() -> inventory.withinTransferRead(clock, deadline, scoped -> Boolean.TRUE))
         .isInstanceOf(IllegalStateException.class);
-    verify(provider, org.mockito.Mockito.times(1)).acquire();
+    verify(provider).acquire();
+    verify(provider).release(connection);
+    verifyNoInteractions(sharedTransactions);
   }
 
   @Test

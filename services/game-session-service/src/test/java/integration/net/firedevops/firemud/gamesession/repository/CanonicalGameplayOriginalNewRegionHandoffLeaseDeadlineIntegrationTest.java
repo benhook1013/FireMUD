@@ -230,7 +230,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             renewalCutoff,
             CanonicalGameplayOriginalNewCapacityExecutionBudget::operationDeadline);
 
-    assertThat(renewalCutoff.isBefore(admitted)).isFalse();
+    assertThat(admitted)
+        .as("the wall step neither shortens nor extends the frozen renewal cutoff")
+        .isBetween(renewalCutoff.offset(-10, TimeUnit.MILLISECONDS), renewalCutoff);
   }
 
   private static net.firedevops.firemud.common.runtime.RuntimeIdentity deadlineTestIdentity(

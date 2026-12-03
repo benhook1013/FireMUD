@@ -143,8 +143,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThatThrownBy(() ->
             regionBinding.owner().installForTransition(fixture.transitionId(), sources.request))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessage(
-            "Canonical Game Session region owner requires current exact assignment and lease evidence");
+        .hasMessage(CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED);
     assertThat(statuses.find(original.source)).contains(before);
     assertThat(sqlImage()).isEqualTo(rows);
     assertThat(admin.get(ascii(original.grant.key()))).isNull();

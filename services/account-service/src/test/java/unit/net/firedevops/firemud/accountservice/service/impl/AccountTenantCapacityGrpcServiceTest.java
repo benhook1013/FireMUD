@@ -3,7 +3,6 @@ package net.firedevops.firemud.accountservice.service.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.matches;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -754,13 +753,19 @@ class AccountTenantCapacityGrpcServiceTest {
       verifyNoInteractions(statement);
     } else {
       var orderedSql = inOrder(statement, dsl);
-      orderedSql.verify(statement).execute(matches("SET LOCAL statement_timeout = \\d+"));
+      var statementTimeouts = ArgumentCaptor.forClass(String.class);
+      orderedSql.verify(statement).execute(statementTimeouts.capture());
       orderedSql.verify(dsl).fetchOne(reservationSql, reservationKey);
       if (reservation != null) {
-        orderedSql.verify(statement).execute(matches("SET LOCAL statement_timeout = \\d+"));
+        orderedSql.verify(statement).execute(statementTimeouts.capture());
         if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
           orderedSql.verify(dsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
         }
+      }
+      String timeoutPrefix = "SET LOCAL statement_timeout = ";
+      for (String timeout : statementTimeouts.getAllValues()) {
+        assertThat(timeout).startsWith(timeoutPrefix);
+        assertThat(Long.parseLong(timeout.substring(timeoutPrefix.length()))).isBetween(1L, 5_000L);
       }
       verify(statement, times(expectedConnections)).close();
     }

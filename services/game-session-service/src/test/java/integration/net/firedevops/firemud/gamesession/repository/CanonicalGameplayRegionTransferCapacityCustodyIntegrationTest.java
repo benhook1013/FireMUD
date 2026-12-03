@@ -1161,13 +1161,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               assignment.tenantGameplayTag()));
       var afterRelease =
           proof.sql.fetchSingle(
-              "SELECT gs_region_has_unsettled_capacity_charge(?, ?, ?) AS unsettled",
+              unsettled,
               scope.tenantId(),
               scope.gameInstanceId(),
-              scope.regionId());
+              scope.regionId(),
+              original.request().admissionAttemptId());
       assertThat(afterRelease.get("unsettled", Boolean.class)).isFalse();
-      // The live-window distinction was sampled before settlement. This post-settlement check
-      // remains valid if the runner pauses until after the original evidence expires.
+      assertThat(afterRelease.get("before_original_expiry", Boolean.class))
+          .as("settlement clears the exact charge before its original expiry")
+          .isTrue();
       String charge =
           "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
       var released = proof.sql.fetchSingle(charge, original.request().admissionAttemptId());

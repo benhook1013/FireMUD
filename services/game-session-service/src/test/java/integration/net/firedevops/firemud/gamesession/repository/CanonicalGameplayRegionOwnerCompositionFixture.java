@@ -1755,7 +1755,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       refusalMessage = expected.getMessage();
     }
     boolean replacementGrantInstalled = redis.admin().get(leaseKey) != null;
-    boolean takeoverRefused = refusalMessage != null && !replacementGrantInstalled;
+    boolean takeoverRefused =
+        CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED.equals(refusalMessage)
+            && !replacementGrantInstalled;
     var after =
         new CanonicalGameplayRegionRuntimeStatusRepository(dsl)
             .find(originalInstallation.source)
