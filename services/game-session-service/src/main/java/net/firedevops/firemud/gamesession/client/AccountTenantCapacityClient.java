@@ -25,7 +25,6 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.LongFunction;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc.AccountServiceBlockingStub;
 import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionRequest;
@@ -98,15 +97,6 @@ public final class AccountTenantCapacityClient
     AUTHORIZE_NEW,
     READ_RETAINED,
     EXPIRED_UNSENT
-  }
-
-  /** Selects exactly one creating send only after its durable local claim has committed. */
-  public Result commitWithSendBoundary(
-      Request request, long absoluteDeadlineMillis, LongFunction<SendDisposition> authorize) {
-    return commitWithOwnedSendBoundary(
-        request,
-        absoluteDeadlineMillis,
-        (wall, monotonic) -> new SendClaim(authorize.apply(wall), ignored -> {}));
   }
 
   /** A creating claim carries the admitted slot until the client decides whether to invoke. */

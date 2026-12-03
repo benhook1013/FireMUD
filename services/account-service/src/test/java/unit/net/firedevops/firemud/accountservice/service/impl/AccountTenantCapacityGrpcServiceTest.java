@@ -704,7 +704,7 @@ class AccountTenantCapacityGrpcServiceTest {
           var definition = invocation.getArgument(0, TransactionDefinition.class);
           assertThat(definition.getPropagationBehavior())
               .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-          assertThat(definition.getTimeout()).isBetween(1, 5);
+          assertThat(definition.getTimeout()).isEqualTo(4);
           assertThat(definition.isReadOnly()).isTrue();
           TransactionSynchronizationManager.setActualTransactionActive(true);
           TransactionSynchronizationManager.setCurrentTransactionReadOnly(true);

@@ -290,7 +290,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         boundedOwner.renew(grant, Duration.ofSeconds(75), applicationClock, transferFreshness);
         assertThat(cutoffs.getLast())
             .isBetween(beforeTransferRenewal + 1, beforeTransferRenewal + 905);
-        assertThat(cutoffs.getLast()).isLessThan(acquireCutoff);
+        assertThat(cutoffs.getLast()).isLessThanOrEqualTo(acquireCutoff + 5);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);

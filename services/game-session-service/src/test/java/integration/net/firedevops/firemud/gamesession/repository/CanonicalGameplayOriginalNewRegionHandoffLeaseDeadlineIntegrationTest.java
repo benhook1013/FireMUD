@@ -130,10 +130,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               assertThat(cutoff.timeRemaining(TimeUnit.NANOSECONDS))
                   .isLessThanOrEqualTo(remainingAtRenewal.get());
               java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, Object>
-                  action = call.getArgument(2);
+                  action = call.getArgument(4);
               return actualTransfer.withInstallationStatusRepository(
                   budget,
                   cutoff,
+                  call.getArgument(2),
+                  call.getArgument(3),
                   real -> {
                     var observed = org.mockito.Mockito.spy(real);
                     org.mockito.Mockito.doAnswer(
@@ -154,6 +156,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                             org.mockito.ArgumentMatchers.anyString(),
                             org.mockito.ArgumentMatchers.anyString(),
                             org.mockito.ArgumentMatchers.anyString(),
+                            org.mockito.ArgumentMatchers.any(),
+                            org.mockito.ArgumentMatchers.isNull(),
                             org.mockito.ArgumentMatchers.any());
                     return action.apply(observed);
                   });
@@ -162,6 +166,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .withInstallationStatusRepository(
             org.mockito.ArgumentMatchers.anyLong(),
             org.mockito.ArgumentMatchers.any(Deadline.class),
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any());
     // Use a grant shorter than the handoff budget to exercise expiry inside the final SQL scope.
     var owner =

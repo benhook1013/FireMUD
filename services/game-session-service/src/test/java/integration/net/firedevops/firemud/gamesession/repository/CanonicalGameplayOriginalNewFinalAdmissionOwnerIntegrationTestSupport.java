@@ -334,6 +334,10 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
    * Controlled upstream OPEN record and physical hash, without INITIAL owner/currentness claims.
    */
   CanonicalGameplayAccountInitialOpenProof.CurrentOpen controlledAccountOpen() {
+    return controlledAccountOpen(CLOCK);
+  }
+
+  CanonicalGameplayAccountInitialOpenProof.CurrentOpen controlledAccountOpen(Clock proofClock) {
     var binding = decision.candidate();
     var assignment = tags.assignmentForTransition(fixture.transitionId());
     UUID initializer = UUID.randomUUID();
@@ -366,7 +370,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
             "incarnationDigest",
             incarnation);
     fields.forEach((field, value) -> admin.hset(ascii(key), ascii(field), ascii(value)));
-    long now = CLOCK.millis();
+    long now = proofClock.millis();
     return new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
         initializer,
         UUID.randomUUID(),
