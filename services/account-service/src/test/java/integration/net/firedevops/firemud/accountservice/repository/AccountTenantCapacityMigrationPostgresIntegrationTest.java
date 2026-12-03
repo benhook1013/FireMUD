@@ -1082,7 +1082,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
     new JdbcTemplate(POSTGRES.dataSource()).execute("CREATE SCHEMA " + schema);
     var data = POSTGRES.dataSource(schema);
     try {
-      capacityMigrations(data, schema).target("1040.1").load().migrate();
+      capacityMigrations(data, schema).load().migrate();
       var dsl = DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES);
       var transaction = new TransactionTemplate(new DataSourceTransactionManager(data));
       var tenant = source();

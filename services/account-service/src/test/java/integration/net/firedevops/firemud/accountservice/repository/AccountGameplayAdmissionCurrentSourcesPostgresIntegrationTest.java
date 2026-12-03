@@ -328,7 +328,20 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     AtomicBoolean committed = new AtomicBoolean();
 
     try (Connection physical = caller.dataSource.getConnection()) {
-      Connection connection = mock(Connection.class, delegatesTo(physical));
+      var delegate = delegatesTo(physical);
+      Connection connection =
+          mock(
+              Connection.class,
+              invocation -> {
+                if (!afterPhysicalCommit
+                    && invocation.getMethod().getName().equals("prepareStatement")
+                    && invocation.getArguments().length == 1
+                    && invocation.getArgument(0) instanceof String sql
+                    && sql.startsWith("SELECT finalization_xid, ")) {
+                  clock.advanceToAtLeast(expiry);
+                }
+                return delegate.answer(invocation);
+              });
       doAnswer(
               invocation -> {
                 physical.commit();
@@ -338,15 +351,6 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               })
           .when(connection)
           .commit();
-      if (!afterPhysicalCommit) {
-        doAnswer(
-                invocation -> {
-                  clock.advanceToAtLeast(expiry);
-                  return physical.prepareStatement(invocation.getArgument(0, String.class));
-                })
-            .when(connection)
-            .prepareStatement(org.mockito.ArgumentMatchers.startsWith("SELECT finalization_xid, "));
-      }
       DataSource source = mock(DataSource.class);
       when(source.getConnection()).thenReturn(connection);
 
