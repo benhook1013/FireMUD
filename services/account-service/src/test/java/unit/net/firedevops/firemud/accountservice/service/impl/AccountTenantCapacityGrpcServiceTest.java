@@ -3,7 +3,6 @@ package net.firedevops.firemud.accountservice.service.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.matches;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -11,6 +10,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -220,7 +220,7 @@ class AccountTenantCapacityGrpcServiceTest {
   void ambientSqlScopeBlocksTheDenialReadAsAPrecondition() {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var peer = request.evidence().callerWorkload();
-    try (var guards = retainedAdmissionReader(peer)) {
+    try (var guards = retainedAdmissionOutcomeReader(peer)) {
       AccountTenantCapacityOwner owner = mock();
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       TransactionSynchronizationManager.setActualTransactionActive(true);
@@ -252,7 +252,7 @@ class AccountTenantCapacityGrpcServiceTest {
     var peer = request.evidence().callerWorkload();
     var decisionId = UUID.randomUUID();
     var completionFailure = new IllegalStateException("Controlled completion callback failure");
-    try (var guards = readDenial ? retainedAdmissionReader(peer) : authenticatedCaller()) {
+    try (var guards = readDenial ? retainedAdmissionOutcomeReader(peer) : authenticatedCaller()) {
       AccountTenantCapacityOwner owner = mock();
       if (readDenial) {
         when(owner.readRetainedAdmissionOutcome(request, peer))
@@ -450,7 +450,7 @@ class AccountTenantCapacityGrpcServiceTest {
             })
         .when(observer)
         .onError(any());
-    try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
+    try (var guards = retainedAdmissionOutcomeReader(CapacityAdmissionTestFixture.PEER)) {
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionOutcome(
               TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
@@ -521,13 +521,13 @@ class AccountTenantCapacityGrpcServiceTest {
     var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
     AccountTenantCapacityOwner owner = mock();
     try (var guards =
-        retainedAdmissionReader("spiffe://firemud/ns/prod/sa/world-management-service")) {
+        retainedAdmissionOutcomeReader("spiffe://firemud/ns/prod/sa/world-management-service")) {
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionOutcome(wire, observer);
       assertFailure(observer, Failure.PERMISSION_DENIED);
     }
-    try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
+    try (var guards = retainedAdmissionOutcomeReader(CapacityAdmissionTestFixture.PEER)) {
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionOutcome(
@@ -543,13 +543,14 @@ class AccountTenantCapacityGrpcServiceTest {
     var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
     AccountTenantCapacityOwner owner = mock();
     try (var guards =
-        retainedAdmissionReader("spiffe://firemud/ns/prod/sa/world-management-service")) {
+        retainedAdmissionReservationReader(
+            "spiffe://firemud/ns/prod/sa/world-management-service")) {
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionReservation(wire, observer);
       assertFailure(observer, Failure.PERMISSION_DENIED);
     }
-    try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
+    try (var guards = retainedAdmissionReservationReader(CapacityAdmissionTestFixture.PEER)) {
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionReservation(
@@ -714,7 +715,7 @@ class AccountTenantCapacityGrpcServiceTest {
             })
         .when(observer)
         .onError(any());
-    try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
+    try (var guards = retainedAdmissionReservationReader(CapacityAdmissionTestFixture.PEER)) {
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionReservation(
               TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
@@ -745,15 +746,28 @@ class AccountTenantCapacityGrpcServiceTest {
     } else {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
-    verify(dsl).connection(any(ConnectionRunnable.class));
+    int expectedConnections = reservation == null ? 1 : 2;
+    verify(dsl, times(expectedConnections)).connection(any(ConnectionRunnable.class));
     if (connectionRejected) {
       verify(dsl, never()).fetchOne(reservationSql, reservationKey);
       verifyNoInteractions(statement);
     } else {
       var orderedSql = inOrder(statement, dsl);
-      orderedSql.verify(statement).execute(matches("SET LOCAL statement_timeout = \\d+"));
+      var statementTimeouts = ArgumentCaptor.forClass(String.class);
+      orderedSql.verify(statement).execute(statementTimeouts.capture());
       orderedSql.verify(dsl).fetchOne(reservationSql, reservationKey);
-      verify(statement).close();
+      if (reservation != null) {
+        orderedSql.verify(statement).execute(statementTimeouts.capture());
+        if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
+          orderedSql.verify(dsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
+        }
+      }
+      String timeoutPrefix = "SET LOCAL statement_timeout = ";
+      for (String timeout : statementTimeouts.getAllValues()) {
+        assertThat(timeout).startsWith(timeoutPrefix);
+        assertThat(Long.parseLong(timeout.substring(timeoutPrefix.length()))).isBetween(1L, 5_000L);
+      }
+      verify(statement, times(expectedConnections)).close();
     }
     var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
     verify(transactions).getTransaction(definition.capture());
@@ -789,13 +803,25 @@ class AccountTenantCapacityGrpcServiceTest {
             when(guard.requireAuthenticatedCaller()).thenReturn(CapacityAdmissionTestFixture.PEER));
   }
 
-  private static MockedConstruction<AccountTenantCapacityWorkloadGuard> retainedAdmissionReader(
-      String peer) {
+  private static MockedConstruction<AccountTenantCapacityWorkloadGuard>
+      retainedAdmissionOutcomeReader(String peer) {
     return mockConstruction(
         AccountTenantCapacityWorkloadGuard.class,
         (guard, context) -> {
           when(guard.requireAdmissionOutcomeReader()).thenReturn(peer);
+          when(guard.requireAdmissionReservationReader())
+              .thenThrow(Status.UNAUTHENTICATED.asRuntimeException());
+        });
+  }
+
+  private static MockedConstruction<AccountTenantCapacityWorkloadGuard>
+      retainedAdmissionReservationReader(String peer) {
+    return mockConstruction(
+        AccountTenantCapacityWorkloadGuard.class,
+        (guard, context) -> {
           when(guard.requireAdmissionReservationReader()).thenReturn(peer);
+          when(guard.requireAdmissionOutcomeReader())
+              .thenThrow(Status.UNAUTHENTICATED.asRuntimeException());
         });
   }
 

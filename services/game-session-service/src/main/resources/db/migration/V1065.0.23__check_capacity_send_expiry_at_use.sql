@@ -211,7 +211,8 @@ BEGIN
         SELECT 1 FROM game_session_capacity_evidence_charge c
         WHERE c.admission_id=OLD.transition_id AND c.tenant_id=OLD.tenant_id
           AND c.request_id=OLD.admission_request_id AND c.candidate_digest=OLD.original_new_candidate_digest
-          AND c.account_send_state='MAY_HAVE_SENT' AND c.account_denial_id IS NULL
+          AND (c.account_send_state IS NULL OR c.account_send_state='MAY_HAVE_SENT')
+          AND c.account_denial_id IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM game_session_original_new_capacity_execution e
               WHERE e.admission_attempt_id=c.admission_attempt_id)

@@ -141,6 +141,19 @@ public final class AccountHostingSubscriptionProvisioningService {
   private record DispatchFenceReadback(
       AccountHostingFirstInvoicePayment invoice, Preparation cancellation) {}
 
+  /** Resumes an already reserved cancellation without preparing a create dispatch. */
+  public Result resumeCancellation(UUID creationId) {
+    requireUuid(creationId);
+    requireNoAmbientTransaction();
+    try {
+      var prepared =
+          transaction.execute(status -> repository.resumeProvisioningCancellation(creationId));
+      return prepared == null ? cancellationFenceRejected() : observeCancellation(prepared);
+    } catch (FenceRejectedException refused) {
+      return cancellationFenceRejected();
+    }
+  }
+
   private Result reconcileCancellation(
       ProvisioningClaim claim,
       UUID lifecycleRequestId,

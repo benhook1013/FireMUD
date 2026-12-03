@@ -395,6 +395,36 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         dsl.fetchOne(
             "SELECT * FROM subscription_lifecycle_operations WHERE request_id = ?", requestId);
     if (operation == null) return null;
+    return resumeProvisioningCancellation(claim, operation);
+  }
+
+  /** Recovers pending cancellation from the current owner fence after loss of worker memory. */
+  public Preparation resumeProvisioningCancellation(UUID creationId) {
+    requireTransaction();
+    AccountBillingCustomerRecord.requireUuid(creationId);
+    Record operation =
+        dsl.fetchOne(
+            "SELECT l.* FROM subscription_lifecycle_operations l"
+                + " JOIN subscription s ON s.subscription_id = l.subscription_id"
+                + " AND s.lifecycle_inflight_request_id = l.request_id"
+                + " WHERE l.creation_request_id = ? AND l.state = 'PENDING'"
+                + " AND l.provisioning_attempt_id IS NOT NULL AND s.superseded_at IS NULL",
+            creationId);
+    if (operation == null) return null;
+    var original = intents.findCreation(creationId).orElseThrow();
+    Record attempt =
+        dsl.fetchOne(
+            "SELECT * FROM subscription_provisioning_attempts WHERE attempt_id = ?"
+                + " AND request_id = ? AND subscription_id = ?",
+            operation.get("provisioning_attempt_id", UUID.class),
+            creationId,
+            original.subscriptionId());
+    if (attempt == null)
+      throw new FenceRejectedException("Retained provisioning attempt is absent");
+    return resumeProvisioningCancellation(claim(original, attempt), operation);
+  }
+
+  private Preparation resumeProvisioningCancellation(ProvisioningClaim claim, Record operation) {
     var creation = claim.creation();
     if (!creation.requestId().equals(operation.get("creation_request_id", UUID.class))
         || !creation.subscriptionId().equals(operation.get("subscription_id", UUID.class))
@@ -405,7 +435,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     }
     requireRetainedProvisioningClaim(claim);
     return prepare(
-        requestId,
+        operation.get("request_id", UUID.class),
         creation.requestId(),
         claim.subscriptionRowVersion(),
         operation.get("provider_subscription_id", String.class),

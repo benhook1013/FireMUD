@@ -133,6 +133,16 @@ class StripeFirstInvoiceHttpClientTest {
       assertThat(peerClosed.get(5, TimeUnit.SECONDS))
           .as("the real client closed the peer connection after receiving body bytes")
           .isTrue();
+      server.setSoTimeout(250);
+      assertThatThrownBy(
+              () -> {
+                try (var unexpected = server.accept()) {
+                  throw new AssertionError(
+                      "Unexpected second connection from " + unexpected.getRemoteSocketAddress());
+                }
+              })
+          .as("no second connection reached the server after the first closed")
+          .isInstanceOf(SocketTimeoutException.class);
       verify(observedTransport)
           .sendAsync(
               any(HttpRequest.class),

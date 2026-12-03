@@ -182,14 +182,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             org.mockito.ArgumentMatchers.any(
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
             org.mockito.ArgumentMatchers.same(source));
-    record ReadOutcome(Throwable failure, Deadline latestCutoff) {}
+    record ReadOutcome(Throwable failure, Deadline latestCutoff, Deadline returnedAt) {}
     var read =
         CompletableFuture.supplyAsync(() -> {
           Deadline latestCutoff = Deadline.after(suppliedMillis + 100L, TimeUnit.MILLISECONDS);
           Throwable failure =
               catchThrowable(
                   () -> owner.readInstallationIncarnation(transferOwner, deadline, source));
-          return new ReadOutcome(failure, latestCutoff);
+          return new ReadOutcome(failure, latestCutoff, Deadline.after(0, TimeUnit.NANOSECONDS));
         });
 
     try {
@@ -200,7 +200,11 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(outcome.failure())
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity execution budget is unavailable");
-      assertThat(effectiveCutoff.get()).isNotNull().isLessThanOrEqualTo(outcome.latestCutoff());
+      Deadline cutoff = effectiveCutoff.get();
+      assertThat(cutoff).isNotNull().isLessThanOrEqualTo(outcome.latestCutoff());
+      assertThat(outcome.returnedAt())
+          .as("caller returns by the effective cutoff plus JVM scheduling allowance")
+          .isLessThanOrEqualTo(cutoff.offset(250, TimeUnit.MILLISECONDS));
     } finally {
       blockedSource.release.countDown();
       if (blockedSource.entered.getCount() == 0L) {
@@ -2466,8 +2470,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             .isEqualTo(proof.acknowledgedBridge().executorFence());
         assertThat(proof.takeoverRefused()).isTrue();
         assertThat(proof.refusalMessage())
-            .isEqualTo(
-                "Canonical Game Session region owner requires current exact assignment and lease evidence");
+            .isEqualTo(CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED);
         assertThat(proof.acknowledgementRowPreserved()).isTrue();
         assertThat(proof.inventoryStatePreserved()).isTrue();
         assertThat(proof.physicalBridgeStatePreserved()).isTrue();
@@ -2835,8 +2838,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   void laterPlacementWithoutPrivateGrantRefusesCompatibilityTakeover() {
     assertThatThrownBy(() -> bridgeLaterPlacement(false, true))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessage(
-            "Canonical Game Session region owner requires current exact assignment and lease evidence");
+        .hasMessage(CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED);
   }
 
   @org.junit.jupiter.params.ParameterizedTest

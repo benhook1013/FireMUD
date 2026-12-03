@@ -715,7 +715,11 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   assertThat(values[0]).isEqualTo(originalId);
                   assertThat(sql)
                       .contains(
-                          "clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz");
+                          "clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz",
+                          "ON CONFLICT (request_id) DO NOTHING");
+                  assertThat(values[0]).isEqualTo(originalId);
+                  assertThat(values[1]).isEqualTo(invoice.subscriptionId());
+                  assertThat(values[2]).isEqualTo(authorizationId);
                   Instant validUntil = ((OffsetDateTime) values[5]).toInstant();
                   if (commandClaimed
                       || !databaseClaimTime.plusMillis((Long) values[4]).isBefore(validUntil))

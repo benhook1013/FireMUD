@@ -29,6 +29,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * first-NEW session-binding bridge.
  */
 final class CanonicalGameplayRegionLeaseOwner {
+  static final String TRANSFER_REQUIRED =
+      "Replacing an installed Game Session region owner requires the frozen transfer protocol";
+
   private final CanonicalGameplayBindingInventoryRepository bindingInventory;
   private final CanonicalGameplayRegionRuntimeStatusRepository statusRepository;
   private final CanonicalGameplayRegionLeaseRedisOwner redisOwner;
@@ -491,7 +494,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       } else if (existingRegionInstallation == null) {
         // Compatibility calls may create the first owner or recover its exact retained live grant,
         // but replacing an installed owner requires the explicit frozen transfer protocol.
-        if (transferOwner == null) throw unavailable();
+        if (transferOwner == null) throw new IllegalStateException(TRANSFER_REQUIRED);
         if (transferCandidate == null) {
           transferCandidate =
               readInstallationInventory(

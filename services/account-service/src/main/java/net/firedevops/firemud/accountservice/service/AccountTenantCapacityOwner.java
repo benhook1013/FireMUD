@@ -176,15 +176,11 @@ public final class AccountTenantCapacityOwner {
       var read = withTimeout(retainedAdmissionReadTransaction, remainingMillis(deadline));
       Result result =
           read.execute(status -> {
-            if (caller.isCancelled() || deadline.isExpired()) throw unavailable();
-            dsl.connection(connection -> {
-              if (connection.getAutoCommit() || !connection.isReadOnly() || caller.isCancelled())
-                throw unavailable();
-              setStatementTimeout(connection, remainingMillis(deadline));
-            });
-            if (caller.isCancelled() || deadline.isExpired()) throw unavailable();
+            boundRetainedReservationStatement(caller, deadline);
             Record reservation = capacity.findForReplayReadOnly(request.identity());
             if (reservation == null) throw unavailable();
+            // PostgreSQL applies statement_timeout per statement, including the evaluation lookup.
+            boundRetainedReservationStatement(caller, deadline);
             return capacity.exactReadOnly(request, reservation);
           });
       if (result == null || caller.isCancelled() || deadline.isExpired()) throw unavailable();
@@ -196,6 +192,16 @@ public final class AccountTenantCapacityOwner {
     } catch (IllegalArgumentException invalidEvidence) {
       throw unavailable();
     }
+  }
+
+  private void boundRetainedReservationStatement(Context caller, Deadline deadline) {
+    if (caller.isCancelled() || deadline.isExpired()) throw unavailable();
+    dsl.connection(connection -> {
+      if (connection.getAutoCommit() || !connection.isReadOnly() || caller.isCancelled())
+        throw unavailable();
+      setStatementTimeout(connection, remainingMillis(deadline));
+    });
+    if (caller.isCancelled() || deadline.isExpired()) throw unavailable();
   }
 
   public Result commit(Request request, String authenticatedCaller) {

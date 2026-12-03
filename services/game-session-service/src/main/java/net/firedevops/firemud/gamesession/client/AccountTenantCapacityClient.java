@@ -144,7 +144,7 @@ public final class AccountTenantCapacityClient
                 yield readCommitResult(
                     request, stub.withInterceptors(send).commitTenantCapacityAdmission(wire));
               } finally {
-                // Unexpected setup or RPC failures cannot supply a typed local stop.
+                // A delegated start, send or RPC failure remains ambiguous.
                 send.finish(true);
               }
             }
@@ -184,7 +184,16 @@ public final class AccountTenantCapacityClient
     @Override
     public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
         MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
-      return new SimpleForwardingClientCall<>(next.newCall(method, options)) {
+      ClientCall<ReqT, RespT> call;
+      try {
+        call = next.newCall(method, options);
+      } catch (RuntimeException failure) {
+        // Channel call construction has not received the creating request body and cannot
+        // have entered this call's send delegate.
+        finish(false);
+        throw new SendClaimNotInvoked(request, Status.UNAVAILABLE.withCause(failure));
+      }
+      return new SimpleForwardingClientCall<>(call) {
         @Override
         public void sendMessage(ReqT message) {
           // Call setup can consume the remaining budget. Only this call can hand the creating

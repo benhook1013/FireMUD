@@ -556,28 +556,43 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                 // The peer caller can expire while its physical worker still holds a permit.
               }
             });
-    try {
+    int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+    // Resources close in reverse order, and cleanup failures stay secondary to a test failure.
+    try (AutoCloseable drainPermits =
+            () -> {
+              assertThat(backgroundPermits.tryAcquire(slots, 2, TimeUnit.SECONDS))
+                  .as("both background workers returned their permits")
+                  .isTrue();
+              backgroundPermits.release(slots);
+            };
+        AutoCloseable joinPeer =
+            () -> assertThat(peer.join(Duration.ofSeconds(2))).as("peer caller joined").isTrue();
+        AutoCloseable openWorkerGates =
+            () -> {
+              release.countDown();
+              peerRelease.countDown();
+            }) {
       assertThat(peerEntered.await(2, TimeUnit.SECONDS)).isTrue();
       long requestedMillis = 250L;
-      long startedAt = System.nanoTime();
       long deadline = NOW + requestedMillis;
-      var stopped = new java.util.concurrent.CompletableFuture<Void>();
+      var stopped = new java.util.concurrent.CompletableFuture<Long>();
       Thread.ofVirtual()
           .start(() -> {
+            long startedAt = System.nanoTime();
             try {
-              assertThatThrownBy(() -> fixture.observe(deadline))
-                  .isInstanceOf(
-                      CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
-                          .class);
-              stopped.complete(null);
+              fixture.observe(deadline);
+              stopped.completeExceptionally(
+                  new AssertionError("Stalled observation returned a result"));
+            } catch (
+                CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
+                    expired) {
+              stopped.complete(System.nanoTime() - startedAt);
             } catch (Throwable failure) {
               stopped.completeExceptionally(failure);
             }
           });
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
-      assertThat(stopped).isNotDone();
-      stopped.get(2, TimeUnit.SECONDS);
-      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt))
+      assertThat(TimeUnit.NANOSECONDS.toMillis(stopped.get(2, TimeUnit.SECONDS)))
           .as("caller returns at the explicit deadline, before the operation cap")
           .isBetween(requestedMillis - 50L, requestedMillis + 200L);
       // Both stalled workers still hold their permits; none was released early.
@@ -588,14 +603,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
       assertThat(denied.sourceReads).hasValue(0);
       assertThat(fixture.sourceReads).hasValue(1);
-    } finally {
-      release.countDown();
-      peerRelease.countDown();
     }
-    peer.join(2_000L);
-    int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
-    assertThat(backgroundPermits.tryAcquire(slots, 2, TimeUnit.SECONDS)).isTrue();
-    backgroundPermits.release(slots);
     // Once the stalled worker has exited, it still made exactly one source read.
     assertThat(fixture.sourceReads).hasValue(1);
   }

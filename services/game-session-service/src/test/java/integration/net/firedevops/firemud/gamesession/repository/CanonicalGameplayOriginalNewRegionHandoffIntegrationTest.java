@@ -400,12 +400,15 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             admin.set(leaseKey, replacementToken, io.lettuce.core.SetArgs.Builder.nx().px(30_000)))
         .isEqualTo("OK");
     byte[] liveReplacementGrant = admin.get(leaseKey);
+    long replacementExpiry = admin.pexpiretime(leaseKey);
+    assertThat(replacementExpiry).isPositive();
     assertThat(liveReplacementGrant).containsExactly(replacementToken);
     assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, deadline()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(admin.get(leaseKey))
         .as("refused recovery preserves the exact live replacement grant")
         .containsExactly(liveReplacementGrant);
+    assertThat(admin.pexpiretime(leaseKey)).isEqualTo(replacementExpiry);
     assertThat(sqlImage()).isEqualTo(completedSql);
     assertThatThrownBy(() ->
             restarted.installForTransition(

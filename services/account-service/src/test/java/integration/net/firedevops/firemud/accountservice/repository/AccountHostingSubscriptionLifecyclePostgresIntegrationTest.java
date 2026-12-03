@@ -669,6 +669,66 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
+  void commandClaimUsesDatabaseTimeWhenFrozenApplicationClockStillHasBudget()
+      throws InterruptedException {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner(),
+            custodyRoot);
+    var dispatch =
+        checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    Duration authorizationWindow = Duration.ofSeconds(2);
+    assertThat(Duration.between(f.clock().instant(), dispatch.validUntil()))
+        .as("the frozen application clock has more time than the command budget")
+        .isGreaterThan(authorizationWindow);
+
+    long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    Duration databaseRemaining;
+    do {
+      databaseRemaining =
+          Duration.between(
+              one(c, "SELECT clock_timestamp() AS now")
+                  .get(0, java.time.OffsetDateTime.class)
+                  .toInstant(),
+              dispatch.validUntil());
+      if (databaseRemaining.isNegative() || databaseRemaining.isZero()) {
+        break;
+      }
+      if (databaseRemaining.compareTo(authorizationWindow) <= 0) {
+        break;
+      }
+      if (System.nanoTime() - waitDeadline >= 0) {
+        throw new AssertionError("PostgreSQL clock did not reach the command-budget boundary");
+      }
+      Thread.sleep(Duration.ofMillis(25));
+    } while (true);
+
+    assertThat(databaseRemaining)
+        .as("PostgreSQL reached the insufficient-budget window before expiry")
+        .isGreaterThan(Duration.ZERO)
+        .isLessThanOrEqualTo(authorizationWindow);
+    var refused =
+        c.tx()
+            .execute(ignored ->
+                checkout
+                    .payments()
+                    .claimCommand(
+                        dispatch, dispatch.invoice().ownerAccountId(), authorizationWindow));
+    assertThat(refused).isNull();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+    assertThat(f.clock().instant()).isBefore(dispatch.validUntil());
+  }
+
+  @Test
   void renewalBeforeFinalDispatchAuthorizationKeepsTheOriginalClaimHeld() {
     Context c = context("latest");
     Fixture f = fixture(c);
