@@ -13,11 +13,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
@@ -664,6 +666,69 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     handoff.verify(provider).confirm(eq(dispatch), any(), any());
     handoff.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
     verify(payments, never()).claimCommand(any(), any(), any());
+  }
+
+  @Test
+  void secretHandoffIsWithheldWhenDisclosureTransactionReturnsAtExpiry() throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    Instant validUntil = Instant.parse("2026-11-10T00:00:00Z");
+    var now = new AtomicReference<>(validUntil.minusMillis(1));
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(call -> now.get());
+    var actorCalls = new AtomicLong();
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          Object result = action.apply(actor);
+          if (actorCalls.incrementAndGet() == 3) now.set(validUntil);
+          return result;
+        });
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
+        .thenReturn(proof);
+    var dispatch = mock(ConfirmationDispatch.class);
+    when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
+    when(dispatch.authorizationRequestId()).thenReturn(requestId);
+    when(dispatch.validUntil()).thenReturn(validUntil);
+    when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", proof))
+        .thenReturn(dispatch);
+    when(payments.readDispatch(dispatch, account)).thenReturn(dispatch);
+    var providerHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+    when(providerHandoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
+    when(provider.confirm(eq(dispatch), any(), any())).thenReturn(providerHandoff);
+    doAnswer(
+            call -> {
+              assertThat(now.get()).isBefore(validUntil);
+              return null;
+            })
+        .when(payments)
+        .validateHandoffAuthorization(dispatch, account, proof);
+    var checkout =
+        new AccountHostingFirstInvoicePaymentService(
+            actors,
+            reauthentication,
+            payments,
+            inbox,
+            provider,
+            verifier,
+            lifecycle,
+            new LocalTransactions(),
+            clock);
+
+    assertThatThrownBy(
+            () -> checkout.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+
+    verify(payments).validateHandoffAuthorization(dispatch, account, proof);
+    assertThat(now.get()).isEqualTo(validUntil);
   }
 
   private static ConfirmationDispatch signedCandidate() {

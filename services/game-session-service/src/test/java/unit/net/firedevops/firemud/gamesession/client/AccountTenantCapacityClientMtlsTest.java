@@ -454,6 +454,8 @@ class AccountTenantCapacityClientMtlsTest {
     var server = server("account", calls, false);
     var channelFactory = new CallOptionsCapturingChannelFactory();
     var finishes = new CopyOnWriteArrayList<Boolean>();
+    var bodies = new AtomicInteger();
+    channelFactory.beforeSendMessage = bodies::incrementAndGet;
     try (var client =
             client(
                 server, pki.clientProperties(directory, pki.identity("client")), channelFactory);
@@ -477,6 +479,7 @@ class AccountTenantCapacityClientMtlsTest {
                 assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
               });
       assertThat(channelFactory.callsCreated).hasValue(1);
+      assertThat(bodies).hasValue(0);
       assertThat(finishes).containsExactly(false);
       assertThat(calls).hasValue(0);
     } finally {
@@ -498,6 +501,8 @@ class AccountTenantCapacityClientMtlsTest {
     when(clock.instant()).thenAnswer(ignored -> now.get());
     when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
     Runnable expireEvidence = () -> now.set(request.evidence().expiresAt());
+    var bodies = new AtomicInteger();
+    channelFactory.beforeSendMessage = bodies::incrementAndGet;
     try (var client =
         client(
             server,
@@ -524,6 +529,7 @@ class AccountTenantCapacityClientMtlsTest {
               });
       assertThat(finishes).containsExactly(false);
       assertThat(channelFactory.callsCreated).hasValue(duringCallSetup ? 1 : 0);
+      assertThat(bodies).hasValue(0);
       assertThat(calls).hasValue(0);
     } finally {
       stop(server);

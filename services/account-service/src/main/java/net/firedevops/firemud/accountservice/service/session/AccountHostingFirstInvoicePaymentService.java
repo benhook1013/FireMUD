@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
+import java.time.Clock;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
@@ -28,6 +29,7 @@ public final class AccountHostingFirstInvoicePaymentService {
   private final StripeHostingWebhookVerifier verifier;
   private final AccountHostingSubscriptionLifecycleService lifecycle;
   private final TransactionTemplate transaction;
+  private final Clock clock;
 
   public AccountHostingFirstInvoicePaymentService(
       AccountControlUiActorService actors,
@@ -38,6 +40,28 @@ public final class AccountHostingFirstInvoicePaymentService {
       StripeHostingWebhookVerifier verifier,
       AccountHostingSubscriptionLifecycleService lifecycle,
       PlatformTransactionManager transactions) {
+    this(
+        actors,
+        reauthentication,
+        payments,
+        inbox,
+        provider,
+        verifier,
+        lifecycle,
+        transactions,
+        Clock.systemUTC());
+  }
+
+  AccountHostingFirstInvoicePaymentService(
+      AccountControlUiActorService actors,
+      AccountRecentReauthenticationService reauthentication,
+      AccountHostingFirstInvoicePaymentRepository payments,
+      StripeEventInboxRepository inbox,
+      StripeHostingFirstInvoicePaymentClient provider,
+      StripeHostingWebhookVerifier verifier,
+      AccountHostingSubscriptionLifecycleService lifecycle,
+      PlatformTransactionManager transactions,
+      Clock clock) {
     this.actors = Objects.requireNonNull(actors);
     this.reauthentication = Objects.requireNonNull(reauthentication);
     this.payments = Objects.requireNonNull(payments);
@@ -45,6 +69,7 @@ public final class AccountHostingFirstInvoicePaymentService {
     this.provider = Objects.requireNonNull(provider);
     this.verifier = Objects.requireNonNull(verifier);
     this.lifecycle = Objects.requireNonNull(lifecycle);
+    this.clock = Objects.requireNonNull(clock);
     transaction = new TransactionTemplate(Objects.requireNonNull(transactions));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
   }
@@ -283,6 +308,10 @@ public final class AccountHostingFirstInvoicePaymentService {
               payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
               return null;
             });
+        if (!clock.instant().isBefore(dispatch.validUntil())) {
+          throw new IllegalStateException(
+              "Exact current first-invoice owner/payment evidence refused");
+        }
       }
       return handoff;
     } catch (ExpiredBeforePost observation) {

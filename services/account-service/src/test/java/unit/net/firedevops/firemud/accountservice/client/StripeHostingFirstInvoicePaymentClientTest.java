@@ -991,31 +991,36 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
-  void freshAuthorizationCanRecoverBeforeClaimButCannotResendAnAmbiguousClaim() throws Exception {
+  void freshAuthorizationCannotResendAfterLostConfirmationResponse() throws Exception {
     var transport =
         new Transport(
             invoice("requires_confirmation"),
             intent("requires_confirmation"),
-            intent("requires_action"),
+            "lost-response",
             invoice("requires_confirmation"),
             intent("requires_confirmation"));
+    transport.loseConfirmationResponse = true;
     var provider = client(transport);
     var claimed = new AtomicBoolean();
-    // A new authorization is still the same original invoice and provider idempotency identity.
+    var original = dispatch();
+    var renewed = dispatch();
+    UUID originalRequestId = UUID.randomUUID();
+    when(original.requestId()).thenReturn(originalRequestId);
+    when(original.authorizationRequestId()).thenReturn(originalRequestId);
+    when(renewed.requestId()).thenReturn(originalRequestId);
+    when(renewed.authorizationRequestId()).thenReturn(UUID.randomUUID());
+
+    assertThatThrownBy(() ->
+            provider.confirm(
+                original, () -> claimed.compareAndSet(false, true) ? claim() : null, claim -> {}))
+        .isInstanceOf(com.stripe.exception.ApiConnectionException.class);
+    assertThat(claimed).isTrue();
+    assertThat(renewed.requestId()).isEqualTo(original.requestId());
+    assertThat(renewed.authorizationRequestId()).isNotEqualTo(original.authorizationRequestId());
     assertThat(
             provider
                 .confirm(
-                    dispatch(),
-                    () -> claimed.compareAndSet(false, true) ? claim() : null,
-                    claim -> {})
-                .status())
-        .isEqualTo("requires_action");
-    assertThat(
-            provider
-                .confirm(
-                    dispatch(),
-                    () -> claimed.compareAndSet(false, true) ? claim() : null,
-                    claim -> {})
+                    renewed, () -> claimed.compareAndSet(false, true) ? claim() : null, claim -> {})
                 .status())
         .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(transport.methods.stream().filter(RequestMethod.POST::equals).count()).isOne();

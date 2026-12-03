@@ -168,7 +168,7 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
   /**
    * Revalidates an original NEW binding through this private region owner and a fresh Entity read.
    */
-  CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof
+  CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness
       revalidateOriginalNewFinalBinding(
           CanonicalGameplayRegionLeaseOwner.Installation installation,
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
@@ -177,7 +177,7 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
         installation, finalAdmissionSource, Long.MAX_VALUE, null);
   }
 
-  CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof
+  CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness
       revalidateOriginalNewFinalBinding(
           CanonicalGameplayRegionLeaseOwner.Installation installation,
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
@@ -188,15 +188,17 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
     Objects.requireNonNull(finalAdmissionSource, "finalAdmissionSource");
     CanonicalGameplayRuntimeActorReference before =
         readReference(installation.worldRequest, operationDeadline);
-    CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof proof =
+    var currentness =
         regionLeaseOwner.revalidateOriginalNewFinalBinding(
             installation, finalAdmissionSource, before, deadline, operationDeadline);
     CanonicalGameplayRuntimeActorReference after =
         readReference(installation.worldRequest, operationDeadline);
-    if (!sameReference(before, after) || !proof.matchesCurrentEntityReference(after)) {
+    if (!sameReference(before, after)
+        || !currentness.proof().matchesCurrentEntityReference(after)) {
       throw unavailable();
     }
-    return proof;
+    regionLeaseOwner.requireLiveFinalTransfer(currentness.transferFreshness());
+    return currentness;
   }
 
   private CanonicalGameplayRuntimeActorReference readReference(

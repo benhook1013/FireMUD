@@ -768,6 +768,7 @@ class AccountTenantCapacityGrpcServiceTest {
         assertThat(Long.parseLong(timeout.substring(timeoutPrefix.length()))).isBetween(1L, 5_000L);
       }
       verify(statement, times(expectedConnections)).close();
+      verifyNoMoreInteractions(statement);
     }
     var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
     verify(transactions).getTransaction(definition.capture());

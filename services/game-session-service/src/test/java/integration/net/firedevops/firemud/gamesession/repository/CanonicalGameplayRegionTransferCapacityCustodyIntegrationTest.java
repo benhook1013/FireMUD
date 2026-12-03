@@ -794,10 +794,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               }
               var outcome = completed.get(index);
               var result = (io.lettuce.core.RedisFuture<?>) invokeRedis(actual, method, arguments);
+              boolean committed =
+                  expectedCode
+                      == CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
+                          .CAPACITY_EXECUTION_COMMITTED_OBSERVED;
               result.whenComplete((value, failure) -> {
                 if (failure == null
                     && value instanceof List<?> row
-                    && row.size() == 3
+                    && row.size() == (committed ? 4 : 3)
+                    && (!committed || row.get(3) instanceof byte[] metadata && metadata.length > 0)
                     && Long.valueOf(expectedCode).equals(row.get(0))
                     && row.get(2) instanceof byte[] state
                     && java.util.Arrays.equals(ascii("APPLIED"), state)) {

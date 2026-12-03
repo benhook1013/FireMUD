@@ -686,13 +686,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var dispatch =
         checkout.prepareConfirmationDispatch(
             CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    // Advance only the database clock enough to distinguish the two clocks without
-    // waiting for the full reauthentication window to expire.
     var frozenAppNow = f.clock().instant();
-    one(
-        c,
-        "SELECT pg_sleep(LEAST(3, GREATEST(0, EXTRACT(EPOCH FROM (?::timestamptz - clock_timestamp())))))",
-        frozenAppNow.plusMillis(250).atOffset(ZoneOffset.UTC));
+    var databaseThreshold = frozenAppNow.plusMillis(250);
+    org.awaitility.Awaitility.await()
+        .atMost(Duration.ofSeconds(5))
+        .until(() ->
+            !one(c, "SELECT clock_timestamp()")
+                .get(0, java.time.OffsetDateTime.class)
+                .toInstant()
+                .isBefore(databaseThreshold));
     var databaseNow =
         one(c, "SELECT clock_timestamp() AS now")
             .get(0, java.time.OffsetDateTime.class)

@@ -309,9 +309,32 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
           .isSameAs(stale);
     }
-    assertThat(transactions.commits).isEqualTo(replacementRetained ? 2 : 3);
+    assertThat(transactions.commits).isEqualTo(replacementRetained ? 2 : 4);
     verify(firstInvoices, times(3)).findAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);
+    verify(repository, times(replacementRetained ? 0 : 1))
+        .resumePendingProvisioningCancellation(claim);
+    verifyNoInteractions(provider, firstInvoiceProvider);
+  }
+
+  @Test
+  void refusedDispatchCanRecoverTheSameClaimsLiveCancellation() {
+    when(repository.prepareProviderDispatch(any(), any()))
+        .thenThrow(new FenceRejectedException("dispatch refused"));
+    when(repository.deferUnresolved(claim))
+        .thenThrow(new FenceRejectedException("cancellation won the fence"));
+    UUID exactLifecycleId = UUID.randomUUID();
+    var preparation = mock(Preparation.class);
+    var expected =
+        new TransitionResult(exactLifecycleId, Outcome.RECONCILING, 0, "BACKOFF_OR_INFLIGHT");
+    when(preparation.outcome()).thenReturn(Outcome.RECONCILING);
+    when(preparation.result()).thenReturn(expected);
+    when(repository.resumePendingProvisioningCancellation(claim)).thenReturn(preparation);
+
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.CancellationReconciliation(expected));
+    verify(repository).resumePendingProvisioningCancellation(claim);
     verifyNoInteractions(provider, firstInvoiceProvider);
   }
 
@@ -414,7 +437,11 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             return expectedTransition;
           });
     } else {
-      when(preparation.requestId()).thenReturn(lifecycleId);
+      when(repository.recordUnconfirmedProvisioningCancellation(preparation, fresh))
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            return expectedTransition;
+          });
     }
 
     assertThat(service.provision(claim, UUID.randomUUID(), lifecycleId))
@@ -422,15 +449,17 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             new AccountHostingSubscriptionProvisioningService.CancellationReconciliation(
                 expectedTransition));
     verify(repository, times(stillCanceled ? 1 : 0)).apply(preparation, fresh);
+    verify(repository, times(stillCanceled ? 0 : 1))
+        .recordUnconfirmedProvisioningCancellation(preparation, fresh);
     verify(repository, never()).apply(preparation, first);
     verify(repository, never()).deferUnresolved(any());
     verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
   }
 
   @ParameterizedTest
-  @CsvSource({"true, false", "false, false", "false, true"})
-  void unconfirmedFirstInvoiceDefersOnlyWhenTheSameAttemptHasNoRetainedMapping(
-      boolean retentionWriteSucceeded, boolean mappingAppearedAfterRefusal) throws Exception {
+  @CsvSource({"true, false", "false, false", "false, true", "true, true"})
+  void firstInvoiceNeedsIndependentMatchingReadbackAndDefersOnlyWithNoRetainedMapping(
+      boolean retentionWriteSucceeded, boolean matchingReadback) throws Exception {
     ProviderDispatch dispatch = mock(ProviderDispatch.class);
     when(dispatch.claim()).thenReturn(claim);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
@@ -450,7 +479,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           .thenThrow(
               new FenceRejectedException("Invoice does not match the retained billing policy"));
     }
-    if (mappingAppearedAfterRefusal) {
+    if (matchingReadback) {
       when(mapping.providerSubscriptionId()).thenReturn("sub_exact");
       when(mapping.invoiceId()).thenReturn("in_exact");
       when(mapping.paymentIntentId()).thenReturn("pi_exact");
@@ -460,13 +489,13 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     } else {
       when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null);
     }
-    boolean shouldDefer = !retentionWriteSucceeded && !mappingAppearedAfterRefusal;
+    boolean shouldDefer = !retentionWriteSucceeded && !matchingReadback;
     if (shouldDefer) {
       when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
     }
 
     var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
-    if (mappingAppearedAfterRefusal) {
+    if (matchingReadback) {
       assertThat(result)
           .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(mapping));
     } else {
