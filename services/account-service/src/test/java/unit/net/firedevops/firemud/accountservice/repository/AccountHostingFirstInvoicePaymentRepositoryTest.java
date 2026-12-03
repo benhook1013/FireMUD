@@ -49,6 +49,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 class AccountHostingFirstInvoicePaymentRepositoryTest {
   private static final Duration COMMAND_BUDGET = Duration.ofSeconds(2);
+  private static final Instant TEST_BEARER_EXPIRY = RenewalFixture.NOW.plusSeconds(240);
   private final DSLContext dsl = mock(DSLContext.class);
   private final AccountHostingFirstInvoicePaymentRepository payments =
       new AccountHostingFirstInvoicePaymentRepository(
@@ -184,9 +185,15 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"0, 0, true", "0, 1, false", "19999999999, 0, true", "20000000000, 0, false"})
+  @CsvSource({
+    "0, 0, true, true",
+    "0, 1, true, false",
+    "19999999999, 0, true, true",
+    "20000000000, 0, true, false",
+    "0, 0, false, false"
+  })
   void retainsOnlyFreshFirstInvoiceObservationsWithoutLosingClockPrecision(
-      long readAgeNanos, long observationOffsetNanos, boolean fresh) {
+      long readAgeNanos, long observationOffsetNanos, boolean instrumentCurrent, boolean retains) {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var now = Instant.parse("2026-11-07T00:01:00.123456789Z");
     var storedNow = now.truncatedTo(ChronoUnit.MICROS).atOffset(ZoneOffset.UTC);
@@ -236,6 +243,14 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     when(current.status()).thenReturn("provisioning");
     when(current.rowVersion()).thenReturn(1L);
     when(intents.lockForLifecycle(invoice.creationRequestId(), 1)).thenReturn(current);
+    when(dsl.fetchOne(
+            AccountHostingFirstInvoicePaymentRepository.CURRENT_RESERVED_INSTRUMENT_SQL,
+            invoice.ownerAccountId(),
+            invoice.paymentInstrumentId(),
+            invoice.instrumentVersion(),
+            invoice.providerCustomerId(),
+            invoice.providerPaymentMethodId()))
+        .thenReturn(instrumentCurrent ? mock(Record.class) : null);
     var policyRow =
         row(
             Map.of(
@@ -266,7 +281,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     when(observation.amount()).thenReturn(2400L);
     when(observation.currency()).thenReturn("usd");
 
-    if (fresh) {
+    if (retains) {
       assertThat(repository.retainAwaitingPayment(dispatch, "sub_exact", observation))
           .isSameAs(invoice);
       String quoteDigest = quote.digest();
@@ -351,6 +366,29 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void retainedCheckoutCustodyRemainsReadableAfterWalletVersionStopsPayment() {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
+    var claim = mock(ProvisioningClaim.class);
+    var repository = spy(payments);
+    doReturn(invoice).when(repository).findAwaitingPayment(claim);
+    when(dsl.fetchOne(
+            AccountHostingFirstInvoicePaymentRepository.CURRENT_RESERVED_INSTRUMENT_SQL,
+            invoice.ownerAccountId(),
+            invoice.paymentInstrumentId(),
+            invoice.instrumentVersion(),
+            invoice.providerCustomerId(),
+            invoice.providerPaymentMethodId()))
+        .thenReturn(mock(Record.class), (Record) null);
+
+    assertThat(repository.findPayableAwaitingPayment(claim)).isSameAs(invoice);
+    assertThatThrownBy(() -> repository.findPayableAwaitingPayment(claim))
+        .isInstanceOf(FenceRejectedException.class);
+    assertThat(repository.findAwaitingPayment(claim)).isSameAs(invoice);
+    verify(dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
   void onlyExactCurrentAwaitingPaymentSourcePermitsCommandPreparationOrSecretReadback() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
@@ -405,12 +443,16 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(prepared.authorizationVersion()).isEqualTo(2);
     var dispatch = f.repository.readDispatch(prepared, f.invoice.ownerAccountId());
     assertThat(dispatch.takeInitialCommandPermission()).isTrue();
-    var claim = f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET);
+    var claim =
+        f.repository.claimCommand(
+            dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY);
     assertThat(claim).isNotNull();
     assertThat(claim.takePermission(prepared)).isFalse();
     assertThat(claim.takePermission(dispatch)).isTrue();
     assertThat(claim.takePermission(dispatch)).isFalse();
-    assertThat(f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET))
+    assertThat(
+            f.repository.claimCommand(
+                dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
         .isNull();
   }
 
@@ -421,8 +463,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var dispatch = f.repository.readDispatch(prepared, f.invoice.ownerAccountId());
     f.reservedInstrumentCurrent = false;
 
-    assertThatThrownBy(
-            () -> f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET))
+    assertThatThrownBy(() ->
+            f.repository.claimCommand(
+                dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
     assertThat(f.commandClaimed).isFalse();
@@ -433,7 +476,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   void claimedDispatchRequiresCurrentReservedInstrument(boolean instrumentCurrent) {
     var f = new RenewalFixture();
     var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
-    var claim = f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET);
+    var claim =
+        f.repository.claimCommand(
+            dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY);
     Instant bearerExpiresAt = RenewalFixture.NOW.plusSeconds(30);
     f.bearerExpiresAtExpected = bearerExpiresAt;
     assertThat(claim.takePermission(dispatch)).isTrue();
@@ -476,12 +521,56 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     Instant threshold = dispatch.validUntil().minus(COMMAND_BUDGET);
 
     f.databaseClaimTime = threshold.plusMillis(1);
-    assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET)).isNull();
+    assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+        .isNull();
     f.databaseClaimTime = threshold;
-    assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET)).isNull();
+    assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+        .isNull();
     assertThat(f.commandClaimed).isFalse();
     f.databaseClaimTime = threshold.minusMillis(1);
-    assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET)).isNotNull();
+    assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+        .isNotNull();
+  }
+
+  @Test
+  void commandClaimAtBearerHeadroomBoundaryLeavesOriginalCommandUnclaimed() {
+    var f = new RenewalFixture();
+    var actor = f.invoice.ownerAccountId();
+    var dispatch = f.repository.readDispatch(f.renew(), actor);
+    Instant bearerExpiry = RenewalFixture.NOW.plusSeconds(10);
+    f.databaseClaimTime = bearerExpiry.minus(COMMAND_BUDGET);
+
+    assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, bearerExpiry)).isNull();
+    assertThat(f.commandClaimed).isFalse();
+    assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+        .isNotNull();
+  }
+
+  @Test
+  void ownerCancellationReadRequiresTheExactFailedOperationAndCurrentReceipt() {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
+    UUID failedRequestId = UUID.randomUUID();
+    when(dsl.fetchOne(
+            startsWith("SELECT 1 FROM subscription_lifecycle_terminal_resolutions"),
+            eq(failedRequestId),
+            eq(invoice.subscriptionId()),
+            eq(invoice.creationRequestId()),
+            eq(invoice.tenantId()),
+            eq(invoice.ownerAccountId())))
+        .thenAnswer(call -> {
+          assertThat(call.<String>getArgument(0))
+              .contains(
+                  "s.current_receipt_request_id = resolution.resolution_request_id",
+                  "receipt.receipt_digest = resolution.receipt_digest",
+                  "resolution.state = 'COMMITTED'",
+                  "receipt.status = 'canceled'");
+          return mock(Record.class);
+        });
+
+    assertThat(payments.hasCommittedCancellationForPaidFailure(invoice, failedRequestId)).isTrue();
+    assertThat(payments.hasCommittedCancellationForPaidFailure(invoice, UUID.randomUUID()))
+        .isFalse();
   }
 
   @Test
@@ -569,13 +658,16 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var f = new RenewalFixture();
     f.commandClaimed = true;
     var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
-    assertThat(f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET))
+    assertThat(
+            f.repository.claimCommand(
+                dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
         .isNull();
     f.latestVersion = 3;
     assertThatThrownBy(() -> f.repository.readDispatch(dispatch, f.invoice.ownerAccountId()))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () -> f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET))
+    assertThatThrownBy(() ->
+            f.repository.claimCommand(
+                dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
         .isInstanceOf(IllegalStateException.class);
   }
 
@@ -601,7 +693,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(renewed.providerIdempotencyId()).isEqualTo(f.providerId);
     assertThat(renewed.lifecycleRequestId()).isEqualTo(f.lifecycleId);
     assertThat(renewed.authorizationRequestId()).isEqualTo(f.authorizationId);
-    assertThat(f.repository.claimCommand(renewed, f.invoice.ownerAccountId(), COMMAND_BUDGET))
+    assertThat(
+            f.repository.claimCommand(
+                renewed, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
         .isNull();
     assertThat(f.authorizations).hasSize(2);
   }
@@ -807,14 +901,17 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 if (sql.contains("INSERT INTO subscription_first_invoice_command_claims")) {
                   assertThat(sql)
                       .contains(
-                          "clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz",
+                          "clock_timestamp() + (?::bigint * interval '1 millisecond')",
+                          "< LEAST(?::timestamptz, ?::timestamptz)",
                           "ON CONFLICT (request_id) DO NOTHING");
                   assertThat(values[0]).isEqualTo(originalId);
                   assertThat(values[1]).isEqualTo(invoice.subscriptionId());
                   assertThat(values[2]).isEqualTo(authorizationId);
                   Instant validUntil = ((OffsetDateTime) values[5]).toInstant();
+                  Instant bearerExpiry = ((OffsetDateTime) values[6]).toInstant();
+                  Instant earliest = validUntil.isBefore(bearerExpiry) ? validUntil : bearerExpiry;
                   if (commandClaimed
-                      || !databaseClaimTime.plusMillis((Long) values[4]).isBefore(validUntil))
+                      || !databaseClaimTime.plusMillis((Long) values[4]).isBefore(earliest))
                     return 0;
                   commandClaimed = true;
                   return 1;

@@ -634,7 +634,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
                                     payments.claimCommand(
                                         dispatch,
                                         invoice.ownerAccountId(),
-                                        provider.confirmationTransportBudget())),
+                                        provider.confirmationTransportBudget(),
+                                        dispatch.validUntil().plusSeconds(60))),
                         claim -> authorizeProviderDispatch(dispatch, claim))
                     .status())
             .isEqualTo("succeeded");

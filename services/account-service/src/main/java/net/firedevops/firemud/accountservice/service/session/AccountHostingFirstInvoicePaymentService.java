@@ -99,19 +99,27 @@ public final class AccountHostingFirstInvoicePaymentService {
               invoice.currency(),
               invoice.digest(),
               payments.ownerRowVersion(subscriptionId, actor.accountId()),
-              ownerState(subscriptionId),
+              ownerState(invoice),
               invoice.expiresAt(),
               payments.confirmationRequestId(subscriptionId),
               payments.authorizationVersion(subscriptionId));
         });
   }
 
-  private String ownerState(UUID subscriptionId) {
+  private String ownerState(AccountHostingFirstInvoicePayment invoice) {
+    UUID subscriptionId = invoice.subscriptionId();
     if (payments.hasCompleted(subscriptionId)) return "COMMITTED";
     return payments
         .retainedSuccess(subscriptionId)
-        .map(success ->
-            success.terminalFailure() ? terminalState(success.failureReason()) : "RECONCILING")
+        .map(success -> {
+          if (!success.terminalFailure()) return "RECONCILING";
+          if (PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(success.failureReason())
+              && payments.hasCommittedCancellationForPaidFailure(
+                  invoice, success.lifecycleRequestId())) {
+            return "CANCELED";
+          }
+          return terminalState(success.failureReason());
+        })
         .orElse("AWAITING_PAYMENT");
   }
 
@@ -246,7 +254,10 @@ public final class AccountHostingFirstInvoicePaymentService {
                           actor.accountId(),
                           dispatch.authorizationRequestId());
                       return payments.claimCommand(
-                          dispatch, actor.accountId(), provider.confirmationTransportBudget());
+                          dispatch,
+                          actor.accountId(),
+                          provider.confirmationTransportBudget(),
+                          actor.expiresAt());
                     }),
             claim ->
                 actors.withCurrentAccount(

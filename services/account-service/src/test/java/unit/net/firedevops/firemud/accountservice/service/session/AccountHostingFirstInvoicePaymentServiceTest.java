@@ -208,7 +208,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
-  void ownerReadsPaidCancellationAsOperatorReconciliationWithoutProviderWork() {
+  void ownerReadsPaidCancellationAndItsCommittedResolutionWithoutProviderWork() {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     UUID subscriptionId = invoice.subscriptionId();
@@ -235,6 +235,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                     lifecycleRequestId,
                     true,
                     PAID_FIRST_INVOICE_PROVIDER_CANCELED)));
+    when(payments.hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId))
+        .thenReturn(false, true);
 
     assertThat(service.describeOwner("bearer", subscriptionId).state())
         .isEqualTo("AWAITING_PAYMENT");
@@ -242,6 +244,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var held = service.describeOwner("bearer", subscriptionId);
     assertThat(held.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(held.confirmationRequestId()).isEqualTo(confirmationId);
+    var canceled = service.describeOwner("bearer", subscriptionId);
+    assertThat(canceled.state()).isEqualTo("CANCELED");
+    assertThat(canceled.confirmationRequestId()).isEqualTo(confirmationId);
+    verify(payments, times(2)).hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId);
     verifyNoInteractions(reauthentication, provider, lifecycle);
   }
 
@@ -393,6 +399,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         evidenceId = UUID.randomUUID();
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account);
+    var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
+    when(actor.expiresAt()).thenReturn(bearerExpiry);
     when(actors.withCurrentAccount(eq("bearer"), any()))
         .thenAnswer(call -> {
           java.util.function.Function<
@@ -416,7 +424,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.readDispatch(prepared, account)).thenReturn(dispatch);
     var transportBudget = Duration.ofSeconds(2);
     when(provider.confirmationTransportBudget()).thenReturn(transportBudget);
-    when(payments.claimCommand(dispatch, account, transportBudget)).thenReturn(null);
+    when(payments.claimCommand(dispatch, account, transportBudget, bearerExpiry)).thenReturn(null);
     var noHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(noHandoff.status()).thenReturn("AUTHORIZED_NOT_CONFIRMED");
     when(noHandoff.clientSecret()).thenReturn(null);
@@ -438,7 +446,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             proof, account, AccountRecentReauthenticationPolicy.BILLING_PURPOSE, authorization);
     verify(reauthentication, times(3))
         .requireCurrentBillingEvidenceLocked(evidenceId, account, authorization);
-    verify(payments).claimCommand(dispatch, account, transportBudget);
+    verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
@@ -483,7 +491,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         mock(
             net.firedevops.firemud.accountservice.repository
                 .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
-    when(payments.claimCommand(dispatch, account, transportBudget)).thenReturn(claim);
+    when(payments.claimCommand(dispatch, account, transportBudget, bearerExpiry)).thenReturn(claim);
     org.mockito.Mockito.doThrow(new IllegalStateException("final authorization refused"))
         .when(payments)
         .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
@@ -517,7 +525,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(payments)
         .prepareConfirmation(
             account, requestId, subscription, expectedRowVersion, acceptedTupleDigest, proof);
-    verify(payments).claimCommand(dispatch, account, transportBudget);
+    verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
     verify(payments)
         .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
@@ -578,7 +586,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     handoff.verify(payments).readDispatch(dispatch, account);
     handoff.verify(provider).confirm(eq(dispatch), any(), any());
     handoff.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
-    verify(payments, never()).claimCommand(any(), any(), any());
+    verify(payments, never()).claimCommand(any(), any(), any(), any());
   }
 
   @ParameterizedTest

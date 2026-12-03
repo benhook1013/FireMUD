@@ -250,8 +250,9 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
         .isEqualTo(deferred ? "RECONCILING" : "CLAIMED");
   }
 
-  @Test
-  void providerHistoryTriggerRejectsHistoryWithoutSubscriptionLink() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void providerHistoryRequiresDispatchAndSubscriptionLink(boolean dispatchRetained) {
     var fixture = fixture();
     var creation = fixture.creation();
     var attemptId = UUID.randomUUID();
@@ -261,20 +262,26 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             .execute(
                 status -> fixture.lifecycleRepository().claim(creation.requestId(), 1, attemptId));
     assertThat(claim).isNotNull();
-    fixture
-        .transaction()
-        .execute(status ->
-            fixture
-                .lifecycleRepository()
-                .prepareProviderDispatch(claim.claim(), UUID.randomUUID()));
+    assertThat(claim.disposition()).isEqualTo(Disposition.CLAIMED);
+    if (dispatchRetained) {
+      fixture
+          .transaction()
+          .execute(status ->
+              fixture
+                  .lifecycleRepository()
+                  .prepareProviderDispatch(claim.claim(), UUID.randomUUID()));
+    }
 
     assertThatThrownBy(() ->
             fixture
                 .transaction()
                 .executeWithoutResult(status -> {
-                  fixture
-                      .jdbc()
-                      .execute("SET CONSTRAINTS first_invoice_provider_history_custody IMMEDIATE");
+                  if (dispatchRetained) {
+                    fixture
+                        .jdbc()
+                        .execute(
+                            "SET CONSTRAINTS first_invoice_provider_history_custody IMMEDIATE");
+                  }
                   fixture
                       .jdbc()
                       .update(
@@ -298,7 +305,13 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
               assertThat(failure.getSQLState()).isEqualTo("23514");
               assertThat(failure.getServerErrorMessage().getConstraint())
                   .isEqualTo("first_invoice_provider_link_custody");
+              assertThat(failure.getServerErrorMessage().getMessage())
+                  .isEqualTo(
+                      dispatchRetained
+                          ? "Canonical provisioning provider linkage must commit with exact first-invoice checkout"
+                          : "Canonical provisioning provider mapping requires the exact live dispatch claim");
             });
+    assertClaimedWithoutInvoice(fixture);
     assertThat(
             fixture
                 .jdbc()
