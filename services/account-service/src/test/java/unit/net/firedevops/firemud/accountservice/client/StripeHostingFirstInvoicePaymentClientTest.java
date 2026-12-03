@@ -192,30 +192,19 @@ class StripeHostingFirstInvoicePaymentClientTest {
 
   @Test
   void checkoutCaptureQualifiesUnassignedIntentAndRefusesMissingStatus() throws Exception {
-    var dispatch = mock(ProviderDispatch.class);
-    when(dispatch.readyForProviderIo()).thenReturn(true);
-    when(dispatch.expectedBinding("sub_exact"))
-        .thenReturn(
-            new StripeHostingSubscriptionObserver.ExpectedBinding(
-                "sub_exact",
-                INVOICE.subscriptionId(),
-                "cus_exact",
-                "pm_exact",
-                "price_exact",
-                1,
-                StripeHostingSubscriptionObserver.OperationType.SUBSCRIPTION_PROVISIONING,
-                INVOICE.creationRequestId(),
-                false));
-    String subscription =
-        """
-        {"object":"subscription","id":"sub_exact","customer":"cus_exact",
-         "default_payment_method":"pm_exact","livemode":false,"status":"incomplete",
-         "latest_invoice":"in_exact","created":CREATED_EPOCH,"metadata":{"firemud_operation_id":"CREATION_REQUEST",
-         "firemud_subscription_id":"SUBSCRIPTION_ID"}}
-        """
-            .replace("CREATED_EPOCH", Long.toString(NOW.getEpochSecond()))
-            .replace("CREATION_REQUEST", INVOICE.creationRequestId().toString())
-            .replace("SUBSCRIPTION_ID", INVOICE.subscriptionId().toString());
+    var binding =
+        new ExpectedBinding(
+            "sub_exact",
+            INVOICE.subscriptionId(),
+            "cus_exact",
+            "pm_exact",
+            "price_exact",
+            1,
+            OperationType.SUBSCRIPTION_PROVISIONING,
+            INVOICE.creationRequestId(),
+            false);
+    var dispatch = provisioningDispatch(binding);
+    String subscription = subscription(binding, NOW.getEpochSecond());
     var transport = new Transport(subscription, unassigned(invoice("requires_payment_method")));
     var observation = client(transport).capture(dispatch, "sub_exact");
     assertThat(observation.paymentIntentId()).isEqualTo("pi_exact");

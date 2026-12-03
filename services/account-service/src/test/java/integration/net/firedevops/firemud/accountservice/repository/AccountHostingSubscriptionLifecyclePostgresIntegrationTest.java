@@ -670,10 +670,11 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
 
   @Test
   void commandClaimUsesDatabaseTimeWhenFrozenApplicationClockStillHasBudget() {
-    Context c = context("1041");
+    Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
         CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
             c.source(),
             c.dsl(),
             c.tx(),
@@ -681,10 +682,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.instrument(),
             f.providerId(),
             f.clock(),
-            f.owner(),
-            custodyRoot);
+            f.owner());
     var dispatch =
-        checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+        checkout.prepareConfirmationDispatch(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     // Advance only the database clock enough to distinguish the two clocks without
     // waiting for the full reauthentication window to expire.
     one(c, "SELECT pg_sleep(0.25)");

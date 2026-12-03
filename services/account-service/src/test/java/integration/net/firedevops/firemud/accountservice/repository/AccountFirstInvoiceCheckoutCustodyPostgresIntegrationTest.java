@@ -144,7 +144,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   private static CanonicalHostingSubscriptionTestFixture.Fixture fixture(Path custodyRoot) {
-    return CanonicalHostingSubscriptionTestFixture.create(newSchema(), custodyRoot);
+    return CanonicalHostingSubscriptionTestFixture.create(newSchema()).withCheckoutDirectory(custodyRoot);
   }
 
   private static DataSource newSchema() {
