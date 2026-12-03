@@ -738,15 +738,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         current.leaseTokenCorrelation().equals(grant.tokenCorrelation())
             && current.ownerService().equals(grant.ownerService())
             && current.ownerInstanceId().equals(grant.ownerInstanceId());
-    var observed =
-        readInstallationInventory(
-            bindingInventory,
-            transferOwner,
-            deadline,
-            worldDeadline,
-            inventory ->
-                inventory.readRegionTransferOriginal(
-                    pending.transitionId(), pending.transferCandidate()));
+    var observed = readPendingTransferOriginal(pending, deadline, worldDeadline);
     var transferSource = observed.committedSource();
     requireSameSource(
         pending.source(),
@@ -762,7 +754,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     handoffRedisOwner.requireCurrent(grant);
     var continuation = pending;
     if (pending.advance() instanceof UnqualifiedAdvance advance) {
-      if (installedForGrant || !pending.prior().equals(current)) throw unavailable();
+      if (installedForGrant || !matchesPendingPredecessor(pending, current)) throw unavailable();
       if (transferSource != null && advance.original() == null) {
         transferOwner.requireRetainedCommittedOriginal(
             transferSource, current, deadline, worldDeadline);
@@ -775,6 +767,10 @@ final class CanonicalGameplayRegionLeaseOwner {
       }
     }
     try {
+      if (continuation != pending) {
+        // Qualification may have observed a terminal lifecycle under the same original identity.
+        observed = readPendingTransferOriginal(continuation, deadline, worldDeadline);
+      }
       return finishResumedTransfer(
           continuation,
           current,
@@ -788,6 +784,26 @@ final class CanonicalGameplayRegionLeaseOwner {
       // A later failure must retain the successful advance, including an exact empty result.
       throw new TransferCompletionUnconfirmed(continuation, failure);
     }
+  }
+
+  private CanonicalGameplayBindingInventoryRepository.RegionTransferOriginalObservation
+      readPendingTransferOriginal(PendingTransfer pending, long deadline, Deadline worldDeadline) {
+    return readInstallationInventory(
+        bindingInventory,
+        pending.transferOwner(),
+        deadline,
+        worldDeadline,
+        inventory ->
+            inventory.readRegionTransferOriginal(
+                pending.transitionId(), pending.transferCandidate()));
+  }
+
+  private static boolean matchesPendingPredecessor(
+      PendingTransfer pending, CanonicalGameplayRegionRuntimeStatus current) {
+    return CanonicalGameplayRegionOwnerTransferRepository.sourceDigest(
+            pending.source(), pending.prior())
+        .equals(
+            CanonicalGameplayRegionOwnerTransferRepository.sourceDigest(pending.source(), current));
   }
 
   private Installation finishResumedTransfer(
@@ -821,11 +837,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         transferFreshness = recovered.freshness();
       }
     } else {
-      if (!CanonicalGameplayRegionOwnerTransferRepository.sourceDigest(
-              pending.source(), pending.prior())
-          .equals(
-              CanonicalGameplayRegionOwnerTransferRepository.sourceDigest(
-                  pending.source(), current))) throw unavailable();
+      if (!matchesPendingPredecessor(pending, current)) throw unavailable();
       // Install rechecks the qualified transfer ID, phase and complete inventory before replacing
       // the predecessor. A qualified empty advance follows the ordinary guarded install.
       var installDeadline = renewedInstallationDeadline(deadline, worldDeadline);
@@ -897,15 +909,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     if (clock.millis() >= deadline) throw unavailable();
     if (transferSource == null && transferTopologyCandidate == null) {
       // A terminal Account outcome may have arrived before independent verification.
-      var terminal =
-          readInstallationInventory(
-              bindingInventory,
-              pending.transferOwner(),
-              deadline,
-              worldDeadline,
-              inventory ->
-                  inventory.readRegionTransferOriginal(
-                      pending.transitionId(), pending.transferCandidate()));
+      var terminal = readPendingTransferOriginal(pending, deadline, worldDeadline);
       transferTopologyCandidate = terminal.abortedCandidate();
       transferSource = terminal.committedSource();
     }
@@ -1094,25 +1098,6 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRegionRuntimeStatusRepository.Source candidateSource,
       CanonicalGameplayRegionIncarnationSource.StableEvidence currentIncarnation,
       CanonicalGameplayRegionRuntimeStatus currentStatus,
-      long expectedRegionEpoch) {
-    requireReusableRegionGrant(
-        existing,
-        candidateSource,
-        currentIncarnation,
-        currentStatus,
-        expectedRegionEpoch,
-        statusRepository,
-        null,
-        Long.MAX_VALUE,
-        null,
-        redisOwner);
-  }
-
-  private void requireReusableRegionGrant(
-      Installation existing,
-      CanonicalGameplayRegionRuntimeStatusRepository.Source candidateSource,
-      CanonicalGameplayRegionIncarnationSource.StableEvidence currentIncarnation,
-      CanonicalGameplayRegionRuntimeStatus currentStatus,
       long expectedRegionEpoch,
       CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
       CanonicalGameplayRegionOwnerTransferCoordinator transferOwner,
@@ -1200,6 +1185,37 @@ final class CanonicalGameplayRegionLeaseOwner {
     Objects.requireNonNull(reference, "runtimeReference");
     if (!installation.owner.equals(this) || installation.evidence == null) throw unavailable();
 
+    Deadline proofDeadline = operationDeadline;
+    if (proofDeadline == null && deadline != Long.MAX_VALUE) {
+      Deadline enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+      proofDeadline = worldDeadline(enteredAt, clock.millis(), deadline);
+    }
+    OriginalNewFinalBindingCurrentProof proof =
+        proofDeadline == null
+            ? readOriginalNewFinalBindingProof(installation, finalAdmissionSource, reference, null)
+            : CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+                clock,
+                deadline,
+                proofDeadline,
+                budget ->
+                    readOriginalNewFinalBindingProof(
+                        installation, finalAdmissionSource, reference, budget),
+                null);
+    // Completed-transfer verification has its own admitted read. Release the first scope before
+    // entering it, and keep the original operation cutoff for both scopes.
+    requireCurrentCompletedTransfer(installation, deadline, proofDeadline);
+    return proof;
+  }
+
+  private OriginalNewFinalBindingCurrentProof readOriginalNewFinalBindingProof(
+      Installation installation,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
+          finalAdmissionSource,
+      CanonicalGameplayRuntimeActorReference reference,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    var scopedStatusRepository =
+        budget == null ? statusRepository : statusRepository.forBudget(budget);
+    var scopedRedisOwner = budget == null ? redisOwner : redisOwner.forInstallation(clock, budget);
     CanonicalGameplayOriginalNewCandidate candidate = finalAdmissionSource.candidate();
     CanonicalGameplayBindingRegionBridgeObligation acknowledgement =
         finalAdmissionSource.regionAcknowledgement();
@@ -1207,21 +1223,33 @@ final class CanonicalGameplayRegionLeaseOwner {
         installation, finalAdmissionSource, candidate, acknowledgement);
 
     ResolvedBridgeSource resolved =
-        resolveExactBridgeSource(installation.worldRequest, installation.evidence);
+        resolveExactBridgeSource(
+            installation.worldRequest,
+            installation.evidence.candidate().identity(),
+            budget == null ? null : budget.operationDeadline());
     CanonicalGameplayRegionRuntimeStatusRepository.Source currentSource = resolved.source;
     requireSameSource(installation.source, currentSource);
     CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation =
-        readCurrentIncarnation(currentSource);
+        readInstallationIncarnation(budget, currentSource);
     requireSameIncarnation(installation.incarnation, incarnation);
     CanonicalGameplayRegionRuntimeStatus currentStatus =
-        statusRepository
+        scopedStatusRepository
             .find(currentSource)
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
     long expectedRegionEpoch = exactExpectedRegionEpoch(candidate.bindingIdentity().regionEpoch());
     requireReusableRegionGrant(
-        installation, currentSource, incarnation, currentStatus, expectedRegionEpoch);
-    redisOwner.renew(installation.grant, leaseTtl);
-    redisOwner.requireCurrent(installation.grant);
+        installation,
+        currentSource,
+        incarnation,
+        currentStatus,
+        expectedRegionEpoch,
+        scopedStatusRepository,
+        null,
+        Long.MAX_VALUE,
+        null,
+        scopedRedisOwner);
+    scopedRedisOwner.renew(installation.grant, leaseTtl);
+    scopedRedisOwner.requireCurrent(installation.grant);
 
     String worldSourceDigest =
         CanonicalGameplayRegionBindingBridgeProofs.worldSourceDigest(
@@ -1233,18 +1261,18 @@ final class CanonicalGameplayRegionLeaseOwner {
             installation, candidate, acknowledgement, reference);
 
     CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation currentPreparation =
-        statusRepository
+        scopedStatusRepository
             .findTimelinePreparation(installation.preparation.source())
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
-    if (!statusRepository.matchesCurrentInstalledTimelineInitialization(
+    if (!scopedStatusRepository.matchesCurrentInstalledTimelineInitialization(
         installation.preparation, currentPreparation, currentSource, incarnation, currentStatus)) {
       throw unavailable();
     }
-    redisOwner.requireCurrent(installation.grant);
-    redisOwner.verifyInitializedTimeline(installation.grant, currentPreparation);
+    scopedRedisOwner.requireCurrent(installation.grant);
+    scopedRedisOwner.verifyInitializedTimeline(installation.grant, currentPreparation);
 
     CanonicalGameplayRegionLeaseRedisOwner.BindingReadback readback =
-        redisOwner.readBackSessionBinding(
+        scopedRedisOwner.readBackSessionBinding(
             installation.grant,
             currentStatus,
             reference.runtimeEntityId(),
@@ -1254,26 +1282,28 @@ final class CanonicalGameplayRegionLeaseOwner {
         acknowledgement, reference, candidate, currentStatus, readback);
 
     ResolvedBridgeSource afterReadback =
-        resolveExactBridgeSource(installation.worldRequest, installation.evidence);
+        resolveExactBridgeSource(
+            installation.worldRequest,
+            installation.evidence.candidate().identity(),
+            budget == null ? null : budget.operationDeadline());
     requireSameSource(currentSource, afterReadback.source);
     String afterReadbackWorldDigest =
         CanonicalGameplayRegionBindingBridgeProofs.worldSourceDigest(
             installation.worldRequest, afterReadback.resolvedRegion);
     if (!worldSourceDigest.equals(afterReadbackWorldDigest)) throw unavailable();
     CanonicalGameplayRegionIncarnationSource.StableEvidence afterReadbackIncarnation =
-        readCurrentIncarnation(currentSource);
+        readInstallationIncarnation(budget, currentSource);
     requireSameIncarnation(incarnation, afterReadbackIncarnation);
     CanonicalGameplayRegionRuntimeStatus afterReadbackStatus =
-        statusRepository
+        scopedStatusRepository
             .find(currentSource)
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
     if (!currentStatus.equals(afterReadbackStatus) || afterReadbackStatus.paused()) {
       throw unavailable();
     }
-    redisOwner.requireCurrent(installation.grant);
-    redisOwner.verifyInitializedTimeline(installation.grant, currentPreparation);
+    scopedRedisOwner.requireCurrent(installation.grant);
+    scopedRedisOwner.verifyInitializedTimeline(installation.grant, currentPreparation);
 
-    requireCurrentCompletedTransfer(installation, deadline, operationDeadline);
     return new OriginalNewFinalBindingCurrentProof(
         candidate,
         finalAdmissionSource.candidateDigest(),

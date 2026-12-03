@@ -1499,12 +1499,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     CountDownLatch executing = new CountDownLatch(1), finishExecution = new CountDownLatch(1);
     CountDownLatch cancelling = new CountDownLatch(1), finishCancellation = new CountDownLatch(1);
     CountDownLatch cancelled = new CountDownLatch(1), released = new CountDownLatch(1);
+    var scopedReleaseEntered = new CountDownLatch(1);
     AtomicBoolean returned = new AtomicBoolean();
     AtomicBoolean orderingViolation = new AtomicBoolean();
-    AtomicReference<Thread> executionThread = new AtomicReference<>();
     when(statement.execute())
         .thenAnswer(invocation -> {
-          executionThread.set(Thread.currentThread());
           executing.countDown();
           awaitUninterruptibly(finishExecution);
           return true;
@@ -1538,7 +1537,27 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             CompletableFuture.runAsync(() ->
                 assertThatThrownBy(() ->
                         CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                            CLOCK, CLOCK.millis() + 2000, budget -> execute(budget.sql(dsl))))
+                            CLOCK,
+                            CLOCK.millis() + 2000,
+                            budget -> {
+                              DSLContext scopedSql = budget.sql(dsl);
+                              ConnectionProvider scoped =
+                                  scopedSql.configuration().connectionProvider();
+                              var observed =
+                                  new ConnectionProvider() {
+                                    @Override
+                                    public Connection acquire() {
+                                      return scoped.acquire();
+                                    }
+
+                                    @Override
+                                    public void release(Connection owned) {
+                                      scopedReleaseEntered.countDown();
+                                      scoped.release(owned);
+                                    }
+                                  };
+                              return execute(DSL.using(scopedSql.configuration().derive(observed)));
+                            }))
                     .isInstanceOf(IllegalStateException.class)),
             () -> {
               finishExecution.countDown();
@@ -1551,19 +1570,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertThat(provider.retirementAttempted.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(provider.retired(connection)).isTrue();
       finishExecution.countDown();
-      org.awaitility.Awaitility.await()
-          .atMost(2, TimeUnit.SECONDS)
-          .untilAsserted(() -> {
-            Thread worker = executionThread.get();
-            assertThat(worker).isNotNull();
-            assertThat(worker.getState()).isEqualTo(Thread.State.WAITING);
-            assertThat(
-                    java.util.Arrays.stream(worker.getStackTrace())
-                        .anyMatch(frame ->
-                            frame.getClassName().contains("$OwnedConnection")
-                                && frame.getMethodName().equals("release")))
-                .isTrue();
-          });
+      assertThat(scopedReleaseEntered.await(2, TimeUnit.SECONDS))
+          .as("the resource worker reached the scoped provider release")
+          .isTrue();
+      assertThat(released.await(100, TimeUnit.MILLISECONDS))
+          .as("the underlying provider cannot return the loan while cancellation owns it")
+          .isFalse();
       verify(delegate, never()).release(connection);
       assertThat(operationPermits().availablePermits()).isEqualTo(availableBefore - 1);
       finishCancellation.countDown();
