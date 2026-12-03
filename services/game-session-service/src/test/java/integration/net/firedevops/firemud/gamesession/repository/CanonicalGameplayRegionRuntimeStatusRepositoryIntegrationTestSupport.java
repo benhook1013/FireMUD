@@ -609,14 +609,14 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
             useTypedCapacityLease
                 ? fixture.originalPreparedDecisionWithControlledCapacityLease()
                 : fixture.originalPreparedDecisionWithControlledAccountLease();
-        upstream =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources(
-                sql, decision, directory);
-        acquiredUpstream = upstream;
         var inventory = new CanonicalGameplayBindingInventoryRepository(sql);
         CanonicalGameplayOriginalNewCandidateRedisOwnerFactory.create(
                 redis, scripts, inventory, tags)
             .installOnce(decision);
+        upstream =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources(
+                sql, decision, directory);
+        acquiredUpstream = upstream;
         fixture.acknowledgeOriginalIssuer();
         new CanonicalGameplayAccountMemberRepairOwner(sql, redis, scripts)
             .repair(fixture.transitionId());
@@ -712,6 +712,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       var candidate = request.candidate();
       var generation = operation.preparedTransition().bindingGeneration();
       var target = admission.candidate().targetEvidence();
+      fixture.projectOtherControllerNew(seed);
       var lease =
           CanonicalGameplayAdmissionAbortCompositionFixture.controlledLeaseEvidence(
               candidate, generation, target, request.requestId());
@@ -719,7 +720,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           new CanonicalGameplayAdmissionDecision(
               request.transitionId(), lease, candidate, generation, null, target);
       var inventory = new CanonicalGameplayBindingInventoryRepository(sql);
-      fixture.projectOtherControllerNew(seed);
       CanonicalGameplayOriginalNewCandidateRedisOwnerFactory.create(redis, scripts, inventory, tags)
           .installOnce(decision);
       new CanonicalGameplayAccountMemberRepairOwner(sql, redis, scripts)
