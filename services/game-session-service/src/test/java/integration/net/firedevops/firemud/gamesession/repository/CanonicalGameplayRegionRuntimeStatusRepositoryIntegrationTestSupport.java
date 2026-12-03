@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.grpc.Deadline;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
@@ -679,8 +680,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       return newControlledExecution(null);
     }
 
-    private OriginalNewCapacityExecution newControlledExecution(
-        Duration accountEvidenceRemainingWindow) {
+    OriginalNewCapacityExecution newControlledExecution(Duration accountEvidenceRemainingWindow) {
       Clock evidenceClock = clock;
       if (accountEvidenceRemainingWindow != null) {
         if (accountEvidenceRemainingWindow.isZero()
@@ -1132,6 +1132,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
               deadline,
               null,
               preparation,
+              null,
               budget -> budget::check,
               CanonicalGameplayOriginalNewCapacityExecutionBudget::check)
           .status();
@@ -1199,6 +1200,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           incarnation,
           now,
           now + 60_000L,
+          Deadline.after(60, TimeUnit.SECONDS),
           fields);
     }
 

@@ -1556,6 +1556,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             transferClock.millis() + 5000L,
             null,
             preparation,
+            null,
             budget -> () -> {},
             budget -> leases.forInstallation(transferClock, budget).requireCurrent(grant));
     leases.requireCurrent(grant);

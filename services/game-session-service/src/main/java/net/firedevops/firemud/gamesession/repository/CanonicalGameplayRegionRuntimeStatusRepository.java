@@ -853,9 +853,36 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       Instant now,
       CanonicalGameplayRegionOwnerTransferRepository.Completion transferProof,
       TimelinePreparation handoffPreparation) {
+    return installOwner(
+        source,
+        expectedRegionEpoch,
+        prior,
+        leaseTokenCorrelation,
+        ownerService,
+        ownerInstanceId,
+        now,
+        transferProof,
+        handoffPreparation,
+        null);
+  }
+
+  record ProvisionalInstallationSource(
+      CanonicalGameplayBindingInventoryRepository inventory,
+      CanonicalGameplayBindingProvisionalCasEvidence evidence) {}
+
+  CanonicalGameplayRegionRuntimeStatus installOwner(
+      Source source,
+      long expectedRegionEpoch,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      String leaseTokenCorrelation,
+      String ownerService,
+      String ownerInstanceId,
+      Instant now,
+      CanonicalGameplayRegionOwnerTransferRepository.Completion transferProof,
+      TimelinePreparation handoffPreparation,
+      ProvisionalInstallationSource provisionalSource) {
     requireNoAmbientTransaction();
-    if (handoffPreparation != null
-        && (prior == null || !sameRegionSource(source, handoffPreparation.source))) {
+    if (handoffPreparation != null && !sameRegionSource(source, handoffPreparation.source)) {
       throw unavailable();
     }
     Objects.requireNonNull(source, "source");
@@ -878,6 +905,11 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       return dsl.transactionResult(configuration -> {
         DSLContext transaction = DSL.using(configuration);
         transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        if (provisionalSource != null) {
+          provisionalSource
+              .inventory()
+              .lockInitialTimelineBindingScope(transaction, provisionalSource.evidence());
+        }
         lockRegionScope(transaction, expectedTag);
         Record currentRow =
             transaction.fetchOne(
@@ -887,6 +919,11 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
                 source.tenantId(),
                 source.gameInstanceId(),
                 source.regionId());
+        if (provisionalSource != null) {
+          provisionalSource
+              .inventory()
+              .requireCurrentInitialTimelineBinding(transaction, provisionalSource.evidence());
+        }
         CanonicalGameplayRegionRuntimeStatus current =
             currentRow == null ? null : toStatus(currentRow);
         if (current != null) {

@@ -451,6 +451,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         snapshot.beforeIncarnationDigest(),
         currentObservation.issuedAtEpochMillis(),
         currentObservation.expiresAtEpochMillis(),
+        currentObservation.observationDeadline(),
         fields);
   }
 

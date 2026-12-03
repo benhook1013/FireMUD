@@ -303,6 +303,8 @@ class AccountTenantCapacityGrpcServiceTest {
     };
     DSLContext dsl = mock();
     Connection connection = mock();
+    Statement statement = mock();
+    when(connection.createStatement()).thenReturn(statement);
     when(connection.isReadOnly()).thenReturn(evidence != RetainedEvidence.WRITABLE_CONNECTION);
     when(connection.getAutoCommit()).thenReturn(evidence == RetainedEvidence.AUTOCOMMIT_CONNECTION);
     doAnswer(
@@ -489,16 +491,25 @@ class AccountTenantCapacityGrpcServiceTest {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
     verifyNoMoreInteractions(observer);
-    verify(dsl).connection(any(ConnectionRunnable.class));
+    boolean readsReservation =
+        accepted
+            || evidence == RetainedEvidence.EXACT_QUOTA_DENIAL
+            || evidence == RetainedEvidence.EXACT_EXPIRY_DENIAL
+            || evidence == RetainedEvidence.GENERIC_NO_ACCEPT;
+    int statementBudgets =
+        evidence == RetainedEvidence.MATCHING_RESERVATION ? 3 : readsReservation ? 2 : 1;
+    verify(dsl, org.mockito.Mockito.times(statementBudgets))
+        .connection(any(ConnectionRunnable.class));
     if (evidence == RetainedEvidence.WRITABLE_CONNECTION
         || evidence == RetainedEvidence.AUTOCOMMIT_CONNECTION) {
       verify(dsl, never()).fetchOne(sql, key);
+      verifyNoInteractions(statement);
     } else {
+      verify(statement, org.mockito.Mockito.times(statementBudgets))
+          .execute(
+              org.mockito.ArgumentMatchers.matches("SET LOCAL statement_timeout = [1-9][0-9]*"));
       verify(dsl).fetchOne(sql, key);
-      if (evidence == RetainedEvidence.EXACT_QUOTA_DENIAL
-          || evidence == RetainedEvidence.EXACT_EXPIRY_DENIAL
-          || evidence == RetainedEvidence.GENERIC_NO_ACCEPT
-          || accepted) {
+      if (readsReservation) {
         verify(dsl)
             .fetchOne(
                 "SELECT * FROM account_tenant_capacity_reservations WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",

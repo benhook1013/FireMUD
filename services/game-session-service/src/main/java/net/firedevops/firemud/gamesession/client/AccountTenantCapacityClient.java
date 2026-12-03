@@ -361,7 +361,11 @@ public final class AccountTenantCapacityClient
             request,
             absoluteDeadlineMillis,
             Objects.requireNonNull(admissionDeadline),
-            AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome));
+            (stub, wire) -> {
+              requireRetainedReadOpen(
+                  stub.getCallOptions().getDeadline(), Context.current(), absoluteDeadlineMillis);
+              return stub.readTenantCapacityAdmissionOutcome(wire);
+            }));
   }
 
   private static Result readRetainedOutcome(
