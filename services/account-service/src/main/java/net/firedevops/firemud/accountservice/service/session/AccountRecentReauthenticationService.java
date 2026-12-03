@@ -83,6 +83,7 @@ public final class AccountRecentReauthenticationService {
     return reauthenticate(
         request,
         action -> transaction.execute(ignored -> action.get()),
+        policy -> {},
         account ->
             primaryAuthentication.authenticateControlUiPrimaryIdentity(
                 EmailCanonicalization.normalize(request.email), request.secret));
@@ -92,6 +93,7 @@ public final class AccountRecentReauthenticationService {
       Request request,
       AccountControlUiActorService actors,
       String bearer,
+      Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy,
       Consumer<AccountRecentReauthenticationEvidence> bind) {
     requireRequest(request);
     if (!AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(request.purpose)
@@ -127,6 +129,7 @@ public final class AccountRecentReauthenticationService {
                   }
                   return attempt;
                 }),
+        validatePolicy,
         account -> primaryAuthentication.applyBillingPrimaryVerification(account, verification));
   }
 
@@ -155,6 +158,7 @@ public final class AccountRecentReauthenticationService {
   private AccountRecentReauthenticationEvidence reauthenticate(
       Request request,
       Function<Supplier<Attempt>, Attempt> retainInOwnerTransaction,
+      Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy,
       Function<Account, ControlUiPrimaryIdentity> authenticate) {
     byte[] credentialRequest = credentialRequest(request);
     Attempt attempt;
@@ -192,6 +196,7 @@ public final class AccountRecentReauthenticationService {
             // therefore cannot consume an OTP or commit a new authentication grant.
             AccountRecentReauthenticationPolicy.Effective policy =
                 policyRepository.resolveCurrentForPurpose(request.purpose);
+            validatePolicy.accept(policy);
             Account account = requireCurrentAccount(request.accountId, lockedAccount);
             String email = EmailCanonicalization.normalize(request.email);
             if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {

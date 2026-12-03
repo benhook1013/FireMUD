@@ -841,6 +841,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         }
       }
       inventoryLock.rollback();
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT account_send_evidence_expires_at > clock_timestamp()"
+                          + " FROM game_session_capacity_evidence_charge"
+                          + " WHERE admission_attempt_id=?",
+                      request.admissionAttemptId())
+                  .get(0, Boolean.class))
+          .as("PostgreSQL send window remains live before retry")
+          .isTrue();
       long evidenceCutoff = request.evidence().expiresAt().toEpochMilli();
       assertThat(CLOCK.millis())
           .as("the original capacity evidence is still live before the retry")
@@ -856,6 +865,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThat(CLOCK.millis())
           .as("the retry remained inside the original capacity evidence window")
           .isLessThan(evidenceCutoff);
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT account_send_evidence_expires_at > clock_timestamp()"
+                          + " FROM game_session_capacity_evidence_charge"
+                          + " WHERE admission_attempt_id=?",
+                      request.admissionAttemptId())
+                  .get(0, Boolean.class))
+          .as("PostgreSQL send window remains live after retry")
+          .isTrue();
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,

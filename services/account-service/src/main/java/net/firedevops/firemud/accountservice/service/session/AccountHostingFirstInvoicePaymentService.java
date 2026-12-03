@@ -195,6 +195,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                 secret),
             actors,
             bearer,
+            policy -> requireCompatibleBillingWindow(policy.recentAgeSeconds(), policy.maxClockSkewSeconds()),
             current ->
                 payments.bindReauthenticationContext(
                     snapshot.accountId(), subscriptionId, context, current));
@@ -277,8 +278,11 @@ public final class AccountHostingFirstInvoicePaymentService {
 
   private void requireCompatibleBillingWindow(AccountRecentReauthenticationEvidence evidence) {
     // The evidence values have already been checked against the locked effective billing policy.
-    Duration billingWindow =
-        Duration.ofSeconds(evidence.recentAgeSeconds() - evidence.maxClockSkewSeconds());
+    requireCompatibleBillingWindow(evidence.recentAgeSeconds(), evidence.maxClockSkewSeconds());
+  }
+
+  private void requireCompatibleBillingWindow(long recentAgeSeconds, long maxClockSkewSeconds) {
+    Duration billingWindow = Duration.ofSeconds(recentAgeSeconds - maxClockSkewSeconds);
     if (billingWindow.compareTo(provider.confirmationTransportBudget()) <= 0) {
       throw new IllegalStateException(
           "Effective billing reauthentication window must exceed the confirmation transport budget");
@@ -446,7 +450,10 @@ public final class AccountHostingFirstInvoicePaymentService {
     return false;
   }
 
-  /** Immutable intake commits separately. A failed fulfillment resumes this exact completion. */
+  /**
+   * Immutable intake commits separately. A receiver must retain retry responsibility for
+   * RECONCILING and resume this exact completion after lifecycle backoff.
+   */
   public Completion completeSigned(String payload, String signature)
       throws SignatureVerificationException, StripeException {
     outsideSql();

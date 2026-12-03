@@ -1134,9 +1134,11 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   void expiredAccountAbortReleasesOnlyProvenUnsentCapacity(boolean accountSendWasAuthorized)
       throws Exception {
-    try (var proof = new TransferSqlProof(Duration.ofSeconds(5))) {
+    try (var proof = new TransferSqlProof(Duration.ofSeconds(10))) {
       var original = proof.execution;
-      if (accountSendWasAuthorized) proof.authorizeAccountSend(original);
+      if (accountSendWasAuthorized) {
+        assertThat(proof.authorizeAccountSend(original)).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+      }
       var ownerBeforeAbort = proof.currentOwner();
       String retainedChargeIdentity =
           proof
@@ -1245,7 +1247,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       org.mockito.Mockito.when(account.abort(credential, leaseBytes, transitionId))
           .thenReturn(accountResult);
       var owner = new CanonicalGameplayAdmissionAbortOwner(repository, account);
-      var charge = proof.newControlledExecution(Duration.ofSeconds(5));
+      var charge = proof.newControlledExecution(Duration.ofSeconds(10));
       proof.precharge(charge);
       UUID attemptId = charge.request().admissionAttemptId();
       String chargeStateQuery =
@@ -1279,6 +1281,177 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .containsEntry("account_send_state", "RELEASED_UNSENT")
           .containsEntry("account_denial_id", null)
           .satisfies(row -> assertThat(row.get("account_unsent_released_at")).isNotNull());
+    }
+  }
+
+  @Test
+  void authorizationThatCrossesExpiryRetainsTerminatedUnclaimedCharge() throws Exception {
+    try (var proof =
+            new TransferSqlProof(
+                TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+                TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+                TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+                TransferSqlProof.InitialCharge.DEFERRED);
+        var lock =
+            java.sql.DriverManager.getConnection(
+                postgresContainer().getJdbcUrl(),
+                postgresContainer().getUsername(),
+                postgresContainer().getPassword());
+        var worker = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+      lock.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
+      lock.setAutoCommit(false);
+      var lockSql = DSL.using(lock, proof.sql.dialect());
+      var original = proof.newControlledExecution(Duration.ofSeconds(10));
+      UUID attemptId = original.request().admissionAttemptId();
+      proof.precharge(original);
+      var expiry =
+          proof
+              .sql
+              .fetchSingle(
+                  "SELECT account_send_evidence_expires_at FROM game_session_capacity_evidence_charge"
+                      + " WHERE admission_attempt_id=?",
+                  attemptId)
+              .get(0, java.time.OffsetDateTime.class);
+      var scope = proof.scope;
+      lockSql.fetchSingle(
+          "SELECT 1 FROM game_session_region_runtime_status"
+              + " WHERE tenant_id=? AND game_instance_id=? AND region_id=? FOR UPDATE",
+          scope.tenantId(),
+          scope.gameInstanceId(),
+          scope.regionId());
+      int blocker = lockSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      Future<String> claim;
+      try {
+        claim =
+            worker.submit(() ->
+                proof
+                    .sql
+                    .fetchSingle(
+                        "UPDATE game_session_capacity_evidence_charge SET account_send_state='MAY_HAVE_SENT'"
+                            + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'"
+                            + " RETURNING account_send_state",
+                        attemptId)
+                    .get(0, String.class));
+        org.awaitility.Awaitility.await()
+            .atMost(Duration.ofSeconds(3))
+            .until(() ->
+                lockSql
+                    .fetchSingle(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted"
+                            + " AND waitstart < ?::timestamptz"
+                            + " AND ? = ANY(pg_blocking_pids(pid)))",
+                        expiry,
+                        blocker)
+                    .get(0, Boolean.class));
+        lockSql.fetchSingle(
+            "SELECT pg_sleep(greatest(0,extract(epoch FROM (?::timestamptz - clock_timestamp()))))",
+            expiry);
+      } finally {
+        lock.rollback();
+      }
+      assertThat(claim.get(3, TimeUnit.SECONDS)).isEqualTo("RELEASED_UNSENT");
+      var retained =
+          proof.sql.fetchSingle(
+              "SELECT account_send_state,account_unsent_released_at,account_denial_id"
+                  + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+              attemptId);
+      assertThat(retained.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
+      assertThat(retained.get("account_unsent_released_at", java.time.OffsetDateTime.class))
+          .isAfterOrEqualTo(expiry);
+      assertThat(retained.get("account_denial_id")).isNull();
+      assertThat(proof.physicalExecutionExists(original)).isFalse();
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest(name = "previously released: {0}")
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void freezeRetainsExactUnsentExpiryEvidenceBeforeCompletion(boolean previouslyReleased)
+      throws Exception {
+    try (var proof =
+        new TransferSqlProof(
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TransferSqlProof.InitialCharge.DEFERRED)) {
+      var pending = proof.newIndependentControlledOriginExecution();
+      proof.seedUndeliveredDispatch(pending);
+      var original = proof.newControlledExecution(Duration.ofSeconds(5));
+      UUID attemptId = original.request().admissionAttemptId();
+      proof.precharge(original);
+      if (previouslyReleased) {
+        assertThat(
+                proof.sql.execute(
+                    "UPDATE game_session_capacity_evidence_charge"
+                        + " SET account_send_state='RELEASED_UNSENT'"
+                        + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'",
+                    attemptId))
+            .isEqualTo(1);
+      }
+      String chargeQuery =
+          "SELECT account_send_state,account_unsent_released_at,account_send_expiry_confirmed_at,"
+              + " account_send_evidence_expires_at,account_denial_id,account_send_skipped_at"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      var before = proof.sql.fetchSingle(chargeQuery, attemptId);
+      var expiry = before.get("account_send_evidence_expires_at", java.time.OffsetDateTime.class);
+      var earlyRelease = before.get("account_unsent_released_at", java.time.OffsetDateTime.class);
+      assertThat(before.get("account_send_state", String.class))
+          .isEqualTo(previouslyReleased ? "RELEASED_UNSENT" : "UNCLAIMED");
+      assertThat(before.get("account_send_expiry_confirmed_at")).isNull();
+      if (previouslyReleased) {
+        assertThat(earlyRelease).isBefore(expiry);
+      } else {
+        assertThat(earlyRelease).isNull();
+      }
+
+      proof.sql.fetchSingle(
+          "SELECT pg_sleep(greatest(0,extract(epoch FROM account_send_evidence_expires_at"
+              + " - clock_timestamp()))) FROM game_session_capacity_evidence_charge"
+              + " WHERE admission_attempt_id=?",
+          attemptId);
+      String unsettled = "SELECT gs_region_has_unsettled_capacity_charge(?, ?, ?)";
+      var scope = proof.scope;
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      unsettled, scope.tenantId(), scope.gameInstanceId(), scope.regionId())
+                  .get(0, Boolean.class))
+          .as("elapsed wall time alone does not qualify completion")
+          .isTrue();
+
+      UUID transferId = proof.begin();
+      var after = proof.sql.fetchSingle(chargeQuery, attemptId);
+      var released = after.get("account_unsent_released_at", java.time.OffsetDateTime.class);
+      var confirmed = after.get("account_send_expiry_confirmed_at", java.time.OffsetDateTime.class);
+      assertThat(after.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
+      assertThat(after.get("account_denial_id")).isNull();
+      assertThat(after.get("account_send_skipped_at")).isNull();
+      if (previouslyReleased) {
+        assertThat(released).isEqualTo(earlyRelease);
+        assertThat(confirmed).isAfterOrEqualTo(expiry);
+      } else {
+        assertThat(released).isAfterOrEqualTo(expiry);
+      }
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      unsettled, scope.tenantId(), scope.gameInstanceId(), scope.regionId())
+                  .get(0, Boolean.class))
+          .isFalse();
+      assertThat(proof.captureAndFence(transferId)).hasSize(1);
+      assertThat(proof.physicalExecutionExists(original)).isFalse();
+      proof.verifyPage(transferId);
+      boolean verificationComplete =
+          proof.transfers.within(
+              transferDeadline(), ignored -> proof.transfers.finishVerification(transferId));
+      assertThat(verificationComplete).isTrue();
+
+      var installed = proof.rawCompleteAndInstall(transferId, "expiry-successor", "e".repeat(64));
+      assertThat(installed.ownerInstanceId()).isEqualTo("expiry-successor");
+      assertThat(proof.currentOwner()).isEqualTo(installed);
+      assertThat(proof.sql.fetchSingle(chargeQuery, attemptId).intoMap())
+          .isEqualTo(after.intoMap());
     }
   }
 
@@ -2509,6 +2682,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         new CanonicalGameplayBindingInventoryRepository(proof.sql)
             .commitOriginalNewFinalAdmission(readback);
         assertThat(proof.executionState(proof.execution)).isEqualTo("COMMITTED");
+        var frozenOriginal =
+            proof.transfers.within(
+                transferDeadline(),
+                ignored -> proof.transfers.frozenOriginal(proof.execution.transitionId()));
+        assertThat(frozenOriginal.transferId()).isEqualTo(id);
+        assertThat(frozenOriginal.executionDigest()).isEqualTo(proof.execution.digest());
         String frozen = proof.transferImage(id);
         String inventory = proof.itemImage(id);
         assertThatThrownBy(

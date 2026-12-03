@@ -558,6 +558,14 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return provider;
     }
 
+    StripeHostingFirstInvoicePaymentClient providerForReadback(Clock observationClock) {
+      return new StripeHostingFirstInvoicePaymentClient(
+          new com.stripe.StripeClient(transport),
+          observationClock,
+          Duration.ofMillis(250),
+          Duration.ofSeconds(1));
+    }
+
     public StripeHostingWebhookVerifier verifier() {
       return verifier;
     }

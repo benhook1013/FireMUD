@@ -1,5 +1,6 @@
 ALTER TABLE game_session_capacity_evidence_charge
-    ADD COLUMN account_send_skipped_at TIMESTAMP WITH TIME ZONE;
+    ADD COLUMN account_send_skipped_at TIMESTAMP WITH TIME ZONE,
+    ADD COLUMN account_send_expiry_confirmed_at TIMESTAMP WITH TIME ZONE;
 
 -- [jooq ignore start]
 ALTER TABLE game_session_region_owner_transfer_item
@@ -57,6 +58,7 @@ BEGIN
         OR NEW.reserved_binding_bytes IS DISTINCT FROM 1048576
         OR NEW.account_send_state IS DISTINCT FROM 'UNCLAIMED'
         OR NEW.account_unsent_released_at IS NOT NULL OR NEW.account_send_skipped_at IS NOT NULL
+        OR NEW.account_send_expiry_confirmed_at IS NOT NULL
         OR NEW.account_denial_id IS NOT NULL THEN
         RAISE EXCEPTION 'Capacity evidence requires a fresh unclaimed charge and READ COMMITTED' USING ERRCODE='23514';
     END IF;
@@ -96,7 +98,7 @@ END;
 $$;
 
 CREATE OR REPLACE FUNCTION settle_gs_capacity_evidence_charge() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-DECLARE limits game_session_capacity_evidence_budget%ROWTYPE; skipped_send BOOLEAN; claiming_send BOOLEAN;
+DECLARE limits game_session_capacity_evidence_budget%ROWTYPE; skipped_send BOOLEAN; claiming_send BOOLEAN; checked_at TIMESTAMPTZ;
 BEGIN
     IF TG_OP <> 'UPDATE' OR current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'Capacity evidence charge history is retained' USING ERRCODE='23514';
@@ -107,6 +109,7 @@ BEGIN
         AND OLD.account_send_skipped_at IS NULL AND NEW.account_send_skipped_at IS NOT NULL
         AND NEW.account_denial_id IS NULL AND NEW.account_denial_kind IS NULL;
     IF OLD.account_denial_id IS NOT NULL OR OLD.account_send_skipped_at IS NOT NULL
+        OR OLD.account_send_expiry_confirmed_at IS NOT NULL
         OR (NEW.account_send_skipped_at IS DISTINCT FROM OLD.account_send_skipped_at AND NOT skipped_send)
         OR NEW.account_unsent_released_at IS DISTINCT FROM OLD.account_unsent_released_at
         OR (to_jsonb(NEW) - 'account_send_state' - 'account_denial_id' - 'account_denial_kind' - 'account_send_skipped_at')
@@ -116,7 +119,10 @@ BEGIN
     -- Once the original send window expires, the Game Session tenant budget can return a
     -- still-unclaimed slot even after its original region owner moved. No Account decision
     -- is inferred. The terminal expiry and exact SQL state exclude a first or concurrent send.
-    IF OLD.account_send_state='UNCLAIMED' AND NEW.account_send_state='RELEASED_UNSENT'
+    IF OLD.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
+        AND NEW.account_send_state='RELEASED_UNSENT'
+        AND (OLD.account_unsent_released_at IS NULL
+            OR OLD.account_unsent_released_at < OLD.account_send_evidence_expires_at)
         AND NEW.account_denial_id IS NULL AND NEW.account_denial_kind IS NULL
         AND OLD.account_send_evidence_expires_at <= statement_timestamp() THEN
         PERFORM 1 FROM game_session_capacity_evidence_budget WHERE tenant_id=OLD.tenant_id FOR UPDATE;
@@ -128,8 +134,14 @@ BEGIN
         END IF;
         -- Expiry established this release, so record it no earlier than that expiry even if the
         -- clock moved back during the budget wait; the release then stays terminal.
-        NEW.account_unsent_released_at :=
-            greatest(clock_timestamp(), OLD.account_send_evidence_expires_at);
+        IF OLD.account_send_state='UNCLAIMED' THEN
+            NEW.account_unsent_released_at :=
+                greatest(clock_timestamp(), OLD.account_send_evidence_expires_at);
+        ELSE
+            -- Keep the original early release receipt and record terminal expiry separately.
+            NEW.account_send_expiry_confirmed_at :=
+                greatest(clock_timestamp(), OLD.account_send_evidence_expires_at);
+        END IF;
         RETURN NEW;
     END IF;
     PERFORM require_gs_capacity_send_owner(OLD.tenant_id,OLD.admission_id,OLD.selected_owner_id,OLD.selected_owner_fence);
@@ -191,7 +203,15 @@ BEGIN
                 OLD.tenant_id,limits.maximum_records,limits.maximum_binding_bytes,OLD.reserved_binding_bytes);
         END IF;
         -- The transition lock and active-budget check may outlast the original send window.
-        IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN
+        checked_at := clock_timestamp();
+        IF OLD.account_send_evidence_expires_at <= checked_at THEN
+            IF OLD.account_send_state='UNCLAIMED' THEN
+                -- The send window closed while authorization held the row. Persist its
+                -- terminal release in the same statement so the owner cannot return a claim.
+                NEW.account_send_state := 'RELEASED_UNSENT';
+                NEW.account_unsent_released_at := checked_at;
+                RETURN NEW;
+            END IF;
             RAISE EXCEPTION 'Capacity send requires still-current original evidence' USING ERRCODE='23514';
         END IF;
         RETURN NEW;
@@ -229,7 +249,8 @@ CREATE TRIGGER gs_original_capacity_abort_guard
     )
     EXECUTE FUNCTION guard_gs_original_capacity_abort();
 
--- A proven local skipped send is terminal even while the original send window remains open.
+-- Transfer completion consumes durable terminal evidence, even if its clock differs
+-- from the clock at the earlier freeze. A local skipped send is terminal immediately.
 CREATE OR REPLACE FUNCTION gs_region_has_unsettled_capacity_charge(
     p_tenant UUID, p_game UUID, p_region UUID)
 RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$
@@ -238,13 +259,63 @@ RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$
         JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
         WHERE b.tenant_id=p_tenant AND b.game_instance_id=p_game AND b.region_id=p_region
           AND c.account_denial_id IS NULL
-          AND NOT COALESCE(c.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
-              AND (c.account_send_evidence_expires_at <= clock_timestamp()
-                  OR c.account_unsent_released_at >= c.account_send_evidence_expires_at
-                  OR (c.account_send_state='RELEASED_UNSENT' AND c.account_send_skipped_at IS NOT NULL)), false)
+          AND NOT COALESCE(c.account_send_state='RELEASED_UNSENT'
+              AND (c.account_unsent_released_at >= c.account_send_evidence_expires_at
+                  OR c.account_send_skipped_at IS NOT NULL
+                  OR c.account_send_expiry_confirmed_at IS NOT NULL), false)
           AND NOT EXISTS (
             SELECT 1 FROM game_session_original_new_capacity_execution e
             WHERE e.admission_attempt_id=c.admission_attempt_id));
+$$;
+
+CREATE OR REPLACE FUNCTION require_gs_frozen_region_owner_transfer_insert()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE current_owner RECORD;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Region transfer freeze requires READ COMMITTED owner fencing' USING ERRCODE='23514';
+    END IF;
+    IF NEW.state IS DISTINCT FROM 'FROZEN'
+        OR NEW.incarnation_digest IS NOT NULL OR NEW.verification_round IS NOT NULL
+        OR NEW.verification_cursor IS DISTINCT FROM -1
+        OR NEW.verification_complete IS DISTINCT FROM false
+        OR NEW.new_owner_id IS NOT NULL OR NEW.new_owner_fence IS NOT NULL
+        OR NEW.new_lease_correlation IS NOT NULL THEN
+        RAISE EXCEPTION 'Region transfer must start as a clean frozen intent' USING ERRCODE='23514';
+    END IF;
+    SELECT r.region_epoch,r.owner_instance_id,r.executor_fence,r.lease_token_correlation,r.owner_service,r.paused
+      INTO current_owner
+      FROM game_session_region_runtime_status r
+     WHERE r.tenant_id=NEW.tenant_id AND r.game_instance_id=NEW.game_instance_id AND r.region_id=NEW.region_id
+       FOR UPDATE;
+    IF NOT FOUND OR current_owner.region_epoch IS DISTINCT FROM NEW.region_epoch
+        OR current_owner.owner_instance_id IS DISTINCT FROM NEW.old_owner_id
+        OR current_owner.executor_fence IS DISTINCT FROM NEW.old_owner_fence
+        OR current_owner.lease_token_correlation IS DISTINCT FROM NEW.old_lease_correlation
+        OR current_owner.owner_service IS DISTINCT FROM 'game-session-service'
+        OR current_owner.paused IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'Region transfer freeze requires the exact current owner' USING ERRCODE='23514';
+    END IF;
+    -- Use the same region -> tenant budget -> charge order as initial send authorization.
+    -- The CAS trigger verifies the same statement's expiry and records terminal release.
+    PERFORM 1 FROM game_session_capacity_evidence_budget WHERE tenant_id=NEW.tenant_id FOR UPDATE;
+    UPDATE game_session_capacity_evidence_charge c SET account_send_state='RELEASED_UNSENT'
+     FROM game_session_canonical_binding_region_bridge_obligation b
+     WHERE b.transition_id=c.admission_id AND b.tenant_id=NEW.tenant_id
+       AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
+       AND c.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
+       AND c.account_denial_id IS NULL AND c.account_send_skipped_at IS NULL
+       AND c.account_send_expiry_confirmed_at IS NULL
+       AND c.account_send_evidence_expires_at <= statement_timestamp()
+       AND (c.account_unsent_released_at IS NULL
+           OR c.account_unsent_released_at < c.account_send_evidence_expires_at)
+       AND NOT EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
+                      WHERE e.admission_attempt_id=c.admission_attempt_id);
+    IF gs_region_has_unsettled_capacity_charge(NEW.tenant_id,NEW.game_instance_id,NEW.region_id) THEN
+        RAISE EXCEPTION 'Undispatched capacity charge blocks region transfer freeze' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
 $$;
 
 -- Runtime-family catalog registration

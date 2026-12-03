@@ -128,6 +128,72 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   @Test
+  void checkoutRefusesWalletRefreshInSameTransaction(@TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE FUNCTION refresh_wallet_with_first_invoice() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE payment_instrument
+                 SET row_version = row_version + 1, change_request_id = gen_random_uuid(),
+                     display_last_four = '4444'
+                 WHERE instrument_uuid = NEW.payment_instrument_id;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER refresh_wallet_with_first_invoice AFTER INSERT ON subscription_first_invoices
+                FOR EACH ROW EXECUTE FUNCTION refresh_wallet_with_first_invoice();
+            """);
+
+    assertThatThrownBy(fixture::awaitFirstInvoice)
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_current_wallet_version");
+            });
+    assertClaimedWithoutInvoice(fixture);
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT row_version FROM payment_instrument WHERE instrument_uuid = ?",
+                    Long.class,
+                    fixture.instrument().instrumentUuid()))
+        .isEqualTo(fixture.instrument().rowVersion());
+  }
+
+  @Test
+  void committedCheckoutAllowsLaterWalletRefresh(@TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    var invoice = fixture.awaitFirstInvoice().invoice();
+    assertThat(
+            fixture
+                .jdbc()
+                .update(
+                    """
+                    UPDATE payment_instrument
+                     SET row_version = row_version + 1, change_request_id = gen_random_uuid(),
+                         display_last_four = '4444'
+                     WHERE instrument_uuid = ?
+                    """,
+                    invoice.paymentInstrumentId()))
+        .isOne();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT instrument_version FROM subscription_first_invoices WHERE subscription_id = ?",
+                    Long.class,
+                    invoice.subscriptionId()))
+        .isEqualTo(invoice.instrumentVersion());
+  }
+
+  @Test
   void checkoutRejectsSharedStampsFromAnEarlierTransaction(@TempDir Path custodyRoot) {
     var fixture = fixture(custodyRoot);
     stampCheckoutInEarlierTransaction(fixture);

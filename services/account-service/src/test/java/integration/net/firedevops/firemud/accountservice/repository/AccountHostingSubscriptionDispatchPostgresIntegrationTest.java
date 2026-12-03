@@ -541,16 +541,17 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(initial.transition().outcome())
         .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING);
     var terminal = initial;
-    for (int attempt = 2;
-        attempt <= 4
-            && terminal.transition().outcome()
-                == AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING;
-        attempt++) {
+    for (int attempt = 2; attempt <= 3; attempt++) {
       f.clock().now = f.clock().instant().plusSeconds(2);
       f.transport().failSubscriptionRead = f.transport().subscriptionReads + 1;
       terminal =
           (AccountHostingSubscriptionProvisioningService.CancellationReconciliation)
               composeProvisioning(f).resumeCancellation(f.creation().requestId());
+      assertThat(terminal.transition().outcome())
+          .isEqualTo(
+              attempt == 2
+                  ? AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING
+                  : AccountHostingSubscriptionLifecycleRepository.Outcome.TERMINAL_FAILURE);
     }
     assertThat(terminal.transition().requestId()).isEqualTo(lifecycleId);
     assertThat(terminal.transition().outcome())
@@ -844,6 +845,44 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         in(f.tx(), () -> f.owner().claim(f.creation().requestId(), 1, claim.attemptId()));
     assertThat(repeatedClaim.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(repeatedClaim.claim()).isNull();
+    assertThat(f.transport().creates).isOne();
+  }
+
+  @Test
+  void billingPolicyRolloverStopsPayableReadbackWhileRetainingExactCustody() {
+    Fixture f = fixture(null);
+    var provisioning = service(f);
+    var claim = claim(f, 1);
+    UUID dispatchId = UUID.randomUUID();
+    UUID lifecycleId = UUID.randomUUID();
+    var awaiting =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            provisioning.provision(claim, dispatchId, lifecycleId);
+    assertThat(provisioning.provision(claim, dispatchId, lifecycleId)).isEqualTo(awaiting);
+
+    var quote = f.creation().planQuote();
+    f.dsl()
+        .execute(
+            """
+            INSERT INTO account_hosting_billing_policy_values
+                (provider_price_id, policy_version, quantity, amount, currency)
+            VALUES (?, 2, ?, 2400, 'usd')
+            """,
+            quote.providerPriceId(),
+            quote.providerQuantity());
+    f.dsl()
+        .execute(
+            "UPDATE account_hosting_billing_policy_current SET policy_version = 2 WHERE provider_price_id = ?",
+            quote.providerPriceId());
+
+    assertThat(provisioning.provision(claim, dispatchId, lifecycleId))
+        .isInstanceOfSatisfying(
+            AccountHostingSubscriptionProvisioningService.Pending.class,
+            pending -> assertThat(pending.disposition()).isEqualTo(Disposition.WAITING));
+    var firstInvoices =
+        new AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock());
+    assertThat(in(f.tx(), () -> firstInvoices.findAwaitingPayment(claim)))
+        .isEqualTo(awaiting.invoice());
     assertThat(f.transport().creates).isOne();
   }
 
@@ -1174,7 +1213,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @ValueSource(booleans = {false, true})
   void liveFinalBudgetDispatchRetainsOriginalCustodyAcrossWalletChangesAndCompetingClaim(
       boolean refreshDuringCreate) {
-    Fixture f = fixture(refreshDuringCreate ? null : "1041.3");
+    Fixture f = fixture(null);
     var provisioning = migratedService(f);
     var first = claim(f, 1);
     awaitProvisioningTime(f, "retry_at");
@@ -1245,6 +1284,9 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap();
     var originalInvoice =
         f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap();
+    assertThat(originalWork.get("checkout_transaction_id")).isNotNull();
+    assertThat(originalInvoice.get("checkout_transaction_id"))
+        .isEqualTo(originalWork.get("checkout_transaction_id"));
     refreshDisplay(f);
     var nonPayable = provisioning.provision(finalClaim, UUID.randomUUID(), UUID.randomUUID());
     assertThat(nonPayable)
@@ -1254,7 +1296,6 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                 new StripeHostingSubscriptionProvisioner.Pending(
                     "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
     assertThat(f.transport().creates).isOne();
-    assertThat(migrate(f.source(), f.schema(), null).migrationsExecuted).isPositive();
     var linkedWork = f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap();
     var linkedInvoice = f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap();
     assertThat(originalWork.get("checkout_transaction_id")).isNotNull();
@@ -1347,6 +1388,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(retained.get("phase", String.class)).isEqualTo("AWAITING_PAYMENT");
     assertThat(retained.get("work_transaction_id")).isNull();
     assertThat(retained.get("invoice_transaction_id")).isNull();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoice_dispatches"))).isZero();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoice_completions"))).isZero();
   }
 
   @Test

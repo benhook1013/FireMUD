@@ -157,6 +157,42 @@ class AccountRecentReauthenticationReplayTest {
   }
 
   @Test
+  void billingPolicyValidatorRefusesFreshEvidenceBeforePrimaryAuthentication() {
+    var f = new Fixture(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+    when(f.repository.findByRequest(f.requestId)).thenReturn(Optional.empty());
+    var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
+    when(f.policies.resolveCurrentForPurpose(f.purpose)).thenReturn(policy);
+    var request = new AccountRecentReauthenticationService.Request(
+        f.requestId, f.account, f.purpose, f.operation,
+        billingContext(f, Instant.parse("2026-11-02T01:02:03Z")),
+        "person@example.test", "test-only-secret");
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(f.account);
+    var actors = mock(AccountControlUiActorService.class);
+    when(actors.withCurrentAccount(eq("controlled-bearer"), any()))
+        .thenAnswer(call -> {
+          Function<AccountControlUiActorService.AccountAuthenticatedActor, ?> action =
+              call.getArgument(1);
+          return action.apply(actor);
+        });
+
+    assertThatThrownBy(() ->
+            f.service.reauthenticateAndBindBilling(
+                request,
+                actors,
+                "controlled-bearer",
+                effective -> {
+                  assertThat(effective).isSameAs(policy);
+                  throw new IllegalStateException("Insufficient effective billing window");
+                },
+                evidence -> { throw new AssertionError("Checkout binding must stay untouched"); }))
+        .hasMessage("Insufficient effective billing window");
+    verify(f.primary).preverifyBillingPrimaryCredential(
+        f.account, "person@example.test", "test-only-secret");
+    verify(f.primary, never()).applyBillingPrimaryVerification(any(), any());
+  }
+
+  @Test
   void missingProofAndUnavailableOriginalKeyDenyWithoutReplacementOrAuthentication() {
     var f = new Fixture();
     when(f.repository.findReplayProof(f.evidence)).thenReturn(Optional.empty());
@@ -318,6 +354,7 @@ class AccountRecentReauthenticationReplayTest {
                 unbound.request(unbound.operation),
                 unboundActors,
                 "controlled-bearer",
+                policy -> {},
                 unboundBind))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     verifyNoInteractions(
@@ -409,7 +446,7 @@ class AccountRecentReauthenticationReplayTest {
     Consumer<AccountRecentReauthenticationEvidence> bind = mock(Consumer.class);
     assertThat(
             bound.service.reauthenticateAndBindBilling(
-                exactRequest, actors, "controlled-bearer", bind))
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isSameAs(bound.evidence);
     verify(bind).accept(bound.evidence);
     verify(bound.repository).findByEvidenceId(evidenceId);
@@ -443,7 +480,7 @@ class AccountRecentReauthenticationReplayTest {
             "test-only-secret");
     assertThatThrownBy(() ->
             bound.service.reauthenticateAndBindBilling(
-                changedRequest, actors, "controlled-bearer", bind))
+                changedRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     verify(bind, times(1)).accept(any());
     verifyNoInteractions(bound.primary);

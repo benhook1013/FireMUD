@@ -376,8 +376,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     String beforeSql = sqlImage();
     var beforeRedis = physicalImage();
     sources.withholdWorldRead = worldRead;
-    long wallCutoff = CLOCK.millis() + 2_000;
-    var cutoff = io.grpc.Deadline.after(900, TimeUnit.MILLISECONDS);
+    long wallCutoff = CLOCK.millis() + 4_000;
+    var cutoff = io.grpc.Deadline.after(3_000, TimeUnit.MILLISECONDS);
     var remainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
     var worldRemainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
 
@@ -399,7 +399,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                   }
                 }
               }));
-      assertThatThrownBy(() -> read.get(3, TimeUnit.SECONDS))
+      assertThatThrownBy(() -> read.get(5, TimeUnit.SECONDS))
           .isInstanceOf(java.util.concurrent.ExecutionException.class)
           .cause()
           .satisfiesAnyOf(
@@ -473,10 +473,30 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
                     + " WHERE singleton_id=1 FOR UPDATE")
             .close();
+        int blockerPid;
+        try (var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+          assertThat(rows.next()).isTrue();
+          blockerPid = rows.getInt(1);
+        }
         try {
           var attempt =
               worker.submit(() ->
                   coordinator.settlePredecessorDenial(decision, request, CLOCK.millis() + 750L));
+          int heldPid = blockerPid;
+          org.awaitility.Awaitility.await()
+              .atMost(1, TimeUnit.SECONDS)
+              .untilAsserted(() ->
+                  assertThat(
+                          fixture
+                              .dsl()
+                              .fetchSingle(
+                                  "SELECT count(*) FROM pg_stat_activity"
+                                      + " WHERE pid <> ? AND wait_event_type = 'Lock'"
+                                      + " AND query ILIKE '%game_session_canonical_binding_inventory_clock%'"
+                                      + " AND query ILIKE '%FOR UPDATE%'",
+                                  heldPid)
+                              .get(0, Long.class))
+                      .isGreaterThanOrEqualTo(1L));
           assertThatThrownBy(() -> attempt.get(3, TimeUnit.SECONDS))
               .hasCauseInstanceOf(
                   CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);

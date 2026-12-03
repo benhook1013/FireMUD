@@ -82,7 +82,6 @@ import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationC
 import net.firedevops.firemud.gamesession.client.CanonicalPlayerCreatedRuntimeReferenceClient;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
-import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.gamesession.service.CanonicalRegionBootstrapAssignmentResolver;
@@ -246,7 +245,35 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema schema = newTestSchema();
     try (RedisFixture redis = RedisFixture.open()) {
-      var dsl = schema.dsl();
+      var independent = schema.dsl();
+      var observedTimelineWrite = new AtomicBoolean();
+      var timelineWriteObserver =
+          new org.jooq.impl.DefaultExecuteListener() {
+            @Override
+            public void executeStart(org.jooq.ExecuteContext context) {
+              if (context.sql() == null
+                  || !context
+                      .sql()
+                      .startsWith("UPDATE game_session_region_timeline_preparation SET phase =")
+                  || !"INSTALLED".equals(context.query().getBindValues().getFirst())) {
+                return;
+              }
+              var snapshot =
+                  independent.fetchSingle(
+                      "SELECT EXISTS (SELECT 1 FROM game_session_region_runtime_status)"
+                          + " AS owner_visible, phase FROM game_session_region_timeline_preparation"
+                          + " WHERE transition_id = ?",
+                      TRANSITION_ID);
+              assertThat(snapshot.get("owner_visible", Boolean.class)).isFalse();
+              assertThat(snapshot.get("phase", String.class)).isEqualTo("REDIS_INITIALIZED");
+              observedTimelineWrite.set(true);
+            }
+          };
+      var dsl =
+          DSL.using(
+              independent
+                  .configuration()
+                  .derive(new org.jooq.impl.DefaultExecuteListenerProvider(timelineWriteObserver)));
       var status = new CanonicalGameplayRegionRuntimeStatusRepository(dsl);
       var world = WorldFixture.open();
       var source = source(world.originalEvidence());
@@ -258,21 +285,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               new CanonicalGameplayBindingInventoryRepository.RegionTransferOriginalObservation(
                   null, null));
       var installationSourceChecks = new java.util.concurrent.atomic.AtomicInteger();
-      var firstVisibleOwner = new AtomicReference<CanonicalGameplayRegionRuntimeStatus>();
-      var firstVisibleTimeline =
-          new AtomicReference<CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation>();
       org.mockito.Mockito.doAnswer(
               invocation -> {
                 java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
                     read = invocation.getArgument(3);
-                status
-                    .find(source)
-                    .ifPresent(observed -> {
-                      if (firstVisibleOwner.compareAndSet(null, observed)) {
-                        firstVisibleTimeline.set(
-                            status.findTimelinePreparation(source).orElseThrow());
-                      }
-                    });
                 return read.apply(inventory);
               })
           .when(inventory)
@@ -335,14 +351,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       } else {
         owner.installForTransition(
             null, TRANSITION_ID, world.request(), transfer, clock.millis() + 5_000L);
-        assertThat(firstVisibleOwner.get()).isNotNull();
-        assertThat(firstVisibleTimeline.get().phase())
+        assertThat(observedTimelineWrite).isTrue();
+        var committedOwner = status.find(source).orElseThrow();
+        var committedTimeline = status.findTimelinePreparation(source).orElseThrow();
+        assertThat(committedTimeline.phase())
             .isEqualTo(
                 CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
-        assertThat(
-                status.hasExactInstalledTimeline(
-                    firstVisibleTimeline.get(), firstVisibleOwner.get()))
-            .isTrue();
+        assertThat(status.hasExactInstalledTimeline(committedTimeline, committedOwner)).isTrue();
       }
       assertThat(installationSourceChecks).hasValue(2);
     } finally {

@@ -1,5 +1,7 @@
 -- Require the reserved wallet version when first invoice custody is created.
 -- Retained custody stays immutable after a later display refresh.
+CREATE INDEX idx_first_invoice_wallet_checkout_transaction
+    ON subscription_first_invoices (checkout_transaction_id, payment_instrument_id);
 -- [jooq ignore start]
 CREATE OR REPLACE FUNCTION account_first_invoice_source_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE current_row subscription%ROWTYPE; creation subscription_create_operations%ROWTYPE; wallet payment_instrument%ROWTYPE; commercial account_hosting_billing_policy_values%ROWTYPE;
@@ -25,4 +27,23 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+
+-- A wallet mutation in the custody-writing transaction can bypass its own row lock.
+-- Check the transaction stamp directly so later observations may still advance the wallet.
+CREATE FUNCTION account_first_invoice_wallet_update_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM subscription_first_invoices
+        WHERE payment_instrument_id = OLD.instrument_uuid
+          AND checkout_transaction_id = txid_current()
+    ) THEN
+        RAISE EXCEPTION 'Reserved instrument version cannot advance in the first-invoice custody transaction'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_current_wallet_version';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER first_invoice_wallet_update BEFORE UPDATE OF row_version ON payment_instrument
+    FOR EACH ROW WHEN (OLD.row_version IS DISTINCT FROM NEW.row_version)
+    EXECUTE FUNCTION account_first_invoice_wallet_update_guard();
 -- [jooq ignore stop]

@@ -177,7 +177,7 @@ public final class AccountTenantCapacityClient
   private final class CreatingSendBoundary implements ClientInterceptor {
     private final Request request;
     private final SendClaim claim;
-    private final Deadline deadline;
+    private final Deadline sendDeadline;
     private final Context caller;
     private final Instant wallCutoff;
     private boolean bodyDelegateEntered;
@@ -191,12 +191,21 @@ public final class AccountTenantCapacityClient
         long absoluteDeadlineMillis) {
       this.request = request;
       this.claim = claim;
-      this.deadline = deadline;
       this.caller = caller;
       // Match the precision of the durable Game Session charge.
       Instant evidenceExpiry = request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS);
       Instant admissionCutoff = Instant.ofEpochMilli(absoluteDeadlineMillis);
       wallCutoff = evidenceExpiry.isBefore(admissionCutoff) ? evidenceExpiry : admissionCutoff;
+      Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+      Duration remaining = Duration.between(clock.instant(), wallCutoff);
+      long rpcRemainingNanos = Math.max(0, deadline.timeRemaining(TimeUnit.NANOSECONDS));
+      Duration bounded =
+          remaining.compareTo(Duration.ofNanos(rpcRemainingNanos)) > 0
+              ? Duration.ofNanos(rpcRemainingNanos)
+              : remaining;
+      sendDeadline =
+          deadline.minimum(
+              sampledAt.offset(bounded.isNegative() ? 0 : bounded.toNanos(), TimeUnit.NANOSECONDS));
     }
 
     @Override
@@ -241,7 +250,7 @@ public final class AccountTenantCapacityClient
     private void requireOpen() {
       Status stopped =
           clock.instant().isBefore(wallCutoff)
-              ? localStop(deadline, caller)
+              ? localStop(sendDeadline, caller)
               : Status.DEADLINE_EXCEEDED;
       if (stopped != null) {
         finish(false);

@@ -175,11 +175,11 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       var fenceCallbacks = new ArrayList<UUID>();
       var original =
           c.service.reauthenticateAndBindBilling(
-              request, actors, "controlled-bearer", e -> fenceCallbacks.add(e.evidenceId()));
+              request, actors, "controlled-bearer", policy -> {}, e -> fenceCallbacks.add(e.evidenceId()));
       Record row = c.evidenceRow(original.evidenceId());
       var replay =
           c.service.reauthenticateAndBindBilling(
-              request, actors, "controlled-bearer", e -> fenceCallbacks.add(e.evidenceId()));
+              request, actors, "controlled-bearer", policy -> {}, e -> fenceCallbacks.add(e.evidenceId()));
       assertThat(fenceCallbacks).containsExactly(original.evidenceId(), original.evidenceId());
 
       assertThat(original.billingContext()).isEqualTo(binding);
@@ -1306,6 +1306,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
                 changed,
                 actors,
                 "controlled-bearer",
+                policy -> {},
                 ignored -> {
                   throw new AssertionError("Changed legacy binding must not reach invoice fence");
                 }))

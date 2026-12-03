@@ -7,6 +7,7 @@ BEGIN
         OR NEW.reserved_binding_bytes IS DISTINCT FROM 1048576
         OR NEW.account_send_state IS DISTINCT FROM 'UNCLAIMED'
         OR NEW.account_unsent_released_at IS NOT NULL OR NEW.account_send_skipped_at IS NOT NULL
+        OR NEW.account_send_expiry_confirmed_at IS NOT NULL
         OR NEW.account_denial_id IS NOT NULL THEN
         RAISE EXCEPTION 'Capacity evidence requires a fresh unclaimed charge and READ COMMITTED' USING ERRCODE='23514';
     END IF;
