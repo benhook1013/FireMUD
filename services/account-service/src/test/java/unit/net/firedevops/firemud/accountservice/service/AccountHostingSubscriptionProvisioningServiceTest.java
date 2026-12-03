@@ -16,6 +16,8 @@ import static org.mockito.Mockito.when;
 import com.stripe.exception.StripeException;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ObservedSubscription;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
 import net.firedevops.firemud.accountservice.repository.AccountHostingBillingPolicyRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
@@ -23,8 +25,12 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingPlanQuote;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Preparation;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
+import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreationRecord;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -70,6 +76,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
     when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
     var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
     when(located.providerSubscriptionId()).thenReturn("sub_original");
     when(provider.provision(dispatch)).thenReturn(located);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
@@ -88,7 +95,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
     }
 
-    var result = service.provision(claim, UUID.randomUUID());
+    var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
 
     if (retainedWinner) {
       assertThat(result)
@@ -118,6 +125,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
     when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
     var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
     when(located.providerSubscriptionId()).thenReturn("sub_original");
     when(provider.provision(dispatch)).thenReturn(located);
     var refusal =
@@ -127,7 +135,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(firstInvoiceProvider.capture(dispatch, "sub_original")).thenThrow(refusal);
     if (evidenceRefused) {
       when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
-      assertThat(service.provision(claim, UUID.randomUUID()))
+      assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
           .isEqualTo(
               new AccountHostingSubscriptionProvisioningService.Pending(
                   Disposition.WAITING,
@@ -135,7 +143,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                       "FIRST_INVOICE_UNRESOLVED", null)));
       verify(repository).deferUnresolved(claim);
     } else {
-      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID())).isSameAs(refusal);
+      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+          .isSameAs(refusal);
       verify(repository, never()).deferUnresolved(any());
     }
     verify(provider).provision(dispatch);
@@ -173,7 +182,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         });
     var result =
         (AccountHostingSubscriptionProvisioningService.Pending)
-            service.provision(claim, UUID.randomUUID());
+            service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
     assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(transactions.commits).isEqualTo(4);
     verify(firstInvoices).findAwaitingPayment(claim);
@@ -197,7 +206,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           return Disposition.ATTEMPT_EXPIRED;
         });
 
-    assertThat(service.provision(claim, UUID.randomUUID()))
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .isEqualTo(
             new AccountHostingSubscriptionProvisioningService.Pending(
                 Disposition.ATTEMPT_EXPIRED, providerResult));
@@ -225,7 +234,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           return Disposition.TERMINAL_FAILURE;
         });
 
-    assertThat(service.provision(claim, UUID.randomUUID()))
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .isEqualTo(
             new AccountHostingSubscriptionProvisioningService.Pending(
                 Disposition.TERMINAL_FAILURE,
@@ -247,6 +256,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       var dispatch = mock(ProviderDispatch.class);
       var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
       when(dispatch.claim()).thenReturn(claim);
+      when(located.observation()).thenReturn(mock(ObservedSubscription.class));
       when(located.providerSubscriptionId()).thenReturn("sub_original");
       when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
       when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
@@ -260,7 +270,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, null, winner);
     }
 
-    assertThat(service.provision(claim, UUID.randomUUID()))
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(winner));
     verify(repository).deferUnresolved(claim);
     verify(firstInvoices, times(3)).findAwaitingPayment(claim);
@@ -289,14 +299,15 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     }
 
     if (replacementRetained) {
-      assertThat(service.provision(claim, UUID.randomUUID()))
+      assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
           .isEqualTo(
               new AccountHostingSubscriptionProvisioningService.Pending(
                   Disposition.WAITING,
                   new StripeHostingSubscriptionProvisioner.Pending(
                       "DISPATCH_FENCE_REJECTED", null)));
     } else {
-      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID())).isSameAs(stale);
+      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+          .isSameAs(stale);
     }
     assertThat(transactions.commits).isEqualTo(replacementRetained ? 2 : 3);
     verify(firstInvoices, times(3)).findAwaitingPayment(claim);
@@ -309,7 +320,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(firstInvoices.findAwaitingPayment(claim))
         .thenThrow(new FenceRejectedException("retained read refused"));
 
-    assertThat(service.provision(claim, UUID.randomUUID()))
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .isEqualTo(
             new AccountHostingSubscriptionProvisioningService.Pending(
                 Disposition.WAITING,
@@ -333,7 +344,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.deferUnresolved(claim))
         .thenThrow(new FenceRejectedException("deferral fenced"));
 
-    assertThat(service.provision(claim, UUID.randomUUID()))
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .isEqualTo(
             new AccountHostingSubscriptionProvisioningService.Pending(
                 Disposition.WAITING, providerResult));
@@ -348,12 +359,70 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(prepared);
     when(repository.readProviderDispatch(prepared))
         .thenThrow(new IllegalStateException("readback rejected"));
-    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID()))
+    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .hasMessageContaining("readback rejected");
     assertThat(transactions.commits).isEqualTo(2);
     verify(firstInvoices).findAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(provider, firstInvoiceProvider);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void terminalCancellationRequiresAFreshReadAfterTheExactLifecycleFence(boolean stillCanceled) {
+    var creation = mock(AccountSubscriptionCreationRecord.class);
+    UUID creationId = UUID.randomUUID();
+    UUID attemptId = UUID.randomUUID();
+    UUID lifecycleId = UUID.randomUUID();
+    when(creation.requestId()).thenReturn(creationId);
+    when(claim.creation()).thenReturn(creation);
+    when(claim.attemptId()).thenReturn(attemptId);
+    when(claim.subscriptionRowVersion()).thenReturn(2L);
+    var dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    var first = mock(ObservedSubscription.class);
+    when(located.observation()).thenReturn(first);
+    when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(first.providerStatusIsCanceled()).thenReturn(true);
+    when(provider.provision(dispatch)).thenReturn(located);
+    var preparation = mock(Preparation.class);
+    var expected = mock(ExpectedBinding.class);
+    when(preparation.binding()).thenReturn(expected);
+    when(preparation.outcome()).thenReturn(Outcome.READY);
+    when(repository.prepare(lifecycleId, creationId, 2L, "sub_exact", attemptId))
+        .thenReturn(preparation);
+    var fresh = mock(ObservedSubscription.class);
+    when(fresh.providerStatusIsCanceled()).thenReturn(stillCanceled);
+    when(firstInvoiceProvider.observeSubscription(expected))
+        .thenAnswer(call -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          assertThat(transactions.commits).isEqualTo(4);
+          return fresh;
+        });
+    var expectedTransition =
+        stillCanceled
+            ? new TransitionResult(lifecycleId, Outcome.COMMITTED, 4L, null)
+            : new TransitionResult(
+                lifecycleId, Outcome.RECONCILING, 0, "TERMINAL_CANCELLATION_UNCONFIRMED");
+    if (stillCanceled) {
+      when(repository.apply(preparation, fresh))
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            return expectedTransition;
+          });
+    }
+
+    assertThat(service.provision(claim, UUID.randomUUID(), lifecycleId))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.CancellationReconciliation(
+                expectedTransition));
+    verify(repository, times(stillCanceled ? 1 : 0)).apply(preparation, fresh);
+    verify(repository, never()).apply(preparation, first);
+    verify(repository, never()).deferUnresolved(any());
+    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
   }
 
   @ParameterizedTest
@@ -366,6 +435,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
     var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
     when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
     when(provider.provision(dispatch)).thenReturn(located);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
@@ -393,7 +463,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
     }
 
-    var result = service.provision(claim, UUID.randomUUID());
+    var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
     if (mappingAppearedAfterRefusal) {
       assertThat(result)
           .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(mapping));
@@ -422,6 +492,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
     var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
     when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
     when(provider.provision(dispatch)).thenReturn(located);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
@@ -450,7 +521,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         });
 
     if ("query failure".equals(policyState)) {
-      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID())).isSameAs(policyFailure);
+      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+          .isSameAs(policyFailure);
       verify(firstInvoices).findAwaitingPayment(claim);
       verify(repository, never()).deferUnresolved(any());
     } else {
@@ -460,7 +532,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
             return Disposition.WAITING;
           });
-      assertThat(service.provision(claim, UUID.randomUUID()))
+      assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
           .isEqualTo(
               new AccountHostingSubscriptionProvisioningService.Pending(
                   Disposition.WAITING,
@@ -476,11 +548,11 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   @Test
   void ambientTransactionAndSynchronizationRefuseBeforeAnyEffects() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
-    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID()))
+    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .hasMessageContaining("ambient SQL");
     TransactionSynchronizationManager.setActualTransactionActive(false);
     TransactionSynchronizationManager.initSynchronization();
-    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID()))
+    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .hasMessageContaining("ambient SQL");
     verifyNoInteractions(repository, provider, firstInvoiceProvider, firstInvoices);
   }

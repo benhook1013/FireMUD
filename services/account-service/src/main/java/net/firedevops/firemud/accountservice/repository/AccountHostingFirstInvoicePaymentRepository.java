@@ -7,6 +7,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
@@ -421,6 +422,40 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             subscriptionId);
     return row != null && completed(subscriptionId, row.get("lifecycle_request_id", UUID.class));
   }
+
+  /** Durable payment evidence for the original confirmation and its exact lifecycle operation. */
+  public Optional<RetainedSuccess> retainedSuccess(UUID subscriptionId) {
+    transaction();
+    Record row =
+        dsl.fetchOne(
+            """
+            SELECT c.request_id, c.lifecycle_request_id, o.state, o.failure_reason
+            FROM subscription_first_invoice_confirmations c
+            JOIN subscription_first_invoice_success_evidence e
+              ON e.request_id = c.request_id AND e.subscription_id = c.subscription_id
+              AND e.tuple_digest = c.tuple_digest
+            JOIN subscription_first_invoices i
+              ON i.subscription_id = c.subscription_id AND i.tuple_digest = c.tuple_digest
+            LEFT JOIN subscription_lifecycle_operations o
+              ON o.request_id = c.lifecycle_request_id AND o.subscription_id = c.subscription_id
+              AND o.creation_request_id = i.creation_request_id
+              AND o.provider_subscription_id = i.provider_subscription_id
+              AND o.expected_row_version = c.expected_row_version
+              AND o.provisioning_attempt_id IS NULL
+            WHERE c.subscription_id = ?
+            """,
+            subscriptionId);
+    if (row == null) return Optional.empty();
+    return Optional.of(
+        new RetainedSuccess(
+            row.get("request_id", UUID.class),
+            row.get("lifecycle_request_id", UUID.class),
+            "BILLING_RECONCILIATION_TERMINAL_FAILURE".equals(row.get("state", String.class)),
+            row.get("failure_reason", String.class)));
+  }
+
+  public record RetainedSuccess(
+      UUID requestId, UUID lifecycleRequestId, boolean terminalFailure, String failureReason) {}
 
   /**
    * First dispatch permission is durable consent plus real purpose-bound consumed reauthentication.

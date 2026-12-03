@@ -21,7 +21,9 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -180,13 +182,16 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 "reauthentication_evidence_id", UUID.randomUUID(),
                 "consented_at", OffsetDateTime.parse("2026-11-07T00:00:00Z"),
                 "valid_until", OffsetDateTime.parse("2026-11-07T00:02:00Z")));
+    List<String> boundIntentIds = new ArrayList<>();
     when(dsl.fetchOne(anyString(), any(Object[].class)))
         .thenAnswer(call -> {
           String sql = call.getArgument(0);
           Object[] values = (Object[]) call.getRawArguments()[1];
           assertThat(sql).contains("i.payment_intent_id = ?");
           assertThat(values).hasSize(1);
-          return invoice.paymentIntentId().equals(values[0]) ? confirmation : null;
+          String boundIntentId = (String) values[0];
+          boundIntentIds.add(boundIntentId);
+          return invoice.paymentIntentId().equals(boundIntentId) ? confirmation : null;
         });
 
     var exact = repository.classifySignedEvent(signedPaymentIntentEvent("pi_exact"));
@@ -201,6 +206,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .isEqualTo(absent);
     assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("pi_unrelated")))
         .isEqualTo(absent);
+    assertThat(boundIntentIds).containsExactly("pi_exact", "pi_renewal", "pi_unrelated");
   }
 
   private static VerifiedEvent signedPaymentIntentEvent(String intentId) {

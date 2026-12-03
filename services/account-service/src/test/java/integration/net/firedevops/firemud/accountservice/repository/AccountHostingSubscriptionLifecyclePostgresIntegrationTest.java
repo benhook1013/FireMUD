@@ -357,8 +357,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.providerId(),
             f.clock(),
             f.owner());
+    var provisionalSuccess = checkout.unconfirmedSignedSuccess();
     var authorized = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     var successEventAtProviderSuccess = checkout.signedSuccess();
+    assertThat(successEventAtProviderSuccess.payload()).isNotEqualTo(provisionalSuccess.payload());
     long eventCreatedAt = f.clock().instant().getEpochSecond();
     assertThat(successEventAtProviderSuccess.payload()).contains("\"created\":" + eventCreatedAt);
     var generations = new AccountAuthorityGenerationRepository(c.dsl());

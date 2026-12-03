@@ -68,7 +68,9 @@ public final class AccountHostingFirstInvoicePaymentService {
               invoice.currency(),
               invoice.digest(),
               rowVersion,
-              completed ? "COMMITTED" : canceled ? "CANCELED" : "AWAITING_PAYMENT",
+              completed
+                  ? "COMMITTED"
+                  : canceled ? "CANCELED" : uncompletedOwnerState(subscriptionId),
               invoice.expiresAt(),
               confirmationRequestId,
               confirmationRequestId == null && !canceled
@@ -76,6 +78,14 @@ public final class AccountHostingFirstInvoicePaymentService {
                   : null,
               payments.authorizationVersion(subscriptionId));
         });
+  }
+
+  private String uncompletedOwnerState(UUID subscriptionId) {
+    return payments
+        .retainedSuccess(subscriptionId)
+        .map(success ->
+            success.terminalFailure() ? "OPERATOR_RECONCILIATION_REQUIRED" : "RECONCILING")
+        .orElse("AWAITING_PAYMENT");
   }
 
   /** Genuine reauthentication bound to one exact invoice and its intended authorization attempt. */
@@ -298,22 +308,32 @@ public final class AccountHostingFirstInvoicePaymentService {
     if (candidate == null) {
       return new Completion(classification.reconciliationOnly() ? "RECONCILING" : "IGNORED", null);
     }
+    UUID subscriptionId = candidate.invoice().subscriptionId();
+    UUID lifecycleRequestId = candidate.lifecycleRequestId();
     boolean alreadyCompleted =
         Boolean.TRUE.equals(
-            transaction.execute(status ->
-                payments.completed(
-                    candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())));
+            transaction.execute(status -> payments.completed(subscriptionId, lifecycleRequestId)));
     if (!alreadyCompleted) {
-      var observed = provider.observe(candidate.invoice());
-      var signed =
-          Objects.requireNonNull(
-              transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
-      if (signed.latePaidConflict()) {
-        return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
+      boolean retained =
+          Boolean.TRUE.equals(
+              transaction.execute(status ->
+                  payments
+                      .retainedSuccess(subscriptionId)
+                      .filter(success -> success.requestId().equals(candidate.requestId()))
+                      .filter(success -> success.lifecycleRequestId().equals(lifecycleRequestId))
+                      .isPresent()));
+      if (!retained) {
+        var observed = provider.observe(candidate.invoice());
+        var signed =
+            Objects.requireNonNull(
+                transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
+        if (signed.latePaidConflict()) {
+          return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
+        }
       }
       var transition =
           lifecycle.reconcile(
-              candidate.lifecycleRequestId(),
+              lifecycleRequestId,
               candidate.invoice().creationRequestId(),
               candidate.expectedRowVersion(),
               candidate.invoice().providerSubscriptionId(),
@@ -326,9 +346,7 @@ public final class AccountHostingFirstInvoicePaymentService {
     }
     // Read the exact immutable receipt and completion even if current authority has advanced.
     if (!Boolean.TRUE.equals(
-        transaction.execute(status ->
-            payments.completed(
-                candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())))) {
+        transaction.execute(status -> payments.completed(subscriptionId, lifecycleRequestId)))) {
       throw new IllegalStateException("Independent first-invoice fulfillment readback refused");
     }
     return new Completion("COMMITTED", candidate.requestId());

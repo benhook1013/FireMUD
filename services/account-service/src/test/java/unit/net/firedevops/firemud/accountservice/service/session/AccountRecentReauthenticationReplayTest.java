@@ -92,7 +92,9 @@ class AccountRecentReauthenticationReplayTest {
           transientRequest.set(invocation.getArgument(1));
           return "a".repeat(64);
         });
-    assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(f.evidence);
+    AccountRecentReauthenticationEvidence replayed =
+        f.service.reauthenticate(f.request(f.operation));
+    assertThat(replayed).isSameAs(f.evidence);
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.crypto, never()).currentKeyId();
     verify(f.repository).readExactOriginal(f.evidence);
@@ -279,8 +281,12 @@ class AccountRecentReauthenticationReplayTest {
     Instant expiry = Instant.parse("2026-11-02T01:02:03.123400Z");
     var context = billingContext(bound, expiry);
     when(bound.evidence.billingContext()).thenReturn(context);
+    AtomicReference<byte[]> transientRequest = new AtomicReference<>();
     when(bound.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
-        .thenReturn("a".repeat(64));
+        .thenAnswer(call -> {
+          transientRequest.set(call.getArgument(1));
+          return "a".repeat(64);
+        });
     when(bound.evidence.requestDigest())
         .thenReturn(
             AccountRecentReauthenticationRepository.digest(
@@ -350,6 +356,11 @@ class AccountRecentReauthenticationReplayTest {
                 exactRequest, actors, "controlled-bearer", bind))
         .isSameAs(bound.evidence);
     verify(bind).accept(bound.evidence);
+    verify(bound.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
+    verify(bound.crypto, never()).currentKeyId();
+    verify(bound.repository).readExactOriginal(bound.evidence);
+    verify(bound.repository).countReplayFailures(bound.evidence);
+    assertThat(transientRequest.get()).containsOnly((byte) 0);
 
     var changedContext =
         new AccountRecentReauthenticationEvidence.BillingContext(

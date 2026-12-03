@@ -88,7 +88,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   static Stream<Long> invalidSubscriptionCreationTimes() {
-    return Stream.of(null, Long.MIN_VALUE, Long.MAX_VALUE, Instant.MAX.getEpochSecond());
+    return Stream.of(
+        null,
+        Long.MIN_VALUE,
+        Long.MAX_VALUE,
+        Instant.MAX.getEpochSecond(),
+        NOW.plusSeconds(2).getEpochSecond());
   }
 
   @Test

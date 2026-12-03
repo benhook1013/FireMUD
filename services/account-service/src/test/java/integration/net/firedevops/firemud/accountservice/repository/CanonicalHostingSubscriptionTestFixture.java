@@ -824,6 +824,14 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return signWebhookPayload(payload, clock.instant().getEpochSecond());
     }
 
+    public SignedSuccess unconfirmedSignedSuccess() {
+      long deliveryTime = clock.instant().getEpochSecond();
+      String payload =
+          transport.successEvent(
+              "evt_provisional_" + deliveryTime + "_", deliveryTime, transport.intent("succeeded"));
+      return signWebhookPayload(payload, deliveryTime);
+    }
+
     private SignedSuccess signWebhookPayload(String payload, long deliveryTime) {
       String timestamp = Long.toString(deliveryTime);
       try {
