@@ -563,6 +563,59 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return retainSignedSuccess();
     }
 
+    public void renewConsent(
+        AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
+        String password) {
+      UUID renewalId = UUID.randomUUID();
+      UUID evidenceId =
+          issueBillingEvidence(
+              password,
+              dispatch.requestId(),
+              renewalId,
+              dispatch.expectedRowVersion(),
+              dispatch.authorizationVersion(),
+              AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.FOLLOWUP_RENEWAL);
+      in(
+          transaction,
+          () -> {
+            var evidence =
+                reauthentication.requireCurrentBillingEvidenceLocked(
+                    evidenceId, invoice.ownerAccountId(), renewalId);
+            reauthentication.validateAndConsumeLocked(
+                evidence,
+                invoice.ownerAccountId(),
+                AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                renewalId);
+            return payments.renewAuthorization(
+                invoice.ownerAccountId(),
+                dispatch.requestId(),
+                renewalId,
+                invoice.subscriptionId(),
+                dispatch.expectedRowVersion(),
+                dispatch.authorizationVersion(),
+                invoice.digest(),
+                evidence);
+          });
+    }
+
+    public void authorizeProviderDispatch(
+        AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
+        AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {
+      transaction.executeWithoutResult(ignored -> {
+        var evidence =
+            reauthentication.requireCurrentBillingEvidenceLocked(
+                dispatch.reauthenticationEvidenceId(),
+                invoice.ownerAccountId(),
+                dispatch.authorizationRequestId());
+        payments.authorizeClaimedDispatch(
+            dispatch,
+            claim,
+            invoice.ownerAccountId(),
+            evidence,
+            provider.confirmationTransportBudget());
+      });
+    }
+
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch authorize(
         String password) {
       var dispatch = prepareConfirmationDispatch(password);
@@ -574,7 +627,12 @@ public final class CanonicalHostingSubscriptionTestFixture {
                         () ->
                             in(
                                 transaction,
-                                () -> payments.claimCommand(dispatch, invoice.ownerAccountId())))
+                                () ->
+                                    payments.claimCommand(
+                                        dispatch,
+                                        invoice.ownerAccountId(),
+                                        provider.confirmationTransportBudget())),
+                        claim -> authorizeProviderDispatch(dispatch, claim))
                     .status())
             .isEqualTo("succeeded");
         assertThat(transport.confirmations()).isOne();
@@ -614,11 +672,18 @@ public final class CanonicalHostingSubscriptionTestFixture {
             dispatch,
             () -> {
               var claim =
-                  in(transaction, () -> payments.claimCommand(dispatch, invoice.ownerAccountId()));
+                  in(
+                      transaction,
+                      () ->
+                          payments.claimCommand(
+                              dispatch,
+                              invoice.ownerAccountId(),
+                              provider.confirmationTransportBudget()));
               if (claim == null) throw new IllegalStateException("Exact command claim required");
               mutableClock.advanceToAtLeast(dispatch.validUntil());
               return claim;
-            });
+            },
+            claim -> authorizeProviderDispatch(dispatch, claim));
         throw new IllegalStateException("The controlled confirm unexpectedly reached Stripe");
       } catch (StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost noSend) {
         observation = noSend;
@@ -644,51 +709,19 @@ public final class CanonicalHostingSubscriptionTestFixture {
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch
         prepareConfirmationDispatch(String password, Runnable beforeConsent) {
       UUID requestId = UUID.randomUUID();
-      Account account =
-          in(
-              transaction,
-              () -> accounts.findByAccountUuidForUpdate(invoice.ownerAccountId()).orElseThrow());
       long expectedRowVersion =
           in(
               transaction,
               () -> payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()));
-      String controlledBearer = "controlled-first-invoice-owner";
-      var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
-      when(actor.accountId()).thenReturn(invoice.ownerAccountId());
-      var actors = mock(AccountControlUiActorService.class);
-      when(actors.withCurrentAccount(eq(controlledBearer), any()))
-          .thenAnswer(call -> {
-            java.util.function.Function<AccountControlUiActorService.AccountAuthenticatedActor, ?>
-                action = call.getArgument(1);
-            return in(transaction, () -> action.apply(actor));
-          });
-      // Only the checkout's real owner entry issues and binds a fresh billing proof. The
-      // unrelated lifecycle collaborator is unused; consent/dispatch remain controlled below.
-      var owner =
-          new AccountHostingFirstInvoicePaymentService(
-              actors,
-              reauthentication,
-              payments,
-              new StripeEventInboxRepository(dsl),
-              provider,
-              verifier,
-              mock(AccountHostingSubscriptionLifecycleService.class),
-              Objects.requireNonNull(transaction.getTransactionManager()));
       UUID evidenceId =
-          owner.reauthenticate(
-              controlledBearer,
-              invoice.subscriptionId(),
-              UUID.randomUUID(),
+          issueBillingEvidence(
+              password,
               requestId,
               requestId,
               expectedRowVersion,
               0L,
-              invoice.digest(),
-              invoice.expiresAt(),
               AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
-                  .INITIAL_CONFIRMATION,
-              account.getEmail(),
-              password);
+                  .INITIAL_CONFIRMATION);
       beforeConsent.run();
       var prepared =
           in(
@@ -711,6 +744,54 @@ public final class CanonicalHostingSubscriptionTestFixture {
                     evidence);
               });
       return in(transaction, () -> payments.readDispatch(prepared, invoice.ownerAccountId()));
+    }
+
+    private UUID issueBillingEvidence(
+        String password,
+        UUID originalRequestId,
+        UUID authorizationRequestId,
+        long expectedRowVersion,
+        long expectedAuthorizationVersion,
+        AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose authorizationPurpose) {
+      Account account =
+          in(
+              transaction,
+              () -> accounts.findByAccountUuidForUpdate(invoice.ownerAccountId()).orElseThrow());
+      String controlledBearer = "controlled-first-invoice-owner";
+      var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+      when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+      var actors = mock(AccountControlUiActorService.class);
+      when(actors.withCurrentAccount(eq(controlledBearer), any()))
+          .thenAnswer(call -> {
+            java.util.function.Function<AccountControlUiActorService.AccountAuthenticatedActor, ?>
+                action = call.getArgument(1);
+            return in(transaction, () -> action.apply(actor));
+          });
+      // Only the checkout's real owner entry issues and binds a fresh billing proof. The
+      // unrelated lifecycle collaborator is unused; consent/dispatch remain controlled below.
+      var owner =
+          new AccountHostingFirstInvoicePaymentService(
+              actors,
+              reauthentication,
+              payments,
+              new StripeEventInboxRepository(dsl),
+              provider,
+              verifier,
+              mock(AccountHostingSubscriptionLifecycleService.class),
+              Objects.requireNonNull(transaction.getTransactionManager()));
+      return owner.reauthenticate(
+          controlledBearer,
+          invoice.subscriptionId(),
+          UUID.randomUUID(),
+          authorizationRequestId,
+          originalRequestId,
+          expectedRowVersion,
+          expectedAuthorizationVersion,
+          invoice.digest(),
+          invoice.expiresAt(),
+          authorizationPurpose,
+          account.getEmail(),
+          password);
     }
 
     /**

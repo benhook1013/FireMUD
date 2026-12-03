@@ -422,6 +422,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     () -> {
                       throw new AssertionError(
                           "Expired consent must not request a provider command claim");
+                    },
+                    claim -> {
+                      throw new AssertionError("Expired consent must not authorize dispatch");
                     }))
         .hasMessageContaining("consent");
     assertThat(checkout.confirmations()).isOne();
@@ -541,7 +544,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void commandClaimUsesTheDatabaseAuthorizationDeadline() {
+  void expiredConsentSuppressesProviderReadsAndDoesNotClaimAnAvailableCommand() {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -555,32 +558,152 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.providerId(),
             f.clock(),
             f.owner());
-    var databaseNow = one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-    // Keep the original dispatch valid at issuance, then let only the database clock advance.
-    f.clock().advance(Duration.between(f.clock().instant(), databaseNow.minusSeconds(245)));
     var dispatch =
         checkout.prepareConfirmationDispatch(
             CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    assertThat(dispatch.validUntil()).isAfter(databaseNow);
-    org.awaitility.Awaitility.await()
-        .atMost(Duration.ofSeconds(40))
-        .until(() ->
-            !one(c, "SELECT clock_timestamp()")
-                .get(0, OffsetDateTime.class)
-                .toInstant()
-                .isBefore(dispatch.validUntil()));
+    assertThat(dispatch.invoice().expiresAt()).isAfter(dispatch.validUntil());
     assertThat(f.clock().instant()).isBefore(dispatch.validUntil());
-    assertSqlState(
-        "23514",
-        "First-invoice command authorization expired before database claim",
-        () ->
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+
+    // Keep the original invoice within its provider lifetime while its exact consent expires.
+    f.clock().advance(Duration.between(f.clock().instant(), dispatch.validUntil()).plusMillis(1));
+    assertThat(f.clock().instant()).isAfter(dispatch.validUntil());
+    assertThat(f.clock().instant()).isBefore(dispatch.invoice().expiresAt());
+    AtomicInteger reads = new AtomicInteger();
+    AtomicInteger claims = new AtomicInteger();
+    StripeResponseGetter noReadTransport =
+        new StripeResponseGetter() {
+          @Override
+          public <T extends StripeObject> T request(
+              BaseAddress address,
+              RequestMethod method,
+              String path,
+              Map<String, Object> params,
+              Type type,
+              RequestOptions options,
+              ApiMode mode) {
+            reads.incrementAndGet();
+            throw new AssertionError("Expired consent must suppress all provider reads");
+          }
+
+          @Override
+          public InputStream requestStream(
+              BaseAddress address,
+              RequestMethod method,
+              String path,
+              Map<String, Object> params,
+              RequestOptions options,
+              ApiMode mode) {
+            reads.incrementAndGet();
+            throw new AssertionError("Expired consent must suppress provider streams");
+          }
+        };
+    var ordinaryClient =
+        new net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient(
+            new com.stripe.StripeClient(noReadTransport),
+            f.clock(),
+            Duration.ofMillis(250),
+            Duration.ofSeconds(1));
+
+    assertThatThrownBy(() ->
+            ordinaryClient.confirm(
+                dispatch,
+                () -> {
+                  claims.incrementAndGet();
+                  throw new AssertionError("Expired consent must not request a command claim");
+                },
+                claim -> {
+                  throw new AssertionError("Expired consent must not authorize dispatch");
+                }))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("consent");
+    assertThat(reads).hasValue(0);
+    assertThat(claims).hasValue(0);
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+  }
+
+  @Test
+  void commandClaimUsesDatabaseWallTimeAndPreservesAnUnclaimedOperation() {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    var dispatch =
+        checkout.prepareConfirmationDispatch(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    Instant databaseNow =
+        one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+    Duration authorizationWindow =
+        Duration.ofMillis(Duration.between(databaseNow, dispatch.validUntil()).toMillis() + 1_000);
+    var refused =
+        c.tx()
+            .execute(ignored ->
+                checkout
+                    .payments()
+                    .claimCommand(
+                        dispatch, dispatch.invoice().ownerAccountId(), authorizationWindow));
+    assertThat(refused).isNull();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+    assertThat(
             in(
                 c,
                 () ->
                     checkout
                         .payments()
-                        .claimCommand(dispatch, checkout.invoice().ownerAccountId())));
-    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+                        .claimCommand(
+                            dispatch,
+                            dispatch.invoice().ownerAccountId(),
+                            checkout.provider().confirmationTransportBudget())))
+        .isNotNull();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
+  }
+
+  @Test
+  void renewalBeforeFinalDispatchAuthorizationKeepsTheOriginalClaimHeld() {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    var dispatch =
+        checkout.prepareConfirmationDispatch(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    var claim =
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .claimCommand(
+                        dispatch,
+                        dispatch.invoice().ownerAccountId(),
+                        checkout.provider().confirmationTransportBudget()));
+    assertThat(claim).isNotNull();
+    assertThat(claim.takePermission(dispatch)).isTrue();
+
+    checkout.renewConsent(dispatch, CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+
+    assertThatThrownBy(() -> checkout.authorizeProviderDispatch(dispatch, claim))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(count(c, "subscription_first_invoice_authorizations")).isEqualTo(2);
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
     assertThat(checkout.confirmations()).isZero();
   }
 
@@ -3002,7 +3125,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                             () ->
                                 checkout
                                     .payments()
-                                    .claimCommand(dispatch, checkout.invoice().ownerAccountId()))))
+                                    .claimCommand(
+                                        dispatch,
+                                        checkout.invoice().ownerAccountId(),
+                                        checkout.provider().confirmationTransportBudget())),
+                    claim -> {
+                      throw new AssertionError(
+                          "Unavailable instrument must not authorize dispatch");
+                    }))
         .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
     assertThat(checkout.confirmations()).isZero();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();

@@ -909,8 +909,16 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
                     controlledCapacity,
                     deadline())) {
       commitHistoricalSplitReceipt(actual);
+      var retained = inventory.readRegionTransferOriginalSource(fixture.transitionId(), source);
+      assertThat(retained.finalReceipt())
+          .hasValueSatisfying(receipt ->
+              assertThat(receipt.finalSessionSha256()).isEqualTo(actual.finalSessionSha256()));
     }
+    var original = regionBinding.installation();
+    var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
     assertThat(admin.del(ascii(installation.sessionKey()))).isEqualTo(1L);
+    assertThat(admin.pexpire(ascii(original.grant.key()), 0L)).isTrue();
+    assertThat(admin.get(ascii(original.grant.key()))).isNull();
     String rows = sqlImage();
     var physical = physicalImage();
     assertThatThrownBy(() ->
@@ -923,6 +931,12 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
                 .retainCommittedBeforeCleanup(
                     controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(this::actualTransferHandoff)
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage("Original NEW capacity execution is indeterminate")
+        .hasStackTraceContaining(
+            "CanonicalGameplayOriginalNewCapacityExecutionOwner.requireRetainedCommittedOriginal");
+    assertThat(statusRepository.find(original.source)).contains(original.status);
     assertThatThrownBy(() -> replaceRegionOwner("successor-with-missing-committed-evidence"))
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(

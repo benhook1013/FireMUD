@@ -30,7 +30,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
-          "Private injected SDK transport remains owner-composed; copying it would discard the configured provider transport.")
+          "Private injected SDK transport remains owner-composed; copying it would discard the"
+              + " configured provider transport.")
   public StripeHostingFirstInvoicePaymentClient(
       StripeClient stripe, Clock clock, Duration connect, Duration read) {
     this.stripe = Objects.requireNonNull(stripe);
@@ -236,7 +237,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
    * intent.
    */
   public Handoff confirm(
-      ConfirmationDispatch dispatch, java.util.function.Supplier<CommandClaim> claimCommand)
+      ConfirmationDispatch dispatch,
+      java.util.function.Supplier<CommandClaim> claimCommand,
+      java.util.function.Consumer<CommandClaim> authorizeDispatch)
       throws StripeException {
     outsideSql();
     if (!dispatch.independentlyRead() || !clock.instant().isBefore(dispatch.validUntil())) {
@@ -272,19 +275,25 @@ public final class StripeHostingFirstInvoicePaymentClient {
       }
       if (!claimWindowAvailable(beforePost, dispatch.validUntil()))
         return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
-      intent =
-          stripe
-              .paymentIntents()
-              .confirm(
-                  intent.getId(),
-                  PaymentIntentConfirmParams.builder()
-                      .setPaymentMethod(dispatch.invoice().providerPaymentMethodId())
-                      .setUseStripeSdk(true)
-                      .build(),
-                  options
-                      .toBuilderFullCopy()
-                      .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
-                      .build());
+      var params =
+          PaymentIntentConfirmParams.builder()
+              .setPaymentMethod(dispatch.invoice().providerPaymentMethodId())
+              .setUseStripeSdk(true)
+              .build();
+      var confirmOptions =
+          options
+              .toBuilderFullCopy()
+              .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
+              .build();
+      authorizeDispatch.accept(claim);
+      outsideSql();
+      beforePost = clock.instant();
+      if (!beforePost.isBefore(dispatch.validUntil())) {
+        throw new ExpiredBeforePost(dispatch.requestId(), beforePost);
+      }
+      if (!claimWindowAvailable(beforePost, dispatch.validUntil()))
+        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+      intent = stripe.paymentIntents().confirm(intent.getId(), params, confirmOptions);
     }
     validateIntent(
         intent,
@@ -449,6 +458,10 @@ public final class StripeHostingFirstInvoicePaymentClient {
       throw new IllegalArgumentException("Bounded whole-millisecond provider timeout required");
     }
     return Math.toIntExact(value.toMillis());
+  }
+
+  public Duration confirmationTransportBudget() {
+    return claimSafetyMargin;
   }
 
   private boolean claimWindowAvailable(Instant now, Instant validUntil) {

@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.region-transfer-receipt.v1",
   "resourcePath": "redis/lua/game-session-region-transfer-receipt.lua",
-  "sha256": "c86d20e0915ee6a46ccd634e033556c069354e7a3e4a1e013dc81f9fb291f202",
+  "sha256": "a64b67e03801dc8f44a321b6d9572632c79f3408b74bfb3635a970b43be41a72",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -91,7 +91,7 @@
   ],
   "resetSensitivity": "CLUSTER",
   "lossClass": "EMPTY_REDIS_COLD_START_OR_RESET",
-  "tailLossBehavior": "Outcome effects depend on the incoming action and prior state. PREPARE on an absent receipt creates PREPARED; PREPARE on an existing PREPARED receipt returns the same PREPARED tuple without mutation. APPLY over an exact CLOSED or COMMITTED execution seals the receipt as APPLIED on its first submission; later OBSERVE returns the same terminal tuple without mutation. Each durable issued nonce permits one PREPARE submission on a non-reconnecting connection. SQL seals only the actual observed issued winning nonce and issues APPLY once. Every later attempt is read-only OBSERVE. Missing, malformed or restored PREPARED receipts after issuance stay held; retained APPLIED requires exact current target evidence and cannot recreate a missing target. A historical UUID-only dispatch never authorizes another FENCE submission; the capacity owner may complete the handoff without resending only after it verifies and retains the exact `CLOSED` or `COMMITTED` outcome. The handoff remains held when that qualifying evidence is unavailable. Protected-incarnation checks remain mandatory; no same-epoch storage continuity is inferred.",
+  "tailLossBehavior": "The first result element distinguishes mutations from observations. PREPARED (1) creates the receipt. PREPARATION_OBSERVED (2) reads an existing receipt without mutation. FENCED (5) installs the fence and seals the receipt. EXACT_REPLAY (7 CLOSED, 8 FENCED_INDETERMINATE, 9 COMMITTED) reads an exact current execution with an APPLIED receipt. TERMINAL_RECEIPT_SEALED (10 CLOSED, 11 COMMITTED) seals only the receipt as APPLIED against an exact terminal execution. Each durable issued nonce permits one PREPARE submission on a non-reconnecting connection. SQL seals only the actual observed issued winning nonce and issues APPLY once. Every later attempt is read-only OBSERVE. Missing, malformed or restored PREPARED receipts after issuance stay held; retained APPLIED requires exact current target evidence and cannot recreate a missing target. A historical UUID-only dispatch never authorizes another FENCE submission. Readback can prove custody with an exact current FENCED_INDETERMINATE marker bearing the same dispatch ID or independently qualified and retained CLOSED or COMMITTED evidence. The handoff remains held when qualifying evidence is unavailable. Protected-incarnation checks remain mandatory; no same-epoch storage continuity is inferred.",
   "compatibilityLevel": "REQUIRES_CLUSTER_RESET",
   "supportedCoexistence": [
     {

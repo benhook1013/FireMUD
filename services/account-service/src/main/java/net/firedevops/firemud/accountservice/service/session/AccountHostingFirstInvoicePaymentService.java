@@ -241,7 +241,25 @@ public final class AccountHostingFirstInvoicePaymentService {
                           throw new IllegalStateException(
                               "Exact first-invoice billing binding required");
                         }
-                        return payments.claimCommand(dispatch, actor.accountId());
+                        return payments.claimCommand(
+                            dispatch, actor.accountId(), provider.confirmationTransportBudget());
+                      }),
+              claim ->
+                  actors.withCurrentAccount(
+                      bearer,
+                      actor -> {
+                        var evidence =
+                            reauthentication.requireCurrentBillingEvidenceLocked(
+                                dispatch.reauthenticationEvidenceId(),
+                                actor.accountId(),
+                                dispatch.authorizationRequestId());
+                        payments.authorizeClaimedDispatch(
+                            dispatch,
+                            claim,
+                            actor.accountId(),
+                            evidence,
+                            provider.confirmationTransportBudget());
+                        return null;
                       }));
       if (handoff.clientSecret() != null) {
         actors.withCurrentAccount(

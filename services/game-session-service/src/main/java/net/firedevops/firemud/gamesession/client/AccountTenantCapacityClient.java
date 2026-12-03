@@ -1,9 +1,15 @@
 package net.firedevops.firemud.gamesession.client;
 
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
 import io.grpc.Context;
 import io.grpc.Contexts;
 import io.grpc.Deadline;
+import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
 import io.grpc.ManagedChannel;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
@@ -117,45 +123,92 @@ public final class AccountTenantCapacityClient
         request,
         absoluteDeadlineMillis,
         (stub, wire) -> {
-          // Never commit a send claim the call could no longer use; only the claim's own commit
-          // latency can separate it from the Account call.
+          // Never acquire a durable claim when the original RPC budget is already exhausted.
           Deadline rpcDeadline = stub.getCallOptions().getDeadline();
           long sampledMillis = clock.millis();
           long remainingMillis = rpcDeadline.timeRemaining(TimeUnit.MILLISECONDS);
           if (remainingMillis <= 0) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
-          if (Context.current().isCancelled()) throw Status.CANCELLED.asRuntimeException();
+          Context caller = Context.current();
+          if (caller.isCancelled()) throw Status.CANCELLED.asRuntimeException();
           long sendClaimDeadlineMillis =
               Math.min(absoluteDeadlineMillis, Math.addExact(sampledMillis, remainingMillis));
           SendClaim claim = authorize.apply(sendClaimDeadlineMillis, rpcDeadline);
-          SendDisposition disposition = claim.disposition();
-          boolean enteringStub = false;
-          try {
-            Status stopped =
-                rpcDeadline.isExpired()
-                    ? Status.DEADLINE_EXCEEDED
-                    : Contexts.statusFromCancelled(Context.current());
-            if (stopped != null) {
-              if (disposition == SendDisposition.AUTHORIZE_NEW) {
-                throw new SendClaimNotInvoked(request, stopped);
+          return switch (claim.disposition()) {
+            case AUTHORIZE_NEW -> {
+              var send = new CreatingSendBoundary(request, claim, rpcDeadline, caller);
+              try {
+                send.requireOpen();
+                yield readCommitResult(
+                    request, stub.withInterceptors(send).commitTenantCapacityAdmission(wire));
+              } finally {
+                // Unexpected setup or RPC failures cannot supply a typed local stop.
+                send.finish(true);
               }
-              throw stopped.asRuntimeException();
             }
-            enteringStub = true;
-          } finally {
-            if (disposition == SendDisposition.AUTHORIZE_NEW) claim.finish().accept(enteringStub);
-          }
-          return switch (disposition) {
-            case AUTHORIZE_NEW ->
-                readCommitResult(request, stub.commitTenantCapacityAdmission(wire));
-            case READ_RETAINED -> readRetainedReservationOrDenial(stub, wire, request);
+            case READ_RETAINED -> {
+              Status stopped = localStop(rpcDeadline, caller);
+              if (stopped != null) throw stopped.asRuntimeException();
+              yield readRetainedReservationOrDenial(stub, wire, request);
+            }
             case EXPIRED_UNSENT -> throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           };
         });
   }
 
-  /** Local evidence that a committed creating claim never entered the Account RPC stub. */
+  private static Status localStop(Deadline deadline, Context caller) {
+    return deadline.isExpired() ? Status.DEADLINE_EXCEEDED : Contexts.statusFromCancelled(caller);
+  }
+
+  /** Per-call interceptor on the synchronous creating unary RPC. */
+  private static final class CreatingSendBoundary implements ClientInterceptor {
+    private final Request request;
+    private final SendClaim claim;
+    private final Deadline deadline;
+    private final Context caller;
+    private boolean finished;
+
+    private CreatingSendBoundary(
+        Request request, SendClaim claim, Deadline deadline, Context caller) {
+      this.request = request;
+      this.claim = claim;
+      this.deadline = deadline;
+      this.caller = caller;
+    }
+
+    @Override
+    public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+        MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
+      return new SimpleForwardingClientCall<>(next.newCall(method, options)) {
+        @Override
+        public void sendMessage(ReqT message) {
+          // Call setup can consume the remaining budget. Only this call can hand the creating
+          // request to gRPC, so a stop here proves that the Account handler cannot receive it.
+          requireOpen();
+          finish(true);
+          super.sendMessage(message);
+        }
+      };
+    }
+
+    private void requireOpen() {
+      Status stopped = localStop(deadline, caller);
+      if (stopped != null) {
+        finish(false);
+        throw new SendClaimNotInvoked(request, stopped);
+      }
+    }
+
+    private void finish(boolean mayHaveSent) {
+      if (!finished) {
+        finished = true;
+        claim.finish().accept(mayHaveSent);
+      }
+    }
+  }
+
+  /** Local evidence that the Account creating request body was never handed to gRPC. */
   public static final class SendClaimNotInvoked extends StatusRuntimeException {
     private final UUID attemptId;
     private final String mutationDigest;

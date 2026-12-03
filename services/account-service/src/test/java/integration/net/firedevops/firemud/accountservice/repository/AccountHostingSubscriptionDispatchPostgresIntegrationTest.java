@@ -196,7 +196,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         open.prepareConfirmationDispatch(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     in(
         another.transaction(),
-        () -> open.payments().claimCommand(dispatch, open.invoice().ownerAccountId()));
+        () ->
+            open.payments()
+                .claimCommand(
+                    dispatch,
+                    open.invoice().ownerAccountId(),
+                    open.provider().confirmationTransportBudget()));
     Long claimTransaction =
         another
             .dsl()
