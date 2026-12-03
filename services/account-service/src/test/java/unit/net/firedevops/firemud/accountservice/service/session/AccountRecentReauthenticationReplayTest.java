@@ -59,7 +59,8 @@ class AccountRecentReauthenticationReplayTest {
         AccountRecentReauthenticationPolicy.resolve(
             new AccountRecentReauthenticationPolicy.PlatformValue(1L, 300L, 30L),
             new AccountRecentReauthenticationPolicy.DeploymentValue(1L, 300L, 30L));
-    when(f.policies.resolveCurrentForGameCreation()).thenReturn(policy);
+    when(f.policies.resolveCurrentForPurpose(AccountRecentReauthenticationPolicy.PURPOSE))
+        .thenReturn(policy);
     var scope = AuthorityScope.account(f.account);
     var authority = new ScopeState(scope, 2L, 3L, new IssuanceFence(f.account, 5L, 7L));
     when(f.generations.read(scope)).thenReturn(authority);
