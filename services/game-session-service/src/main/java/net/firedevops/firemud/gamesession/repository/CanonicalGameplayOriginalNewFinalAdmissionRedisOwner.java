@@ -49,6 +49,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
   static final long CAPACITY_EXECUTION_CLOSED_OBSERVED = 7L;
   static final long CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED = 8L;
   static final long CAPACITY_EXECUTION_COMMITTED_OBSERVED = 9L;
+  private static final long TRANSFER_RECEIPT_PREPARED = 1L;
+  private static final long TRANSFER_RECEIPT_PREPARATION_OBSERVED = 2L;
+  private static final long TRANSFER_RECEIPT_SEALED_CLOSED = 10L;
+  private static final long TRANSFER_RECEIPT_SEALED_COMMITTED = 11L;
 
   private static final String PRINCIPAL = "gamesession_coord_app";
   private static final int MAX_SCRIPT_BYTES = 48 * 1024;
@@ -459,13 +463,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       long deadline) {
     ReceiptResult observed =
         receiptAction("PREPARE", execution, candidate, assignment, dispatch, deadline);
-    if (observed.code() != 1 || observed.applied()) throw unavailable();
     return new PreparedTransferReceipt(
         execution.digest(),
         dispatch.receiptId(),
         observed.nonce(),
         dispatch.incarnationDigest(),
-        observed.applied(),
+        false,
         deadline,
         clock);
   }
@@ -479,7 +482,6 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     if (!dispatch.sealed()) throw unavailable();
     ReceiptResult result =
         receiptAction("APPLY_ONCE", execution, candidate, assignment, dispatch, deadline);
-    if (!result.applied()) throw unavailable();
     return result.code();
   }
 
@@ -493,7 +495,6 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     ReceiptResult result =
         receiptAction(
             "OBSERVE", execution, candidate, assignment, dispatch, deadline, retainedConnection);
-    if (!result.applied()) throw unavailable();
     return result.code();
   }
 
@@ -639,11 +640,32 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       } catch (IllegalArgumentException invalid) {
         throw unavailable();
       }
-      if (!winner.toString().equals(returnedNonce)) throw unavailable();
+      if (!winner.toString().equals(returnedNonce) || winner.equals(new UUID(0, 0)))
+        throw unavailable();
       String state = new String(stateBytes, StandardCharsets.US_ASCII);
-      if (!"PREPARED".equals(state) && !"APPLIED".equals(state)) throw unavailable();
-      if (!"PREPARE".equals(action) && !winner.equals(nonce)) throw unavailable();
-      return new ReceiptResult(code, winner, "APPLIED".equals(state));
+      if ("PREPARE".equals(submittedAction) || "READ_PREPARED".equals(submittedAction)) {
+        boolean created =
+            "PREPARE".equals(submittedAction)
+                && code == TRANSFER_RECEIPT_PREPARED
+                && winner.equals(nonce);
+        if (!"PREPARED".equals(state)
+            || (!created && code != TRANSFER_RECEIPT_PREPARATION_OBSERVED)) throw unavailable();
+        return new ReceiptResult(code, winner);
+      }
+      if (!"APPLIED".equals(state) || !winner.equals(nonce)) throw unavailable();
+      if ("APPLY".equals(submittedAction)) {
+        if (code == TRANSFER_RECEIPT_SEALED_CLOSED) code = CAPACITY_EXECUTION_CLOSED_OBSERVED;
+        else if (code == TRANSFER_RECEIPT_SEALED_COMMITTED)
+          code = CAPACITY_EXECUTION_COMMITTED_OBSERVED;
+        else if (code == CAPACITY_EXECUTION_FENCED_INDETERMINATE)
+          return new ReceiptResult(code, winner);
+      } else if (!"OBSERVE".equals(submittedAction)) {
+        throw unavailable();
+      }
+      if (code != CAPACITY_EXECUTION_CLOSED_OBSERVED
+          && code != CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED
+          && code != CAPACITY_EXECUTION_COMMITTED_OBSERVED) throw unavailable();
+      return new ReceiptResult(code, winner);
     } finally {
       wipe(script);
       if (connection != null && retainedConnection == null)
@@ -666,7 +688,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     }
   }
 
-  private record ReceiptResult(long code, UUID nonce, boolean applied) {}
+  private record ReceiptResult(long code, UUID nonce) {}
 
   static final class PreparedTransferReceipt {
     private final String executionDigest;

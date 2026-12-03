@@ -999,6 +999,19 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     }
 
     List<CanonicalGameplayRegionOwnerTransferRepository.Item> captureAndFence(UUID id) {
+      return transfers.within(
+          transferDeadline(),
+          budget -> {
+            var page = transfers.capture(id);
+            assertThat(page.size()).isLessThanOrEqualTo(32);
+            var owner = capacity(sql);
+            for (var item : page) fence(item, owner, budget);
+            return page;
+          });
+    }
+
+    // Stage a large census fixture without requiring every physical fence to fit one operation.
+    List<CanonicalGameplayRegionOwnerTransferRepository.Item> stageFencedPage(UUID id) {
       var page = transfers.within(transferDeadline(), ignored -> transfers.capture(id));
       assertThat(page.size()).isLessThanOrEqualTo(32);
       for (var item : page) fence(item);
@@ -1012,19 +1025,27 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     void fence(
         CanonicalGameplayRegionOwnerTransferRepository.Item item,
         CanonicalGameplayOriginalNewCapacityExecutionOwner owner) {
-      long deadline = transferDeadline();
       transfers.within(
-          deadline,
+          transferDeadline(),
           budget -> {
-            var before =
-                receiver.observeForRegionOwnerTransfer(item.transferId(), item.ordinal(), deadline);
-            var dispatch = transfers.fenceDispatch(item, before);
-            var actual = owner.forTransferBudget(budget).fenceForTransfer(item, dispatch, deadline);
-            var after =
-                receiver.observeForRegionOwnerTransfer(item.transferId(), item.ordinal(), deadline);
-            transfers.retainFence(item, actual, before, after);
+            fence(item, owner, budget);
             return null;
           });
+    }
+
+    private void fence(
+        CanonicalGameplayRegionOwnerTransferRepository.Item item,
+        CanonicalGameplayOriginalNewCapacityExecutionOwner owner,
+        CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      var before =
+          receiver.observeForRegionOwnerTransfer(item.transferId(), item.ordinal(), budget);
+      var dispatch = transfers.fenceDispatch(item, before);
+      var actual =
+          owner
+              .forTransferBudget(budget)
+              .fenceForTransfer(item, dispatch, budget.absoluteDeadlineMillis());
+      var after = receiver.observeForRegionOwnerTransfer(item.transferId(), item.ordinal(), budget);
+      transfers.retainFence(item, actual, before, after);
     }
 
     void verifyPage(UUID id) {
@@ -1035,14 +1056,36 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
             var page = transfers.page(id, cursor);
             assertThat(page.size()).isLessThanOrEqualTo(32);
             var owner = capacity(sql).forTransferBudget(budget);
-            for (var item : page) {
-              var before = receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
-              var actual = owner.readTransferFence(item, budget.absoluteDeadlineMillis());
-              var after = receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
-              transfers.retainVerification(item, actual, before, after);
-            }
+            for (var item : page) verifyItem(item, owner, budget);
             return null;
           });
+    }
+
+    // Exercise page and cursor persistence without making fixture setup a throughput assertion.
+    void stageVerifiedPage(UUID id) {
+      var page =
+          transfers.within(
+              transferDeadline(), ignored -> transfers.page(id, transfers.verificationCursor(id)));
+      assertThat(page.size()).isLessThanOrEqualTo(32);
+      for (var item : page) {
+        transfers.within(
+            transferDeadline(),
+            budget -> {
+              verifyItem(item, capacity(sql).forTransferBudget(budget), budget);
+              return null;
+            });
+      }
+    }
+
+    private void verifyItem(
+        CanonicalGameplayRegionOwnerTransferRepository.Item item,
+        CanonicalGameplayOriginalNewCapacityExecutionOwner owner,
+        CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      var before =
+          receiver.observeForRegionOwnerTransfer(item.transferId(), item.ordinal(), budget);
+      var actual = owner.readTransferFence(item, budget.absoluteDeadlineMillis());
+      var after = receiver.observeForRegionOwnerTransfer(item.transferId(), item.ordinal(), budget);
+      transfers.retainVerification(item, actual, before, after);
     }
 
     CanonicalGameplayRegionRuntimeStatus install(UUID id) {

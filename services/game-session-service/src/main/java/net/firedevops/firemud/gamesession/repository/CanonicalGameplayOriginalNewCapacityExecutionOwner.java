@@ -732,14 +732,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       if (!"NOT_EXECUTED_AFTER_AUTHORIZATION".equals(proof.disposition())) throw unavailable();
       return;
     }
-    requireClosedTransition(transition);
-    if ("ABORTED".equals(transition.get("status", String.class))) {
-      var abort =
-          CanonicalGameplayBindingInventoryRepository
-              .readRetainedDefinitiveFirstNewAccountAbortSourceInTransaction(
-                  sql(), execution.transitionId(), false);
-      if (!abort.isAccountAborted()) throw unavailable();
-    }
+    requireClosureSource(execution, transition);
     var candidate =
         CanonicalGameplayOriginalNewCandidate.parseCanonical(
             transition.get("original_new_candidate_bytes", byte[].class));
@@ -764,7 +757,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     Map<String, byte[]> physical = readExecution(execution, assignment.tenantGameplayTag());
     exactPhysicalBinding(physical, execution, "CLOSED");
     try {
-      requireCandidateAndIndexes(row, candidate, null, execution);
+      requireCandidateAndIndexes(row, candidate, null, execution, assignment);
     } catch (IllegalStateException servingProofUnavailable) {
       if (result != CAPACITY_EXECUTION_CLOSED_OBSERVED) throw servingProofUnavailable;
       // Serving retirement may follow another exact close. Only independently retained SQL and
@@ -774,6 +767,21 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         throw servingProofUnavailable;
       return;
     }
+    retainClosed(execution);
+  }
+
+  private void requireClosureSource(OriginalNewCapacityExecution execution, Record transition) {
+    requireClosedTransition(transition);
+    if ("ABORTED".equals(transition.get("status", String.class))) {
+      var abort =
+          CanonicalGameplayBindingInventoryRepository
+              .readRetainedDefinitiveFirstNewAccountAbortSourceInTransaction(
+                  sql(), execution.transitionId(), false);
+      if (!abort.isAccountAborted()) throw unavailable();
+    }
+  }
+
+  private void retainClosed(OriginalNewCapacityExecution execution) {
     byte[] proof =
         execution.terminalEvidence(
             "NOT_EXECUTED_AFTER_AUTHORIZATION",
@@ -1053,7 +1061,12 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
               .digest()
               .equals(transition.get("original_new_capacity_execution_digest", String.class))
           || finalDigest == null) throw unavailable();
-      requireCandidateAndIndexes(row, candidate, finalDigest, execution);
+      requireCandidateAndIndexes(
+          row,
+          candidate,
+          finalDigest,
+          execution,
+          scopedTags().readAssignmentForRetainedCapacityExecution(execution.transitionId()));
       disposition = "COMMITTED";
       physicalDigest = "sha256:" + finalDigest;
       receiptDigest = receiptDigest(transition, execution);
@@ -1165,9 +1178,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       if (result == CAPACITY_EXECUTION_COMMITTED_OBSERVED) {
         retainCommittedBeforeCleanup(execution.request(), execution.reservation(), deadline);
       } else if (result == CAPACITY_EXECUTION_CLOSED_OBSERVED) {
-        if ("CLOSED".equals(retained.get("status", String.class)))
-          readExact(execution.request(), execution.reservation(), false);
-        else closeOriginalAttempt(execution.request(), execution.reservation());
+        retainObservedClosedForTransfer(item);
       } else if (result != CAPACITY_EXECUTION_FENCED_INDETERMINATE
           && result != CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED) throw unavailable();
       return readTransferFence(item, deadline);
@@ -1184,8 +1195,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         exactPhysicalBinding(physical, execution, state);
         retainCommittedBeforeCleanup(execution.request(), execution.reservation(), deadline);
       } else if ("CLOSED".equals(state)) {
-        exactPhysicalBinding(physical, execution, state);
-        closeOriginalAttempt(execution.request(), execution.reservation());
+        retainObservedClosedForTransfer(item);
       }
       return readTransferFence(item, deadline);
     }
@@ -1207,14 +1217,36 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       // Merely seeing a COMMITTED hash must not release old-generation custody.
       retainCommittedBeforeCleanup(execution.request(), execution.reservation(), deadline);
     } else if (result == CAPACITY_EXECUTION_CLOSED_OBSERVED) {
-      if ("CLOSED".equals(row.get("status", String.class))) {
-        readExact(execution.request(), execution.reservation(), false);
-      } else {
-        closeOriginalAttempt(execution.request(), execution.reservation());
-      }
+      retainObservedClosedForTransfer(item);
     } else if (result != CAPACITY_EXECUTION_FENCED_INDETERMINATE
         && result != CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED) throw unavailable();
     return readTransferFence(item, deadline);
+  }
+
+  private void retainObservedClosedForTransfer(
+      CanonicalGameplayRegionOwnerTransferRepository.Item item) {
+    var execution = item.execution();
+    Record row = find(sql(), execution);
+    if (row == null) throw unavailable();
+    exact(row, execution);
+    if ("CLOSED".equals(row.get("status", String.class))) {
+      if (!"NOT_EXECUTED_AFTER_AUTHORIZATION"
+          .equals(readExact(execution.request(), execution.reservation(), false).disposition()))
+        throw unavailable();
+      return;
+    }
+    Record transition = transition(execution);
+    requireClosureSource(execution, transition);
+    if (!Arrays.equals(
+        item.candidate().canonicalBytes(),
+        transition.get("original_new_candidate_bytes", byte[].class))) throw unavailable();
+    var assignment = item.assignment();
+    CanonicalGameplayCapacityEvidenceBudget.requireCharge(
+        sql(), execution, assignment.tenantGameplayTag());
+    exactPhysicalBinding(
+        readExecution(execution, assignment.tenantGameplayTag()), execution, "CLOSED");
+    requireCandidateAndIndexes(row, item.candidate(), null, execution, assignment);
+    retainClosed(execution);
   }
 
   /** Read only. In particular, a lost/reset denying hash is never recreated by verification. */
@@ -1262,7 +1294,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 retained,
                 candidate,
                 receipt.get("original_new_final_session_sha256", String.class),
-                execution);
+                execution,
+                item.assignment());
         if (!sessionSha1.equals(text(physical.get("sessionSha1")))
             || !Long.toString(receipt.get("original_new_admission_at_ms", Long.class))
                 .equals(text(physical.get("admissionAt")))
@@ -1382,11 +1415,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Record row,
       CanonicalGameplayOriginalNewCandidate candidate,
       String expectedFinalDigest,
-      OriginalNewCapacityExecution execution) {
-    var assignment =
-        "ABORTED".equals(transition(execution).get("status", String.class))
-            ? scopedTags().assignmentForRetainedCapacityExecution(execution.transitionId())
-            : scopedTags().assignmentForTransition(execution.transitionId());
+      OriginalNewCapacityExecution execution,
+      CanonicalGameplayTenantGameplayTagRepository.Assignment assignment) {
     if (!assignment.tenantGameplayTag().equals(row.get("tenant_gameplay_tag", String.class)))
       throw unavailable();
     var binding = candidate.bindingIdentity();

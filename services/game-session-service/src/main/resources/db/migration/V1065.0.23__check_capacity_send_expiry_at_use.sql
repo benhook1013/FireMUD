@@ -200,6 +200,34 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION guard_gs_original_capacity_abort() RETURNS TRIGGER LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Original capacity abort requires READ COMMITTED' USING ERRCODE='23514';
+    END IF;
+    -- The transition update conflicts with the precharge and send-claim FOR SHARE locks.
+    -- Read committed gives this check a fresh view after that wait, without locking charges.
+    IF EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        WHERE c.admission_id=OLD.transition_id AND c.tenant_id=OLD.tenant_id
+          AND c.request_id=OLD.admission_request_id AND c.candidate_digest=OLD.original_new_candidate_digest
+          AND c.account_send_state='MAY_HAVE_SENT' AND c.account_denial_id IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM game_session_original_new_capacity_execution e
+              WHERE e.admission_attempt_id=c.admission_attempt_id)
+    ) THEN
+        RAISE EXCEPTION 'Original capacity abort requires settlement of its possible send' USING ERRCODE='23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER gs_original_capacity_abort_guard
+    AFTER UPDATE ON game_session_canonical_binding_transition
+    FOR EACH ROW WHEN (
+        OLD.status='PROVISIONAL' AND NEW.status='ABORTED' AND OLD.original_new_candidate_digest IS NOT NULL
+    )
+    EXECUTE FUNCTION guard_gs_original_capacity_abort();
+
 -- A proven local skipped send is terminal even while the original send window remains open.
 CREATE OR REPLACE FUNCTION gs_region_has_unsettled_capacity_charge(
     p_tenant UUID, p_game UUID, p_region UUID)
