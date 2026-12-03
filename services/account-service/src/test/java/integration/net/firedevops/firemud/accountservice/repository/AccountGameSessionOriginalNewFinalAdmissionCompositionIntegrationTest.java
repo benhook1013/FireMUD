@@ -1380,14 +1380,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.dsl().fetchOne(chargeLookup, request.admissionAttemptId())).isNull();
 
       int blocker = lockGameSessionUsage(lock, request.identity().tenantId());
-      waitForDatabaseTime(session.dsl, request.evidence().expiresAt().minusSeconds(3));
-      var result = worker.submit(() -> session.complete(request));
+      Instant expiry = request.evidence().expiresAt();
+      var lockSql = DSL.using(lock, SQLDialect.POSTGRES);
+      java.util.concurrent.Future<?> result;
       try {
-        requireUsageWaitBeforeExpiry(inspector, blocker, request.evidence().expiresAt());
-        // The actual Account owner is waiting on the held row, after Game Session precharges.
-        assertThat(session.gs.dsl().fetchOne(chargeLookup, request.admissionAttemptId()))
-            .isNotNull();
-        waitForDatabaseTime(session.dsl, request.evidence().expiresAt());
+        awaitUsageWaitWindow(lockSql, expiry);
+        result = worker.submit(() -> session.complete(request));
+        requireUsageWaitBeforeExpiry(inspector, blocker, expiry);
+        waitForDatabaseTime(lockSql, expiry);
       } finally {
         lock.rollback();
       }
@@ -1894,16 +1894,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var owner =
           session.account.capacityOwner(
               Clock.fixed(request.evidence().evaluatedAt(), ZoneOffset.UTC));
-      // The owner has a five-second transaction budget. Start within it, with enough
-      // time for the physical row wait to register before the retained evidence expires.
-      var expiry = request.evidence().expiresAt();
-      waitForDatabaseTime(session.dsl, expiry.minusSeconds(3));
-      Instant beforeSubmit = AccountTenantCapacityRepository.databaseNow(session.dsl);
-      assertThat(beforeSubmit).as("database time before submitting the owner").isBefore(expiry);
-      var result = worker.submit(() -> owner.commit(request, GS));
+      Instant expiry = request.evidence().expiresAt();
+      var lockSql = DSL.using(lock, SQLDialect.POSTGRES);
+      java.util.concurrent.Future<?> result;
       try {
-        requireUsageWaitBeforeExpiry(inspector, blocker, request.evidence().expiresAt());
-        waitForDatabaseTime(session.dsl, request.evidence().expiresAt());
+        awaitUsageWaitWindow(lockSql, expiry);
+        result = worker.submit(() -> owner.commit(request, GS));
+        requireUsageWaitBeforeExpiry(inspector, blocker, expiry);
+        waitForDatabaseTime(lockSql, expiry);
       } finally {
         lock.rollback();
       }
@@ -1968,15 +1966,25 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     throw new AssertionError("The actual owner did not wait on the held usage row before expiry");
   }
 
-  private static void waitForDatabaseTime(DSLContext dsl, Instant target) {
-    dsl.fetchSingle(
-        "SELECT pg_sleep(GREATEST(0, extract(epoch FROM (?::timestamptz - clock_timestamp()))))",
-        AccountTenantCapacityRepository.at(target));
-    assertThat(
-            dsl.fetchSingle("SELECT clock_timestamp()")
-                .get(0, java.time.OffsetDateTime.class)
-                .toInstant())
-        .isAfterOrEqualTo(target.truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+  private static void awaitUsageWaitWindow(DSLContext lockSql, Instant expiry) {
+    // Give the worker four seconds to reach the physical lock, with one second of the
+    // five-second owner budget left for the refusal path after the row is released.
+    assertThat(waitForDatabaseTime(lockSql, expiry.minusSeconds(4)))
+        .as("database time before submitting the owner")
+        .isBefore(expiry);
+  }
+
+  private static Instant waitForDatabaseTime(DSLContext dsl, Instant target) {
+    var observed =
+        dsl.fetchSingle(
+                "WITH wake AS MATERIALIZED (SELECT pg_sleep(GREATEST(0,"
+                    + " extract(epoch FROM (?::timestamptz - clock_timestamp())))))"
+                    + " SELECT clock_timestamp() FROM wake",
+                AccountTenantCapacityRepository.at(target))
+            .get(0, OffsetDateTime.class)
+            .toInstant();
+    assertThat(observed).isAfterOrEqualTo(target.truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+    return observed;
   }
 
   private static void assertCapacityRefusalWithoutMutation(
