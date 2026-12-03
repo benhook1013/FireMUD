@@ -225,10 +225,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     ConnectionProvider provider = mock();
     Connection raw = mock();
     when(provider.acquire()).thenReturn(raw);
-    var wall = new AtomicLong(10_000L);
+    long startedMillis = 10_000L;
+    long deadlineMillis = startedMillis + 5_000L;
+    var expiredWorker = new AtomicReference<Thread>();
     Clock clock = mock();
-    when(clock.millis()).thenAnswer(ignored -> wall.get());
-    long deadlineMillis = wall.get() + 5_000L;
+    // Expire only the resource worker's clock read. The caller keeps waiting for the guard
+    // refusal and its rollback without racing to cancel the loan itself.
+    when(clock.millis())
+        .thenAnswer(ignored ->
+            Thread.currentThread() == expiredWorker.get() ? deadlineMillis : startedMillis);
     DSLContext source = source(provider);
     var guardEntered = new CompletableFuture<Thread>();
     var expireGuard = new CountDownLatch(1);
@@ -252,7 +257,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                                           () -> {
                                             guardEntered.complete(Thread.currentThread());
                                             awaitUninterruptibly(expireGuard);
-                                            wall.set(deadlineMillis);
+                                            expiredWorker.set(Thread.currentThread());
                                           })
                                       .configuration()
                                       .connectionProvider();
@@ -269,19 +274,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     Thread worker;
     try {
       worker = guardEntered.get(2, TimeUnit.SECONDS);
-      Awaitility.await()
-          .atMost(2, TimeUnit.SECONDS)
-          .until(() ->
-              caller.getState() == Thread.State.TIMED_WAITING
-                  && java.util.Arrays.stream(caller.getStackTrace())
-                      .anyMatch(frame ->
-                          frame.getClassName().equals(CompletableFuture.class.getName())
-                              && frame.getMethodName().equals("timedGet")));
     } finally {
       expireGuard.countDown();
     }
     assertThat(callerFailure.get(2, TimeUnit.SECONDS))
         .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+    assertThat(caller.join(Duration.ofSeconds(2))).isTrue();
     assertThat(worker.join(Duration.ofSeconds(2))).as("physical SQL cleanup finished").isTrue();
     assertThat(commitFailure.get(2, TimeUnit.SECONDS))
         .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);

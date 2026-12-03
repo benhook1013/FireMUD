@@ -12,7 +12,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.UnknownFieldSet;
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -62,6 +64,27 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
       verify(stub).withMaxOutboundMessageSize(8192);
       verify(stub).readPreseededActorRuntimeReference(request());
       verify(stub, never()).readPreseededActorAssignmentReceipt(any());
+    }
+  }
+
+  @Test
+  void suppliedDeadlineBoundsReadAndExpiredDeadlineRefusesBeforeNetwork() throws Exception {
+    var stub = stub();
+    Deadline callerDeadline = Deadline.after(5, TimeUnit.SECONDS);
+    when(stub.withDeadline(callerDeadline)).thenReturn(stub);
+    when(stub.readPreseededActorRuntimeReference(request()))
+        .thenReturn(assignedResponse(request()));
+    try (var client = client(stub)) {
+      assertThatThrownBy(() -> client.read(request(), Deadline.after(0, TimeUnit.NANOSECONDS)))
+          .isInstanceOfSatisfying(
+              io.grpc.StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      verify(stub, never()).readPreseededActorRuntimeReference(any());
+      assertThat(client.read(request(), callerDeadline).runtimeEntityId().value()).isEqualTo(7301);
+      verify(stub).withDeadline(callerDeadline);
+      verify(stub).readPreseededActorRuntimeReference(request());
     }
   }
 

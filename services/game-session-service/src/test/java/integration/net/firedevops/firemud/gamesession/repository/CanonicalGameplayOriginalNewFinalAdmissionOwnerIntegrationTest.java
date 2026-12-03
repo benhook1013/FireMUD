@@ -95,21 +95,23 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 "controlled-image"),
             java.time.Duration.ofSeconds(30),
             CLOCK);
+    var acknowledgedBridge = regionBinding.acknowledgement().obligation();
+    byte[] sessionBindingKey =
+        ascii(
+            CanonicalGameplayRegionRedisKeys.sessionBinding(
+                original.status.tenantId(),
+                original.status.gameInstanceId(),
+                original.status.regionId(),
+                acknowledgedBridge.runtimeEntityId()));
+    byte[] sessionBindingBefore = admin.dump(sessionBindingKey);
+    assertThat(sessionBindingBefore).isNotNull();
+    assertThat(admin.pexpiretime(sessionBindingKey)).isEqualTo(-1L);
     assertThat(admin.pexpire(ascii(original.grant.key()), 0)).isTrue();
     var installed =
         successor.installForTransition(
             null, fixture.transitionId(), sources.request, transfer, deadline());
     assertThat(installed.status.executorFence()).isGreaterThan(original.status.executorFence());
-    var acknowledgedBridge = regionBinding.acknowledgement().obligation();
-    byte[] sessionBindingKey =
-        ascii(
-            CanonicalGameplayRegionRedisKeys.sessionBinding(
-                installed.status.tenantId(),
-                installed.status.gameInstanceId(),
-                installed.status.regionId(),
-                acknowledgedBridge.runtimeEntityId()));
-    byte[] sessionBindingBefore = admin.dump(sessionBindingKey);
-    assertThat(sessionBindingBefore).isNotNull();
+    assertThat(admin.dump(sessionBindingKey)).containsExactly(sessionBindingBefore);
     assertThat(admin.pexpiretime(sessionBindingKey)).isEqualTo(-1L);
     assertThatThrownBy(() ->
             new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity)

@@ -551,7 +551,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     try (var workers = Executors.newVirtualThreadPerTaskExecutor();
         var caller = Context.current().withCancellation()) {
       var busy = new ArrayList<SlotHolder>();
-      try {
+      try (AutoCloseable cleanup =
+          () -> {
+            allowCommitReturn.countDown();
+            allowSettlementRetry.countDown();
+            releaseSlotHolders(releaseOtherSlots, busy);
+          }) {
         for (int slot = 0; slot < otherSlots; slot++) {
           busy.add(startSlotHolder(workers, otherSlotsAdmitted, releaseOtherSlots));
         }
@@ -654,12 +659,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 return false;
               }
             });
-      } finally {
-        allowCommitReturn.countDown();
-        allowSettlementRetry.countDown();
-        releaseOtherSlots.complete(null);
       }
-      for (var holder : busy) holder.awaitExit();
     }
   }
 
@@ -700,7 +700,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           var context = Context.current().withCancellation()) {
         var busy = new ArrayList<SlotHolder>();
         var probe = new AtomicReference<RuntimeException>();
-        try {
+        try (AutoCloseable cleanup = () -> releaseSlotHolders(releaseOtherSlots, busy)) {
           for (int slot = 0; slot < otherSlotCount; slot++) {
             busy.add(startSlotHolder(workers, otherSlotsAdmitted, releaseOtherSlots));
           }
@@ -762,10 +762,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           org.awaitility.Awaitility.await()
               .atMost(5, TimeUnit.SECONDS)
               .untilAsserted(() -> assertThat(slots.availablePermits()).isEqualTo(1));
-        } finally {
-          releaseOtherSlots.complete(null);
         }
-        for (var holder : busy) holder.awaitExit();
       }
       var slotsField =
           CanonicalGameplayOriginalNewCapacityExecutionBudget.class.getDeclaredField("OPERATIONS");
@@ -792,6 +789,22 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     }
   }
 
+  private static void releaseSlotHolders(
+      CompletableFuture<Void> release, Iterable<SlotHolder> holders) throws Exception {
+    release.complete(null);
+    Throwable failure = null;
+    for (var holder : holders) {
+      try {
+        holder.awaitExit();
+      } catch (Exception | AssertionError cleanupFailure) {
+        if (failure == null) failure = cleanupFailure;
+        else failure.addSuppressed(cleanupFailure);
+      }
+    }
+    if (failure instanceof Exception exception) throw exception;
+    if (failure instanceof AssertionError assertion) throw assertion;
+  }
+
   private static SlotHolder startSlotHolder(
       ExecutorService workers, CountDownLatch admitted, CompletableFuture<Void> release) {
     var callbackThread = new CompletableFuture<Thread>();
@@ -803,8 +816,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 CLOCK,
                 Long.MAX_VALUE,
                 operation -> {
-                  callbackThread.complete(Thread.currentThread());
                   released.complete(physicalRelease(operation));
+                  callbackThread.complete(Thread.currentThread());
                   admitted.countDown();
                   release.join();
                   return null;
@@ -830,11 +843,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       CompletableFuture<Thread> callbackThread,
       CompletableFuture<CompletableFuture<?>> physicalRelease) {
     void awaitExit() throws Exception {
-      caller.get(2, TimeUnit.SECONDS);
-      assertThat(callbackThread.get(2, TimeUnit.SECONDS).join(Duration.ofSeconds(2)))
+      try (AutoCloseable cleanup = this::awaitEnteredWorker) {
+        caller.get(2, TimeUnit.SECONDS);
+      }
+    }
+
+    private void awaitEnteredWorker() throws InterruptedException {
+      Thread worker = callbackThread.getNow(null);
+      if (worker == null) return;
+      assertThat(worker.join(Duration.ofSeconds(2)))
           .as("physical slot holder exited after release")
           .isTrue();
-      assertThat(physicalRelease.get(2, TimeUnit.SECONDS))
+      assertThat(physicalRelease.getNow(null))
           .as("physical slot holder returned its operation permit")
           .succeedsWithin(Duration.ofSeconds(2));
     }

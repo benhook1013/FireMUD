@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.lettuce.core.KillArgs;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
@@ -696,7 +697,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         var raw = credential.template();
         var template = raw.bindCapacityExecution(proof.execution);
         var gate = new RegionRowLockGate();
-        ExecutorService executor = Executors.newFixedThreadPool(2)) {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        var repeatableReadSource = new HikariDataSource()) {
       var account = proof.controlledAccountOpen();
       var issuer = proof.issuerOpen();
       proof.authorizeAccountSend(proof.execution);
@@ -713,22 +715,15 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                       transferDeadline()));
       gate.awaitLock();
 
-      var repeatableReadSource =
-          new DriverManagerDataSource() {
-            @Override
-            public java.sql.Connection getConnection() throws java.sql.SQLException {
-              java.sql.Connection connection = super.getConnection();
-              connection.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ);
-              return connection;
-            }
-          };
       repeatableReadSource.setDriverClassName(postgresContainer().getDriverClassName());
       String url = postgresContainer().getJdbcUrl();
       String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
-      repeatableReadSource.setUrl(
+      repeatableReadSource.setJdbcUrl(
           url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema);
       repeatableReadSource.setUsername(postgresContainer().getUsername());
       repeatableReadSource.setPassword(postgresContainer().getPassword());
+      repeatableReadSource.setTransactionIsolation("TRANSACTION_REPEATABLE_READ");
+      repeatableReadSource.setMaximumPoolSize(2);
       var repeatableReadTransfers =
           new CanonicalGameplayRegionOwnerTransferRepository(
               DSL.using(repeatableReadSource, SQLDialect.POSTGRES), proof.clock, proof.tags);
@@ -1564,7 +1559,12 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       assertThat(disconnected).isTrue();
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.transfers.readCurrent(transfer, 0).controlState()).isEqualTo("FROZEN");
-      assertThat(proof.install(transfer)).isEqualTo(proof.currentOwner());
+      var installed = proof.install(transfer);
+      assertThat(installed.ownerInstanceId()).isEqualTo("sql-proof-successor");
+      assertThat(installed.leaseTokenCorrelation()).isEqualTo("e".repeat(64));
+      assertThat(installed.executorFence()).isGreaterThan(proof.prior.executorFence());
+      assertThat(proof.transfers.readCurrent(transfer, 0).controlState()).isEqualTo("COMPLETED");
+      assertThat(installed).isEqualTo(proof.currentOwner());
     }
   }
 

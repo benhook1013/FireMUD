@@ -2033,8 +2033,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                       guards.keySet().stream(), java.util.stream.Stream.of(abortTrigger))
                   .toList());
       assertThat(installedGuards).containsAllEntriesOf(guards);
-      assertThat(installedGuards.get(abortTrigger))
-          .contains("new.status", "'ABORTED'", "guard_gs_original_capacity_abort()");
+      String installedAbortDefinition = installedGuards.get(abortTrigger);
+      assertThat(installedAbortDefinition)
+          .contains(
+              "WHEN (old.status::text = 'PROVISIONAL'::text"
+                  + " AND new.status::text = 'ABORTED'::text"
+                  + " AND old.original_new_candidate_digest IS NOT NULL)"
+                  + " EXECUTE FUNCTION guard_gs_original_capacity_abort()");
       var installedAbortTrigger =
           f.dsl.fetchSingle(
               "SELECT t.tgtype::integer AS event_mask,t.tgenabled::text AS enabled,"

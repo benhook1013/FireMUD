@@ -125,7 +125,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalGameplayBindingInventoryRepository.RegionBridgeAcknowledgement acknowledgement) {}
 
   /**
-   * Actual acquire/install/revalidate path; only upstream placement/incarnation remain controlled.
+   * Native acquire, install, and revalidation with controlled placement and incarnation. The
+   * supplied coordinator may also use controlled transfer observations.
    */
   static CanonicalGameplayRegionLeaseOwner.Installation handoffExistingOriginal(
       DSLContext dsl,

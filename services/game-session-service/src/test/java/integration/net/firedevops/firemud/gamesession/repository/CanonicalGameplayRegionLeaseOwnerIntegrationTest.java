@@ -182,14 +182,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             org.mockito.ArgumentMatchers.any(
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
             org.mockito.ArgumentMatchers.same(source));
-    record ReadOutcome(Throwable failure, Deadline latestCutoff) {}
+    record ReadOutcome(Throwable failure, Deadline latestCutoff, Deadline returnedAt) {}
     var read =
         CompletableFuture.supplyAsync(() -> {
           Deadline latestCutoff = Deadline.after(suppliedMillis + 100L, TimeUnit.MILLISECONDS);
           Throwable failure =
               catchThrowable(
                   () -> owner.readInstallationIncarnation(transferOwner, deadline, source));
-          return new ReadOutcome(failure, latestCutoff);
+          return new ReadOutcome(failure, latestCutoff, Deadline.after(0, TimeUnit.NANOSECONDS));
         });
 
     try {
@@ -200,7 +200,11 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(outcome.failure())
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity execution budget is unavailable");
-      assertThat(effectiveCutoff.get()).isNotNull().isLessThanOrEqualTo(outcome.latestCutoff());
+      Deadline cutoff = effectiveCutoff.get();
+      assertThat(cutoff).isNotNull().isLessThanOrEqualTo(outcome.latestCutoff());
+      assertThat(outcome.returnedAt())
+          .as("caller returns by the effective cutoff plus JVM scheduling allowance")
+          .isLessThanOrEqualTo(cutoff.offset(250, TimeUnit.MILLISECONDS));
     } finally {
       blockedSource.release.countDown();
       if (blockedSource.entered.getCount() == 0L) {

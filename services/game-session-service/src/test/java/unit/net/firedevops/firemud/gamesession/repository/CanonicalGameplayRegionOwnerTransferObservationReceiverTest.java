@@ -559,25 +559,26 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     try {
       assertThat(peerEntered.await(2, TimeUnit.SECONDS)).isTrue();
       long requestedMillis = 250L;
-      long startedAt = System.nanoTime();
       long deadline = NOW + requestedMillis;
-      var stopped = new java.util.concurrent.CompletableFuture<Void>();
+      var stopped = new java.util.concurrent.CompletableFuture<Long>();
       Thread.ofVirtual()
           .start(() -> {
+            long startedAt = System.nanoTime();
             try {
-              assertThatThrownBy(() -> fixture.observe(deadline))
-                  .isInstanceOf(
-                      CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
-                          .class);
-              stopped.complete(null);
+              fixture.observe(deadline);
+              stopped.completeExceptionally(
+                  new AssertionError("Stalled observation returned a result"));
+            } catch (
+                CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
+                    expired) {
+              stopped.complete(System.nanoTime() - startedAt);
             } catch (Throwable failure) {
               stopped.completeExceptionally(failure);
             }
           });
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(stopped).isNotDone();
-      stopped.get(2, TimeUnit.SECONDS);
-      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt))
+      assertThat(TimeUnit.NANOSECONDS.toMillis(stopped.get(2, TimeUnit.SECONDS)))
           .as("caller returns at the explicit deadline, before the operation cap")
           .isBetween(requestedMillis - 50L, requestedMillis + 200L);
       // Both stalled workers still hold their permits; none was released early.

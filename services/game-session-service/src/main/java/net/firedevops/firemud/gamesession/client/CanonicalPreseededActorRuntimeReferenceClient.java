@@ -1,6 +1,8 @@
 package net.firedevops.firemud.gamesession.client;
 
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.UUID;
@@ -85,11 +87,25 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
 
   /** Reads the actual retained projection; this call never allocates or renews authority. */
   public RuntimeActorReference read(ReadPreseededActorRuntimeReferenceRequest request) {
+    return read(request, null);
+  }
+
+  /** Reads exact Entity evidence within the receiving operation's remaining deadline. */
+  public RuntimeActorReference read(
+      ReadPreseededActorRuntimeReferenceRequest request, Deadline operationDeadline) {
     requireNoAmbientSql("Runtime reference RPC requires no ambient SQL");
     requireRequest(request);
+    if (operationDeadline != null && operationDeadline.isExpired()) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
+    var stub = requireInitializedStub("Entity runtime reference client is unavailable");
+    var bounded =
+        operationDeadline == null
+            ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            : stub.withDeadline(
+                operationDeadline.minimum(Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
     var response =
-        requireInitializedStub("Entity runtime reference client is unavailable")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+        bounded
             .withMaxInboundMessageSize(MAX_RESPONSE_BYTES)
             .withMaxOutboundMessageSize(MAX_REQUEST_BYTES)
             .readPreseededActorRuntimeReference(request);

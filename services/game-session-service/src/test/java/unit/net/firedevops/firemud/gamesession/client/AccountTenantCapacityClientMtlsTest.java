@@ -530,6 +530,57 @@ class AccountTenantCapacityClientMtlsTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"NEW_CALL", "START", "SEND"})
+  void onlyLocalCallConstructionFailureSettlesTheClaimAsUnsent(String phase) throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var finishes = new CopyOnWriteArrayList<Boolean>();
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var transportFailure = Status.UNAVAILABLE.asRuntimeException();
+    Runnable fail =
+        () -> {
+          throw transportFailure;
+        };
+    try (var client =
+        client(server, pki.clientProperties(directory, pki.identity("client")), channelFactory)) {
+      client.init();
+      switch (phase) {
+        case "NEW_CALL" -> channelFactory.beforeNewCall = fail;
+        case "START" -> channelFactory.afterCallStart = fail;
+        case "SEND" -> channelFactory.beforeSendMessage = fail;
+        default -> throw new AssertionError(phase);
+      }
+      var failure =
+          org.assertj.core.api.Assertions.catchThrowable(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  deadline(),
+                  (wall, monotonic) ->
+                      new AccountTenantCapacityClient.SendClaim(
+                          AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW,
+                          finishes::add)));
+      if ("NEW_CALL".equals(phase)) {
+        assertThat(failure)
+            .isInstanceOfSatisfying(
+                AccountTenantCapacityClient.SendClaimNotInvoked.class,
+                proof -> {
+                  assertThat(proof.matches(request)).isTrue();
+                  assertThat(proof.getStatus().getCause()).isSameAs(transportFailure);
+                });
+        assertThat(finishes).containsExactly(false);
+      } else {
+        assertThat(failure).isSameAs(transportFailure);
+        assertThat(finishes).containsExactly(true);
+      }
+      assertThat(channelFactory.callsCreated).hasValue(1);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
   @Test
   void deadlineFromInvokedCommitDoesNotSupplyAnUninvokedClaimWitness() throws Exception {
     var calls = new AtomicInteger();
@@ -1682,6 +1733,7 @@ class AccountTenantCapacityClientMtlsTest {
   private static final class CallOptionsCapturingChannelFactory extends GrpcChannelFactory {
     private final AtomicReference<Deadline> capturedDeadline = new AtomicReference<>();
     private final AtomicInteger callsCreated = new AtomicInteger();
+    private Runnable beforeNewCall;
     private Runnable afterCallStart;
     private Runnable beforeSendMessage;
 
@@ -1721,6 +1773,7 @@ class AccountTenantCapacityClientMtlsTest {
         MethodDescriptor<RequestT, ResponseT> methodDescriptor, CallOptions callOptions) {
       capture.callsCreated.incrementAndGet();
       capture.capturedDeadline.set(callOptions.getDeadline());
+      if (capture.beforeNewCall != null) capture.beforeNewCall.run();
       var call = delegate.newCall(methodDescriptor, callOptions);
       if (capture.afterCallStart == null && capture.beforeSendMessage == null) return call;
       return new io.grpc.ForwardingClientCall.SimpleForwardingClientCall<>(call) {
