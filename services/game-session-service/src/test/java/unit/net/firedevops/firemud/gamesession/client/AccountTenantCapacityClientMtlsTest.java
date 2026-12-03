@@ -648,7 +648,10 @@ class AccountTenantCapacityClientMtlsTest {
                   CommitTenantCapacityAdmissionRequest request,
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
                 calls.incrementAndGet();
-                observer.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());
+                observer.onError(
+                    Status.DEADLINE_EXCEEDED
+                        .withDescription("controlled Account reply")
+                        .asRuntimeException());
               }
             });
     var channelFactory = new CallOptionsCapturingChannelFactory();
@@ -667,9 +670,11 @@ class AccountTenantCapacityClientMtlsTest {
           .isNotInstanceOf(AccountTenantCapacityClient.SendClaimNotInvoked.class)
           .isInstanceOfSatisfying(
               StatusRuntimeException.class,
-              failure ->
-                  assertThat(failure.getStatus().getCode())
-                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("controlled Account reply");
+              });
       assertThat(calls).hasValue(1);
       assertThat(finishes).containsExactly(true);
     } finally {

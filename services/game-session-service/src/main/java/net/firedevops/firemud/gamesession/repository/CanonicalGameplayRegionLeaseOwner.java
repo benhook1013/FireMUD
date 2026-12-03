@@ -1179,8 +1179,9 @@ final class CanonicalGameplayRegionLeaseOwner {
     redisOwner.requireCurrent(installation.grant);
     redisOwner.verifyInitializedTimeline(installation.grant, installation.preparation);
     requireSameIncarnation(installation.incarnation, readCurrentIncarnation(currentSource));
-    requireCurrentCompletedTransfer(installation);
-    return new BridgeContext(evidence, currentSource, current, resolved.resolvedRegion);
+    var transferFreshness = requireCurrentCompletedTransfer(installation);
+    return new BridgeContext(
+        evidence, currentSource, current, resolved.resolvedRegion, transferFreshness);
   }
 
   /**
@@ -1200,11 +1201,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     Objects.requireNonNull(reference, "runtimeReference");
     if (!installation.owner.equals(this) || installation.evidence == null) throw unavailable();
 
-    Deadline proofDeadline = operationDeadline;
-    if (proofDeadline == null && deadline != Long.MAX_VALUE) {
-      Deadline enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
-      proofDeadline = worldDeadline(enteredAt, clock.millis(), deadline);
-    }
+    Deadline proofDeadline = finalProofDeadline(deadline, operationDeadline);
     if (proofDeadline == null) {
       var proof =
           readOriginalNewFinalBindingProof(installation, finalAdmissionSource, reference, null);
@@ -1224,7 +1221,34 @@ final class CanonicalGameplayRegionLeaseOwner {
         });
   }
 
-  void requireLiveFinalTransfer(
+  void requireCurrentFinalBindingGrant(
+      Installation installation,
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness,
+      long deadline,
+      Deadline operationDeadline) {
+    var proofDeadline = finalProofDeadline(deadline, operationDeadline);
+    if (proofDeadline == null) {
+      redisOwner.requireCurrent(installation.grant);
+    } else {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+          clock,
+          deadline,
+          proofDeadline,
+          budget -> {
+            redisOwner.forInstallation(clock, budget).requireCurrent(installation.grant);
+            return null;
+          });
+    }
+    requireLiveTransferFreshness(transferFreshness);
+  }
+
+  private Deadline finalProofDeadline(long deadline, Deadline operationDeadline) {
+    if (operationDeadline != null || deadline == Long.MAX_VALUE) return operationDeadline;
+    Deadline enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+    return worldDeadline(enteredAt, clock.millis(), deadline);
+  }
+
+  private void requireLiveTransferFreshness(
       CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness) {
     if (transferFreshness != null) transferFreshness.requireLive(clock);
   }
@@ -1521,6 +1545,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         .equals(preparedWorldSourceDigest)) {
       throw unavailable();
     }
+    requireLiveTransferFreshness(context.transferFreshness());
     redisOwner.applySessionBinding(
         installation.grant,
         context.status,
@@ -1993,7 +2018,8 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayBindingProvisionalCasEvidence evidence,
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus status,
-      CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion resolvedRegion) {}
+      CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion resolvedRegion,
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness) {}
 
   record RegionBridgePreimage(
       BridgeContext context,

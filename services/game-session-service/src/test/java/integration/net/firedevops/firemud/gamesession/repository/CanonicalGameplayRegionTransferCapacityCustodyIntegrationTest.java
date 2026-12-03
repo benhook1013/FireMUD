@@ -2103,9 +2103,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             // The controlled Redis TIME sample and the local clock share the same coordinates.
             // Sampling and monotonic rounding can only move the wire cutoff earlier.
             assertThat(wireDeadlines).containsOnlyKeys(ReceiptAction.PREPARE, ReceiptAction.APPLY);
-            assertThat(wireDeadlines.values())
-                .allSatisfy(cutoff ->
-                    assertThat(cutoff).isBetween(expectedCutoff - 2_000L, expectedCutoff));
+            assertThat(wireDeadlines.get(ReceiptAction.PREPARE)).isEqualTo(1L);
+            assertThat(wireDeadlines.get(ReceiptAction.APPLY))
+                .isBetween(expectedCutoff - 2_000L, expectedCutoff);
             return null;
           });
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();

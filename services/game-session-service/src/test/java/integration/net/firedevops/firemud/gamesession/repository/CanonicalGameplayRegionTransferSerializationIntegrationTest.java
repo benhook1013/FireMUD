@@ -1999,6 +1999,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
           digest,
           second);
+      String boundItem = proof.itemImage(second);
+      assertThatThrownBy(() -> proof.sql.execute(receiptSql, other, digest, digest, digest, second))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      assertThat(proof.itemImage(second)).isEqualTo(boundItem);
       assertThat(proof.sql.execute(receiptSql, readback, digest, digest, digest, second))
           .isEqualTo(1);
     }

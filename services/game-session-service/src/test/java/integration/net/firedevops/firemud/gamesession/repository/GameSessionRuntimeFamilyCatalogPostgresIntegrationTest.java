@@ -1691,9 +1691,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
 
       byte[] preparationEvidence = f.evidence(preparation.request());
 
+      var retainedRows = f.rows(f.tables());
+      retainedRows.remove(f.history);
+      retainedRows.remove(EPOCHS);
       var successor = migration(f.source, f.schema, f.history, "1065.0.15");
       assertThat(successor.migrate().migrationsExecuted).isEqualTo(1);
       successor.validate();
+      assertThat(f.rows(retainedRows.keySet())).isEqualTo(retainedRows);
       assertThat(f.evidence(preparation.request())).isEqualTo(preparationEvidence);
       assertThatThrownBy(() -> f.owner().readExact(preparation.request()))
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);

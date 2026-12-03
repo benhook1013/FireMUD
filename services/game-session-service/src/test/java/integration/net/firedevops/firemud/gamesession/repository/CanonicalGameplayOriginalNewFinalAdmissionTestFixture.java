@@ -315,6 +315,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
     volatile WorldRead withholdWorldRead = WorldRead.NONE;
 
     volatile Deadline dispatchedWorldReadDeadline;
+    volatile Runnable beforeEntityReply = () -> {};
 
     final CanonicalInitialPlayerLocationRequest request;
     private final Map<String, Placement> placements = new ConcurrentHashMap<>();
@@ -599,6 +600,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 response.onError(io.grpc.Status.PERMISSION_DENIED.asRuntimeException());
                 return;
               }
+              beforeEntityReply.run();
               response.onNext(
                   net.firedevops.firemud.entitymanagement.v1
                       .ReadPreseededActorRuntimeReferenceResponse.newBuilder()

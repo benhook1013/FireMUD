@@ -74,6 +74,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), transferClock, repository, capacity, receiver);
     UUID transferId = null;
+    String capturedIntent = null;
     if (abortAfterCapture) {
       transferId =
           repository.within(
@@ -84,6 +85,14 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
           repository.within(
               transferClock.millis() + 5000L, ignored -> repository.capture(capturedId));
       assertThat(captured).hasSize(1);
+      capturedIntent =
+          fixture
+              .dsl()
+              .fetchSingle(
+                  "SELECT intent_digest FROM game_session_region_owner_transfer WHERE transfer_id=?",
+                  capturedId)
+              .get(0, String.class);
+      assertThat(capturedIntent).isNotBlank();
     }
     assertThat(fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
     byte[] candidate = admin.get(ascii(installation.sessionKey()));
@@ -97,6 +106,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 "SELECT intent_digest FROM game_session_region_owner_transfer WHERE transfer_id=?",
                 resumed)
             .get(0, String.class);
+    if (abortAfterCapture) assertThat(intent).isEqualTo(capturedIntent);
     // Real expiry of the incumbent Redis lease, followed by actual grant acquisition and protected
     // installation.
     admin.pexpire(ascii(original.grant.key()), 0);
