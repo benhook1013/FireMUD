@@ -584,7 +584,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               peerRelease.countDown();
             }) {
       assertThat(peerEntered.await(2, TimeUnit.SECONDS)).isTrue();
-      long requestedMillis = 250L;
+      // The controlled observation budget starts before the resource worker runs. Keep enough
+      // time for a delayed test worker to enter the channel stall before exercising the cutoff.
+      long requestedMillis = 3_000L;
       long schedulingSlackMillis = 500L;
       long deadline = NOW + requestedMillis;
       var stopped = new java.util.concurrent.CompletableFuture<Long>();
@@ -606,13 +608,15 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               });
       caller.start();
       observationCaller.set(caller);
-      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(entered.await(2, TimeUnit.SECONDS))
+          .as("the resource worker reaches the controlled channel stall within the setup window")
+          .isTrue();
       assertThat(fixture.admittedCutoffMillis).hasValue(deadline);
       assertThat(fixture.admittedRemainingNanos.get())
           .as("the admitted worker cannot renew the requested monotonic budget")
           .isPositive()
           .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(requestedMillis));
-      assertThat(TimeUnit.NANOSECONDS.toMillis(stopped.get(2, TimeUnit.SECONDS)))
+      assertThat(TimeUnit.NANOSECONDS.toMillis(stopped.get(4, TimeUnit.SECONDS)))
           .as("caller returns near the admitted cutoff")
           .isBetween(requestedMillis - 50L, requestedMillis + schedulingSlackMillis);
       // Both stalled workers still hold their permits; none was released early.

@@ -367,7 +367,6 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     long wallCutoff = CLOCK.millis() + 2_000;
     var cutoff = io.grpc.Deadline.after(900, TimeUnit.MILLISECONDS);
     var remainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
-    var cutoffRemainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
     var worldRemainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
 
     var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
@@ -382,7 +381,6 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                           regionBinding.installation(), source, wallCutoff, cutoff);
                 } finally {
                   remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.MILLISECONDS));
-                  cutoffRemainingAtReturn.set(cutoff.timeRemaining(TimeUnit.NANOSECONDS));
                   var worldDeadline = sources.dispatchedWorldReadDeadline;
                   if (worldDeadline != null) {
                     worldRemainingAtReturn.set(worldDeadline.timeRemaining(TimeUnit.NANOSECONDS));
@@ -412,12 +410,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
 
     assertThat(sources.withheldReadEntered.getCount()).isZero();
     assertThat(sources.dispatchedWorldReadDeadline).isNotNull();
-    assertThat(sources.dispatchedWorldReadDeadline.compareTo(cutoff)).isLessThanOrEqualTo(0);
-    assertThat(worldRemainingAtReturn.get())
-        .as("the dispatched World deadline matches the original cutoff at the same sample")
-        .isBetween(
-            cutoffRemainingAtReturn.get() - TimeUnit.MILLISECONDS.toNanos(5),
-            cutoffRemainingAtReturn.get() + TimeUnit.MILLISECONDS.toNanos(5));
+    assertThat(
+            sources.dispatchedWorldReadDeadline.compareTo(cutoff.offset(-5, TimeUnit.MILLISECONDS)))
+        .as(
+            "the dispatched World deadline is no earlier than five milliseconds before the original cutoff")
+        .isGreaterThanOrEqualTo(0);
+    assertThat(sources.dispatchedWorldReadDeadline.compareTo(cutoff))
+        .as("the dispatched World deadline does not exceed the original cutoff")
+        .isLessThanOrEqualTo(0);
     assertThat(worldRemainingAtReturn.get())
         .as(
             "the withheld World read exhausted its dispatched deadline, allowing conversion rounding")

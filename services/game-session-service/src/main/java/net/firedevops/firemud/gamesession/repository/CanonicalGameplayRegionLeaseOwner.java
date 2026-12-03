@@ -612,7 +612,14 @@ final class CanonicalGameplayRegionLeaseOwner {
           Deadline guaranteedRenewal = Deadline.after(leaseTtl.toMillis(), TimeUnit.MILLISECONDS);
           if (!admittedDeadline.isBefore(guaranteedRenewal)) throw unavailable();
         }
-        handoffRedisOwner.renew(grant, leaseTtl);
+        if (reusingRegionGrant && completedInstallationTransfer != null) {
+          transferFreshness =
+              requireCurrentCompletedTransfer(
+                  completedInstallationTransfer, grant, prior, handoffDeadline, worldDeadline);
+          handoffRedisOwner.renew(grant, leaseTtl, clock, transferFreshness);
+        } else {
+          handoffRedisOwner.renew(grant, leaseTtl);
+        }
       }
       handoffRedisOwner.requireCurrent(grant);
       requireSameIncarnation(
@@ -767,15 +774,25 @@ final class CanonicalGameplayRegionLeaseOwner {
             worldDeadline));
     handoffRedisOwner.requireCurrent(grant);
     var continuation = pending;
-    if (pending.advance() instanceof UnqualifiedAdvance advance) {
+    boolean requalifyEmptyAdvance =
+        pending.advance() instanceof QualifiedAdvance advance
+            && advance.transferId() == null
+            && !installedForGrant;
+    if (pending.advance() instanceof UnqualifiedAdvance || requalifyEmptyAdvance) {
       if (installedForGrant || !matchesPendingPredecessor(pending, current)) throw unavailable();
-      if (transferSource != null && advance.original() == null) {
+      var qualification =
+          pending.advance() instanceof UnqualifiedAdvance
+              ? pending
+              : pending.requalifyEmptyAdvance();
+      var original = ((UnqualifiedAdvance) qualification.advance()).original();
+      if (transferSource != null && original == null) {
         transferOwner.requireRetainedCommittedOriginal(
             transferSource, current, deadline, worldDeadline);
       }
       handoffRedisOwner.requireCurrent(grant);
       try {
-        continuation = qualifyPendingAdvance(pending, handoffRedisOwner, deadline, worldDeadline);
+        continuation =
+            qualifyPendingAdvance(qualification, handoffRedisOwner, deadline, worldDeadline);
       } catch (RuntimeException failure) {
         throw new TransferCompletionUnconfirmed(pending, failure);
       }
@@ -1207,7 +1224,8 @@ final class CanonicalGameplayRegionLeaseOwner {
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
     if (!installation.status.equals(current) || current.paused()) throw unavailable();
     var transferFreshness = requireCurrentCompletedTransfer(installation);
-    redisOwner.renew(installation.grant, leaseTtl);
+    if (transferFreshness == null) redisOwner.renew(installation.grant, leaseTtl);
+    else redisOwner.renew(installation.grant, leaseTtl, clock, transferFreshness);
     redisOwner.requireCurrent(installation.grant);
     redisOwner.verifyInitializedTimeline(installation.grant, installation.preparation);
     requireSameIncarnation(installation.incarnation, readCurrentIncarnation(currentSource));
@@ -1262,8 +1280,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRegionOwnerTransferRepository.Freshness freshness,
       CanonicalGameplayRegionLeaseRedisOwner renewalOwner) {
     if (freshness == null) return;
-    freshness.requireLive(clock);
-    renewalOwner.renew(installation.grant, leaseTtl);
+    renewalOwner.renew(installation.grant, leaseTtl, clock, freshness);
     renewalOwner.requireCurrent(installation.grant);
     freshness.requireLive(clock);
   }
@@ -2040,6 +2057,26 @@ final class CanonicalGameplayRegionLeaseOwner {
       return new PendingTransfer(
           owner,
           new QualifiedAdvance(transferId),
+          transferOwner,
+          transitionId,
+          worldRequest,
+          evidence,
+          source,
+          incarnation,
+          preparation,
+          expectedRegionEpoch,
+          prior,
+          grant,
+          transferCandidate);
+    }
+
+    private PendingTransfer requalifyEmptyAdvance() {
+      if (!(advance instanceof QualifiedAdvance qualified) || qualified.transferId() != null) {
+        throw unavailable();
+      }
+      return new PendingTransfer(
+          owner,
+          new UnqualifiedAdvance(null),
           transferOwner,
           transitionId,
           worldRequest,
