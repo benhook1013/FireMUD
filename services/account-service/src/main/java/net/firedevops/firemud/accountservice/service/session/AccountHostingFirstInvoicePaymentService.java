@@ -275,7 +275,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                           evidence,
                           provider.confirmationTransportBudget(),
                           actor.expiresAt());
-                      return null;
+                      return actor.expiresAt();
                     }));
     if (handoff.clientSecret() != null) {
       Instant bearerExpiry =

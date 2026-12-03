@@ -547,6 +547,29 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void finalAuthorizationRequiresBearerHeadroomWithoutReleasingTheOriginalClaim() {
+    var f = new RenewalFixture();
+    var actor = f.invoice.ownerAccountId();
+    var dispatch = f.repository.readDispatch(f.renew(), actor);
+    Instant bearerExpiry = RenewalFixture.NOW.plusSeconds(30);
+    var claim = f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, bearerExpiry);
+    assertThat(claim.takePermission(dispatch)).isTrue();
+    f.bearerExpiresAtExpected = bearerExpiry;
+    Instant cutoff = bearerExpiry.minus(COMMAND_BUDGET);
+
+    f.databaseClaimTime = cutoff.minusMillis(1);
+    f.repository.authorizeClaimedDispatch(
+        dispatch, claim, actor, f.evidence, COMMAND_BUDGET, bearerExpiry);
+    f.databaseClaimTime = cutoff;
+    assertThatThrownBy(() ->
+            f.repository.authorizeClaimedDispatch(
+                dispatch, claim, actor, f.evidence, COMMAND_BUDGET, bearerExpiry))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.commandClaimed).isTrue();
+  }
+
+  @Test
   void ownerCancellationReadRequiresTheExactFailedOperationAndCurrentReceipt() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
@@ -851,8 +874,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               assertThat(sql)
                   .contains("created_transaction_id <> txid_current()")
                   .contains(
-                      "clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz")
-                  .contains("clock_timestamp() < ?::timestamptz");
+                      "clock_timestamp() + (?::bigint * interval '1 millisecond')",
+                      "< LEAST(?::timestamptz, ?::timestamptz)");
               assertThat(values)
                   .containsExactly(
                       originalId,
@@ -861,7 +884,12 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                       COMMAND_BUDGET.toMillis(),
                       authorizations.get(authorizationId).get("valid_until", OffsetDateTime.class),
                       bearerExpiresAtExpected.atOffset(ZoneOffset.UTC));
-              return commandClaimed ? original : null;
+              Instant validUntil = ((OffsetDateTime) values[4]).toInstant();
+              Instant bearerExpiry = ((OffsetDateTime) values[5]).toInstant();
+              Instant cutoff = validUntil.isBefore(bearerExpiry) ? validUntil : bearerExpiry;
+              return commandClaimed && databaseClaimTime.plus(COMMAND_BUDGET).isBefore(cutoff)
+                  ? original
+                  : null;
             }
             if (sql.contains("COALESCE(MAX")) return row(Map.of("version", latestVersion));
             if (sql.contains("FROM subscription_first_invoice_authorizations"))

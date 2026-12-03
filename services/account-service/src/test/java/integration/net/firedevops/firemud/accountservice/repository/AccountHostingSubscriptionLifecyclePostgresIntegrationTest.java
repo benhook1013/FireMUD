@@ -21,6 +21,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -568,38 +569,56 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             custodyRoot);
     var dispatch =
         checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    var databaseThreshold = f.clock().instant().plusMillis(250);
-    org.awaitility.Awaitility.await()
-        .atMost(Duration.ofSeconds(5))
-        .until(() ->
-            !one(c, "SELECT clock_timestamp()")
-                .get(0, java.time.OffsetDateTime.class)
-                .toInstant()
-                .isBefore(databaseThreshold));
-    var databaseNow =
-        one(c, "SELECT clock_timestamp() AS now")
-            .get(0, java.time.OffsetDateTime.class)
-            .toInstant();
-    Duration databaseRemaining = Duration.between(databaseNow, dispatch.validUntil());
-    assertThat(databaseRemaining).isGreaterThan(Duration.ZERO);
-    Duration authorizationWindow = Duration.ofMillis(databaseRemaining.toMillis() + 100);
-    assertThat(authorizationWindow).isGreaterThan(databaseRemaining);
-    assertThat(Duration.between(f.clock().instant(), dispatch.validUntil()))
-        .as("the frozen application clock has more time than the command budget")
-        .isGreaterThan(authorizationWindow);
-    var refused =
-        c.tx()
-            .execute(ignored ->
-                checkout
-                    .payments()
-                    .claimCommand(
-                        dispatch,
-                        dispatch.invoice().ownerAccountId(),
-                        authorizationWindow,
-                        dispatch.validUntil().plusSeconds(60)));
-    assertThat(refused).isNull();
+    Instant frozenApplicationTime = f.clock().instant();
+    c.tx()
+        .executeWithoutResult(status -> {
+          var times = c.dsl().fetchSingle("SELECT transaction_timestamp(), clock_timestamp()");
+          Instant transactionStart = times.get(0, OffsetDateTime.class).toInstant();
+          Instant databaseNow = times.get(1, OffsetDateTime.class).toInstant();
+          Duration budget =
+              Duration.ofMillis(
+                  Duration.between(databaseNow.plusSeconds(2), dispatch.validUntil()).toMillis());
+          assertThat(budget).isGreaterThan(Duration.ZERO);
+          Instant cutoff = dispatch.validUntil().minus(budget);
+          assertThat(transactionStart).isBefore(cutoff);
+          assertThat(frozenApplicationTime).isBefore(cutoff);
+
+          // Prove the same dispatch and budget can claim before the cutoff. Roll back the
+          // control insert without ending this transaction or moving its start timestamp.
+          Object control = status.createSavepoint();
+          assertThat(
+                  checkout
+                      .payments()
+                      .claimCommand(
+                          dispatch,
+                          dispatch.invoice().ownerAccountId(),
+                          budget,
+                          dispatch.validUntil().plusSeconds(60)))
+              .isNotNull();
+          status.rollbackToSavepoint(control);
+          status.releaseSavepoint(control);
+
+          c.dsl().execute("SET LOCAL statement_timeout = '5s'");
+          c.dsl()
+              .execute(
+                  "SELECT pg_sleep_until(?::timestamptz)",
+                  cutoff.plusMillis(20).atOffset(ZoneOffset.UTC));
+          var afterWait = c.dsl().fetchSingle("SELECT transaction_timestamp(), clock_timestamp()");
+          assertThat(afterWait.get(0, OffsetDateTime.class).toInstant())
+              .isEqualTo(transactionStart);
+          assertThat(afterWait.get(1, OffsetDateTime.class).toInstant()).isAfter(cutoff);
+          assertThat(f.clock().instant()).isEqualTo(frozenApplicationTime);
+          assertThat(
+                  checkout
+                      .payments()
+                      .claimCommand(
+                          dispatch,
+                          dispatch.invoice().ownerAccountId(),
+                          budget,
+                          dispatch.validUntil().plusSeconds(60)))
+              .isNull();
+        });
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
-    assertThat(f.clock().instant()).isBefore(dispatch.validUntil());
   }
 
   @Test

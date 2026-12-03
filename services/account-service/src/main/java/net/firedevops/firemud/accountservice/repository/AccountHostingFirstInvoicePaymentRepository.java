@@ -693,8 +693,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             SELECT request_id FROM subscription_first_invoice_command_claims
             WHERE request_id = ? AND subscription_id = ? AND authorization_request_id = ?
               AND created_transaction_id <> txid_current()
-              AND clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz
-              AND clock_timestamp() < ?::timestamptz
+              AND clock_timestamp() + (?::bigint * interval '1 millisecond')
+                  < LEAST(?::timestamptz, ?::timestamptz)
             """,
             dispatch.requestId(),
             dispatch.invoice().subscriptionId(),

@@ -124,7 +124,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
   public Handoff confirm(
       ConfirmationDispatch dispatch,
       java.util.function.Supplier<CommandClaim> claimCommand,
-      java.util.function.Consumer<CommandClaim> authorizeDispatch)
+      java.util.function.Function<CommandClaim, Instant> authorizeDispatch)
       throws StripeException {
     outsideSql();
     if (!dispatch.independentlyRead() || !clock.instant().isBefore(dispatch.validUntil())) {
@@ -163,9 +163,11 @@ public final class StripeHostingFirstInvoicePaymentClient {
               .toBuilderFullCopy()
               .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
               .build();
-      authorizeDispatch.accept(claim);
+      Instant bearerExpiresAt = Objects.requireNonNull(authorizeDispatch.apply(claim));
       outsideSql();
-      if (!claimWindowAvailable(dispatch.validUntil()))
+      Instant dispatchCutoff =
+          bearerExpiresAt.isBefore(dispatch.validUntil()) ? bearerExpiresAt : dispatch.validUntil();
+      if (!claimWindowAvailable(dispatchCutoff))
         return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
       intent = stripe.paymentIntents().confirm(intent.getId(), params, confirmOptions);
     }
