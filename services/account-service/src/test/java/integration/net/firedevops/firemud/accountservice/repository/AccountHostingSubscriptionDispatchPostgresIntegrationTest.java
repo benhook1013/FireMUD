@@ -689,9 +689,19 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
     assertThat(f.transport().creates).isOne();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isEqualTo(3);
-    var linkedWork = f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps();
-    var linkedInvoices = f.dsl().fetch("SELECT * FROM subscription_first_invoices").intoMaps();
+    var originalWork =
+        f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap();
+    var originalInvoice =
+        f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap();
     migrate(f.source(), f.schema(), null);
+    var linkedWork = f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap();
+    var linkedInvoice = f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap();
+    assertThat(linkedWork)
+        .containsAllEntriesOf(originalWork)
+        .containsEntry("checkout_transaction_id", null);
+    assertThat(linkedInvoice)
+        .containsAllEntriesOf(originalInvoice)
+        .containsEntry("checkout_transaction_id", null);
     long linkedVersion =
         f.dsl().fetchSingle("SELECT row_version FROM subscription").get(0, Long.class);
     var linked =
@@ -715,10 +725,10 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
             failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
-    assertThat(f.dsl().fetch("SELECT * FROM subscription_provisioning_work").intoMaps())
+    assertThat(f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap())
         .isEqualTo(linkedWork);
-    assertThat(f.dsl().fetch("SELECT * FROM subscription_first_invoices").intoMaps())
-        .isEqualTo(linkedInvoices);
+    assertThat(f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap())
+        .isEqualTo(linkedInvoice);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isEqualTo(3);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox"))).isZero();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();

@@ -40,6 +40,7 @@ class StripeFirstInvoiceHttpClientTest {
   @Test
   void cancelsASlowlyStreamingStripeBodyWithoutAnotherRequest() throws Exception {
     var bodyBytesObserved = new AtomicBoolean();
+    var stopPeer = new AtomicBoolean();
     var initialBodyBytesDelivered = new CompletableFuture<Void>();
     try (var server = new ServerSocket();
         var serverExecutor = Executors.newSingleThreadExecutor();
@@ -96,10 +97,9 @@ class StripeFirstInvoiceHttpClientTest {
               // Keep making progress with valid JSON whitespace chunks. The provider deadline,
               // rather than an idle socket, must end this otherwise-live response body.
               peer.setSoTimeout(20);
-              long fixtureDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
               byte[] chunk = "1\r\n \r\n".getBytes(StandardCharsets.US_ASCII);
               boolean canStream = true;
-              while (System.nanoTime() - fixtureDeadline < 0) {
+              while (!stopPeer.get()) {
                 try {
                   assertThat(inbound.read())
                       .as("the client sent no more request data after its headers")
@@ -122,31 +122,37 @@ class StripeFirstInvoiceHttpClientTest {
               return false;
             }
           });
-      assertTimeoutPreemptively(
-          Duration.ofSeconds(5),
-          () ->
-              assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
-                  .isInstanceOf(ApiConnectionException.class)
-                  .hasMessageContaining("First-invoice provider response deadline expired")
-                  .hasCauseInstanceOf(TimeoutException.class));
-      assertThat(bodyBytesObserved.get()).as("the client received the initial body bytes").isTrue();
-      assertThat(peerClosed.get(5, TimeUnit.SECONDS))
-          .as("the real client closed the peer connection after receiving body bytes")
-          .isTrue();
-      server.setSoTimeout(250);
-      assertThatThrownBy(
-              () -> {
-                try (var unexpected = server.accept()) {
-                  throw new AssertionError(
-                      "Unexpected second connection from " + unexpected.getRemoteSocketAddress());
-                }
-              })
-          .as("no second connection reached the server after the first closed")
-          .isInstanceOf(SocketTimeoutException.class);
-      verify(observedTransport)
-          .sendAsync(
-              any(HttpRequest.class),
-              org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any());
+      try {
+        assertTimeoutPreemptively(
+            Duration.ofSeconds(5),
+            () ->
+                assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
+                    .isInstanceOf(ApiConnectionException.class)
+                    .hasMessageContaining("First-invoice provider response deadline expired")
+                    .hasCauseInstanceOf(TimeoutException.class));
+        assertThat(bodyBytesObserved.get())
+            .as("the client received the initial body bytes")
+            .isTrue();
+        assertThat(peerClosed.get(5, TimeUnit.SECONDS))
+            .as("the real client closed the peer connection after receiving body bytes")
+            .isTrue();
+        server.setSoTimeout(250);
+        assertThatThrownBy(
+                () -> {
+                  try (var unexpected = server.accept()) {
+                    throw new AssertionError(
+                        "Unexpected second connection from " + unexpected.getRemoteSocketAddress());
+                  }
+                })
+            .as("no second connection reached the server after the first closed")
+            .isInstanceOf(SocketTimeoutException.class);
+        verify(observedTransport)
+            .sendAsync(
+                any(HttpRequest.class),
+                org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any());
+      } finally {
+        stopPeer.set(true);
+      }
     }
   }
 

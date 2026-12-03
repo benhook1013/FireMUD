@@ -177,14 +177,13 @@ public final class AccountHostingSubscriptionProvisioningService {
     }
     requireNoAmbientTransaction();
     var fresh = firstInvoiceProvider.observeSubscription(prepared.binding());
-    if (fresh instanceof ObservedSubscription observed && !observed.providerStatusIsCanceled()) {
-      // The lifecycle attempt remains held under its own lease and retry budget.
-      return new CancellationReconciliation(
-          new TransitionResult(
-              prepared.requestId(), Outcome.RECONCILING, 0, "TERMINAL_CANCELLATION_UNCONFIRMED"));
-    }
     var transition =
-        Objects.requireNonNull(transaction.execute(status -> repository.apply(prepared, fresh)));
+        Objects.requireNonNull(
+            transaction.execute(status ->
+                fresh instanceof ObservedSubscription observed
+                        && !observed.providerStatusIsCanceled()
+                    ? repository.recordUnconfirmedProvisioningCancellation(prepared, observed)
+                    : repository.apply(prepared, fresh)));
     return new CancellationReconciliation(transition);
   }
 
@@ -257,6 +256,13 @@ public final class AccountHostingSubscriptionProvisioningService {
         return new Pending(Disposition.WAITING, pendingResult);
       }
       if (retained != null) return new AwaitingPayment(retained);
+      try {
+        var cancellation =
+            transaction.execute(status -> repository.resumePendingProvisioningCancellation(claim));
+        if (cancellation != null) return observeCancellation(cancellation);
+      } catch (FenceRejectedException refused) {
+        return cancellationFenceRejected();
+      }
       throw fenced;
     }
   }

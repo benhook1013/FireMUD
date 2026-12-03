@@ -368,6 +368,24 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     return resumeProvisioningCancellation(claim, operation);
   }
 
+  /** Recovers the pending cancellation that won the fence for this exact provisioning claim. */
+  public Preparation resumePendingProvisioningCancellation(ProvisioningClaim claim) {
+    requireTransaction();
+    Objects.requireNonNull(claim);
+    Record operation =
+        dsl.fetchOne(
+            """
+            SELECT l.* FROM subscription_lifecycle_operations l
+            JOIN subscription s ON s.subscription_id = l.subscription_id
+              AND s.lifecycle_inflight_request_id = l.request_id
+            WHERE l.creation_request_id = ? AND l.provisioning_attempt_id = ?
+              AND l.state = 'PENDING' AND s.superseded_at IS NULL
+            """,
+            claim.creation().requestId(),
+            claim.attemptId());
+    return operation == null ? null : resumeProvisioningCancellation(claim, operation);
+  }
+
   /** Recovers pending cancellation from the current owner fence after loss of worker memory. */
   public Preparation resumeProvisioningCancellation(UUID creationId) {
     requireTransaction();
@@ -571,6 +589,10 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             >= operation.get("max_attempts", Integer.class)
         || operation.get("stalled_count", Integer.class)
             >= operation.get("max_stalled_attempts", Integer.class)) {
+      if (hasLiveUnobservedAttempt(operation, now)) {
+        return new Preparation(
+            requestId, null, null, Outcome.RECONCILING, "BACKOFF_OR_INFLIGHT", 0);
+      }
       terminalLifecycle(operation, "ATTEMPT_OR_STALL_BUDGET", now);
       return preparationOutcome(operationForUpdate(requestId));
     }
@@ -606,12 +628,42 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         operation.get("reserved_row_version", Long.class));
   }
 
+  private boolean hasLiveUnobservedAttempt(Record operation, Instant now) {
+    return dsl.fetchOne(
+            """
+            SELECT 1 FROM subscription_lifecycle_attempts a
+            WHERE a.request_id = ? AND a.attempt_id = ? AND a.expires_at > ?::timestamptz
+              AND NOT EXISTS (
+                SELECT 1 FROM subscription_lifecycle_observations o WHERE o.attempt_id = a.attempt_id)
+            """,
+            operation.get("request_id", UUID.class),
+            operation.get("last_attempt_id", UUID.class),
+            utc(now))
+        != null;
+  }
+
   /**
    * Accepts only the observer's sealed SDK result, rechecking every binding under the original lock
    * order.
    */
   public TransitionResult apply(
       Preparation prepared, StripeHostingSubscriptionObserver.Result result) {
+    return apply(prepared, result, false);
+  }
+
+  /** Journals contrary provider evidence without permitting implicit or effective cancellation. */
+  public TransitionResult recordUnconfirmedProvisioningCancellation(
+      Preparation prepared, ObservedSubscription observed) {
+    if (observed.providerStatusIsCanceled()) {
+      throw new FenceRejectedException("Expected a non-canceled provisioning observation");
+    }
+    return apply(prepared, observed, true);
+  }
+
+  private TransitionResult apply(
+      Preparation prepared,
+      StripeHostingSubscriptionObserver.Result result,
+      boolean unconfirmedProvisioningCancellation) {
     requireTransaction();
     Objects.requireNonNull(prepared);
     Objects.requireNonNull(result);
@@ -621,6 +673,9 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             retained.get("creation_request_id", UUID.class),
             retained.get("reserved_row_version", Long.class));
     Record operation = operationForUpdate(prepared.requestId());
+    if (unconfirmedProvisioningCancellation && operation.get("provisioning_attempt_id") == null) {
+      throw new FenceRejectedException("Retained provisioning cancellation is required");
+    }
     Instant now = now();
     Record attempt =
         dsl.fetchOne(
@@ -665,7 +720,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         paidFirstInvoiceCancellation
             && !Objects.requireNonNull(observed).providerStatusIsCanceled();
     String mappingReason =
-        unconfirmedPaidCancellation
+        unconfirmedPaidCancellation || unconfirmedProvisioningCancellation
             ? "TERMINAL_CANCELLATION_UNCONFIRMED"
             : decision.reason().name();
     dsl.execute(
@@ -682,7 +737,9 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         utc(result.readStartedAt().truncatedTo(ChronoUnit.MICROS)),
         utc(result.observedAt().truncatedTo(ChronoUnit.MICROS)),
         mappingReason);
-    if (!decision.resolved() || unconfirmedPaidCancellation) {
+    if (!decision.resolved()
+        || unconfirmedPaidCancellation
+        || unconfirmedProvisioningCancellation) {
       int stalled =
           factsDigest.equals(operation.get("last_facts_digest", String.class))
               ? operation.get("stalled_count", Integer.class) + 1
