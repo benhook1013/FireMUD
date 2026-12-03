@@ -19,6 +19,7 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLContext;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceController;
+import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
@@ -755,6 +757,113 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
   }
 
   @Test
+  void signedHttpsRedeliveryResumesTheRetainedLifecycleAfterBackoff() throws Exception {
+    try (var owners =
+        new AccountControlUiOriginalOrderFixture(
+            postgres.getJdbcUrl(),
+            postgres.getUsername(),
+            postgres.getPassword(),
+            redis.getHost(),
+            redis.getMappedPort(6379),
+            temporary)) {
+      var issued = owners.issueCertifiedAccount(PASSWORD);
+      var hosting =
+          CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
+              Objects.requireNonNull(issued.sources().manager.getDataSource()), issued.account());
+      var confirmation = hosting.awaitFirstInvoice().authorize(PASSWORD);
+      var payments =
+          new AccountHostingFirstInvoicePaymentService(
+              issued.actors(),
+              mock(AccountRecentReauthenticationService.class),
+              hosting.firstInvoiceRepository(),
+              new StripeEventInboxRepository(hosting.dsl()),
+              hosting.firstInvoiceProvider(),
+              hosting.webhookVerifier(),
+              hosting.service(),
+              issued.sources().manager);
+      var signed = hosting.signedSuccess();
+      UUID lifecycleRequestId = confirmation.lifecycleRequestId();
+      var dsl = hosting.dsl();
+      try (var https =
+          new HttpsReceiver(temporary, new AccountHostingFirstInvoiceWebhookController(payments))) {
+        var retry = https.deliverSignedEvent(signed.payload(), signed.signature());
+        assertThat(retry.statusCode()).isEqualTo(503);
+        assertThat(retry.headers().firstValue("cache-control")).contains("no-store");
+        var pending = JSON.readTree(retry.body());
+        assertThat(pending.path("state").asText()).isEqualTo("RECONCILING");
+        assertThat(pending.path("requestId").asText())
+            .isEqualTo(confirmation.requestId().toString());
+        assertNoReceipt(hosting);
+        assertThat(count(hosting, "SELECT count(*) FROM subscription_first_invoice_completions"))
+            .isZero();
+
+        var retainedEvent =
+            dsl.fetchSingle(
+                "SELECT provider_event_id, raw_payload, payload_sha256, xmin::text AS retained_xmin "
+                    + "FROM stripe_event_inbox");
+        var retainedEvidence =
+            dsl.fetchSingle(
+                "SELECT request_id, provider_event_id, event_payload_digest, xmin::text AS retained_xmin "
+                    + "FROM subscription_first_invoice_success_evidence");
+        assertThat(retainedEvidence.get("request_id", UUID.class))
+            .isEqualTo(confirmation.requestId());
+        assertThat(retainedEvidence.get("provider_event_id"))
+            .isEqualTo(retainedEvent.get("provider_event_id"));
+        assertThat(retainedEvidence.get("event_payload_digest"))
+            .isEqualTo(retainedEvent.get("payload_sha256"));
+        var operation =
+            dsl.fetchSingle(
+                "SELECT request_id, retry_at, attempt_count FROM subscription_lifecycle_operations "
+                    + "WHERE request_id = ?",
+                lifecycleRequestId);
+        assertThat(operation.get("attempt_count", Integer.class)).isOne();
+        var retryAt = operation.get("retry_at", OffsetDateTime.class).toInstant();
+        assertThat(retryAt).isAfter(hosting.clock().instant());
+
+        hosting.providerStatus("active");
+        assertThat(https.deliverSignedEvent(signed.payload(), signed.signature()).statusCode())
+            .isEqualTo(503);
+        assertThat(
+                dsl.fetchSingle(
+                        "SELECT attempt_count FROM subscription_lifecycle_operations WHERE request_id = ?",
+                        lifecycleRequestId)
+                    .get(0, Integer.class))
+            .isOne();
+        assertNoReceipt(hosting);
+
+        hosting.clock().advanceToAtLeast(retryAt);
+        var completed = https.deliverSignedEvent(signed.payload(), signed.signature());
+        assertThat(completed.statusCode()).isEqualTo(200);
+        var completion = JSON.readTree(completed.body());
+        assertThat(completion.path("state").asText()).isEqualTo("COMMITTED");
+        assertThat(completion.path("requestId").asText())
+            .isEqualTo(confirmation.requestId().toString());
+        assertThat(hosting.service().readCurrent(hosting.tenantId()).receiptRequestId())
+            .isEqualTo(lifecycleRequestId);
+        assertThat(
+                dsl.fetchSingle(
+                        "SELECT attempt_count FROM subscription_lifecycle_operations WHERE request_id = ?",
+                        lifecycleRequestId)
+                    .get(0, Integer.class))
+            .isEqualTo(2);
+        assertThat(
+                dsl.fetchSingle(
+                    "SELECT provider_event_id, raw_payload, payload_sha256, xmin::text AS retained_xmin "
+                        + "FROM stripe_event_inbox"))
+            .isEqualTo(retainedEvent);
+        assertThat(
+                dsl.fetchSingle(
+                    "SELECT request_id, provider_event_id, event_payload_digest, xmin::text AS retained_xmin "
+                        + "FROM subscription_first_invoice_success_evidence"))
+            .isEqualTo(retainedEvidence);
+        assertThat(hosting.firstInvoiceConfirmations()).isOne();
+        assertThat(hosting.lastFirstInvoiceConfirmationIdempotencyKey())
+            .isEqualTo(confirmation.providerIdempotencyId().toString());
+      }
+    }
+  }
+
+  @Test
   void delayedOriginalConfirmationLosesToExplicitPreRowRenewalWithoutConsumingItsProof()
       throws Exception {
     try (var owners =
@@ -1404,6 +1513,20 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
     private HttpsReceiver(
         Path directory, AccountHostingFirstInvoiceController controller, OwnerEntryGate... gates)
         throws Exception {
+      this(directory, controller, null, gates);
+    }
+
+    private HttpsReceiver(Path directory, AccountHostingFirstInvoiceWebhookController webhook)
+        throws Exception {
+      this(directory, null, webhook);
+    }
+
+    private HttpsReceiver(
+        Path directory,
+        AccountHostingFirstInvoiceController controller,
+        AccountHostingFirstInvoiceWebhookController webhook,
+        OwnerEntryGate... gates)
+        throws Exception {
       Path tls = Files.createDirectory(directory.resolve("https"));
       var pki =
           LoopbackMtlsTestPki.create(
@@ -1435,7 +1558,12 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
       web.setServletContext(context.getServletContext());
       org.springframework.context.annotation.AnnotationConfigUtils
           .registerAnnotationConfigProcessors(web);
-      web.registerBean(AccountHostingFirstInvoiceController.class, () -> controller);
+      if (controller != null) {
+        web.registerBean(AccountHostingFirstInvoiceController.class, () -> controller);
+      }
+      if (webhook != null) {
+        web.registerBean(AccountHostingFirstInvoiceWebhookController.class, () -> webhook);
+      }
       web.registerBean(ExplicitOwnerMvc.class, () -> new ExplicitOwnerMvc(gates));
       web.refresh();
       Tomcat.addServlet(context, "checkout", new DispatcherServlet(web));
@@ -1458,6 +1586,17 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
           body == null
               ? HttpRequest.BodyPublishers.noBody()
               : HttpRequest.BodyPublishers.ofByteArray(JSON.writeValueAsBytes(body)));
+      return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> deliverSignedEvent(String payload, String signature)
+        throws Exception {
+      var request =
+          HttpRequest.newBuilder(origin.resolve("/billing/hosting/webhook"))
+              .timeout(Duration.ofSeconds(90))
+              .header("Content-Type", "application/json")
+              .header("Stripe-Signature", signature)
+              .POST(HttpRequest.BodyPublishers.ofString(payload));
       return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
@@ -1510,7 +1649,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
       return new RequestMappingHandlerMapping() {
         @Override
         protected boolean isHandler(Class<?> beanType) {
-          return beanType == AccountHostingFirstInvoiceController.class;
+          return beanType == AccountHostingFirstInvoiceController.class
+              || beanType == AccountHostingFirstInvoiceWebhookController.class;
         }
       };
     }
