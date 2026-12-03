@@ -377,6 +377,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var liveGrantRecovery =
         restarted.installForTransition(
             null, original.transitionId, original.worldRequest, transfer, deadline());
+    assertThat(admin.get(leaseKey)).containsExactly(retainedGrant);
+    assertThat(admin.pexpiretime(leaseKey)).isEqualTo(retainedGrantExpiry);
     assertThat(liveGrantRecovery.status).isEqualTo(durable);
     assertThat(liveGrantRecovery.grant.tokenCorrelation())
         .isEqualTo(recovered.grant.tokenCorrelation());

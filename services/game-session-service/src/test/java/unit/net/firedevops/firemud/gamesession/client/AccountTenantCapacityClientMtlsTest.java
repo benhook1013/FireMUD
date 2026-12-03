@@ -338,8 +338,9 @@ class AccountTenantCapacityClientMtlsTest {
     }
   }
 
-  @Test
-  void lostCommitReplyRecoversExactRetainedReservationFromFallbackWithoutAnotherCommit()
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void lostCommitReplyFallsBackOnlyAfterReservationUnavailable(boolean reservationForbidden)
       throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var commits = new AtomicInteger();
@@ -381,7 +382,9 @@ class AccountTenantCapacityClientMtlsTest {
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
                 assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
                 reservationReads.incrementAndGet();
-                observer.onError(Status.UNAVAILABLE.asRuntimeException());
+                observer.onError(
+                    (reservationForbidden ? Status.PERMISSION_DENIED : Status.UNAVAILABLE)
+                        .asRuntimeException());
               }
 
               @Override
@@ -402,11 +405,45 @@ class AccountTenantCapacityClientMtlsTest {
               StatusRuntimeException.class,
               failure ->
                   assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
-      assertThat(client.readRetainedReservationOrDenial(request, deadline()))
-          .isEqualTo(retainedResult);
+      if (reservationForbidden) {
+        assertThatThrownBy(() -> client.readRetainedReservationOrDenial(request, deadline()))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode())
+                        .isEqualTo(Status.Code.PERMISSION_DENIED));
+      } else {
+        assertThat(client.readRetainedReservationOrDenial(request, deadline()))
+            .isEqualTo(retainedResult);
+      }
       assertThat(commits).hasValue(1);
       assertThat(reservationReads).hasValue(1);
-      assertThat(outcomeReads).hasValue(1);
+      assertThat(outcomeReads).hasValue(reservationForbidden ? 0 : 1);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void expiredAdmissionDeadlineCannotStartAClaimWithRemainingWallTime() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    try (var client =
+        client(server, pki.clientProperties(directory, pki.identity("client")), channelFactory)) {
+      client.init();
+      var request = CapacityAdmissionTestFixture.playerRequest();
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  deadline(),
+                  Deadline.after(0, TimeUnit.NANOSECONDS),
+                  (wall, monotonic) -> {
+                    throw new AssertionError("An expired admission cannot claim an Account send");
+                  }))
+          .isInstanceOf(StatusRuntimeException.class);
+      assertThat(channelFactory.callsCreated).hasValue(0);
+      assertThat(calls).hasValue(0);
     } finally {
       stop(server);
     }

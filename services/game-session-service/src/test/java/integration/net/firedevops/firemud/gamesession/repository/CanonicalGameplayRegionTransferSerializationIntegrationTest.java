@@ -1524,6 +1524,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               transferDeadline(), ignored -> proof.transfers.finishVerification(transfer));
       assertThat(verified).isTrue();
 
+      var killedClients = new java.util.concurrent.atomic.AtomicReference<Long>();
       AtomicBoolean disconnected = new AtomicBoolean();
       var disconnectAfterOwnerWrite =
           ExecuteListener.onExecuteEnd(context -> {
@@ -1531,8 +1532,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
             if (statement != null
                 && statement.startsWith("UPDATE game_session_region_runtime_status")
                 && disconnected.compareAndSet(false, true)) {
-              assertThat(redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")))
-                  .isEqualTo(1L);
+              killedClients.set(
+                  redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")));
             }
           });
       var installationSql =
@@ -1559,7 +1560,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                   transferDeadline()))
           .isInstanceOf(IllegalStateException.class);
 
-      assertThat(disconnected).isTrue();
+      assertThat(killedClients).hasValue(1L);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.transfers.readCurrent(transfer, 0).controlState()).isEqualTo("FROZEN");
       var installed = proof.install(transfer);

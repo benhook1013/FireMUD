@@ -162,11 +162,17 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         var reservation =
             session.dsl.fetchSingle("SELECT state FROM account_tenant_capacity_reservations");
         assertThat(reservation.get("state", String.class)).isEqualTo("RESERVED");
+        int commitsBefore = session.capacityCommitRpcCalls.get();
+        int outcomeReadsBefore = session.capacityOutcomeRpcCalls.get();
+        int reservationReadsBefore = session.capacityReservationRpcCalls.get();
         var retained =
             session.capacityClient.commitWithSendBoundary(
                 session.capacityRequest,
                 CLOCK.millis() + 5_000L,
                 ignored -> AccountTenantCapacityClient.SendDisposition.READ_RETAINED);
+        assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
+        assertThat(session.capacityOutcomeRpcCalls).hasValue(outcomeReadsBefore);
+        assertThat(session.capacityReservationRpcCalls).hasValue(reservationReadsBefore + 1);
         assertThat(retained.identity()).isEqualTo(session.capacityRequest.identity());
         assertThat(retained.admissionAttemptId())
             .isEqualTo(session.capacityRequest.admissionAttemptId());

@@ -12,8 +12,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.UnknownFieldSet;
+import io.grpc.CallOptions;
+import io.grpc.ClientCall;
 import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
 import io.grpc.Status;
 import java.lang.reflect.Modifier;
 import java.nio.file.Files;
@@ -69,24 +72,56 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
 
   @Test
   void suppliedDeadlineBoundsReadAndExpiredDeadlineRefusesBeforeNetwork() throws Exception {
-    var stub = stub();
-    var deadlineStub = stub();
+    var channel = mock(ManagedChannel.class);
+    var wireRequest = request();
+    var response = assignedResponse(wireRequest);
+    var method =
+        CanonicalPreseededActorAssignmentServiceGrpc.getReadPreseededActorRuntimeReferenceMethod();
+    when(channel.newCall(org.mockito.ArgumentMatchers.eq(method), any(CallOptions.class)))
+        .thenAnswer(ignored ->
+            new ClientCall<
+                ReadPreseededActorRuntimeReferenceRequest,
+                ReadPreseededActorRuntimeReferenceResponse>() {
+              private Listener<ReadPreseededActorRuntimeReferenceResponse> listener;
+
+              @Override
+              public void start(
+                  Listener<ReadPreseededActorRuntimeReferenceResponse> listener, Metadata headers) {
+                this.listener = listener;
+              }
+
+              @Override
+              public void request(int messages) {}
+
+              @Override
+              public void cancel(String message, Throwable cause) {}
+
+              @Override
+              public void halfClose() {
+                listener.onMessage(response);
+                listener.onClose(Status.OK, new Metadata());
+              }
+
+              @Override
+              public void sendMessage(ReadPreseededActorRuntimeReferenceRequest message) {
+                assertThat(message).isEqualTo(wireRequest);
+              }
+            });
     Deadline callerDeadline = Deadline.after(5, TimeUnit.SECONDS);
-    when(stub.withDeadline(callerDeadline)).thenReturn(deadlineStub);
-    when(deadlineStub.readPreseededActorRuntimeReference(request()))
-        .thenReturn(assignedResponse(request()));
-    try (var client = client(stub)) {
-      assertThatThrownBy(() -> client.read(request(), Deadline.after(0, TimeUnit.NANOSECONDS)))
+    try (var client =
+        client(CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel))) {
+      assertThatThrownBy(() -> client.read(wireRequest, Deadline.after(0, TimeUnit.NANOSECONDS)))
           .isInstanceOfSatisfying(
               io.grpc.StatusRuntimeException.class,
               failure ->
                   assertThat(failure.getStatus().getCode())
                       .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
-      verify(stub, never()).readPreseededActorRuntimeReference(any());
-      assertThat(client.read(request(), callerDeadline).runtimeEntityId().value()).isEqualTo(7301);
-      verify(stub).withDeadline(callerDeadline);
-      verify(deadlineStub).readPreseededActorRuntimeReference(request());
-      verify(stub, never()).readPreseededActorRuntimeReference(any());
+      verify(channel, never()).newCall(any(), any());
+      assertThat(client.read(wireRequest, callerDeadline).runtimeEntityId().value())
+          .isEqualTo(7301);
+      var options = org.mockito.ArgumentCaptor.forClass(CallOptions.class);
+      verify(channel).newCall(org.mockito.ArgumentMatchers.eq(method), options.capture());
+      assertThat(options.getValue().getDeadline()).isEqualTo(callerDeadline);
     }
   }
 

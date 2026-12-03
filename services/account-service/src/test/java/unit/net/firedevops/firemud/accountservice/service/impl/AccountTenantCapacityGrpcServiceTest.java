@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -728,8 +729,11 @@ class AccountTenantCapacityGrpcServiceTest {
             })
         .when(observer)
         .onError(any());
-    try (var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
-        var caller =
+    var scheduler = mock(java.util.concurrent.ScheduledExecutorService.class);
+    doReturn(mock(java.util.concurrent.ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
+    try (var caller =
             io.grpc.Context.current()
                 .withDeadline(
                     io.grpc.Deadline.after(4, java.util.concurrent.TimeUnit.SECONDS, ticker),

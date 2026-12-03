@@ -847,20 +847,20 @@ final class CanonicalGameplayRegionLeaseOwner {
           redisOwner.forHandoffDeadline(
               clock, installDeadline.wallMillis(), installDeadline.monotonic());
       installRedisOwner.renew(grant, leaseTtl);
+      requireSameSource(
+          pending.source(),
+          resolveCurrentInstallationSource(
+              bindingInventory,
+              pending.worldRequest(),
+              pending.evidence(),
+              transferSource,
+              transferTopologyCandidate,
+              transferOwner,
+              deadline,
+              worldDeadline));
       installRedisOwner.requireCurrent(grant);
       try {
         if (transferId == null) {
-          requireSameSource(
-              pending.source(),
-              resolveCurrentInstallationSource(
-                  bindingInventory,
-                  pending.worldRequest(),
-                  pending.evidence(),
-                  transferSource,
-                  transferTopologyCandidate,
-                  transferOwner,
-                  deadline,
-                  worldDeadline));
           requireSameIncarnation(
               pending.incarnation(),
               readInstallationIncarnation(
@@ -1545,13 +1545,39 @@ final class CanonicalGameplayRegionLeaseOwner {
         .equals(preparedWorldSourceDigest)) {
       throw unavailable();
     }
-    requireLiveTransferFreshness(context.transferFreshness());
-    redisOwner.applySessionBinding(
+    var freshness = context.transferFreshness();
+    if (freshness == null) {
+      applyRegionSessionBinding(redisOwner, installation, reference, context.status(), 0L);
+      return;
+    }
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock,
+        freshness.expiresAtEpochMillis(),
+        freshness.deadline(),
+        budget -> {
+          applyRegionSessionBinding(
+              redisOwner.forInstallation(clock, budget),
+              installation,
+              reference,
+              context.status(),
+              freshness.expiresAtEpochMillis());
+          return null;
+        });
+  }
+
+  private void applyRegionSessionBinding(
+      CanonicalGameplayRegionLeaseRedisOwner owner,
+      Installation installation,
+      CanonicalGameplayRuntimeActorReference reference,
+      CanonicalGameplayRegionRuntimeStatus currentStatus,
+      long deadline) {
+    owner.applySessionBinding(
         installation.grant,
-        context.status,
+        currentStatus,
         reference.runtimeEntityId(),
         installation.evidence.candidate().identity().sessionId(),
-        installation.evidence.candidate().bindingGeneration());
+        installation.evidence.candidate().bindingGeneration(),
+        deadline);
   }
 
   CanonicalGameplayRegionLeaseRedisOwner.BindingReadback readBackRegionSessionBinding(
@@ -1586,14 +1612,29 @@ final class CanonicalGameplayRegionLeaseOwner {
                     installation.worldRequest, finalContext.resolvedRegion))) {
       throw unavailable();
     }
-    return bindingInventory.acknowledgeRegionBridge(
-        prepared,
-        installation.worldRequest,
-        finalContext.resolvedRegion,
-        reference,
-        finalContext.status,
-        readback,
-        clock.instant());
+    java.util.function.Function<
+            CanonicalGameplayBindingInventoryRepository,
+            CanonicalGameplayBindingInventoryRepository.RegionBridgeAcknowledgement>
+        acknowledge =
+            inventory ->
+                inventory.acknowledgeRegionBridge(
+                    prepared,
+                    installation.worldRequest,
+                    finalContext.resolvedRegion,
+                    reference,
+                    finalContext.status,
+                    readback,
+                    clock.instant());
+    var freshness = finalContext.transferFreshness();
+    if (freshness == null) return acknowledge.apply(bindingInventory);
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock,
+        freshness.expiresAtEpochMillis(),
+        freshness.deadline(),
+        budget ->
+            acknowledge.apply(
+                bindingInventory.forBudgetWithCommitGuard(
+                    budget, () -> freshness.requireLive(clock))));
   }
 
   private void requireOwnedContext(Installation installation, BridgeContext context) {

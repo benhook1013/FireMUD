@@ -78,7 +78,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           "leaseToken",
           "expectedRegionEpoch",
           "sessionId",
-          "bindingGeneration");
+          "bindingGeneration",
+          "absoluteDeadlineMillis");
   private static final List<RedisScriptDescriptor.KeySpec> BRIDGE_KEYS =
       List.of(
           new RedisScriptDescriptor.KeySpec(
@@ -854,8 +855,25 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       net.firedevops.firemud.gamesession.client.CanonicalRuntimeEntityId runtimeEntityId,
       String sessionId,
       BigInteger bindingGeneration) {
+    applySessionBinding(grant, durableOwner, runtimeEntityId, sessionId, bindingGeneration, 0L);
+  }
+
+  void applySessionBinding(
+      LeaseGrant grant,
+      CanonicalGameplayRegionRuntimeStatus durableOwner,
+      net.firedevops.firemud.gamesession.client.CanonicalRuntimeEntityId runtimeEntityId,
+      String sessionId,
+      BigInteger bindingGeneration,
+      long absoluteDeadlineMillis) {
     long outcome =
-        executeBinding(grant, durableOwner, runtimeEntityId, sessionId, bindingGeneration, "APPLY");
+        executeBinding(
+            grant,
+            durableOwner,
+            runtimeEntityId,
+            sessionId,
+            bindingGeneration,
+            "APPLY",
+            absoluteDeadlineMillis);
     if (outcome != 1L && outcome != 2L) throw unavailable();
   }
 
@@ -867,7 +885,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       String sessionId,
       BigInteger bindingGeneration) {
     long outcome =
-        executeBinding(grant, durableOwner, runtimeEntityId, sessionId, bindingGeneration, "PROBE");
+        executeBinding(
+            grant, durableOwner, runtimeEntityId, sessionId, bindingGeneration, "PROBE", 0L);
     if (outcome != 4L && outcome != 5L) throw unavailable();
     return new BindingPreimage(
         runtimeEntityId,
@@ -888,7 +907,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       BigInteger bindingGeneration) {
     long outcome =
         executeBinding(
-            grant, durableOwner, runtimeEntityId, sessionId, bindingGeneration, "READBACK");
+            grant, durableOwner, runtimeEntityId, sessionId, bindingGeneration, "READBACK", 0L);
     if (outcome != 3L) throw unavailable();
     return new BindingReadback(
         runtimeEntityId,
@@ -907,7 +926,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       net.firedevops.firemud.gamesession.client.CanonicalRuntimeEntityId runtimeEntityId,
       String sessionId,
       BigInteger bindingGeneration,
-      String action) {
+      String action,
+      long absoluteDeadlineMillis) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(grant, "grant");
     Objects.requireNonNull(durableOwner, "durableOwner");
@@ -943,9 +963,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           ascii(grant.token),
           ascii(Long.toString(grant.regionEpoch)),
           ascii(sessionId),
-          ascii(bindingGeneration.toString())
+          ascii(bindingGeneration.toString()),
+          ascii(Long.toString(absoluteDeadlineMillis))
         };
-    return executeInteger(script, keys, arguments);
+    return executeInteger(script, keys, arguments, absoluteDeadlineMillis > 0);
   }
 
   private static void requireGrantBackedStatus(
@@ -1035,8 +1056,14 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       String loadedSha = await(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
       if (hasDeadlineArgument) {
-        // Acquire's Lua script also caps its initial TTL at the remaining Redis time.
-        arguments[arguments.length - 1] = redisDeadlineArgument(commands, budget);
+        int deadlineIndex = arguments.length - 1;
+        long suppliedCutoff =
+            Long.parseLong(new String(arguments[deadlineIndex], StandardCharsets.US_ASCII));
+        long remainingCutoff = redisCutoff(commands, budget)[0];
+        // A signed cutoff and a Redis-clock projection of the native budget are both ceilings.
+        long cutoff =
+            suppliedCutoff == 0 ? remainingCutoff : Math.min(suppliedCutoff, remainingCutoff);
+        arguments[deadlineIndex] = ascii(Long.toString(cutoff));
       }
       Long result =
           await(
@@ -1217,12 +1244,6 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     if (connection.getOptions() == null || connection.getOptions().isAutoReconnect()) {
       throw unavailable();
     }
-  }
-
-  private static byte[] redisDeadlineArgument(
-      RedisAsyncCommands<byte[], byte[]> commands,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return ascii(Long.toString(redisCutoff(commands, budget)[0]));
   }
 
   /** Returns {Redis cutoff millis, the one remaining-budget millis sample it was built from}. */

@@ -273,16 +273,21 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             .PLACEMENT;
     long wallCutoff = CLOCK.millis() + 2_000;
     var cutoff = io.grpc.Deadline.after(900, TimeUnit.MILLISECONDS);
+    var remainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
 
     var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
     try (var context = io.grpc.Context.ROOT.withCancellation()) {
       var read =
           worker.submit(
               context.wrap(() -> {
-                regionBinding
-                    .owner()
-                    .revalidateOriginalNewFinalBinding(
-                        regionBinding.installation(), source, wallCutoff, cutoff);
+                try {
+                  regionBinding
+                      .owner()
+                      .revalidateOriginalNewFinalBinding(
+                          regionBinding.installation(), source, wallCutoff, cutoff);
+                } finally {
+                  remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.MILLISECONDS));
+                }
               }));
       assertThatThrownBy(() -> read.get(3, TimeUnit.SECONDS))
           .isInstanceOf(java.util.concurrent.ExecutionException.class)
@@ -298,6 +303,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(sources.withheldReadEntered.getCount()).isZero();
     assertThat(sources.dispatchedWorldReadDeadline).isNotNull();
     assertThat(sources.dispatchedWorldReadDeadline.compareTo(cutoff)).isLessThanOrEqualTo(0);
+    assertThat(remainingAtReturn.get())
+        .as("FINAL returns within 400 ms of its native cutoff")
+        .isGreaterThanOrEqualTo(-400L);
     assertThat(sqlImage()).isEqualTo(beforeSql);
     assertThat(physicalImage()).isEqualTo(beforeRedis);
   }

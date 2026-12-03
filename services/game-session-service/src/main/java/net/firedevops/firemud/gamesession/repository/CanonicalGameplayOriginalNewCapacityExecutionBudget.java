@@ -32,6 +32,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import javax.sql.DataSource;
 import org.jooq.ConnectionProvider;
 import org.jooq.DSLContext;
@@ -283,6 +284,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       Deadline enclosingDeadline,
       Predicate<T> needsSettlement,
+      Supplier<T> acknowledgedResult,
       BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> settleAbandoned,
       Consumer<Consumer<Boolean>> exposePermit) {
     return run(
@@ -299,6 +301,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 }),
             true,
             needsSettlement,
+            acknowledgedResult,
             exposePermit),
         null,
         enclosingDeadline);
@@ -322,11 +325,12 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
       boolean awaitPhysicalRelease,
       Predicate<T> needsSettlement,
+      Supplier<T> acknowledgedResult,
       Consumer<Consumer<Boolean>> exposePermit) {
     private OwnedResult(
         BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
         boolean awaitPhysicalRelease) {
-      this(disposeAbandoned, awaitPhysicalRelease, null, null);
+      this(disposeAbandoned, awaitPhysicalRelease, null, null, null);
     }
   }
 
@@ -461,7 +465,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
               }
               try {
                 if (deferRelease) {
-                  T completed = value;
+                  // The creating commit can be acknowledged before jOOQ cleanup returns.
+                  T completed = value != null ? value : ownedResult.acknowledgedResult().get();
                   synchronized (budget.lifecycle) {
                     budget.settleAfterDrain =
                         completed == null || !ownedResult.needsSettlement().test(completed)
@@ -777,17 +782,24 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   DSLContext sql(DSLContext source) {
     check();
     synchronized (contexts) {
-      return contexts.computeIfAbsent(source, original -> scopedSql(original, null));
+      return contexts.computeIfAbsent(source, original -> scopedSql(original, null, null));
     }
   }
 
   /** Uses the same operation budget for one transaction with an additional commit guard. */
   DSLContext sqlWithCommitGuard(DSLContext source, Runnable beforeCommit) {
     check();
-    return scopedSql(source, Objects.requireNonNull(beforeCommit));
+    return scopedSql(source, Objects.requireNonNull(beforeCommit), null);
   }
 
-  private DSLContext scopedSql(DSLContext original, Runnable beforeCommit) {
+  /** Reports physical commit acknowledgment before the transaction provider performs cleanup. */
+  DSLContext sqlWithCommitAcknowledgement(DSLContext source, Runnable onCommitAcknowledged) {
+    check();
+    return scopedSql(source, null, Objects.requireNonNull(onCommitAcknowledged));
+  }
+
+  private DSLContext scopedSql(
+      DSLContext original, Runnable beforeCommit, Runnable onCommitAcknowledged) {
     ConnectionProvider provider = original.configuration().connectionProvider();
     ConnectionProvider scoped =
         new ConnectionProvider() {
@@ -796,7 +808,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
             check();
             Connection acquired = provider.acquire();
             if (acquired == null) throw unavailable();
-            OwnedConnection owned = new OwnedConnection(provider, acquired, beforeCommit);
+            var owned = new OwnedConnection(provider, acquired, beforeCommit, onCommitAcknowledged);
             try {
               // No query can run on a connection that arrives after cancellation/deadline.
               synchronized (resources) {
@@ -1061,7 +1073,11 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     // Until the owner acknowledges a full transaction end, an auto-commit reset can commit work.
     private boolean transactionMayHaveWork = true;
 
-    OwnedConnection(ConnectionProvider provider, Connection raw, Runnable beforeCommit) {
+    OwnedConnection(
+        ConnectionProvider provider,
+        Connection raw,
+        Runnable beforeCommit,
+        Runnable onCommitAcknowledged) {
       this.provider = provider;
       this.raw = raw;
       this.beforeCommit = beforeCommit;
@@ -1113,6 +1129,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                     // This qualifies entry only. An admitted COMMIT can still lose its reply.
                     Object value = invoke(raw, method, args);
                     if (commit || resetAutoCommit) transactionMayHaveWork = false;
+                    if (commit && onCommitAcknowledged != null) onCommitAcknowledged.run();
                     if (value instanceof Statement statement) {
                       try {
                         check();

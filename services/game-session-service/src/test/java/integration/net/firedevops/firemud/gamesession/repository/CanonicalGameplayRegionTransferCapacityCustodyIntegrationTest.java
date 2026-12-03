@@ -1194,7 +1194,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @Test
-  void retainedDenialReleasesTheLastSlotAndCannotRaceAStoredDispatch() throws Exception {
+  void retainedDenialReleasesTheLastSlotAndAStoredDispatchRefusesLaterDenial() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
       var original = proof.execution;
       var later = proof.newIndependentControlledOriginExecution();
