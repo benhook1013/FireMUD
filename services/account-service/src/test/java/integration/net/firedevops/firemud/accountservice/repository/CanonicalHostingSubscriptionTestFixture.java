@@ -626,9 +626,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
           });
     }
 
-    public void authorizeProviderDispatch(
+    public Instant authorizeProviderDispatch(
         AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
         AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {
+      Instant bearerExpiresAt = dispatch.validUntil().plusSeconds(60);
       transaction.executeWithoutResult(ignored -> {
         var evidence =
             reauthentication.requireCurrentBillingEvidenceLocked(
@@ -641,8 +642,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
             invoice.ownerAccountId(),
             evidence,
             provider.confirmationTransportBudget(),
-            dispatch.validUntil().plusSeconds(60));
+            bearerExpiresAt);
       });
+      return bearerExpiresAt;
     }
 
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch authorize(

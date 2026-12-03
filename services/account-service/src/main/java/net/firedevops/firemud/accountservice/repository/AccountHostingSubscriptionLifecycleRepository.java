@@ -418,7 +418,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     return operation == null ? null : resumeProvisioningCancellation(claim, operation);
   }
 
-  /** Recovers pending cancellation from the current owner fence after loss of worker memory. */
+  /** Recovers the exact linked pending cancellation or terminal failure after worker restart. */
   public Preparation resumeProvisioningCancellation(UUID creationId) {
     requireTransaction();
     AccountBillingCustomerRecord.requireUuid(creationId);
@@ -427,7 +427,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             "SELECT l.* FROM subscription_lifecycle_operations l"
                 + " JOIN subscription s ON s.subscription_id = l.subscription_id"
                 + " AND s.lifecycle_inflight_request_id = l.request_id"
-                + " WHERE l.creation_request_id = ? AND l.state = 'PENDING'"
+                + " WHERE l.creation_request_id = ?"
+                + " AND l.state IN ('PENDING','BILLING_RECONCILIATION_TERMINAL_FAILURE')"
                 + " AND l.provisioning_attempt_id IS NOT NULL AND s.superseded_at IS NULL",
             creationId);
     if (operation == null) {
@@ -445,7 +446,17 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             original.subscriptionId());
     if (attempt == null)
       throw new FenceRejectedException("Retained provisioning attempt is absent");
-    return resumeProvisioningCancellation(claim(original, attempt), operation);
+    var prepared = resumeProvisioningCancellation(claim(original, attempt), operation);
+    if (prepared.outcome() == Outcome.COMMITTED
+        || (prepared.outcome() == Outcome.TERMINAL_FAILURE
+            && !prepared
+                .requestId()
+                .equals(
+                    links(original.subscriptionId())
+                        .get("lifecycle_inflight_request_id", UUID.class)))) {
+      return committedProvisioningCancellationReplay(original);
+    }
+    return prepared;
   }
 
   /** Replays only the exact committed cancellation receipt owned by the original creation. */

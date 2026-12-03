@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
@@ -545,9 +546,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(provider, never()).confirm(any(), any(), any());
   }
 
-  @Test
-  void renewedProofIsConsumedForItsOwnIdentityAndClaimRechecksCurrentOwnerAfterProviderReads()
-      throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void renewedProofIsConsumedForItsOwnIdentityAndClaimRechecksCurrentOwnerAfterProviderReads(
+      boolean bearerExpiresDuringProviderRead) throws Exception {
     UUID account = UUID.randomUUID(),
         original = UUID.randomUUID(),
         authorization = UUID.randomUUID(),
@@ -557,8 +559,11 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(actor.accountId()).thenReturn(account);
     var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
     when(actor.expiresAt()).thenReturn(bearerExpiry);
+    var providerReadCompleted = new AtomicBoolean();
+    var bearerRefusal = new IllegalStateException("Original bearer expired");
     when(actors.withCurrentAccount(eq("bearer"), any()))
         .thenAnswer(call -> {
+          if (bearerExpiresDuringProviderRead && providerReadCompleted.get()) throw bearerRefusal;
           java.util.function.Function<
                   AccountControlUiActorService.AccountAuthenticatedActor, Object>
               action = call.getArgument(1);
@@ -588,6 +593,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(noHandoff.clientSecret()).thenReturn(null);
     when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
+          providerReadCompleted.set(true);
           java.util.function.Supplier<
                   net.firedevops.firemud.accountservice.repository
                       .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
@@ -595,16 +601,26 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           assertThat(claim.get()).isNull();
           return noHandoff;
         });
-    var result =
-        service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
-    assertThat(result.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
-    assertThat(result.clientSecret()).isNull();
+    if (bearerExpiresDuringProviderRead) {
+      assertThatThrownBy(() ->
+              service.renew(
+                  "bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple"))
+          .isSameAs(bearerRefusal);
+      verify(payments, never()).claimCommand(any(), any(), any(), any());
+    } else {
+      var result =
+          service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
+      assertThat(result.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+      assertThat(result.clientSecret()).isNull();
+      verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
+    }
+    verify(payments).readDispatch(prepared, account);
+    assertThat(providerReadCompleted.get()).isTrue();
     verify(reauthentication)
         .validateAndConsumeLocked(
             proof, account, AccountRecentReauthenticationPolicy.BILLING_PURPOSE, authorization);
-    verify(reauthentication, times(3))
+    verify(reauthentication, times(bearerExpiresDuringProviderRead ? 2 : 3))
         .requireCurrentBillingEvidenceLocked(evidenceId, account, authorization);
-    verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
     verify(payments, never()).authorizeClaimedDispatch(any(), any(), any(), any(), any(), any());
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
@@ -662,12 +678,14 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
   @ParameterizedTest
   @CsvSource({
+    "authorized, false",
     "before_callback, false", "before_callback, true",
     "authorization, false", "authorization, true",
     "final_bearer_check, false", "final_bearer_check, true"
   })
   void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff(
       String refusalPoint, boolean provedClaimExpiry) throws Exception {
+    boolean authorized = "authorized".equals(refusalPoint);
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -724,7 +742,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return bearerExpiry;
         });
     switch (refusalPoint) {
-      case "before_callback" -> {}
+      case "authorized", "before_callback" -> {}
       case "final_bearer_check" ->
           org.mockito.Mockito.doThrow(originalRefusal)
               .when(actors)
@@ -736,31 +754,45 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                   dispatch, claim, account, proof, transportBudget, bearerExpiry);
       default -> throw new AssertionError(refusalPoint);
     }
+    var handoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
           java.util.function.Supplier<
                   net.firedevops.firemud.accountservice.repository
                       .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
               claimCommand = call.getArgument(1);
-          java.util.function.Consumer<
+          java.util.function.Function<
                   net.firedevops.firemud.accountservice.repository
-                      .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
+                      .AccountHostingFirstInvoicePaymentRepository.CommandClaim,
+                  Instant>
               authorizeDispatch = call.getArgument(2);
           var exactClaim = claimCommand.get();
           assertThat(exactClaim).isSameAs(claim);
-          authorizeDispatch.accept(exactClaim);
-          throw new AssertionError("provider handoff must not follow refused final authorization");
+          assertThat(authorizeDispatch.apply(exactClaim)).isEqualTo(bearerExpiry);
+          return handoff;
         });
 
-    assertThatThrownBy(() ->
-            service.confirm(
-                "bearer",
-                subscription,
-                requestId,
-                expectedRowVersion,
-                evidenceId,
-                acceptedTupleDigest))
-        .isSameAs(provedClaimExpiry ? exactRefusal : originalRefusal);
+    if (authorized) {
+      assertThat(
+              service.confirm(
+                  "bearer",
+                  subscription,
+                  requestId,
+                  expectedRowVersion,
+                  evidenceId,
+                  acceptedTupleDigest))
+          .isSameAs(handoff);
+    } else {
+      assertThatThrownBy(() ->
+              service.confirm(
+                  "bearer",
+                  subscription,
+                  requestId,
+                  expectedRowVersion,
+                  evidenceId,
+                  acceptedTupleDigest))
+          .isSameAs(provedClaimExpiry ? exactRefusal : originalRefusal);
+    }
 
     verify(payments)
         .prepareConfirmation(
@@ -771,10 +803,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .verify(payments, times("before_callback".equals(refusalPoint) ? 0 : 1))
         .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
     finalAuthorization
-        .verify(actors, times("final_bearer_check".equals(refusalPoint) ? 1 : 0))
+        .verify(actors, times(authorized || "final_bearer_check".equals(refusalPoint) ? 1 : 0))
         .requireCurrentOriginalToken(actor);
     finalAuthorization
-        .verify(payments)
+        .verify(payments, times(authorized ? 0 : 1))
         .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);

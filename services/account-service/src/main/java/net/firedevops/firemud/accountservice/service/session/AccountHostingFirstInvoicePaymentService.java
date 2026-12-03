@@ -353,13 +353,13 @@ public final class AccountHostingFirstInvoicePaymentService {
     }
   }
 
-  private void authorizeDispatch(
+  private Instant authorizeDispatch(
       String bearer,
       AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
       AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {
     var transportBudget = provider.confirmationTransportBudget();
     try {
-      actors.withCurrentAccount(
+      return actors.withCurrentAccount(
           bearer,
           actor -> {
             var evidence =
@@ -370,7 +370,7 @@ public final class AccountHostingFirstInvoicePaymentService {
             payments.authorizeClaimedDispatch(
                 dispatch, claim, actor.accountId(), evidence, transportBudget, actor.expiresAt());
             actors.requireCurrentOriginalToken(actor);
-            return null;
+            return actor.expiresAt();
           });
     } catch (ClaimTransportBudgetRefused exactRefusal) {
       throw exactRefusal;

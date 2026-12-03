@@ -249,7 +249,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
   public Handoff confirm(
       ConfirmationDispatch dispatch,
       java.util.function.Supplier<CommandClaim> claimCommand,
-      java.util.function.Consumer<CommandClaim> authorizeDispatch)
+      java.util.function.Function<CommandClaim, Instant> authorizeDispatch)
       throws StripeException {
     outsideSql();
     if (!dispatch.independentlyRead() || !clock.instant().isBefore(dispatch.validUntil())) {
@@ -299,8 +299,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
               .toBuilderFullCopy()
               .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
               .build();
+      Instant bearerExpiresAt;
       try {
-        authorizeDispatch.accept(claim);
+        bearerExpiresAt = Objects.requireNonNull(authorizeDispatch.apply(claim));
       } catch (ClaimTransportBudgetRefused refused) {
         Instant observedAt = refused.observedAtFor(claim);
         if (!observedAt.isBefore(dispatch.validUntil())) {
@@ -315,6 +316,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
       }
       if (!claimWindowAvailable(beforePost, dispatch.validUntil()))
         throw new TransportBudgetBeforePost(dispatch.requestId(), beforePost);
+      if (!claimWindowAvailable(beforePost, bearerExpiresAt)) {
+        return Handoff.authorizedNotConfirmed();
+      }
       intent = stripe.paymentIntents().confirm(intent.getId(), params, confirmOptions);
     }
     validateIntent(

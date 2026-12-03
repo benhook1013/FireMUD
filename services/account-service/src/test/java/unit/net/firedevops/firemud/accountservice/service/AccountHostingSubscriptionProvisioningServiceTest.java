@@ -433,6 +433,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     "true, false, 2500, 2500, usd",
     "false, false, 2500, 2500, usd",
     "false, true, 2500, 2500, usd",
+    "false, true, 2500, 2500, eur",
     "true, true, 2500, 2500, usd",
     "true, true, 2400, 2500, usd",
     "true, true, 2500, 2400, usd",

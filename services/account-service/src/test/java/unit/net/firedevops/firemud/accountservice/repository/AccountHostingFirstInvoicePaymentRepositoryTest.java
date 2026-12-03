@@ -657,6 +657,28 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void finalAuthorizationRequiresBearerHeadroomWithoutReleasingTheOriginalClaim() {
+    var f = new RenewalFixture();
+    var actor = f.invoice.ownerAccountId();
+    var dispatch = f.repository.readDispatch(f.renew(), actor);
+    Instant bearerExpiry = RenewalFixture.NOW.plusSeconds(30);
+    var claim = f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, bearerExpiry);
+    assertThat(claim.takePermission(dispatch)).isTrue();
+    Instant cutoff = bearerExpiry.minus(COMMAND_BUDGET);
+
+    f.databaseClaimTime = cutoff.minusMillis(1);
+    f.repository.authorizeClaimedDispatch(
+        dispatch, claim, actor, f.evidence, COMMAND_BUDGET, bearerExpiry);
+    f.databaseClaimTime = cutoff;
+    assertThatThrownBy(() ->
+            f.repository.authorizeClaimedDispatch(
+                dispatch, claim, actor, f.evidence, COMMAND_BUDGET, bearerExpiry))
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.commandClaimed).isTrue();
+  }
+
+  @Test
   void ownerCancellationReadRequiresTheExactFailedOperationAndCurrentReceipt() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");

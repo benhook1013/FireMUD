@@ -994,7 +994,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     intents.lockForFirstInvoiceCommand(
         dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
     Instant authorizedAt = requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
-    if (!authorizedAt.isBefore(bearerExpiresAt)) throw refused();
+    if (!authorizedAt.plus(transportBudget).isBefore(bearerExpiresAt)) throw refused();
   }
 
   private static void requireExactCommandInvocation(

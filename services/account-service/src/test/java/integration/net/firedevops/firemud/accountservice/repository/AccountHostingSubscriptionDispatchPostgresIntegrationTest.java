@@ -529,6 +529,52 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   @Test
+  void creationRecoveryReturnsTheExactRetainedCancellationFailureWithoutProviderReads() {
+    Fixture f = fixture(null);
+    f.transport().subscriptionStatus = "canceled";
+    f.transport().failSubscriptionRead = 2;
+    var claim = claim(f, 1);
+    UUID lifecycleId = UUID.randomUUID();
+    var initial =
+        (AccountHostingSubscriptionProvisioningService.CancellationReconciliation)
+            composeProvisioning(f).provision(claim, UUID.randomUUID(), lifecycleId);
+    assertThat(initial.transition().outcome())
+        .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING);
+    var terminal = initial;
+    for (int attempt = 2;
+        attempt <= 4
+            && terminal.transition().outcome()
+                == AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING;
+        attempt++) {
+      f.clock().now = f.clock().instant().plusSeconds(2);
+      f.transport().failSubscriptionRead = f.transport().subscriptionReads + 1;
+      terminal =
+          (AccountHostingSubscriptionProvisioningService.CancellationReconciliation)
+              composeProvisioning(f).resumeCancellation(f.creation().requestId());
+    }
+    assertThat(terminal.transition().requestId()).isEqualTo(lifecycleId);
+    assertThat(terminal.transition().outcome())
+        .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Outcome.TERMINAL_FAILURE);
+    assertThat(terminal.transition().reason()).isEqualTo("ATTEMPT_OR_STALL_BUDGET");
+    int subscriptionReads = f.transport().subscriptionReads;
+
+    assertThat(composeProvisioning(f).resumeCancellation(f.creation().requestId()))
+        .isEqualTo(terminal);
+    assertThat(f.transport().subscriptionReads).isEqualTo(subscriptionReads);
+    assertThat(f.transport().creates).isOne();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_operator_outbox"))).isOne();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
+    var stillCurrent =
+        Objects.requireNonNull(
+            f.dsl()
+                .fetchOne(
+                    "SELECT lifecycle_inflight_request_id FROM subscription WHERE subscription_id = ?",
+                    f.creation().subscriptionId()));
+    assertThat(stillCurrent.get("lifecycle_inflight_request_id", UUID.class))
+        .isEqualTo(lifecycleId);
+  }
+
+  @Test
   void upgradeRetainsExpiredFirstClaimAsTerminalWithoutInventingDispatchHistory() {
     Fixture f = fixture("1030", Duration.ofSeconds(5));
     awaitDatabaseTime(f, f.creation().createdAt().plusSeconds(5));
