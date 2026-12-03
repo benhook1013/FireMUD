@@ -13,6 +13,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.entity.AccountIdentityProvenance;
 import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
@@ -74,6 +75,11 @@ public final class AccountRecentReauthenticationService {
    * exact Account/action/creation-operation evidence in the same writable owner transaction.
    */
   public AccountRecentReauthenticationEvidence reauthenticate(Request request) {
+    return reauthenticate(request, policy -> {});
+  }
+
+  AccountRecentReauthenticationEvidence reauthenticate(
+      Request request, Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy) {
     Objects.requireNonNull(request, "Account reauthentication request is required");
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new IllegalStateException("Recent reauthentication must own its Account transaction");
@@ -122,6 +128,7 @@ public final class AccountRecentReauthenticationService {
             // therefore cannot consume an OTP or commit a new authentication grant.
             AccountRecentReauthenticationPolicy.Effective policy =
                 policyRepository.resolveCurrentForPurpose(request.purpose);
+            validatePolicy.accept(policy);
             Account account = requireCurrentAccount(request.accountId);
             String email = EmailCanonicalization.normalize(request.email);
             if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {

@@ -247,16 +247,17 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(initial.transition().outcome())
         .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING);
     var terminal = initial;
-    for (int attempt = 2;
-        attempt <= 4
-            && terminal.transition().outcome()
-                == AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING;
-        attempt++) {
+    for (int attempt = 2; attempt <= 3; attempt++) {
       f.clock().now = f.clock().instant().plusSeconds(2);
       f.transport().failSubscriptionRead = f.transport().subscriptionReads + 1;
       terminal =
           (AccountHostingSubscriptionProvisioningService.CancellationReconciliation)
               composeProvisioning(f).resumeCancellation(f.creation().requestId());
+      assertThat(terminal.transition().outcome())
+          .isEqualTo(
+              attempt == 2
+                  ? AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING
+                  : AccountHostingSubscriptionLifecycleRepository.Outcome.TERMINAL_FAILURE);
     }
     assertThat(terminal.transition().requestId()).isEqualTo(lifecycleId);
     assertThat(terminal.transition().outcome())
@@ -523,6 +524,44 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   @Test
+  void billingPolicyRolloverStopsPayableReadbackWhileRetainingExactCustody() {
+    Fixture f = fixture(null);
+    var provisioning = service(f);
+    var claim = claim(f, 1);
+    UUID dispatchId = UUID.randomUUID();
+    UUID lifecycleId = UUID.randomUUID();
+    var awaiting =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            provisioning.provision(claim, dispatchId, lifecycleId);
+    assertThat(provisioning.provision(claim, dispatchId, lifecycleId)).isEqualTo(awaiting);
+
+    var quote = f.creation().planQuote();
+    f.dsl()
+        .execute(
+            """
+            INSERT INTO account_hosting_billing_policy_values
+                (provider_price_id, policy_version, quantity, amount, currency)
+            VALUES (?, 2, ?, 2400, 'usd')
+            """,
+            quote.providerPriceId(),
+            quote.providerQuantity());
+    f.dsl()
+        .execute(
+            "UPDATE account_hosting_billing_policy_current SET policy_version = 2 WHERE provider_price_id = ?",
+            quote.providerPriceId());
+
+    assertThat(provisioning.provision(claim, dispatchId, lifecycleId))
+        .isInstanceOfSatisfying(
+            AccountHostingSubscriptionProvisioningService.Pending.class,
+            pending -> assertThat(pending.disposition()).isEqualTo(Disposition.WAITING));
+    var firstInvoices =
+        new AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock());
+    assertThat(in(f.tx(), () -> firstInvoices.findAwaitingPayment(claim)))
+        .isEqualTo(awaiting.invoice());
+    assertThat(f.transport().creates).isOne();
+  }
+
+  @Test
   void originalInvoiceExpiryStopsPayableReadbackWhileRetainingExactCustody() {
     Fixture f = fixture(null);
     var provisioning = service(f);
@@ -756,7 +795,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @ValueSource(booleans = {false, true})
   void liveFinalBudgetDispatchRetainsOriginalCustodyAcrossWalletChangesAndCompetingClaim(
       boolean refreshDuringCreate) {
-    Fixture f = fixture(refreshDuringCreate ? null : "1041");
+    Fixture f = fixture(null);
     var provisioning = service(f);
     var first = claim(f, 1);
     awaitProvisioningTime(f, "retry_at");
@@ -822,6 +861,9 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap();
     var originalInvoice =
         f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap();
+    assertThat(originalWork.get("checkout_transaction_id")).isNotNull();
+    assertThat(originalInvoice.get("checkout_transaction_id"))
+        .isEqualTo(originalWork.get("checkout_transaction_id"));
     refreshDisplay(f);
     var nonPayable = provisioning.provision(finalClaim, UUID.randomUUID(), UUID.randomUUID());
     assertThat(nonPayable)
@@ -831,15 +873,10 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                 new StripeHostingSubscriptionProvisioner.Pending(
                     "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
     assertThat(f.transport().creates).isOne();
-    migrate(f.source(), f.schema(), null);
     var linkedWork = f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap();
     var linkedInvoice = f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap();
-    assertThat(linkedWork)
-        .containsAllEntriesOf(originalWork)
-        .containsEntry("checkout_transaction_id", null);
-    assertThat(linkedInvoice)
-        .containsAllEntriesOf(originalInvoice)
-        .containsEntry("checkout_transaction_id", null);
+    assertThat(linkedWork).isEqualTo(originalWork);
+    assertThat(linkedInvoice).isEqualTo(originalInvoice);
     long linkedVersion =
         f.dsl().fetchSingle("SELECT row_version FROM subscription").get(0, Long.class);
     var linked =
@@ -870,6 +907,43 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isEqualTo(3);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox"))).isZero();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
+  }
+
+  @Test
+  void v1041CheckoutRowsSurviveForwardUpgradeWithoutInventedCheckoutStamps() {
+    Fixture f = fixture("1041");
+    var claim = claim(f, 1);
+    var awaiting =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            service(f).provision(claim, UUID.randomUUID(), UUID.randomUUID());
+    var invoiceBefore =
+        f.dsl()
+            .fetchSingle(
+                "SELECT (to_jsonb(t) - 'checkout_transaction_id')::text AS row, xmin::text AS xmin FROM subscription_first_invoices t")
+            .intoMap();
+    var workBefore =
+        f.dsl()
+            .fetchSingle(
+                "SELECT (to_jsonb(t) - 'checkout_transaction_id')::text AS row, xmin::text AS xmin FROM subscription_provisioning_work t")
+            .intoMap();
+
+    migrate(f.source(), f.schema(), null);
+
+    assertThat(
+            f.dsl()
+                .fetchSingle(
+                    "SELECT (to_jsonb(t) - 'checkout_transaction_id')::text AS row, xmin::text AS xmin FROM subscription_first_invoices t")
+                .intoMap())
+        .isEqualTo(invoiceBefore);
+    assertThat(
+            f.dsl()
+                .fetchSingle(
+                    "SELECT (to_jsonb(t) - 'checkout_transaction_id')::text AS row, xmin::text AS xmin FROM subscription_provisioning_work t")
+                .intoMap())
+        .isEqualTo(workBefore);
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoice_dispatches"))).isZero();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoice_completions"))).isZero();
+    assertThat(awaiting.invoice().invoiceId()).isEqualTo("in_exact");
   }
 
   @Test

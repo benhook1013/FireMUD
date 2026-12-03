@@ -90,9 +90,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
 
   @Test
   void actualSdkReadCommitsExactMappingReceiptCanonicalStreamsAndConsistentReaderThenReplays() {
-    Context c = context("1041.5");
+    Context c = context("1041.9");
     Fixture f = fixture(c);
     var claim = paidClaim(f);
+    configuration(c).target("1041.10").load().migrate();
     UUID request = claim.lifecycleRequestId();
     var committed =
         f.service()
@@ -121,6 +122,27 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                         + "ON audit.audit_event_id = completion.audit_event_id WHERE completion.lifecycle_request_id = ?",
                     request)
                 .get("same_transaction", Boolean.class))
+        .isTrue();
+    assertThat(
+            one(
+                    c,
+                    """
+                    SELECT audit.payload::JSONB @> jsonb_build_object(
+                        'checkoutRequestId', consent.request_id::TEXT,
+                        'subscriptionId', consent.subscription_id::TEXT,
+                        'invoiceId', invoice.invoice_id,
+                        'paymentIntentId', invoice.payment_intent_id) AS exact_identity
+                    FROM subscription_first_invoice_completions completion
+                    JOIN subscription_first_invoice_confirmations consent
+                      ON consent.request_id = completion.request_id
+                    JOIN subscription_first_invoices invoice
+                      ON (invoice.subscription_id, invoice.tuple_digest)
+                         = (consent.subscription_id, consent.tuple_digest)
+                    JOIN account_audit_outbox audit ON audit.audit_event_id = completion.audit_event_id
+                    WHERE completion.lifecycle_request_id = ?
+                    """,
+                    request)
+                .get("exact_identity", Boolean.class))
         .isTrue();
     for (String table :
         List.of(
@@ -193,6 +215,78 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     null))
         .hasMessageContaining("IDEMPOTENCY_CONFLICT");
     assertThat(f.transport().reads).isEqualTo(reads);
+    assertFirstInvoiceCompletionAuditRejectsMissingIdentity(c, f.creation().tenantId(), request);
+  }
+
+  private static void assertFirstInvoiceCompletionAuditRejectsMissingIdentity(
+      Context c, UUID tenantId, UUID lifecycleRequestId) {
+    assertThat(
+            one(
+                    c,
+                    """
+                    SELECT count(*) FROM pg_trigger
+                    WHERE tgrelid = 'subscription_first_invoice_completions'::regclass
+                      AND tgname = 'first_invoice_completion_audit_identity'
+                      AND tgfoid = 'account_first_invoice_completion_audit_identity_guard()'::regprocedure
+                      AND tgenabled = 'O'
+                    """)
+                .get(0, Long.class))
+        .isOne();
+    assertSqlState(
+        "23514",
+        "First-invoice completion audit requires exact checkout and provider identifiers",
+        "first_invoice_completion_audit_identity",
+        () ->
+            in(
+                c,
+                () -> {
+                  // Exercise the real trigger function against a synthetic input in isolation.
+                  c.dsl()
+                      .execute(
+                          """
+                          CREATE TEMP TABLE audit_identity_fixture (
+                              request_id UUID, subscription_id UUID, audit_event_id UUID
+                          ) ON COMMIT DROP
+                          """);
+                  c.dsl()
+                      .execute(
+                          """
+                          CREATE TRIGGER audit_identity_fixture_guard
+                              BEFORE INSERT ON audit_identity_fixture
+                              FOR EACH ROW
+                              EXECUTE FUNCTION account_first_invoice_completion_audit_identity_guard()
+                          """);
+                  String incompletePayload =
+                      c.dsl()
+                          .fetchSingle(
+                              """
+                              SELECT (audit.payload::JSONB - 'subscriptionId')::TEXT
+                              FROM subscription_first_invoice_completions completion
+                              JOIN account_audit_outbox audit
+                                ON audit.audit_event_id = completion.audit_event_id
+                              WHERE completion.lifecycle_request_id = ?
+                              """,
+                              lifecycleRequestId)
+                          .get(0, String.class);
+                  UUID auditId = UUID.randomUUID();
+                  new AccountAuditOutboxRepository(c.dsl())
+                      .appendCanonicalTenant(
+                          auditId,
+                          tenantId.toString(),
+                          "HOSTING_FIRST_INVOICE_COMPLETED",
+                          incompletePayload);
+                  return c.dsl()
+                      .execute(
+                          """
+                          INSERT INTO audit_identity_fixture
+                          SELECT request_id, subscription_id, ?::UUID
+                          FROM subscription_first_invoice_completions
+                          WHERE lifecycle_request_id = ?
+                          """,
+                          auditId,
+                          lifecycleRequestId);
+                }));
+    assertThat(count(c, "subscription_first_invoice_completions")).isOne();
   }
 
   @Test
@@ -336,7 +430,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void lateSignedSuccessCompletesConsumedAuthorizationWithoutAnotherProviderConfirmation() {
+  void lateSignedSuccessCompletesConsumedAuthorizationWithoutAnotherProviderConfirmation()
+      throws Exception {
     Context c = context("1041");
     Fixture f = fixture(c);
     var checkout =
@@ -385,29 +480,45 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isEqualTo(successEventAtProviderSuccess.payload());
     assertThat(redeliveredSuccessEvent.signature())
         .contains("t=" + f.clock().instant().getEpochSecond());
-    var success = checkout.retainSignedSuccess();
-    assertThat(success.requestId()).isEqualTo(authorized.requestId());
-    assertThat(success.providerIdempotencyId()).isEqualTo(authorized.providerIdempotencyId());
-    assertThat(
-            f.service()
-                .reconcile(
-                    success.lifecycleRequestId(),
-                    f.creation().requestId(),
-                    success.expectedRowVersion(),
-                    f.providerId(),
-                    null)
-                .outcome())
-        .isEqualTo(Outcome.COMMITTED);
+    var owner =
+        new net.firedevops.firemud.accountservice.service.session
+            .AccountHostingFirstInvoicePaymentService(
+            mock(
+                net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService
+                    .class),
+            mock(
+                net.firedevops.firemud.accountservice.service.session
+                    .AccountRecentReauthenticationService.class),
+            checkout.payments(),
+            new StripeEventInboxRepository(c.dsl()),
+            checkout.provider(),
+            checkout.verifier(),
+            f.service(),
+            new DataSourceTransactionManager(c.source()));
+    var completion =
+        owner.completeSigned(
+            redeliveredSuccessEvent.payload(), redeliveredSuccessEvent.signature());
+    assertThat(completion.state()).isEqualTo("COMMITTED");
+    assertThat(completion.requestId()).isEqualTo(authorized.requestId());
+    var retained =
+        in(
+            c,
+            () -> checkout.payments().retainedSuccess(f.creation().subscriptionId()).orElseThrow());
+    assertThat(retained.requestId()).isEqualTo(completion.requestId());
     assertThat(f.service().readCurrent(f.creation().tenantId()).receiptRequestId())
-        .isEqualTo(success.lifecycleRequestId());
+        .isEqualTo(retained.lifecycleRequestId());
+    boolean independentlyCompleted =
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .completed(f.creation().subscriptionId(), retained.lifecycleRequestId()));
+    assertThat(independentlyCompleted).isTrue();
     assertThat(
-            in(
-                c,
-                () ->
-                    checkout
-                        .payments()
-                        .completed(f.creation().subscriptionId(), success.lifecycleRequestId())))
-        .isTrue();
+            owner.completeSigned(
+                redeliveredSuccessEvent.payload(), redeliveredSuccessEvent.signature()))
+        .isEqualTo(completion);
     assertThat(checkout.confirmations()).isOne();
     assertThatThrownBy(() ->
             checkout

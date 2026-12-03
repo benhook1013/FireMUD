@@ -183,14 +183,18 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
   /**
    * Projects a retained invoice as payable only before its original expiry and with the same
-   * reserved wallet fence as confirmation.
+   * reserved wallet and commercial policy fences as confirmation.
    */
   public AccountHostingFirstInvoicePayment findPayableAwaitingPayment(ProvisioningClaim claim) {
     var retained = findAwaitingPayment(claim);
-    if (retained != null
-        && (!now().isBefore(retained.expiresAt()) || !isCurrentReservedInstrument(retained))) {
+    if (retained == null) return null;
+    if (!isCurrentReservedInstrument(retained)) throw awaitingPaymentRefused();
+    try {
+      policies.requireUnchanged(retained, claim.creation().planQuote());
+    } catch (AccountHostingBillingPolicyRepository.CurrentPolicyRefused refused) {
       throw awaitingPaymentRefused();
     }
+    if (!now().isBefore(retained.expiresAt())) throw awaitingPaymentRefused();
     return retained;
   }
 
@@ -779,12 +783,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Record row =
         dsl.fetchOne(
-            "SELECT c.receipt_digest AS completed_digest, r.receipt_digest AS actual_digest,"
-                + " r.receipt_payload, c.tuple_digest, a.payload AS audit_payload, a.payload_digest"
-                + " AS audit_digest FROM subscription_first_invoice_completions c JOIN"
-                + " subscription_lifecycle_receipts r ON r.request_id = c.lifecycle_request_id JOIN"
-                + " account_audit_outbox a ON a.audit_event_id = c.audit_event_id WHERE"
-                + " c.subscription_id = ? AND c.lifecycle_request_id = ?",
+            """
+            SELECT c.receipt_digest AS completed_digest, r.receipt_digest AS actual_digest,
+                   r.receipt_payload, c.tuple_digest, a.payload AS audit_payload,
+                   a.payload_digest AS audit_digest, f.request_id, i.invoice_id, i.payment_intent_id
+              FROM subscription_first_invoice_completions c
+              JOIN subscription_lifecycle_receipts r ON r.request_id = c.lifecycle_request_id
+              JOIN account_audit_outbox a ON a.audit_event_id = c.audit_event_id
+              JOIN subscription_first_invoice_confirmations f
+                ON (f.request_id, f.subscription_id, f.tuple_digest) =
+                   (c.request_id, c.subscription_id, c.tuple_digest)
+              JOIN subscription_first_invoices i
+                ON (i.subscription_id, i.tuple_digest) = (f.subscription_id, f.tuple_digest)
+             WHERE c.subscription_id = ? AND c.lifecycle_request_id = ?
+            """,
             subscriptionId,
             lifecycleRequestId);
     if (row == null) return false;
@@ -796,9 +808,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     JsonNode audit = JSON.readTree(auditPayload);
     if (!net.firedevops.firemud.accountservice.dto.AccountAuditDigest.ofPayload(auditPayload)
             .equals(row.get("audit_digest", String.class))
-        || !row.get("tuple_digest", String.class).equals(audit.path("tupleDigest").asText())
-        || !row.get("actual_digest", String.class).equals(audit.path("receiptDigest").asText()))
-      throw refused();
+        || !row.get("tuple_digest", String.class).equals(audit.path("tupleDigest").textValue())
+        || !row.get("actual_digest", String.class).equals(audit.path("receiptDigest").textValue())
+        || !row.get("request_id", UUID.class)
+            .toString()
+            .equals(audit.path("checkoutRequestId").textValue())
+        || !subscriptionId.toString().equals(audit.path("subscriptionId").textValue())
+        || !row.get("invoice_id", String.class).equals(audit.path("invoiceId").textValue())
+        || !row.get("payment_intent_id", String.class)
+            .equals(audit.path("paymentIntentId").textValue())) throw refused();
     return true;
   }
 

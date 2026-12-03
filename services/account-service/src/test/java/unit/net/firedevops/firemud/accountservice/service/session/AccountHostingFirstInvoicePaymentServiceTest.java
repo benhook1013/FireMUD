@@ -22,6 +22,8 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
@@ -143,7 +145,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.candidateForSignedEvent(event)).thenReturn(Optional.of(candidate));
-    when(payments.completed(subscriptionId, lifecycleRequestId)).thenReturn(false, false, true);
+    var lifecycleCommitted = new AtomicBoolean();
+    when(payments.completed(subscriptionId, lifecycleRequestId))
+        .thenAnswer(call -> lifecycleCommitted.get());
     when(payments.retainedSuccess(subscriptionId))
         .thenAnswer(call ->
             transactions.signedSuccessCommitted
@@ -164,11 +168,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             candidate.expectedRowVersion(),
             invoice.providerSubscriptionId(),
             null))
-        .thenThrow(new IllegalStateException("lifecycle interrupted"))
-        .thenReturn(new TransitionResult(lifecycleRequestId, Outcome.COMMITTED, 5, null));
+        .thenReturn(
+            new TransitionResult(lifecycleRequestId, Outcome.RECONCILING, 0, "BACKOFF_OR_INFLIGHT"))
+        .thenAnswer(call -> {
+          lifecycleCommitted.set(true);
+          return new TransitionResult(lifecycleRequestId, Outcome.COMMITTED, 5, null);
+        });
 
-    assertThatThrownBy(() -> redeliveryService.completeSigned("signed", "header"))
-        .hasMessage("lifecycle interrupted");
+    assertThat(redeliveryService.completeSigned("signed", "header"))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentService.Completion(
+                "RECONCILING", confirmationId, "BACKOFF_OR_INFLIGHT"));
     assertThat(transactions.signedSuccessCommitted).isTrue();
     assertThat(redeliveryService.completeSigned("signed", "header"))
         .isEqualTo(
@@ -178,6 +188,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(provider).observe(invoice);
     verify(payments).retainSignedSuccess(event, observed);
     verify(provider, never()).confirm(any(), any(), any());
+    verify(lifecycle, times(2))
+        .reconcile(
+            lifecycleRequestId,
+            invoice.creationRequestId(),
+            candidate.expectedRowVersion(),
+            invoice.providerSubscriptionId(),
+            null);
     verify(inbox, times(2)).retainOrReplay(event);
     verify(payments, times(3)).completed(subscriptionId, lifecycleRequestId);
   }
@@ -339,6 +356,42 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThatThrownBy(() -> service.completeSigned("forged", "header"))
         .hasMessageContaining("signature refused");
     verifyNoInteractions(provider, inbox, payments, lifecycle);
+  }
+
+  @Test
+  void billingReauthenticationRequiresTransportHeadroomInsideOwnerPolicyCheck() {
+    var invoice = signedCandidate().invoice();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          Function<AccountControlUiActorService.AccountAuthenticatedActor, Object> action =
+              call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    var narrowPolicy = mock(AccountRecentReauthenticationPolicy.Effective.class);
+    when(narrowPolicy.recentAgeSeconds()).thenReturn(5L);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
+    when(reauthentication.reauthenticate(any(), any()))
+        .thenAnswer(call -> {
+          Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy =
+              call.getArgument(1);
+          validatePolicy.accept(narrowPolicy);
+          throw new AssertionError("The unusable policy must refuse before primary authentication");
+        });
+
+    assertThatThrownBy(() ->
+            service.reauthenticate(
+                "bearer",
+                invoice.subscriptionId(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "person@example.test",
+                "test-only-secret"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("billing reauthentication window must exceed");
   }
 
   @ParameterizedTest

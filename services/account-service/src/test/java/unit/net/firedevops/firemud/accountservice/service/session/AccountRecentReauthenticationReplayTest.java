@@ -55,6 +55,24 @@ class AccountRecentReauthenticationReplayTest {
   }
 
   @Test
+  void billingPolicyValidatorRefusesFreshEvidenceBeforePrimaryAuthentication() {
+    var f = new Fixture(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+    when(f.repository.findByRequest(f.requestId)).thenReturn(Optional.empty());
+    var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
+    when(f.policies.resolveCurrentForPurpose(f.purpose)).thenReturn(policy);
+
+    assertThatThrownBy(() ->
+            f.service.reauthenticate(
+                f.request(f.operation),
+                effective -> {
+                  assertThat(effective).isSameAs(policy);
+                  throw new IllegalStateException("Insufficient effective billing window");
+                }))
+        .hasMessage("Insufficient effective billing window");
+    verifyNoInteractions(f.primary);
+  }
+
+  @Test
   void missingProofAndUnavailableOriginalKeyDenyWithoutReplacementOrAuthentication() {
     var f = new Fixture();
     when(f.repository.findReplayProof(f.evidence)).thenReturn(Optional.empty());
