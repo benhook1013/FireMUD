@@ -707,6 +707,16 @@ final class CanonicalGameplayRegionLeaseOwner {
     requireNoAmbientTransaction();
     var pending = Objects.requireNonNull(interrupted, "interrupted").pending;
     if (pending == null || pending.owner() != this) throw unavailable();
+    try {
+      return resumePendingTransfer(pending, absoluteDeadlineMillis);
+    } catch (TransferCompletionUnconfirmed exactContinuation) {
+      throw exactContinuation;
+    } catch (RuntimeException retryFailure) {
+      throw new TransferCompletionUnconfirmed(pending, retryFailure);
+    }
+  }
+
+  private Installation resumePendingTransfer(PendingTransfer pending, long absoluteDeadlineMillis) {
     // Anchor the monotonic World deadline with the entry wall-clock sample.
     Deadline enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
     long startedAt = clock.millis();
@@ -1196,11 +1206,13 @@ final class CanonicalGameplayRegionLeaseOwner {
             .find(currentSource)
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
     if (!installation.status.equals(current) || current.paused()) throw unavailable();
+    var transferFreshness = requireCurrentCompletedTransfer(installation);
     redisOwner.renew(installation.grant, leaseTtl);
     redisOwner.requireCurrent(installation.grant);
     redisOwner.verifyInitializedTimeline(installation.grant, installation.preparation);
     requireSameIncarnation(installation.incarnation, readCurrentIncarnation(currentSource));
-    var transferFreshness = requireCurrentCompletedTransfer(installation);
+    redisOwner.requireCurrent(installation.grant);
+    requireLiveTransferFreshness(transferFreshness);
     return new BridgeContext(
         evidence, currentSource, current, resolved.resolvedRegion, transferFreshness);
   }
@@ -1226,8 +1238,9 @@ final class CanonicalGameplayRegionLeaseOwner {
     if (proofDeadline == null) {
       var proof =
           readOriginalNewFinalBindingProof(installation, finalAdmissionSource, reference, null);
-      return new OriginalNewFinalBindingCurrentness(
-          proof, requireCurrentCompletedTransfer(installation));
+      var transferFreshness = requireCurrentCompletedTransfer(installation);
+      renewQualifiedFinalTransfer(installation, transferFreshness, redisOwner);
+      return new OriginalNewFinalBindingCurrentness(proof, transferFreshness);
     }
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
@@ -1237,9 +1250,22 @@ final class CanonicalGameplayRegionLeaseOwner {
           var proof =
               readOriginalNewFinalBindingProof(
                   installation, finalAdmissionSource, reference, budget);
-          return new OriginalNewFinalBindingCurrentness(
-              proof, requireCurrentFinalTransfer(installation, budget));
+          var transferFreshness = requireCurrentFinalTransfer(installation, budget);
+          renewQualifiedFinalTransfer(
+              installation, transferFreshness, redisOwner.forInstallation(clock, budget));
+          return new OriginalNewFinalBindingCurrentness(proof, transferFreshness);
         });
+  }
+
+  private void renewQualifiedFinalTransfer(
+      Installation installation,
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness freshness,
+      CanonicalGameplayRegionLeaseRedisOwner renewalOwner) {
+    if (freshness == null) return;
+    freshness.requireLive(clock);
+    renewalOwner.renew(installation.grant, leaseTtl);
+    renewalOwner.requireCurrent(installation.grant);
+    freshness.requireLive(clock);
   }
 
   void requireCurrentFinalBindingGrant(
@@ -1315,7 +1341,8 @@ final class CanonicalGameplayRegionLeaseOwner {
         Long.MAX_VALUE,
         null,
         scopedRedisOwner);
-    scopedRedisOwner.renew(installation.grant, leaseTtl);
+    if (installation.completedTransfer == null)
+      scopedRedisOwner.renew(installation.grant, leaseTtl);
     scopedRedisOwner.requireCurrent(installation.grant);
 
     String worldSourceDigest =

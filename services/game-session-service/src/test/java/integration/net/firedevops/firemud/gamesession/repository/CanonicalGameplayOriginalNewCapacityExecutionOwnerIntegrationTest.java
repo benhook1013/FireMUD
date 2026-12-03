@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
@@ -484,11 +485,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             tenant);
     assertThat(budget.get(0, Integer.class)).isEqualTo(1);
     assertThat(budget.get(1, Integer.class)).isEqualTo(2);
-    UUID otherAttempt = UUID.randomUUID();
+    var nextRequest = freshChargeRequest(controlledCapacity.request());
+    nextRequest.requireCommittable();
     // A fresh attempt with the exact request reaches the full active-record limit.
-    assertThatThrownBy(() ->
-            insertChargeForRequest(
-                otherAttempt, controlledCapacity.request().identity().requestId(), attempt))
+    assertThatThrownBy(() -> insertChargeForRequest(nextRequest, attempt))
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
             failure -> {
@@ -508,7 +508,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThat(released.get("admission_attempt_id", UUID.class)).isEqualTo(attempt);
     assertThat(released.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
     // Refuse a mismatched request even though the release has made the slot available.
-    assertThatThrownBy(() -> insertChargeForRequest(otherAttempt, UUID.randomUUID(), attempt))
+    assertThatThrownBy(() -> insertChargeForRequest(nextRequest, UUID.randomUUID(), attempt))
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
             failure -> {
@@ -516,15 +516,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               assertThat(failure).hasMessageContaining("Capacity evidence source is unavailable");
             });
     assertThat(dsl.fetchSingle(retainedChargeSql, tenant).intoMap()).isEqualTo(released.intoMap());
-    insertChargeForRequest(
-        otherAttempt, controlledCapacity.request().identity().requestId(), attempt);
-    assertThat(
-            dsl.fetchSingle(
-                    "SELECT account_send_state FROM game_session_capacity_evidence_charge"
-                        + " WHERE admission_attempt_id = ?",
-                    otherAttempt)
-                .get(0, String.class))
-        .isEqualTo("UNCLAIMED");
+    insertChargeForRequest(nextRequest, attempt);
+    var retained =
+        dsl.fetchSingle(
+            "SELECT account_send_state, capacity_rearm_fence, mutation_digest"
+                + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id = ?",
+            nextRequest.admissionAttemptId());
+    assertThat(retained.get("account_send_state", String.class)).isEqualTo("UNCLAIMED");
+    assertThat(retained.get("capacity_rearm_fence", Long.class))
+        .isEqualTo(nextRequest.capacityRearmFence());
+    assertThat(retained.get("mutation_digest", String.class))
+        .isEqualTo(nextRequest.mutationDigest());
   }
 
   @Test
@@ -539,7 +541,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var raw = fixture.dsl();
     var claimUpdated = new AtomicBoolean();
     var crossedCommit = new AtomicBoolean();
-    var transientSettlement = new AtomicBoolean();
+    var inventoryLockRequested = new AtomicBoolean();
+    var settlementAttempts = new java.util.concurrent.atomic.AtomicInteger();
     var commitReached = new CountDownLatch(1);
     var allowCommitReturn = new CountDownLatch(1);
     var settlementRetryEntered = new CountDownLatch(1);
@@ -596,8 +599,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               @Override
               public void executeStart(ExecuteContext context) {
                 String sql = context.sql();
+                if (sql != null
+                    && sql.contains("game_session_canonical_binding_inventory_clock")
+                    && sql.contains("FOR UPDATE")) {
+                  inventoryLockRequested.set(true);
+                }
                 if (sql != null && sql.contains("account_send_skipped_at=clock_timestamp()")) {
-                  if (transientSettlement.compareAndSet(false, true)) {
+                  if (settlementAttempts.incrementAndGet() <= 2) {
                     throw new org.jooq.exception.DataAccessException(
                         "Controlled local SQL failure");
                   }
@@ -628,7 +636,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         allowCommitReturn.countDown();
         assertThat(settlementRetryEntered.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(crossedCommit).isTrue();
-        assertThat(transientSettlement).isTrue();
+        assertThat(inventoryLockRequested).isFalse();
+        assertThat(settlementAttempts.get()).isEqualTo(3);
         assertThatThrownBy(() ->
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
                     CLOCK, Long.MAX_VALUE, operation -> null))
@@ -799,9 +808,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThat(counts.get(0, Long.class)).isEqualTo(1L);
       assertThat(counts.get(1, Long.class)).isZero();
 
-      UUID nextAttempt = UUID.randomUUID();
-      insertChargeForRequest(
-          nextAttempt, request.identity().requestId(), request.admissionAttemptId());
+      var nextRequest = freshChargeRequest(request);
+      insertChargeForRequest(nextRequest, request.admissionAttemptId());
       var retainedStates =
           dsl.fetch(
                   "SELECT admission_attempt_id, account_send_state"
@@ -811,7 +819,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThat(retainedStates)
           .containsExactlyInAnyOrderEntriesOf(
               java.util.Map.of(
-                  request.admissionAttemptId(), "RELEASED_UNSENT", nextAttempt, "UNCLAIMED"));
+                  request.admissionAttemptId(), "RELEASED_UNSENT",
+                  nextRequest.admissionAttemptId(), "UNCLAIMED"));
     }
   }
 
@@ -899,7 +908,27 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     }
   }
 
-  private void insertChargeForRequest(UUID attempt, UUID request, UUID sourceAttempt) {
+  private static Request freshChargeRequest(Request original) {
+    return new Request(
+            original.identity(),
+            UUID.randomUUID(),
+            original.capacityRearmFence() + 1,
+            original.targetNamespace(),
+            original.context(),
+            original.operation(),
+            original.priorShape(),
+            original.requestedShape(),
+            original.evidence(),
+            original.capacityDelta(),
+            null)
+        .withDigest();
+  }
+
+  private void insertChargeForRequest(Request request, UUID sourceAttempt) {
+    insertChargeForRequest(request, request.identity().requestId(), sourceAttempt);
+  }
+
+  private void insertChargeForRequest(Request request, UUID rowRequestId, UUID sourceAttempt) {
     fixture
         .dsl()
         .execute(
@@ -908,14 +937,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 + " capacity_rearm_fence, mutation_digest, candidate_digest,"
                 + " selected_owner_id, selected_owner_fence, reserved_binding_bytes,"
                 + " account_send_state, account_send_evidence_expires_at)"
-                + " SELECT ?, tenant_id, ?, admission_id, capacity_rearm_fence + 1,"
-                + " mutation_digest, candidate_digest, selected_owner_id,"
+                + " SELECT ?, tenant_id, ?, admission_id, ?, ?, candidate_digest, selected_owner_id,"
                 + " selected_owner_fence, reserved_binding_bytes,"
                 + " 'UNCLAIMED', clock_timestamp() + INTERVAL '5 seconds'"
                 + " FROM game_session_capacity_evidence_charge"
                 + " WHERE admission_attempt_id = ?",
-            attempt,
-            request,
+            request.admissionAttemptId(),
+            rowRequestId,
+            request.capacityRearmFence(),
+            request.mutationDigest(),
             sourceAttempt);
   }
 
@@ -973,9 +1003,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         .isEqualTo(1L);
 
     // A fresh attempt for the exact request reaches the SQL budget trigger itself.
-    assertThatThrownBy(() ->
-            insertChargeForRequest(
-                UUID.randomUUID(), original.identity().requestId(), original.admissionAttemptId()))
+    var nextCharge = freshChargeRequest(original);
+    assertThatThrownBy(() -> insertChargeForRequest(nextCharge, original.admissionAttemptId()))
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
             failure -> {

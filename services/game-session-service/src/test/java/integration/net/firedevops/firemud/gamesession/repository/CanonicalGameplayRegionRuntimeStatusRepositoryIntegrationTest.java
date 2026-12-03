@@ -137,6 +137,103 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
+  void pausedPredecessorHoldsNewFenceCustodyAndAllowsRetainedObservation() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID transfer = proof.begin();
+      var item =
+          proof
+              .transfers
+              .within(transferDeadline(), ignored -> proof.transfers.capture(transfer))
+              .getFirst();
+      String captured = proof.itemImage(transfer);
+      String frozen = proof.transferImage(transfer);
+      setTransferPredecessorPaused(proof, true);
+      proof.transfers.within(
+          transferDeadline(),
+          budget -> {
+            var before =
+                proof.receiver.observeForRegionOwnerTransfer(transfer, item.ordinal(), budget);
+            assertThatThrownBy(() -> proof.transfers.fenceDispatch(item, before))
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("requireUnpausedPredecessor");
+            return null;
+          });
+      assertThat(proof.itemImage(transfer)).isEqualTo(captured);
+      assertThat(proof.transferImage(transfer)).isEqualTo(frozen);
+      assertThat(proof.physicalExecutionExists(proof.execution)).isFalse();
+
+      setTransferPredecessorPaused(proof, false);
+      proof.transfers.within(
+          transferDeadline(),
+          budget -> {
+            var before =
+                proof.receiver.observeForRegionOwnerTransfer(transfer, item.ordinal(), budget);
+            var dispatch = proof.transfers.fenceDispatch(item, before);
+            var owner = proof.capacity(proof.sql).forTransferBudget(budget);
+            String dispatched = proof.itemImage(transfer);
+            setTransferPredecessorPaused(proof, true);
+            assertThatThrownBy(
+                    () -> owner.fenceForTransfer(item, dispatch, budget.absoluteDeadlineMillis()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("requireUnpausedPredecessor");
+            assertThat(proof.itemImage(transfer)).isEqualTo(dispatched);
+            setTransferPredecessorPaused(proof, false);
+            assertThatThrownBy(() ->
+                    owner.fenceForTransfer(
+                        item,
+                        dispatch,
+                        budget.absoluteDeadlineMillis(),
+                        () -> setTransferPredecessorPaused(proof, true)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("requireUnpausedPredecessor");
+            assertThat(dispatch.sealedNonce()).isNotNull();
+            return null;
+          });
+      String prepared = proof.itemImage(transfer);
+      assertThat(prepared).contains("\"fence_apply_issued\": false");
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer_item SET fence_apply_issued=true"
+                      + " WHERE transfer_id=? AND target_ordinal=?",
+                  transfer,
+                  item.ordinal()))
+          .isInstanceOfSatisfying(
+              DataAccessException.class,
+              refusal -> {
+                assertThat(refusal.sqlState()).isEqualTo("23514");
+                assertThat(refusal)
+                    .hasMessageContaining(
+                        "Region fence custody requires the exact unpaused predecessor");
+              });
+      assertThat(proof.itemImage(transfer)).isEqualTo(prepared);
+      assertThat(proof.physicalExecutionExists(proof.execution)).isFalse();
+
+      setTransferPredecessorPaused(proof, false);
+      proof.fence(item);
+      assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
+      String applied = proof.itemImage(transfer);
+      setTransferPredecessorPaused(proof, true);
+      assertThat(proof.capacity(proof.sql).readTransferFence(item, transferDeadline())).isNotNull();
+      assertThat(proof.itemImage(transfer)).isEqualTo(applied);
+      assertThat(proof.currentOwner().executorFence()).isEqualTo(proof.prior.executorFence());
+    }
+  }
+
+  private static void setTransferPredecessorPaused(TransferSqlProof proof, boolean paused) {
+    assertThat(
+            proof.sql.execute(
+                "UPDATE game_session_region_runtime_status SET paused=?"
+                    + " WHERE tenant_id=? AND game_instance_id=? AND region_id=? AND executor_fence=?",
+                paused,
+                proof.scope.tenantId(),
+                proof.scope.gameInstanceId(),
+                proof.scope.regionId(),
+                proof.prior.executorFence().longValueExact()))
+        .isEqualTo(1);
+  }
+
+  @Test
   void replacementGrantPreservesRegionTimelineAndRefusesStaleOwner() {
     var initial =
         repository.installOwner(

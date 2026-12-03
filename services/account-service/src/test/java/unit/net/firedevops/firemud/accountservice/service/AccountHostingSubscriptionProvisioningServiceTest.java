@@ -16,6 +16,7 @@ import static org.mockito.Mockito.when;
 import com.stripe.exception.StripeException;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ObservedSubscription;
@@ -330,6 +331,24 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @Test
+  void creationRecoveryReplaysCommittedCancellationWithoutFreshProviderWork() {
+    UUID creationId = UUID.randomUUID();
+    UUID cancellationId = UUID.randomUUID();
+    var committed = mock(Preparation.class);
+    var result = new TransitionResult(cancellationId, Outcome.COMMITTED, 4L, null);
+    when(committed.outcome()).thenReturn(Outcome.COMMITTED);
+    when(committed.result()).thenReturn(result);
+    when(repository.resumeProvisioningCancellation(creationId)).thenReturn(committed);
+
+    assertThat(service.resumeCancellation(creationId))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.CancellationReconciliation(result));
+    assertThat(transactions.commits).isEqualTo(1);
+    verify(repository).resumeProvisioningCancellation(creationId);
+    verifyNoInteractions(provider, firstInvoiceProvider, firstInvoices);
+  }
+
+  @Test
   void failedIndependentReadbackNeverCallsProvider() {
     ProviderDispatch prepared = mock(ProviderDispatch.class);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(prepared);
@@ -424,6 +443,9 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       long readbackAmount,
       long observedAmount)
       throws Exception {
+    var readbacks = new AtomicInteger();
+    var commitCountAtRetention = new AtomicInteger(-1);
+    var rollbackCountAtRetention = new AtomicInteger(-1);
     ProviderDispatch dispatch = mock(ProviderDispatch.class);
     when(dispatch.claim()).thenReturn(claim);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
@@ -438,11 +460,20 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     var mapping = retainedInvoice(scopeId, 2500L);
     if (retentionWriteSucceeded) {
       when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
-          .thenReturn(mapping);
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            commitCountAtRetention.set(transactions.commits);
+            rollbackCountAtRetention.set(transactions.rollbacks);
+            return mapping;
+          });
     } else {
       when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
-          .thenThrow(
-              new FenceRejectedException("Invoice does not match the retained billing policy"));
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            commitCountAtRetention.set(transactions.commits);
+            rollbackCountAtRetention.set(transactions.rollbacks);
+            throw new FenceRejectedException("Invoice does not match the retained billing policy");
+          });
     }
     if (hasReadback) {
       when(observed.invoiceId()).thenReturn("in_exact");
@@ -451,7 +482,20 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(observed.currency()).thenReturn("usd");
       var readback = retainedInvoice(scopeId, readbackAmount);
       assertThat(readback).isNotSameAs(mapping);
-      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, readback);
+      when(firstInvoices.findAwaitingPayment(claim))
+          .thenAnswer(call -> {
+            if (readbacks.incrementAndGet() == 2) {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+              if (retentionWriteSucceeded) {
+                assertThat(transactions.commits).isEqualTo(commitCountAtRetention.get() + 1);
+                assertThat(transactions.rollbacks).isEqualTo(rollbackCountAtRetention.get());
+              } else {
+                assertThat(transactions.rollbacks).isEqualTo(rollbackCountAtRetention.get() + 1);
+                assertThat(transactions.commits).isEqualTo(commitCountAtRetention.get());
+              }
+            }
+            return readbacks.get() == 1 ? null : readback;
+          });
     } else {
       when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null);
     }

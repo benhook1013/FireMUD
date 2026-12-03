@@ -31,7 +31,7 @@
   ],
   "resetSensitivity": "REGION",
   "lossClass": "STAGED_EFFECT_OR_RETRY",
-  "tailLossBehavior": "The script requires the same live opaque region lease and an already-established separate tick metadata epoch. It never initializes or resets metadata. A new SQL operation requires a lease- and epoch-checked absent binding preimage; a retained operation may retry only absence or its exact session and binding generation. A different or malformed region binding is preserved and refused. The v2 caller loads exact v2 bytes and accepts only the v2 argument contract. An older binary invokes only its own pinned script bytes against the same binding format.",
+  "tailLossBehavior": "The script requires the same live opaque region lease and an already-established separate tick metadata epoch. It never initializes or resets metadata. A new SQL operation requires a lease- and epoch-checked absent binding preimage; a retained operation may retry only absence or its exact session and binding generation. A different or malformed region binding is preserved and refused. The v2 caller loads exact v2 bytes and accepts only the v2 argument contract. The stored binding format remains readable by older code. Transfer-sensitive creating APPLY requires the v2 caller and its deadline; v1 is outside that rollout and rollback path.",
   "compatibilityLevel": "COMPATIBLE",
   "supportedCoexistence": [{"callerVersion": "v2", "payloadVersion": "none"}],
   "legacyPayloadShape": null

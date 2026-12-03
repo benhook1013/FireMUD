@@ -156,6 +156,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       return within(deadline, owner -> owner.requireRequestBinding(source, request, deadline));
     budget.check();
     requireExactRequest(source.candidate(), request);
+    if (!request
+        .targetNamespace()
+        .equals(source.regionAcknowledgement().entityWorkloadNamespace())) {
+      throw unavailable();
+    }
     CurrentOwner selected = currentOwner(source.candidate());
     if (selected.fence() != source.regionAcknowledgement().executorFence().longValueExact())
       throw unavailable();
@@ -370,8 +375,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Deadline rpcDeadline) {
     noSql();
     var finish = new AtomicReference<Consumer<Boolean>>(ignored -> {});
-    var acknowledged = new AtomicReference<SendDisposition>();
-    SendDisposition disposition =
+    var acknowledged = new AtomicReference<CanonicalGameplayCapacityEvidenceBudget.SendDecision>();
+    var decision =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithAbandonedSettlement(
             clock,
             deadline,
@@ -380,34 +385,43 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                         dsl, redis, scripts, clock, tags, scoped, null)
                     .retainAccountSendClaim(source, request, selected, acknowledged::set),
             rpcDeadline,
-            result -> result == SendDisposition.AUTHORIZE_NEW,
+            result -> result != null && result.disposition() == SendDisposition.AUTHORIZE_NEW,
             acknowledged::get,
             (settlement, abandoned) -> {
               var owner =
                   new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                       dsl, redis, scripts, clock, tags, settlement, null);
               long settlementDeadline = settlement.absoluteDeadlineMillis();
-              try {
-                owner.retainSkippedSend(source, request, selected, settlementDeadline);
-              } catch (DataAccessException failure) {
-                // Replay the same local CAS within the transferred permit and deadline.
-                owner.retainSkippedSend(source, request, selected, settlementDeadline);
+              while (true) {
+                try {
+                  owner.retainSkippedSend(source, request, selected, settlementDeadline);
+                  break;
+                } catch (DataAccessException failure) {
+                  // Replay only the exact local CAS within the inherited permit and deadline.
+                  try {
+                    TimeUnit.NANOSECONDS.sleep(
+                        Math.min(settlement.remainingNanos(), TimeUnit.MILLISECONDS.toNanos(25)));
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    failure.addSuppressed(interrupted);
+                    throw failure;
+                  }
+                }
               }
             },
             finish::set);
-    return new SendClaim(disposition, finish.get());
+    return new SendClaim(decision.disposition(), finish.get(), decision.retainedDenial());
   }
 
-  private SendDisposition retainAccountSendClaim(
+  private CanonicalGameplayCapacityEvidenceBudget.SendDecision retainAccountSendClaim(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       CurrentOwner selected,
-      Consumer<SendDisposition> acknowledge) {
+      Consumer<CanonicalGameplayCapacityEvidenceBudget.SendDecision> acknowledge) {
     budget.check();
     OriginalNewCapacityExecution.requireOriginalNewRequest(request);
     var candidate = source.candidate();
-    var assignment = scopedTags().assignmentForTransition(candidate.bindingDecisionId());
-    var prepared = new AtomicReference<SendDisposition>();
+    var prepared = new AtomicReference<CanonicalGameplayCapacityEvidenceBudget.SendDecision>();
     return budget
         .sqlWithCommitAcknowledgement(dsl, () -> acknowledge.accept(prepared.get()))
         .transactionResult(configuration -> {
@@ -416,6 +430,9 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           requireSelectedOwner(tx, candidate, selected);
           requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
+          var assignment =
+              scopedTags()
+                  .readAssignmentForRetainedCapacityExecution(tx, candidate.bindingDecisionId());
           var disposition =
               CanonicalGameplayCapacityEvidenceBudget.authorizeAccountSend(
                   tx, request, source.candidateDigest(), selected, assignment.tenantGameplayTag());

@@ -148,10 +148,12 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             new LoopbackMtlsTestPki.IdentitySpec("entity-server", ENTITY_SERVER_PEER, true));
   }
 
-  @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(longs = {300L, 1_800L})
-  void transferInstallationIncarnationReadReturnsByFrozenDeadlineWhenSourceStalls(
-      long suppliedMillis) throws Exception {
+  @Test
+  void transferInstallationIncarnationReadReturnsByFrozenDeadlineWhenSourceStalls()
+      throws Exception {
+    // The resource budget uses a real monotonic deadline. Leave time for worker startup while
+    // keeping the source unreleased until after the original caller has timed out.
+    long suppliedMillis = 2_500L;
     WorldFixture world = WorldFixture.open();
     var operationClock = Clock.fixed(NOW, ZoneOffset.UTC);
     var blockedSource = new BlockingStableIncarnationSource();
@@ -1047,6 +1049,11 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             new java.util.concurrent.atomic.AtomicReference<org.postgresql.jdbc.PgConnection>();
         var retiredBlockedConnection = new java.util.concurrent.CountDownLatch(1);
         var block = new java.util.concurrent.atomic.AtomicBoolean(true);
+        String targetSelect =
+            inventoryRead
+                ? "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
+                : "SELECT * FROM game_session_region_runtime_status"
+                    + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?";
         var originalProvider = testSchema.dsl().configuration().connectionProvider();
         var originals =
             java.util.Collections.synchronizedMap(
@@ -1065,7 +1072,11 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                         (ignored, method, arguments) -> {
                           try {
                             Object value = method.invoke(raw, arguments);
-                            if (value instanceof java.sql.PreparedStatement statement) {
+                            if (value instanceof java.sql.PreparedStatement statement
+                                && arguments != null
+                                && arguments.length > 0
+                                && arguments[0] instanceof String sql
+                                && sql.startsWith(targetSelect)) {
                               return java.lang.reflect.Proxy.newProxyInstance(
                                   java.sql.PreparedStatement.class.getClassLoader(),
                                   new Class<?>[] {java.sql.PreparedStatement.class},
@@ -1107,13 +1118,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
           @Override
           public void release(Connection connection) {
+            Connection raw = originals.remove(connection);
             try {
-              originalProvider.release(originals.remove(connection));
+              originalProvider.release(raw);
             } catch (RuntimeException | Error failure) {
               providerReleaseFailure.compareAndSet(null, failure);
               throw failure;
             }
-            releasedConnection.countDown();
+            if (raw == blockedConnection.get()) releasedConnection.countDown();
           }
 
           @Override
@@ -1224,7 +1236,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 .as("retained caller exited before fixture teardown")
                 .isFalse();
           }
-          if (entered.getCount() == 0L) {
+          if (caller != null) {
             lifetime.get(5, TimeUnit.SECONDS);
           }
         }

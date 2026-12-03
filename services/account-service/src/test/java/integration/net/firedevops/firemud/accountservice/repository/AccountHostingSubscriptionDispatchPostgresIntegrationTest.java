@@ -467,7 +467,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @ValueSource(booleans = {false, true})
   void cancellationReadTimeoutResumesExactPreparedLifecycleWithoutAnotherCreate(
       boolean canceledDuringCapture) {
-    Fixture f = fixture("1041");
+    Fixture f = fixture("1041.8");
     if (canceledDuringCapture) {
       f.transport().cancelOnSubscriptionRead = 2;
     } else {
@@ -513,6 +513,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(recovered.transition().committedRowVersion())
         .isEqualTo(claim.subscriptionRowVersion() + 2);
     assertThat(composeProvisioning(f).provision(claim, dispatchId, lifecycleId))
+        .isEqualTo(recovered);
+    assertThat(composeProvisioning(f).resumeCancellation(f.creation().requestId()))
         .isEqualTo(recovered);
     assertThat(f.transport().creates).isOne();
     assertThat(f.transport().subscriptionReads).isEqualTo(firstCancellationRead + 1);
