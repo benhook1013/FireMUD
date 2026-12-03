@@ -1023,10 +1023,6 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     return executeInteger(source, keys, arguments, includeTtl);
   }
 
-  private long executeInteger(byte[] script, byte[][] keys, byte[][] arguments) {
-    return executeInteger(script, keys, arguments, false);
-  }
-
   private long executeInteger(
       byte[] script, byte[][] keys, byte[][] arguments, boolean hasDeadlineArgument) {
     requireNoAmbientTransaction();
