@@ -45,6 +45,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrp
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.postgresql.util.PSQLException;
 import org.springframework.dao.CannotSerializeTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -63,6 +64,8 @@ import org.springframework.transaction.support.TransactionTemplate;
     justification = "Private Account owner collaborators.")
 public final class AccountTenantCapacityOwner {
   private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
+  private static final String CAPACITY_ATTEMPT_FRESHNESS_CONSTRAINT =
+      "account_tenant_capacity_attempt_freshness";
   // Bound uncancellable connection borrows across owner instances, with no waiting task queue.
   private static final Semaphore RETAINED_ADMISSION_READ_SLOTS = new Semaphore(4);
   private static final int MAX_SERIALIZATION_ATTEMPTS = 4;
@@ -611,6 +614,20 @@ public final class AccountTenantCapacityOwner {
     return !caller.isCancelled() && !deadline.isExpired();
   }
 
+  private static boolean capacityAttemptFreshnessFailure(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof PSQLException postgresFailure
+          && "23514".equals(postgresFailure.getSQLState())) {
+        var serverError = postgresFailure.getServerErrorMessage();
+        if (serverError != null
+            && CAPACITY_ATTEMPT_FRESHNESS_CONSTRAINT.equals(serverError.getConstraint())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private static boolean serializationFailure(RuntimeException failure) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof CannotSerializeTransactionException) return true;
@@ -636,18 +653,24 @@ public final class AccountTenantCapacityOwner {
         || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
     long remainingMillis = remainingMillis(budget);
     var attempt = withTimeout(transaction, remainingMillis);
-    return Objects.requireNonNull(
-        attempt.execute(status -> {
-          AccountTenantCapacityRepository.transaction();
-          dsl.connection(connection -> {
-            if (connection.getAutoCommit()
-                || connection.isReadOnly()
-                || connection.getTransactionIsolation() != Connection.TRANSACTION_SERIALIZABLE)
-              throw unavailable();
-            setStatementTimeout(connection, remainingMillis);
-          });
-          return action.get();
-        }));
+    try {
+      return Objects.requireNonNull(
+          attempt.execute(status -> {
+            AccountTenantCapacityRepository.transaction();
+            dsl.connection(connection -> {
+              if (connection.getAutoCommit()
+                  || connection.isReadOnly()
+                  || connection.getTransactionIsolation() != Connection.TRANSACTION_SERIALIZABLE)
+                throw unavailable();
+              setStatementTimeout(connection, remainingMillis);
+            });
+            return action.get();
+          }));
+    } catch (RuntimeException failure) {
+      if (capacityAttemptFreshnessFailure(failure))
+        throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+      throw failure;
+    }
   }
 
   private static Deadline transactionDeadline(Context caller) {
