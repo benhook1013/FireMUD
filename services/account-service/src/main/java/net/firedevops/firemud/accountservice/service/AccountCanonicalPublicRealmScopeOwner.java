@@ -4,7 +4,6 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
@@ -276,10 +275,7 @@ public final class AccountCanonicalPublicRealmScopeOwner {
             throw entitlementUnavailable(null);
           }
           requireFresh(entitlement);
-          Instant applicationTime = now();
-          Instant databaseTime = scopes.canonicalIssuanceTime();
-          Instant evaluatedAt =
-              databaseTime.isBefore(applicationTime) ? databaseTime : applicationTime;
+          Instant evaluatedAt = now();
           Instant expiresAt = evaluatedAt.plusMillis(scopeLifetimeMillis);
           if (original.expiresAt().isBefore(expiresAt)) expiresAt = original.expiresAt();
           // JWT NumericDate has second precision. The persisted preimage uses that exact
@@ -308,38 +304,12 @@ public final class AccountCanonicalPublicRealmScopeOwner {
           return new RealmScope(target, scope, current.membership(), entitlement);
         });
     // No value escapes a failed commit or a caller/source observation that expired during commit.
-    Instant evaluatedAt = Instant.parse(retained.scope().evaluatedAt());
-    Instant expiresAt = Instant.parse(retained.scope().connectScopeExpiresAt());
-    record DatabaseTimeSample(Instant observedAt, long queryStartedAt) {}
-    for (int attempt = 0; attempt < 2; attempt++) {
-      requireSameCaller(original, authenticate.get());
-      if (!now().isBefore(expiresAt)) break;
-      var databaseTime =
-          inTransaction(() -> {
-            long queryStartedAt = System.nanoTime();
-            return new DatabaseTimeSample(scopes.canonicalIssuanceTime(), queryStartedAt);
-          });
-      long applicationSampleStartedAt = System.nanoTime();
-      Instant applicationTime = requireFresh(entitlement);
-      Duration remaining = Duration.between(databaseTime.observedAt(), expiresAt);
-      if (!applicationTime.isBefore(expiresAt) || !databaseTime.observedAt().isBefore(expiresAt))
-        break;
-      if (databaseTime.observedAt().isBefore(evaluatedAt)) continue;
-      long publicationTime = System.nanoTime();
-      Duration applicationElapsed = Duration.ofNanos(publicationTime - applicationSampleStartedAt);
-      if (applicationElapsed.compareTo(Duration.between(applicationTime, entitlement.validUntil()))
-          >= 0) {
-        throw entitlementUnavailable(null);
-      }
-      if (applicationElapsed.compareTo(Duration.between(applicationTime, expiresAt)) >= 0) break;
-      // Charge the whole query and transaction return. If that bound is inconclusive, a
-      // single fresh sample can prove the same retained scope is still current.
-      if (Duration.ofNanos(publicationTime - databaseTime.queryStartedAt()).compareTo(remaining)
-          < 0) {
-        return List.of(retained);
-      }
+    requireSameCaller(original, authenticate.get());
+    requireFresh(entitlement);
+    if (!now().isBefore(Instant.parse(retained.scope().connectScopeExpiresAt()))) {
+      throw authUnavailable("Canonical scope expired before publication", null);
     }
-    throw authUnavailable("Canonical scope expired before publication", null);
+    return List.of(retained);
   }
 
   private Caller verifyCaller(String token) {
@@ -620,7 +590,7 @@ public final class AccountCanonicalPublicRealmScopeOwner {
     }
   }
 
-  private Instant requireFresh(Evaluation evaluation) {
+  private void requireFresh(Evaluation evaluation) {
     Instant current = now();
     if (evaluation.evaluatedAt() == null
         || evaluation.validUntil() == null
@@ -628,7 +598,6 @@ public final class AccountCanonicalPublicRealmScopeOwner {
         || !current.isBefore(evaluation.validUntil())) {
       throw entitlementUnavailable(null);
     }
-    return current;
   }
 
   private static void requireSameCaller(Caller original, Caller current) {

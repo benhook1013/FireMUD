@@ -589,11 +589,6 @@ public class AccountServiceImpl implements AccountService {
     return account;
   }
 
-  private void lockCanonicalScopeAccounts(CanonicalJoinScopeV2 scope) {
-    accountRepository.lockAdmissionAccounts(scope.tenantId(), scope.accountId());
-    lockCanonicalScopeAccount(scope);
-  }
-
   private CanonicalJoinPreparation prepareCanonicalJoin(
       CanonicalScopeConsumers consumers,
       CanonicalJoinScopeV2 scope,
@@ -606,7 +601,7 @@ public class AccountServiceImpl implements AccountService {
     });
     return Objects.requireNonNull(
         joinTransactionTemplate.execute(status -> {
-          lockCanonicalScopeAccounts(scope);
+          lockCanonicalScopeAccount(scope);
           CanonicalJoinOperationEvidence operation =
               accountJoinOperationRepository
                   .findCanonicalEvidenceForUpdateByRequestId(requestId)
@@ -639,7 +634,7 @@ public class AccountServiceImpl implements AccountService {
       StripeHostingSubscriptionObserver.Result observation) {
     return Objects.requireNonNull(
         joinTransactionTemplate.execute(status -> {
-          lockCanonicalScopeAccounts(scope);
+          lockCanonicalScopeAccount(scope);
           requireCanonicalScopeFresh(consumers, scope);
           CanonicalJoinOperationEvidence lockedOperation =
               accountJoinOperationRepository
@@ -774,7 +769,7 @@ public class AccountServiceImpl implements AccountService {
       CanonicalScopeConsumers consumers, CanonicalJoinScopeV2 scope) {
     return Objects.requireNonNull(
         joinTransactionTemplate.execute(status -> {
-          lockCanonicalScopeAccounts(scope);
+          lockCanonicalScopeAccount(scope);
           requireCanonicalScopeFresh(consumers, scope);
           var membership = readBootstrapCharacterMembership(scope);
           try {
@@ -821,7 +816,7 @@ public class AccountServiceImpl implements AccountService {
       BootstrapCharacterAuthority prepared,
       StripeHostingSubscriptionObserver.Result observation) {
     joinTransactionTemplate.executeWithoutResult(status -> {
-      lockCanonicalScopeAccounts(scope);
+      lockCanonicalScopeAccount(scope);
       requireCanonicalScopeFresh(consumers, scope);
       var membership = readBootstrapCharacterMembership(scope);
       if (!prepared.membership().equals(membership)) {

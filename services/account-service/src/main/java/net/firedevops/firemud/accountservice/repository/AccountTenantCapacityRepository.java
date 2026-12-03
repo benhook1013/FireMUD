@@ -37,17 +37,17 @@ public final class AccountTenantCapacityRepository {
   }
 
   /** Called by the actual Account player evaluator before its final source transaction commits. */
-  public void retainPlayerEvaluation(
-      RuntimePlayerAdmissionEntitlementEvidence source, Instant originalPaidCutoff) {
+  public void retainPlayerEvaluation(RuntimePlayerAdmissionEntitlementEvidence source) {
+    retain(Evidence.player(source));
+  }
+
+  private void retain(Evidence evidence) {
     transaction();
-    Evidence evidence = Evidence.player(source);
-    OffsetDateTime cutoff = originalPaidCutoff == null ? null : at(originalPaidCutoff);
-    requirePaidCutoff(evidence, cutoff);
     int inserted =
         dsl.execute(
             "INSERT INTO account_tenant_capacity_evaluations "
-                + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at, original_paid_cutoff) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?::timestamptz) ON CONFLICT (evaluation_identity) DO NOTHING",
+                + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz) ON CONFLICT (evaluation_identity) DO NOTHING",
             evidence.evaluationIdentity(),
             evidence.snapshotIdentity(),
             evidence.tenantId(),
@@ -55,36 +55,12 @@ public final class AccountTenantCapacityRepository {
             evidence.owner().service(),
             evidence.canonicalBytes(),
             at(evidence.evaluatedAt()),
-            at(evidence.expiresAt()),
-            cutoff);
+            at(evidence.expiresAt()));
     if (inserted != 0 && inserted != 1) throw unavailable();
-    OffsetDateTime retained =
-        retainedEvaluation(evidence).get("original_paid_cutoff", OffsetDateTime.class);
-    if (!Objects.equals(toInstant(cutoff), toInstant(retained))) throw unavailable();
+    requireRetained(evidence);
   }
 
   public void requireRetained(Evidence evidence) {
-    retainedEvaluation(evidence);
-  }
-
-  /** Returns the retained application-clock cutoff. The caller must check evaluation freshness. */
-  public Instant requireRetainedOriginalPaidCutoff(Evidence evidence) {
-    OffsetDateTime cutoff =
-        retainedEvaluation(evidence).get("original_paid_cutoff", OffsetDateTime.class);
-    requirePaidCutoff(evidence, cutoff);
-    return toInstant(cutoff);
-  }
-
-  private static void requirePaidCutoff(Evidence evidence, OffsetDateTime cutoff) {
-    if ("PAID_HOSTING".equals(evidence.fields().get("sourceKind")) != (cutoff != null)
-        || (cutoff != null && cutoff.isBefore(at(evidence.expiresAt())))) throw unavailable();
-  }
-
-  private static Instant toInstant(OffsetDateTime value) {
-    return value == null ? null : value.toInstant();
-  }
-
-  private Record retainedEvaluation(Evidence evidence) {
     transaction();
     Record row =
         dsl.fetchOne(
@@ -104,7 +80,6 @@ public final class AccountTenantCapacityRepository {
             .expiresAt()
             .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
             .equals(time(row, "expires_at"))) throw unavailable();
-    return row;
   }
 
   /**
@@ -224,12 +199,6 @@ public final class AccountTenantCapacityRepository {
         || history.get("owner_readback", byte[].class) == null) throw conflict();
   }
 
-  /** Fresh database time, not the transaction-start timestamp or an injected application clock. */
-  public void requireFresh(Evidence evidence) {
-    if (retainedEvaluationExpired(evidence))
-      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-  }
-
   /**
    * Reads PostgreSQL wall time for evidence creation/freshness checks across application clocks.
    */
@@ -239,15 +208,13 @@ public final class AccountTenantCapacityRepository {
         "observed_at");
   }
 
-  /** Retains acceptance only after the locked quota check, in the same reservation transaction. */
+  /** The caller holds the usage lock; deferred validation rechecks the evaluation lifetime. */
   public Optional<Result> createWithLockedUsageIfQuotaAvailable(
       Request request, Record usage, Instant expiresAt) {
     long delta = Objects.requireNonNull(request.capacityDelta());
     long occupied = Math.addExact(number(usage, "held_units"), number(usage, "used_units"));
     if (delta > request.evidence().quota() - occupied) return Optional.empty();
-    requireFresh(request.evidence());
     new AccountCapacityOriginDecisionRepository(dsl).accept(request);
-    requireFresh(request.evidence());
     long held = Math.addExact(number(usage, "held_units"), delta);
     updateUsage(request, usage, held, number(usage, "used_units"));
     int created =
