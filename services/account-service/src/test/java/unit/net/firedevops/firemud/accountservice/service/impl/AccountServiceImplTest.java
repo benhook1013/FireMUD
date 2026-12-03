@@ -2310,6 +2310,11 @@ class AccountServiceImplTest {
     membershipOrder
         .verify(accountTenantMembershipRepository)
         .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    verify(f.roster)
+        .read(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any());
     verifyNoInteractions(accountJoinOperationRepository, accountAuditOutboxRepository);
   }
 

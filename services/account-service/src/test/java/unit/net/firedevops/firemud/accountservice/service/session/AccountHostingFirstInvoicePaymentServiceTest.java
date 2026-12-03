@@ -35,11 +35,14 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingSubscripti
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.DefaultTransactionStatus;
@@ -675,8 +678,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void expiredBeforePostReturnsHeldHandoffOnlyAfterExactRetention(boolean retentionFails)
+  @ValueSource(strings = {"success", "transient", "permanent"})
+  void expiredBeforePostReturnsHeldHandoffOnlyAfterExactRetention(String retentionOutcome)
       throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
@@ -707,7 +710,15 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var observation = mock(StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost.class);
     when(provider.confirm(eq(dispatch), any(), any())).thenThrow(observation);
     when(payments.noSendObservationClockDelay(observation)).thenReturn(Duration.ZERO);
-    if (retentionFails) {
+    boolean transientFailure = "transient".equals(retentionOutcome);
+    if (transientFailure) {
+      org.mockito.Mockito.doThrow(
+              new TransientDataAccessResourceException("observation store busy"))
+          .doNothing()
+          .when(payments)
+          .retainNoSendBeforePost(observation);
+    }
+    if ("permanent".equals(retentionOutcome)) {
       org.mockito.Mockito.doThrow(new IllegalStateException("exact observation refused"))
           .when(payments)
           .retainNoSendBeforePost(observation);
@@ -719,8 +730,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
       assertThat(handoff.clientSecret()).isNull();
     }
-    verify(payments).retainNoSendBeforePost(observation);
-    verify(provider).confirm(eq(dispatch), any(), any());
+    var retention = inOrder(provider, payments);
+    retention.verify(provider).confirm(eq(dispatch), any(), any());
+    retention.verify(payments, times(transientFailure ? 2 : 1)).retainNoSendBeforePost(observation);
+    verify(provider, times(1)).confirm(any(), any(), any());
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
 
@@ -729,6 +742,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     "authorized, false",
     "before_callback, false",
     "before_callback, true",
+    "verification_refused, false",
+    "verification_refused, true",
+    "verification_unavailable, true",
     "authorization, false",
     "authorization, true",
     "final_bearer_check, false",
@@ -747,11 +763,21 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(actor.accountId()).thenReturn(account);
     var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
     when(actor.expiresAt()).thenReturn(bearerExpiry);
-    var originalRefusal = new IllegalStateException("final dispatch authorization refused");
+    boolean verificationUnavailable = "verification_unavailable".equals(refusalPoint);
+    boolean beforeCallback =
+        "before_callback".equals(refusalPoint)
+            || "verification_refused".equals(refusalPoint)
+            || verificationUnavailable;
+    RuntimeException originalRefusal =
+        switch (refusalPoint) {
+          case "verification_refused" -> new VerificationException();
+          case "verification_unavailable" -> new VerificationUnavailableException();
+          default -> new IllegalStateException("final dispatch authorization refused");
+        };
     var actorReads = new java.util.concurrent.atomic.AtomicInteger();
     when(actors.withCurrentAccount(eq("bearer"), any()))
         .thenAnswer(call -> {
-          if (actorReads.incrementAndGet() == 4 && "before_callback".equals(refusalPoint)) {
+          if (actorReads.incrementAndGet() == 4 && beforeCallback) {
             throw originalRefusal;
           }
           java.util.function.Function<
@@ -793,7 +819,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return bearerExpiry;
         });
     switch (refusalPoint) {
-      case "authorized", "before_callback" -> {}
+      case "authorized", "before_callback", "verification_refused", "verification_unavailable" -> {}
       case "final_bearer_check" ->
           org.mockito.Mockito.doThrow(originalRefusal)
               .when(actors)
@@ -842,7 +868,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                   expectedRowVersion,
                   evidenceId,
                   acceptedTupleDigest))
-          .isSameAs(provedClaimExpiry ? exactRefusal : originalRefusal);
+          .isSameAs(provedClaimExpiry && !verificationUnavailable ? exactRefusal : originalRefusal);
     }
 
     verify(payments)
@@ -850,13 +876,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             account, requestId, subscription, expectedRowVersion, acceptedTupleDigest, proof);
     verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
     var finalAuthorization = inOrder(payments, actors);
-    finalAuthorization
-        .verify(payments, times("before_callback".equals(refusalPoint) ? 0 : 1))
-        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
+    if (beforeCallback) {
+      verify(payments, never()).authorizeClaimedDispatch(any(), any(), any(), any(), any(), any());
+    } else {
+      finalAuthorization
+          .verify(payments)
+          .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
+    }
     finalAuthorization
         .verify(actors, times(authorized || "final_bearer_check".equals(refusalPoint) ? 1 : 0))
         .requireCurrentOriginalToken(actor);
-    if (authorized) {
+    if (authorized || verificationUnavailable) {
       verify(payments, never())
           .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
     } else {

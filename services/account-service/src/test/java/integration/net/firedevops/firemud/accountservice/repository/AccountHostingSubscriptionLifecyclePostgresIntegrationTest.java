@@ -491,11 +491,16 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(f.clock().instant()).isAfter(authorized.validUntil());
     // The authorization clock is deliberately advanced; signed intake and fresh provider
     // observation still use the physical PostgreSQL wall-time domain.
+    one(
+        c,
+        "SELECT pg_sleep_until(?::timestamptz)",
+        Instant.ofEpochSecond(eventCreatedAt + 1).atOffset(ZoneOffset.UTC));
     Clock observationClock = Clock.systemUTC();
     var redeliveredSuccessEvent = checkout.signedSuccess(observationClock);
     assertThat(redeliveredSuccessEvent.payload())
         .isEqualTo(successEventAtProviderSuccess.payload());
-    assertThat(redeliveredSuccessEvent.signature()).isNotEqualTo(provisionalSuccess.signature());
+    assertThat(redeliveredSuccessEvent.signature())
+        .isNotEqualTo(successEventAtProviderSuccess.signature());
     var owner =
         new net.firedevops.firemud.accountservice.service.session
             .AccountHostingFirstInvoicePaymentService(
@@ -2655,7 +2660,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
     if (subscriptionReadAdvanceSeconds > 0) {
       f.transport().duringRead =
-          () -> f.clock().advance(Duration.ofSeconds(subscriptionReadAdvanceSeconds));
+          () ->
+              advanceWithDatabaseTime(
+                  c, f.clock(), Duration.ofSeconds(subscriptionReadAdvanceSeconds));
     }
     var initialImage = firstInvoiceImage(c);
     var remainingUnpaidFreshness = new AtomicReference<Duration>();
@@ -3035,12 +3042,17 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     .ownerRowVersion(
                         f.creation().subscriptionId(), checkout.invoice().ownerAccountId()));
     f.transport().json = response(f, "canceled");
-    f.terminalInvoiceTransport().duringRead(() -> f.clock().advance(Duration.ofSeconds(11)));
+    f.clock()
+        .advanceToAtLeast(
+            one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
+    UUID cancellationId = UUID.randomUUID();
+    f.terminalInvoiceTransport()
+        .duringRead(() -> advanceWithDatabaseTime(c, f.clock(), Duration.ofSeconds(11)));
 
     assertThat(
             f.service()
                 .reconcileUnpaidFirstInvoiceCancellation(
-                    UUID.randomUUID(), f.creation().requestId(), version, f.providerId())
+                    cancellationId, f.creation().requestId(), version, f.providerId())
                 .outcome())
         .isEqualTo(Outcome.RECONCILING);
     assertThat(count(c, "subscription_lifecycle_operations")).isZero();
@@ -3052,7 +3064,23 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     f.creation().requestId())
                 .get("released_at"))
         .isNull();
+    assertThat(
+            f.service()
+                .reconcileUnpaidFirstInvoiceCancellation(
+                    cancellationId, f.creation().requestId(), version, f.providerId())
+                .outcome())
+        .isEqualTo(Outcome.COMMITTED);
+    assertThat(count(c, "subscription_provider_terminal_resolutions")).isOne();
     assertThat(f.terminalInvoiceTransport().confirmations()).isZero();
+  }
+
+  private static void advanceWithDatabaseTime(Context c, MutableClock clock, Duration elapsed) {
+    one(
+        c,
+        "SELECT pg_sleep_until(?::timestamptz)",
+        clock.instant().plus(elapsed).atOffset(ZoneOffset.UTC));
+    clock.advanceToAtLeast(
+        one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
   }
 
   @ParameterizedTest

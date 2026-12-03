@@ -22,6 +22,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -380,7 +381,7 @@ public final class AccountHostingFirstInvoicePaymentService {
           });
     } catch (ClaimTransportBudgetRefused exactRefusal) {
       throw exactRefusal;
-    } catch (IllegalStateException authorizationRefusal) {
+    } catch (IllegalStateException | VerificationException authorizationRefusal) {
       // The pre-send callback owns the consumed claim even if authentication refused before
       // entering the owner transaction. Only a matching retained claim and database cutoff can
       // produce a no-send observation. This read cannot authorize dispatch.

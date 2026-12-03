@@ -1357,13 +1357,9 @@ class AccountTenantCapacityOwnerTest {
   void onlyTheNamedDeferredFreshnessViolationMapsToStaleAdmission(
       String sqlState, String constraint, boolean stale) throws Exception {
     var f = new Fixture(true);
-    var violation = mock(PSQLException.class);
-    var diagnostic = mock(ServerErrorMessage.class);
-    when(violation.getSQLState()).thenReturn(sqlState);
-    when(violation.getServerErrorMessage()).thenReturn(diagnostic);
-    when(diagnostic.getConstraint()).thenReturn(constraint);
     var commitFailure =
-        new org.springframework.transaction.TransactionSystemException("Commit refused", violation);
+        new org.springframework.transaction.TransactionSystemException(
+            "Commit refused", postgresConstraintViolation(sqlState, constraint));
     f.transactions.commitFailure = commitFailure;
 
     var result =
@@ -1375,6 +1371,15 @@ class AccountTenantCapacityOwnerTest {
     } else {
       result.isSameAs(commitFailure);
     }
+  }
+
+  private static PSQLException postgresConstraintViolation(String sqlState, String constraint) {
+    var violation = mock(PSQLException.class);
+    var diagnostic = mock(ServerErrorMessage.class);
+    when(violation.getSQLState()).thenReturn(sqlState);
+    when(violation.getServerErrorMessage()).thenReturn(diagnostic);
+    when(diagnostic.getConstraint()).thenReturn(constraint);
+    return violation;
   }
 
   @Test
@@ -2048,7 +2053,7 @@ class AccountTenantCapacityOwnerTest {
         rollback(status);
         throw new org.springframework.transaction.TransactionSystemException(
             "Deferred transaction validation failed",
-            new SQLException("Evaluation expired", "P1040"));
+            postgresConstraintViolation("23514", "account_tenant_capacity_attempt_freshness"));
       }
       if (fixture.pendingOriginDecision != null)
         fixture.originDecision = fixture.pendingOriginDecision;
