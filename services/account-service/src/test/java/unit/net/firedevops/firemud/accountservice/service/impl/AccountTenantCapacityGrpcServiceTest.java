@@ -80,6 +80,7 @@ class AccountTenantCapacityGrpcServiceTest {
 
   private enum RetainedReservation {
     EXACT_POSITIVE,
+    EXPIRED_BEFORE_EVALUATION,
     ABSENT,
     MISMATCHED_POSITIVE,
     MISMATCHED_ATTEMPT,
@@ -578,6 +579,8 @@ class AccountTenantCapacityGrpcServiceTest {
     boolean connectionRejected =
         retainedReservation == RetainedReservation.WRITABLE_CONNECTION
             || retainedReservation == RetainedReservation.AUTOCOMMIT_CONNECTION;
+    boolean expiredBeforeEvaluation =
+        retainedReservation == RetainedReservation.EXPIRED_BEFORE_EVALUATION;
     when(connection.isReadOnly())
         .thenReturn(retainedReservation != RetainedReservation.WRITABLE_CONNECTION);
     when(connection.getAutoCommit())
@@ -600,6 +603,7 @@ class AccountTenantCapacityGrpcServiceTest {
     UUID expectedReservationId = UUID.randomUUID();
     Record reservation = null;
     if (retainedReservation == RetainedReservation.EXACT_POSITIVE
+        || expiredBeforeEvaluation
         || retainedReservation == RetainedReservation.MISMATCHED_POSITIVE
         || retainedReservation == RetainedReservation.MISMATCHED_ATTEMPT
         || retainedReservation == RetainedReservation.MISMATCHED_CANONICAL_PAYLOAD) {
@@ -658,7 +662,9 @@ class AccountTenantCapacityGrpcServiceTest {
     when(dsl.fetchOne(reservationSql, reservationKey))
         .thenAnswer(ignored -> {
           requireActiveReadOnlyTransaction.run();
-          elapsedNanos.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(750));
+          elapsedNanos.addAndGet(
+              java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                  expiredBeforeEvaluation ? 4_000 : 750));
           return reservationResult;
         });
 
@@ -779,7 +785,12 @@ class AccountTenantCapacityGrpcServiceTest {
     } else {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
-    int expectedConnections = reservation == null ? 1 : 2;
+    if (expiredBeforeEvaluation) {
+      verify(transactions).rollback(any());
+      verify(transactions, never()).commit(any());
+      verify(dsl, never()).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
+    }
+    int expectedConnections = reservation == null || expiredBeforeEvaluation ? 1 : 2;
     verify(dsl, times(expectedConnections)).connection(any(ConnectionRunnable.class));
     if (connectionRejected) {
       verify(dsl, never()).fetchOne(reservationSql, reservationKey);
@@ -789,7 +800,7 @@ class AccountTenantCapacityGrpcServiceTest {
       var statementTimeouts = ArgumentCaptor.forClass(String.class);
       orderedSql.verify(statement).execute(statementTimeouts.capture());
       orderedSql.verify(dsl).fetchOne(reservationSql, reservationKey);
-      if (reservation != null) {
+      if (expectedConnections == 2) {
         orderedSql.verify(statement).execute(statementTimeouts.capture());
         if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
           orderedSql.verify(dsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
@@ -798,7 +809,7 @@ class AccountTenantCapacityGrpcServiceTest {
       String timeoutPrefix = "SET LOCAL statement_timeout = ";
       assertThat(statementTimeouts.getAllValues())
           .containsExactlyElementsOf(
-              reservation == null
+              expectedConnections == 1
                   ? java.util.List.of(timeoutPrefix + "4000")
                   : java.util.List.of(timeoutPrefix + "4000", timeoutPrefix + "3250"));
       verify(statement, times(expectedConnections)).close();

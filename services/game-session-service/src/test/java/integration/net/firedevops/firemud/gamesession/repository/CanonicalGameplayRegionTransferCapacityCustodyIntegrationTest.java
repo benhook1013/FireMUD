@@ -2035,28 +2035,46 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({
-    "false, false, false, false",
-    "true, false, false, false",
-    "false, true, false, false",
-    "true, true, false, false",
-    "true, false, true, false",
-    "true, false, false, true"
+    "false, false, false, false, false, false",
+    "true, false, false, false, false, false",
+    "false, true, false, false, false, false",
+    "true, true, false, false, false, false",
+    "true, false, true, false, false, false",
+    "true, false, false, true, false, false",
+    "false, false, false, false, true, false",
+    "false, false, false, false, false, true"
   })
   void expiredProtectedObservationCannotIssueTransferMutation(
       boolean prepareBeforeExpiry,
       boolean unchangedWallClock,
       boolean expireAfterApplyUpdate,
-      boolean expireAfterSealUpdate)
+      boolean expireAfterSealUpdate,
+      boolean expireAfterDispatchUpdate,
+      boolean expireAfterDispatchObservationDeadline)
       throws Exception {
     var wall = new AtomicLong();
     var expires = new AtomicLong();
     var issued = new AtomicBoolean();
     var sealWritten = new AtomicBoolean();
+    var dispatchWritten = new AtomicBoolean();
+    var dispatchObservationDeadline = new AtomicReference<io.grpc.Deadline>();
     var listener =
         new DefaultExecuteListener() {
           @Override
           public void executeEnd(ExecuteContext context) {
             String statement = context.sql();
+            if ((expireAfterDispatchUpdate || expireAfterDispatchObservationDeadline)
+                && statement != null
+                && statement.contains("SET fence_dispatch_id=")
+                && context.rows() == 1) {
+              dispatchWritten.set(true);
+              if (expireAfterDispatchUpdate) wall.set(expires.get());
+              if (expireAfterDispatchObservationDeadline) {
+                org.awaitility.Awaitility.await()
+                    .atMost(Duration.ofSeconds(4))
+                    .until(() -> dispatchObservationDeadline.get().isExpired());
+              }
+            }
             if (expireAfterApplyUpdate
                 && statement != null
                 && statement.contains("SET fence_apply_issued=true")
@@ -2093,8 +2111,32 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           budget -> {
             var item = transfers.capture(id).getFirst();
             var before = observations.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
-            var dispatch = transfers.fenceDispatch(item, before);
             expires.set(before.expiresAtEpochMillis());
+            dispatchObservationDeadline.set(before.observationDeadline());
+            if (expireAfterDispatchUpdate || expireAfterDispatchObservationDeadline) {
+              String retainedItem = proof.itemImage(id);
+              assertThatThrownBy(() -> transfers.fenceDispatch(item, before))
+                  .isInstanceOf(org.jooq.exception.DataAccessException.class);
+              assertThat(dispatchWritten).isTrue();
+              if (expireAfterDispatchUpdate) {
+                assertThat(wall.get()).isGreaterThanOrEqualTo(expires.get());
+              } else {
+                assertThat(wall.get()).isLessThan(expires.get());
+                assertThat(before.observationDeadline().isExpired()).isTrue();
+              }
+              assertThat(proof.itemImage(id)).isEqualTo(retainedItem);
+              assertThat(
+                      proof
+                          .sql
+                          .fetchSingle(
+                              "SELECT incarnation_digest FROM game_session_region_owner_transfer"
+                                  + " WHERE transfer_id=?",
+                              id)
+                          .get("incarnation_digest", String.class))
+                  .isNull();
+              return null;
+            }
+            var dispatch = transfers.fenceDispatch(item, before);
             if (prepareBeforeExpiry) {
               var owner =
                   new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
@@ -2623,6 +2665,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           }) {
         var elapsedNanos = new AtomicLong();
         observeStatement.set(true);
+        var observationCutoff = io.grpc.Deadline.after(3, TimeUnit.SECONDS);
         long absoluteCutoff = proof.clock.millis() + 3_000L;
         var pending =
             worker.submit(() -> {
@@ -2660,9 +2703,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS))
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
+          assertThat(observationCutoff.timeRemaining(TimeUnit.NANOSECONDS))
+              .as("the protected observation caller returns by its three-second cutoff plus 250 ms")
+              .isBetween(-TimeUnit.MILLISECONDS.toNanos(250), 0L);
           assertThat(Duration.ofNanos(elapsedNanos.get()))
-              .as("blocked observation watchdog")
-              .isLessThan(Duration.ofMillis(4_500));
+              .as("blocked observation caller elapsed time remains within its cutoff allowance")
+              .isLessThanOrEqualTo(Duration.ofMillis(3_250));
           // PostgreSQL can retire the connection, leaving no server stop timestamp to inspect.
           // Polling measures confirmation only; the read above is checked against its own cutoff.
           org.awaitility.Awaitility.await()

@@ -196,26 +196,49 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
           Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII));
       long elapsedCutoff = redisSecond * 1_000L - 1L;
 
-      assertThatThrownBy(() ->
-              owner.applySessionBinding(
-                  grant, status, entity, SESSION_ID.toString(), generation, elapsedCutoff))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Canonical Game Session region lease is unavailable");
+      byte[] script;
+      try (var input =
+          getClass()
+              .getClassLoader()
+              .getResourceAsStream("redis/lua/game-session-region-session-binding-bridge.lua")) {
+        script = java.util.Objects.requireNonNull(input).readAllBytes();
+      }
+      byte[] grantKey = ascii(grant.key());
+      byte[][] keys = {
+        grantKey,
+        ascii(CanonicalGameplayRegionRedisKeys.meta(TENANT_ID, GAME_INSTANCE_ID, REGION_ID)),
+        key
+      };
+      byte[] token = redis.admin().get(grantKey);
+      java.util.function.LongUnaryOperator applyWithRedisCutoff =
+          cutoff ->
+              redis
+                  .admin()
+                  .<Long>eval(
+                      script,
+                      io.lettuce.core.ScriptOutputType.INTEGER,
+                      keys,
+                      ascii("gs_region_binding_bridge/v2"),
+                      ascii("APPLY"),
+                      token,
+                      ascii("1"),
+                      ascii(SESSION_ID.toString()),
+                      ascii(generation.toString()),
+                      ascii(Long.toString(cutoff)));
+      assertThat(applyWithRedisCutoff.applyAsLong(elapsedCutoff)).isZero();
       assertThat(redis.admin().type(key)).isEqualTo("none");
 
-      long freshRedisSecond =
-          Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII));
-      owner.applySessionBinding(
-          grant,
-          status,
-          entity,
-          SESSION_ID.toString(),
-          generation,
-          freshRedisSecond * 1_000L + 10_000L);
+      long positiveCutoff = elapsedCutoff + 10_000L;
+      assertThatThrownBy(() ->
+              owner.applySessionBinding(
+                  grant, status, entity, SESSION_ID.toString(), generation, positiveCutoff))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(redis.admin().type(key)).isEqualTo("none");
+
+      assertThat(applyWithRedisCutoff.applyAsLong(positiveCutoff)).isEqualTo(1L);
       byte[] applied = redis.admin().dump(key);
       assertThat(applied).isNotNull();
-      owner.applySessionBinding(
-          grant, status, entity, SESSION_ID.toString(), generation, elapsedCutoff);
+      assertThat(applyWithRedisCutoff.applyAsLong(elapsedCutoff)).isEqualTo(2L);
       assertThat(redis.admin().dump(key)).containsExactly(applied);
       assertThat(redis.admin().pexpiretime(key)).isEqualTo(-1L);
     }

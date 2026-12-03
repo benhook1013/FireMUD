@@ -327,9 +327,6 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var completed =
         fixture.dsl().fetchSingle(transferByOriginalFence, original.status.executorFence());
     assertThat(completed.get("state", String.class)).isEqualTo("COMPLETED");
-    assertThatThrownBy(
-            () -> successor.installForTransition(original.transitionId, original.worldRequest))
-        .isInstanceOf(IllegalStateException.class);
     var completedSql = sqlImage();
     long completedFenceSequence = regionFenceSequence();
     byte[] leaseKey = ascii(original.grant.key());
@@ -337,6 +334,13 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     long retainedGrantExpiry = admin.pexpiretime(leaseKey);
     assertThat(retainedGrant).isNotEmpty();
     assertThat(retainedGrantExpiry).isPositive();
+    assertThatThrownBy(
+            () -> successor.installForTransition(original.transitionId, original.worldRequest))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(sqlImage()).isEqualTo(completedSql);
+    assertThat(regionFenceSequence()).isEqualTo(completedFenceSequence);
+    assertThat(admin.get(leaseKey)).containsExactly(retainedGrant);
+    assertThat(admin.pexpiretime(leaseKey)).isEqualTo(retainedGrantExpiry);
     failAfterCommit.set(true);
     var interruptedRetry =
         org.junit.jupiter.api.Assertions.assertThrows(
@@ -838,7 +842,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
       refuseFinalWorldRead.set(true);
       try {
         assertThatThrownBy(() -> owner.resumeCompletedTransfer(interrupted, deadline()))
-            .isInstanceOf(IllegalStateException.class)
+            .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
+            .cause()
             .hasMessage("Controlled final World source unavailable");
       } finally {
         refuseFinalWorldRead.set(false);

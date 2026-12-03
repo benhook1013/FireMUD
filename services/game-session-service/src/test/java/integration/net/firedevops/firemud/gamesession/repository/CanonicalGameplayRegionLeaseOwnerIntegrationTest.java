@@ -43,6 +43,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1150,11 +1151,15 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 incarnationSource);
         var lifetime = new java.util.concurrent.CompletableFuture<Void>();
         var outcome = new java.util.concurrent.CompletableFuture<Throwable>();
+        var companionInvoked = new AtomicBoolean();
         var operationCutoff = new AtomicReference<Deadline>();
-        var remainingAtReturn = new AtomicLong();
-        var callerReturnedAt = new AtomicLong();
+        var returnedAt = new AtomicReference<Deadline>();
         Thread caller = null;
-        try (var context = io.grpc.Context.current().withCancellation();
+        try (AutoCloseable drainCompanion =
+                () -> {
+                  if (companionInvoked.get()) lifetime.get(5, TimeUnit.SECONDS);
+                };
+            var context = io.grpc.Context.current().withCancellation();
             var session =
                 deadlineBoundRedisOwner.prepareTimelineInitialization(
                     preparation, Duration.ofSeconds(30), identity)) {
@@ -1167,53 +1172,54 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                           CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
                               Clock.systemUTC(),
                               deadline,
-                              outer ->
-                                  session.runWithinRetainedPermit(
-                                      retainedBudget -> {
-                                        operationCutoff.set(
-                                            outer
-                                                .operationDeadline()
-                                                .minimum(retainedBudget.operationDeadline()));
-                                        return inventoryRead
-                                            ? owner.readInstallationInventory(
-                                                inventory.forBudget(outer),
-                                                null,
-                                                deadline,
-                                                retainedBudget,
-                                                CanonicalGameplayBindingInventoryRepository
-                                                    ::readSnapshot)
-                                            : owner.withTransferStatusRepository(
-                                                status.forBudget(outer),
-                                                null,
-                                                deadline,
-                                                retainedBudget,
-                                                repository -> repository.find(source));
-                                      },
-                                      lifetime));
+                              outer -> {
+                                companionInvoked.set(true);
+                                return session.runWithinRetainedPermit(
+                                    retainedBudget -> {
+                                      operationCutoff.set(
+                                          outer
+                                              .operationDeadline()
+                                              .minimum(retainedBudget.operationDeadline()));
+                                      return inventoryRead
+                                          ? owner.readInstallationInventory(
+                                              inventory.forBudget(outer),
+                                              null,
+                                              deadline,
+                                              retainedBudget,
+                                              CanonicalGameplayBindingInventoryRepository
+                                                  ::readSnapshot)
+                                          : owner.withTransferStatusRepository(
+                                              status.forBudget(outer),
+                                              null,
+                                              deadline,
+                                              retainedBudget,
+                                              repository -> repository.find(source));
+                                    },
+                                    lifetime);
+                              });
                           result = new AssertionError("cancelled outer worker completed");
                         } catch (Throwable failure) {
                           result = failure;
                         }
-                        callerReturnedAt.set(System.nanoTime());
-                        var cutoff = operationCutoff.get();
-                        if (cutoff != null) {
-                          remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.NANOSECONDS));
-                        }
+                        returnedAt.set(Deadline.after(0, TimeUnit.NANOSECONDS));
                         outcome.complete(result);
                       }));
           assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
           assertThat(blockedDriver.get().isClosed()).isFalse();
           assertThat(outcome).isNotCompleted();
-          var cancellationStartedAt = System.nanoTime();
+          var cancellationStartedAt = Deadline.after(0, TimeUnit.NANOSECONDS);
           context.cancel(new IllegalStateException("cancel outer installation"));
           assertThat(outcome.get(5, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class);
-          assertThat(callerReturnedAt.get() - cancellationStartedAt)
+          assertThat(returnedAt.get()).isNotNull();
+          assertThat(returnedAt.get().compareTo(cancellationStartedAt))
               .as("caller returns promptly after cancellation")
-              .isGreaterThan(0L)
-              .isLessThan(TimeUnit.SECONDS.toNanos(4));
-          assertThat(remainingAtReturn.get())
+              .isGreaterThan(0);
+          assertThat(returnedAt.get().compareTo(cancellationStartedAt.offset(4, TimeUnit.SECONDS)))
+              .as("caller returns promptly after cancellation")
+              .isLessThan(0);
+          assertThat(returnedAt.get().compareTo(operationCutoff.get()))
               .as("cancellation returns while the original operation budget is still live")
-              .isPositive();
+              .isLessThan(0);
           caller.join(5000);
           assertThat(caller.isAlive()).isFalse();
           assertThat(retiredBlockedConnection.await(5, TimeUnit.SECONDS))
@@ -1235,9 +1241,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             assertThat(caller.isAlive())
                 .as("retained caller exited before fixture teardown")
                 .isFalse();
-          }
-          if (caller != null) {
-            lifetime.get(5, TimeUnit.SECONDS);
           }
         }
       }
