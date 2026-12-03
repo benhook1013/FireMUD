@@ -401,8 +401,9 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     assertThat(admin.pexpire(servingSessionKey, 0)).isTrue();
     try {
       assertThatThrownBy(this::actualTransferHandoff)
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Original NEW final admission Redis readback is unavailable");
+          .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
+          .hasCauseInstanceOf(IllegalStateException.class)
+          .hasStackTraceContaining("Original NEW final admission Redis readback is unavailable");
       assertThat(
               fixture
                   .dsl()

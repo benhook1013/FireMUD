@@ -1581,6 +1581,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
       var connectionDuringInstall = new AtomicReference<String>();
       var checkedAfterCommit = new AtomicBoolean();
+      var ownerAfterCommit = new AtomicReference<String>();
+      var connectionAfterCommit = new AtomicReference<String>();
       var lostAfterInstall = new AtomicBoolean();
       var listener =
           new DefaultExecuteListener() {
@@ -1600,9 +1602,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                   && sql.contains("t.state='COMPLETED'")
                   && checkedAfterCommit.compareAndSet(false, true)) {
                 // The independent SQL read verifies commit before inspecting the same connection.
-                assertThat(proof.currentOwner().ownerInstanceId()).isEqualTo("sql-proof-successor");
-                assertThat(transferReadbackClientId(inspection.sync().clientList()))
-                    .isEqualTo(connectionDuringInstall.get());
+                ownerAfterCommit.set(proof.currentOwner().ownerInstanceId());
+                connectionAfterCommit.set(transferReadbackClientId(inspection.sync().clientList()));
               }
             }
           };
@@ -1628,6 +1629,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
       assertThat(lostAfterInstall).isTrue();
       assertThat(checkedAfterCommit).isTrue();
+      assertThat(ownerAfterCommit).hasValue("sql-proof-successor");
+      assertThat(connectionAfterCommit).hasValue(connectionDuringInstall.get());
       assertThat(proof.currentOwner().ownerInstanceId()).isEqualTo("sql-proof-successor");
       assertThat(proof.transfers.readCurrent(id, 0).controlState()).isEqualTo("COMPLETED");
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
@@ -2563,6 +2566,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                   incarnation,
                   id))
           .isEqualTo(1);
+      String emptyPreparation = proof.itemImage(id);
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  update + "fence_prepare_ids=?::uuid[] WHERE transfer_id=?",
+                  "[0:0]={" + nonce + "}",
+                  id))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Historical or sealed dispatch cannot be rearmed");
+      assertThat(proof.itemImage(id)).isEqualTo(emptyPreparation);
       assertThat(
               proof.sql.execute(
                   update + "fence_prepare_ids=ARRAY[?]::uuid[] WHERE transfer_id=?", nonce, id))

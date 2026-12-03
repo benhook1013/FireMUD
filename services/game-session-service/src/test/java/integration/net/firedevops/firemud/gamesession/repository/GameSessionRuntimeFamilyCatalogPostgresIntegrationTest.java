@@ -1916,7 +1916,12 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "gs_region_has_unsettled_capacity_charge(p_tenant uuid, p_game uuid, p_region uuid)",
               List.of(
                   "c.account_send_state='RELEASED_UNSENT'",
-                  "c.account_send_skipped_at IS NOT NULL")));
+                  "c.account_send_skipped_at IS NOT NULL"),
+              "guard_gs_original_capacity_abort()",
+              List.of(
+                  "current_setting('transaction_isolation') <> 'read committed'",
+                  "c.account_send_state='MAY_HAVE_SENT'",
+                  "Original capacity abort requires settlement of its possible send")));
       assertCapacityTransferTriggerShapes(f);
       var insertGuard = f.routines().get("guard_gs_capacity_evidence_charge()");
       assertThat(insertGuard).doesNotContain("game_session_original_new_capacity_execution");
@@ -2010,7 +2015,21 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     assertThat(installed.get("script", String.class)).isEqualTo(script);
     assertThat(installed.get("success", Boolean.class)).isTrue();
     assertThat(f.sequencePositions()).isEqualTo(sequences);
-    assertThat(f.guards()).isEqualTo(guards);
+    var installedGuards = f.guards();
+    if ("1065.0.23".equals(target)) {
+      String abortTrigger =
+          "game_session_canonical_binding_transition.gs_original_capacity_abort_guard";
+      assertThat(installedGuards.keySet())
+          .containsExactlyInAnyOrderElementsOf(
+              java.util.stream.Stream.concat(
+                      guards.keySet().stream(), java.util.stream.Stream.of(abortTrigger))
+                  .toList());
+      assertThat(installedGuards).containsAllEntriesOf(guards);
+      assertThat(installedGuards.get(abortTrigger))
+          .contains("new.status", "'ABORTED'", "guard_gs_original_capacity_abort()");
+    } else {
+      assertThat(installedGuards).isEqualTo(guards);
+    }
     assertThat(f.constraints()).isEqualTo(constraints);
     assertThat(f.indexes()).isEqualTo(indexes);
     var installedRoutines = f.routines();

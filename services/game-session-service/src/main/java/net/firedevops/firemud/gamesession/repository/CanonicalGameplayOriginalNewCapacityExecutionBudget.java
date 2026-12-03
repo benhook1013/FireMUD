@@ -787,18 +787,19 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         () -> {
           try {
             synchronized (resources) {
-              for (OwnedConnection connection : new ArrayList<>(connections.values())) {
-                try {
-                  connection.retire();
-                } catch (RuntimeException ignored) {
-                  // Unproved retirement leaves the connection owned and this operation admitted.
-                }
-              }
+              // Send the driver's cancellation while its physical connection can still do so.
               if (active != null) {
                 try {
                   active.cancel();
                 } catch (SQLException ignored) {
                   /* Remains indeterminate. */
+                }
+              }
+              for (OwnedConnection connection : new ArrayList<>(connections.values())) {
+                try {
+                  connection.retire();
+                } catch (RuntimeException ignored) {
+                  // Unproved retirement leaves the connection owned and this operation admitted.
                 }
               }
             }
