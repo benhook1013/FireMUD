@@ -316,6 +316,57 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
+  void expiredCompletedTransferObservationCannotAuthorizeFinalMutation() throws Exception {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var issuerOpen = issuerOpen();
+    var accountOpen = controlledAccountOpen();
+    var owner =
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(ownerClient, catalog, CLOCK, tags);
+    var beforeSql = sqlImage();
+    var beforeRedis = physicalImage();
+
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var bound = template.bindCapacityExecution(controlledCapacity)) {
+      long operationDeadline = CLOCK.millis() + 5_000L;
+      var expiredNativeCutoff =
+          new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
+              operationDeadline, io.grpc.Deadline.after(-1, TimeUnit.NANOSECONDS));
+      assertThatThrownBy(() ->
+              owner.finalizeOriginalNewOnce(
+                  source,
+                  bound,
+                  accountOpen,
+                  issuerOpen,
+                  controlledCapacity,
+                  operationDeadline,
+                  expiredNativeCutoff))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(sqlImage()).isEqualTo(beforeSql);
+      assertThat(physicalImage()).isEqualTo(beforeRedis);
+
+      long retryDeadline = CLOCK.millis() + 5_000L;
+      var freshObservation =
+          new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
+              retryDeadline, io.grpc.Deadline.after(5, TimeUnit.SECONDS));
+      try (var readback =
+          owner.finalizeOriginalNewOnce(
+              source,
+              bound,
+              accountOpen,
+              issuerOpen,
+              controlledCapacity,
+              retryDeadline,
+              freshObservation)) {
+        assertThat(readback.finalSessionSha256()).isNotBlank();
+      }
+    }
+  }
+
+  @Test
   void retainsVerifiedFinalPostimageWhenOpenExpiresAfterReadbackWithoutNewAdmission()
       throws Exception {
     repairAccountMember();

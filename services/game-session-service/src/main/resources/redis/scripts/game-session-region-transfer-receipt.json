@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.region-transfer-receipt.v1",
   "resourcePath": "redis/lua/game-session-region-transfer-receipt.lua",
-  "sha256": "a64b67e03801dc8f44a321b6d9572632c79f3408b74bfb3635a970b43be41a72",
+  "sha256": "60b49c9a452e773c9e85e2a88e0cde13a22447eeaedfc575c35c3cbeaaa4408a",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -91,7 +91,7 @@
   ],
   "resetSensitivity": "CLUSTER",
   "lossClass": "EMPTY_REDIS_COLD_START_OR_RESET",
-  "tailLossBehavior": "The first result element distinguishes mutations from observations. PREPARED (1) creates the receipt. PREPARATION_OBSERVED (2) reads an existing receipt without mutation. FENCED (5) installs the fence and seals the receipt. EXACT_REPLAY (7 CLOSED, 8 FENCED_INDETERMINATE, 9 COMMITTED) reads an exact current execution with an APPLIED receipt. TERMINAL_RECEIPT_SEALED (10 CLOSED, 11 COMMITTED) seals only the receipt as APPLIED against an exact terminal execution. Each durable issued nonce permits one PREPARE submission on a non-reconnecting connection. SQL seals only the actual observed issued winning nonce and issues APPLY once. Every later attempt is read-only OBSERVE. Missing, malformed or restored PREPARED receipts after issuance stay held; retained APPLIED requires exact current target evidence and cannot recreate a missing target. A historical UUID-only dispatch never authorizes another FENCE submission. Readback can prove custody with an exact current FENCED_INDETERMINATE marker bearing the same dispatch ID or independently qualified and retained CLOSED or COMMITTED evidence. The handoff remains held when qualifying evidence is unavailable. Protected-incarnation checks remain mandatory; no same-epoch storage continuity is inferred.",
+  "tailLossBehavior": "The first result element distinguishes mutations from observations. PREPARED (1) creates the receipt. PREPARATION_OBSERVED (2) reads an existing receipt without mutation. FENCED (5) installs the fence and seals the receipt. EXACT_REPLAY (7 CLOSED, 8 FENCED_INDETERMINATE, 9 COMMITTED) reads an exact current execution with an APPLIED receipt. TERMINAL_RECEIPT_SEALED (10 CLOSED, 11 COMMITTED) seals only the receipt as APPLIED against an exact terminal execution. Each durable issued nonce permits one PREPARE submission on a non-reconnecting connection. SQL seals only the actual observed issued winning nonce and issues APPLY once. Every later attempt is read-only OBSERVE. Missing, malformed or restored PREPARED receipts after issuance stay held; retained APPLIED requires exact current target evidence and cannot recreate a missing target. COMMITTED OBSERVE returns the three terminal metadata fields atomically with the applied receipt for comparison against already qualified evidence. A historical UUID-only dispatch never authorizes another FENCE submission. Readback can prove custody with an exact current FENCED_INDETERMINATE marker bearing the same dispatch ID or independently qualified and retained CLOSED or COMMITTED evidence. The handoff remains held when qualifying evidence is unavailable. Protected-incarnation checks remain mandatory; no same-epoch storage continuity is inferred.",
   "compatibilityLevel": "REQUIRES_CLUSTER_RESET",
   "supportedCoexistence": [
     {

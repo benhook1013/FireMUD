@@ -85,23 +85,26 @@ public final class CanonicalPlayerCreatedRuntimeReferenceClient
       PlayerCreatedActorRuntimeReferenceRequest request, Deadline operationDeadline) {
     requireNoAmbientSql("PLAYER_CREATED runtime reference RPC requires no ambient SQL");
     requireRequest(request, namespace);
-    if (operationDeadline != null && operationDeadline.isExpired()) {
-      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
-    }
-    var stub =
-        requireInitializedStub("Entity PLAYER_CREATED runtime reference client is unavailable");
-    var bounded =
-        operationDeadline == null
-            ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            : stub.withDeadline(
-                operationDeadline.minimum(Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
     var response =
-        bounded
-            .withMaxInboundMessageSize(
-                CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_RESPONSE_BYTES)
-            .withMaxOutboundMessageSize(
-                CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_REQUEST_BYTES)
-            .readPlayerCreatedActorRuntimeReference(request);
+        withPublishedInitializedStub(
+            "Entity PLAYER_CREATED runtime reference client is unavailable",
+            stub -> {
+              if (operationDeadline != null && operationDeadline.isExpired()) {
+                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+              }
+              var bounded =
+                  operationDeadline == null
+                      ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                      : stub.withDeadline(
+                          operationDeadline.minimum(
+                              Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
+              return bounded
+                  .withMaxInboundMessageSize(
+                      CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_RESPONSE_BYTES)
+                  .withMaxOutboundMessageSize(
+                      CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_REQUEST_BYTES)
+                  .readPlayerCreatedActorRuntimeReference(request);
+            });
     try {
       CanonicalPlayerCreatedRuntimeReferenceEvidence.requireResponse(request, response);
     } catch (IllegalArgumentException malformed) {

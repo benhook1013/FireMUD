@@ -425,6 +425,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(admin.get(leaseKey))
         .as("refused restarted installation preserves the exact live replacement grant")
         .containsExactly(replacementToken);
+    assertThat(admin.pexpiretime(leaseKey)).isEqualTo(replacementExpiry);
     assertThat(sqlImage()).isEqualTo(completedSql);
 
     admin.pexpire(leaseKey, 0);

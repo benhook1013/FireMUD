@@ -93,6 +93,50 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
+  void pausedPredecessorRefusesReplacementWithoutConsumingFenceAndAllowsExactReplay() {
+    Instant now = Instant.parse("2026-10-26T00:00:01Z");
+    var initial =
+        repository.installOwner(
+            source, 1L, null, FIRST_LEASE_CORRELATION, "game-session-service", "instance-a", now);
+    dsl.execute(
+        "UPDATE game_session_region_runtime_status SET paused = true"
+            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+        TENANT_ID,
+        source.gameInstanceId(),
+        OPERATIONAL_REGION_ID);
+    var paused = repository.find(source).orElseThrow();
+    assertThat(paused.paused()).isTrue();
+    long fenceBefore = fenceSequenceValue();
+
+    for (var prior : java.util.List.of(initial, paused)) {
+      assertThatThrownBy(() ->
+              repository.installOwner(
+                  source,
+                  1L,
+                  prior,
+                  SECOND_LEASE_CORRELATION,
+                  "game-session-service",
+                  "instance-b",
+                  now))
+          .hasMessage("Canonical Game Session region ownership is unavailable")
+          .hasRootCauseInstanceOf(
+              CanonicalGameplayRegionRuntimeStatusRepository.ExistingOwnerReplacementRefused.class);
+    }
+    assertThat(
+            repository.installOwner(
+                source,
+                1L,
+                paused,
+                FIRST_LEASE_CORRELATION,
+                "game-session-service",
+                "instance-a",
+                now))
+        .isEqualTo(paused);
+    assertThat(repository.find(source)).contains(paused);
+    assertThat(fenceSequenceValue()).isEqualTo(fenceBefore);
+  }
+
+  @Test
   void replacementGrantPreservesRegionTimelineAndRefusesStaleOwner() {
     var initial =
         repository.installOwner(

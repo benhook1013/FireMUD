@@ -258,7 +258,9 @@ final class CanonicalGameplayRegionLeaseOwner {
     if ((retainedOriginal != null || transferTopologyCandidate != null) && prior == null)
       throw unavailable();
     if (prior == null && expectedRegionEpoch != 1L) throw unavailable();
-    if (prior != null && prior.regionEpoch() != expectedRegionEpoch) throw unavailable();
+    if (prior != null && (prior.paused() || prior.regionEpoch() != expectedRegionEpoch)) {
+      throw unavailable();
+    }
     if (retainedOriginal != null && frozenOriginal == null) {
       transferOwner.requireRetainedCommittedOriginal(
           retainedOriginal, prior, handoffDeadline, worldDeadline);
@@ -1075,9 +1077,9 @@ final class CanonicalGameplayRegionLeaseOwner {
     requireCurrentCompletedTransfer(installation, Long.MAX_VALUE, null);
   }
 
-  private void requireCurrentCompletedTransfer(
+  private CanonicalGameplayRegionOwnerTransferRepository.Freshness requireCurrentCompletedTransfer(
       Installation installation, long deadline, Deadline operationDeadline) {
-    if (installation.completedTransfer == null) return;
+    if (installation.completedTransfer == null) return null;
     var freshness =
         requireCurrentCompletedTransfer(
             installation.completedTransfer,
@@ -1091,6 +1093,7 @@ final class CanonicalGameplayRegionLeaseOwner {
             : redisOwner.forHandoffDeadline(clock, deadline, operationDeadline);
     currentRedisOwner.requireCurrent(installation.grant);
     freshness.requireLive(clock);
+    return freshness;
   }
 
   private void requireReusableRegionGrant(
@@ -1172,7 +1175,7 @@ final class CanonicalGameplayRegionLeaseOwner {
    * Revalidates a retained original-NEW bridge using only this owner's live private grant. The SQL
    * source is historical candidate proof; it supplies no lease or Redis authority.
    */
-  OriginalNewFinalBindingCurrentProof revalidateOriginalNewFinalBinding(
+  OriginalNewFinalBindingCurrentness revalidateOriginalNewFinalBinding(
       Installation installation,
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
           finalAdmissionSource,
@@ -1203,8 +1206,13 @@ final class CanonicalGameplayRegionLeaseOwner {
                 null);
     // Completed-transfer verification has its own admitted read. Release the first scope before
     // entering it, and keep the original operation cutoff for both scopes.
-    requireCurrentCompletedTransfer(installation, deadline, proofDeadline);
-    return proof;
+    var freshness = requireCurrentCompletedTransfer(installation, deadline, proofDeadline);
+    return new OriginalNewFinalBindingCurrentness(proof, freshness);
+  }
+
+  void requireLiveFinalTransfer(
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness) {
+    if (transferFreshness != null) transferFreshness.requireLive(clock);
   }
 
   private OriginalNewFinalBindingCurrentProof readOriginalNewFinalBindingProof(
@@ -1967,6 +1975,10 @@ final class CanonicalGameplayRegionLeaseOwner {
   record RegionBridgePreimage(
       BridgeContext context,
       CanonicalGameplayRegionLeaseRedisOwner.BindingPreimage redisPreimage) {}
+
+  record OriginalNewFinalBindingCurrentness(
+      OriginalNewFinalBindingCurrentProof proof,
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness) {}
 
   /**
    * Read-only proof that this private owner, World source, Entity reference, and Redis binding

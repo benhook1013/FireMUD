@@ -1275,6 +1275,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     Map<String, byte[]> physical = readExecution(execution, item.assignment().tenantGameplayTag());
     String state = text(physical.get("state"));
     UUID dispatchId = null;
+    String committedMetadata = null;
     boolean terminal = !"FENCED_INDETERMINATE".equals(state);
     if (!terminal) {
       if (physical.containsKey("fenceDispatchId")) {
@@ -1313,11 +1314,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 receipt.get("original_new_final_session_sha256", String.class),
                 execution,
                 item.assignment());
+        String admissionAt = Long.toString(receipt.get("original_new_admission_at_ms", Long.class));
+        String continuityExpiresAt =
+            Long.toString(receipt.get("original_new_continuity_expires_at_ms", Long.class));
         if (!sessionSha1.equals(text(physical.get("sessionSha1")))
-            || !Long.toString(receipt.get("original_new_admission_at_ms", Long.class))
-                .equals(text(physical.get("admissionAt")))
-            || !Long.toString(receipt.get("original_new_continuity_expires_at_ms", Long.class))
-                .equals(text(physical.get("continuityExpiresAt")))) throw unavailable();
+            || !admissionAt.equals(text(physical.get("admissionAt")))
+            || !continuityExpiresAt.equals(text(physical.get("continuityExpiresAt"))))
+          throw unavailable();
+        committedMetadata = String.join(":", sessionSha1, admissionAt, continuityExpiresAt);
       }
     }
     var receipt =
@@ -1330,6 +1334,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                   item.candidate(),
                   item.assignment(),
                   receipt,
+                  committedMetadata,
                   deadline,
                   transferReadConnection);
       long expected =
