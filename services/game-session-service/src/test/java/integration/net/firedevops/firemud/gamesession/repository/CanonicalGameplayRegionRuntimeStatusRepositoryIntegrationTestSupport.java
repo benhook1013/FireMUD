@@ -605,6 +605,11 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                         .CanonicalGameplayAccountMemberRepairRedisScriptContribution(),
                     new net.firedevops.firemud.gamesession.service
                         .CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution()));
+        // Start the controlled source servers before issuing the lease used by the candidate.
+        upstream =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources(
+                sql, fixture.originalPreparedDecisionWithControlledAccountLease(), directory);
+        acquiredUpstream = upstream;
         var decision =
             useTypedCapacityLease
                 ? fixture.originalPreparedDecisionWithControlledCapacityLease()
@@ -613,10 +618,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         CanonicalGameplayOriginalNewCandidateRedisOwnerFactory.create(
                 redis, scripts, inventory, tags)
             .installOnce(decision);
-        upstream =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources(
-                sql, decision, directory);
-        acquiredUpstream = upstream;
         fixture.acknowledgeOriginalIssuer();
         new CanonicalGameplayAccountMemberRepairOwner(sql, redis, scripts)
             .repair(fixture.transitionId());
