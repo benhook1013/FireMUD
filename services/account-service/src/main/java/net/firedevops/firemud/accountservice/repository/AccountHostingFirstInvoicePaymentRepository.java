@@ -440,12 +440,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     requireCheckoutCurrent(invoice);
     requireAwaitingPayment(invoice, expectedVersion);
     Record original =
-        Objects.requireNonNull(
-            dsl.fetchOne(
-                "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ?"
-                    + " FOR UPDATE",
-                subscriptionId));
-    if (!requestId.equals(original.get("request_id", UUID.class))
+        dsl.fetchOne(
+            "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ?"
+                + " FOR UPDATE",
+            subscriptionId);
+    if (original == null
+        || !requestId.equals(original.get("request_id", UUID.class))
         || requestId.equals(authorizationRequestId)
         || !invoice.digest().equals(acceptedTupleDigest)
         || !acceptedTupleDigest.equals(original.get("tuple_digest", String.class))

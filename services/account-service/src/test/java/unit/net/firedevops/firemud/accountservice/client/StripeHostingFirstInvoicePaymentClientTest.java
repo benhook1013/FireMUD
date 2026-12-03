@@ -139,7 +139,13 @@ class StripeHostingFirstInvoicePaymentClientTest {
         client(transport)
             .confirm(
                 dispatch(),
-                () -> winner,
+                () -> {
+                  assertThat(transport.methods)
+                      .containsExactly(RequestMethod.GET, RequestMethod.GET);
+                  assertThat(transport.paths)
+                      .containsExactly("/v1/invoices/in_exact", "/v1/payment_intents/pi_exact");
+                  return winner;
+                },
                 claim -> {
                   assertThat(claim).isSameAs(winner);
                   assertThat(transport.methods)

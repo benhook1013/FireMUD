@@ -5,6 +5,7 @@ import static net.firedevops.firemud.accountservice.repository.AccountHostingSub
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
@@ -252,18 +253,20 @@ public final class AccountHostingFirstInvoicePaymentService {
                       return null;
                     }));
     if (handoff.clientSecret() != null) {
-      actors.withCurrentAccount(
-          bearer,
-          actor -> {
-            var evidence =
-                reauthentication.requireCurrentBillingEvidenceLocked(
-                    dispatch.reauthenticationEvidenceId(),
-                    actor.accountId(),
-                    dispatch.authorizationRequestId());
-            payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
-            return null;
-          });
-      if (!clock.instant().isBefore(dispatch.validUntil())) {
+      Instant bearerExpiry =
+          actors.withCurrentAccount(
+              bearer,
+              actor -> {
+                var evidence =
+                    reauthentication.requireCurrentBillingEvidenceLocked(
+                        dispatch.reauthenticationEvidenceId(),
+                        actor.accountId(),
+                        dispatch.authorizationRequestId());
+                payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
+                return actor.expiresAt();
+              });
+      Instant now = clock.instant();
+      if (!now.isBefore(dispatch.validUntil()) || !now.isBefore(bearerExpiry)) {
         throw new IllegalStateException(
             "Exact current first-invoice owner/payment evidence refused");
       }

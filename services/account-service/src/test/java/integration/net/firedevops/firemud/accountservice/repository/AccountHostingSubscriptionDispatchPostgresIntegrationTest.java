@@ -925,7 +925,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void displayRefreshAfterDispatchPreparationRefusesReadbackAndStillAllowsLocalDeadlineFailure() {
-    Fixture f = fixture("1032", Duration.ofSeconds(5));
+    Fixture f = fixture(null, Duration.ofSeconds(5));
     var original = claim(f, 1);
     var prepared =
         f.tx().execute(s -> f.owner().prepareProviderDispatch(original, UUID.randomUUID()));
@@ -1008,7 +1008,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void displayRefreshDoesNotLetStaleWorkerSettleReplacementOrRewriteOriginalBinding() {
-    Fixture f = fixture("1032");
+    Fixture f = fixture(null);
     var first = claim(f, 1);
     awaitProvisioningTime(f, "retry_at");
     var replacement = claim(f, first.subscriptionRowVersion());

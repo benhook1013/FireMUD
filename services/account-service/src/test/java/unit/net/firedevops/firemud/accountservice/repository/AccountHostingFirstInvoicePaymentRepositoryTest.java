@@ -44,6 +44,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class AccountHostingFirstInvoicePaymentRepositoryTest {
@@ -401,20 +402,37 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(f.commandClaimed).isFalse();
   }
 
-  @Test
-  void changedReservedInstrumentAfterClaimCannotAuthorizeProviderDispatch() {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void claimedDispatchRequiresCurrentReservedInstrument(boolean instrumentCurrent) {
     var f = new RenewalFixture();
     var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
     var claim = f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET);
     assertThat(claim.takePermission(dispatch)).isTrue();
-    f.reservedInstrumentCurrent = false;
+    f.reservedInstrumentCurrent = instrumentCurrent;
 
-    assertThatThrownBy(() ->
-            f.repository.authorizeClaimedDispatch(
-                dispatch, claim, f.invoice.ownerAccountId(), f.evidence, COMMAND_BUDGET))
+    if (instrumentCurrent) {
+      f.repository.authorizeClaimedDispatch(
+          dispatch, claim, f.invoice.ownerAccountId(), f.evidence, COMMAND_BUDGET);
+    } else {
+      assertThatThrownBy(() ->
+              f.repository.authorizeClaimedDispatch(
+                  dispatch, claim, f.invoice.ownerAccountId(), f.evidence, COMMAND_BUDGET))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    }
+    assertThat(f.commandClaimed).isTrue();
+  }
+
+  @Test
+  void renewalWithoutOriginalConfirmationReturnsOwnerEvidenceRefusal() {
+    var f = new RenewalFixture();
+    f.originalConfirmationPresent = false;
+
+    assertThatThrownBy(f::renew)
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
-    assertThat(f.commandClaimed).isTrue();
+    assertThat(f.authorizations).isEmpty();
   }
 
   @Test
@@ -595,6 +613,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     final AccountHostingFirstInvoicePaymentRepository repository;
     long latestVersion = 1;
     boolean commandClaimed;
+    boolean originalConfirmationPresent = true;
     boolean reservedInstrumentCurrent = true;
     Instant databaseClaimTime = NOW;
 
@@ -698,7 +717,22 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               return reservedInstrumentCurrent ? instrument : null;
             }
             if (sql.contains("account_hosting_billing_policy_current")) return commercial;
-            if (sql.contains("FROM subscription_first_invoice_confirmations")) return original;
+            if (sql.contains("FROM subscription_first_invoice_confirmations"))
+              return originalConfirmationPresent ? original : null;
+            if (sql.contains("FROM subscription_first_invoice_command_claims")) {
+              assertThat(sql)
+                  .contains("created_transaction_id <> txid_current()")
+                  .contains(
+                      "clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz");
+              assertThat(values)
+                  .containsExactly(
+                      originalId,
+                      invoice.subscriptionId(),
+                      authorizationId,
+                      COMMAND_BUDGET.toMillis(),
+                      authorizations.get(authorizationId).get("valid_until", OffsetDateTime.class));
+              return commandClaimed ? original : null;
+            }
             if (sql.contains("COALESCE(MAX")) return row(Map.of("version", latestVersion));
             if (sql.contains("FROM subscription_first_invoice_authorizations"))
               return authorizations.get(values[0]);

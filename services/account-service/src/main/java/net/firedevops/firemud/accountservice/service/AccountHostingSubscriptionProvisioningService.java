@@ -276,7 +276,9 @@ public final class AccountHostingSubscriptionProvisioningService {
     return invoice != null
         && providerId.equals(invoice.providerSubscriptionId())
         && observed.invoiceId().equals(invoice.invoiceId())
-        && observed.paymentIntentId().equals(invoice.paymentIntentId());
+        && observed.paymentIntentId().equals(invoice.paymentIntentId())
+        && observed.amount() == invoice.amount()
+        && observed.currency().equals(invoice.currency());
   }
 
   private static void requireUuid(UUID value) {
