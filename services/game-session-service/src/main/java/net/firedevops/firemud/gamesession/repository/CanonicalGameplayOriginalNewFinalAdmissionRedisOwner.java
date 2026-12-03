@@ -613,30 +613,30 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       UUID admissionAttemptId = execution.request().admissionAttemptId();
       if (connection.getOptions() == null || connection.getOptions().isAutoReconnect())
         throw unavailable();
-      // Translate the local mutation budget to this Redis connection's clock before SQL claims.
-      // Sample order accounts for clock offset. The Redis side still needs continuity after TIME.
-      // Monotonic anchor taken before the Redis sample bounds the SQL claim below.
-      boolean mayMutate = "PREPARE".equals(action) || "APPLY_ONCE".equals(action);
+      // Only APPLY uses a Redis mutation cutoff. Preparation is bounded by SQL issuance
+      // and uses the same monotonic observation and command lifetimes without Redis TIME.
+      boolean prepares = "PREPARE".equals(action);
+      boolean canApply = "APPLY_ONCE".equals(action);
+      boolean mayClaim = prepares || canApply;
       long monotonicBeforeSample = System.nanoTime();
-      // The wire still requires a positive cutoff for OBSERVE, which never mutates.
-      long redisNow = mayMutate ? redisTimeMillis(awaitCommand(commands::time)) : 1L;
+      long redisNow = canApply ? redisTimeMillis(awaitCommand(commands::time)) : 1L;
       long localAfterSample = clock.millis();
       long mutationDeadline = Math.min(deadline, operationDeadlineMillis);
-      if (mayMutate) mutationDeadline = Math.min(mutationDeadline, dispatch.observationExpiry());
+      if (mayClaim) mutationDeadline = Math.min(mutationDeadline, dispatch.observationExpiry());
       long remaining = mutationDeadline - localAfterSample;
       // Use both original monotonic lifetimes, rather than extending either via a new wall sample.
-      if (mayMutate) remaining = Math.min(remaining, dispatch.remainingObservationMillis());
+      if (mayClaim) remaining = Math.min(remaining, dispatch.remainingObservationMillis());
       if (remainingCommandMillis != null)
         remaining = Math.min(remaining, remainingCommandMillis.getAsLong());
-      // Refuse before consuming a single-use SQL claim that Redis could no longer honour.
-      if ("PREPARE".equals(action) && remaining <= 1) throw unavailable();
+      // Refuse an expired single-use preparation issuance before claiming it.
+      if (prepares && remaining <= 1) throw unavailable();
       // Redis TIME is truncated to milliseconds. Reserve one millisecond in the monotonic SQL
       // cutoff to cover the discarded fraction, independent of wall-clock steps.
       long claimCutoffNanos =
           monotonicBeforeSample + TimeUnit.MILLISECONDS.toNanos(Math.max(0, remaining - 1));
       String actualAction = action;
       UUID nonce;
-      if ("PREPARE".equals(action)) {
+      if (prepares) {
         var submission = dispatch.issuePreparation(claimCutoffNanos);
         if (submission == null) {
           // SQL issued all available nonces. Inspect only an existing prepared winner.
@@ -647,7 +647,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         }
       } else {
         nonce = dispatch.sealedNonce();
-        if ("APPLY_ONCE".equals(action)) {
+        if (canApply) {
           // Once the mutation window closes, an exact applied receipt can still be observed.
           actualAction = "OBSERVE";
           if (remaining > 1) {
@@ -659,7 +659,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         }
       }
       final String submittedAction = actualAction;
-      final long submittedDeadline = remaining <= 0 ? redisNow : Math.addExact(redisNow, remaining);
+      final long submittedDeadline =
+          !canApply || remaining <= 0 ? redisNow : Math.addExact(redisNow, remaining);
       Object result =
           awaitCommand(() ->
               commands.evalsha(

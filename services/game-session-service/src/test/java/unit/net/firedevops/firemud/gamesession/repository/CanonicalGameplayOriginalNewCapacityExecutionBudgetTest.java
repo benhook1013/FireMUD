@@ -220,6 +220,64 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     verify(provider).release(freshRaw);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void onlyPhysicallyAcknowledgedClaimSurvivesTransactionCleanupFailure(boolean committed)
+      throws Exception {
+    ConnectionProvider provider = mock();
+    Connection raw = mock();
+    when(provider.acquire()).thenReturn(raw);
+    if (committed) {
+      doThrow(new SQLException("Controlled return-to-auto-commit failure"))
+          .when(raw)
+          .setAutoCommit(true);
+    } else {
+      doThrow(new SQLException("Controlled commit acknowledgment loss")).when(raw).commit();
+    }
+    DSLContext source = source(provider);
+    var acknowledged = new AtomicReference<Boolean>();
+    var settlementCount = new AtomicInteger();
+
+    assertThatThrownBy(() ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithAbandonedSettlement(
+                CLOCK,
+                Long.MAX_VALUE,
+                budget -> {
+                  var sql =
+                      budget.sqlWithCommitAcknowledgement(
+                          source, () -> acknowledged.set(Boolean.TRUE));
+                  var scoped = sql.configuration().connectionProvider();
+                  Connection borrowed = java.util.Objects.requireNonNull(scoped.acquire());
+                  try {
+                    borrowed.commit();
+                    borrowed.setAutoCommit(true);
+                    return Boolean.TRUE;
+                  } catch (SQLException failure) {
+                    throw new org.jooq.exception.DataAccessException(
+                        "Controlled SQL failure", failure);
+                  } finally {
+                    scoped.release(borrowed);
+                  }
+                },
+                null,
+                Boolean.TRUE::equals,
+                acknowledged::get,
+                (settlement, exactClaim) -> {
+                  assertThat(exactClaim).isTrue();
+                  settlementCount.incrementAndGet();
+                },
+                ignored -> {
+                  throw new AssertionError("An unsuccessful transaction result cannot be exposed");
+                }))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessage("Controlled SQL failure");
+
+    awaitResourceAndCancellationWorkerCleanup();
+    verify(raw).commit();
+    verify(provider).release(raw);
+    assertThat(settlementCount).hasValue(committed ? 1 : 0);
+  }
+
   @Test
   void scopedCommitGuardRechecksDeadlineAfterCallback() throws Exception {
     ConnectionProvider provider = mock();

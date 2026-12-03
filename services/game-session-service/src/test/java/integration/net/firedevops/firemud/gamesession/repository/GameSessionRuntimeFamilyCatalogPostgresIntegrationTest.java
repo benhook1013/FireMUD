@@ -88,7 +88,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(18);
+      assertThat(catalog.catalogEpoch()).isEqualTo(19);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -201,7 +201,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.0.20",
               "catalog-installation:1065.0.21",
               "catalog-installation:1065.0.22",
-              "catalog-installation:1065.0.23")
+              "catalog-installation:1065.0.23",
+              "catalog-installation:1065.0.24")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -220,7 +221,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.0.20:")
                   || identity.contains(":1065.0.21:")
                   || identity.contains(":1065.0.22:")
-                  || identity.contains(":1065.0.23:"));
+                  || identity.contains(":1065.0.23:")
+                  || identity.contains(":1065.0.24:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -757,7 +759,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(18);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(19);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -919,7 +921,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.0.20",
               "1065.0.21",
               "1065.0.22",
-              "1065.0.23")) {
+              "1065.0.23",
+              "1065.0.24")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -964,7 +967,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(18);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(19);
     }
   }
 
@@ -1691,9 +1694,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
 
       byte[] preparationEvidence = f.evidence(preparation.request());
 
+      var retainedRows = f.rows(f.tables());
+      retainedRows.remove(f.history);
+      retainedRows.remove(EPOCHS);
       var successor = migration(f.source, f.schema, f.history, "1065.0.15");
       assertThat(successor.migrate().migrationsExecuted).isEqualTo(1);
       successor.validate();
+      assertThat(f.rows(retainedRows.keySet())).isEqualTo(retainedRows);
       assertThat(f.evidence(preparation.request())).isEqualTo(preparationEvidence);
       assertThatThrownBy(() -> f.owner().readExact(preparation.request()))
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
@@ -1950,6 +1957,22 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               sendGuard.indexOf(
                   "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN"))
           .isGreaterThan(sendGuard.indexOf("require_gs_capacity_evidence_active_room("));
+    }
+  }
+
+  @Test
+  void fenceDispatchPreparationUpgradePreservesPopulatedCatalog() {
+    try (Fixture f = fixture("1065.0.23")) {
+      assertCapacityCatalogGuardUpgrade(
+          f,
+          "1065.0.24",
+          18,
+          "V1065.0.24__require_region_fence_dispatch_preparation.sql",
+          Map.of(
+              "preserve_gs_region_dispatch_preparation()",
+              List.of(
+                  "OLD.fence_dispatch_id IS NULL AND NEW.fence_dispatch_id IS NOT NULL",
+                  "NEW.fence_prepare_ids IS NULL OR cardinality(NEW.fence_prepare_ids) <> 0")));
     }
   }
 

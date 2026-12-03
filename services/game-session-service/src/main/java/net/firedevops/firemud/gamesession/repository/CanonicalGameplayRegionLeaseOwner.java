@@ -847,20 +847,20 @@ final class CanonicalGameplayRegionLeaseOwner {
           redisOwner.forHandoffDeadline(
               clock, installDeadline.wallMillis(), installDeadline.monotonic());
       installRedisOwner.renew(grant, leaseTtl);
+      requireSameSource(
+          pending.source(),
+          resolveCurrentInstallationSource(
+              bindingInventory,
+              pending.worldRequest(),
+              pending.evidence(),
+              transferSource,
+              transferTopologyCandidate,
+              transferOwner,
+              deadline,
+              worldDeadline));
       installRedisOwner.requireCurrent(grant);
       try {
         if (transferId == null) {
-          requireSameSource(
-              pending.source(),
-              resolveCurrentInstallationSource(
-                  bindingInventory,
-                  pending.worldRequest(),
-                  pending.evidence(),
-                  transferSource,
-                  transferTopologyCandidate,
-                  transferOwner,
-                  deadline,
-                  worldDeadline));
           requireSameIncarnation(
               pending.incarnation(),
               readInstallationIncarnation(
@@ -1179,8 +1179,9 @@ final class CanonicalGameplayRegionLeaseOwner {
     redisOwner.requireCurrent(installation.grant);
     redisOwner.verifyInitializedTimeline(installation.grant, installation.preparation);
     requireSameIncarnation(installation.incarnation, readCurrentIncarnation(currentSource));
-    requireCurrentCompletedTransfer(installation);
-    return new BridgeContext(evidence, currentSource, current, resolved.resolvedRegion);
+    var transferFreshness = requireCurrentCompletedTransfer(installation);
+    return new BridgeContext(
+        evidence, currentSource, current, resolved.resolvedRegion, transferFreshness);
   }
 
   /**
@@ -1200,11 +1201,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     Objects.requireNonNull(reference, "runtimeReference");
     if (!installation.owner.equals(this) || installation.evidence == null) throw unavailable();
 
-    Deadline proofDeadline = operationDeadline;
-    if (proofDeadline == null && deadline != Long.MAX_VALUE) {
-      Deadline enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
-      proofDeadline = worldDeadline(enteredAt, clock.millis(), deadline);
-    }
+    Deadline proofDeadline = finalProofDeadline(deadline, operationDeadline);
     if (proofDeadline == null) {
       var proof =
           readOriginalNewFinalBindingProof(installation, finalAdmissionSource, reference, null);
@@ -1224,7 +1221,34 @@ final class CanonicalGameplayRegionLeaseOwner {
         });
   }
 
-  void requireLiveFinalTransfer(
+  void requireCurrentFinalBindingGrant(
+      Installation installation,
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness,
+      long deadline,
+      Deadline operationDeadline) {
+    var proofDeadline = finalProofDeadline(deadline, operationDeadline);
+    if (proofDeadline == null) {
+      redisOwner.requireCurrent(installation.grant);
+    } else {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+          clock,
+          deadline,
+          proofDeadline,
+          budget -> {
+            redisOwner.forInstallation(clock, budget).requireCurrent(installation.grant);
+            return null;
+          });
+    }
+    requireLiveTransferFreshness(transferFreshness);
+  }
+
+  private Deadline finalProofDeadline(long deadline, Deadline operationDeadline) {
+    if (operationDeadline != null || deadline == Long.MAX_VALUE) return operationDeadline;
+    Deadline enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
+    return worldDeadline(enteredAt, clock.millis(), deadline);
+  }
+
+  private void requireLiveTransferFreshness(
       CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness) {
     if (transferFreshness != null) transferFreshness.requireLive(clock);
   }
@@ -1521,12 +1545,39 @@ final class CanonicalGameplayRegionLeaseOwner {
         .equals(preparedWorldSourceDigest)) {
       throw unavailable();
     }
-    redisOwner.applySessionBinding(
+    var freshness = context.transferFreshness();
+    if (freshness == null) {
+      applyRegionSessionBinding(redisOwner, installation, reference, context.status(), 0L);
+      return;
+    }
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock,
+        freshness.expiresAtEpochMillis(),
+        freshness.deadline(),
+        budget -> {
+          applyRegionSessionBinding(
+              redisOwner.forInstallation(clock, budget),
+              installation,
+              reference,
+              context.status(),
+              freshness.expiresAtEpochMillis());
+          return null;
+        });
+  }
+
+  private void applyRegionSessionBinding(
+      CanonicalGameplayRegionLeaseRedisOwner owner,
+      Installation installation,
+      CanonicalGameplayRuntimeActorReference reference,
+      CanonicalGameplayRegionRuntimeStatus currentStatus,
+      long deadline) {
+    owner.applySessionBinding(
         installation.grant,
-        context.status,
+        currentStatus,
         reference.runtimeEntityId(),
         installation.evidence.candidate().identity().sessionId(),
-        installation.evidence.candidate().bindingGeneration());
+        installation.evidence.candidate().bindingGeneration(),
+        deadline);
   }
 
   CanonicalGameplayRegionLeaseRedisOwner.BindingReadback readBackRegionSessionBinding(
@@ -1561,14 +1612,29 @@ final class CanonicalGameplayRegionLeaseOwner {
                     installation.worldRequest, finalContext.resolvedRegion))) {
       throw unavailable();
     }
-    return bindingInventory.acknowledgeRegionBridge(
-        prepared,
-        installation.worldRequest,
-        finalContext.resolvedRegion,
-        reference,
-        finalContext.status,
-        readback,
-        clock.instant());
+    java.util.function.Function<
+            CanonicalGameplayBindingInventoryRepository,
+            CanonicalGameplayBindingInventoryRepository.RegionBridgeAcknowledgement>
+        acknowledge =
+            inventory ->
+                inventory.acknowledgeRegionBridge(
+                    prepared,
+                    installation.worldRequest,
+                    finalContext.resolvedRegion,
+                    reference,
+                    finalContext.status,
+                    readback,
+                    clock.instant());
+    var freshness = finalContext.transferFreshness();
+    if (freshness == null) return acknowledge.apply(bindingInventory);
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock,
+        freshness.expiresAtEpochMillis(),
+        freshness.deadline(),
+        budget ->
+            acknowledge.apply(
+                bindingInventory.forBudgetWithCommitGuard(
+                    budget, () -> freshness.requireLive(clock))));
   }
 
   private void requireOwnedContext(Installation installation, BridgeContext context) {
@@ -1993,7 +2059,8 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayBindingProvisionalCasEvidence evidence,
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus status,
-      CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion resolvedRegion) {}
+      CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion resolvedRegion,
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness) {}
 
   record RegionBridgePreimage(
       BridgeContext context,

@@ -241,10 +241,9 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     public void executeEnd(ExecuteContext context) {
       String statement = context.sql();
       if (statement == null
-          || !statement.toLowerCase(java.util.Locale.ROOT).contains("insert")
           || !statement
               .toLowerCase(java.util.Locale.ROOT)
-              .contains("game_session_region_owner_transfer")
+              .startsWith("insert into game_session_region_owner_transfer (")
           || !first.compareAndSet(true, false)) return;
       try (var query = context.connection().createStatement();
           var result = query.executeQuery("SELECT pg_backend_pid()")) {
@@ -783,20 +782,10 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       if (disposition
           == net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
               .EXPIRED_UNSENT) return disposition;
-      var sendState =
-          sql.fetchSingle(
-                  "SELECT account_send_state,selected_owner_id,selected_owner_fence,candidate_digest"
-                      + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
-                  original.request().admissionAttemptId())
-              .intoMap();
-      if ("MAY_HAVE_SENT".equals(sendState.get("account_send_state"))
-          && original.selectedOwnerId().equals(sendState.get("selected_owner_id"))
-          && Long.valueOf(original.selectedOwnerFence())
-              .equals(sendState.get("selected_owner_fence"))
-          && original.candidateDigest().equals(sendState.get("candidate_digest"))
-          && assignment.tenantId().equals(original.request().identity().tenantId()))
-        return disposition;
-      throw new IllegalStateException("Controlled known send lacks its exact positive SQL witness");
+      requireExactSendWitness(sql, original);
+      if (!assignment.tenantId().equals(original.request().identity().tenantId()))
+        throw new IllegalStateException("Controlled known send differs from its assigned tenant");
+      return disposition;
     }
 
     void settle(OriginalNewCapacityExecution original, UUID denial) {
@@ -1232,6 +1221,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     void retainControlledTransferReceipt(UUID id) {
       String digest = "sha256:" + "a".repeat(64);
       UUID round = UUID.randomUUID();
+      UUID nonce = UUID.randomUUID();
       sql.transaction(configuration -> {
         DSLContext transaction = DSL.using(configuration);
         assertThat(
@@ -1242,14 +1232,39 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                     round,
                     id))
             .isEqualTo(1);
-        // The first receipt follows a recorded dispatch; keep one the test already recorded.
-        transaction.execute(
-            "UPDATE game_session_region_owner_transfer_item"
-                + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
-                + " WHERE transfer_id=? AND fence_dispatch_id IS NULL",
-            UUID.randomUUID(),
-            digest,
-            id);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer_item"
+                        + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?,fence_prepare_ids=ARRAY[]::uuid[]"
+                        + " WHERE transfer_id=? AND fence_dispatch_id IS NULL",
+                    UUID.randomUUID(),
+                    digest,
+                    id))
+            .isEqualTo(1);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer_item"
+                        + " SET fence_prepare_ids=array_append(fence_prepare_ids,?::uuid) WHERE transfer_id=?",
+                    nonce,
+                    id))
+            .isEqualTo(1);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer_item"
+                        + " SET fence_prepare_seal=? WHERE transfer_id=?",
+                    nonce,
+                    id))
+            .isEqualTo(1);
+        assertThat(
+                transaction.execute(
+                    "UPDATE game_session_region_owner_transfer_item"
+                        + " SET fence_apply_issued=true WHERE transfer_id=?",
+                    id))
+            .isEqualTo(1);
+      });
+      // The SQL-only fixture records its synthetic receipt after APPLY issuance commits.
+      sql.transaction(configuration -> {
+        DSLContext transaction = DSL.using(configuration);
         assertThat(
                 transaction.execute(
                     "UPDATE game_session_region_owner_transfer_item"

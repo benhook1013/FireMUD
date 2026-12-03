@@ -351,20 +351,61 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             "instance-prior",
             Instant.parse("2026-10-26T00:00:01Z"));
     long sequenceBefore = fenceSequenceValue();
-    CountDownLatch ready = new CountDownLatch(2);
-    CountDownLatch start = new CountDownLatch(1);
+    var firstLocked = new java.util.concurrent.CompletableFuture<Integer>();
+    var releaseFirst = new CountDownLatch(1);
+    var firstLockObserver =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String sql = context.sql();
+            if (sql == null
+                || !sql.contains("FROM game_session_region_runtime_status")
+                || !sql.endsWith("FOR UPDATE")) return;
+            try {
+              int pid =
+                  context.connection().unwrap(org.postgresql.PGConnection.class).getBackendPID();
+              firstLocked.complete(pid);
+              assertThat(releaseFirst.await(8, TimeUnit.SECONDS)).isTrue();
+            } catch (java.sql.SQLException failed) {
+              throw new AssertionError("Could not identify first replacement backend", failed);
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(
+                  "First replacement interrupted at its SQL lock", interrupted);
+            }
+          }
+        };
+    var firstRepository =
+        new CanonicalGameplayRegionRuntimeStatusRepository(
+            DSL.using(
+                dsl.configuration().derive(new DefaultExecuteListenerProvider(firstLockObserver))));
 
     try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-      Future<net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus> first =
-          executor.submit(
-              () -> installAfterBarrier(prior, "e".repeat(64), "instance-a", ready, start));
-      Future<net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus>
-          second =
-              executor.submit(
-                  () -> installAfterBarrier(prior, "f".repeat(64), "instance-b", ready, start));
-
-      assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
-      start.countDown();
+      var first =
+          executor.submit(() ->
+              installAfterBarrier(
+                  firstRepository,
+                  prior,
+                  "e".repeat(64),
+                  "instance-a",
+                  new CountDownLatch(1),
+                  new CountDownLatch(0)));
+      Future<net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus> second;
+      try {
+        int firstPid = firstLocked.get(5, TimeUnit.SECONDS);
+        second =
+            executor.submit(() ->
+                installAfterBarrier(
+                    prior,
+                    "f".repeat(64),
+                    "instance-b",
+                    new CountDownLatch(1),
+                    new CountDownLatch(0)));
+        assertDatabaseWaitsFor(dsl, firstPid);
+        assertThat(second.isDone()).isFalse();
+      } finally {
+        releaseFirst.countDown();
+      }
       var firstResult = first.get(10, TimeUnit.SECONDS);
       var secondResult = second.get(10, TimeUnit.SECONDS);
       assertThat((firstResult == null) ^ (secondResult == null)).isTrue();

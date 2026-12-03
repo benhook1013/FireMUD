@@ -120,9 +120,18 @@ public final class AccountTenantCapacityClient
       Request request,
       long absoluteDeadlineMillis,
       BiFunction<Long, Deadline, SendClaim> authorize) {
+    return commitWithOwnedSendBoundary(request, absoluteDeadlineMillis, null, authorize);
+  }
+
+  public Result commitWithOwnedSendBoundary(
+      Request request,
+      long absoluteDeadlineMillis,
+      Deadline enclosingDeadline,
+      BiFunction<Long, Deadline, SendClaim> authorize) {
     return invoke(
         request,
         absoluteDeadlineMillis,
+        enclosingDeadline,
         (stub, wire) -> {
           // Never acquire a durable claim when the original RPC budget is already exhausted.
           Deadline rpcDeadline = stub.getCallOptions().getDeadline();
@@ -307,7 +316,12 @@ public final class AccountTenantCapacityClient
     Context recovery = Context.current().fork();
     Context previous = recovery.attach();
     try {
-      return readRetainedAdmissionOutcomeWithinCaller(request, absoluteDeadlineMillis);
+      return readRetainedOutcome(
+          request,
+          invoke(
+              request,
+              absoluteDeadlineMillis,
+              AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome));
     } finally {
       recovery.detach(previous);
     }
@@ -315,12 +329,13 @@ public final class AccountTenantCapacityClient
 
   /** Live admission must respect the incoming cancellation and deadline. */
   public Result readRetainedAdmissionOutcomeWithinCaller(
-      Request request, long absoluteDeadlineMillis) {
+      Request request, long absoluteDeadlineMillis, Deadline admissionDeadline) {
     return readRetainedOutcome(
         request,
         invoke(
             request,
             absoluteDeadlineMillis,
+            Objects.requireNonNull(admissionDeadline),
             AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome));
   }
 
@@ -357,9 +372,18 @@ public final class AccountTenantCapacityClient
       Request request,
       long absoluteDeadlineMillis,
       BiFunction<AccountServiceBlockingStub, CommitTenantCapacityAdmissionRequest, T> call) {
+    return invoke(request, absoluteDeadlineMillis, null, call);
+  }
+
+  private <T> T invoke(
+      Request request,
+      long absoluteDeadlineMillis,
+      Deadline enclosingDeadline,
+      BiFunction<AccountServiceBlockingStub, CommitTenantCapacityAdmissionRequest, T> call) {
     long maximumMillis =
         TimeUnit.SECONDS.toMillis(TenantCapacityAdmissionGrpcCodec.CALL_DEADLINE_SECONDS);
     Deadline maximum = Deadline.after(maximumMillis, TimeUnit.MILLISECONDS);
+    if (enclosingDeadline != null) maximum = maximum.minimum(enclosingDeadline);
     requireNoAmbientSql("Capacity request requires no ambient SQL");
     // Bracket the wall-clock read with monotonic samples and anchor on the earlier edge, so the
     // conversion can only shorten the caller budget. A bracket widened by a pause would waste

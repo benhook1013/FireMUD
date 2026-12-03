@@ -198,7 +198,8 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
         || !currentness.proof().matchesCurrentEntityReference(after)) {
       throw unavailable();
     }
-    regionLeaseOwner.requireLiveFinalTransfer(currentness.transferFreshness());
+    regionLeaseOwner.requireCurrentFinalBindingGrant(
+        installation, currentness.transferFreshness(), deadline, operationDeadline);
     return currentness;
   }
 

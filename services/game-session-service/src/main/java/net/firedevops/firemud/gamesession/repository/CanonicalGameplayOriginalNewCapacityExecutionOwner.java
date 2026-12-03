@@ -363,6 +363,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Deadline rpcDeadline) {
     noSql();
     var finish = new AtomicReference<Consumer<Boolean>>(ignored -> {});
+    var acknowledged = new AtomicReference<SendDisposition>();
     SendDisposition disposition =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithAbandonedSettlement(
             clock,
@@ -370,9 +371,10 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
             scoped ->
                 new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                         dsl, redis, scripts, clock, tags, scoped, null)
-                    .retainAccountSendClaim(source, request, selected),
+                    .retainAccountSendClaim(source, request, selected, acknowledged::set),
             rpcDeadline,
             result -> result == SendDisposition.AUTHORIZE_NEW,
+            acknowledged::get,
             (settlement, abandoned) -> {
               var owner =
                   new CanonicalGameplayOriginalNewCapacityExecutionOwner(
@@ -392,20 +394,26 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
   private SendDisposition retainAccountSendClaim(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
-      CurrentOwner selected) {
+      CurrentOwner selected,
+      Consumer<SendDisposition> acknowledge) {
     budget.check();
     OriginalNewCapacityExecution.requireOriginalNewRequest(request);
     var candidate = source.candidate();
     var assignment = scopedTags().assignmentForTransition(candidate.bindingDecisionId());
-    return sql()
+    var prepared = new AtomicReference<SendDisposition>();
+    return budget
+        .sqlWithCommitAcknowledgement(dsl, () -> acknowledge.accept(prepared.get()))
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
           // The send-state trigger requires READ COMMITTED; never inherit a stricter default.
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
           requireSelectedOwner(tx, candidate, selected);
           requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
-          return CanonicalGameplayCapacityEvidenceBudget.authorizeAccountSend(
-              tx, request, source.candidateDigest(), selected, assignment.tenantGameplayTag());
+          var disposition =
+              CanonicalGameplayCapacityEvidenceBudget.authorizeAccountSend(
+                  tx, request, source.candidateDigest(), selected, assignment.tenantGameplayTag());
+          prepared.set(disposition);
+          return disposition;
         });
   }
 

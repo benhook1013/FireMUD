@@ -1154,9 +1154,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
     String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
     try (var connection =
         java.sql.DriverManager.getConnection(
-            postgresContainer().getJdbcUrl(),
-            postgresContainer().getUsername(),
-            postgresContainer().getPassword())) {
+            rawWorkerUrl(), postgresContainer().getUsername(), postgresContainer().getPassword())) {
       connection.setSchema(schema);
       connection.setAutoCommit(false);
       DSLContext tx = DSL.using(connection, SQLDialect.POSTGRES);
@@ -1309,7 +1307,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
       try (var terminalLock =
           java.sql.DriverManager.getConnection(
-              postgresContainer().getJdbcUrl(),
+              rawWorkerUrl(),
               postgresContainer().getUsername(),
               postgresContainer().getPassword())) {
         terminalLock.setSchema(schema);
@@ -1524,6 +1522,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               transferDeadline(), ignored -> proof.transfers.finishVerification(transfer));
       assertThat(verified).isTrue();
 
+      var killedClients = new java.util.concurrent.atomic.AtomicReference<Long>();
       AtomicBoolean disconnected = new AtomicBoolean();
       var disconnectAfterOwnerWrite =
           ExecuteListener.onExecuteEnd(context -> {
@@ -1531,8 +1530,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
             if (statement != null
                 && statement.startsWith("UPDATE game_session_region_runtime_status")
                 && disconnected.compareAndSet(false, true)) {
-              assertThat(redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")))
-                  .isEqualTo(1L);
+              killedClients.set(
+                  redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")));
             }
           });
       var installationSql =
@@ -1559,7 +1558,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                   transferDeadline()))
           .isInstanceOf(IllegalStateException.class);
 
-      assertThat(disconnected).isTrue();
+      assertThat(killedClients).hasValue(1L);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.transfers.readCurrent(transfer, 0).controlState()).isEqualTo("FROZEN");
       var installed = proof.install(transfer);
@@ -1857,6 +1856,27 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String items = proof.itemImage(transfer);
 
       var secondItem = captured.getLast();
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer_item"
+                      + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
+                      + " WHERE transfer_id=? AND target_ordinal=? AND execution_digest=?",
+                  UUID.randomUUID(),
+                  incarnation,
+                  transfer,
+                  secondItem.ordinal(),
+                  secondItem.execution().digest()))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(failure.getMessage())
+                    .contains("First fence dispatch requires empty preparation custody");
+              });
+      assertThat(proof.transferImage(transfer)).isEqualTo(pinned);
+      assertThat(proof.itemImage(transfer)).isEqualTo(items);
+
       String differentIncarnation = "sha256:" + "0".repeat(64);
       assertThat(differentIncarnation).isNotEqualTo(incarnation);
       assertThatThrownBy(() ->
@@ -1999,6 +2019,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
           digest,
           second);
+      String boundItem = proof.itemImage(second);
+      assertThatThrownBy(() -> proof.sql.execute(receiptSql, other, digest, digest, digest, second))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      assertThat(proof.itemImage(second)).isEqualTo(boundItem);
       assertThat(proof.sql.execute(receiptSql, readback, digest, digest, digest, second))
           .isEqualTo(1);
     }
