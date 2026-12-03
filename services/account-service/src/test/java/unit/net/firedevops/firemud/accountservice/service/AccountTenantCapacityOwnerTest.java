@@ -1643,6 +1643,21 @@ class AccountTenantCapacityOwnerTest {
         .isInstanceOfSatisfying(
             AccountTenantCapacityRepository.CapacityException.class,
             failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
+    verify(f.dsl)
+        .execute(
+            startsWith("INSERT INTO account_capacity_origin_decisions "),
+            eq(f.request.identity().tenantId()),
+            eq(f.request.identity().requestId()),
+            eq(f.request.identity().admissionId()),
+            eq(f.request.capacityRearmFence()),
+            eq(f.request.admissionAttemptId()),
+            eq(f.request.mutationDigest()),
+            any(byte[].class),
+            eq("NO_ACCEPT"),
+            any(UUID.class),
+            eq("CAPACITY_QUOTA_EXCEEDED"),
+            org.mockito.ArgumentMatchers.isNull());
+    assertThat(applicationTime.get()).isEqualTo(expiresAt);
     assertThat(f.originDecision).isNull();
     assertThat(f.pendingOriginDecision).isNull();
   }

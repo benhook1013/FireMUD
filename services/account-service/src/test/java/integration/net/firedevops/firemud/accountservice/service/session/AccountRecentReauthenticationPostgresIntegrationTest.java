@@ -191,6 +191,13 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       assertThat(fenceCallbacks).containsExactly(original.evidenceId(), original.evidenceId());
 
       assertThat(original.billingContext()).isEqualTo(binding);
+      assertThat(row.get("account_uuid", UUID.class)).isEqualTo(binding.accountId());
+      assertThat(row.get("billing_context_subscription_id", UUID.class))
+          .isEqualTo(binding.subscriptionId());
+      assertThat(row.get("billing_context_original_request_id", UUID.class))
+          .isEqualTo(binding.originalRequestId());
+      assertThat(row.get("billing_context_authorization_request_id", UUID.class))
+          .isEqualTo(binding.authorizationRequestId());
       assertThat(
               row.get("billing_context_invoice_expires_at", java.time.OffsetDateTime.class)
                   .toInstant())
@@ -1280,6 +1287,14 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         c.dsl.fetchSingle(credentialRead, evidenceId).get("image", String.class);
     assertThat(replayCredential).isNotNull();
     c.migrateToLatest();
+    assertThat(
+            c.dsl
+                .fetchSingle(
+                    "SELECT convalidated FROM pg_constraint WHERE conrelid = "
+                        + "'account_recent_reauthentication_evidence'::regclass AND conname = ?",
+                    "account_recent_reauthentication_billing_context_non_nil_ids")
+                .get("convalidated", Boolean.class))
+        .isFalse();
     assertThat(c.dsl.fetchSingle(credentialRead, evidenceId).get("image", String.class))
         .isEqualTo(replayCredential);
     assertHistoricalEvidence(c, evidenceId, original);
