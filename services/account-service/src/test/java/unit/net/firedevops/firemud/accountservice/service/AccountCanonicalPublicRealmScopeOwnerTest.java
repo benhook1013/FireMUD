@@ -334,6 +334,30 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     assertThat(f.retained.get()).isEqualTo(result.scope());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void scopePublicationResamplesDatabaseTimeBeforeItsRetainedEvaluation(boolean clockRecovers) {
+    Fixture f = new Fixture(300000L);
+    Instant evaluatedAt =
+        Instant.now().minusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    Instant regressed = evaluatedAt.minusSeconds(1);
+    doReturn(evaluatedAt, regressed, clockRecovers ? evaluatedAt : regressed)
+        .when(f.scopes)
+        .canonicalIssuanceTime();
+
+    if (clockRecovers) {
+      var scope = f.owner.listRealmScopes(f.token, "tenant", "world").getFirst().scope();
+      assertThat(scope).isEqualTo(f.retained.get());
+      assertThat(scope.evaluatedAt()).isEqualTo(evaluatedAt.toString());
+    } else {
+      assertCode("AUTH_UNAVAILABLE", () -> f.owner.listRealmScopes(f.token, "tenant", "world"));
+    }
+
+    assertThat(f.retained.get()).isNotNull();
+    verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, f.retained.get(), f.provenance());
+    verify(f.scopes, org.mockito.Mockito.times(3)).canonicalIssuanceTime();
+  }
+
   @Test
   void scopeExpiresAtDatabasePublicationSampleEvenWhenApplicationClockIsEarlier() {
     Fixture f = new Fixture(300000L);

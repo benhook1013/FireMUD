@@ -699,11 +699,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       if (!(clock instanceof MutableClock mutableClock))
         throw new IllegalStateException("Mutable test clock required");
       Instant originalClock = clock.instant();
-      // Keep 30 seconds after the age and skew margins for ordinary fixture setup and commit.
-      Instant databaseNow =
-          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-      mutableClock.advance(Duration.between(originalClock, databaseNow.minusSeconds(240)));
-      var dispatch = prepareConfirmationDispatch(password);
+      var dispatch = prepareConfirmationNearDatabaseExpiry(password);
       StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost observation;
       try {
         provider.confirm(
@@ -752,11 +748,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     public LegacyNoSendMarker registerLegacyNoSendMarker(String password) {
       if (!(clock instanceof MutableClock mutableClock))
         throw new IllegalStateException("Mutable test clock required");
-      Instant originalClock = clock.instant();
-      Instant databaseNow =
-          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-      mutableClock.advance(Duration.between(originalClock, databaseNow.minusSeconds(240)));
-      var dispatch = prepareConfirmationDispatch(password);
+      var dispatch = prepareConfirmationNearDatabaseExpiry(password);
       long claimTransactionId =
           in(
               transaction,
@@ -797,6 +789,19 @@ public final class CanonicalHostingSubscriptionTestFixture {
         throw new IllegalStateException("Legacy no-send marker must follow its committed claim");
       return new LegacyNoSendMarker(
           dispatch.requestId(), observedAt, claimTransactionId, markerTransactionId);
+    }
+
+    public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch
+        prepareConfirmationNearDatabaseExpiry(String password) {
+      if (!(clock instanceof MutableClock mutableClock)) {
+        throw new IllegalStateException("Mutable test clock required");
+      }
+      Instant databaseNow =
+          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+      // The fixture's 300-second billing age less 30 seconds of skew leaves 18 seconds
+      // for real consent, transport-budget validation and command-claim commit.
+      mutableClock.advance(Duration.between(mutableClock.instant(), databaseNow.minusSeconds(252)));
+      return prepareConfirmationDispatch(password);
     }
 
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch

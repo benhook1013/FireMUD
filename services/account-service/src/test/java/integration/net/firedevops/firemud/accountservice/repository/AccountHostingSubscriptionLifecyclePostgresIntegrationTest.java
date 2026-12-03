@@ -2619,7 +2619,16 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
               f.owner());
       var witness =
           checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-      assertThat(witness.requestId()).isNotNull();
+      assertThat(
+              one(
+                      c,
+                      "SELECT claim.created_transaction_id <> marker.created_transaction_id "
+                          + "FROM subscription_first_invoice_command_claims claim "
+                          + "JOIN subscription_first_invoice_expired_before_post marker USING (request_id) "
+                          + "WHERE request_id = ?",
+                      witness.requestId())
+                  .get(0, Boolean.class))
+          .isTrue();
       long version =
           in(
               c,
@@ -3205,6 +3214,22 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(conflict.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(conflict.requestId()).isEqualTo(confirmationRequestId);
     assertThat(count(c, "subscription_first_invoice_late_paid_conflicts")).isOne();
+    assertThat(
+            in(
+                c,
+                () ->
+                    checkout
+                        .payments()
+                        .hasRetainedLatePaidConflict(checkout.invoice(), confirmationRequestId)))
+        .isTrue();
+    assertThat(
+            in(
+                c,
+                () ->
+                    checkout
+                        .payments()
+                        .hasRetainedLatePaidConflict(checkout.invoice(), UUID.randomUUID())))
+        .isFalse();
     var paidObservation = checkout.provider().observe(checkout.invoice());
     assertThatThrownBy(
             () -> in(c, () -> checkout.payments().retainSignedSuccess(verified, paidObservation)))

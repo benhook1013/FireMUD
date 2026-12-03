@@ -277,26 +277,19 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     var another = CanonicalHostingSubscriptionTestFixture.create(source);
     var open = another.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
-    Instant databaseNow =
-        another
-            .dsl()
-            .fetchSingle("SELECT clock_timestamp()")
-            .get(0, OffsetDateTime.class)
-            .toInstant();
-    // Keep the grace period short while letting the database itself witness expiry.
-    another
-        .clock()
-        .advance(Duration.between(another.clock().instant(), databaseNow.minusSeconds(265)));
     var dispatch =
-        open.prepareConfirmationDispatch(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    in(
-        another.transaction(),
-        () ->
-            open.payments()
-                .claimCommand(
-                    dispatch,
-                    open.invoice().ownerAccountId(),
-                    open.provider().confirmationTransportBudget()));
+        open.prepareConfirmationNearDatabaseExpiry(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    var claim =
+        in(
+            another.transaction(),
+            () ->
+                open.payments()
+                    .claimCommand(
+                        dispatch,
+                        open.invoice().ownerAccountId(),
+                        open.provider().confirmationTransportBudget()));
+    assertThat(claim).as("committed command claim before PostgreSQL expiry").isNotNull();
     Long claimTransaction =
         another
             .dsl()

@@ -1261,6 +1261,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
               return owner;
             }
             if (sql.startsWith("SELECT account_uuid FROM accounts WHERE account_uuid = ?")) {
+              assertThat(sql).endsWith("FOR UPDATE");
               Object[] values = (Object[]) invocation.getRawArguments()[1];
               UUID accountId = (UUID) values[0];
               accountLocks.add(accountId);

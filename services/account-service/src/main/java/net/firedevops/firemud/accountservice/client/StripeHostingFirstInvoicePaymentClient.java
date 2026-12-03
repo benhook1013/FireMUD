@@ -55,16 +55,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (!dispatch.readyForProviderIo())
       throw new IllegalStateException("Independent provider-dispatch receipt required");
     Instant started = clock.instant();
-    Subscription subscription = stripe.subscriptions().retrieve(providerId, options);
-    if (subscription == null) throw refused();
     var binding = dispatch.expectedBinding(providerId);
-    require(
-        "subscription".equals(subscription.getObject())
-            && providerId.equals(subscription.getId())
-            && binding.providerCustomerId().equals(subscription.getCustomer())
-            && binding.providerPaymentMethodId().equals(subscription.getDefaultPaymentMethod())
-            && Boolean.valueOf(binding.livemode()).equals(subscription.getLivemode())
-            && StripeHostingSubscriptionObserver.hasExactCorrelation(subscription, binding));
+    var subscription = retrieveBoundSubscription(binding);
     if ("canceled".equals(subscription.getStatus())) throw new ProviderSubscriptionCanceled();
     require("incomplete".equals(subscription.getStatus()) && subscription.getCreated() != null);
     String invoiceId = subscription.getLatestInvoice();
@@ -92,6 +84,20 @@ public final class StripeHostingFirstInvoicePaymentClient {
             .observation();
     require(!"succeeded".equals(result.status()));
     return result;
+  }
+
+  private Subscription retrieveBoundSubscription(
+      StripeHostingSubscriptionObserver.ExpectedBinding binding) throws StripeException {
+    var subscription = stripe.subscriptions().retrieve(binding.providerSubscriptionId(), options);
+    require(
+        subscription != null
+            && "subscription".equals(subscription.getObject())
+            && binding.providerSubscriptionId().equals(subscription.getId())
+            && binding.providerCustomerId().equals(subscription.getCustomer())
+            && binding.providerPaymentMethodId().equals(subscription.getDefaultPaymentMethod())
+            && Boolean.valueOf(binding.livemode()).equals(subscription.getLivemode())
+            && StripeHostingSubscriptionObserver.hasExactCorrelation(subscription, binding));
+    return subscription;
   }
 
   /** Re-reads the exact original subscription for cancellation reconciliation. */
@@ -249,8 +255,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (!dispatch.independentlyRead() || !clock.instant().isBefore(dispatch.validUntil())) {
       throw new IllegalStateException("Committed current billing-owner consent required");
     }
-    boolean allowUnassigned = dispatch.initialCommandAvailable();
-    var read = observeOriginal(dispatch.invoice(), allowUnassigned);
+    var read = observeOriginal(dispatch.invoice(), true);
     PaymentIntent intent =
         stripe.paymentIntents().retrieve(read.observation().paymentIntentId(), options);
     validateIntent(
@@ -258,7 +263,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
         dispatch.invoice().providerCustomerId(),
         dispatch.invoice().providerPaymentMethodId(),
         dispatch.invoice().livemode(),
-        allowUnassigned);
+        true);
     require(read.unassigned() == (intent.getPaymentMethod() == null));
     require(
         dispatch.invoice().paymentIntentId().equals(intent.getId())
@@ -267,7 +272,11 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (preConfirmation(intent.getStatus())) {
       require(preConfirmation(read.observation().status()));
       if (!claimWindowAvailable(clock.instant(), dispatch.validUntil())
-          || !dispatch.takeInitialCommandPermission()) return Handoff.authorizedNotConfirmed();
+          || !dispatch.initialCommandAvailable()
+          || !dispatch.takeInitialCommandPermission()) {
+        if (read.unassigned()) requireUnassignedReplaySubscription(dispatch.invoice());
+        return Handoff.authorizedNotConfirmed();
+      }
       CommandClaim claim = claimCommand.get();
       outsideSql();
       if (claim == null || !claim.takePermission(dispatch)) return Handoff.authorizedNotConfirmed();
@@ -425,6 +434,25 @@ public final class StripeHostingFirstInvoicePaymentClient {
             observed,
             expiry),
         intent.getPaymentMethod() == null);
+  }
+
+  private void requireUnassignedReplaySubscription(AccountHostingFirstInvoicePayment expected)
+      throws StripeException {
+    var subscription =
+        retrieveBoundSubscription(
+            new StripeHostingSubscriptionObserver.ExpectedBinding(
+                expected.providerSubscriptionId(),
+                expected.subscriptionId(),
+                expected.providerCustomerId(),
+                expected.providerPaymentMethodId(),
+                expected.providerPriceId(),
+                expected.providerQuantity(),
+                StripeHostingSubscriptionObserver.OperationType.SUBSCRIPTION_PROVISIONING,
+                expected.creationRequestId(),
+                expected.livemode()));
+    require(
+        "incomplete".equals(subscription.getStatus())
+            && expected.invoiceId().equals(subscription.getLatestInvoice()));
   }
 
   private static boolean preConfirmation(String status) {

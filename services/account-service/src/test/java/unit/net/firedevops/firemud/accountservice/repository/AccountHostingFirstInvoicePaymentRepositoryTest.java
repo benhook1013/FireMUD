@@ -165,66 +165,82 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
   }
 
-  @ParameterizedTest
-  @CsvSource({"200, false", "700, true"})
-  void signedSuccessLookupSelectsOnlyTheExactRetainedFirstInvoiceIntent(
-      long firstReceiptMillis, boolean consentPrecedesIntake) {
+  @Test
+  void signedSuccessLookupSelectsTheExactRetainedEventAndFirstInvoiceIntent() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
     var repository = spy(payments);
     doReturn(invoice).when(repository).find(invoice.subscriptionId());
     UUID requestId = UUID.randomUUID();
+    UUID providerId = UUID.randomUUID();
+    UUID lifecycleId = UUID.randomUUID();
+    UUID reauthenticationId = UUID.randomUUID();
     var providerSecond = OffsetDateTime.parse("2026-11-07T00:01:00Z");
-    var confirmation =
-        row(
-            Map.of(
-                "request_id", requestId,
-                "original_subscription_id", invoice.subscriptionId(),
-                "expected_row_version", 3L,
-                "provider_idempotency_id", UUID.randomUUID(),
-                "lifecycle_request_id", UUID.randomUUID(),
-                "reauthentication_evidence_id", UUID.randomUUID(),
-                "consented_at", providerSecond.plusNanos(500_000_000),
-                "first_received_at", providerSecond.plusNanos(firstReceiptMillis * 1_000_000),
-                "original_checkout_held", true,
-                "valid_until", OffsetDateTime.parse("2026-11-07T00:02:00Z")));
-    List<String> boundIntentIds = new ArrayList<>();
+    var receiptTimes =
+        Map.of(
+            "evt_019", providerSecond.plusNanos(200_000_000),
+            "evt_027", providerSecond.plusNanos(700_000_000));
+    List<List<Object>> boundLookups = new ArrayList<>();
     when(dsl.fetchOne(anyString(), any(Object[].class)))
         .thenAnswer(call -> {
           String sql = call.getArgument(0);
           Object[] values = (Object[]) call.getRawArguments()[1];
           assertThat(sql).contains("intake.provider_event_id = ?", "i.payment_intent_id = ?");
           assertThat(values).hasSize(2);
-          String boundIntentId = (String) values[1];
-          assertThat(values[0]).isEqualTo("evt_" + boundIntentId);
-          boundIntentIds.add(boundIntentId);
-          return invoice.paymentIntentId().equals(boundIntentId) ? confirmation : null;
+          boundLookups.add(List.of(values[0], values[1]));
+          var firstReceivedAt = receiptTimes.get(values[0]);
+          if (!invoice.paymentIntentId().equals(values[1]) || firstReceivedAt == null) return null;
+          return row(
+              Map.of(
+                  "request_id",
+                  requestId,
+                  "original_subscription_id",
+                  invoice.subscriptionId(),
+                  "expected_row_version",
+                  3L,
+                  "provider_idempotency_id",
+                  providerId,
+                  "lifecycle_request_id",
+                  lifecycleId,
+                  "reauthentication_evidence_id",
+                  reauthenticationId,
+                  "consented_at",
+                  providerSecond.plusNanos(500_000_000),
+                  "first_received_at",
+                  firstReceivedAt,
+                  "original_checkout_held",
+                  true,
+                  "valid_until",
+                  OffsetDateTime.parse("2026-11-07T00:02:00Z")));
         });
 
-    var exact = repository.classifySignedEvent(signedPaymentIntentEvent("pi_exact"));
-    if (consentPrecedesIntake) {
-      assertThat(exact.reconciliationOnly()).isFalse();
-      assertThat(exact.candidate()).isNotNull();
-      assertThat(exact.candidate().requestId()).isEqualTo(requestId);
-      assertThat(exact.candidate().invoice()).isEqualTo(invoice);
-      assertThat(exact.candidate().initialCommandAvailable()).isFalse();
-    } else {
-      assertThat(exact)
-          .isEqualTo(
-              new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
-    }
+    assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("evt_019", "pi_exact")))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
+
+    var exact = repository.classifySignedEvent(signedPaymentIntentEvent("evt_027", "pi_exact"));
+    assertThat(exact.reconciliationOnly()).isFalse();
+    assertThat(exact.candidate()).isNotNull();
+    assertThat(exact.candidate().requestId()).isEqualTo(requestId);
+    assertThat(exact.candidate().invoice()).isEqualTo(invoice);
+    assertThat(exact.candidate().initialCommandAvailable()).isFalse();
 
     var absent = new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, false);
-    assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("pi_renewal")))
+    assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("evt_041", "pi_renewal")))
         .isEqualTo(absent);
-    assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("pi_unrelated")))
+    assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("evt_052", "pi_unrelated")))
         .isEqualTo(absent);
-    assertThat(boundIntentIds).containsExactly("pi_exact", "pi_renewal", "pi_unrelated");
+    assertThat(boundLookups)
+        .containsExactly(
+            List.of("evt_019", "pi_exact"),
+            List.of("evt_027", "pi_exact"),
+            List.of("evt_041", "pi_renewal"),
+            List.of("evt_052", "pi_unrelated"));
   }
 
-  private static VerifiedEvent signedPaymentIntentEvent(String intentId) {
+  private static VerifiedEvent signedPaymentIntentEvent(String eventId, String intentId) {
     var event = mock(VerifiedEvent.class);
-    when(event.providerEventId()).thenReturn("evt_" + intentId);
+    when(event.providerEventId()).thenReturn(eventId);
     when(event.eventType()).thenReturn("payment_intent.succeeded");
     when(event.rawPayload())
         .thenReturn(

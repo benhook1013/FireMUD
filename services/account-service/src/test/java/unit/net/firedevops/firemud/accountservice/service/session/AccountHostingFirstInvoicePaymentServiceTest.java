@@ -24,6 +24,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePay
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.RetainedSuccess;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
@@ -315,6 +316,15 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThat(held.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(held.confirmationRequestId()).isEqualTo(confirmationId);
     verifyNoInteractions(reauthentication, provider, lifecycle);
+
+    when(payments.hasCanceledCheckout(invoice)).thenReturn(true);
+    when(payments.hasRetainedLatePaidConflict(invoice, confirmationId)).thenReturn(false, true);
+    assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("CANCELED");
+    var latePaidConflict = service.describeOwner("bearer", subscriptionId);
+    assertThat(latePaidConflict.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
+    assertThat(latePaidConflict.confirmationRequestId()).isEqualTo(confirmationId);
+    assertThat(latePaidConflict.openingRequestId()).isNull();
+    verifyNoInteractions(reauthentication, provider, lifecycle);
   }
 
   @ParameterizedTest
@@ -575,9 +585,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @CsvSource({"true, false", "false, false", "false, true"})
   void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff(
-      boolean bearerExpiresAfterAuthorization) throws Exception {
+      boolean bearerExpiresAfterAuthorization, boolean provedClaimExpiry) throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -617,12 +627,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.claimCommand(dispatch, account, transportBudget)).thenReturn(claim);
     String refusal =
         bearerExpiresAfterAuthorization ? "original bearer expired" : "final authorization refused";
+    var originalRefusal = new IllegalStateException(refusal);
+    var exactRefusal = mock(ClaimTransportBudgetRefused.class);
+    if (provedClaimExpiry) {
+      org.mockito.Mockito.doThrow(exactRefusal)
+          .when(payments)
+          .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
+    }
     if (bearerExpiresAfterAuthorization) {
-      org.mockito.Mockito.doThrow(new IllegalStateException(refusal))
-          .when(actors)
-          .requireCurrentOriginalToken(actor);
+      org.mockito.Mockito.doThrow(originalRefusal).when(actors).requireCurrentOriginalToken(actor);
     } else {
-      org.mockito.Mockito.doThrow(new IllegalStateException(refusal))
+      org.mockito.Mockito.doThrow(originalRefusal)
           .when(payments)
           .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
     }
@@ -650,8 +665,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 expectedRowVersion,
                 evidenceId,
                 acceptedTupleDigest))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage(refusal);
+        .isSameAs(provedClaimExpiry ? exactRefusal : originalRefusal);
 
     verify(payments)
         .prepareConfirmation(
@@ -661,6 +675,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     finalAuthorization
         .verify(payments)
         .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    finalAuthorization
+        .verify(payments, times(bearerExpiresAfterAuthorization ? 0 : 1))
+        .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
     finalAuthorization
         .verify(actors, times(bearerExpiresAfterAuthorization ? 1 : 0))
         .requireCurrentOriginalToken(actor);

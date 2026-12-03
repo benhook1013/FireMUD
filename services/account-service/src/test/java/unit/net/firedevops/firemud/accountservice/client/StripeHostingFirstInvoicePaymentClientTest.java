@@ -309,25 +309,64 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
-  void missingMethodNeverQualifiesOrdinaryReadOrAlreadyClaimedConfirmation() {
+  void missingMethodAllowsOnlyReadOnlyReplayWithExactSubscriptionBinding() throws Exception {
     String unpaidInvoice = unassigned(invoice("requires_payment_method"));
+    String unpaidIntent = unassigned(intent("requires_payment_method"));
     var readTransport = new Transport(unpaidInvoice);
     assertThatThrownBy(() -> client(readTransport).observe(INVOICE))
         .isInstanceOf(IllegalStateException.class);
-    var recoveryTransport = new Transport(unpaidInvoice);
+    assertThat(readTransport.methods).containsExactly(RequestMethod.GET);
+
+    String exactSubscription =
+        subscription(
+            new ExpectedBinding(
+                "sub_exact",
+                INVOICE.subscriptionId(),
+                "cus_exact",
+                "pm_exact",
+                "price_exact",
+                1,
+                OperationType.SUBSCRIPTION_PROVISIONING,
+                INVOICE.creationRequestId(),
+                false),
+            NOW.minusSeconds(60).getEpochSecond());
     var recovery = dispatch();
     when(recovery.initialCommandAvailable()).thenReturn(false);
+    var recoveryTransport = new Transport(unpaidInvoice, unpaidIntent, exactSubscription);
+    var handoff =
+        client(recoveryTransport)
+            .confirm(
+                recovery,
+                () -> {
+                  throw new AssertionError("Recovery cannot claim");
+                },
+                ignored -> {
+                  throw new AssertionError("Recovery cannot authorize a dispatch");
+                });
+    assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(handoff.clientSecret()).isNull();
+    assertThat(recoveryTransport.paths)
+        .containsExactly(
+            "/v1/invoices/in_exact", "/v1/payment_intents/pi_exact", "/v1/subscriptions/sub_exact");
+    assertThat(recoveryTransport.methods)
+        .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
+
+    var changedDefault =
+        new Transport(
+            unpaidInvoice, unpaidIntent, exactSubscription.replace("pm_exact", "pm_other"));
     assertThatThrownBy(() ->
-            client(recoveryTransport)
+            client(changedDefault)
                 .confirm(
                     recovery,
                     () -> {
                       throw new AssertionError("Recovery cannot claim");
                     },
-                    ignored -> {}))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(readTransport.methods).containsExactly(RequestMethod.GET);
-    assertThat(recoveryTransport.methods).containsExactly(RequestMethod.GET);
+                    ignored -> {
+                      throw new AssertionError("Recovery cannot authorize a dispatch");
+                    }))
+        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(changedDefault.methods)
+        .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
   }
 
   @Test

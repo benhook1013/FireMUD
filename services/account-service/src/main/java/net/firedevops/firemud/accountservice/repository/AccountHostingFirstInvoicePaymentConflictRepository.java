@@ -34,6 +34,27 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     this.dsl = Objects.requireNonNull(dsl, "DSLContext is required");
   }
 
+  boolean hasOwnerConflict(AccountHostingFirstInvoicePayment invoice, UUID confirmationRequestId) {
+    requireTransaction();
+    return dsl.fetchExists(
+        dsl.selectOne()
+            .from(TABLE + " conflict")
+            .join("subscription s")
+            .on(
+                "s.subscription_id = conflict.subscription_id "
+                    + "AND s.current_receipt_request_id = conflict.cancellation_request_id")
+            .where(
+                """
+                s.subscription_id = ? AND s.account_uuid = ? AND s.status = 'canceled'
+                  AND s.superseded_at IS NULL AND conflict.request_id = ?
+                  AND conflict.tuple_digest = ?
+                """,
+                invoice.subscriptionId(),
+                invoice.ownerAccountId(),
+                confirmationRequestId,
+                invoice.digest()));
+  }
+
   /**
    * Returns the original first-invoice confirmation request for an exact verified-event replay. The
    * cancellation record remains addressable after its subscription row is superseded.

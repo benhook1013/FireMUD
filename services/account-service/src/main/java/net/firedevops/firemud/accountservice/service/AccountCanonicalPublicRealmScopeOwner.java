@@ -308,6 +308,7 @@ public final class AccountCanonicalPublicRealmScopeOwner {
           return new RealmScope(target, scope, current.membership(), entitlement);
         });
     // No value escapes a failed commit or a caller/source observation that expired during commit.
+    Instant evaluatedAt = Instant.parse(retained.scope().evaluatedAt());
     Instant expiresAt = Instant.parse(retained.scope().connectScopeExpiresAt());
     record DatabaseTimeSample(Instant observedAt, long queryStartedAt) {}
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -321,6 +322,7 @@ public final class AccountCanonicalPublicRealmScopeOwner {
       requireFresh(entitlement);
       Duration remaining = Duration.between(databaseTime.observedAt(), expiresAt);
       if (!now().isBefore(expiresAt) || !databaseTime.observedAt().isBefore(expiresAt)) break;
+      if (databaseTime.observedAt().isBefore(evaluatedAt)) continue;
       // Charge the whole query and transaction return. If that bound is inconclusive, a
       // single fresh sample can prove the same retained scope is still current.
       if (Duration.ofNanos(System.nanoTime() - databaseTime.queryStartedAt()).compareTo(remaining)

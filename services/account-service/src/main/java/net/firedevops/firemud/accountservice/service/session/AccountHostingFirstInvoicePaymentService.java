@@ -16,6 +16,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePay
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
@@ -91,6 +92,17 @@ public final class AccountHostingFirstInvoicePaymentService {
           UUID confirmationRequestId = payments.confirmationRequestId(subscriptionId);
           boolean completed = payments.hasCompleted(subscriptionId);
           boolean canceled = !completed && payments.hasCanceledCheckout(invoice);
+          String state;
+          if (completed) {
+            state = "COMMITTED";
+          } else if (canceled) {
+            state =
+                payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)
+                    ? "OPERATOR_RECONCILIATION_REQUIRED"
+                    : "CANCELED";
+          } else {
+            state = uncompletedOwnerState(subscriptionId);
+          }
           return new OwnerView(
               invoice.subscriptionId(),
               invoice.invoiceId(),
@@ -100,9 +112,7 @@ public final class AccountHostingFirstInvoicePaymentService {
               invoice.currency(),
               invoice.digest(),
               rowVersion,
-              completed
-                  ? "COMMITTED"
-                  : canceled ? "CANCELED" : uncompletedOwnerState(subscriptionId),
+              state,
               invoice.expiresAt(),
               confirmationRequestId,
               confirmationRequestId == null && !canceled
@@ -290,17 +300,31 @@ public final class AccountHostingFirstInvoicePaymentService {
                   actors.withCurrentAccount(
                       bearer,
                       actor -> {
-                        var evidence =
-                            reauthentication.requireCurrentBillingEvidenceLocked(
-                                dispatch.reauthenticationEvidenceId(),
-                                actor.accountId(),
-                                dispatch.authorizationRequestId());
-                        payments.authorizeClaimedDispatch(
-                            dispatch,
-                            claim,
-                            actor.accountId(),
-                            evidence,
-                            provider.confirmationTransportBudget());
+                        var transportBudget = provider.confirmationTransportBudget();
+                        try {
+                          var evidence =
+                              reauthentication.requireCurrentBillingEvidenceLocked(
+                                  dispatch.reauthenticationEvidenceId(),
+                                  actor.accountId(),
+                                  dispatch.authorizationRequestId());
+                          payments.authorizeClaimedDispatch(
+                              dispatch, claim, actor.accountId(), evidence, transportBudget);
+                        } catch (ClaimTransportBudgetRefused exactRefusal) {
+                          throw exactRefusal;
+                        } catch (IllegalStateException authorizationRefusal) {
+                          // A generic refusal is never a no-send receipt. Only the same
+                          // invocation's
+                          // consumed claim and a fresh matching database cutoff can supply one.
+                          try {
+                            payments.requireClaimTransportAvailable(
+                                dispatch, claim, actor.accountId(), transportBudget);
+                          } catch (ClaimTransportBudgetRefused exactRefusal) {
+                            throw exactRefusal;
+                          } catch (RuntimeException unprovenExpiry) {
+                            authorizationRefusal.addSuppressed(unprovenExpiry);
+                          }
+                          throw authorizationRefusal;
+                        }
                         actors.requireCurrentOriginalToken(actor);
                         return null;
                       }));

@@ -298,6 +298,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         != null;
   }
 
+  public boolean hasRetainedLatePaidConflict(
+      AccountHostingFirstInvoicePayment invoice, UUID confirmationRequestId) {
+    transaction();
+    return confirmationRequestId != null
+        && new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
+            .hasOwnerConflict(invoice, confirmationRequestId);
+  }
+
   public UUID confirmationRequestId(UUID subscriptionId) {
     transaction();
     Record row =
@@ -927,11 +935,26 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       AccountRecentReauthenticationEvidence evidence,
       Duration transportBudget) {
     transaction();
-    long budgetMillis = requireTransportBudgetMillis(transportBudget);
-    if (claim.dispatch != dispatch || claim.available.get()) throw refused();
+    requireExactCommandInvocation(dispatch, claim, actor);
     validateHandoffAuthorization(dispatch, actor, evidence);
     intents.lockForFirstInvoiceCommand(
         dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
+    requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
+  }
+
+  private static void requireExactCommandInvocation(
+      ConfirmationDispatch dispatch, CommandClaim claim, UUID actor) {
+    if (claim.dispatch != dispatch
+        || claim.available.get()
+        || !dispatch.invoice().ownerAccountId().equals(actor)) throw refused();
+  }
+
+  /** Reads only the exact irrevocable command authorization for this still-local invocation. */
+  public void requireClaimTransportAvailable(
+      ConfirmationDispatch dispatch, CommandClaim claim, UUID actor, Duration transportBudget) {
+    transaction();
+    requireExactCommandInvocation(dispatch, claim, actor);
+    long budgetMillis = requireTransportBudgetMillis(transportBudget);
     Record currentClaim =
         dsl.fetchOne(
             """
