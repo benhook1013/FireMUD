@@ -235,35 +235,41 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
     var fixture = fixture();
     var creation = fixture.creation();
     var attemptId = UUID.randomUUID();
-    var claim = fixture
-        .transaction()
-        .execute(status -> fixture.lifecycleRepository().claim(creation.requestId(), 1, attemptId));
+    var claim =
+        fixture
+            .transaction()
+            .execute(
+                status -> fixture.lifecycleRepository().claim(creation.requestId(), 1, attemptId));
     assertThat(claim).isNotNull();
     fixture
         .transaction()
-        .execute(status -> fixture.lifecycleRepository().prepareProviderDispatch(
-            claim.claim(), UUID.randomUUID()));
+        .execute(status ->
+            fixture
+                .lifecycleRepository()
+                .prepareProviderDispatch(claim.claim(), UUID.randomUUID()));
 
     assertThatThrownBy(() ->
             fixture
                 .transaction()
                 .executeWithoutResult(status -> {
-                    fixture.jdbc().execute("SET CONSTRAINTS first_invoice_provider_history_custody IMMEDIATE");
-                    fixture
-                        .jdbc()
-                        .update(
-                            """
-                            INSERT INTO subscription_provider_history
-                                (provider_subscription_id, subscription_id, operation_kind,
-                                 request_id, provider_operation_id, role, effective_at, evidence_digest)
-                            VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical',
-                                    clock_timestamp(), ?)
-                            """,
-                            "sub_" + UUID.randomUUID().toString().replace("-", ""),
-                            creation.subscriptionId(),
-                            creation.requestId(),
-                            creation.subscriptionProvisioningRequestId(),
-                            "sha256:" + "a".repeat(64));
+                  fixture
+                      .jdbc()
+                      .execute("SET CONSTRAINTS first_invoice_provider_history_custody IMMEDIATE");
+                  fixture
+                      .jdbc()
+                      .update(
+                          """
+                          INSERT INTO subscription_provider_history
+                              (provider_subscription_id, subscription_id, operation_kind,
+                               request_id, provider_operation_id, role, effective_at, evidence_digest)
+                          VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical',
+                                  clock_timestamp(), ?)
+                          """,
+                          "sub_" + UUID.randomUUID().toString().replace("-", ""),
+                          creation.subscriptionId(),
+                          creation.requestId(),
+                          creation.subscriptionProvisioningRequestId(),
+                          "sha256:" + "a".repeat(64));
                 }))
         .rootCause()
         .isInstanceOfSatisfying(
@@ -303,13 +309,15 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             fixture
                 .transaction()
                 .executeWithoutResult(status -> {
-                    fixture.jdbc().execute("SET CONSTRAINTS first_invoice_subscription_link_custody IMMEDIATE");
-                    fixture
-                        .jdbc()
-                        .update(
-                            "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ? AND provider_subscription_id IS NULL",
-                            providerId,
-                            creation.subscriptionId());
+                  fixture
+                      .jdbc()
+                      .execute("SET CONSTRAINTS first_invoice_subscription_link_custody IMMEDIATE");
+                  fixture
+                      .jdbc()
+                      .update(
+                          "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ? AND provider_subscription_id IS NULL",
+                          providerId,
+                          creation.subscriptionId());
                 }))
         .rootCause()
         .isInstanceOfSatisfying(
