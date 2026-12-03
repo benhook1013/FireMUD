@@ -2036,6 +2036,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String installedAbortDefinition = installedGuards.get(abortTrigger);
       assertThat(installedAbortDefinition)
           .contains(
+              " AFTER UPDATE ON ",
               "WHEN (old.status::text = 'PROVISIONAL'::text"
                   + " AND new.status::text = 'ABORTED'::text"
                   + " AND old.original_new_candidate_digest IS NOT NULL)"

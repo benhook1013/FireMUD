@@ -586,8 +586,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       requirePrincipal(awaitCommand(commands::aclWhoami));
       String sha = awaitCommand(() -> commands.scriptLoad(script));
       if (!digest("SHA-1", script).equals(sha)) throw unavailable();
-      String suffix =
-          "{" + assignment.tenantGameplayTag() + "}:" + execution.request().admissionAttemptId();
+      String tenantGameplayTag = assignment.tenantGameplayTag();
+      UUID admissionAttemptId = execution.request().admissionAttemptId();
       if (connection.getOptions() == null || connection.getOptions().isAutoReconnect())
         throw unavailable();
       // Translate the local mutation budget to this Redis connection's clock before SQL claims.
@@ -643,8 +643,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                   sha,
                   ScriptOutputType.MULTI,
                   new byte[][] {
-                    ascii("session:game:capacity-execution:" + suffix),
-                    ascii("session:game:capacity-transfer-receipt:" + suffix)
+                    ascii(
+                        CanonicalGameplaySessionRedisKeys.capacityExecution(
+                            tenantGameplayTag, admissionAttemptId)),
+                    ascii(
+                        CanonicalGameplaySessionRedisKeys.capacityTransferReceipt(
+                            tenantGameplayTag, admissionAttemptId))
                   },
                   ascii(submittedAction),
                   execution.canonicalBytes(),

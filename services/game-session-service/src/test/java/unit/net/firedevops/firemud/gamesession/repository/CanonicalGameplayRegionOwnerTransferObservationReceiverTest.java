@@ -592,6 +592,11 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
             }
           });
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(fixture.admittedCutoffMillis).hasValue(deadline);
+      assertThat(fixture.admittedRemainingNanos.get())
+          .as("the admitted worker cannot renew the requested monotonic budget")
+          .isPositive()
+          .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(requestedMillis));
       assertThat(TimeUnit.NANOSECONDS.toMillis(stopped.get(2, TimeUnit.SECONDS)))
           .as("caller returns at the explicit deadline, before the operation cap")
           .isBetween(requestedMillis - 50L, requestedMillis + 200L);
@@ -858,6 +863,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private final AtomicLong now = new AtomicLong(NOW);
     private final Clock clock = mock(Clock.class);
     private final AtomicInteger sourceReads = new AtomicInteger();
+    private final AtomicLong admittedCutoffMillis = new AtomicLong();
+    private final AtomicLong admittedRemainingNanos = new AtomicLong();
     private final AtomicInteger channelCalls = new AtomicInteger();
     private final AtomicInteger signedBytes = new AtomicInteger();
     private final CanonicalGameplayRegionOwnerTransferObservationSource.Context original;
@@ -929,17 +936,31 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
 
     private CanonicalGameplayProtectedIncarnationReceiver receiver() {
       return CanonicalGameplayProtectedIncarnationReceiver.forRegionOwnerTransfer(
-          (transferId, ordinal) -> {
-            assertThat(transferId).isEqualTo(original.transferId());
-            assertThat(ordinal).isEqualTo(original.targetOrdinal());
-            sourceReads.incrementAndGet();
-            onSourceRead.run();
-            if (sourceUnavailable) {
-              throw new CanonicalGameplayProtectedIncarnationReceiver
-                  .ObservationUnavailableException(
-                  "Controlled current SQL transfer source became unavailable");
+          new CanonicalGameplayRegionOwnerTransferObservationSource() {
+            @Override
+            public Context readCurrent(
+                UUID transferId,
+                long ordinal,
+                CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+              admittedCutoffMillis.set(budget.absoluteDeadlineMillis());
+              admittedRemainingNanos.set(
+                  budget.operationDeadline().timeRemaining(TimeUnit.NANOSECONDS));
+              return readCurrent(transferId, ordinal);
             }
-            return current.get();
+
+            @Override
+            public Context readCurrent(UUID transferId, long ordinal) {
+              assertThat(transferId).isEqualTo(original.transferId());
+              assertThat(ordinal).isEqualTo(original.targetOrdinal());
+              sourceReads.incrementAndGet();
+              onSourceRead.run();
+              if (sourceUnavailable) {
+                throw new CanonicalGameplayProtectedIncarnationReceiver
+                    .ObservationUnavailableException(
+                    "Controlled current SQL transfer source became unavailable");
+              }
+              return current.get();
+            }
           },
           tags,
           this::signed,

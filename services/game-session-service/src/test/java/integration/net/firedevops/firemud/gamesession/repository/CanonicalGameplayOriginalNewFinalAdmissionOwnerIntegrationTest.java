@@ -177,6 +177,38 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
+  void finalRegionProofUsesTheOriginalWorldDeadline() {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    String beforeSql = sqlImage();
+    var beforeRedis = physicalImage();
+    sources.withholdWorldRead =
+        CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources.WorldRead
+            .PLACEMENT;
+    long wallCutoff = CLOCK.millis() + 2_000;
+    var cutoff = io.grpc.Deadline.after(900, TimeUnit.MILLISECONDS);
+
+    org.junit.jupiter.api.Assertions.assertTimeout(
+        java.time.Duration.ofSeconds(3),
+        () ->
+            assertThatThrownBy(() ->
+                    regionBinding
+                        .owner()
+                        .revalidateOriginalNewFinalBinding(
+                            regionBinding.installation(), source, wallCutoff, cutoff))
+                .isInstanceOfAny(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class,
+                    io.grpc.StatusRuntimeException.class));
+
+    assertThat(sources.withheldReadEntered.getCount()).isZero();
+    assertThat(sources.dispatchedWorldReadDeadline).isNotNull();
+    assertThat(sources.dispatchedWorldReadDeadline.compareTo(cutoff)).isLessThanOrEqualTo(0);
+    assertThat(sqlImage()).isEqualTo(beforeSql);
+    assertThat(physicalImage()).isEqualTo(beforeRedis);
+  }
+
+  @Test
   void finalDeadlineIncludesPhysicalTagConnectionAcquisition() throws Exception {
     repairAccountMember();
     bridge();

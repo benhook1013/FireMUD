@@ -503,6 +503,24 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     repairAccountMember();
     bridge();
     var original = regionBinding.installation();
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
+    var receiver =
+        new CanonicalGameplayControlledRegionTransferObservationFixture()
+            .receiver(repository, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
+    var successor =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            CanonicalGameplayRegionOwnerCompositionFixture::controlledStableIncarnation,
+            sources.resolver,
+            deadlineTestIdentity("final-owner-handoff"),
+            Duration.ofSeconds(30),
+            CLOCK);
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
     var workers = Executors.newVirtualThreadPerTaskExecutor();
     try (var context = Context.ROOT.withCancellation();
@@ -513,21 +531,31 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
       lock.setAutoCommit(false);
       try {
         lockTable(lock, "game_session_region_runtime_status");
+        var verificationCutoff = new java.util.concurrent.CompletableFuture<Deadline>();
         var handoff =
             workers.submit(
                 context.wrap(() -> {
-                  long started = System.nanoTime();
-                  assertThatThrownBy(this::actualTransferHandoff)
+                  Deadline started = Deadline.after(0L, TimeUnit.NANOSECONDS);
+                  long handoffDeadline = deadline();
+                  verificationCutoff.complete(started.offset(5_750, TimeUnit.MILLISECONDS));
+                  assertThatThrownBy(() ->
+                          successor.installForTransition(
+                              null,
+                              original.transitionId,
+                              original.worldRequest,
+                              transfer,
+                              handoffDeadline))
                       .isInstanceOf(IllegalStateException.class);
-                  return System.nanoTime() - started;
+                  return Deadline.after(0L, TimeUnit.NANOSECONDS);
                 }));
         String table = "game_session_region_runtime_status";
         int blockedPid = awaitBlockedQuery(backendPid(lock), table, handoff, 2_000);
         assertThat(blockedPid).as("handoff reached the blocked region status read").isPositive();
-        assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(7, TimeUnit.SECONDS)))
+        Deadline cutoff = verificationCutoff.get(1, TimeUnit.SECONDS);
+        awaitBackendReadStopped(blockedPid, table, cutoff);
+        assertThat(handoff.get(7, TimeUnit.SECONDS))
             .as("five-second handoff cap plus 750 ms scheduling allowance")
-            .isLessThanOrEqualTo(5750);
-        awaitBackendReadStopped(blockedPid, table);
+            .isLessThanOrEqualTo(cutoff);
       } finally {
         releaseLockAndDrainHandoff(lock, context, workers);
       }
@@ -1091,6 +1119,19 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .alias("PostgreSQL stopped the exact blocked read before lock release")
         .atMost(3, TimeUnit.SECONDS)
         .until(() -> !isReadActive(pid, table));
+  }
+
+  private static void awaitBackendReadStopped(int pid, String table, Deadline cutoff) {
+    long remaining = cutoff.timeRemaining(TimeUnit.NANOSECONDS);
+    assertThat(remaining)
+        .as("remaining time to prove PostgreSQL stopped the blocked read")
+        .isPositive();
+    org.awaitility.Awaitility.await()
+        .alias("PostgreSQL stopped the exact blocked read by the shared handoff cutoff")
+        .pollDelay(Duration.ZERO)
+        .pollInterval(Duration.ofMillis(10))
+        .atMost(Duration.ofNanos(remaining))
+        .until(() -> !cutoff.isExpired() && !isReadActive(pid, table) && !cutoff.isExpired());
   }
 
   private static boolean isReadActive(int pid, String table) throws Exception {

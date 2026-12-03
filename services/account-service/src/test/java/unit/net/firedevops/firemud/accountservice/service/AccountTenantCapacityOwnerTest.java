@@ -146,7 +146,8 @@ class AccountTenantCapacityOwnerTest {
       assertThat(result.mutationDigest()).isEqualTo(request.mutationDigest());
     }
     assertThat(f.timeouts).containsExactly(2);
-    assertThat(f.statementTimeouts).containsExactly("SET LOCAL statement_timeout = 900");
+    assertThat(f.statementTimeouts)
+        .containsExactly("SET LOCAL statement_timeout = 900", "SET LOCAL statement_timeout = 900");
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
   }
