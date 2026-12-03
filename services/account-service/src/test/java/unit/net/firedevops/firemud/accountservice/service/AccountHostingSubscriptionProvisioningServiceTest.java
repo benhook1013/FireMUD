@@ -563,8 +563,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"provider subscription", "invoice", "payment intent"})
-  void mismatchedRetainedFirstInvoiceMappingRemainsHeld(String changedIdentity) throws Exception {
+  @ValueSource(strings = {"none", "provider subscription", "invoice", "payment intent"})
+  void onlyExactRetainedFirstInvoiceMappingIsPayable(String changedIdentity) throws Exception {
     ProviderDispatch dispatch = mock(ProviderDispatch.class);
     when(dispatch.claim()).thenReturn(claim);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
@@ -576,6 +576,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(observed.invoiceId()).thenReturn("in_exact");
     when(observed.paymentIntentId()).thenReturn("pi_exact");
+    when(observed.amount()).thenReturn(2500L);
+    when(observed.currency()).thenReturn("usd");
     when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
     when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
         .thenThrow(new FenceRejectedException("Controlled retained mapping conflict"));
@@ -586,16 +588,23 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         .thenReturn("invoice".equals(changedIdentity) ? "in_other" : "in_exact");
     when(mapping.paymentIntentId())
         .thenReturn("payment intent".equals(changedIdentity) ? "pi_other" : "pi_exact");
+    when(mapping.amount()).thenReturn(2500L);
+    when(mapping.currency()).thenReturn("usd");
     when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null, mapping);
 
     var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
 
-    assertThat(result)
-        .isEqualTo(
-            new AccountHostingSubscriptionProvisioningService.Pending(
-                Disposition.WAITING,
-                new StripeHostingSubscriptionProvisioner.Pending(
-                    "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+    if ("none".equals(changedIdentity)) {
+      assertThat(result)
+          .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(mapping));
+    } else {
+      assertThat(result)
+          .isEqualTo(
+              new AccountHostingSubscriptionProvisioningService.Pending(
+                  Disposition.WAITING,
+                  new StripeHostingSubscriptionProvisioner.Pending(
+                      "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+    }
     verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
     verify(repository, never()).deferUnresolved(any());
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");

@@ -1188,14 +1188,21 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     if (budget == null || transferReadConnection != null) throw unavailable();
     budget.check();
     var connection = connectForRead();
+    Throwable operationFailure = null;
     try {
       principal(connection.async());
       return read.apply(
           new CanonicalGameplayOriginalNewCapacityExecutionOwner(
               dsl, redis, scripts, clock, tags, budget, connection));
+    } catch (RuntimeException | Error failure) {
+      operationFailure = failure;
+      throw failure;
     } finally {
-      budget.awaitAsyncClose(
-          CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.closeTransferReceiptConnection(
+          () ->
+              budget.awaitAsyncClose(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection)),
+          operationFailure);
     }
   }
 

@@ -29,12 +29,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepository;
@@ -63,6 +67,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
@@ -159,6 +164,76 @@ class AccountTenantCapacityOwnerTest {
         .containsExactly("SET LOCAL statement_timeout = 900", "SET LOCAL statement_timeout = 900");
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void retainedReadDeadlineIncludesBlockedConnectionBorrow(boolean readOutcome) throws Exception {
+    var f = new Fixture(false);
+    var dataSource = mock(DataSource.class);
+    var connection = mock(Connection.class);
+    var borrowing = new CountDownLatch(1);
+    var allowBorrow = new Semaphore(0);
+    var closed = new CountDownLatch(1);
+    var marker = Context.<String>key("retained-read-test");
+    var borrowerMarker = new AtomicReference<String>();
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(dataSource.getConnection())
+        .thenAnswer(ignored -> {
+          borrowerMarker.set(marker.get());
+          borrowing.countDown();
+          allowBorrow.acquireUninterruptibly();
+          return connection;
+        });
+    doAnswer(
+            ignored -> {
+              closed.countDown();
+              return null;
+            })
+        .when(connection)
+        .close();
+    var owner =
+        new AccountTenantCapacityOwner(
+            f.dsl,
+            f.accounts,
+            f.memberships,
+            f.issuances,
+            f.scopes,
+            new DataSourceTransactionManager(dataSource),
+            f.clock,
+            "prod");
+    String peer = f.request.evidence().callerWorkload();
+    var invocation =
+        new FutureTask<>(() -> {
+          try (var caller = controlledDeadline(new AtomicLong())) {
+            caller
+                .withValue(marker, "caller")
+                .run(() ->
+                    assertThatThrownBy(
+                            () -> {
+                              if (readOutcome) owner.readRetainedAdmissionOutcome(f.request, peer);
+                              else owner.readRetainedAdmissionReservation(f.request, peer);
+                            })
+                        .isInstanceOfSatisfying(
+                            AccountTenantCapacityRepository.CapacityException.class,
+                            failure ->
+                                assertThat(failure.code())
+                                    .isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE)));
+          }
+          return null;
+        });
+    Thread.ofPlatform().daemon(true).start(invocation);
+    try {
+      assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(borrowerMarker.get()).isEqualTo("caller");
+      invocation.get(5, TimeUnit.SECONDS);
+      assertThat(closed.getCount()).isEqualTo(1);
+    } finally {
+      allowBorrow.release();
+    }
+    assertThat(closed.await(5, TimeUnit.SECONDS)).isTrue();
+    verify(connection).rollback();
+    verifyNoInteractions(f.dsl, f.accounts, f.memberships, f.issuances, f.scopes);
   }
 
   @Test

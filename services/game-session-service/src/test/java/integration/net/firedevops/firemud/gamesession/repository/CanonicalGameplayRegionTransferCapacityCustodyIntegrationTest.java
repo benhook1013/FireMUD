@@ -27,10 +27,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException;
@@ -1033,9 +1035,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void freshPrechargeReclaimsOneExpiredUnclaimedSlotWithoutTouchingAccount() throws Exception {
-    try (var proof = new TransferSqlProof(Duration.ofSeconds(5))) {
-      var first = proof.execution;
+    try (var proof =
+        new TransferSqlProof(
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TransferSqlProof.InitialCharge.DEFERRED)) {
       var secondOrigin = proof.newIndependentControlledOriginExecution();
+      var first = proof.newControlledExecution(Duration.ofSeconds(5));
       var shortObservation =
           CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(
               proof.sourceFor(secondOrigin), Clock.offset(proof.clock, Duration.ofSeconds(-10)));
@@ -1052,6 +1059,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .isNotEqualTo(first.request().identity().requestId());
       assertThat(second.request().identity().tenantId())
           .isEqualTo(first.request().identity().tenantId());
+      proof.precharge(first);
       proof.precharge(second);
       UUID firstAttempt = first.request().admissionAttemptId();
       UUID secondAttempt = second.request().admissionAttemptId();
@@ -1208,6 +1216,69 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                   .get(0, String.class))
           .isEqualTo(retainedChargeIdentity);
       assertThat(proof.currentOwner()).isEqualTo(ownerBeforeAbort);
+    }
+  }
+
+  @Test
+  void exactAccountAbortRetrySettlesTheOriginalUnclaimedChargeAfterExpiry() throws Exception {
+    try (var proof =
+        new TransferSqlProof(
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TransferSqlProof.InitialCharge.DEFERRED)) {
+      var repository = new CanonicalGameplayBindingInventoryRepository(proof.sql);
+      UUID transitionId = proof.execution.transitionId();
+      UUID cleanupId = UUID.randomUUID();
+      String credential = "controlled-initial-gsa";
+      var original = repository.readFirstNewAdmissionAbortRetrySource(transitionId);
+      var lease = original.originalDecision().leaseEvidence();
+      byte[] leaseBytes = lease.canonicalJson().getBytes(StandardCharsets.UTF_8);
+      var accountResult = mock(AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence.class);
+      org.mockito.Mockito.when(accountResult.originalLeaseEvidence()).thenReturn(lease);
+      org.mockito.Mockito.when(accountResult.state())
+          .thenReturn(AccountGameplayAdmissionLeaseGrpcCodec.State.ABORTED);
+      org.mockito.Mockito.when(accountResult.bindingDecisionId()).thenReturn(transitionId);
+      org.mockito.Mockito.when(accountResult.matchesAbortTransition(transitionId)).thenReturn(true);
+      org.mockito.Mockito.when(accountResult.orphanCleanupId()).thenReturn(cleanupId);
+      var account = mock(AccountGameplayAdmissionLeaseClient.class);
+      org.mockito.Mockito.when(account.abort(credential, leaseBytes, transitionId))
+          .thenReturn(accountResult);
+      var owner = new CanonicalGameplayAdmissionAbortOwner(repository, account);
+      var charge = proof.newControlledExecution(Duration.ofSeconds(5));
+      proof.precharge(charge);
+      UUID attemptId = charge.request().admissionAttemptId();
+      String chargeStateQuery =
+          "SELECT account_send_state, account_unsent_released_at, account_denial_id"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+
+      assertThatThrownBy(() -> owner.abortFirstNew(transitionId, credential))
+          .hasMessageContaining("waits for its undispatched capacity charge to settle");
+      org.mockito.Mockito.verify(account).abort(credential, leaseBytes, transitionId);
+      assertThat(proof.sql.fetchSingle(chargeStateQuery, attemptId).intoMap())
+          .containsEntry("account_send_state", "UNCLAIMED")
+          .containsEntry("account_unsent_released_at", null);
+      assertThat(repository.readFirstNewAdmissionAbortRetrySource(transitionId).isAccountAborted())
+          .isFalse();
+
+      proof.sql.fetchSingle(
+          "SELECT pg_sleep(greatest(0,extract(epoch FROM account_send_evidence_expires_at"
+              + " - clock_timestamp()))) FROM game_session_capacity_evidence_charge"
+              + " WHERE admission_attempt_id=?",
+          attemptId);
+
+      var retry = owner.abortFirstNew(transitionId, credential);
+      org.mockito.Mockito.verify(account, org.mockito.Mockito.times(2))
+          .abort(credential, leaseBytes, transitionId);
+      assertThat(retry.accountOperation()).isSameAs(accountResult);
+      assertThat(retry.orphanCleanupId()).isEqualTo(cleanupId);
+      var retained = repository.readFirstNewAdmissionAbortRetrySource(transitionId);
+      assertThat(retained.isAccountAborted()).isTrue();
+      assertThat(retained.orphanCleanupId()).isEqualTo(cleanupId);
+      assertThat(proof.sql.fetchSingle(chargeStateQuery, attemptId).intoMap())
+          .containsEntry("account_send_state", "RELEASED_UNSENT")
+          .containsEntry("account_denial_id", null)
+          .satisfies(row -> assertThat(row.get("account_unsent_released_at")).isNotNull());
     }
   }
 
@@ -2689,6 +2760,26 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                                   observationQueryPattern)
                               .get(0, Integer.class),
                       java.util.Objects::nonNull);
+          // Sample the exact backend independently of the caller's return and test scheduling.
+          var retirement =
+              worker.submit(() ->
+                  org.awaitility.Awaitility.await()
+                      .pollDelay(Duration.ZERO)
+                      .atMost(Duration.ofSeconds(5))
+                      .pollInterval(Duration.ofMillis(10))
+                      .until(
+                          () -> {
+                            boolean stillActive =
+                                observerSql
+                                    .fetchSingle(
+                                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
+                                            + " WHERE pid = ? AND state = 'active' AND query LIKE ?)",
+                                        waitingPid,
+                                        observationQueryPattern)
+                                    .get(0, Boolean.class);
+                            return stillActive ? null : System.nanoTime();
+                          },
+                          java.util.Objects::nonNull));
           assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS))
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
@@ -2699,27 +2790,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           assertThat(Duration.ofNanos(elapsedNanos.get()))
               .as("blocked observation caller elapsed time remains within its cutoff allowance")
               .isLessThanOrEqualTo(Duration.ofMillis(3_650));
-          // PostgreSQL can retire the connection, leaving no server stop timestamp to inspect.
-          // Polling measures confirmation only; the read above is checked against its own cutoff.
-          long confirmationCutoffNanos = cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650);
-          long confirmationWatchdogNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-          long confirmationDeadlineNanos =
-              Math.min(confirmationCutoffNanos, confirmationWatchdogNanos);
-          org.awaitility.Awaitility.await()
-              .pollDelay(Duration.ZERO)
-              .atMost(Duration.ofNanos(Math.max(1L, confirmationDeadlineNanos - System.nanoTime())))
-              .pollInterval(Duration.ofMillis(10))
-              .untilAsserted(() ->
-                  assertThat(
-                          observerSql
-                              .fetchSingle(
-                                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
-                                      + " WHERE pid = ? AND state = 'active' AND query LIKE ?)",
-                                  waitingPid,
-                                  observationQueryPattern)
-                              .get(0, Boolean.class))
-                      .as("the blocked observation stops before releasing its table lock")
-                      .isFalse());
+          assertThat(retirement.get(3, TimeUnit.SECONDS))
+              .as("the blocked observation stops before releasing its table lock")
+              .isLessThanOrEqualTo(cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650));
         }
       }
       org.awaitility.Awaitility.await()

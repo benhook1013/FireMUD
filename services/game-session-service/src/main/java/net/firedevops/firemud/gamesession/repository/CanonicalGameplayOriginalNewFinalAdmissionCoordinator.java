@@ -115,7 +115,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source;
       CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selectedOwner;
       try {
-        source = inventory.readOriginalNewFinalAdmissionSource(originalDecision);
+        source =
+            inventory.readOriginalNewFinalAdmissionSource(
+                originalDecision, clock, absoluteDeadlineMillis, admissionDeadline);
         requireOriginalSource(source, originalDecision);
         selectedOwner =
             capacityExecution.requireRequestBinding(
@@ -184,7 +186,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               accountOpen,
               absoluteDeadlineMillis,
               admissionDeadline);
-      source = readSameSource(source, originalDecision, false);
+      source =
+          readSameSource(
+              source, originalDecision, false, absoluteDeadlineMillis, admissionDeadline);
 
       CanonicalGameplayOriginalNewCapacityExecutionOwner.CommittedCapacitySource committedCapacity =
           null;
@@ -209,7 +213,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
             currentness(
                 source, privateRegionInstallation, absoluteDeadlineMillis, admissionDeadline);
         requireSameCurrentness(beforeEffects, afterRecovery);
-        source = readSameSource(source, originalDecision, false);
+        source =
+            readSameSource(
+                source, originalDecision, false, absoluteDeadlineMillis, admissionDeadline);
         beforeEffects = afterRecovery;
       }
 
@@ -227,7 +233,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 credentialVerifier,
                 canonicalSessionDurationMillis)) {
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
-              afterCredential = readSameSource(source, originalDecision, false);
+              afterCredential =
+                  readSameSource(
+                      source, originalDecision, false, absoluteDeadlineMillis, admissionDeadline);
           Currentness beforeFinalCas =
               currentness(
                   afterCredential,
@@ -338,7 +346,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 inventory.commitOriginalNewFinalAdmission(
                     finalReadback, clock, absoluteDeadlineMillis);
                 CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
-                    committedSource = readSameSource(source, originalDecision, true);
+                    committedSource =
+                        readSameSource(
+                            source,
+                            originalDecision,
+                            true,
+                            absoluteDeadlineMillis,
+                            admissionDeadline);
                 if (committedSource.transitionStatus()
                     != CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED) {
                   throw unavailable();
@@ -372,7 +386,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               requireConfirmation(source, confirmation, credential, originalDecision);
 
               CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
-                  afterConfirmation = readSameSource(source, originalDecision, false);
+                  afterConfirmation =
+                      readSameSource(
+                          source,
+                          originalDecision,
+                          false,
+                          absoluteDeadlineMillis,
+                          admissionDeadline);
               Currentness afterConfirmationCurrentness =
                   currentness(
                       afterConfirmation,
@@ -420,8 +440,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       long absoluteDeadlineMillis) {
     requireNoAmbientSql();
     requireDeadline(absoluteDeadlineMillis);
+    Deadline admissionDeadline = operationDeadline(absoluteDeadlineMillis);
     OriginalNewCapacityExecution.requireOriginalNewRequest(request);
-    var source = inventory.readOriginalNewFinalAdmissionSource(originalDecision);
+    var source =
+        inventory.readOriginalNewFinalAdmissionSource(
+            originalDecision, clock, absoluteDeadlineMillis, admissionDeadline);
     requireOriginalSource(source, originalDecision);
     if (source.transitionStatus()
         != CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL) {
@@ -557,10 +580,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       readSameSource(
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource expected,
           CanonicalGameplayAdmissionDecision originalDecision,
-          boolean allowProvisionalToCommitted) {
-    requireNoAmbientSql();
+          boolean allowProvisionalToCommitted,
+          long absoluteDeadlineMillis,
+          Deadline admissionDeadline) {
     CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource current =
-        inventory.readOriginalNewFinalAdmissionSource(originalDecision);
+        inventory.readOriginalNewFinalAdmissionSource(
+            originalDecision, clock, absoluteDeadlineMillis, admissionDeadline);
     requireSameSource(expected, current, allowProvisionalToCommitted);
     return current;
   }

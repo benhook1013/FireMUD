@@ -245,6 +245,8 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       long deadline,
       Deadline monotonicDeadline,
       CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
+      CanonicalGameplayRegionRuntimeStatusRepository.ProvisionalInstallationSource
+          provisionalSource,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Runnable>
           prepareCurrentSourceCheck,
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant) {
@@ -276,7 +278,8 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                         ownerInstanceId,
                         clock.instant(),
                         proof,
-                        preparation);
+                        preparation,
+                        provisionalSource);
             var completed =
                 repository.completedSuccessor(transferId, ownerInstanceId, leaseCorrelation);
             if (!installed.equals(completed.status())) throw held();
@@ -310,6 +313,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                                   reader.requireTransferReadbackConnection();
                                   requireCurrentSource.run();
                                   requireCurrentGrant.accept(budget);
+                                  reader.requireTransferReadbackConnection();
                                   proof.requireFresh();
                                 }))
                         .installOwner(
@@ -321,7 +325,8 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                             ownerInstanceId,
                             clock.instant(),
                             proof,
-                            preparation);
+                            preparation,
+                            provisionalSource);
                 // Completion grants no historical-fence exemption. Recheck the exact committed
                 // successor and every retained marker before returning a serving capability.
                 var completed =

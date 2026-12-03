@@ -1148,6 +1148,72 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void retainedReadbackReportsCloseFailureWithoutMaskingPrimary(boolean readFails)
+      throws Exception {
+    RedisClient redis = mock();
+    StatefulRedisConnection<byte[], byte[]> connection = mock();
+    RedisAsyncCommands<byte[], byte[]> commands = mock();
+    RedisFuture<String> principal = mock();
+    when(redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(connection);
+    when(connection.isOpen()).thenReturn(true);
+    when(connection.getOptions()).thenReturn(ClientOptions.builder().autoReconnect(false).build());
+    when(connection.async()).thenReturn(commands);
+    when(commands.aclWhoami()).thenReturn(principal);
+    when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn("gamesession_coord_app");
+    // A failed observation must be reported even if physical disposal later completes.
+    CompletableFuture<Void> close =
+        new CompletableFuture<>() {
+          @Override
+          public Void get(long timeout, TimeUnit unit)
+              throws java.util.concurrent.ExecutionException {
+            throw new java.util.concurrent.ExecutionException(
+                new IllegalStateException("close read failed"));
+          }
+        };
+    when(connection.closeAsync()).thenReturn(close);
+    DSLContext dsl = source(mock());
+    var owner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            dsl,
+            redis,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution())),
+            CLOCK,
+            new CanonicalGameplayTenantGameplayTagRepository(dsl, "prod", 1));
+    var primary = new IllegalArgumentException("read failed");
+
+    try {
+      assertThatThrownBy(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                  CLOCK,
+                  CLOCK.millis() + 4000,
+                  budget ->
+                      owner
+                          .forTransferBudget(budget)
+                          .withTransferReadback(ignored -> {
+                            if (readFails) throw primary;
+                            return true;
+                          })))
+          .satisfies(failure -> {
+            if (readFails) {
+              assertThat(failure).isSameAs(primary);
+              assertThat(failure.getSuppressed())
+                  .singleElement()
+                  .isInstanceOf(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+            } else {
+              assertThat(failure)
+                  .isInstanceOf(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+            }
+          });
+    } finally {
+      close.complete(null);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void transferReadbackRetainsAdmissionUntilAsyncRedisCloseCompletes(boolean cancelCaller)
       throws Exception {
     RedisClient redis = mock();

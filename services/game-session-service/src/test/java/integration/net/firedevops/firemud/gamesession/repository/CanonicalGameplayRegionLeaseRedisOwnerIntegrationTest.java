@@ -282,14 +282,15 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             .hasSize(2)
             .allSatisfy(cutoff -> assertThat(cutoff).isBetween(redisBefore + 1, acquireCutoff + 5));
 
-        long beforeTransferRenewal = redisTimeMillis(redis.admin());
+        long beforeTransferFreshness = redisTimeMillis(redis.admin());
         var transferFreshness =
             new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
                 applicationClock.millis() + 900,
                 io.grpc.Deadline.after(900, java.util.concurrent.TimeUnit.MILLISECONDS));
+        long afterTransferFreshness = redisTimeMillis(redis.admin());
         boundedOwner.renew(grant, Duration.ofSeconds(75), applicationClock, transferFreshness);
         assertThat(cutoffs.getLast())
-            .isBetween(beforeTransferRenewal + 1, beforeTransferRenewal + 905);
+            .isBetween(afterTransferFreshness + 1, afterTransferFreshness + 905);
         assertThat(cutoffs.getLast()).isLessThanOrEqualTo(acquireCutoff + 5);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
       } finally {

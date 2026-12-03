@@ -230,6 +230,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(exact.reconciliationOnly()).isFalse();
     assertThat(exact.candidate()).isNotNull();
     assertThat(exact.candidate().requestId()).isEqualTo(requestId);
+    assertThat(exact.candidate().lifecycleRequestId()).isEqualTo(lifecycleId);
     assertThat(exact.candidate().invoice()).isEqualTo(invoice);
     assertThat(exact.candidate().initialCommandAvailable()).isFalse();
 
@@ -453,7 +454,12 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
     var claim = mock(ProvisioningClaim.class);
-    var repository = spy(payments);
+    var repository =
+        spy(
+            new AccountHostingFirstInvoicePaymentRepository(
+                dsl,
+                mock(AccountSubscriptionIntentRepository.class),
+                Clock.fixed(invoice.capturedAt(), ZoneOffset.UTC)));
     doReturn(invoice).when(repository).findAwaitingPayment(claim);
     when(dsl.fetchOne(
             AccountHostingFirstInvoicePaymentRepository.CURRENT_RESERVED_INSTRUMENT_SQL,

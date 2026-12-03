@@ -760,10 +760,18 @@ class AccountTenantCapacityClientMtlsTest {
     var finishes = new CopyOnWriteArrayList<Boolean>();
     var request = CapacityAdmissionTestFixture.playerRequest();
     var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(4));
+    var claimDeadline = new AtomicReference<Deadline>();
     var rpcDeadlineLiveAtSendGate = new AtomicBoolean();
     long cutoff = request.evidence().expiresAt().minusSeconds(1).toEpochMilli();
     var clock = mock(Clock.class);
-    when(clock.instant()).thenAnswer(ignored -> now.get());
+    when(clock.instant())
+        .thenAnswer(ignored -> {
+          Instant sampled = now.get();
+          if (sampled.toEpochMilli() == cutoff) {
+            rpcDeadlineLiveAtSendGate.set(!Objects.requireNonNull(claimDeadline.get()).isExpired());
+          }
+          return sampled;
+        });
     when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
     var bodies = new AtomicInteger();
     channelFactory.beforeSendMessage = bodies::incrementAndGet;
@@ -780,7 +788,7 @@ class AccountTenantCapacityClientMtlsTest {
                   request,
                   cutoff,
                   (wall, monotonic) -> {
-                    rpcDeadlineLiveAtSendGate.set(!monotonic.isExpired());
+                    claimDeadline.set(monotonic);
                     return new AccountTenantCapacityClient.SendClaim(
                         AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, finishes::add);
                   }))
@@ -796,6 +804,61 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(bodies).hasValue(0);
       assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void liveOutcomeReadStopsAtWallCutoffBeforeCreatingRpc() throws Exception {
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var denial = denialResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID(), true);
+    var reads = new AtomicInteger();
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    Instant start = CapacityAdmissionTestFixture.NOW;
+    long cutoff = start.plusSeconds(4).toEpochMilli();
+    var clock = mock(Clock.class);
+    var dispatchTime = new AtomicLong(cutoff);
+    when(clock.instant()).thenReturn(start);
+    when(clock.millis()).thenAnswer(ignored -> dispatchTime.get());
+    var server =
+        startServer(
+            "account",
+            new AccountServiceGrpc.AccountServiceImplBase() {
+              @Override
+              public void readTenantCapacityAdmissionOutcome(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                reads.incrementAndGet();
+                observer.onNext(denial);
+                observer.onCompleted();
+              }
+            });
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      var live = Deadline.after(5, TimeUnit.SECONDS);
+      assertThatThrownBy(
+              () -> client.readRetainedAdmissionOutcomeWithinCaller(request, cutoff, live))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      assertThat(live.isExpired()).isFalse();
+      assertThat(channelFactory.callsCreated).hasValue(0);
+      assertThat(reads).hasValue(0);
+
+      dispatchTime.set(cutoff - 1);
+      assertThatThrownBy(
+              () -> client.readRetainedAdmissionOutcomeWithinCaller(request, cutoff, live))
+          .isInstanceOf(AccountTenantCapacityClient.CapacityRefusedException.class);
+      assertThat(channelFactory.callsCreated).hasValue(1);
+      assertThat(reads).hasValue(1);
     } finally {
       stop(server);
     }
