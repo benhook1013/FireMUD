@@ -251,11 +251,12 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           new org.jooq.impl.DefaultExecuteListener() {
             @Override
             public void executeStart(org.jooq.ExecuteContext context) {
-              if (context.sql() == null
-                  || !context
-                      .sql()
-                      .startsWith("UPDATE game_session_region_timeline_preparation SET phase =")
-                  || !"INSTALLED".equals(context.query().getBindValues().getFirst())) {
+              String sql = context.sql();
+              var query = context.query();
+              if (sql == null
+                  || !sql.startsWith("UPDATE game_session_region_timeline_preparation SET phase =")
+                  || query == null
+                  || !"INSTALLED".equals(query.getBindValues().getFirst())) {
                 return;
               }
               var snapshot =
