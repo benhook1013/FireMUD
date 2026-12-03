@@ -374,6 +374,25 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
     var claim = mock(ProvisioningClaim.class);
+    var creation = mock(AccountSubscriptionCreationRecord.class);
+    var quote = mock(AccountHostingPlanQuote.class);
+    when(claim.creation()).thenReturn(creation);
+    when(creation.planQuote()).thenReturn(quote);
+    when(quote.providerPriceId()).thenReturn(invoice.providerPriceId());
+    when(quote.providerQuantity()).thenReturn(invoice.providerQuantity());
+    when(quote.digest()).thenReturn(invoice.quoteDigest());
+    var commercial =
+        row(
+            Map.of(
+                "provider_price_id", invoice.providerPriceId(),
+                "policy_version", invoice.billingPolicyVersion(),
+                "quantity", invoice.providerQuantity(),
+                "amount", invoice.amount(),
+                "currency", invoice.currency()));
+    when(dsl.fetchOne(
+            startsWith("SELECT v.* FROM account_hosting_billing_policy_current"),
+            eq(invoice.providerPriceId())))
+        .thenReturn(commercial);
     var repository =
         spy(
             new AccountHostingFirstInvoicePaymentRepository(
@@ -1019,6 +1038,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       String paymentMethod,
       long billingPolicyVersion,
       Instant expiresAt) {
+    var policy =
+        new AccountHostingBillingPolicyRepository.Policy(
+            "price_exact", billingPolicyVersion, 1, amount, currency);
     return new AccountHostingFirstInvoicePayment(
         UUID.fromString("d4bc0143-4bf9-48ac-86a7-88f422146cfa"),
         UUID.fromString("8ea707d6-b84d-4b7b-81eb-cfcbf3d76a65"),
@@ -1037,7 +1059,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         "price_exact",
         1,
         billingPolicyVersion,
-        "sha256:" + "b".repeat(64),
+        policy.digest(),
         false,
         Instant.parse("2026-11-07T00:00:00Z"),
         expiresAt);
