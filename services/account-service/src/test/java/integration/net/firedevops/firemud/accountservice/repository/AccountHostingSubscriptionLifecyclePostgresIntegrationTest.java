@@ -57,6 +57,8 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -404,11 +406,247 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     () -> {
                       throw new AssertionError(
                           "Expired consent must not request a provider command claim");
+                    },
+                    claim -> {
+                      throw new AssertionError("Expired consent must not authorize dispatch");
                     }))
         .hasMessageContaining("consent");
     assertThat(checkout.confirmations()).isOne();
     assertThat(count(c, "subscription_first_invoice_dispatches")).isOne();
     assertThat(count(c, "subscription_first_invoice_completions")).isOne();
+  }
+
+  @Test
+  void expiredConsentSuppressesProviderReadsAndDoesNotClaimAnAvailableCommand() {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner(),
+            custodyRoot);
+    var dispatch =
+        checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    assertThat(dispatch.invoice().expiresAt()).isAfter(dispatch.validUntil());
+    assertThat(f.clock().instant()).isBefore(dispatch.validUntil());
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+
+    // Keep the original invoice within its provider lifetime while its exact consent expires.
+    f.clock().advance(Duration.between(f.clock().instant(), dispatch.validUntil()).plusMillis(1));
+    assertThat(f.clock().instant()).isAfter(dispatch.validUntil());
+    assertThat(f.clock().instant()).isBefore(dispatch.invoice().expiresAt());
+    AtomicInteger reads = new AtomicInteger();
+    AtomicInteger claims = new AtomicInteger();
+    StripeResponseGetter noReadTransport =
+        new StripeResponseGetter() {
+          @Override
+          public <T extends StripeObject> T request(
+              BaseAddress address,
+              RequestMethod method,
+              String path,
+              Map<String, Object> params,
+              Type type,
+              RequestOptions options,
+              ApiMode mode) {
+            reads.incrementAndGet();
+            throw new AssertionError("Expired consent must suppress all provider reads");
+          }
+
+          @Override
+          public InputStream requestStream(
+              BaseAddress address,
+              RequestMethod method,
+              String path,
+              Map<String, Object> params,
+              RequestOptions options,
+              ApiMode mode) {
+            reads.incrementAndGet();
+            throw new AssertionError("Expired consent must suppress provider streams");
+          }
+        };
+    var ordinaryClient =
+        new net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient(
+            new com.stripe.StripeClient(noReadTransport),
+            f.clock(),
+            Duration.ofMillis(250),
+            Duration.ofSeconds(1));
+
+    assertThatThrownBy(() ->
+            ordinaryClient.confirm(
+                dispatch,
+                () -> {
+                  claims.incrementAndGet();
+                  throw new AssertionError("Expired consent must not request a command claim");
+                },
+                claim -> {
+                  throw new AssertionError("Expired consent must not authorize dispatch");
+                }))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("consent");
+    assertThat(reads).hasValue(0);
+    assertThat(claims).hasValue(0);
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+  }
+
+  @Test
+  void commandClaimUsesDatabaseWallTimeAndPreservesAnUnclaimedOperation() {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner(),
+            custodyRoot);
+    var dispatch =
+        checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    Duration authorizationWindow =
+        Duration.between(f.clock().instant(), dispatch.validUntil()).plusSeconds(1);
+    var refused =
+        c.tx()
+            .execute(ignored ->
+                checkout
+                    .payments()
+                    .claimCommand(
+                        dispatch, dispatch.invoice().ownerAccountId(), authorizationWindow));
+    assertThat(refused).isNull();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+    assertThat(
+            in(
+                c,
+                () ->
+                    checkout
+                        .payments()
+                        .claimCommand(
+                            dispatch,
+                            dispatch.invoice().ownerAccountId(),
+                            checkout.provider().confirmationTransportBudget())))
+        .isNotNull();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
+  }
+
+  @Test
+  void renewalBeforeFinalDispatchAuthorizationKeepsTheOriginalClaimHeld() {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner(),
+            custodyRoot);
+    var dispatch =
+        checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    var claim =
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .claimCommand(
+                        dispatch,
+                        dispatch.invoice().ownerAccountId(),
+                        checkout.provider().confirmationTransportBudget()));
+    assertThat(claim).isNotNull();
+    assertThat(claim.takePermission(dispatch)).isTrue();
+
+    checkout.renewConsent(dispatch, CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+
+    assertThatThrownBy(() -> checkout.authorizeProviderDispatch(dispatch, claim))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(count(c, "subscription_first_invoice_authorizations")).isEqualTo(2);
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
+    assertThat(checkout.confirmations()).isZero();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void paidFirstInvoiceWithCanceledProviderKeepsCustodyAndRecordsOperatorWork(
+      boolean effectiveCancellation) throws Exception {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner(),
+            custodyRoot);
+    var paid = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    f.transport().json =
+        effectiveCancellation
+            ? response(f, "active")
+                .replace(
+                    "\"cancel_at\":null", "\"cancel_at\":" + f.clock().instant().getEpochSecond())
+            : response(f, "canceled");
+    var owner =
+        new net.firedevops.firemud.accountservice.service.session
+            .AccountHostingFirstInvoicePaymentService(
+            mock(
+                net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService
+                    .class),
+            mock(
+                net.firedevops.firemud.accountservice.service.session
+                    .AccountRecentReauthenticationService.class),
+            checkout.payments(),
+            new StripeEventInboxRepository(c.dsl()),
+            checkout.provider(),
+            checkout.verifier(),
+            f.service(),
+            new DataSourceTransactionManager(c.source()));
+    var signed = checkout.signedSuccess();
+    var result = owner.completeSigned(signed.payload(), signed.signature());
+    assertThat(result.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
+    assertThat(result.requestId()).isEqualTo(paid.requestId());
+
+    f.clock().advance(Duration.ofSeconds(1));
+    var redelivery = checkout.signedSuccess();
+    assertThat(redelivery.payload()).isEqualTo(signed.payload());
+    assertThat(owner.completeSigned(redelivery.payload(), redelivery.signature()))
+        .isEqualTo(result);
+    assertThat(checkout.confirmations()).isOne();
+    assertThat(count(c, "subscription_lifecycle_operator_outbox")).isOne();
+    assertThat(
+            one(
+                    c,
+                    "SELECT reason FROM subscription_lifecycle_operator_outbox WHERE request_id = ?",
+                    paid.lifecycleRequestId())
+                .get("reason", String.class))
+        .isEqualTo("PAID_FIRST_INVOICE_PROVIDER_CANCELED");
+    var held =
+        one(
+            c,
+            "SELECT s.status, w.phase, r.released_at FROM subscription s "
+                + "JOIN subscription_provisioning_work w USING (subscription_id) "
+                + "JOIN subscription_instrument_reservations r USING (subscription_id) "
+                + "WHERE s.subscription_id = ?",
+            paid.invoice().subscriptionId());
+    assertThat(held.get("status", String.class)).isEqualTo("provisioning");
+    assertThat(held.get("phase", String.class)).isEqualTo("AWAITING_PAYMENT");
+    assertThat(held.get("released_at")).isNull();
+    assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
+    assertThat(count(c, "subscription_first_invoice_completions")).isZero();
+    assertThat(count(c, "subscription_first_invoice_success_evidence")).isOne();
   }
 
   @Test

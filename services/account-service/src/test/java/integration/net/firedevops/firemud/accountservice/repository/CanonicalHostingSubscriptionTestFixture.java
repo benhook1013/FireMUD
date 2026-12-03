@@ -79,6 +79,7 @@ import net.firedevops.firemud.accountservice.service.AccountPasswordResetDraftSo
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiKeyring;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiResponseCryptography;
+import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationPolicy;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationPolicyRepository;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationRepository;
@@ -535,22 +536,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return retainSignedSuccess();
     }
 
-    public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch authorize(
+    public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch prepareConsent(
         String password) {
       UUID requestId = UUID.randomUUID();
-      Account account =
-          in(
-              transaction,
-              () -> accounts.findByAccountUuidForUpdate(invoice.ownerAccountId()).orElseThrow());
-      var evidence =
-          reauthentication.reauthenticate(
-              new AccountRecentReauthenticationService.Request(
-                  UUID.randomUUID(),
-                  invoice.ownerAccountId(),
-                  AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                  requestId,
-                  account.getEmail(),
-                  password));
+      var evidence = billingEvidence(requestId, password);
       var prepared =
           in(
               transaction,
@@ -568,8 +557,70 @@ public final class CanonicalHostingSubscriptionTestFixture {
                     invoice.digest(),
                     evidence);
               });
-      var dispatch =
-          in(transaction, () -> payments.readDispatch(prepared, invoice.ownerAccountId()));
+      return in(transaction, () -> payments.readDispatch(prepared, invoice.ownerAccountId()));
+    }
+
+    private AccountRecentReauthenticationEvidence billingEvidence(UUID requestId, String password) {
+      Account account =
+          in(
+              transaction,
+              () -> accounts.findByAccountUuidForUpdate(invoice.ownerAccountId()).orElseThrow());
+      return reauthentication.reauthenticate(
+          new AccountRecentReauthenticationService.Request(
+              UUID.randomUUID(),
+              invoice.ownerAccountId(),
+              AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+              requestId,
+              account.getEmail(),
+              password));
+    }
+
+    public void renewConsent(
+        AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
+        String password) {
+      UUID renewalId = UUID.randomUUID();
+      var evidence = billingEvidence(renewalId, password);
+      in(
+          transaction,
+          () -> {
+            reauthentication.validateAndConsumeLocked(
+                evidence,
+                invoice.ownerAccountId(),
+                AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                renewalId);
+            return payments.renewAuthorization(
+                invoice.ownerAccountId(),
+                dispatch.requestId(),
+                renewalId,
+                invoice.subscriptionId(),
+                dispatch.expectedRowVersion(),
+                dispatch.authorizationVersion(),
+                invoice.digest(),
+                evidence);
+          });
+    }
+
+    public void authorizeProviderDispatch(
+        AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
+        AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {
+      transaction.executeWithoutResult(ignored -> {
+        var evidence =
+            reauthentication.requireCurrentBillingEvidenceLocked(
+                dispatch.reauthenticationEvidenceId(),
+                invoice.ownerAccountId(),
+                dispatch.authorizationRequestId());
+        payments.authorizeClaimedDispatch(
+            dispatch,
+            claim,
+            invoice.ownerAccountId(),
+            evidence,
+            provider.confirmationTransportBudget());
+      });
+    }
+
+    public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch authorize(
+        String password) {
+      var dispatch = prepareConsent(password);
       try {
         assertThat(
                 provider
@@ -578,7 +629,12 @@ public final class CanonicalHostingSubscriptionTestFixture {
                         () ->
                             in(
                                 transaction,
-                                () -> payments.claimCommand(dispatch, invoice.ownerAccountId())))
+                                () ->
+                                    payments.claimCommand(
+                                        dispatch,
+                                        invoice.ownerAccountId(),
+                                        provider.confirmationTransportBudget())),
+                        claim -> authorizeProviderDispatch(dispatch, claim))
                     .status())
             .isEqualTo("succeeded");
         assertThat(transport.confirmations).isOne();
@@ -603,13 +659,16 @@ public final class CanonicalHostingSubscriptionTestFixture {
       }
     }
 
-    public SignedSuccess signedSuccess() {
+    public synchronized SignedSuccess signedSuccess() {
       String payload = transport.confirmedSuccessPayload;
       long deliveryTime = clock.instant().getEpochSecond();
       if (payload == null) {
         payload =
             transport.successEvent(
                 "evt_synthetic_" + deliveryTime + "_", deliveryTime, transport.intent("succeeded"));
+        // Model one provider event observed after asynchronous success. Redeliveries retain its
+        // exact ID and payload; only the Stripe signature timestamp changes.
+        transport.confirmedSuccessPayload = payload;
       }
       String timestamp = Long.toString(deliveryTime);
       try {
@@ -731,7 +790,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return (T) com.stripe.net.ApiResource.GSON.fromJson(json, type);
     }
 
-    private String successEvent(String idPrefix, long createdAt, String paymentIntentJson) {
+    private synchronized String successEvent(
+        String idPrefix, long createdAt, String paymentIntentJson) {
       return "{\"id\":\""
           + idPrefix
           + intentId.substring(3)

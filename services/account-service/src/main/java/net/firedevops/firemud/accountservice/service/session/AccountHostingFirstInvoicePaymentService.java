@@ -1,5 +1,7 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import static net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.PAID_FIRST_INVOICE_PROVIDER_CANCELED;
+
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
 import java.util.Objects;
@@ -195,7 +197,25 @@ public final class AccountHostingFirstInvoicePaymentService {
                           dispatch.reauthenticationEvidenceId(),
                           actor.accountId(),
                           dispatch.authorizationRequestId());
-                      return payments.claimCommand(dispatch, actor.accountId());
+                      return payments.claimCommand(
+                          dispatch, actor.accountId(), provider.confirmationTransportBudget());
+                    }),
+            claim ->
+                actors.withCurrentAccount(
+                    bearer,
+                    actor -> {
+                      var evidence =
+                          reauthentication.requireCurrentBillingEvidenceLocked(
+                              dispatch.reauthenticationEvidenceId(),
+                              actor.accountId(),
+                              dispatch.authorizationRequestId());
+                      payments.authorizeClaimedDispatch(
+                          dispatch,
+                          claim,
+                          actor.accountId(),
+                          evidence,
+                          provider.confirmationTransportBudget());
+                      return null;
                     }));
     if (handoff.clientSecret() != null) {
       actors.withCurrentAccount(
@@ -242,7 +262,11 @@ public final class AccountHostingFirstInvoicePaymentService {
               candidate.invoice().providerSubscriptionId(),
               null);
       if (transition.outcome() == Outcome.TERMINAL_FAILURE) {
-        return new Completion("TERMINAL_FAILURE", candidate.requestId(), transition.reason());
+        String state =
+            PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(transition.reason())
+                ? "OPERATOR_RECONCILIATION_REQUIRED"
+                : "TERMINAL_FAILURE";
+        return new Completion(state, candidate.requestId(), transition.reason());
       }
       if (transition.outcome() != Outcome.COMMITTED) {
         return new Completion("RECONCILING", candidate.requestId(), transition.reason());

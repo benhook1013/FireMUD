@@ -32,9 +32,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
           .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
           .build();
   static final String AWAITING_PAYMENT_SQL =
-      "SELECT s.status, s.row_version, s.provider_subscription_id, w.phase "
-          + "FROM subscription s JOIN subscription_provisioning_work w ON w.subscription_id = s.subscription_id "
-          + "WHERE s.subscription_id = ? AND w.request_id = ? AND s.superseded_at IS NULL";
+      "SELECT s.status, s.row_version, s.provider_subscription_id, w.phase FROM subscription s JOIN"
+          + " subscription_provisioning_work w ON w.subscription_id = s.subscription_id WHERE"
+          + " s.subscription_id = ? AND w.request_id = ? AND s.superseded_at IS NULL";
   private final DSLContext dsl;
   private final AccountSubscriptionIntentRepository intents;
   private final AccountHostingBillingPolicyRepository policies;
@@ -43,7 +43,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
-          "Private injected transaction collaborators must preserve the Account owner transaction boundary and are never exposed.")
+          "Private injected transaction collaborators must preserve the Account owner transaction"
+              + " boundary and are never exposed.")
   public AccountHostingFirstInvoicePaymentRepository(
       DSLContext dsl, AccountSubscriptionIntentRepository intents, Clock clock) {
     this.dsl = Objects.requireNonNull(dsl);
@@ -111,8 +112,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             now,
             observation.expiresAt());
     dsl.execute(
-        "INSERT INTO subscription_provider_history (provider_subscription_id, subscription_id, operation_kind, request_id, "
-            + "provider_operation_id, role, effective_at, evidence_digest) VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical', ?::timestamptz, ?)",
+        "INSERT INTO subscription_provider_history (provider_subscription_id, subscription_id,"
+            + " operation_kind, request_id, provider_operation_id, role, effective_at,"
+            + " evidence_digest) VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical',"
+            + " ?::timestamptz, ?)",
         providerId,
         creation.subscriptionId(),
         creation.requestId(),
@@ -120,10 +123,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         utc(invoice.capturedAt()),
         invoice.digest());
     dsl.execute(
-        "INSERT INTO subscription_first_invoices (subscription_id, creation_request_id, tenant_id, account_uuid, payment_instrument_id, "
-            + "instrument_version, provider_subscription_id, provider_customer_id, provider_payment_method_id, invoice_id, payment_intent_id, amount, currency, "
-            + "quote_digest, provider_price_id, provider_quantity, billing_policy_version, billing_policy_digest, livemode, captured_at, expires_at, tuple_digest) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?)",
+        "INSERT INTO subscription_first_invoices (subscription_id, creation_request_id, tenant_id,"
+            + " account_uuid, payment_instrument_id, instrument_version, provider_subscription_id,"
+            + " provider_customer_id, provider_payment_method_id, invoice_id, payment_intent_id,"
+            + " amount, currency, quote_digest, provider_price_id, provider_quantity,"
+            + " billing_policy_version, billing_policy_digest, livemode, captured_at, expires_at,"
+            + " tuple_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+            + " ?::timestamptz, ?::timestamptz, ?)",
         invoice.subscriptionId(),
         invoice.creationRequestId(),
         invoice.tenantId(),
@@ -147,15 +153,17 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         utc(invoice.expiresAt()),
         invoice.digest());
     if (dsl.execute(
-            "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ? "
-                + "AND row_version = ? AND provider_subscription_id IS NULL AND status = 'provisioning' AND superseded_at IS NULL",
+            "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1"
+                + " WHERE subscription_id = ? AND row_version = ? AND provider_subscription_id IS"
+                + " NULL AND status = 'provisioning' AND superseded_at IS NULL",
             providerId,
             creation.subscriptionId(),
             current.rowVersion())
         != 1) throw awaitingPaymentRefused();
     if (dsl.execute(
-            "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version = row_version + 1 "
-                + "WHERE request_id = ? AND phase = 'CLAIMED' AND last_attempt_id = ?",
+            "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version ="
+                + " row_version + 1 WHERE request_id = ? AND phase = 'CLAIMED' AND last_attempt_id"
+                + " = ?",
             creation.requestId(),
             dispatch.claim().attemptId())
         != 1) throw awaitingPaymentRefused();
@@ -255,7 +263,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (invoice == null) throw refused();
     var row =
         dsl.fetchOne(
-            "SELECT row_version FROM subscription WHERE subscription_id = ? AND account_uuid = ? AND superseded_at IS NULL",
+            "SELECT row_version FROM subscription WHERE subscription_id = ? AND account_uuid = ?"
+                + " AND superseded_at IS NULL",
             subscriptionId,
             actor);
     if (!invoice.ownerAccountId().equals(actor) || row == null) throw refused();
@@ -267,7 +276,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     requireOwner(subscriptionId, actor);
     return Objects.requireNonNull(
             dsl.fetchOne(
-                "SELECT row_version FROM subscription WHERE subscription_id = ? AND superseded_at IS NULL",
+                "SELECT row_version FROM subscription WHERE subscription_id = ? AND superseded_at"
+                    + " IS NULL",
                 subscriptionId))
         .get("row_version", Long.class);
   }
@@ -276,7 +286,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Record row =
         dsl.fetchOne(
-            "SELECT request_id FROM subscription_first_invoice_confirmations WHERE subscription_id = ?",
+            "SELECT request_id FROM subscription_first_invoice_confirmations WHERE subscription_id"
+                + " = ?",
             subscriptionId);
     return row == null ? null : row.get("request_id", UUID.class);
   }
@@ -285,7 +296,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     return Objects.requireNonNull(
             dsl.fetchOne(
-                "SELECT COALESCE(MAX(authorization_version), 0) AS version FROM subscription_first_invoice_authorizations WHERE subscription_id = ?",
+                "SELECT COALESCE(MAX(authorization_version), 0) AS version FROM"
+                    + " subscription_first_invoice_authorizations WHERE subscription_id = ?",
                 subscriptionId))
         .get("version", Long.class);
   }
@@ -294,7 +306,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Record row =
         dsl.fetchOne(
-            "SELECT lifecycle_request_id FROM subscription_first_invoice_completions WHERE subscription_id = ?",
+            "SELECT lifecycle_request_id FROM subscription_first_invoice_completions WHERE"
+                + " subscription_id = ?",
             subscriptionId);
     return row != null && completed(subscriptionId, row.get("lifecycle_request_id", UUID.class));
   }
@@ -320,7 +333,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !actor.equals(reauthentication.accountId())) throw refused();
     Record existing =
         dsl.fetchOne(
-            "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ? FOR UPDATE",
+            "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ? FOR"
+                + " UPDATE",
             subscriptionId);
     if (existing != null) {
       if (!requestId.equals(existing.get("request_id", UUID.class))
@@ -341,8 +355,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                     reauthentication.recentAgeSeconds() - reauthentication.maxClockSkewSeconds()));
     if (!now().isBefore(validUntil)) throw refused();
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_confirmations (request_id, subscription_id, account_uuid, tuple_digest, expected_row_version, "
-            + "reauthentication_evidence_id, provider_idempotency_id, lifecycle_request_id, audit_event_id, consented_at, valid_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz)",
+        "INSERT INTO subscription_first_invoice_confirmations (request_id, subscription_id,"
+            + " account_uuid, tuple_digest, expected_row_version, reauthentication_evidence_id,"
+            + " provider_idempotency_id, lifecycle_request_id, audit_event_id, consented_at,"
+            + " valid_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz)",
         requestId,
         subscriptionId,
         actor,
@@ -355,7 +371,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         utc(now()),
         utc(validUntil));
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_dispatches (request_id, subscription_id, authorized_at) VALUES (?, ?, ?::timestamptz)",
+        "INSERT INTO subscription_first_invoice_dispatches (request_id, subscription_id,"
+            + " authorized_at) VALUES (?, ?, ?::timestamptz)",
         requestId,
         subscriptionId,
         utc(now()));
@@ -387,7 +404,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     Record original =
         Objects.requireNonNull(
             dsl.fetchOne(
-                "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ? FOR UPDATE",
+                "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ?"
+                    + " FOR UPDATE",
                 subscriptionId));
     if (!requestId.equals(original.get("request_id", UUID.class))
         || requestId.equals(authorizationRequestId)
@@ -431,7 +449,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
   private Record authorization(UUID authorizationRequestId) {
     return dsl.fetchOne(
-        "SELECT * FROM subscription_first_invoice_authorizations WHERE authorization_request_id = ?",
+        "SELECT * FROM subscription_first_invoice_authorizations WHERE authorization_request_id ="
+            + " ?",
         authorizationRequestId);
   }
 
@@ -443,7 +462,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       AccountRecentReauthenticationEvidence evidence,
       Instant validUntil) {
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_authorizations (authorization_request_id, request_id, subscription_id, authorization_version, reauthentication_evidence_id, consented_at, valid_until) VALUES (?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz)",
+        "INSERT INTO subscription_first_invoice_authorizations (authorization_request_id,"
+            + " request_id, subscription_id, authorization_version, reauthentication_evidence_id,"
+            + " consented_at, valid_until) VALUES (?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz)",
         authorizationRequestId,
         original.get("request_id"),
         invoice.subscriptionId(),
@@ -524,12 +545,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
    * Commits before provider POST. Any lost response, including a crash after this claim, fences all
    * later POSTs permanently; provider observation/signed completion must resolve that outcome.
    */
-  public CommandClaim claimCommand(ConfirmationDispatch dispatch, UUID actor) {
+  public CommandClaim claimCommand(
+      ConfirmationDispatch dispatch, UUID actor, Duration transportBudget) {
     transaction();
+    long budgetMillis = requireTransportBudgetMillis(transportBudget);
     var invoice = requireOwner(dispatch.invoice().subscriptionId(), actor);
     requireCheckoutCurrent(invoice);
     requireAwaitingPayment(invoice, dispatch.expectedRowVersion());
     Record auth = Objects.requireNonNull(authorization(dispatch.authorizationRequestId()));
+    Instant validUntil = instant(auth, "valid_until");
     if (!dispatch.independentlyRead()
         || !dispatch.requestId().equals(auth.get("request_id", UUID.class))
         || !dispatch
@@ -537,15 +561,63 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             .equals(auth.get("reauthentication_evidence_id", UUID.class))
         || dispatch.authorizationVersion() != auth.get("authorization_version", Long.class)
         || dispatch.authorizationVersion() != authorizationVersion(invoice.subscriptionId())
-        || !now().isBefore(instant(auth, "valid_until"))) throw refused();
+        || !dispatch.validUntil().equals(validUntil)
+        || !now().isBefore(validUntil)) throw refused();
+    // Preserve the consent clock for the journal and enforce the transport budget with database
+    // wall time.
     int inserted =
         dsl.execute(
-            "INSERT INTO subscription_first_invoice_command_claims (request_id, subscription_id, authorization_request_id, claimed_at) VALUES (?, ?, ?, ?::timestamptz) ON CONFLICT (request_id) DO NOTHING",
+            """
+            INSERT INTO subscription_first_invoice_command_claims
+                (request_id, subscription_id, authorization_request_id, claimed_at)
+            SELECT ?, ?, ?, ?::timestamptz
+            WHERE clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz
+            ON CONFLICT (request_id) DO NOTHING
+            """,
             dispatch.requestId(),
             invoice.subscriptionId(),
             dispatch.authorizationRequestId(),
-            utc(now()));
+            utc(now()),
+            budgetMillis,
+            utc(validUntil));
     return inserted == 1 ? new CommandClaim(dispatch) : null;
+  }
+
+  /** Final Account authorization ordered against renewal by the subscription lifecycle locks. */
+  public void authorizeClaimedDispatch(
+      ConfirmationDispatch dispatch,
+      CommandClaim claim,
+      UUID actor,
+      AccountRecentReauthenticationEvidence evidence,
+      Duration transportBudget) {
+    transaction();
+    long budgetMillis = requireTransportBudgetMillis(transportBudget);
+    if (claim.dispatch != dispatch || claim.available.get()) throw refused();
+    validateHandoffAuthorization(dispatch, actor, evidence);
+    Record currentClaim =
+        dsl.fetchOne(
+            """
+            SELECT request_id FROM subscription_first_invoice_command_claims
+            WHERE request_id = ? AND subscription_id = ? AND authorization_request_id = ?
+              AND created_transaction_id <> txid_current()
+              AND clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz
+            """,
+            dispatch.requestId(),
+            dispatch.invoice().subscriptionId(),
+            dispatch.authorizationRequestId(),
+            budgetMillis,
+            utc(dispatch.validUntil()));
+    if (currentClaim == null) throw refused();
+  }
+
+  private static long requireTransportBudgetMillis(Duration transportBudget) {
+    long budgetMillis = transportBudget.toMillis();
+    if (budgetMillis <= 0
+        || budgetMillis > 2L * Integer.MAX_VALUE
+        || !transportBudget.equals(Duration.ofMillis(budgetMillis))) {
+      throw new IllegalArgumentException("Bounded whole-millisecond transport budget required");
+    }
+    return budgetMillis;
   }
 
   void requireAwaitingPayment(AccountHostingFirstInvoicePayment invoice, long expectedVersion) {
@@ -574,8 +646,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         JSON.readTree(verified.rawPayload()).path("data").path("object").path("id").asText();
     Record row =
         dsl.fetchOne(
-            "SELECT c.* FROM subscription_first_invoice_confirmations c "
-                + "JOIN subscription_first_invoices i USING (subscription_id) WHERE i.payment_intent_id = ?",
+            "SELECT c.* FROM subscription_first_invoice_confirmations c JOIN"
+                + " subscription_first_invoices i USING (subscription_id) WHERE i.payment_intent_id"
+                + " = ?",
             intent);
     if (row == null) return Optional.empty();
     var invoice = Objects.requireNonNull(find(row.get("subscription_id", UUID.class)));
@@ -587,11 +660,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Record row =
         dsl.fetchOne(
-            "SELECT c.receipt_digest AS completed_digest, r.receipt_digest AS actual_digest, r.receipt_payload, "
-                + "c.tuple_digest, a.payload AS audit_payload, a.payload_digest AS audit_digest "
-                + "FROM subscription_first_invoice_completions c JOIN subscription_lifecycle_receipts r "
-                + "ON r.request_id = c.lifecycle_request_id JOIN account_audit_outbox a ON a.audit_event_id = c.audit_event_id "
-                + "WHERE c.subscription_id = ? AND c.lifecycle_request_id = ?",
+            "SELECT c.receipt_digest AS completed_digest, r.receipt_digest AS actual_digest,"
+                + " r.receipt_payload, c.tuple_digest, a.payload AS audit_payload, a.payload_digest"
+                + " AS audit_digest FROM subscription_first_invoice_completions c JOIN"
+                + " subscription_lifecycle_receipts r ON r.request_id = c.lifecycle_request_id JOIN"
+                + " account_audit_outbox a ON a.audit_event_id = c.audit_event_id WHERE"
+                + " c.subscription_id = ? AND c.lifecycle_request_id = ?",
             subscriptionId,
             lifecycleRequestId);
     if (row == null) return false;
@@ -616,8 +690,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     JsonNode object = JSON.readTree(verified.rawPayload()).path("data").path("object");
     Record row =
         dsl.fetchOne(
-            "SELECT c.* FROM subscription_first_invoice_confirmations c JOIN subscription_first_invoices i USING (subscription_id) "
-                + "WHERE i.payment_intent_id = ? FOR UPDATE OF c",
+            "SELECT c.* FROM subscription_first_invoice_confirmations c JOIN"
+                + " subscription_first_invoices i USING (subscription_id) WHERE i.payment_intent_id"
+                + " = ? FOR UPDATE OF c",
             object.path("id").asText());
     if (row == null) throw refused();
     var invoice = Objects.requireNonNull(find(row.get("subscription_id", UUID.class)));
@@ -637,8 +712,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !isFreshObservation(observed, clock.instant())) throw refused();
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id, provider_event_id, event_payload_digest, tuple_digest, observed_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?::timestamptz) ON CONFLICT (request_id) DO NOTHING",
+        "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id,"
+            + " provider_event_id, event_payload_digest, tuple_digest, observed_at) VALUES (?, ?,"
+            + " ?, ?, ?, ?::timestamptz) ON CONFLICT (request_id) DO NOTHING",
         row.get("request_id"),
         invoice.subscriptionId(),
         intake.providerEventId(),

@@ -13,6 +13,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
@@ -108,7 +109,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             null);
     verify(lifecycle, never()).readCurrent(invoice.tenantId());
     delivery.verify(payments).completed(subscriptionId, lifecycleRequestId);
-    verify(provider, never()).confirm(any(), any());
+    verify(provider, never()).confirm(any(), any(), any());
     verifyNoInteractions(actors, reauthentication);
   }
 
@@ -252,11 +253,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             account, original, authorization, subscription, 3, 1, "tuple", proof))
         .thenReturn(prepared);
     when(payments.readDispatch(prepared, account)).thenReturn(dispatch);
-    when(payments.claimCommand(dispatch, account)).thenReturn(null);
+    var transportBudget = Duration.ofSeconds(2);
+    when(provider.confirmationTransportBudget()).thenReturn(transportBudget);
+    when(payments.claimCommand(dispatch, account, transportBudget)).thenReturn(null);
     var noHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(noHandoff.status()).thenReturn("AUTHORIZED_NOT_CONFIRMED");
     when(noHandoff.clientSecret()).thenReturn(null);
-    when(provider.confirm(eq(dispatch), any()))
+    when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
           java.util.function.Supplier<
                   net.firedevops.firemud.accountservice.repository
@@ -274,7 +277,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             proof, account, AccountRecentReauthenticationPolicy.BILLING_PURPOSE, authorization);
     verify(reauthentication, times(3))
         .requireCurrentBillingEvidenceLocked(evidenceId, account, authorization);
-    verify(payments).claimCommand(dispatch, account);
+    verify(payments).claimCommand(dispatch, account, transportBudget);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
@@ -307,7 +310,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var providerHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(providerHandoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
     var currentAuthorizationVersion = new AtomicLong(1);
-    when(provider.confirm(eq(dispatch), any()))
+    when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
           currentAuthorizationVersion.incrementAndGet();
           return providerHandoff;
@@ -329,9 +332,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     var handoff = inOrder(payments, provider);
     handoff.verify(payments).readDispatch(dispatch, account);
-    handoff.verify(provider).confirm(eq(dispatch), any());
+    handoff.verify(provider).confirm(eq(dispatch), any(), any());
     handoff.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
-    verify(payments, never()).claimCommand(any(), any());
+    verify(payments, never()).claimCommand(any(), any(), any());
   }
 
   private static ConfirmationDispatch signedCandidate() {
