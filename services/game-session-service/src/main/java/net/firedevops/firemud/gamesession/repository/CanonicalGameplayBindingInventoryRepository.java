@@ -46,6 +46,7 @@ import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocation
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -77,14 +78,39 @@ public final class CanonicalGameplayBindingInventoryRepository {
   private static final String ISSUER_BOOTSTRAP_INTENT =
       "game_session_canonical_issuer_layout_bootstrap_intent";
   private final DSLContext dsl;
+  private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
 
   CanonicalGameplayBindingInventoryRepository forBudget(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl));
+    return new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl), budget);
   }
 
   CanonicalGameplayBindingInventoryRepository(DSLContext dsl) {
+    this(dsl, null);
+  }
+
+  private CanonicalGameplayBindingInventoryRepository(
+      DSLContext dsl, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     this.dsl = Objects.requireNonNull(dsl, "dsl");
+    this.budget = budget;
+  }
+
+  private void beginReadOnlySnapshot(DSLContext transaction) {
+    transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    if (budget != null) budget.boundReadOnlyTransaction(transaction);
+  }
+
+  private <T> T readWithinTransferBudget(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
+    try {
+      return read.apply(forBudget(budget));
+    } catch (DataAccessException failure) {
+      if ("57014".equals(failure.sqlState()) || "25P04".equals(failure.sqlState())) {
+        throw CanonicalGameplayOriginalNewCapacityExecutionBudget.unavailable();
+      }
+      throw failure;
+    }
   }
 
   /** Handoff reads retain this repository's exact provider and the caller's frozen deadline. */
@@ -94,9 +120,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
     requireNoAmbientTransaction();
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-        clock,
-        absoluteDeadlineMillis,
-        budget -> read.apply(new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl))));
+        clock, absoluteDeadlineMillis, budget -> readWithinTransferBudget(budget, read));
   }
 
   <T> T withinTransferRead(
@@ -109,7 +133,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
         clock,
         absoluteDeadlineMillis,
         enclosingDeadline,
-        budget -> read.apply(new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl))),
+        budget -> readWithinTransferBudget(budget, read),
         null);
   }
 
@@ -119,7 +143,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(retainedBudget, "retainedBudget").check();
-    return read.apply(new CanonicalGameplayBindingInventoryRepository(retainedBudget.sql(dsl)));
+    return readWithinTransferBudget(retainedBudget, read);
   }
 
   CanonicalGameplayBindingTransitionSnapshot prepare(
@@ -321,7 +345,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
     Objects.requireNonNull(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
-      transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      beginReadOnlySnapshot(transaction);
       return loadProvisionalCasEvidence(transaction, transitionId, false);
     });
   }
@@ -1026,7 +1050,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       DSLContext transaction = DSL.using(configuration);
       boolean topologyOnly = purpose == OriginalNewSourcePurpose.REGION_TOPOLOGY;
       if (topologyOnly) {
-        transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        beginReadOnlySnapshot(transaction);
       }
       String lock = topologyOnly ? "" : " FOR UPDATE";
       BigInteger revision =
@@ -1266,7 +1290,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
     var selected =
         dsl.transactionResult(configuration -> {
           var transaction = DSL.using(configuration);
-          transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+          beginReadOnlySnapshot(transaction);
           Record row = readTransition(transaction, transitionId);
           if (row == null) throw conflict("Region transfer original transition is missing");
           String status = row.get("status", String.class);
@@ -1365,7 +1389,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
     }
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
-      transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      beginReadOnlySnapshot(transaction);
       Record row = readTransition(transaction, transitionId);
       if (row == null) throw conflict("Region transfer original transition is missing");
       if (!"ABORTED".equals(row.get("status", String.class))) return Optional.empty();

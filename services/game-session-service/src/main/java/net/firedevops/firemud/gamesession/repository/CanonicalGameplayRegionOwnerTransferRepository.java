@@ -993,24 +993,22 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       UUID transferId,
       long targetOrdinal,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return readProtected(budget, tx -> readCurrent(tx, transferId, targetOrdinal));
+  }
+
+  private <T> T readProtected(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget, Function<DSLContext, T> read) {
     try {
       return budget
           .sql(dsl)
           .transactionResult(configuration -> {
             DSLContext transaction = DSL.using(configuration);
             transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-            // Retiring the JDBC connection does not necessarily interrupt a backend lock wait.
-            long timeoutMillis = budget.remainingMillis();
-            transaction.fetchSingle(
-                "SELECT set_config('statement_timeout', LEAST(?::bigint,"
-                    + " COALESCE(NULLIF(setting::bigint, 0), ?::bigint))::text, true)"
-                    + " FROM pg_settings WHERE name='statement_timeout'",
-                timeoutMillis,
-                timeoutMillis);
-            return readCurrent(transaction, transferId, targetOrdinal);
+            budget.boundReadOnlyTransaction(transaction);
+            return read.apply(transaction);
           });
     } catch (DataAccessException failure) {
-      if (!"57014".equals(failure.sqlState())) throw failure;
+      if (!"57014".equals(failure.sqlState()) && !"25P04".equals(failure.sqlState())) throw failure;
       throw new CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException(
           "Protected transfer observation SQL was cancelled");
     }
@@ -1072,9 +1070,8 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       UUID transitionId,
       CanonicalGameplayTenantGameplayTagRepository sourceTags,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return sourceTags
-        .withCapacityExecutionDsl(budget.sql(dsl))
-        .readAssignmentForRetainedCapacityExecution(transitionId);
+    return readProtected(
+        budget, tx -> sourceTags.readAssignmentForRetainedCapacityExecution(tx, transitionId));
   }
 
   private static Record observationCurrent(DSLContext tx, UUID id) {

@@ -12,6 +12,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Preparation;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
@@ -74,9 +75,8 @@ public final class AccountHostingSubscriptionProvisioningService {
           Objects.requireNonNull(
               transaction.execute(status -> repository.readProviderDispatch(prepared)));
     } catch (FenceRejectedException refused) {
-      // Retention may have committed after the first read but before dispatch was fenced.
-      return recoverOrDefer(
-          claim, new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null));
+      // Preserve an exact invoice or resume the original cancellation before deferring the claim.
+      return recoverDispatchFence(claim, lifecycleRequestId);
     }
     requireNoAmbientTransaction();
     var located = provider.provision(dispatch);
@@ -113,6 +113,34 @@ public final class AccountHostingSubscriptionProvisioningService {
     return qualifyFirstInvoice(dispatch.claim(), providerId, observed, retained, pendingReason);
   }
 
+  private Result recoverDispatchFence(ProvisioningClaim claim, UUID lifecycleRequestId) {
+    var pending = new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null);
+    DispatchFenceReadback readback;
+    try {
+      readback =
+          Objects.requireNonNull(
+              transaction.execute(status -> {
+                var invoice = firstInvoices.findAwaitingPayment(claim);
+                return invoice != null
+                    ? new DispatchFenceReadback(invoice, null)
+                    : new DispatchFenceReadback(
+                        null, repository.resumeProvisioningCancellation(claim, lifecycleRequestId));
+              }));
+    } catch (FenceRejectedException refused) {
+      return new Pending(Disposition.WAITING, pending);
+    }
+    if (readback.invoice() != null) return new AwaitingPayment(readback.invoice());
+    if (readback.cancellation() == null) return deferOrRecover(claim, pending);
+    try {
+      return observeCancellation(readback.cancellation());
+    } catch (FenceRejectedException refused) {
+      return cancellationFenceRejected();
+    }
+  }
+
+  private record DispatchFenceReadback(
+      AccountHostingFirstInvoicePayment invoice, Preparation cancellation) {}
+
   private Result reconcileCancellation(
       ProvisioningClaim claim,
       UUID lifecycleRequestId,
@@ -127,26 +155,34 @@ public final class AccountHostingSubscriptionProvisioningService {
                       claim.subscriptionRowVersion(),
                       located.providerSubscriptionId(),
                       claim.attemptId())));
-      if (prepared.outcome() != Outcome.READY) {
-        return new CancellationReconciliation(prepared.result());
-      }
-      requireNoAmbientTransaction();
-      var fresh = firstInvoiceProvider.observeSubscription(prepared.binding());
-      if (fresh instanceof ObservedSubscription observed && !observed.providerStatusIsCanceled()) {
-        // The lifecycle attempt remains held under its own lease and retry budget.
-        return new CancellationReconciliation(
-            new TransitionResult(
-                lifecycleRequestId, Outcome.RECONCILING, 0, "TERMINAL_CANCELLATION_UNCONFIRMED"));
-      }
-      var transition =
-          Objects.requireNonNull(transaction.execute(status -> repository.apply(prepared, fresh)));
-      return new CancellationReconciliation(transition);
+      return observeCancellation(prepared);
     } catch (FenceRejectedException refused) {
-      // A competing invoice or lifecycle commit may have taken ownership of this exact claim.
-      return new Pending(
-          Disposition.WAITING,
-          new StripeHostingSubscriptionProvisioner.Pending("CANCELLATION_FENCE_REJECTED", null));
+      return cancellationFenceRejected();
     }
+  }
+
+  private CancellationReconciliation observeCancellation(Preparation prepared) {
+    if (prepared.outcome() != Outcome.READY) {
+      return new CancellationReconciliation(prepared.result());
+    }
+    requireNoAmbientTransaction();
+    var fresh = firstInvoiceProvider.observeSubscription(prepared.binding());
+    if (fresh instanceof ObservedSubscription observed && !observed.providerStatusIsCanceled()) {
+      // The lifecycle attempt remains held under its own lease and retry budget.
+      return new CancellationReconciliation(
+          new TransitionResult(
+              prepared.requestId(), Outcome.RECONCILING, 0, "TERMINAL_CANCELLATION_UNCONFIRMED"));
+    }
+    var transition =
+        Objects.requireNonNull(transaction.execute(status -> repository.apply(prepared, fresh)));
+    return new CancellationReconciliation(transition);
+  }
+
+  private static Pending cancellationFenceRejected() {
+    // A competing invoice or lifecycle commit may have taken ownership of this exact claim.
+    return new Pending(
+        Disposition.WAITING,
+        new StripeHostingSubscriptionProvisioner.Pending("CANCELLATION_FENCE_REJECTED", null));
   }
 
   private Result qualifyFirstInvoice(

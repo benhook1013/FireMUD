@@ -1329,7 +1329,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
       // Timestamp the caller's own return, independent of when the asserting thread resumes.
       assertThat(elapsed.get())
-          .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofSeconds(2).toNanos() - 1);
+          .as("transfer read observes the effective one-second acquisition cutoff")
+          .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofMillis(1400).toNanos());
       verifyNoInteractions(connection);
     }
   }
@@ -1424,7 +1425,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
       // Timestamp the caller's own return, independent of when the asserting thread resumes.
       assertThat(elapsed.get())
-          .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofSeconds(2).toNanos() - 1);
+          .as("status read observes the effective one-second acquisition cutoff")
+          .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofMillis(1400).toNanos());
       verifyNoInteractions(connection);
     }
   }
@@ -1473,11 +1475,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
-  void activeStatementCancellationFinishesBeforePoolReturn() throws Exception {
-    ConnectionProvider provider = mock();
+  void stalledStatementCancellationAllowsRetirementButPreventsPoolReturn() throws Exception {
+    ConnectionProvider delegate = mock();
+    var provider = new ControlledConnectionProvider(delegate);
     PreparedStatement statement = mock();
     Connection connection = preparedConnection(statement);
-    when(provider.acquire()).thenReturn(connection);
+    when(delegate.acquire()).thenReturn(connection);
     CountDownLatch executing = new CountDownLatch(1), finishExecution = new CountDownLatch(1);
     CountDownLatch cancelling = new CountDownLatch(1), finishCancellation = new CountDownLatch(1);
     CountDownLatch cancelled = new CountDownLatch(1), released = new CountDownLatch(1);
@@ -1509,10 +1512,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               released.countDown();
               return null;
             })
-        .when(provider)
+        .when(delegate)
         .release(connection);
     // Initialize the fixture DSL before starting the execution/cancellation budget.
     DSLContext dsl = source(provider);
+    int availableBefore = operationPermits().availablePermits();
     long started = System.nanoTime();
     try (var caller =
         new WatchdogCaller(
@@ -1529,30 +1533,29 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(3500);
       assertThat(executing.await(1, TimeUnit.SECONDS)).isTrue();
       assertThat(cancelling.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(provider.retirementAttempted.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(provider.retired(connection)).isTrue();
       finishExecution.countDown();
       org.awaitility.Awaitility.await()
           .atMost(2, TimeUnit.SECONDS)
           .untilAsserted(() -> {
             Thread worker = executionThread.get();
             assertThat(worker).isNotNull();
-            assertThat(worker.getState()).isEqualTo(Thread.State.BLOCKED);
+            assertThat(worker.getState()).isEqualTo(Thread.State.WAITING);
             assertThat(
                     java.util.Arrays.stream(worker.getStackTrace())
                         .anyMatch(frame ->
                             frame.getClassName().contains("$OwnedConnection")
-                                && (frame.getMethodName().startsWith("lambda$statement$")
-                                    || frame.getMethodName().equals("release"))))
+                                && frame.getMethodName().equals("release")))
                 .isTrue();
           });
-      verify(provider, never()).release(connection);
-      assertThat(finishCancellation.getCount())
-          .as("cancellation still owns the connection custody monitor")
-          .isEqualTo(1);
+      verify(delegate, never()).release(connection);
+      assertThat(operationPermits().availablePermits()).isEqualTo(availableBefore - 1);
       finishCancellation.countDown();
       assertThat(cancelled.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(released.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(orderingViolation).isFalse();
-      verify(provider, timeout(2000)).release(connection);
+      verify(delegate, timeout(2000)).release(connection);
       verify(statement).cancel();
       verify(statement).setQueryTimeout(anyInt());
     }

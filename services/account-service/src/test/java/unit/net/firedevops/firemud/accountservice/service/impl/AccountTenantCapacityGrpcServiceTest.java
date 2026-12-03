@@ -650,6 +650,25 @@ class AccountTenantCapacityGrpcServiceTest {
         .thenReturn(evaluation);
 
     PlatformTransactionManager transactions = mock();
+    Runnable endReadTransaction =
+        () -> {
+          TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
+          TransactionSynchronizationManager.setActualTransactionActive(false);
+        };
+    doAnswer(
+            invocation -> {
+              endReadTransaction.run();
+              return null;
+            })
+        .when(transactions)
+        .commit(any());
+    doAnswer(
+            invocation -> {
+              endReadTransaction.run();
+              return null;
+            })
+        .when(transactions)
+        .rollback(any());
     when(transactions.getTransaction(any(TransactionDefinition.class)))
         .thenAnswer(invocation -> {
           var definition = invocation.getArgument(0, TransactionDefinition.class);
@@ -672,6 +691,29 @@ class AccountTenantCapacityGrpcServiceTest {
             mock(Clock.class),
             "prod");
     StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              return null;
+            })
+        .when(observer)
+        .onNext(any());
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              return null;
+            })
+        .when(observer)
+        .onCompleted();
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly())
+                  .isFalse();
+              return null;
+            })
+        .when(observer)
+        .onError(any());
     try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionReservation(

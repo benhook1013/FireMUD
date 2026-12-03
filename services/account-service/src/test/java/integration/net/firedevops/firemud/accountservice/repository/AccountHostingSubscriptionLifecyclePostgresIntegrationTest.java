@@ -3202,14 +3202,27 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             new DataSourceTransactionManager(c.source()));
     var signed = checkout.signedSuccess();
     var result = owner.completeSigned(signed.payload(), signed.signature());
-    assertThat(result.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
+    if (effectiveCancellation) {
+      assertThat(result.state()).isEqualTo("RECONCILING");
+      assertThat(result.reason()).isEqualTo("TERMINAL_CANCELLATION_UNCONFIRMED");
+      assertThat(count(c, "subscription_lifecycle_operator_outbox")).isZero();
+      assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
+      assertThat(count(c, "subscription_first_invoice_completions")).isZero();
+      f.transport().json = response(f, "canceled");
+    } else {
+      assertThat(result.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
+    }
     assertThat(result.requestId()).isEqualTo(paid.requestId());
 
     f.clock().advance(Duration.ofSeconds(1));
     var redelivery = checkout.signedSuccess();
     assertThat(redelivery.payload()).isEqualTo(signed.payload());
+    var confirmed = owner.completeSigned(redelivery.payload(), redelivery.signature());
+    assertThat(confirmed.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
+    assertThat(confirmed.requestId()).isEqualTo(paid.requestId());
+    assertThat(confirmed.reason()).isEqualTo("PAID_FIRST_INVOICE_PROVIDER_CANCELED");
     assertThat(owner.completeSigned(redelivery.payload(), redelivery.signature()))
-        .isEqualTo(result);
+        .isEqualTo(confirmed);
     assertThat(checkout.confirmations()).isOne();
     assertThat(count(c, "subscription_lifecycle_operator_outbox")).isOne();
     assertThat(

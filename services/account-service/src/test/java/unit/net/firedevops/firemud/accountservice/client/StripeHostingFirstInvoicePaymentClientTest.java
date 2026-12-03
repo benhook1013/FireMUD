@@ -741,6 +741,24 @@ class StripeHostingFirstInvoicePaymentClientTest {
     }
   }
 
+  @Test
+  void captureRefusesIntentAmountThatDiffersFromOtherwiseExactOpenInvoice() {
+    var binding = initialBinding();
+    var transport =
+        new Transport(
+            subscription(binding, NOW.minusSeconds(60).getEpochSecond()),
+            invoice("requires_confirmation")
+                .replace(
+                    "\"amount\":2400,\"amount_received\":0",
+                    "\"amount\":2500,\"amount_received\":0"));
+
+    assertThatThrownBy(() -> client(transport).capture(provisioningDispatch(binding), "sub_exact"))
+        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(transport.paths)
+        .containsExactly("/v1/subscriptions/sub_exact", "/v1/invoices/in_exact");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
   @ParameterizedTest
   @MethodSource("invalidPaymentIntentIds")
   void invalidPaymentIntentIdReturnsTypedProviderRefusalDuringCapture(String paymentIntentId) {
@@ -903,7 +921,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
     assertThatThrownBy(() ->
             client(transport)
                 .confirm(
-                    mock(ConfirmationDispatch.class),
+                    unindependentlyReadDispatch(),
                     StripeHostingFirstInvoicePaymentClientTest::claim,
                     claim -> {}))
         .isInstanceOf(IllegalStateException.class);
@@ -922,6 +940,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
                 .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
     when(claim.takePermission(org.mockito.ArgumentMatchers.any())).thenReturn(true, false);
     return claim;
+  }
+
+  private static ConfirmationDispatch unindependentlyReadDispatch() {
+    var dispatch = dispatch();
+    when(dispatch.independentlyRead()).thenReturn(false);
+    return dispatch;
   }
 
   private static ConfirmationDispatch dispatch() {

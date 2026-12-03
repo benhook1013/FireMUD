@@ -1806,15 +1806,20 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           }
         };
     redis.ownerClient().addListener(listener);
+    Throwable attemptFailure = null;
     try {
       attempt.run();
+    } catch (RuntimeException | Error failure) {
+      attemptFailure = failure;
+      throw failure;
     } finally {
       redis.ownerClient().removeListener(listener);
       var command = acquireCommand.get();
       if (command != null) {
         throw new AssertionError(
             "Compatibility takeover submitted a lease acquire with result "
-                + command.getOutput().get());
+                + command.getOutput().get(),
+            attemptFailure);
       }
     }
   }
