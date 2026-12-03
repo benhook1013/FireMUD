@@ -170,11 +170,16 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     long deadline = operationClock.millis() + suppliedMillis;
     var transferOwner = mock(CanonicalGameplayRegionOwnerTransferCoordinator.class);
     var effectiveCutoff = new AtomicReference<Deadline>();
+    var physicalRelease = new AtomicReference<CompletableFuture<?>>();
     org.mockito.Mockito.doAnswer(
             invocation -> {
               CanonicalGameplayOriginalNewCapacityExecutionBudget budget =
                   invocation.getArgument(0);
               effectiveCutoff.set(budget.operationDeadline());
+              physicalRelease.set(
+                  (CompletableFuture<?>)
+                      org.springframework.test.util.ReflectionTestUtils.getField(
+                          budget, "physicallyReleased"));
               return invocation.callRealMethod();
             })
         .when(owner)
@@ -209,6 +214,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       blockedSource.release.countDown();
       if (blockedSource.entered.getCount() == 0L) {
         assertThat(blockedSource.exited.await(2, TimeUnit.SECONDS)).isTrue();
+        physicalRelease.get().get(5, TimeUnit.SECONDS);
       }
     }
   }

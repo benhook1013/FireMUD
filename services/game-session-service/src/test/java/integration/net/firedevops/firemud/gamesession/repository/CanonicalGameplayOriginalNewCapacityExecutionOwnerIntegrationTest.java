@@ -548,7 +548,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1;
     var otherSlotsAdmitted = new CountDownLatch(otherSlots);
     var releaseOtherSlots = new CompletableFuture<Void>();
-    try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+    try (AutoCloseable capacityDrain =
+            CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
+                ::awaitAllOperationSlots;
+        var workers = Executors.newVirtualThreadPerTaskExecutor();
         var caller = Context.current().withCancellation()) {
       var busy = new ArrayList<SlotHolder>();
       try (AutoCloseable cleanup =
@@ -682,19 +685,27 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var dsl = fixture.dsl();
     String rowSql =
         "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id = ?";
-    try (var client =
-        new AccountTenantCapacityClient(
-            endpoints,
-            LoopbackMtlsTestPki.placeholderTls(tlsDirectory),
-            channels,
-            request.targetNamespace(),
-            CLOCK)) {
+    try (var inventoryLock =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var client =
+            new AccountTenantCapacityClient(
+                endpoints,
+                LoopbackMtlsTestPki.placeholderTls(tlsDirectory),
+                channels,
+                request.targetNamespace(),
+                CLOCK)) {
+      inventoryLock.setSchema(dsl.fetchSingle("SELECT current_schema()").get(0, String.class));
+      inventoryLock.setAutoCommit(false);
       client.init();
       int otherSlotCount =
           CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1;
       var otherSlotsAdmitted = new CountDownLatch(otherSlotCount);
       var releaseOtherSlots = new CompletableFuture<Void>();
-      try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+      try (AutoCloseable capacityDrain =
+              CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
+                  ::awaitAllOperationSlots;
+          var workers = Executors.newVirtualThreadPerTaskExecutor();
           var context = Context.current().withCancellation()) {
         var busy = new ArrayList<SlotHolder>();
         var probe = new AtomicReference<RuntimeException>();
@@ -717,6 +728,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                             } catch (RuntimeException saturated) {
                               probe.set(saturated);
                             }
+                            // The exact mapping already exists. Unrelated inventory work cannot
+                            // strand the local no-send witness behind its global revision lock.
+                            CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(
+                                DSL.using(inventoryLock, SQLDialect.POSTGRES));
                             context.cancel(new TimeoutException("Controlled expiry after commit"));
                             return claim;
                           })))
@@ -762,17 +777,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               .untilAsserted(() -> assertThat(slots.availablePermits()).isEqualTo(1));
         }
       }
-      var slotsField =
-          CanonicalGameplayOriginalNewCapacityExecutionBudget.class.getDeclaredField("OPERATIONS");
-      slotsField.setAccessible(true);
-      var slots = (java.util.concurrent.Semaphore) slotsField.get(null);
-      org.awaitility.Awaitility.await()
-          .atMost(5, TimeUnit.SECONDS)
-          .untilAsserted(() ->
-              assertThat(slots.availablePermits())
-                  .isEqualTo(
-                      CanonicalGameplayOriginalNewCapacityExecutionBudget
-                          .MAX_IN_FLIGHT_OPERATIONS));
+      inventoryLock.rollback();
       assertThat(owner.authorizeAccountSend(source, request, selected, deadline()))
           .isEqualTo(SendDisposition.EXPIRED_UNSENT);
       verify(channel, never()).newCall(any(), any());
@@ -785,6 +790,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThat(counts.get(0, Long.class)).isEqualTo(1L);
       assertThat(counts.get(1, Long.class)).isZero();
     }
+  }
+
+  private static void awaitAllOperationSlots() {
+    var slots =
+        (java.util.concurrent.Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    org.awaitility.Awaitility.await()
+        .atMost(5, TimeUnit.SECONDS)
+        .until(() ->
+            slots.availablePermits()
+                == CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS);
   }
 
   private static void releaseSlotHolders(

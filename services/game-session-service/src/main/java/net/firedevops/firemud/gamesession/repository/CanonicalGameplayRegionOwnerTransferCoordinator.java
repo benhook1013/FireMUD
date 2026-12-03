@@ -342,23 +342,38 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
     return repository.within(
         deadline,
         monotonicDeadline,
-        budget -> {
-          var completed = repository.completedSuccessor(transferId, ownerInstance, correlation);
-          var firstPage = repository.completedPage(transferId, -1);
-          if (firstPage.isEmpty()) {
-            repository.requireTerminalOnlyCompletion(transferId, completed);
-            return new VerifiedSuccessor(
-                completed.status(),
-                CanonicalGameplayRegionOwnerTransferRepository.Freshness.forOperation(budget));
-          }
-          var freshness =
-              capacity
-                  .forTransferBudget(budget)
-                  .withTransferReadback(reader ->
-                      requireCompletedInventory(transferId, completed, firstPage, budget, reader));
-          freshness.requireLive(clock);
-          return new VerifiedSuccessor(completed.status(), freshness);
-        });
+        budget -> readCompleted(transferId, ownerInstance, correlation, budget));
+  }
+
+  VerifiedSuccessor recoverCompleted(
+      UUID transferId,
+      String ownerInstance,
+      String correlation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return repository.withinAdmitted(
+        budget, admitted -> readCompleted(transferId, ownerInstance, correlation, admitted));
+  }
+
+  private VerifiedSuccessor readCompleted(
+      UUID transferId,
+      String ownerInstance,
+      String correlation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    var completed = repository.completedSuccessor(transferId, ownerInstance, correlation);
+    var firstPage = repository.completedPage(transferId, -1);
+    if (firstPage.isEmpty()) {
+      repository.requireTerminalOnlyCompletion(transferId, completed);
+      return new VerifiedSuccessor(
+          completed.status(),
+          CanonicalGameplayRegionOwnerTransferRepository.Freshness.forOperation(budget));
+    }
+    var freshness =
+        capacity
+            .forTransferBudget(budget)
+            .withTransferReadback(reader ->
+                requireCompletedInventory(transferId, completed, firstPage, budget, reader));
+    freshness.requireLive(clock);
+    return new VerifiedSuccessor(completed.status(), freshness);
   }
 
   /** Rechecks a nonempty completed transfer without mutation or a second operation budget. */

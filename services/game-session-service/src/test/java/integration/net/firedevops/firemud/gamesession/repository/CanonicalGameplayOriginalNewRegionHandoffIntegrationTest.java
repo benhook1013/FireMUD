@@ -371,6 +371,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(liveGrantRecovery.grant.tokenCorrelation())
         .isEqualTo(recovered.grant.tokenCorrelation());
     assertThat(sqlImage()).isEqualTo(completedSql);
+    assertThat(regionFenceSequence()).isEqualTo(completedFenceSequence);
 
     assertThat(restarted.currentBridgeContext(liveGrantRecovery).status()).isEqualTo(durable);
     byte[] fenceKey = ascii(capacityKey(tags.assignmentForTransition(original.transitionId)));

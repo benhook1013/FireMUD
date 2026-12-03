@@ -84,18 +84,25 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       return work.apply(current);
     }
     Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> scoped =
-        budget -> {
-          admitted.set(budget);
-          try {
-            return work.apply(budget);
-          } finally {
-            admitted.remove();
-          }
-        };
+        budget -> withinAdmitted(budget, work);
     return monotonicDeadline == null
         ? CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(clock, deadline, scoped)
         : CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
             clock, deadline, monotonicDeadline, scoped, null);
+  }
+
+  <T> T withinAdmitted(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> work) {
+    noSql();
+    if (admitted.get() != null) throw unavailable();
+    budget.check();
+    admitted.set(budget);
+    try {
+      return work.apply(budget);
+    } finally {
+      admitted.remove();
+    }
   }
 
   @Override
