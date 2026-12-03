@@ -2084,6 +2084,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   void realInitialCanceledEvidenceRetiresOnlyItsHoldAndCommittedReceiptCannotBeDetached() {
     Context c = context("latest");
     Fixture f = fixture(c);
+    Fixture unrelated = fixture(c);
     f.transport().json = response(f, "canceled");
     var canceled = commitInitialProviderCancellation(f);
     assertThat(
@@ -2103,6 +2104,13 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     f.creation().requestId())
                 .get("released_at"))
         .isNotNull();
+    assertThat(
+            one(
+                    c,
+                    "SELECT released_at FROM subscription_instrument_reservations WHERE request_id = ?",
+                    unrelated.creation().requestId())
+                .get("released_at"))
+        .isNull();
     assertSqlState(
         "23514",
         () ->
@@ -2112,6 +2120,45 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     f.creation().subscriptionId()));
     assertThat(f.service().readCurrent(f.creation().tenantId()).subscriptionStatus())
         .isEqualTo(Status.CANCELED);
+  }
+
+  @Test
+  void unpaidCancellationWaitsForOriginalObservationWhenAccountClockIsSlightlyAhead() {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout = prepareFirstInvoice(f);
+    UUID cancellationId = UUID.randomUUID();
+    long version =
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .ownerRowVersion(
+                        checkout.invoice().subscriptionId(), checkout.invoice().ownerAccountId()));
+    one(c, "SELECT pg_sleep_until(?::timestamptz)", f.clock().instant().atOffset(ZoneOffset.UTC));
+    f.transport().json = response(f, "canceled");
+    f.terminalInvoiceTransport()
+        .duringRead(() -> {
+          Instant databaseTime =
+              one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+          f.clock().advanceToAtLeast(databaseTime.plusMillis(500));
+        });
+
+    var result =
+        f.service()
+            .reconcileUnpaidFirstInvoiceCancellation(
+                cancellationId, checkout.invoice().creationRequestId(), version, f.providerId());
+
+    assertThat(result.outcome()).isEqualTo(Outcome.COMMITTED);
+    assertThat(
+            one(
+                    c,
+                    "SELECT observed_at FROM subscription_first_invoice_unclaimed_unpaid_evidence WHERE cancellation_request_id = ?",
+                    cancellationId)
+                .get("observed_at", OffsetDateTime.class)
+                .toInstant())
+        .isEqualTo(f.clock().instant().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
   }
 
   @Test
@@ -2283,6 +2330,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             BEFORE INSERT ON subscription_first_invoice_unclaimed_unpaid_evidence
             FOR EACH ROW EXECUTE FUNCTION shorten_unclaimed_observation_window()
             """);
+    one(c, "SELECT pg_sleep_until(?::timestamptz)", f.clock().instant().atOffset(ZoneOffset.UTC));
     assertSqlState(
         "23514",
         "Unclaimed first-invoice release requires exact fresh terminal unpaid evidence",

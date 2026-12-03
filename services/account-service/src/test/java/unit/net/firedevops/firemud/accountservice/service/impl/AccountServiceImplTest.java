@@ -2285,7 +2285,7 @@ class AccountServiceImplTest {
         .thenReturn(List.of());
     assertTrue(f.characters().isEmpty());
     var membershipOrder =
-        org.mockito.Mockito.inOrder(accountRepository, accountTenantMembershipRepository);
+        org.mockito.Mockito.inOrder(accountRepository, accountTenantMembershipRepository, f.roster);
     membershipOrder
         .verify(accountRepository)
         .lockAdmissionAccounts(f.scope.tenantId(), f.scope.accountId());
@@ -2298,11 +2298,18 @@ class AccountServiceImplTest {
     membershipOrder
         .verify(accountTenantMembershipRepository)
         .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
-    org.mockito.Mockito.verify(f.roster)
+    membershipOrder
+        .verify(f.roster)
         .read(
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.eq(f.scope.accountId()),
             org.mockito.ArgumentMatchers.any());
+    membershipOrder
+        .verify(accountRepository)
+        .lockAdmissionAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
     verifyNoInteractions(accountJoinOperationRepository, accountAuditOutboxRepository);
   }
 

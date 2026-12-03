@@ -580,6 +580,14 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         requestId, creationId, expectedVersion, binding, now(), invoice, confirmationId, null);
   }
 
+  /** Samples database time before any settlement locks are acquired. */
+  public Duration terminalUnpaidObservationClockDelay(TerminalUnpaidObservation unpaid) {
+    requireTransaction();
+    Duration delay =
+        Duration.between(databaseNow(), unpaid.observedAt().truncatedTo(ChronoUnit.MICROS));
+    return delay.isNegative() ? Duration.ZERO : delay;
+  }
+
   /** A nonterminal or ambiguous observation never takes the durable lifecycle fence. */
   public TransitionResult applyUnpaidFirstInvoiceCancellation(
       UnpaidCancellationCapture captured,

@@ -679,6 +679,7 @@ class AccountTenantCapacityOwnerTest {
     EVALUATION_BEFORE_SOURCES,
     DELEGATION_WITH_EVALUATION_DURING_QUALIFICATION,
     CLAIM_AFTER_ACCEPTANCE,
+    PAID_RECEIPT_AFTER_ACCEPTANCE,
     CLAIM_DURING_HISTORY_INSERT
   }
 
@@ -689,7 +690,14 @@ class AccountTenantCapacityOwnerTest {
     boolean delegationExpires =
         expiry == RearmExpiry.DELEGATION_WITH_EVALUATION_DURING_QUALIFICATION;
     boolean stale = evaluationExpires || delegationExpires;
-    var f = new Fixture(false, qualifiedRequest(true));
+    boolean paidReceiptExpires = expiry == RearmExpiry.PAID_RECEIPT_AFTER_ACCEPTANCE;
+    Instant originalPaidCutoff = CapacityAdmissionTestFixture.NOW.plusSeconds(2);
+    var f =
+        new Fixture(
+            false,
+            qualifiedRequest(
+                true, paidReceiptExpires ? originalPaidCutoff.minusMillis(500) : null));
+    if (paidReceiptExpires) f.originalPaidCutoff = originalPaidCutoff;
     f.retained = true;
     var exactSources = qualifySources(f);
     var next =
@@ -713,7 +721,9 @@ class AccountTenantCapacityOwnerTest {
     var claimExpiry =
         stale
             ? sourceTokenExpiry(next).plusSeconds(1)
-            : next.evidence().expiresAt().minusSeconds(1);
+            : paidReceiptExpires
+                ? originalPaidCutoff.plusSeconds(10)
+                : next.evidence().expiresAt().minusSeconds(1);
     when(row.get("recovery_owner", UUID.class)).thenReturn(claimOwner);
     when(row.get("recovery_claim_fence", Long.class)).thenReturn(7L);
     when(row.get("recovery_claim_expires_at", java.time.OffsetDateTime.class))
@@ -744,6 +754,8 @@ class AccountTenantCapacityOwnerTest {
           () -> {
             if (expiry == RearmExpiry.CLAIM_AFTER_ACCEPTANCE) {
               when(f.clock.instant()).thenReturn(claimExpiry);
+            } else if (paidReceiptExpires) {
+              when(f.clock.instant()).thenReturn(originalPaidCutoff);
             }
           });
     }
@@ -767,8 +779,12 @@ class AccountTenantCapacityOwnerTest {
             failure ->
                 assertThat(failure.code())
                     .isEqualTo(
-                        stale ? Failure.CAPACITY_ADMISSION_STALE : Failure.IDEMPOTENCY_CONFLICT));
-    var lockOrder = org.mockito.Mockito.inOrder(f.dsl);
+                        stale
+                            ? Failure.CAPACITY_ADMISSION_STALE
+                            : paidReceiptExpires
+                                ? Failure.ENTITLEMENT_UNAVAILABLE
+                                : Failure.IDEMPOTENCY_CONFLICT));
+    var lockOrder = org.mockito.Mockito.inOrder(f.dsl, f.memberships);
     if (evaluationExpires) {
       verify(f.dsl, never()).fetchOne(startsWith(usageLock), any(Object[].class));
       verifyNoInteractions(f.memberships, f.issuances, f.scopes);
@@ -781,6 +797,8 @@ class AccountTenantCapacityOwnerTest {
           .execute(
               startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
     } else {
+      var player = (TenantCapacityAdmission.PlayerContext) next.context();
+      lockOrder.verify(f.memberships).readCurrent(player.accountId(), player.tenantId());
       lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
       lockOrder
           .verify(f.dsl)
@@ -1455,76 +1473,6 @@ class AccountTenantCapacityOwnerTest {
     verify(f.dsl, times(quotaFull ? 0 : 1))
         .execute(
             startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class));
-  }
-
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void expiryDuringRearmAcceptanceRollsBackBeforeHistoryOrFenceMutation(boolean paidReceiptExpires)
-      throws Exception {
-    Instant originalPaidCutoff = CapacityAdmissionTestFixture.NOW.plusSeconds(2);
-    var f =
-        new Fixture(
-            false,
-            qualifiedRequest(
-                true, paidReceiptExpires ? originalPaidCutoff.minusMillis(500) : null));
-    f.retained = true;
-    if (paidReceiptExpires) f.originalPaidCutoff = originalPaidCutoff;
-    qualifySources(f);
-    var next =
-        new Request(
-                f.request.identity(),
-                UUID.randomUUID(),
-                2,
-                f.request.targetNamespace(),
-                f.request.context(),
-                f.request.operation(),
-                f.request.priorShape(),
-                f.request.requestedShape(),
-                f.request.evidence(),
-                f.request.capacityDelta(),
-                null)
-            .withDigest();
-    Record row =
-        java.util.Objects.requireNonNull(
-            f.dsl.fetchOne("SELECT * FROM account_tenant_capacity_reservations ", new Object[0]));
-    UUID claimOwner = UUID.randomUUID();
-    var claimExpiry = paidReceiptExpires ? originalPaidCutoff.plusSeconds(10) : originalPaidCutoff;
-    when(row.get("recovery_owner", UUID.class)).thenReturn(claimOwner);
-    when(row.get("recovery_claim_fence", Long.class)).thenReturn(7L);
-    when(row.get("recovery_claim_expires_at", java.time.OffsetDateTime.class))
-        .thenReturn(AccountTenantCapacityRepository.at(claimExpiry));
-    when(row.get("execution_status", String.class)).thenReturn("NOT_EXECUTED_AFTER_AUTHORIZATION");
-    when(row.get("owner_readback", byte[].class)).thenReturn(new byte[] {1});
-    String usageLock =
-        "SELECT * FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = ? FOR UPDATE";
-    org.mockito.Mockito.doReturn(mock(Record.class))
-        .when(f.dsl)
-        .fetchOne(startsWith(usageLock), any(Object[].class));
-    retainOriginThen(
-        f, next, "ACCEPTED", () -> when(f.clock.instant()).thenReturn(originalPaidCutoff));
-    var rearm =
-        AccountTenantCapacityOwner.class.getDeclaredMethod(
-            "rearm", Request.class, Request.class, UUID.class, long.class);
-    rearm.setAccessible(true);
-    assertThatThrownBy(() -> rearm.invoke(f.owner, f.request, next, claimOwner, 7L))
-        .hasCauseInstanceOf(AccountTenantCapacityRepository.CapacityException.class)
-        .hasRootCauseMessage(
-            paidReceiptExpires ? "ENTITLEMENT_UNAVAILABLE" : "IDEMPOTENCY_CONFLICT");
-    var lockOrder = org.mockito.Mockito.inOrder(f.dsl, f.memberships);
-    var player = (TenantCapacityAdmission.PlayerContext) next.context();
-    lockOrder.verify(f.memberships).readCurrent(player.accountId(), player.tenantId());
-    lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
-    lockOrder
-        .verify(f.dsl)
-        .execute(startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
-    verify(f.dsl, never())
-        .execute(
-            startsWith("INSERT INTO account_tenant_capacity_attempt_history "),
-            any(Object[].class));
-    verify(f.dsl, never())
-        .execute(startsWith("UPDATE account_tenant_capacity_reservations "), any(Object[].class));
-    assertThat(f.originDecision).isNull();
-    assertThat(f.pendingOriginDecision).isNull();
   }
 
   @Test

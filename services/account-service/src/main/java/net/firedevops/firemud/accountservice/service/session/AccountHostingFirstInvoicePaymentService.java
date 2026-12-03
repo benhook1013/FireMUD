@@ -346,7 +346,7 @@ public final class AccountHostingFirstInvoicePaymentService {
       return handoff;
     } catch (NoSendBeforePost observation) {
       boolean retained = retainOriginalNoSendObservation(observation);
-      if (retained && observation.transportBudgetExhausted()) {
+      if (retained) {
         return Handoff.authorizedNotConfirmed();
       }
       throw observation;

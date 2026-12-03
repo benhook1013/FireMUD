@@ -431,7 +431,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !context.tupleDigest().equals(original.get("tuple_digest", String.class))
         || context.expectedRowVersion() != original.get("expected_row_version", Long.class)
         || !actor.equals(original.get("account_uuid", UUID.class))) throw refused();
-    if (fence != null) requireFenceMatches(fence, invoice, actor, context, null);
+    requireFenceMatches(fence, invoice, actor, context, null);
     Record priorAttempt = authorization(context.authorizationRequestId());
     if (priorAttempt != null) {
       if (priorAttempt.get("authorization_version", Long.class)
@@ -643,25 +643,19 @@ public final class AccountHostingFirstInvoicePaymentRepository {
           || !acceptedTupleDigest.equals(original.get("tuple_digest", String.class))
           || expectedVersion != original.get("expected_row_version", Long.class)) throw refused();
       var context = reauthentication.billingContext();
-      if (context != null) {
-        requireContext(invoice, actor, context, reauthentication);
-        if (!requestId.equals(context.originalRequestId())
-            || !authorizationRequestId.equals(context.authorizationRequestId())
-            || context.expectedAuthorizationVersion() != expectedAuthorizationVersion
-            || context.expectedRowVersion() != expectedVersion
-            || !context.tupleDigest().equals(acceptedTupleDigest)
-            || (expectedAuthorizationVersion == 0L
-                && context.authorizationPurpose() != BillingAuthorizationPurpose.PRE_ROW_RENEWAL)
-            || (expectedAuthorizationVersion > 0L
-                && context.authorizationPurpose() != BillingAuthorizationPurpose.FOLLOWUP_RENEWAL))
-          throw refused();
-        if (context.authorizationPurpose() == BillingAuthorizationPurpose.PRE_ROW_RENEWAL
-            || fence != null) {
-          requireFenceMatches(fence, invoice, actor, context, null);
-        }
-      } else if (existing.get("authorization_version", Long.class) <= 1L) {
+      if (context == null) throw refused();
+      requireContext(invoice, actor, context, reauthentication);
+      if (!requestId.equals(context.originalRequestId())
+          || !authorizationRequestId.equals(context.authorizationRequestId())
+          || context.expectedAuthorizationVersion() != expectedAuthorizationVersion
+          || context.expectedRowVersion() != expectedVersion
+          || !context.tupleDigest().equals(acceptedTupleDigest)
+          || (expectedAuthorizationVersion == 0L
+              && context.authorizationPurpose() != BillingAuthorizationPurpose.PRE_ROW_RENEWAL)
+          || (expectedAuthorizationVersion > 0L
+              && context.authorizationPurpose() != BillingAuthorizationPurpose.FOLLOWUP_RENEWAL))
         throw refused();
-      }
+      requireFenceMatches(fence, invoice, actor, context, null);
       return authorizedDispatch(original, existing, invoice, null, false);
     }
     if (expectedAuthorizationVersion < 0L
@@ -722,7 +716,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
           || expectedAuthorizationVersion < 1L
           || context.authorizationPurpose() != BillingAuthorizationPurpose.FOLLOWUP_RENEWAL)
         throw refused();
-      if (fence != null) requireFenceMatches(fence, invoice, actor, context, null);
+      requireFenceMatches(fence, invoice, actor, context, null);
     }
     retainAuthorization(
         original,

@@ -1947,7 +1947,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           Runnable::run, (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
       var sample =
           inspector.fetchSingle(
-              "SELECT min(waiter.waitstart),clock_timestamp() FROM pg_locks waiter "
+              "SELECT min(waiter.waitstart) FROM pg_locks waiter "
                   + "JOIN pg_stat_activity activity ON activity.pid = waiter.pid "
                   + "WHERE NOT waiter.granted AND ? = ANY(pg_blocking_pids(waiter.pid)) "
                   + "AND activity.query LIKE 'SELECT * FROM account_tenant_capacity_usage%'",
@@ -1959,7 +1959,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             .isBefore(expiry);
         return;
       }
-      if (!sample.get(1, OffsetDateTime.class).toInstant().isBefore(expiry)) break;
       TimeUnit.NANOSECONDS.sleep(
           Math.min(TimeUnit.MILLISECONDS.toNanos(10), Math.max(0, watchdog - System.nanoTime())));
     }

@@ -733,6 +733,19 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void renewalAndExactReplayBothRequireOriginalOperationFence() {
+    var f = new RenewalFixture();
+    f.operationFencePresent = false;
+    assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
+
+    f.operationFencePresent = true;
+    f.renew();
+    f.operationFencePresent = false;
+    assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
+    verify(f.dsl).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
   void changedConsentOriginalIdentityOrWrongPurposeCannotRenew() {
     var f = new RenewalFixture();
     assertThatThrownBy(() ->
@@ -872,6 +885,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     long currentRowVersion = 3;
     boolean commandClaimed;
     boolean originalConfirmationPresent = true;
+    boolean operationFencePresent = true;
     boolean reservedInstrumentCurrent = true;
     Instant databaseClaimTime = NOW;
 
@@ -1001,7 +1015,18 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             if (sql.contains("account_hosting_billing_policy_current")) return commercial;
             if (sql.contains("FROM subscription_first_invoice_confirmations"))
               return originalConfirmationPresent ? original : null;
-            if (sql.contains("subscription_first_invoice_operation_fences")) return null;
+            if (sql.contains("subscription_first_invoice_operation_fences")) {
+              return operationFencePresent
+                  ? row(
+                      Map.of(
+                          "request_id", originalId,
+                          "subscription_id", invoice.subscriptionId(),
+                          "account_uuid", invoice.ownerAccountId(),
+                          "expected_row_version", 3L,
+                          "tuple_digest", invoice.digest(),
+                          "invoice_expires_at", invoice.expiresAt().atOffset(ZoneOffset.UTC)))
+                  : null;
+            }
             if (sql.contains("FROM subscription_first_invoice_command_claims")) {
               assertThat(sql)
                   .contains(

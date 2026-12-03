@@ -1555,7 +1555,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
     Record trigger =
         Objects.requireNonNull(
             dsl.fetchSingle(
-                "SELECT tgdeferrable, tginitdeferred, pg_get_triggerdef(oid) AS definition "
+                "SELECT tgdeferrable, tginitdeferred, tgqual IS NOT NULL AS has_predicate, "
+                    + "pg_get_triggerdef(oid) AS definition "
                     + "FROM pg_trigger WHERE tgrelid = 'account_tenant_capacity_reservations'::regclass "
                     + "AND NOT tgisinternal AND tgname = ?",
                 name));
@@ -1564,7 +1565,9 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
     String definition = trigger.get("definition", String.class).toLowerCase(Locale.ROOT);
     assertThat(definition).contains(event);
     assertThat(definition).contains("execute function account_tenant_capacity_exact_usage()");
-    if (condition != null) {
+    if (condition == null) {
+      assertThat(trigger.get("has_predicate", Boolean.class)).isFalse();
+    } else {
       String normalized =
           definition
               .replace("::text", "")

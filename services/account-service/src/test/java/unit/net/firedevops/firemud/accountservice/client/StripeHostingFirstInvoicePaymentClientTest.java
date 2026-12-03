@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
@@ -225,7 +226,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
 
     var wrongDefault = new Transport(subscription.replace("pm_exact", "pm_other"));
     assertThatThrownBy(() -> client(wrongDefault).capture(dispatch, "sub_exact"))
-        .isInstanceOf(IllegalStateException.class);
+        .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
     assertThat(wrongDefault.methods).containsExactly(RequestMethod.GET);
 
     String incompleteIntent =
@@ -743,9 +744,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
     var transport =
         new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
     var dispatch = dispatch();
-    when(dispatch.validUntil()).thenReturn(NOW.plusMillis(1_250));
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW);
+    when(dispatch.validUntil()).thenReturn(NOW.plusSeconds(2));
+    transport.afterIntentRead = () -> when(clock.instant()).thenReturn(NOW.plusMillis(750));
     assertThat(
-            client(transport)
+            client(transport, clock)
                 .confirm(
                     dispatch,
                     () -> {
@@ -814,20 +818,22 @@ class StripeHostingFirstInvoicePaymentClientTest {
     var renewed = dispatch();
     when(renewed.requestId()).thenReturn(originalRequestId);
     when(renewed.authorizationRequestId()).thenReturn(UUID.randomUUID());
-    when(renewed.initialCommandAvailable()).thenReturn(false);
-    when(renewed.takeInitialCommandPermission()).thenReturn(false);
     when(renewed.validUntil()).thenReturn(NOW.plusSeconds(240));
+    var retryClaimChecks = new AtomicInteger();
     var handoff =
         provider.confirm(
             renewed,
             () -> {
-              throw new AssertionError("Renewal must not claim the spent command");
+              retryClaimChecks.incrementAndGet();
+              return claimCommand.get();
             },
             ignored -> {
               throw new AssertionError("Renewal must not authorize another command");
             });
     assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(handoff.clientSecret()).isNull();
+    assertThat(retryClaimChecks).hasValue(1);
+    verify(renewed).takeInitialCommandPermission();
     assertThat(transport.methods)
         .containsExactly(
             RequestMethod.GET, RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
@@ -1362,6 +1368,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
     private final List<String> responses;
     private boolean loseConfirmationResponse;
     private Runnable afterProviderResponse = () -> {};
+    private Runnable afterIntentRead = () -> {};
     private final List<String> paths = new ArrayList<>();
     private final List<RequestMethod> methods = new ArrayList<>();
     private final List<Map<String, Object>> params = new ArrayList<>();
@@ -1400,6 +1407,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
       }
       T response = (T) com.stripe.net.ApiResource.GSON.fromJson(responses.get(index), type);
       if (method == RequestMethod.POST) afterProviderResponse.run();
+      if (method == RequestMethod.GET && path.startsWith("/v1/payment_intents/")) {
+        afterIntentRead.run();
+      }
       return response;
     }
 

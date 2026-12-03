@@ -936,6 +936,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public SignedSuccess unconfirmedSignedSuccess() {
+      if (transport.confirmedSuccessPayload.get() != null) {
+        throw new IllegalStateException("Provisional success requires an unconfirmed invoice");
+      }
       long deliveryTime = clock.instant().getEpochSecond();
       String payload =
           transport.successEvent(

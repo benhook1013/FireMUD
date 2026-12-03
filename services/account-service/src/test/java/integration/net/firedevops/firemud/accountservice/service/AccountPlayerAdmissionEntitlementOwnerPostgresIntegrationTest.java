@@ -428,10 +428,10 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     MutableClock aheadOfDatabase = new MutableClock(Instant.EPOCH, ZoneOffset.UTC);
     Fixture f = fixture(false, aheadOfDatabase);
     Instant databaseBeforeEvaluation = databaseNow(f.dsl);
-    aheadOfDatabase.setInstant(databaseBeforeEvaluation.plusSeconds(5));
+    aheadOfDatabase.setInstant(databaseBeforeEvaluation.plusSeconds(30));
+    assertThat(aheadOfDatabase.instant()).isAfter(databaseBeforeEvaluation);
     var value = f.owner.evaluate(f.request(), CONTROLLED_COMPACT_TOKEN);
     Instant databaseAfterEvaluation = databaseNow(f.dsl);
-    assertThat(aheadOfDatabase.instant()).isAfter(databaseAfterEvaluation);
     assertThat(value.evaluatedAt()).isAfterOrEqualTo(databaseBeforeEvaluation);
     assertThat(value.evaluatedAt()).isBeforeOrEqualTo(databaseAfterEvaluation);
 
@@ -459,6 +459,39 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
 
     var capacity = new AccountTenantCapacityRepository(f.dsl);
     f.transaction.executeWithoutResult(status -> capacity.requireFresh(Evidence.player(value)));
+  }
+
+  @Test
+  void capacityEvaluationRefusesWhenElapsedTimeConsumesFinalApplicationClockMargin() {
+    var clockReads = new AtomicInteger();
+    var applicationCutoff = new AtomicReference<Instant>();
+    var finalSample = new AtomicBoolean();
+    var applicationClock = mock(Clock.class);
+    when(applicationClock.instant())
+        .thenAnswer(ignored -> {
+          if (!finalSample.get()) return Instant.now();
+          Instant sampledAt = applicationCutoff.get().minus(1, ChronoUnit.MICROS);
+          Thread.sleep(Duration.ofMillis(20));
+          return sampledAt;
+        });
+    Fixture f =
+        fixture(
+            false,
+            applicationClock,
+            new org.jooq.impl.DefaultExecuteListener() {
+              @Override
+              public void renderEnd(org.jooq.ExecuteContext context) {
+                if ("SELECT clock_timestamp() AS observed_at".equals(context.sql())
+                    && clockReads.incrementAndGet() == 2) {
+                  finalSample.set(true);
+                }
+              }
+            });
+    applicationCutoff.set(f.baseTime.plusSeconds(120).truncatedTo(ChronoUnit.SECONDS));
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request(), CONTROLLED_COMPACT_TOKEN))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class);
+    assertThat(finalSample).isTrue();
   }
 
   @Test

@@ -158,15 +158,26 @@ public final class AccountPlayerAdmissionEntitlementOwner {
       // This final post-commit check only rejects an expired or future source observation.
       throw unavailable();
     }
+    long applicationSampleStartedAt = System.nanoTime();
     Instant completedAt = now();
-    requireCurrentTimes(prepared.player(), completedAt);
+    var player = prepared.player();
+    requireCurrentTimes(player, completedAt);
+    Instant scopeDeadline = Instant.parse(player.scope().connectScopeExpiresAt());
+    Instant delegationDeadline =
+        Instant.ofEpochSecond(player.issuance().identity().expiresAtEpochSecond());
+    Instant applicationDeadline =
+        scopeDeadline.isBefore(delegationDeadline) ? scopeDeadline : delegationDeadline;
     if (captured.originalPaidDeadline() != null
-        && !completedAt.isBefore(captured.originalPaidDeadline())) {
-      throw unavailable();
+        && captured.originalPaidDeadline().isBefore(applicationDeadline)) {
+      applicationDeadline = captured.originalPaidDeadline();
     }
-    if (Duration.ofNanos(System.nanoTime() - finalDatabaseTime.queryStartedAt())
-            .compareTo(Duration.between(finalDatabaseTime.observedAt(), evidence.validUntil()))
-        >= 0) {
+    long completedNanos = System.nanoTime();
+    if (Duration.ofNanos(completedNanos - finalDatabaseTime.queryStartedAt())
+                .compareTo(Duration.between(finalDatabaseTime.observedAt(), evidence.validUntil()))
+            >= 0
+        || Duration.ofNanos(completedNanos - applicationSampleStartedAt)
+                .compareTo(Duration.between(completedAt, applicationDeadline))
+            >= 0) {
       throw unavailable();
     }
     return evidence;

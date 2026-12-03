@@ -67,17 +67,7 @@ class AccountRecentReauthenticationReplayTest {
     var payload =
         AccountRecentReauthenticationRepository.requestPayload(
             f.requestId, f.account, f.purpose, f.operation);
-    var email = "person@example.test".getBytes(StandardCharsets.UTF_8);
-    var secret = "test-only-secret".getBytes(StandardCharsets.UTF_8);
-    var credentialFrame =
-        ByteBuffer.allocate(3 * Integer.BYTES + payload.length + email.length + secret.length)
-            .putInt(payload.length)
-            .put(payload)
-            .putInt(email.length)
-            .put(email)
-            .putInt(secret.length)
-            .put(secret)
-            .array();
+    var credentialFrame = credentialFrame(payload);
     var expectedMac =
         AccountRecentReauthenticationRepository.digest(credentialFrame)
             .substring("sha256:".length());
@@ -343,17 +333,20 @@ class AccountRecentReauthenticationReplayTest {
     Instant expiry = Instant.parse("2026-11-02T01:02:03.123400Z");
     var context = billingContext(bound, expiry);
     when(bound.evidence.billingContext()).thenReturn(context);
+    var payload =
+        AccountRecentReauthenticationRepository.requestPayload(
+            bound.requestId, bound.account, bound.purpose, bound.operation, context);
+    var credentialFrame = credentialFrame(payload);
     var transientRequests = new ArrayList<byte[]>();
     when(bound.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenAnswer(call -> {
-          transientRequests.add(call.getArgument(1));
+          byte[] requestBytes = call.getArgument(1);
+          assertThat(requestBytes).containsExactly(credentialFrame);
+          transientRequests.add(requestBytes);
           return "a".repeat(64);
         });
     when(bound.evidence.requestDigest())
-        .thenReturn(
-            AccountRecentReauthenticationRepository.digest(
-                AccountRecentReauthenticationRepository.requestPayload(
-                    bound.requestId, bound.account, bound.purpose, bound.operation, context)));
+        .thenReturn(AccountRecentReauthenticationRepository.digest(payload));
     var exactRequest =
         new AccountRecentReauthenticationService.Request(
             bound.requestId,
@@ -454,6 +447,19 @@ class AccountRecentReauthenticationReplayTest {
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     verify(bind, times(1)).accept(any());
     verifyNoInteractions(bound.primary);
+  }
+
+  private static byte[] credentialFrame(byte[] payload) {
+    var email = "person@example.test".getBytes(StandardCharsets.UTF_8);
+    var secret = "test-only-secret".getBytes(StandardCharsets.UTF_8);
+    return ByteBuffer.allocate(3 * Integer.BYTES + payload.length + email.length + secret.length)
+        .putInt(payload.length)
+        .put(payload)
+        .putInt(email.length)
+        .put(email)
+        .putInt(secret.length)
+        .put(secret)
+        .array();
   }
 
   private static AccountRecentReauthenticationEvidence.BillingContext billingContext(
