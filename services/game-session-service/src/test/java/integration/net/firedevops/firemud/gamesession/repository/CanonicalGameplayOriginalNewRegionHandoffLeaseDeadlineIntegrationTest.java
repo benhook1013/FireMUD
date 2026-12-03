@@ -257,7 +257,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     DriverManagerDataSource raw = new DriverManagerDataSource();
     raw.setDriverClassName("org.postgresql.Driver");
     String jdbcUrl = POSTGRES.getJdbcUrl();
-    raw.setUrl(jdbcUrl + (jdbcUrl.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+    raw.setUrl(
+        jdbcUrl
+            + (jdbcUrl.contains("?") ? "&" : "?")
+            + "currentSchema="
+            + schema
+            + "&connectTimeout=2&socketTimeout=2");
     raw.setUsername(POSTGRES.getUsername());
     raw.setPassword(POSTGRES.getPassword());
     var stoppedAfterCommit = new java.util.concurrent.atomic.AtomicBoolean();
@@ -269,7 +274,26 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 super.getConnection(), raw, controlledCapacity.digest(), stoppedAfterCommit);
           }
         };
-    var stoppingDsl = org.jooq.impl.DSL.using(stoppingDataSource, org.jooq.SQLDialect.POSTGRES);
+    class RetireableStoppingProvider extends org.jooq.impl.DataSourceConnectionProvider
+        implements CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer {
+      RetireableStoppingProvider() {
+        super(stoppingDataSource);
+      }
+
+      @Override
+      public void retire(java.sql.Connection connection) throws java.sql.SQLException {
+        var driver = connection.unwrap(org.postgresql.jdbc.PgConnection.class);
+        driver.abort(Runnable::run);
+        if (!driver.isClosed()) {
+          throw new java.sql.SQLException("Lost-reply PostgreSQL loan remained open after abort");
+        }
+      }
+    }
+    var stoppingDsl =
+        org.jooq.impl.DSL.using(
+            new org.jooq.impl.DefaultConfiguration()
+                .set(org.jooq.SQLDialect.POSTGRES)
+                .set(new RetireableStoppingProvider()));
     var stoppingOwner =
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
             stoppingDsl, ownerClient, catalog, CLOCK, tags);
@@ -713,6 +737,16 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             fixture.dsl(), CLOCK, repository, capacityOwner(), attestor.receiver(repository, tags));
     originalTransfer.advance(original.source, original.status, deadline());
     String retained = sqlImage();
+    var assignment = tags.assignmentForTransition(fixture.transitionId());
+    byte[] fenceKey = ascii(capacityKey(assignment));
+    byte[] receiptKey =
+        ascii(
+            CanonicalGameplaySessionRedisKeys.capacityTransferReceipt(
+                assignment.tenantGameplayTag(), controlledCapacity.request().admissionAttemptId()));
+    byte[] fenceBefore =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, fenceKey);
+    byte[] receiptBefore =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, receiptKey);
     var changed =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(),
@@ -733,6 +767,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 deadline()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(sqlImage()).isEqualTo(retained);
+    assertThat(
+            CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, fenceKey))
+        .containsExactly(fenceBefore);
+    assertThat(
+            CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, receiptKey))
+        .containsExactly(receiptBefore);
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl())
                 .find(original.source)
@@ -1046,10 +1086,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             .as("the JDBC statement exits while the table remains locked")
             .isTrue();
       } finally {
+        locked.countDown();
         try {
           releaseLockAndDrainHandoff(lock, context, workers);
         } finally {
-          locked.countDown();
           if (selected.getCount() == 0) {
             assertThat(completed.await(2, TimeUnit.SECONDS))
                 .as("blocked inventory statement exits before fixture teardown")

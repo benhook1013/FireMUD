@@ -149,7 +149,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                 bindingInventory.forBudget(budget),
                 statusRepository.forBudget(budget),
                 redisOwner.forInstallation(clock, budget),
-                budget.operationDeadline()),
+                budget),
         null);
   }
 
@@ -171,8 +171,9 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayBindingInventoryRepository bindingInventory,
       CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
       CanonicalGameplayRegionLeaseRedisOwner redisOwner,
-      Deadline admittedDeadline) {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget admittedBudget) {
     requireNoAmbientTransaction();
+    Deadline admittedDeadline = admittedBudget == null ? null : admittedBudget.operationDeadline();
     Objects.requireNonNull(transitionId, "transitionId");
     Objects.requireNonNull(worldRequest, "worldRequest");
     // Freeze the existing five-second transfer budget once, not once per inventory read.
@@ -674,7 +675,8 @@ final class CanonicalGameplayRegionLeaseOwner {
           completedInstallationTransfer,
           transferFreshness,
           handoffDeadline,
-          worldDeadline);
+          worldDeadline,
+          admittedBudget);
     } catch (RuntimeException failure) {
       if (pending == null) throw failure;
       throw new TransferCompletionUnconfirmed(pending, failure);
@@ -939,7 +941,8 @@ final class CanonicalGameplayRegionLeaseOwner {
         transferId == null ? null : new CompletedTransfer(transferId, transferOwner),
         transferFreshness,
         deadline,
-        worldDeadline);
+        worldDeadline,
+        null);
   }
 
   private Installation verifyInstallation(
@@ -960,7 +963,8 @@ final class CanonicalGameplayRegionLeaseOwner {
       CompletedTransfer completedTransfer,
       CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness,
       long handoffDeadline,
-      Deadline worldDeadline) {
+      Deadline worldDeadline,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget admittedBudget) {
     CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner =
         transferOwner == null
             ? redisOwner
@@ -1031,9 +1035,26 @@ final class CanonicalGameplayRegionLeaseOwner {
     if (completedTransfer != null) {
       // The earlier readback qualified its own observation. Recheck the protected inventory after
       // the final World, incarnation and status reads, within the original handoff budget.
-      transferFreshness =
-          requireCurrentCompletedTransfer(
-              completedTransfer, grant, finalStatus, handoffDeadline, worldDeadline);
+      if (admittedBudget == null) {
+        transferFreshness =
+            requireCurrentCompletedTransfer(
+                completedTransfer, grant, finalStatus, handoffDeadline, worldDeadline);
+      } else {
+        if (worldDeadline.isExpired() || clock.millis() >= handoffDeadline) throw unavailable();
+        var recovered =
+            completedTransfer
+                .owner()
+                .recoverCompleted(
+                    completedTransfer.id(),
+                    grant.ownerInstanceId(),
+                    grant.tokenCorrelation(),
+                    admittedBudget);
+        if (!finalStatus.equals(recovered.status())) throw unavailable();
+        transferFreshness =
+            new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
+                Math.min(handoffDeadline, recovered.freshness().expiresAtEpochMillis()),
+                worldDeadline.minimum(recovered.freshness().deadline()));
+      }
     }
     // The final World/incarnation/SQL reads may outlive a short Redis lease. Recheck using
     // the same bounded owner and original deadline; never return a stale installation grant.

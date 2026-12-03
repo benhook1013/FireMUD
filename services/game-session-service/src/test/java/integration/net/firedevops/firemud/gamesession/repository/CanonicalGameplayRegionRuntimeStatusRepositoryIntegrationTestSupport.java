@@ -353,6 +353,11 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
    * Owners use the required named Redis principal; ACL qualification belongs to separate proof.
    */
   final class TransferSqlProof implements AutoCloseable {
+    enum InitialCharge {
+      IMMEDIATE,
+      DEFERRED
+    }
+
     final Clock clock = Clock.systemUTC();
     final RedisClient redis;
     final RedisURI coordinationUri;
@@ -386,7 +391,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS,
           TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
           false,
-          accountEvidenceRemainingWindow);
+          accountEvidenceRemainingWindow,
+          InitialCharge.IMMEDIATE);
     }
 
     TransferSqlProof(boolean useTypedCapacityLease) throws Exception {
@@ -398,7 +404,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS,
           TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
           useTypedCapacityLease,
-          null);
+          null,
+          InitialCharge.IMMEDIATE);
     }
 
     TransferSqlProof(int maximumRecords, long maximumBindingBytes, int maximumRetainedRecords)
@@ -408,6 +415,24 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           maximumRecords,
           maximumBindingBytes,
           maximumRetainedRecords);
+    }
+
+    TransferSqlProof(
+        int maximumRecords,
+        long maximumBindingBytes,
+        int maximumRetainedRecords,
+        InitialCharge initialCharge)
+        throws Exception {
+      this(
+          new DefaultExecuteListener(),
+          maximumRecords,
+          maximumBindingBytes,
+          maximumRetainedRecords,
+          TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS,
+          TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
+          false,
+          null,
+          initialCharge);
     }
 
     TransferSqlProof(DefaultExecuteListener listener) throws Exception {
@@ -453,7 +478,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           maximumTransfers,
           maximumItems,
           false,
-          null);
+          null,
+          InitialCharge.IMMEDIATE);
     }
 
     private TransferSqlProof(
@@ -464,7 +490,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         int maximumTransfers,
         int maximumItems,
         boolean useTypedCapacityLease,
-        Duration accountEvidenceRemainingWindow)
+        Duration accountEvidenceRemainingWindow,
+        InitialCharge initialCharge)
         throws Exception {
       String password = UUID.randomUUID().toString();
       try (var administrator =
@@ -630,7 +657,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                   new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
                       execution.selectedOwnerId(), execution.selectedOwnerFence()));
         }
-        precharge(execution);
+        if (initialCharge == InitialCharge.IMMEDIATE) precharge(execution);
         recreateTransferOwners();
       } catch (Exception | Error setupFailure) {
         // A failed constructor never reaches its owner's try-with-resources.
@@ -789,7 +816,12 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     }
 
     void settle(OriginalNewCapacityExecution original, UUID denial) {
-      authorizeAccountSend(original);
+      var disposition = authorizeAccountSend(original);
+      if (disposition
+          == net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
+              .EXPIRED_UNSENT) {
+        throw new IllegalStateException("Account denial requires a possible send");
+      }
       var assignment = tags.assignmentForTransition(original.transitionId());
       sql.transaction(configuration ->
           CanonicalGameplayCapacityEvidenceBudget.settleDenied(

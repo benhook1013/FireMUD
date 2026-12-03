@@ -203,8 +203,15 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
           .hasMessage("Canonical Game Session region lease is unavailable");
       assertThat(redis.admin().type(key)).isEqualTo("none");
 
+      long freshRedisSecond =
+          Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII));
       owner.applySessionBinding(
-          grant, status, entity, SESSION_ID.toString(), generation, redisSecond * 1_000L + 10_000L);
+          grant,
+          status,
+          entity,
+          SESSION_ID.toString(),
+          generation,
+          freshRedisSecond * 1_000L + 10_000L);
       byte[] applied = redis.admin().dump(key);
       assertThat(applied).isNotNull();
       owner.applySessionBinding(
