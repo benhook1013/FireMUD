@@ -37,7 +37,7 @@ Rules for triage:
 
 ## Review Orchestration
 
-- Run focused checks of the changed behavior before requesting a Hosted review. The first review starts when the PR leaves draft on green CI (Branch And PR Hygiene); for later heads, wait for applicable CI by default, or proceed earlier on a stable candidate with a short recorded reason. Later rounds and CI can overlap.
+- Run focused checks of the changed behavior before requesting a Hosted review. When review is planned, start the first round after the PR leaves draft under [Branch And PR Hygiene](#branch-and-pr-hygiene). For later heads, wait for applicable CI by default, or proceed earlier on a stable candidate with a short recorded reason. Later rounds and CI can overlap.
 - Request Hosted reviews only against a stable target whose base is not about to change.
 - **While a Hosted review is active, do not push review-invalidating commits or retarget the PR.** Prepare fixes locally and publish them after the review completes.
 - A completed review covers only the comparison it saw. Re-review after new functionality, changed contracts, materially broader risk, or a retarget or base change that alters the diff, verifying the actual comparison and mergeability first. Verified direct fixes that add no independently reviewable behavior need no extra round.
@@ -77,7 +77,8 @@ Merge authority:
 
 - Open or update a PR when a branch reaches a coherent checkpoint so CI can run. PRs target `develop` unless stacked. Draft PRs may expose work in progress. Do not open placeholder PRs.
 - Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs).
-- Take a PR out of draft, or call it ready, only after a real CI run on its exact head is green; a re-run that skipped jobs does not count. Leaving draft starts reviews. PRs higher in a stack may be worked and reviewed in parallel.
+- Take a PR out of draft after substantive CI passes on its exact head, except as described below. A run that skips applicable jobs does not establish that proof. Apply the [Review Completion Criteria](#review-completion-criteria) before calling a PR ready to merge. PRs higher in a stack may be worked and reviewed in parallel.
+- A low-risk PR enrolled with all review channels closed may leave draft while CI is pending if no required review is outstanding, the other merge criteria are met, and GitHub enforces the applicable substantive CI on that comparison. With explicit human merge authorization for that PR, the Overseer may then enable GitHub auto-merge. The queue owner follows up if a required check fails or the merge stalls.
 - Every PR body, draft included, follows the [PR template](../../.github/pull_request_template.md) headings. The [PR LOC Report](../../.github/workflows/pr-loc-report.yml) workflow owns the generated LOC section: keep the `firemud:cloc-report` marker block intact, never write counts by hand, and avoid needless body or title edits, since each human or agent edit starts metadata-only gate runs. The section is informational, not a readiness gate. If it is stale, re-run LOC from the latest non-metadata `CI — Validation` run on the current head and base once no Hosted review is active. When its source comparison is stale, run substantive Validation on the current comparison first.
 - Stacked PRs are fine when the base dependency is explicit. After a parent merges, retarget the child to `develop` before rebasing or pushing it.
 - When active work moves to another worktree, report its absolute path and branch.
