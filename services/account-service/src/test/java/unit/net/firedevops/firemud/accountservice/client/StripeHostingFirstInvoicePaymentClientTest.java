@@ -192,7 +192,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
     assertThatThrownBy(() ->
             client(transport, clock)
                 .confirm(
-                    dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim, ignored -> BEARER_EXPIRES_AT))
+                    dispatch(),
+                    StripeHostingFirstInvoicePaymentClientTest::claim,
+                    ignored -> BEARER_EXPIRES_AT))
         .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
@@ -244,7 +246,10 @@ class StripeHostingFirstInvoicePaymentClientTest {
     var provider = client(transport);
     assertThat(
             provider
-                .confirm(dispatch, StripeHostingFirstInvoicePaymentClientTest::claim, ignored -> BEARER_EXPIRES_AT)
+                .confirm(
+                    dispatch,
+                    StripeHostingFirstInvoicePaymentClientTest::claim,
+                    ignored -> BEARER_EXPIRES_AT)
                 .status())
         .isEqualTo("requires_action");
     assertThat(transport.methods)
@@ -274,7 +279,8 @@ class StripeHostingFirstInvoicePaymentClientTest {
     var transport = new Transport(unpaidInvoice, unpaidIntent, exactSubscription);
     var original = dispatch();
     when(original.provisioningOperationId()).thenReturn(provisioningOperationId);
-    assertThat(client(transport).confirm(original, () -> null, ignored -> BEARER_EXPIRES_AT).status())
+    assertThat(
+            client(transport).confirm(original, () -> null, ignored -> BEARER_EXPIRES_AT).status())
         .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
@@ -283,7 +289,8 @@ class StripeHostingFirstInvoicePaymentClientTest {
             unpaidInvoice, unpaidIntent, exactSubscription.replace("pm_exact", "pm_other"));
     var refused = dispatch();
     when(refused.provisioningOperationId()).thenReturn(provisioningOperationId);
-    assertThatThrownBy(() -> client(changedBinding).confirm(refused, () -> null, ignored -> BEARER_EXPIRES_AT))
+    assertThatThrownBy(
+            () -> client(changedBinding).confirm(refused, () -> null, ignored -> BEARER_EXPIRES_AT))
         .isInstanceOf(IllegalStateException.class);
     assertThat(changedBinding.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
@@ -413,7 +420,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
     assertThatThrownBy(() ->
             client(transport)
                 .confirm(
-                    dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim, ignored -> BEARER_EXPIRES_AT))
+                    dispatch(),
+                    StripeHostingFirstInvoicePaymentClientTest::claim,
+                    ignored -> BEARER_EXPIRES_AT))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
@@ -552,8 +561,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
-  void bearerBudgetExhaustionAfterFinalAuthorizationKeepsClaimHeld()
-      throws Exception {
+  void bearerBudgetExhaustionAfterFinalAuthorizationKeepsClaimHeld() throws Exception {
     var clock = mock(Clock.class);
     when(clock.instant()).thenReturn(NOW);
     var transport =
@@ -566,15 +574,14 @@ class StripeHostingFirstInvoicePaymentClientTest {
     assertThat(bearerExpiresAt).isBefore(dispatch.validUntil());
 
     var handoff =
-        provider
-            .confirm(
-                dispatch,
-                () -> claim,
-                authorized -> {
-                  assertThat(authorized).isSameAs(claim);
-                  when(clock.instant()).thenReturn(atMargin);
-                  return bearerExpiresAt;
-                });
+        provider.confirm(
+            dispatch,
+            () -> claim,
+            authorized -> {
+              assertThat(authorized).isSameAs(claim);
+              when(clock.instant()).thenReturn(atMargin);
+              return bearerExpiresAt;
+            });
 
     verify(claim).takePermission(dispatch);
     assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");

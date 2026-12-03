@@ -679,9 +679,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   @ParameterizedTest
   @CsvSource({
     "authorized, false",
-    "before_callback, false", "before_callback, true",
-    "authorization, false", "authorization, true",
-    "final_bearer_check, false", "final_bearer_check, true"
+    "before_callback, false",
+    "before_callback, true",
+    "authorization, false",
+    "authorization, true",
+    "final_bearer_check, false",
+    "final_bearer_check, true"
   })
   void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff(
       String refusalPoint, boolean provedClaimExpiry) throws Exception {
