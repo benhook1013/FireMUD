@@ -753,8 +753,15 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     assertCode(
         "CONNECT_CONTEXT_INVALID", () -> f.owner.listRealmScopes(f.token, "tenant", "world"));
 
-    if (!duringCommit) verifyNoInteractions(f.scopes);
-    else assertThat(f.transactions.commits).isEqualTo(2);
+    if (!duringCommit) {
+      verifyNoInteractions(f.scopes);
+    } else {
+      // The final transaction only samples publication time. Registry loss still withholds
+      // the scope after the one successful insert.
+      assertThat(f.transactions.commits).isEqualTo(3);
+      verify(f.scopes, org.mockito.Mockito.times(2)).canonicalIssuanceTime();
+      verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, f.retained.get(), f.provenance());
+    }
   }
 
   @ParameterizedTest
