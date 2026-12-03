@@ -1429,6 +1429,13 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     try {
       current = intents.lockForProvisioningRecovery(requestId, versionToLock);
     } catch (FenceRejectedException refused) {
+      if (prior != null) {
+        var original = intents.findCreation(requestId).orElseThrow();
+        var firstInvoices = new AccountHostingFirstInvoicePaymentRepository(dsl, intents, clock);
+        if (firstInvoices.findAwaitingPayment(claim(original, prior)) != null) {
+          return new ClaimResult(Disposition.WAITING, null);
+        }
+      }
       // A later wallet observation may prevent even the first dispatch. The original intent
       // can use the local settlement fence, but this path never returns a provider-capable claim.
       return recoverUndispatchableWork(requestId, versionToLock, prior);

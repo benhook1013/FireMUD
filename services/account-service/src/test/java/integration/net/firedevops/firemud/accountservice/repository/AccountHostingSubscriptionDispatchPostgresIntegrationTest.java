@@ -56,6 +56,8 @@ import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultExecuteListener;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -170,12 +172,19 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         .containsEntry("first_claimed_row_version", first.subscriptionRowVersion());
   }
 
-  @Test
-  void cancellationReadTimeoutResumesExactPreparedLifecycleWithoutAnotherCreate() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void cancellationReadTimeoutResumesExactPreparedLifecycleWithoutAnotherCreate(
+      boolean canceledDuringCapture) {
     Fixture f = fixture("1041");
-    f.transport().subscriptionStatus = "canceled";
-    // Provisioning location succeeds. Only the independent cancellation read times out.
-    f.transport().failSubscriptionRead = 2;
+    if (canceledDuringCapture) {
+      f.transport().cancelOnSubscriptionRead = 2;
+    } else {
+      f.transport().subscriptionStatus = "canceled";
+    }
+    // Only the independent cancellation read times out.
+    int firstCancellationRead = canceledDuringCapture ? 3 : 2;
+    f.transport().failSubscriptionRead = firstCancellationRead;
     var provisioning = composeProvisioning(f);
     var claim = claim(f, 1);
     UUID dispatchId = UUID.randomUUID();
@@ -188,7 +197,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Outcome.RECONCILING);
     assertThat(initial.transition().reason()).isEqualTo("PROVIDER_UNRESOLVED");
     assertThat(f.transport().creates).isOne();
-    assertThat(f.transport().subscriptionReads).isEqualTo(2);
+    assertThat(f.transport().subscriptionReads).isEqualTo(firstCancellationRead);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
     assertThat(
             Objects.requireNonNull(
@@ -201,7 +210,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         (AccountHostingSubscriptionProvisioningService.CancellationReconciliation)
             composeProvisioning(f).resumeCancellation(f.creation().requestId());
     assertThat(waiting.transition().reason()).isEqualTo("BACKOFF_OR_INFLIGHT");
-    assertThat(f.transport().subscriptionReads).isEqualTo(2);
+    assertThat(f.transport().subscriptionReads).isEqualTo(firstCancellationRead);
 
     f.clock().now = f.clock().instant().plusSeconds(2);
     var recovered =
@@ -215,7 +224,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(composeProvisioning(f).provision(claim, dispatchId, lifecycleId))
         .isEqualTo(recovered);
     assertThat(f.transport().creates).isOne();
-    assertThat(f.transport().subscriptionReads).isEqualTo(3);
+    assertThat(f.transport().subscriptionReads).isEqualTo(firstCancellationRead + 1);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_operations"))).isOne();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_attempts"))).isEqualTo(2);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isOne();
@@ -438,9 +447,11 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @Test
   void realInitialSdkCreateOnlyLinksAwaitingInvoiceAndCannotCommitHostingAuthority() {
     Fixture f = fixture("1032");
+    var provisioning = service(f);
+    var claim = claim(f, 1);
     var result =
         (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            service(f).provision(claim(f, 1), UUID.randomUUID(), UUID.randomUUID());
+            provisioning.provision(claim, UUID.randomUUID(), UUID.randomUUID());
     assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
     assertThat(result.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
     assertThat(f.transport().creates).isEqualTo(1);
@@ -455,6 +466,11 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                     f.dsl().fetchOne("SELECT phase FROM subscription_provisioning_work"))
                 .get("phase", String.class))
         .isEqualTo("AWAITING_PAYMENT");
+    var repeatedClaim =
+        in(f.tx(), () -> f.owner().claim(f.creation().requestId(), 1, claim.attemptId()));
+    assertThat(repeatedClaim.disposition()).isEqualTo(Disposition.WAITING);
+    assertThat(repeatedClaim.claim()).isNull();
+    assertThat(f.transport().creates).isOne();
   }
 
   @Test
@@ -1443,6 +1459,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     private int creates;
     private int subscriptionReads;
     private int failSubscriptionRead;
+    private int cancelOnSubscriptionRead;
     private String subscriptionStatus = "incomplete";
     private boolean failInvoiceRead;
 
@@ -1564,6 +1581,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                 + "\"confirmation_method\":\"automatic\",\"status\":\"requires_confirmation\"}}}]}}";
       } else if (path.equals("/v1/subscriptions/sub_exact")) {
         subscriptionReads++;
+        if (subscriptionReads == cancelOnSubscriptionRead) subscriptionStatus = "canceled";
         if (subscriptionReads == failSubscriptionRead) {
           throw new com.stripe.exception.ApiConnectionException(
               "Controlled subscription read timeout");

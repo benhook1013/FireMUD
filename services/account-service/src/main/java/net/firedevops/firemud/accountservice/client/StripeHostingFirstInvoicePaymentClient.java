@@ -62,9 +62,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && binding.providerCustomerId().equals(subscription.getCustomer())
             && binding.providerPaymentMethodId().equals(subscription.getDefaultPaymentMethod())
             && Boolean.valueOf(binding.livemode()).equals(subscription.getLivemode())
-            && "incomplete".equals(subscription.getStatus())
-            && subscription.getCreated() != null
             && StripeHostingSubscriptionObserver.hasExactCorrelation(subscription, binding));
+    if ("canceled".equals(subscription.getStatus())) throw new ProviderSubscriptionCanceled();
+    require("incomplete".equals(subscription.getStatus()) && subscription.getCreated() != null);
     String invoiceId = subscription.getLatestInvoice();
     require(invoiceId != null && invoiceId.matches("in_[A-Za-z0-9]+"));
     Instant expiry;
@@ -350,6 +350,13 @@ public final class StripeHostingFirstInvoicePaymentClient {
   public static final class ProviderEvidenceRefused extends IllegalStateException {
     private ProviderEvidenceRefused() {
       super("Exact existing first-invoice provider binding refused");
+    }
+  }
+
+  /** An exact, canceled subscription needs independent lifecycle reconciliation. */
+  public static final class ProviderSubscriptionCanceled extends IllegalStateException {
+    private ProviderSubscriptionCanceled() {
+      super("Exact existing subscription is canceled");
     }
   }
 

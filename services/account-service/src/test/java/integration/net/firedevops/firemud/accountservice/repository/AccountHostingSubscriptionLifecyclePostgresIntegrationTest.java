@@ -88,7 +88,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
 
   @Test
   void actualSdkReadCommitsExactMappingReceiptCanonicalStreamsAndConsistentReaderThenReplays() {
-    Context c = context("1041");
+    Context c = context("1041.5");
     Fixture f = fixture(c);
     var claim = paidClaim(f);
     UUID request = claim.lifecycleRequestId();
@@ -196,7 +196,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   @Test
   void confirmedWorkRejectsMissingOrMismatchedFirstInvoiceCompletionAndRollsBackFulfillment() {
     for (String fault : List.of("missing", "tuple", "receipt", "transaction")) {
-      Context c = context("1041");
+      Context c = context("1041.5");
       Fixture f = fixture(c);
       var claim = paidClaim(f);
       var prepared =
@@ -235,9 +235,13 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           .execute(
               "CREATE TRIGGER zz_first_invoice_completion_fault BEFORE INSERT ON subscription_first_invoice_completions FOR EACH ROW EXECUTE FUNCTION reject_exact_first_invoice_completion()");
       AtomicInteger applied = new AtomicInteger();
+      boolean wrongCheckoutTuple = "tuple".equals(fault);
       assertSqlState(
           "23514",
-          "Provisioning confirmation lacks its exact lifecycle receipt",
+          wrongCheckoutTuple
+              ? "Provisioning confirmation lacks its exact lifecycle receipt"
+              : "First authorizing hosting receipt requires same-transaction checkout completion",
+          wrongCheckoutTuple ? null : "first_invoice_receipt_completion_consistency",
           () ->
               in(
                   c,
@@ -253,6 +257,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     assertThat(c.dsl().fetchCount(DSL.table("account_authority_outbox_events")))
                         .isOne();
                     applied.incrementAndGet();
+                    c.dsl()
+                        .execute(
+                            "SET CONSTRAINTS first_invoice_receipt_completion_consistency IMMEDIATE");
                     return result;
                   }));
       assertThat(applied).as(fault).hasValue(1);
@@ -269,7 +276,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
 
   @Test
   void originalProvisioningClaimStillCannotConfirmWithoutItsExactLifecycleReceipt() {
-    Context c = context("1041");
+    Context c = context("1041.5");
     Fixture f = fixture(c);
     claim(f);
     List<String> before = firstInvoiceImage(c);
@@ -2645,6 +2652,11 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   private static void assertSqlState(String state, String diagnostic, Runnable body) {
+    assertSqlState(state, diagnostic, null, body);
+  }
+
+  private static void assertSqlState(
+      String state, String diagnostic, String constraint, Runnable body) {
     assertThatThrownBy(body::run)
         .satisfies(failure -> {
           for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
@@ -2652,6 +2664,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
               assertThat(sql.getSQLState()).isEqualTo(state);
               if (diagnostic != null) {
                 assertThat(sql.getMessage()).contains(diagnostic);
+              }
+              if (constraint != null) {
+                assertThat((Throwable) sql)
+                    .isInstanceOfSatisfying(
+                        org.postgresql.util.PSQLException.class,
+                        postgres ->
+                            assertThat(postgres.getServerErrorMessage().getConstraint())
+                                .isEqualTo(constraint));
               }
               return;
             }
