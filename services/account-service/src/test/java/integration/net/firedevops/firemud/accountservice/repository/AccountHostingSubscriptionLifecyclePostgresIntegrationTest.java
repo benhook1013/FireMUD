@@ -3690,11 +3690,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       String canceledFacts = f.transport().json;
       String receiptRows =
           "SELECT row_to_json(r)::text AS value, xmin::text AS xmin FROM subscription_lifecycle_receipts r ORDER BY request_id";
+      String authorityRow =
+          "SELECT row_to_json(a)::text AS value, xmin::text AS xmin FROM account_tenant_authority_source_records a WHERE tenant_uuid = ?";
       var receipts = c.setup().fetch(receiptRows).intoMaps();
-      var authority =
-          one(
-              c,
-              "SELECT row_to_json(a)::text AS value, xmin::text AS xmin FROM account_tenant_authority_source_records a");
+      var authority = one(c, authorityRow, f.creation().tenantId());
       for (int laterRead = 0; laterRead < 2; laterRead++) {
         f.clock().advance(Duration.ofSeconds(30));
         var canceled = f.service().readCurrent(f.creation().tenantId());
@@ -3718,11 +3717,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       f.transport().json = canceledFacts;
       assertThat(f.service().readCurrent(f.creation().tenantId()).gameplayAvailable()).isFalse();
       assertThat(c.setup().fetch(receiptRows).intoMaps()).isEqualTo(receipts);
-      assertThat(
-              one(
-                  c,
-                  "SELECT row_to_json(a)::text AS value, xmin::text AS xmin FROM account_tenant_authority_source_records a"))
-          .isEqualTo(authority);
+      assertThat(one(c, authorityRow, f.creation().tenantId())).isEqualTo(authority);
       assertThat(count(c, "account_tenant_entitlement_outbox_events")).isEqualTo(expectedSequence);
       assertThat(count(c, "account_authority_outbox_events")).isEqualTo(expectedSequence);
       assertThat(count(c, "subscription_lifecycle_receipts")).isEqualTo(expectedSequence);
@@ -4105,6 +4100,13 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
     assertThat(currentHistory.subList(0, afterHistory.size())).isEqualTo(afterHistory);
     assertThat(currentHistory.subList(afterHistory.size(), currentHistory.size()))
+        .anySatisfy(row -> {
+          assertThat(row.get("version")).isEqualTo("1041.8");
+          assertThat(row.get("script"))
+              .isEqualTo("V1041.8__require_dispatch_bound_first_invoice_custody.sql");
+          assertThat(row.get("checksum")).isNotNull();
+          assertThat(row.get("success")).isEqualTo(true);
+        })
         .anySatisfy(row -> {
           assertThat(row.get("version")).isEqualTo("1046.9.0.20");
           assertThat(row.get("script"))

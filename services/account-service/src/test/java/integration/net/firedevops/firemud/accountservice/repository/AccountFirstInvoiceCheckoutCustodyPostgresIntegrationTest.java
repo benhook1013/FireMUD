@@ -163,11 +163,24 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                 fixture.lifecycleRepository().claim(fixture.creation().requestId(), 1, attemptId));
     assertThat(claim).isNotNull();
     assertThat(claim.disposition()).isEqualTo(Disposition.CLAIMED);
+    var prepared =
+        fixture
+            .transaction()
+            .execute(status ->
+                fixture
+                    .lifecycleRepository()
+                    .prepareProviderDispatch(claim.claim(), UUID.randomUUID()));
+    var dispatch =
+        fixture
+            .transaction()
+            .execute(status -> fixture.lifecycleRepository().readProviderDispatch(prepared));
+    assertThat(dispatch).isNotNull();
+    assertThat(dispatch.initialCallAllowed()).isTrue();
     if (deferred) {
       Disposition disposition =
           fixture
               .transaction()
-              .execute(status -> fixture.lifecycleRepository().deferUnresolved(claim.claim()));
+              .execute(status -> fixture.lifecycleRepository().deferUnresolved(dispatch.claim()));
       assertThat(disposition).isEqualTo(Disposition.WAITING);
     }
 
@@ -176,27 +189,31 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             fixture
                 .transaction()
                 .executeWithoutResult(status -> {
-                  fixture
-                      .jdbc()
-                      .update(
-                          """
-                          INSERT INTO subscription_provider_history
-                              (provider_subscription_id, subscription_id, operation_kind,
-                               request_id, provider_operation_id, role, effective_at, evidence_digest)
-                          VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical',
-                                  clock_timestamp(), ?)
-                          """,
-                          providerId,
-                          fixture.creation().subscriptionId(),
-                          fixture.creation().requestId(),
-                          fixture.creation().subscriptionProvisioningRequestId(),
-                          "sha256:" + "a".repeat(64));
-                  fixture
-                      .jdbc()
-                      .update(
-                          "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ? AND provider_subscription_id IS NULL",
-                          providerId,
-                          fixture.creation().subscriptionId());
+                  int inserted =
+                      fixture
+                          .jdbc()
+                          .update(
+                              """
+                              INSERT INTO subscription_provider_history
+                                  (provider_subscription_id, subscription_id, operation_kind,
+                                   request_id, provider_operation_id, role, effective_at, evidence_digest)
+                              VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical',
+                                      clock_timestamp(), ?)
+                              """,
+                              providerId,
+                              fixture.creation().subscriptionId(),
+                              fixture.creation().requestId(),
+                              fixture.creation().subscriptionProvisioningRequestId(),
+                              "sha256:" + "a".repeat(64));
+                  assertThat(inserted).isOne();
+                  int linked =
+                      fixture
+                          .jdbc()
+                          .update(
+                              "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ? AND provider_subscription_id IS NULL",
+                              providerId,
+                              fixture.creation().subscriptionId());
+                  assertThat(linked).isOne();
                 }))
         .rootCause()
         .isInstanceOfSatisfying(
@@ -205,6 +222,9 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
               assertThat(failure.getSQLState()).isEqualTo("23514");
               assertThat(failure.getServerErrorMessage().getConstraint())
                   .isEqualTo("first_invoice_provider_link_custody");
+              assertThat(failure.getServerErrorMessage().getMessage())
+                  .isEqualTo(
+                      "Canonical provisioning provider linkage must commit with exact first-invoice checkout");
             });
     assertThat(
             fixture

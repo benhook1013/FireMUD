@@ -640,7 +640,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
             claim,
             invoice.ownerAccountId(),
             evidence,
-            provider.confirmationTransportBudget());
+            provider.confirmationTransportBudget(),
+            dispatch.validUntil().plusSeconds(60));
       });
     }
 

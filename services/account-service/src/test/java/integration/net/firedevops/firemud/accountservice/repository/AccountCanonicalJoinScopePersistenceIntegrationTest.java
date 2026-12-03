@@ -342,14 +342,14 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
             "V1041__hosting_first_invoice_completion.sql",
             "V1040__account_tenant_capacity_owner.sql");
 
-    Flyway current = accountFlyway(dataSource, schema, "1041.7");
+    Flyway current = accountFlyway(dataSource, schema, "1041.8");
     current.migrate();
     current.validate();
     assertThat(current.info().current().getVersion())
-        .isEqualTo(MigrationVersion.fromVersion("1041.7"));
+        .isEqualTo(MigrationVersion.fromVersion("1041.8"));
 
     List<Map<String, Object>> upgradedHistory = flywayHistory(setupDsl);
-    assertThat(upgradedHistory).hasSize(parentHistory.size() + 13);
+    assertThat(upgradedHistory).hasSize(parentHistory.size() + 14);
     assertThat(upgradedHistory.subList(0, parentHistory.size()))
         .containsExactlyElementsOf(parentHistory);
     List<Map<String, Object>> addedHistory =
@@ -358,7 +358,7 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
         .extracting(row -> row.get("version"))
         .containsExactly(
             "1037", "1038", "1039", "1040", "1040.1", "1041", "1041.1", "1041.2", "1041.3",
-            "1041.4", "1041.5", "1041.6", "1041.7");
+            "1041.4", "1041.5", "1041.6", "1041.7", "1041.8");
     assertThat(addedHistory)
         .extracting(row -> row.get("script"))
         .containsExactly(
@@ -374,7 +374,8 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
             "V1041.4__bind_checkout_version_and_success_chronology.sql",
             "V1041.5__tighten_first_invoice_confirmation_evidence.sql",
             "V1041.6__require_complete_initial_invoice_custody.sql",
-            "V1041.7__require_checkout_custody_regardless_of_work_phase.sql");
+            "V1041.7__require_checkout_custody_regardless_of_work_phase.sql",
+            "V1041.8__require_dispatch_bound_first_invoice_custody.sql");
     assertThat(addedHistory)
         .allSatisfy(row -> {
           assertThat(row.get("checksum")).isNotNull();

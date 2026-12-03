@@ -352,6 +352,31 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       String quoteDigest = quote.digest();
       String policyDigest = policy.digest();
       UUID attemptId = claim.attemptId();
+      OffsetDateTime claimExpiry = claim.expiresAt().atOffset(ZoneOffset.UTC);
+      String checkoutDigest =
+          new AccountHostingFirstInvoicePayment(
+                  invoice.subscriptionId(),
+                  invoice.creationRequestId(),
+                  invoice.tenantId(),
+                  invoice.ownerAccountId(),
+                  invoice.paymentInstrumentId(),
+                  invoice.instrumentVersion(),
+                  "sub_exact",
+                  "cus_exact",
+                  "pm_exact",
+                  "in_exact",
+                  "pi_exact",
+                  2400,
+                  "usd",
+                  quoteDigest,
+                  "price_exact",
+                  1,
+                  1,
+                  policyDigest,
+                  false,
+                  now,
+                  invoice.expiresAt())
+              .digest();
       verify(dsl)
           .execute(
               startsWith("INSERT INTO subscription_provider_history"),
@@ -360,7 +385,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               eq(invoice.creationRequestId()),
               eq(providerOperationId),
               eq(storedNow),
-              anyString());
+              eq(checkoutDigest));
       verify(dsl)
           .execute(
               startsWith("INSERT INTO subscription_first_invoices"),
@@ -385,7 +410,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               eq(invoice.livemode()),
               eq(storedNow),
               eq(invoice.expiresAt().atOffset(ZoneOffset.UTC)),
-              anyString());
+              eq(checkoutDigest));
       verify(dsl)
           .execute(
               startsWith("UPDATE subscription SET provider_subscription_id"),
@@ -493,19 +518,46 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var f = new RenewalFixture();
     var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
     var claim = f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET);
+    Instant bearerExpiresAt = RenewalFixture.NOW.plusSeconds(30);
     assertThat(claim.takePermission(dispatch)).isTrue();
     f.reservedInstrumentCurrent = instrumentCurrent;
 
     if (instrumentCurrent) {
       f.repository.authorizeClaimedDispatch(
-          dispatch, claim, f.invoice.ownerAccountId(), f.evidence, COMMAND_BUDGET);
+          dispatch, claim, f.invoice.ownerAccountId(), f.evidence, COMMAND_BUDGET, bearerExpiresAt);
     } else {
       assertThatThrownBy(() ->
               f.repository.authorizeClaimedDispatch(
-                  dispatch, claim, f.invoice.ownerAccountId(), f.evidence, COMMAND_BUDGET))
+                  dispatch,
+                  claim,
+                  f.invoice.ownerAccountId(),
+                  f.evidence,
+                  COMMAND_BUDGET,
+                  bearerExpiresAt))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Exact current first-invoice owner/payment evidence refused");
     }
+    assertThat(f.commandClaimed).isTrue();
+  }
+
+  @Test
+  void claimedDispatchRefusesBearerExpiredAtDatabaseReadback() {
+    var f = new RenewalFixture();
+    var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
+    var claim = f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET);
+    assertThat(claim.takePermission(dispatch)).isTrue();
+
+    assertThatThrownBy(
+            () ->
+                f.repository.authorizeClaimedDispatch(
+                    dispatch,
+                    claim,
+                    f.invoice.ownerAccountId(),
+                    f.evidence,
+                    COMMAND_BUDGET,
+                    RenewalFixture.NOW))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
     assertThat(f.commandClaimed).isTrue();
   }
 

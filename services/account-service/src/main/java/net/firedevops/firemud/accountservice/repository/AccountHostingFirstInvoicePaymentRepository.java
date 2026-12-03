@@ -934,13 +934,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       CommandClaim claim,
       UUID actor,
       AccountRecentReauthenticationEvidence evidence,
-      Duration transportBudget) {
+      Duration transportBudget,
+      Instant bearerExpiresAt) {
     transaction();
     requireExactCommandInvocation(dispatch, claim, actor);
     validateHandoffAuthorization(dispatch, actor, evidence);
     intents.lockForFirstInvoiceCommand(
         dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
-    requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
+    Instant authorizedAt = requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
+    if (!authorizedAt.isBefore(bearerExpiresAt)) throw refused();
   }
 
   private static void requireExactCommandInvocation(
@@ -951,7 +953,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   }
 
   /** Reads only the exact irrevocable command authorization for this still-local invocation. */
-  public void requireClaimTransportAvailable(
+  public Instant requireClaimTransportAvailable(
       ConfirmationDispatch dispatch, CommandClaim claim, UUID actor, Duration transportBudget) {
     transaction();
     requireExactCommandInvocation(dispatch, claim, actor);
@@ -977,9 +979,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (currentClaim == null) throw refused();
     Boolean transportAvailable = currentClaim.get("transport_available", Boolean.class);
     if (transportAvailable == null) throw refused();
-    if (!transportAvailable) {
-      throw new ClaimTransportBudgetRefused(claim, instant(currentClaim, "observed_at"));
-    }
+    Instant observedAt = instant(currentClaim, "observed_at");
+    if (!transportAvailable) throw new ClaimTransportBudgetRefused(claim, observedAt);
+    return observedAt;
   }
 
   /** Authoritative time sample for a transport refusal on the exact committed command claim. */
