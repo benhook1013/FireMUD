@@ -77,7 +77,10 @@ public final class AccountTenantCapacityRepository {
 
   private static void requirePaidCutoff(Evidence evidence, OffsetDateTime cutoff) {
     if ("PAID_HOSTING".equals(evidence.fields().get("sourceKind")) != (cutoff != null)
-        || (cutoff != null && cutoff.isBefore(at(evidence.expiresAt())))) throw unavailable();
+        || (cutoff != null && cutoff.isBefore(at(evidence.expiresAt())))
+        || (evidence.hasSeparatePaidDeadline()
+            && !Objects.equals(at(evidence.originalPaidReceiptDeadline()), cutoff)))
+      throw unavailable();
   }
 
   private static Instant toInstant(OffsetDateTime value) {

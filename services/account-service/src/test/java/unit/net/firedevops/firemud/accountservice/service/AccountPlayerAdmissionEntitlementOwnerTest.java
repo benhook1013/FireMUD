@@ -321,7 +321,8 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     var value = f.owner.evaluate(f.request, "controlled-token");
 
     var sources = (Map<?, ?>) value.fields().get("sourceReferences");
-    assertThat(sources.get("paidReceiptValidUntil"))
+    assertThat(sources.get("paidReceiptValidUntil")).isEqualTo(originalCutoff.toString());
+    assertThat(sources.get("paidReceiptDatabaseValidUntil"))
         .isEqualTo(originalCutoff.minusSeconds(12).toString());
     assertThat(value.evaluatedAt()).isEqualTo(NOW);
     var evaluation = f.retainedCapacity.get(value.fields().get("evaluationIdentity"));

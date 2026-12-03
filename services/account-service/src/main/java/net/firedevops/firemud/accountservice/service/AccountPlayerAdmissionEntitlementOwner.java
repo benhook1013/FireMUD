@@ -680,7 +680,10 @@ public final class AccountPlayerAdmissionEntitlementOwner {
                 paidReceiptValidUntil, capacityEvaluatedAt, applicationTime);
     sources.put(
         "paidReceiptValidUntil",
-        retainedPaidDeadline == null ? null : retainedPaidDeadline.toString());
+        paidReceiptValidUntil == null ? null : paidReceiptValidUntil.toString());
+    if (retainedPaidDeadline != null) {
+      sources.put("paidReceiptDatabaseValidUntil", retainedPaidDeadline.toString());
+    }
     var evidence =
         RuntimePlayerAdmissionEntitlementEvidence.fromOwnerEvaluation(
             request.requestId(),

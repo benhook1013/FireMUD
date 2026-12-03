@@ -193,7 +193,8 @@ public final class AccountTenantCapacityClient
       this.claim = claim;
       this.caller = caller;
       // Match the precision of the durable Game Session charge.
-      Instant evidenceExpiry = request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS);
+      Instant evidenceExpiry =
+          request.evidence().applicationExpiresAt().truncatedTo(ChronoUnit.MICROS);
       Instant admissionCutoff = Instant.ofEpochMilli(absoluteDeadlineMillis);
       wallCutoff = evidenceExpiry.isBefore(admissionCutoff) ? evidenceExpiry : admissionCutoff;
       Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
