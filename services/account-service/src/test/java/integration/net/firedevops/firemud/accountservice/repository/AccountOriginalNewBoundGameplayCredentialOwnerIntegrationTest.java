@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -24,6 +25,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionReadClient;
@@ -94,6 +97,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
   private AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest fixtureHarness;
   private AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.Fixture sourceFixture;
   private AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.PaidFixture paidFixture;
+  private boolean proveBoundedPaidIssuance;
   private AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.PhysicalRedisFixture
       redisFixture;
 
@@ -112,6 +116,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     fixtureHarness = new AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest();
     fixtureHarness.temporaryDirectory = temporaryDirectory;
     paidFixture = null;
+    proveBoundedPaidIssuance = false;
     redisFixture =
         AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.PhysicalRedisFixture.start();
     sourceFixture = fixtureHarness.newFixture(redisFixture.client());
@@ -137,6 +142,14 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
   void paidHostingSourceIsObservedOutsideSqlForIssueAndConfirmation() throws Exception {
     paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
     sourceFixture = paidFixture.caller();
+    exerciseFinalConfirmation(false);
+  }
+
+  @Test
+  void nearLimitPaidReadsFitTheOriginalLeaseAndIssuanceDeadline() throws Exception {
+    paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
+    sourceFixture = paidFixture.caller();
+    proveBoundedPaidIssuance = true;
     exerciseFinalConfirmation(false);
   }
 
@@ -474,10 +487,25 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
       return;
     }
 
-    OriginalNewCredential first =
-        Context.current()
-            .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
-            .call(() -> owner.issue(loginJwt, originalLease));
+    var authenticated = Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, peer);
+    OriginalNewCredential first;
+    if (proveBoundedPaidIssuance) {
+      int before = paidObservationReads();
+      delayPaidReads(4);
+      try (var timer = Executors.newSingleThreadScheduledExecutor();
+          var bounded = authenticated.withDeadlineAfter(5, TimeUnit.SECONDS, timer)) {
+        first = bounded.call(() -> owner.issue(loginJwt, originalLease));
+        assertThat(bounded.isCancelled()).isFalse();
+      }
+      assertPaidObservationReadsSince(before, 4);
+      long databaseTime =
+          dsl.fetchSingle("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+              .get(0, Long.class);
+      assertThat(databaseTime)
+          .isLessThan(Long.parseLong((String) originalLease.carrier().get("expiresAt")));
+    } else {
+      first = authenticated.call(() -> owner.issue(loginJwt, originalLease));
+    }
     int paidReadsBeforeCommittedRetry = paidObservationReads();
     OriginalNewCredential lostReplyRetry =
         Context.current()
@@ -825,6 +853,22 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     return paidFixture == null ? 0 : paidFixture.hosting().transport().reads();
   }
 
+  private void delayPaidReads(int remaining) {
+    paidFixture
+        .hosting()
+        .transport()
+        .duringRead(() -> {
+          try {
+            // The controlled paid observer caps an individual exchange at one second.
+            Thread.sleep(Duration.ofMillis(800));
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Controlled paid response was interrupted", interrupted);
+          }
+          if (remaining > 1) delayPaidReads(remaining - 1);
+        });
+  }
+
   private void assertPaidObservationReadsSince(int prior, int expectedPaid) {
     assertThat(paidObservationReads() - prior).isEqualTo(paidFixture == null ? 0 : expectedPaid);
   }
@@ -855,6 +899,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
             return beginPendingLease(dsl, accountId, tenantId, current);
           });
     } else {
+      paidFixture.alignClockToDatabase();
       var observed = paidFixture.prepare().observeOutsideSql();
       var current = paidFixture.read(observed);
       UUID tenantId = paidFixture.hosting().tenantId();
@@ -863,6 +908,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     }
 
     UUID decisionId = UUID.randomUUID();
+    if (proveBoundedPaidIssuance) delayPaidReads(1);
     var paidObservation = paidFixture == null ? null : paidFixture.prepare().observeOutsideSql();
     var acknowledgement =
         new AccountGameplayAdmissionOriginalCommitExecutor(sourceFixture.dataSource)
