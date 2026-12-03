@@ -316,10 +316,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    var retained = new RetainedSuccess(candidate.requestId(), lifecycleRequestId, true, reason);
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.classifySignedEvent(event))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
+    when(payments.retainedSuccess(invoice.subscriptionId()))
+        .thenReturn(Optional.empty(), Optional.of(retained));
     when(provider.observe(invoice)).thenReturn(observed);
     when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, observed))
@@ -339,6 +342,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             new AccountHostingFirstInvoicePaymentService.Completion(
                 "OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId(), reason));
     assertThat(service.completeSigned("signed", "header")).isEqualTo(completion);
+    verify(provider).observe(invoice);
+    verify(payments).retainSignedOutcome(event, observed);
     verify(lifecycle, never()).readCurrent(invoice.tenantId());
     verify(payments, times(2)).completed(invoice.subscriptionId(), lifecycleRequestId);
     verify(lifecycle, times(2))

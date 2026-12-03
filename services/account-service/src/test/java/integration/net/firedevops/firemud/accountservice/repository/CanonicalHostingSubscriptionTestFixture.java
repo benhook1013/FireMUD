@@ -666,6 +666,16 @@ public final class CanonicalHostingSubscriptionTestFixture {
         assertThat(transport.confirmations()).isOne();
         assertThat(transport.lastConfirmationIdempotencyKey)
             .isEqualTo(dispatch.providerIdempotencyId().toString());
+        UUID retainedProviderKey =
+            dsl.fetchSingle(
+                    "SELECT provider_idempotency_id FROM subscription_first_invoice_confirmations"
+                        + " WHERE request_id = ? AND subscription_id = ?",
+                    dispatch.requestId(),
+                    invoice.subscriptionId())
+                .get(0, UUID.class);
+        assertThat(transport.confirmationIdempotencyKey).isEqualTo(retainedProviderKey.toString());
+        assertThat(transport.lastConfirmationIdempotencyKey)
+            .isEqualTo(retainedProviderKey.toString());
         return dispatch;
       } catch (StripeException failure) {
         throw new IllegalStateException("Controlled confirmation failed", failure);
@@ -961,6 +971,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         Collections.synchronizedList(new java.util.ArrayList<>());
     private Runnable duringRead;
     private final AtomicInteger confirmations = new AtomicInteger();
+    private String confirmationIdempotencyKey;
     private String confirmationStatus = "succeeded";
     private boolean loseNextConfirmationResponse;
     private String lastConfirmationIdempotencyKey;
@@ -1118,6 +1129,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
         assertThat(method).isEqualTo(RequestMethod.POST);
         assertThat(options.getIdempotencyKey()).isNotBlank();
         lastConfirmationIdempotencyKey = options.getIdempotencyKey();
+        confirmationIdempotencyKey = options.getIdempotencyKey();
+        assertThat(confirmationIdempotencyKey).isNotBlank();
+        assertThat(confirmationIdempotencyKey).isEqualTo(lastConfirmationIdempotencyKey);
         assertThat(params)
             .containsEntry("payment_method", instrument.providerPaymentMethodId())
             .containsEntry("use_stripe_sdk", true);

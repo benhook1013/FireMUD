@@ -409,9 +409,16 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"true, false", "false, false", "false, true", "true, true"})
+  @CsvSource({
+    "true, false, false",
+    "false, false, false",
+    "false, true, false",
+    "true, true, false",
+    "true, true, true"
+  })
   void firstInvoiceNeedsIndependentMatchingReadbackAndDefersOnlyWithNoRetainedMapping(
-      boolean retentionWriteSucceeded, boolean matchingReadback) throws Exception {
+      boolean retentionWriteSucceeded, boolean matchingProviderIds, boolean differentAmount)
+      throws Exception {
     ProviderDispatch dispatch = mock(ProviderDispatch.class);
     when(dispatch.claim()).thenReturn(claim);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
@@ -431,23 +438,32 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           .thenThrow(
               new FenceRejectedException("Invoice does not match the retained billing policy"));
     }
-    if (matchingReadback) {
+    if (matchingProviderIds) {
       when(mapping.providerSubscriptionId()).thenReturn("sub_exact");
       when(mapping.invoiceId()).thenReturn("in_exact");
       when(mapping.paymentIntentId()).thenReturn("pi_exact");
       when(observed.invoiceId()).thenReturn("in_exact");
       when(observed.paymentIntentId()).thenReturn("pi_exact");
-      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, mapping);
+      var readback = mapping;
+      if (differentAmount) {
+        when(mapping.amount()).thenReturn(2400L);
+        readback = mock(AccountHostingFirstInvoicePayment.class);
+        when(readback.providerSubscriptionId()).thenReturn("sub_exact");
+        when(readback.invoiceId()).thenReturn("in_exact");
+        when(readback.paymentIntentId()).thenReturn("pi_exact");
+        when(readback.amount()).thenReturn(2500L);
+      }
+      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, readback);
     } else {
       when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null);
     }
-    boolean shouldDefer = !retentionWriteSucceeded && !matchingReadback;
+    boolean shouldDefer = !retentionWriteSucceeded && !matchingProviderIds;
     if (shouldDefer) {
       when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
     }
 
     var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
-    if (matchingReadback) {
+    if (matchingProviderIds && !differentAmount) {
       assertThat(result)
           .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(mapping));
     } else {

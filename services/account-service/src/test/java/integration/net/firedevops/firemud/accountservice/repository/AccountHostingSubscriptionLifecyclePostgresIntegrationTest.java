@@ -251,9 +251,12 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           fault.equals("tuple")
               ? "Provisioning confirmation lacks its exact lifecycle receipt"
               : "First authorizing hosting receipt requires same-transaction checkout completion";
+      String expectedConstraint =
+          fault.equals("tuple") ? null : "first_invoice_receipt_completion_consistency";
       assertSqlState(
           "23514",
           expectedDiagnostic,
+          expectedConstraint,
           () ->
               in(
                   c,
@@ -269,6 +272,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     assertThat(c.dsl().fetchCount(DSL.table("account_authority_outbox_events")))
                         .isOne();
                     applied.incrementAndGet();
+                    c.dsl()
+                        .execute(
+                            "SET CONSTRAINTS first_invoice_receipt_completion_consistency IMMEDIATE");
                     return result;
                   }));
       assertThat(applied).as(fault).hasValue(1);
@@ -428,6 +434,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     claim -> {
                       throw new AssertionError("Expired consent must not authorize dispatch");
                     }))
+        .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("consent");
     assertThat(checkout.confirmations()).isOne();
     assertThat(count(c, "subscription_first_invoice_dispatches")).isOne();
@@ -4905,6 +4912,11 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   private static void assertSqlState(String state, String diagnostic, Runnable body) {
+    assertSqlState(state, diagnostic, null, body);
+  }
+
+  private static void assertSqlState(
+      String state, String diagnostic, String constraint, Runnable body) {
     assertThatThrownBy(body::run)
         .satisfies(failure -> {
           for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
@@ -4912,6 +4924,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
               assertThat(sql.getSQLState()).isEqualTo(state);
               if (diagnostic != null) {
                 assertThat(sql.getMessage()).contains(diagnostic);
+              }
+              if (constraint != null) {
+                assertThat((Throwable) sql)
+                    .isInstanceOfSatisfying(
+                        org.postgresql.util.PSQLException.class,
+                        postgres ->
+                            assertThat(postgres.getServerErrorMessage().getConstraint())
+                                .isEqualTo(constraint));
               }
               return;
             }

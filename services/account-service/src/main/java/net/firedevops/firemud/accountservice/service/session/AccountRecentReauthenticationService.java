@@ -191,9 +191,7 @@ public final class AccountRecentReauthenticationService {
             // Resolve and lock the current policy before primary authentication. Missing policy
             // therefore cannot consume an OTP or commit a new authentication grant.
             AccountRecentReauthenticationPolicy.Effective policy =
-                AccountRecentReauthenticationPolicy.PURPOSE.equals(request.purpose)
-                    ? policyRepository.resolveCurrentForGameCreation()
-                    : policyRepository.resolveCurrentForPurpose(request.purpose);
+                policyRepository.resolveCurrentForPurpose(request.purpose);
             Account account = requireCurrentAccount(request.accountId, lockedAccount);
             String email = EmailCanonicalization.normalize(request.email);
             if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {
@@ -457,9 +455,7 @@ public final class AccountRecentReauthenticationService {
     }
 
     AccountRecentReauthenticationPolicy.Effective policy =
-        AccountRecentReauthenticationPolicy.PURPOSE.equals(evidence.purpose())
-            ? policyRepository.resolveCurrentForGameCreation()
-            : policyRepository.resolveCurrentForPurpose(evidence.purpose());
+        policyRepository.resolveCurrentForPurpose(evidence.purpose());
     if (policy.platformVersion() != evidence.platformPolicyVersion()
         || policy.deploymentVersion() != evidence.deploymentPolicyVersion()
         || !policy.effectivePolicyVersion().equals(evidence.effectivePolicyVersion())

@@ -84,13 +84,16 @@ public final class AccountHostingSubscriptionProvisioningService {
       return deferOrRecover(dispatch.claim(), located);
     }
     if (actual.observation().providerStatusIsCanceled()) {
-      return reconcileCancellation(dispatch.claim(), lifecycleRequestId, actual);
+      return reconcileCancellation(
+          dispatch.claim(), lifecycleRequestId, actual.providerSubscriptionId());
     }
     // DEFAULT_INCOMPLETE only locates an existing invoice. Provisioning never confirms or grants.
     String providerId = actual.providerSubscriptionId();
     StripeHostingFirstInvoicePaymentClient.Observation observed;
     try {
       observed = firstInvoiceProvider.capture(dispatch, providerId);
+    } catch (StripeHostingFirstInvoicePaymentClient.ProviderSubscriptionCanceled canceled) {
+      return reconcileCancellation(dispatch.claim(), lifecycleRequestId, providerId);
     } catch (ProviderEvidenceRefused unresolved) {
       return deferFirstInvoice(dispatch, null);
     } catch (com.stripe.exception.StripeException unresolved) {
@@ -155,9 +158,7 @@ public final class AccountHostingSubscriptionProvisioningService {
   }
 
   private Result reconcileCancellation(
-      ProvisioningClaim claim,
-      UUID lifecycleRequestId,
-      StripeHostingSubscriptionProvisioner.Located located) {
+      ProvisioningClaim claim, UUID lifecycleRequestId, String providerSubscriptionId) {
     try {
       var prepared =
           Objects.requireNonNull(
@@ -166,7 +167,7 @@ public final class AccountHostingSubscriptionProvisioningService {
                       lifecycleRequestId,
                       claim.creation().requestId(),
                       claim.subscriptionRowVersion(),
-                      located.providerSubscriptionId(),
+                      providerSubscriptionId,
                       claim.attemptId())));
       return observeCancellation(prepared);
     } catch (FenceRejectedException refused) {

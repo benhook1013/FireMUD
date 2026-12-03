@@ -37,6 +37,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       "SELECT s.status, s.row_version, s.provider_subscription_id, w.phase FROM subscription s JOIN"
           + " subscription_provisioning_work w ON w.subscription_id = s.subscription_id WHERE"
           + " s.subscription_id = ? AND w.request_id = ? AND s.superseded_at IS NULL";
+  static final String CURRENT_RESERVED_INSTRUMENT_SQL =
+      "SELECT 1 FROM payment_instrument WHERE account_uuid = ? AND instrument_uuid = ?"
+          + " AND row_version = ? AND state = 'ATTACHABLE' AND provider_customer_id = ?"
+          + " AND provider_payment_method_id = ?";
   private final DSLContext dsl;
   private final AccountSubscriptionIntentRepository intents;
   private final AccountHostingBillingPolicyRepository policies;
@@ -760,6 +764,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       ConfirmationDispatch dispatch, UUID actor, AccountRecentReauthenticationEvidence evidence) {
     Objects.requireNonNull(evidence);
     var current = requireCurrentDispatch(dispatch, actor);
+    requireCurrentReservedInstrument(current.invoice());
     var context = evidence.billingContext();
     if (context == null) throw refused();
     requireContext(current.invoice(), actor, context, evidence);
@@ -836,6 +841,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     long budgetMillis = requireTransportBudgetMillis(transportBudget);
     var invoice = requireOwner(dispatch.invoice().subscriptionId(), actor);
+    requireCurrentReservedInstrument(invoice);
     requireCheckoutCurrent(invoice);
     requireAwaitingPayment(invoice, dispatch.expectedRowVersion());
     intents.lockForFirstInvoiceCommand(invoice.creationRequestId(), dispatch.expectedRowVersion());
@@ -967,6 +973,18 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       if (claim != expected) throw refused();
       return observedAt;
     }
+  }
+
+  /** The lifecycle owner read already holds the wallet lock for this original reservation. */
+  private void requireCurrentReservedInstrument(AccountHostingFirstInvoicePayment invoice) {
+    if (dsl.fetchOne(
+            CURRENT_RESERVED_INSTRUMENT_SQL,
+            invoice.ownerAccountId(),
+            invoice.paymentInstrumentId(),
+            invoice.instrumentVersion(),
+            invoice.providerCustomerId(),
+            invoice.providerPaymentMethodId())
+        == null) throw refused();
   }
 
   private static long requireTransportBudgetMillis(Duration transportBudget) {
