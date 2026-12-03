@@ -649,9 +649,15 @@ class AccountTenantCapacityGrpcServiceTest {
             return elapsedNanos.get();
           }
         };
+    Runnable requireActiveReadOnlyTransaction =
+        () -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly()).isTrue();
+        };
     Record reservationResult = reservation;
     when(dsl.fetchOne(reservationSql, reservationKey))
         .thenAnswer(ignored -> {
+          requireActiveReadOnlyTransaction.run();
           elapsedNanos.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(750));
           return reservationResult;
         });
@@ -662,7 +668,10 @@ class AccountTenantCapacityGrpcServiceTest {
     when(evaluation.get("snapshot_identity", String.class))
         .thenReturn(request.evidence().snapshotIdentity());
     when(dsl.fetchOne(evaluationSql, request.evidence().evaluationIdentity()))
-        .thenReturn(evaluation);
+        .thenAnswer(ignored -> {
+          requireActiveReadOnlyTransaction.run();
+          return evaluation;
+        });
 
     PlatformTransactionManager transactions = mock();
     Runnable endReadTransaction =

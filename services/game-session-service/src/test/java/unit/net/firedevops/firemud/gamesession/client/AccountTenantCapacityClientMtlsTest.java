@@ -411,6 +411,43 @@ class AccountTenantCapacityClientMtlsTest {
     }
   }
 
+  @Test
+  void denialFoundByTheSendClaimReturnsWithoutStartingAnAccountCall() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    UUID denialId = UUID.randomUUID();
+    var denial =
+        new TenantCapacityAdmissionGrpcCodec.Refusal(
+            TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED, denialId);
+    try (var client =
+        client(server, pki.clientProperties(directory, pki.identity("client")), channelFactory)) {
+      client.init();
+      int priorCalls = channelFactory.callsCreated.get();
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  CapacityAdmissionTestFixture.playerRequest(),
+                  deadline(),
+                  (wall, monotonic) ->
+                      new AccountTenantCapacityClient.SendClaim(
+                          AccountTenantCapacityClient.SendDisposition.READ_RETAINED,
+                          ignored -> {
+                            throw new AssertionError("A readback cannot create send custody");
+                          },
+                          denial)))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityClient.CapacityRefusedException.class,
+              failure -> {
+                assertThat(failure.code()).isEqualTo(denial.code());
+                assertThat(failure.durableDenialId()).isEqualTo(denialId);
+              });
+      assertThat(channelFactory.callsCreated).hasValue(priorCalls);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void lostCommitReplyFallsBackOnlyAfterReservationUnavailable(boolean reservationForbidden)
@@ -700,7 +737,7 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"NEW_CALL", "START", "SEND"})
-  void onlyLocalCallConstructionFailureSettlesTheClaimAsUnsent(String phase) throws Exception {
+  void onlyFailuresBeforeBodyDelegationSettleTheClaimAsUnsent(String phase) throws Exception {
     var calls = new AtomicInteger();
     var server = server("account", calls, false);
     var channelFactory = new CallOptionsCapturingChannelFactory();
@@ -729,7 +766,7 @@ class AccountTenantCapacityClientMtlsTest {
                       new AccountTenantCapacityClient.SendClaim(
                           AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW,
                           finishes::add)));
-      if ("NEW_CALL".equals(phase)) {
+      if (!"SEND".equals(phase)) {
         assertThat(failure)
             .isInstanceOfSatisfying(
                 AccountTenantCapacityClient.SendClaimNotInvoked.class,

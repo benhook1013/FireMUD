@@ -1375,7 +1375,26 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
 
   @Test
   void acknowledgedBridgeRetryWaitsBeforeTransitionWhileAuthorizationOwnsRegion() throws Exception {
-    try (var proof = new TransferSqlProof();
+    var recordingReplayLocks = new AtomicBoolean();
+    var replayLocks = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    org.jooq.impl.DefaultExecuteListener replayLockObserver =
+        new org.jooq.impl.DefaultExecuteListener() {
+          @Override
+          public void executeStart(ExecuteContext context) {
+            String query = context.sql();
+            if (!recordingReplayLocks.get() || query == null) {
+              return;
+            }
+            if (query.contains("game_session_region_runtime_status")
+                && (query.endsWith("FOR SHARE") || query.endsWith("FOR UPDATE"))) {
+              replayLocks.add("region");
+            } else if (query.contains("game_session_canonical_binding_transition")
+                && query.endsWith("FOR UPDATE")) {
+              replayLocks.add("transition");
+            }
+          }
+        };
+    try (var proof = new TransferSqlProof(replayLockObserver);
         var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(
                 proof.admission.candidate(), Clock.systemUTC());
@@ -1398,11 +1417,16 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                       proof.execution,
                       transferDeadline()));
       gate.awaitLock();
+      recordingReplayLocks.set(true);
       Future<?> replay = executor.submit(proof::replayBridge);
       try {
         assertDatabaseWaitsFor(proof.sql, gate.backendPid());
         assertThat(replay.isDone()).isFalse();
+        assertThat(replayLocks)
+            .as("bridge replay requests the region lock before the transition lock")
+            .containsExactly("region");
       } finally {
+        recordingReplayLocks.set(false);
         gate.release();
       }
       authorization.get(10, TimeUnit.SECONDS);

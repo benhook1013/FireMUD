@@ -113,27 +113,22 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       }
 
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source;
+      CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selectedOwner;
       try {
         source = inventory.readOriginalNewFinalAdmissionSource(originalDecision);
-      } catch (CanonicalGameplayBindingInventoryConflictException finalUnavailable) {
-        Refusal denial;
-        try {
-          denial =
-              reconcileAbortedDenial(
-                  originalDecision, capacityRequest,
-                  privateRegionInstallation, absoluteDeadlineMillis);
-        } catch (RuntimeException reconciliationFailure) {
-          if (reconciliationFailure != finalUnavailable) {
-            reconciliationFailure.addSuppressed(finalUnavailable);
-          }
-          throw reconciliationFailure;
-        }
-        if (denial != null) throw CapacityRefusedException.retainedAdmissionDenial(denial);
-        throw finalUnavailable;
+        requireOriginalSource(source, originalDecision);
+        selectedOwner =
+            capacityExecution.requireRequestBinding(
+                source, capacityRequest, absoluteDeadlineMillis);
+      } catch (CanonicalGameplayBindingInventoryConflictException
+          | IllegalStateException staleSourceOrOwner) {
+        throw reconcileAbortedDenialOrOriginalFailure(
+            originalDecision,
+            capacityRequest,
+            privateRegionInstallation,
+            absoluteDeadlineMillis,
+            staleSourceOrOwner);
       }
-      requireOriginalSource(source, originalDecision);
-      var selectedOwner =
-          capacityExecution.requireRequestBinding(source, capacityRequest, absoluteDeadlineMillis);
       CanonicalGameplayCapacityEvidenceBudget.RetainedCharge priorCharge = null;
       TenantCapacityAdmission.Result retainedReservation = null;
       if (source.transitionStatus() == CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL
@@ -144,22 +139,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   source, capacityRequest, selectedOwner, absoluteDeadlineMillis);
         } catch (RuntimeException lookupFailure) {
           // The original can abort between the source read and the exact charge lookup.
-          Refusal denial;
-          try {
-            denial =
-                reconcileAbortedDenial(
-                    originalDecision,
-                    capacityRequest,
-                    privateRegionInstallation,
-                    absoluteDeadlineMillis);
-          } catch (RuntimeException reconciliationFailure) {
-            if (reconciliationFailure != lookupFailure) {
-              lookupFailure.addSuppressed(reconciliationFailure);
-            }
-            throw lookupFailure;
-          }
-          if (denial != null) throw CapacityRefusedException.retainedAdmissionDenial(denial);
-          throw lookupFailure;
+          throw reconcileAbortedDenialOrOriginalFailure(
+              originalDecision,
+              capacityRequest,
+              privateRegionInstallation,
+              absoluteDeadlineMillis,
+              lookupFailure);
         }
         if (priorCharge != null) {
           requireDenialScope(source, privateRegionInstallation, selectedOwner);
@@ -443,16 +428,26 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     return denial;
   }
 
-  private Refusal reconcileAbortedDenial(
+  private RuntimeException reconcileAbortedDenialOrOriginalFailure(
       CanonicalGameplayAdmissionDecision decision,
       TenantCapacityAdmission.Request request,
       CanonicalGameplayRegionLeaseOwner.Installation installation,
-      long deadline) {
-    if (!request.evidence().permitsCreation()) return null;
-    // Abort waits for an undispatched charge to settle, so only a retained denial can replay.
-    var charge =
-        capacityExecution.reconcileAbortedDenial(decision, request, installation, deadline);
-    return charge == null ? null : charge.accountDenial();
+      long deadline,
+      RuntimeException originalFailure) {
+    if (!request.evidence().permitsCreation()) return originalFailure;
+    try {
+      // Only a settled exact denial may replay after abort or a concurrent owner replacement.
+      var charge =
+          capacityExecution.reconcileAbortedDenial(decision, request, installation, deadline);
+      return charge != null && charge.accountDenial() != null
+          ? CapacityRefusedException.retainedAdmissionDenial(charge.accountDenial())
+          : originalFailure;
+    } catch (RuntimeException reconciliationFailure) {
+      if (reconciliationFailure != originalFailure) {
+        originalFailure.addSuppressed(reconciliationFailure);
+      }
+      return originalFailure;
+    }
   }
 
   private static void requireDenialScope(

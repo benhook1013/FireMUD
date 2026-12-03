@@ -499,6 +499,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
               tx,
               "SELECT 1 FROM " + ITEM + " WHERE execution_digest=? AND fence_readback IS NOT NULL",
               item.execution().digest())) return new FenceDispatch(item, null);
+          requireUnpausedPredecessor(transfer);
           if (incarnation == null
               && tx.execute(
                       "UPDATE "
@@ -571,7 +572,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-          current(tx, dispatch.item.transferId(), true);
+          Record transfer = current(tx, dispatch.item.transferId(), true);
           Record row = lockedDispatch(tx, dispatch);
           UUID[] issued = row.get("fence_prepare_ids", UUID[].class);
           if (issued == null
@@ -579,6 +580,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
               || row.get("fence_readback", byte[].class) != null) throw unavailable();
           if (dispatch.observationExpired(clock.millis())) throw unavailable();
           if (issued.length >= 16) return null;
+          requireUnpausedPredecessor(transfer);
           requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
           UUID nonce = UUID.randomUUID();
           if (tx.execute(
@@ -613,11 +615,17 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       FenceDispatch dispatch,
       CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.PreparedTransferReceipt receipt) {
     receipt.requireExact(dispatch.item.execution(), dispatch.id, dispatch.incarnation);
-    sql()
+    var written = new java.util.concurrent.atomic.AtomicBoolean();
+    budget()
+        .sqlWithCommitGuard(
+            dsl,
+            () -> {
+              if (written.get() && dispatch.observationExpired(clock.millis())) throw unavailable();
+            })
         .transaction(configuration -> {
           var tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-          current(tx, dispatch.item.transferId(), true);
+          Record transfer = current(tx, dispatch.item.transferId(), true);
           Record row = lockedDispatch(tx, dispatch);
           UUID[] issued = row.get("fence_prepare_ids", UUID[].class);
           if (issued == null || !Arrays.asList(issued).contains(receipt.nonce()))
@@ -630,6 +638,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           if (receipt.applied()
               || row.get("fence_readback", byte[].class) != null
               || dispatch.observationExpired(clock.millis())) throw unavailable();
+          requireUnpausedPredecessor(transfer);
           if (tx.execute(
                   "UPDATE "
                       + ITEM
@@ -638,6 +647,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   dispatch.item.transferId(),
                   dispatch.item.ordinal())
               != 1) throw unavailable();
+          written.set(true);
         });
     dispatch.sealedNonce = receipt.nonce();
   }
@@ -653,11 +663,12 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-          current(tx, dispatch.item.transferId(), true);
+          Record transfer = current(tx, dispatch.item.transferId(), true);
           Record row = lockedDispatch(tx, dispatch);
           if (!dispatch.sealedNonce().equals(row.get("fence_prepare_seal", UUID.class)))
             throw unavailable();
           if (Boolean.TRUE.equals(row.get("fence_apply_issued", Boolean.class))) return false;
+          requireUnpausedPredecessor(transfer);
           // Check after acquiring the locks. The guarded connection checks again at commit
           // admission; once COMMIT enters the driver, an uncertain outcome stays held.
           requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
@@ -1236,6 +1247,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         || !sourceDigest(source, prior)
             .equals(sourceDigest(CanonicalGameplayRegionRuntimeStatusRepository.toStatus(row))))
       throw unavailable();
+    requireUnpausedPredecessor(row);
+  }
+
+  private static void requireUnpausedPredecessor(Record row) {
+    if (!Boolean.FALSE.equals(row.get("paused", Boolean.class))) throw unavailable();
   }
 
   static String sourceDigest(

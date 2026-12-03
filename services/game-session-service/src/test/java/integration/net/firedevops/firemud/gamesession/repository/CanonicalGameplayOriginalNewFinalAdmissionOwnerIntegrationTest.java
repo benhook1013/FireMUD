@@ -367,6 +367,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     long wallCutoff = CLOCK.millis() + 2_000;
     var cutoff = io.grpc.Deadline.after(900, TimeUnit.MILLISECONDS);
     var remainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
+    var cutoffRemainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
     var worldRemainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
 
     var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
@@ -381,6 +382,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                           regionBinding.installation(), source, wallCutoff, cutoff);
                 } finally {
                   remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.MILLISECONDS));
+                  cutoffRemainingAtReturn.set(cutoff.timeRemaining(TimeUnit.NANOSECONDS));
                   var worldDeadline = sources.dispatchedWorldReadDeadline;
                   if (worldDeadline != null) {
                     worldRemainingAtReturn.set(worldDeadline.timeRemaining(TimeUnit.NANOSECONDS));
@@ -411,6 +413,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(sources.withheldReadEntered.getCount()).isZero();
     assertThat(sources.dispatchedWorldReadDeadline).isNotNull();
     assertThat(sources.dispatchedWorldReadDeadline.compareTo(cutoff)).isLessThanOrEqualTo(0);
+    assertThat(worldRemainingAtReturn.get())
+        .as("the dispatched World deadline matches the original cutoff at the same sample")
+        .isBetween(
+            cutoffRemainingAtReturn.get() - TimeUnit.MILLISECONDS.toNanos(5),
+            cutoffRemainingAtReturn.get() + TimeUnit.MILLISECONDS.toNanos(5));
     assertThat(worldRemainingAtReturn.get())
         .as(
             "the withheld World read exhausted its dispatched deadline, allowing conversion rounding")
@@ -564,9 +571,21 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
 
       long retryDeadline = CLOCK.millis() + 5_000L;
       long nativeLifetimeMillis = 3_000L;
+      var elapsedNanos = new AtomicLong();
+      var ticker =
+          new io.grpc.Deadline.Ticker() {
+            @Override
+            public long nanoTime() {
+              return elapsedNanos.get();
+            }
+          };
+      var observationDeadline =
+          io.grpc.Deadline.after(nativeLifetimeMillis, TimeUnit.MILLISECONDS, ticker);
       var freshObservation =
           new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
-              retryDeadline, io.grpc.Deadline.after(nativeLifetimeMillis, TimeUnit.MILLISECONDS));
+              retryDeadline, observationDeadline);
+      long spentBeforeRedisSampleMillis = 1_000L;
+      var remainingAtRedisSample = new AtomicLong();
       var forwardedFinalCutoff = new AtomicLong();
       var redisTime = new AtomicReference<RedisFuture<List<byte[]>>>();
       var recordingOwner =
@@ -575,7 +594,16 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               catalog,
               CLOCK,
               tags,
-              () -> recordFinalCutoff(forwardedFinalCutoff, redisTime),
+              () ->
+                  recordFinalCutoff(
+                      forwardedFinalCutoff,
+                      redisTime,
+                      () -> {
+                        elapsedNanos.set(
+                            TimeUnit.MILLISECONDS.toNanos(spentBeforeRedisSampleMillis));
+                        remainingAtRedisSample.set(
+                            observationDeadline.timeRemaining(TimeUnit.MILLISECONDS));
+                      }),
               () -> retryDeadline - CLOCK.millis(),
               java.util.concurrent.CompletableFuture::join);
       try (var readback =
@@ -593,16 +621,20 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       long sampledMillis =
           Long.parseLong(new String(sample.get(0), StandardCharsets.US_ASCII)) * 1_000
               + Long.parseLong(new String(sample.get(1), StandardCharsets.US_ASCII)) / 1_000;
+      assertThat(remainingAtRedisSample.get())
+          .isEqualTo(nativeLifetimeMillis - spentBeforeRedisSampleMillis);
       assertThat(forwardedFinalCutoff.get())
           .isGreaterThan(sampledMillis)
-          .isLessThanOrEqualTo(sampledMillis + nativeLifetimeMillis)
+          .isLessThanOrEqualTo(sampledMillis + remainingAtRedisSample.get() + 1L)
           .isLessThan(retryDeadline);
     }
   }
 
   @SuppressWarnings("unchecked")
   private StatefulRedisConnection<byte[], byte[]> recordFinalCutoff(
-      AtomicLong forwardedFinalCutoff, AtomicReference<RedisFuture<List<byte[]>>> redisTime) {
+      AtomicLong forwardedFinalCutoff,
+      AtomicReference<RedisFuture<List<byte[]>>> redisTime,
+      Runnable beforeRedisTime) {
     var connection = ownerClient.connect(ByteArrayCodec.INSTANCE);
     var commands = AdditionalAnswers.delegatesTo(connection.async());
     var recordingCommands =
@@ -617,11 +649,13 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                           Long.parseLong(new String(arguments[14], StandardCharsets.US_ASCII)));
                     }
                   }
-                  var result = commands.answer(invocation);
                   if ("time".equals(invocation.getMethod().getName())) {
-                    redisTime.set((RedisFuture<List<byte[]>>) result);
+                    beforeRedisTime.run();
+                    var result = (RedisFuture<List<byte[]>>) commands.answer(invocation);
+                    redisTime.set(result);
+                    return result;
                   }
-                  return result;
+                  return commands.answer(invocation);
                 });
     var connectionDelegate = AdditionalAnswers.delegatesTo(connection);
     return (StatefulRedisConnection<byte[], byte[]>)

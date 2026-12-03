@@ -90,6 +90,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var finalLockReached = new java.util.concurrent.atomic.AtomicBoolean();
     var installBudget = new java.util.concurrent.atomic.AtomicLong();
     var sampledCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
+    var remainingAtRenewal = new java.util.concurrent.atomic.AtomicLong();
     var listener =
         new org.jooq.impl.DefaultExecuteListener() {
           @Override
@@ -127,7 +128,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               assertThat(sampledCutoff.get()).isNotNull();
               assertThat(cutoff).isSameAs(sampledCutoff.get());
               assertThat(cutoff.timeRemaining(TimeUnit.NANOSECONDS))
-                  .isLessThanOrEqualTo(leaseTtl.toNanos());
+                  .isLessThanOrEqualTo(remainingAtRenewal.get());
               java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, Object>
                   action = call.getArgument(2);
               return actualTransfer.withInstallationStatusRepository(
@@ -180,6 +181,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               var renewal =
                   (CanonicalGameplayRegionLeaseOwner.InstallationDeadline) call.callRealMethod();
               sampledCutoff.set(renewal.monotonic());
+              remainingAtRenewal.set(renewal.monotonic().timeRemaining(TimeUnit.NANOSECONDS));
               return renewal;
             })
         .when(owner)
@@ -858,19 +860,24 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     // Spend part of the original budget before dispatch to distinguish a reset from propagation.
     Thread.sleep(Duration.ofMillis(150));
     var workers = Executors.newVirtualThreadPerTaskExecutor();
+    var callerReturned = new java.util.concurrent.atomic.AtomicReference<Deadline>();
     try (var context = Context.ROOT.withCancellation()) {
       var handoff =
           workers.submit(
               context.wrap(() -> {
-                return CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-                    fixture.dsl(),
-                    ownerClient,
-                    ownerUri,
-                    catalog,
-                    original,
-                    sources.resolver,
-                    transfer,
-                    handoffDeadline);
+                try {
+                  return CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
+                      fixture.dsl(),
+                      ownerClient,
+                      ownerUri,
+                      catalog,
+                      original,
+                      sources.resolver,
+                      transfer,
+                      handoffDeadline);
+                } finally {
+                  callerReturned.set(Deadline.after(0, TimeUnit.NANOSECONDS));
+                }
               }));
       try {
         assertThatThrownBy(() ->
@@ -893,6 +900,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
       }
     }
     assertThat(sources.withheldReadEntered.getCount()).isZero();
+    assertThat(callerReturned.get())
+        .as("handoff caller returns by the original cutoff plus scheduling allowance")
+        .isNotNull()
+        .isLessThanOrEqualTo(originalCutoff.offset(250, TimeUnit.MILLISECONDS));
     var dispatched = sources.dispatchedWorldReadDeadline;
     assertThat(dispatched).isNotNull();
     assertThat(
