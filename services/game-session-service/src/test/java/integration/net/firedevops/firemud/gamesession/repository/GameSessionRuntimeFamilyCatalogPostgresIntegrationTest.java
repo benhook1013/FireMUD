@@ -1549,32 +1549,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String receiptBinding =
           constraints.get(
               "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation");
-      // Let PostgreSQL render the expected predicate on the same column types, so casts are
-      // normalized identically while predicate grouping stays significant.
-      String expectedReceiptBinding =
-          f.dsl.connectionResult(connection -> {
-            var session = org.jooq.impl.DSL.using(connection, org.jooq.SQLDialect.POSTGRES);
-            session.execute(
-                "CREATE TEMP TABLE expected_receipt_binding (fence_dispatch_id UUID,"
-                    + " fence_readback BYTEA, incarnation_digest VARCHAR(71),"
-                    + " fence_dispatch_incarnation VARCHAR(71),"
-                    + " CONSTRAINT expected_receipt_binding CHECK ("
-                    + "fence_dispatch_id IS NULL OR ("
-                    + "fence_dispatch_id <> '00000000-0000-0000-0000-000000000000'::uuid"
-                    + " AND (fence_readback IS NULL OR (incarnation_digest IS NOT NULL"
-                    + " AND fence_dispatch_incarnation IS NOT NULL"
-                    + " AND incarnation_digest = fence_dispatch_incarnation)))))");
-            try {
-              return session
-                  .fetchSingle(
-                      "SELECT pg_get_constraintdef(oid,true) FROM pg_constraint"
-                          + " WHERE conname='expected_receipt_binding'")
-                  .get(0, String.class);
-            } finally {
-              session.execute("DROP TABLE expected_receipt_binding");
-            }
-          });
-      assertThat(receiptBinding).isEqualTo(expectedReceiptBinding + ":true");
+      assertThat(receiptBinding).isEqualTo(expectedReceiptBinding(f) + ":true");
       assertThat(constraints)
           .hasEntrySatisfying(
               "game_session_original_new_capacity_execution.gs_capacity_execution_record_bytes",
@@ -1625,6 +1600,39 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                           "FOR UPDATE"));
       assertCapacityTransferTriggerShapes(f);
     }
+    try (Fixture current = fixture(null)) {
+      assertThat(current.constraints())
+          .containsEntry(
+              "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation",
+              expectedReceiptBinding(current) + ":true");
+    }
+  }
+
+  private static String expectedReceiptBinding(Fixture f) {
+    // Let PostgreSQL render the expected predicate on matching column types, normalizing casts
+    // while keeping the receipt-incarnation predicate's grouping significant.
+    return f.dsl.connectionResult(connection -> {
+      var session = org.jooq.impl.DSL.using(connection, org.jooq.SQLDialect.POSTGRES);
+      session.execute(
+          "CREATE TEMP TABLE expected_receipt_binding (fence_dispatch_id UUID,"
+              + " fence_readback BYTEA, incarnation_digest VARCHAR(71),"
+              + " fence_dispatch_incarnation VARCHAR(71),"
+              + " CONSTRAINT expected_receipt_binding CHECK ("
+              + "fence_dispatch_id IS NULL OR ("
+              + "fence_dispatch_id <> '00000000-0000-0000-0000-000000000000'::uuid"
+              + " AND (fence_readback IS NULL OR (incarnation_digest IS NOT NULL"
+              + " AND fence_dispatch_incarnation IS NOT NULL"
+              + " AND incarnation_digest = fence_dispatch_incarnation)))))");
+      try {
+        return session
+            .fetchSingle(
+                "SELECT pg_get_constraintdef(oid,true) FROM pg_constraint"
+                    + " WHERE conname='expected_receipt_binding'")
+            .get(0, String.class);
+      } finally {
+        session.execute("DROP TABLE expected_receipt_binding");
+      }
+    });
   }
 
   private static void assertCapacityTransferTriggerShapes(Fixture f) {
@@ -2027,6 +2035,19 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(installedGuards).containsAllEntriesOf(guards);
       assertThat(installedGuards.get(abortTrigger))
           .contains("new.status", "'ABORTED'", "guard_gs_original_capacity_abort()");
+      var installedAbortTrigger =
+          f.dsl.fetchSingle(
+              "SELECT t.tgtype::integer AS event_mask,t.tgenabled::text AS enabled,"
+                  + "t.tgdeferrable,t.tginitdeferred FROM pg_trigger t"
+                  + " JOIN pg_class c ON c.oid=t.tgrelid"
+                  + " JOIN pg_namespace n ON n.oid=c.relnamespace"
+                  + " WHERE n.nspname=? AND c.relname='game_session_canonical_binding_transition'"
+                  + " AND t.tgname='gs_original_capacity_abort_guard' AND NOT t.tgisinternal",
+              f.schema);
+      assertThat(installedAbortTrigger.get("event_mask", Integer.class)).isEqualTo(17);
+      assertThat(installedAbortTrigger.get("enabled", String.class)).isEqualTo("O");
+      assertThat(installedAbortTrigger.get("tgdeferrable", Boolean.class)).isFalse();
+      assertThat(installedAbortTrigger.get("tginitdeferred", Boolean.class)).isFalse();
     } else {
       assertThat(installedGuards).isEqualTo(guards);
     }

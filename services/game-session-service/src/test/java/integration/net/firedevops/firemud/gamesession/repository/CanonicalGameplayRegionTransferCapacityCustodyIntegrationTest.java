@@ -164,13 +164,17 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     try (var proof = new TransferSqlProof();
         var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
       var applySubmissions = new AtomicInteger();
+      var recoveringRetainedReceipt = new AtomicBoolean();
+      var legacyFencesDuringRecovery = new AtomicInteger();
       var observedRedis =
           recordingTransferRedis(
               proof.redis,
               (action, cutoff) -> {
                 if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
               },
-              () -> {});
+              () -> {
+                if (recoveringRetainedReceipt.get()) legacyFencesDuringRecovery.incrementAndGet();
+              });
       var originalCapacity =
           new CanonicalGameplayOriginalNewCapacityExecutionOwner(
               proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
@@ -204,11 +208,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.losePhysicalExecution(item.execution());
       String retained = proof.itemImage(id);
       proof.recreateTransferOwners();
+      recoveringRetainedReceipt.set(true);
       var recoveredCapacity =
           new CanonicalGameplayOriginalNewCapacityExecutionOwner(
               proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       assertThatThrownBy(() -> proof.fence(item, recoveredCapacity))
           .isInstanceOf(IllegalStateException.class);
+      assertThat(legacyFencesDuringRecovery.get())
+          .as("receipt recovery observes retained state without a legacy FENCE submission")
+          .isZero();
       assertThat(applySubmissions.get()).as("APPLY submissions during recovery").isZero();
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
@@ -1153,15 +1161,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               assignment.tenantGameplayTag()));
       var afterRelease =
           proof.sql.fetchSingle(
-              unsettled,
+              "SELECT gs_region_has_unsettled_capacity_charge(?, ?, ?) AS unsettled",
               scope.tenantId(),
               scope.gameInstanceId(),
-              scope.regionId(),
-              original.request().admissionAttemptId());
+              scope.regionId());
       assertThat(afterRelease.get("unsettled", Boolean.class)).isFalse();
-      assertThat(afterRelease.get("before_original_expiry", Boolean.class))
-          .as("skipped send cleared the region while the exact original charge was still live")
-          .isTrue();
+      // The live-window distinction was sampled before settlement. This post-settlement check
+      // remains valid if the runner pauses until after the original evidence expires.
       String charge =
           "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
       var released = proof.sql.fetchSingle(charge, original.request().admissionAttemptId());
@@ -1279,6 +1285,58 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var loserSql =
           DSL.using(
               proof.sql.configuration().derive(new DefaultExecuteListenerProvider(loserListener)));
+      var tenantBudgetPid = new java.util.concurrent.CompletableFuture<Integer>();
+      var releaseTenantBudget = new java.util.concurrent.CountDownLatch(1);
+      Future<?> tenantBudgetLocker =
+          callers.submit(() ->
+              proof.sql.transaction(configuration -> {
+                DSLContext tx = DSL.using(configuration);
+                tx.fetchSingle(
+                    "SELECT tenant_id FROM game_session_capacity_evidence_budget"
+                        + " WHERE tenant_id=? FOR UPDATE",
+                    assignment.tenantId());
+                tenantBudgetPid.complete(
+                    tx.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                if (!releaseTenantBudget.await(10, TimeUnit.SECONDS)) {
+                  throw new IllegalStateException("Tenant budget row-lock probe was not released");
+                }
+              }));
+      try {
+        int blockerPid = tenantBudgetPid.get(5, TimeUnit.SECONDS);
+        Future<?> tenantBudgetContender =
+            callers.submit(() ->
+                proof.sql.transaction(configuration -> {
+                  DSLContext tx = DSL.using(configuration);
+                  tx.execute("SAVEPOINT tenant_budget_lock_probe");
+                  precharge.accept(tx, first);
+                  // Roll back the probe charge while leaving the existing race fixture unchanged.
+                  tx.execute("ROLLBACK TO SAVEPOINT tenant_budget_lock_probe");
+                }));
+        assertDatabaseWaitsFor(proof.sql, blockerPid);
+        assertThat(
+                proof
+                    .sql
+                    .fetchSingle(
+                        "SELECT count(*) FROM game_session_capacity_evidence_charge"
+                            + " WHERE tenant_id=?",
+                        assignment.tenantId())
+                    .get(0, Long.class))
+            .isEqualTo(1L);
+        releaseTenantBudget.countDown();
+        tenantBudgetContender.get(10, TimeUnit.SECONDS);
+        assertThat(
+                proof
+                    .sql
+                    .fetchSingle(
+                        "SELECT count(*) FROM game_session_capacity_evidence_charge"
+                            + " WHERE tenant_id=?",
+                        assignment.tenantId())
+                    .get(0, Long.class))
+            .isEqualTo(1L);
+      } finally {
+        releaseTenantBudget.countDown();
+      }
+      tenantBudgetLocker.get(10, TimeUnit.SECONDS);
       Future<?> winner =
           callers.submit(() ->
               proof.sql.transaction(configuration -> {

@@ -1529,8 +1529,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       AtomicBoolean disconnected = new AtomicBoolean();
       var disconnectAfterOwnerWrite =
           ExecuteListener.onExecuteEnd(context -> {
-            if (context.sql() != null
-                && context.sql().startsWith("UPDATE game_session_region_runtime_status")
+            String statement = context.sql();
+            if (statement != null
+                && statement.startsWith("UPDATE game_session_region_runtime_status")
                 && disconnected.compareAndSet(false, true)) {
               assertThat(redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")))
                   .isEqualTo(1L);

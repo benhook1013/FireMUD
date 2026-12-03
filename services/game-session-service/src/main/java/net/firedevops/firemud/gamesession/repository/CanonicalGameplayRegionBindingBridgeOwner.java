@@ -172,12 +172,23 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
           CanonicalGameplayRegionLeaseOwner.Installation installation,
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
               finalAdmissionSource) {
+    return revalidateOriginalNewFinalBinding(
+        installation, finalAdmissionSource, Long.MAX_VALUE, null);
+  }
+
+  CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof
+      revalidateOriginalNewFinalBinding(
+          CanonicalGameplayRegionLeaseOwner.Installation installation,
+          CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
+              finalAdmissionSource,
+          long deadline,
+          io.grpc.Deadline operationDeadline) {
     Objects.requireNonNull(installation, "installation");
     Objects.requireNonNull(finalAdmissionSource, "finalAdmissionSource");
     CanonicalGameplayRuntimeActorReference before = readReference(installation.worldRequest);
     CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof proof =
         regionLeaseOwner.revalidateOriginalNewFinalBinding(
-            installation, finalAdmissionSource, before);
+            installation, finalAdmissionSource, before, deadline, operationDeadline);
     CanonicalGameplayRuntimeActorReference after = readReference(installation.worldRequest);
     if (!sameReference(before, after) || !proof.matchesCurrentEntityReference(after)) {
       throw unavailable();

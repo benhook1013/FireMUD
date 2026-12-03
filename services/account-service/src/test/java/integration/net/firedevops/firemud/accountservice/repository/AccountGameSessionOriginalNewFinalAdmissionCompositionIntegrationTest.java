@@ -849,6 +849,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   session.complete(request);
                 }
               });
+      if (openExpired) assertThat(session.gs.initialBarrierAbsent()).isTrue();
       assertThat(session.capacityCommitRpcCalls).hasValue(commitsBefore);
       assertThat(replay.durableDenialId()).isEqualTo(denialId);
       // Either retry asks Account for the exact outcome before reading OPEN.

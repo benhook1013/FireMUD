@@ -789,8 +789,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest) {
+    removeInitialBarrierForFault();
+    if (!initialBarrierAbsent())
+      throw new IllegalStateException("Controlled INITIAL OPEN barrier was not removed");
     // The controlled attestor can refresh its 30-second proof on each read. Advance only the
-    // admission coordinator, so it evaluates even that fresh readback beyond its OPEN window.
+    // admission coordinator. The barrier stays absent, so the retained Account denial must be
+    // settled before the coordinator could depend on a refreshed INITIAL OPEN proof.
     var expiredClock = Clock.offset(CLOCK, Duration.ofMinutes(2));
     return complete(
         decision,

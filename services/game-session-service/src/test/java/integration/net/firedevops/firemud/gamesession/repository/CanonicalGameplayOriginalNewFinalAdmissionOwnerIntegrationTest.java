@@ -100,6 +100,17 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         successor.installForTransition(
             null, fixture.transitionId(), sources.request, transfer, deadline());
     assertThat(installed.status.executorFence()).isGreaterThan(original.status.executorFence());
+    var acknowledgedBridge = regionBinding.acknowledgement().obligation();
+    byte[] sessionBindingKey =
+        ascii(
+            CanonicalGameplayRegionRedisKeys.sessionBinding(
+                installed.status.tenantId(),
+                installed.status.gameInstanceId(),
+                installed.status.regionId(),
+                acknowledgedBridge.runtimeEntityId()));
+    byte[] sessionBindingBefore = admin.dump(sessionBindingKey);
+    assertThat(sessionBindingBefore).isNotNull();
+    assertThat(admin.pexpiretime(sessionBindingKey)).isEqualTo(-1L);
     assertThatThrownBy(() ->
             new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity)
                 .bridge(installed))
@@ -107,6 +118,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         .hasMessage(
             "A completed region bridge acknowledgement cannot be rewritten for a new grant");
     assertThat(inventory.readSnapshot()).isEqualTo(before);
+    assertThat(admin.dump(sessionBindingKey)).containsExactly(sessionBindingBefore);
+    assertThat(admin.pexpiretime(sessionBindingKey)).isEqualTo(-1L);
   }
 
   @Test

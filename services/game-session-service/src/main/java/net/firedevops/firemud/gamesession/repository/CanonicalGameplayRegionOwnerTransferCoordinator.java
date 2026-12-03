@@ -125,6 +125,22 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
     return advance(source, prior, deadline, monotonicDeadline, original, null);
   }
 
+  UUID resumeWithSuccessorGrant(
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      long deadline,
+      Deadline monotonicDeadline,
+      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
+    return advance(
+        source,
+        prior,
+        deadline,
+        monotonicDeadline,
+        Objects.requireNonNull(original),
+        Objects.requireNonNull(requireCurrentSuccessorGrant));
+  }
+
   /** A bounded step; incomplete progress remains durable and the caller must resume this intent. */
   UUID advance(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
@@ -168,20 +184,22 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
         monotonicDeadline,
         budget -> {
           if (original != null) repository.requireFrozenOriginal(original, source, prior);
-          Runnable freezeGuard =
+          Runnable requireGrant =
               requireCurrentSuccessorGrant == null
                   ? null
                   : () -> requireCurrentSuccessorGrant.accept(budget);
           UUID transfer =
               original == null
-                  ? repository.begin(source, prior, freezeGuard)
+                  ? repository.begin(source, prior, requireGrant)
                   : original.transferId();
           if (transfer == null) return null;
           var owner = capacity.forTransferBudget(budget);
           for (var item : repository.capture(transfer)) {
             var before = observe(item, budget);
             var dispatch = repository.fenceDispatch(item, before);
-            var physical = owner.fenceForTransfer(item, dispatch, budget.absoluteDeadlineMillis());
+            var physical =
+                owner.fenceForTransfer(
+                    item, dispatch, budget.absoluteDeadlineMillis(), requireGrant);
             var after = observe(item, budget);
             repository.retainFence(item, physical, before, after);
           }

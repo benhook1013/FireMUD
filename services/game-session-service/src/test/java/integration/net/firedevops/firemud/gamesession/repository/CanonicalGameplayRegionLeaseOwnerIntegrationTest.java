@@ -156,53 +156,62 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     var operationClock = Clock.fixed(NOW, ZoneOffset.UTC);
     var blockedSource = new BlockingStableIncarnationSource();
     var owner =
-        new CanonicalGameplayRegionLeaseOwner(
-            mock(CanonicalGameplayBindingInventoryRepository.class),
-            mock(CanonicalGameplayRegionRuntimeStatusRepository.class),
-            mock(CanonicalGameplayRegionLeaseRedisOwner.class),
-            blockedSource,
-            world.resolver(),
-            new RuntimeIdentity(
-                "game-session-service",
-                "stalled-incarnation",
-                "localhost",
-                Instant.now(),
-                "controlled-test",
-                "controlled-sha",
-                "controlled-image"),
-            Duration.ofSeconds(30),
-            operationClock);
+        org.mockito.Mockito.spy(
+            new CanonicalGameplayRegionLeaseOwner(
+                mock(CanonicalGameplayBindingInventoryRepository.class),
+                mock(CanonicalGameplayRegionRuntimeStatusRepository.class),
+                mock(CanonicalGameplayRegionLeaseRedisOwner.class),
+                blockedSource,
+                world.resolver(),
+                runtimeIdentity("stalled-incarnation"),
+                Duration.ofSeconds(30),
+                operationClock));
     var source = source(world.originalEvidence());
     long deadline = operationClock.millis() + suppliedMillis;
     var transferOwner = mock(CanonicalGameplayRegionOwnerTransferCoordinator.class);
-    record ReadOutcome(Throwable failure, long elapsedNanos) {}
+    var effectiveCutoff = new AtomicReference<Deadline>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget =
+                  invocation.getArgument(0);
+              effectiveCutoff.set(budget.operationDeadline());
+              return invocation.callRealMethod();
+            })
+        .when(owner)
+        .readInstallationIncarnation(
+            org.mockito.ArgumentMatchers.any(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
+            org.mockito.ArgumentMatchers.same(source));
+    record ReadOutcome(Throwable failure, Deadline latestCutoff) {}
     var read =
         CompletableFuture.supplyAsync(() -> {
-          long startedAt = System.nanoTime();
+          Deadline latestCutoff = Deadline.after(suppliedMillis + 100L, TimeUnit.MILLISECONDS);
           Throwable failure =
               catchThrowable(
                   () -> owner.readInstallationIncarnation(transferOwner, deadline, source));
-          return new ReadOutcome(failure, System.nanoTime() - startedAt);
+          return new ReadOutcome(failure, latestCutoff);
         });
 
     try {
       assertThat(blockedSource.entered.await(2, TimeUnit.SECONDS)).isTrue();
-      // The latch keeps the source unavailable; this longer wait is only a test watchdog.
+      // The source ignores interruption, so this longer wait is only a test watchdog.
       var outcome = read.get(4, TimeUnit.SECONDS);
-      assertThat(blockedSource.release.getCount()).isEqualTo(1L);
+      assertThat(blockedSource.exited.getCount()).isEqualTo(1L);
       assertThat(outcome.failure())
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity execution budget is unavailable");
-      assertThat(TimeUnit.NANOSECONDS.toMillis(outcome.elapsedNanos()))
-          .as("elapsed caller time for the %s ms budget", suppliedMillis)
-          .isBetween(suppliedMillis - 50L, suppliedMillis + 300L);
+      assertThat(effectiveCutoff.get()).isNotNull().isLessThanOrEqualTo(outcome.latestCutoff());
     } finally {
       blockedSource.release.countDown();
+      if (blockedSource.entered.getCount() == 0L) {
+        assertThat(blockedSource.exited.await(2, TimeUnit.SECONDS)).isTrue();
+      }
     }
   }
 
   @Test
-  void finiteInstallationDeadlineRequiresAnAdmittedOwner() {
+  void finiteInstallationDeadlineRequiresAnAdmittedOwner() throws Exception {
+    WorldFixture worldFixture = WorldFixture.open();
     var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
     var status = mock(CanonicalGameplayRegionRuntimeStatusRepository.class);
     var redis = mock(CanonicalGameplayRegionLeaseRedisOwner.class);
@@ -219,7 +228,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             Duration.ofSeconds(30),
             Clock.fixed(NOW, ZoneOffset.UTC));
     assertThatThrownBy(() ->
-            owner.installForTransition(null, TRANSITION_ID, null, null, NOW.toEpochMilli() + 1000))
+            owner.installForTransition(
+                null, TRANSITION_ID, worldFixture.request(), null, NOW.toEpochMilli() + 1000))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             "Canonical Game Session region owner requires current exact assignment and lease evidence");
@@ -3144,18 +3154,27 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       implements CanonicalGameplayRegionIncarnationSource {
     private final CountDownLatch entered = new CountDownLatch(1);
     private final CountDownLatch release = new CountDownLatch(1);
+    private final CountDownLatch exited = new CountDownLatch(1);
 
     @Override
     public CanonicalGameplayRegionIncarnationSource.StableEvidence readCurrent(
         CanonicalGameplayRegionIncarnationSource.RegionScope scope) {
       entered.countDown();
+      boolean interrupted = false;
       try {
-        release.await();
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        throw new IllegalStateException("Controlled incarnation read was interrupted", interrupted);
+        while (true) {
+          try {
+            release.await();
+            break;
+          } catch (InterruptedException ignored) {
+            interrupted = true;
+          }
+        }
+        return stableIncarnation(scope, "storage-generation-1");
+      } finally {
+        if (interrupted) Thread.currentThread().interrupt();
+        exited.countDown();
       }
-      return stableIncarnation(scope, "storage-generation-1");
     }
   }
 

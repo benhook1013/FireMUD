@@ -579,7 +579,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       stopped.get(2, TimeUnit.SECONDS);
       assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt))
           .as("caller returns at the explicit deadline, before the operation cap")
-          .isBetween(requestedMillis - 50L, requestedMillis + 500L);
+          .isBetween(requestedMillis - 50L, requestedMillis + 200L);
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();
