@@ -40,6 +40,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.List;
@@ -529,6 +530,53 @@ class AccountTenantCapacityClientMtlsTest {
               });
       assertThat(finishes).containsExactly(false);
       assertThat(channelFactory.callsCreated).hasValue(duringCallSetup ? 1 : 0);
+      assertThat(bodies).hasValue(0);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void absoluteAdmissionCutoffStopsCreatingBodyWhileRpcAndEvidenceAreLive() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var finishes = new CopyOnWriteArrayList<Boolean>();
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(4));
+    long cutoff = request.evidence().expiresAt().minusSeconds(1).toEpochMilli();
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
+    var bodies = new AtomicInteger();
+    channelFactory.beforeSendMessage = bodies::incrementAndGet;
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      channelFactory.afterCallStart = () -> now.set(Instant.ofEpochMilli(cutoff));
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  cutoff,
+                  (wall, monotonic) ->
+                      new AccountTenantCapacityClient.SendClaim(
+                          AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW,
+                          finishes::add)))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityClient.SendClaimNotInvoked.class,
+              proof -> {
+                assertThat(proof.matches(request)).isTrue();
+                assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+              });
+      assertThat(now.get()).isBefore(request.evidence().expiresAt());
+      assertThat(channelFactory.capturedDeadline.get().isExpired()).isFalse();
+      assertThat(finishes).containsExactly(false);
+      assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(bodies).hasValue(0);
       assertThat(calls).hasValue(0);
     } finally {

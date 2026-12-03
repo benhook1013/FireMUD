@@ -847,6 +847,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertPermitRemainsHeld(operations, operationMaximum);
       assertPermitRemainsHeld(background, backgroundMaximum);
 
+      ArgumentCaptor<byte[][]> arguments = ArgumentCaptor.forClass(byte[][].class);
+      verify(commands, times(1)).evalsha(any(), any(), any(byte[][].class), arguments.capture());
+      assertThat(arguments.getValue()[1])
+          .isEqualTo("PROBE".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+
       var preparedInitialization = prepared;
       closer.submit(preparedInitialization::close).get(1, TimeUnit.SECONDS);
       verify(connection, timeout(1000)).closeAsync();
@@ -860,10 +865,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertThat(background.tryAcquire(backgroundMaximum, 2, TimeUnit.SECONDS)).isTrue();
       background.release(backgroundMaximum);
       verify(connection, org.mockito.Mockito.times(1)).closeAsync();
-      ArgumentCaptor<byte[][]> arguments = ArgumentCaptor.forClass(byte[][].class);
-      verify(commands, times(1)).evalsha(any(), any(), any(byte[][].class), arguments.capture());
-      assertThat(arguments.getValue()[1])
-          .isEqualTo("PROBE".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+      verify(commands, times(1)).evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
     } finally {
       close.complete(null);
       closer.shutdown();
@@ -1499,7 +1501,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     CountDownLatch executing = new CountDownLatch(1), finishExecution = new CountDownLatch(1);
     CountDownLatch cancelling = new CountDownLatch(1), finishCancellation = new CountDownLatch(1);
     CountDownLatch cancelled = new CountDownLatch(1), released = new CountDownLatch(1);
-    var scopedReleaseEntered = new CountDownLatch(1);
+    var releasingWorker = new CompletableFuture<Thread>();
     AtomicBoolean returned = new AtomicBoolean();
     AtomicBoolean orderingViolation = new AtomicBoolean();
     when(statement.execute())
@@ -1552,7 +1554,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
 
                                     @Override
                                     public void release(Connection owned) {
-                                      scopedReleaseEntered.countDown();
+                                      releasingWorker.complete(Thread.currentThread());
                                       scoped.release(owned);
                                     }
                                   };
@@ -1570,12 +1572,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertThat(provider.retirementAttempted.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(provider.retired(connection)).isTrue();
       finishExecution.countDown();
-      assertThat(scopedReleaseEntered.await(2, TimeUnit.SECONDS))
-          .as("the resource worker reached the scoped provider release")
-          .isTrue();
-      assertThat(released.await(100, TimeUnit.MILLISECONDS))
+      var resourceWorker = releasingWorker.get(2, TimeUnit.SECONDS);
+      Awaitility.await("resource worker waits inside the scoped release")
+          .atMost(Duration.ofSeconds(2))
+          .until(() ->
+              resourceWorker.getState() == Thread.State.WAITING
+                  && java.util.Arrays.stream(resourceWorker.getStackTrace())
+                      .anyMatch(frame ->
+                          frame.getClassName().endsWith("$OwnedConnection")
+                              && frame.getMethodName().equals("release")));
+      assertThat(released.getCount())
           .as("the underlying provider cannot return the loan while cancellation owns it")
-          .isFalse();
+          .isEqualTo(1);
       verify(delegate, never()).release(connection);
       assertThat(operationPermits().availablePermits()).isEqualTo(availableBefore - 1);
       finishCancellation.countDown();

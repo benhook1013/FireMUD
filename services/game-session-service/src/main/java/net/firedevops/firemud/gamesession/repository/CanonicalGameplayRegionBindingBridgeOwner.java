@@ -121,7 +121,8 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
             () ->
                 regionLeaseOwner.prepareBridge(
                     installation, beforeWritePreimage, beforeWriteReference));
-    regionLeaseOwner.applyRegionSessionBinding(installation, beforeWriteReference);
+    regionLeaseOwner.applyRegionSessionBinding(
+        installation, beforeWriteReference, prepared.worldSourceDigest());
 
     CanonicalGameplayRuntimeActorReference currentReference =
         readReference(installation.worldRequest);

@@ -98,17 +98,24 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
     if (operationDeadline != null && operationDeadline.isExpired()) {
       throw Status.DEADLINE_EXCEEDED.asRuntimeException();
     }
-    var stub = requireInitializedStub("Entity runtime reference client is unavailable");
-    var bounded =
-        operationDeadline == null
-            ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            : stub.withDeadline(
-                operationDeadline.minimum(Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
     var response =
-        bounded
-            .withMaxInboundMessageSize(MAX_RESPONSE_BYTES)
-            .withMaxOutboundMessageSize(MAX_REQUEST_BYTES)
-            .readPreseededActorRuntimeReference(request);
+        withPublishedInitializedStub(
+            "Entity runtime reference client is unavailable",
+            stub -> {
+              if (operationDeadline != null && operationDeadline.isExpired()) {
+                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+              }
+              var bounded =
+                  operationDeadline == null
+                      ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                      : stub.withDeadline(
+                          operationDeadline.minimum(
+                              Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
+              return bounded
+                  .withMaxInboundMessageSize(MAX_RESPONSE_BYTES)
+                  .withMaxOutboundMessageSize(MAX_REQUEST_BYTES)
+                  .readPreseededActorRuntimeReference(request);
+            });
     requireResponse(request, response);
     return new RuntimeActorReference(namespace, response);
   }

@@ -177,7 +177,48 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
-  void finalRegionProofUsesTheOriginalWorldDeadline() {
+  void finalRegionProofUsesForegroundCapacityWhileBackgroundQuotaIsFull() {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var background =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "BACKGROUND_OPERATIONS"));
+    var shared =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+    // Model both live background admissions holding their dedicated and shared permits.
+    assertThat(background.tryAcquire(slots)).isTrue();
+    try {
+      assertThat(shared.tryAcquire(slots)).isTrue();
+      try {
+        var currentness =
+            regionBinding
+                .owner()
+                .revalidateOriginalNewFinalBinding(
+                    regionBinding.installation(),
+                    source,
+                    deadline(),
+                    io.grpc.Deadline.after(5, TimeUnit.SECONDS));
+        assertThat(currentness.proof()).isNotNull();
+        assertThat(currentness.transferFreshness()).isNull();
+        assertThat(background.availablePermits()).isZero();
+      } finally {
+        shared.release(slots);
+      }
+    } finally {
+      background.release(slots);
+    }
+  }
+
+  @Test
+  void finalRegionProofUsesTheOriginalWorldDeadline() throws Exception {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -189,17 +230,26 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     long wallCutoff = CLOCK.millis() + 2_000;
     var cutoff = io.grpc.Deadline.after(900, TimeUnit.MILLISECONDS);
 
-    org.junit.jupiter.api.Assertions.assertTimeout(
-        java.time.Duration.ofSeconds(3),
-        () ->
-            assertThatThrownBy(() ->
-                    regionBinding
-                        .owner()
-                        .revalidateOriginalNewFinalBinding(
-                            regionBinding.installation(), source, wallCutoff, cutoff))
-                .isInstanceOfAny(
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class,
-                    io.grpc.StatusRuntimeException.class));
+    var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    try (var context = io.grpc.Context.ROOT.withCancellation()) {
+      var read =
+          worker.submit(
+              context.wrap(() -> {
+                regionBinding
+                    .owner()
+                    .revalidateOriginalNewFinalBinding(
+                        regionBinding.installation(), source, wallCutoff, cutoff);
+              }));
+      assertThatThrownBy(() -> read.get(3, TimeUnit.SECONDS))
+          .isInstanceOf(java.util.concurrent.ExecutionException.class)
+          .cause()
+          .isInstanceOfAny(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class,
+              io.grpc.StatusRuntimeException.class);
+    } finally {
+      worker.shutdownNow();
+      assertThat(worker.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    }
 
     assertThat(sources.withheldReadEntered.getCount()).isZero();
     assertThat(sources.dispatchedWorldReadDeadline).isNotNull();
