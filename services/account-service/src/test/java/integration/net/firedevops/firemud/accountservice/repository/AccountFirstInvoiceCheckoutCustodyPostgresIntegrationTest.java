@@ -55,8 +55,9 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getServerErrorMessage().getConstraint())
-                  .isEqualTo("first_invoice_provider_link_custody");
+              assertThat(failure.getMessage())
+                  .contains(
+                      "First invoice and exact awaiting-payment custody must commit together");
             });
     assertClaimedWithoutInvoice(fixture);
   }
@@ -134,9 +135,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "First invoice and exact awaiting-payment custody must commit together");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_provider_link_custody");
             });
     assertClaimedWithoutInvoice(fixture);
     assertThat(
