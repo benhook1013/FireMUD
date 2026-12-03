@@ -40,6 +40,7 @@ class StripeFirstInvoiceHttpClientTest {
   @Test
   void cancelsASlowlyStreamingStripeBodyWithoutAnotherRequest() throws Exception {
     var bodyBytesObserved = new AtomicBoolean();
+    var initialBodyBytesDelivered = new CompletableFuture<Void>();
     try (var server = new ServerSocket();
         var serverExecutor = Executors.newSingleThreadExecutor();
         var transport = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build()) {
@@ -53,8 +54,14 @@ class StripeFirstInvoiceHttpClientTest {
           .thenAnswer(invocation -> {
             HttpRequest request = invocation.getArgument(0);
             HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
-            return transport.sendAsync(
-                request, response -> observeBodyBytes(handler.apply(response), bodyBytesObserved));
+            var exchange =
+                transport.sendAsync(
+                    request,
+                    response ->
+                        observeBodyBytes(
+                            handler.apply(response), bodyBytesObserved, initialBodyBytesDelivered));
+            initialBodyBytesDelivered.get(2, TimeUnit.SECONDS);
+            return exchange;
           });
       ReflectionTestUtils.setField(client, "transport", observedTransport);
       var stripe =
@@ -206,7 +213,9 @@ class StripeFirstInvoiceHttpClientTest {
   }
 
   private static <T> HttpResponse.BodySubscriber<T> observeBodyBytes(
-      HttpResponse.BodySubscriber<T> delegate, AtomicBoolean bodyBytesObserved) {
+      HttpResponse.BodySubscriber<T> delegate,
+      AtomicBoolean bodyBytesObserved,
+      CompletableFuture<Void> initialBodyBytesDelivered) {
     return new HttpResponse.BodySubscriber<>() {
       @Override
       public CompletionStage<T> getBody() {
@@ -222,7 +231,10 @@ class StripeFirstInvoiceHttpClientTest {
       public void onNext(List<ByteBuffer> chunks) {
         boolean receivedBytes = chunks.stream().anyMatch(ByteBuffer::hasRemaining);
         delegate.onNext(chunks);
-        if (receivedBytes) bodyBytesObserved.set(true);
+        if (receivedBytes) {
+          bodyBytesObserved.set(true);
+          initialBodyBytesDelivered.complete(null);
+        }
       }
 
       @Override

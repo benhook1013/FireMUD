@@ -14,6 +14,8 @@ import static org.mockito.Mockito.when;
 
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ObservedSubscription;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
 import net.firedevops.firemud.accountservice.repository.AccountHostingBillingPolicyRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
@@ -21,8 +23,12 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingPlanQuote;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Preparation;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
+import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreationRecord;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -218,6 +224,64 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void terminalCancellationRequiresAFreshReadAfterTheExactLifecycleFence(boolean stillCanceled) {
+    var creation = mock(AccountSubscriptionCreationRecord.class);
+    UUID creationId = UUID.randomUUID();
+    UUID attemptId = UUID.randomUUID();
+    UUID lifecycleId = UUID.randomUUID();
+    when(creation.requestId()).thenReturn(creationId);
+    when(claim.creation()).thenReturn(creation);
+    when(claim.attemptId()).thenReturn(attemptId);
+    when(claim.subscriptionRowVersion()).thenReturn(2L);
+    var dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    var first = mock(ObservedSubscription.class);
+    when(located.observation()).thenReturn(first);
+    when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(first.providerStatusIsCanceled()).thenReturn(true);
+    when(provider.provision(dispatch)).thenReturn(located);
+    var preparation = mock(Preparation.class);
+    var expected = mock(ExpectedBinding.class);
+    when(preparation.binding()).thenReturn(expected);
+    when(preparation.outcome()).thenReturn(Outcome.READY);
+    when(repository.prepare(lifecycleId, creationId, 2L, "sub_exact", attemptId))
+        .thenReturn(preparation);
+    var fresh = mock(ObservedSubscription.class);
+    when(fresh.providerStatusIsCanceled()).thenReturn(stillCanceled);
+    when(firstInvoiceProvider.observeSubscription(expected))
+        .thenAnswer(call -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          assertThat(transactions.commits).isEqualTo(4);
+          return fresh;
+        });
+    var expectedTransition =
+        stillCanceled
+            ? new TransitionResult(lifecycleId, Outcome.COMMITTED, 4L, null)
+            : new TransitionResult(
+                lifecycleId, Outcome.RECONCILING, 0, "TERMINAL_CANCELLATION_UNCONFIRMED");
+    if (stillCanceled) {
+      when(repository.apply(preparation, fresh))
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            return expectedTransition;
+          });
+    }
+
+    assertThat(service.provision(claim, UUID.randomUUID(), lifecycleId))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.CancellationReconciliation(
+                expectedTransition));
+    verify(repository, times(stillCanceled ? 1 : 0)).apply(preparation, fresh);
+    verify(repository, never()).apply(preparation, first);
+    verify(repository, never()).deferUnresolved(any());
+    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
+  }
+
+  @ParameterizedTest
   @CsvSource({"true, false", "false, false", "false, true"})
   void unconfirmedFirstInvoiceDefersOnlyWhenTheSameAttemptHasNoRetainedMapping(
       boolean retentionWriteSucceeded, boolean mappingAppearedAfterRefusal) throws Exception {
@@ -227,6 +291,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
     var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
     when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
     when(provider.provision(dispatch)).thenReturn(located);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
@@ -283,6 +348,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
     var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
     when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
     when(provider.provision(dispatch)).thenReturn(located);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);

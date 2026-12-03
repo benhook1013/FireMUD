@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import static net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.PAID_FIRST_INVOICE_PROVIDER_CANCELED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -23,6 +24,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.RetainedSuccess;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
@@ -114,6 +116,46 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
+  void redeliveryResumesTheOriginalLifecycleAfterSignedPaymentCommits() throws Exception {
+    var candidate = signedCandidate();
+    var invoice = candidate.invoice();
+    UUID lifecycleRequestId = candidate.lifecycleRequestId();
+    UUID confirmationId = candidate.requestId();
+    UUID subscriptionId = invoice.subscriptionId();
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.candidateForSignedEvent(event)).thenReturn(Optional.of(candidate));
+    when(payments.completed(subscriptionId, lifecycleRequestId)).thenReturn(false, false, true);
+    when(payments.retainedSuccess(subscriptionId))
+        .thenReturn(
+            Optional.empty(),
+            Optional.of(new RetainedSuccess(confirmationId, lifecycleRequestId, false, null)));
+    when(provider.observe(invoice)).thenReturn(observed);
+    when(lifecycle.reconcile(
+            lifecycleRequestId,
+            invoice.creationRequestId(),
+            candidate.expectedRowVersion(),
+            invoice.providerSubscriptionId(),
+            null))
+        .thenThrow(new IllegalStateException("lifecycle interrupted"))
+        .thenReturn(new TransitionResult(lifecycleRequestId, Outcome.COMMITTED, 5, null));
+
+    assertThatThrownBy(() -> service.completeSigned("signed", "header"))
+        .hasMessage("lifecycle interrupted");
+    assertThat(service.completeSigned("signed", "header"))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentService.Completion(
+                "COMMITTED", confirmationId, null));
+
+    verify(provider).observe(invoice);
+    verify(payments).retainSignedSuccess(event, observed);
+    verify(provider, never()).confirm(any(), any(), any());
+    verify(inbox, times(2)).retainOrReplay(event);
+    verify(payments, times(3)).completed(subscriptionId, lifecycleRequestId);
+  }
+
+  @Test
   void ownerReadsCommittedOriginalConfirmationWithoutReauthenticationOrProviderWork() {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
@@ -136,6 +178,44 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     assertThat(result.state()).isEqualTo("COMMITTED");
     assertThat(result.confirmationRequestId()).isEqualTo(confirmationId);
+    verifyNoInteractions(reauthentication, provider, lifecycle);
+  }
+
+  @Test
+  void ownerReadsPaidCancellationAsOperatorReconciliationWithoutProviderWork() {
+    var candidate = signedCandidate();
+    var invoice = candidate.invoice();
+    UUID subscriptionId = invoice.subscriptionId();
+    UUID confirmationId = candidate.requestId();
+    UUID lifecycleRequestId = candidate.lifecycleRequestId();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(subscriptionId, invoice.ownerAccountId())).thenReturn(invoice);
+    when(payments.confirmationRequestId(subscriptionId)).thenReturn(confirmationId);
+    when(payments.retainedSuccess(subscriptionId))
+        .thenReturn(
+            Optional.empty(),
+            Optional.of(new RetainedSuccess(confirmationId, lifecycleRequestId, false, null)),
+            Optional.of(
+                new RetainedSuccess(
+                    confirmationId,
+                    lifecycleRequestId,
+                    true,
+                    PAID_FIRST_INVOICE_PROVIDER_CANCELED)));
+
+    assertThat(service.describeOwner("bearer", subscriptionId).state())
+        .isEqualTo("AWAITING_PAYMENT");
+    assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("RECONCILING");
+    var held = service.describeOwner("bearer", subscriptionId);
+    assertThat(held.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
+    assertThat(held.confirmationRequestId()).isEqualTo(confirmationId);
     verifyNoInteractions(reauthentication, provider, lifecycle);
   }
 

@@ -12,8 +12,12 @@ import com.stripe.net.ApiResource.RequestMethod;
 import com.stripe.net.BaseAddress;
 import com.stripe.net.RequestOptions;
 import com.stripe.net.StripeResponseGetter;
+import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import java.io.InputStream;
 import java.lang.reflect.Type;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -27,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
 import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionBirthSource.Category;
@@ -45,10 +50,14 @@ import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.jooq.impl.DefaultExecuteListener;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -394,6 +403,87 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                     f.dsl().fetchOne("SELECT phase FROM subscription_provisioning_work"))
                 .get("phase", String.class))
         .isEqualTo("AWAITING_PAYMENT");
+  }
+
+  @Test
+  void firstAuthorizingReceiptRequiresSameTransactionCheckoutCompletion(@TempDir Path custodyRoot) {
+    String schema = "hosting_dispatch_" + UUID.randomUUID().toString().replace("-", "");
+    var source =
+        new DriverManagerDataSource(
+            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    source.setSchema(schema);
+    migrate(source, schema, "1041");
+    migrate(source, schema, null);
+
+    var f = CanonicalHostingSubscriptionTestFixture.create(source, custodyRoot);
+    var configuration = f.dsl().configuration();
+    var originalListeners = configuration.executeListenerProviders();
+    var probedReceipt = new AtomicBoolean();
+    configuration.set(
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String sql = context.sql();
+            if (sql != null
+                && sql.startsWith("INSERT INTO subscription_lifecycle_receipts ")
+                && probedReceipt.compareAndSet(false, true)) {
+              assertCheckoutCompletionRequired(source);
+            }
+          }
+        });
+    AccountHostingSubscriptionLifecycleRepository.TransitionResult result;
+    try {
+      result = f.completeFirstInvoice();
+    } finally {
+      configuration.set(originalListeners);
+    }
+
+    assertThat(probedReceipt).isTrue();
+    assertThat(
+            f.dsl()
+                .fetchSingle(
+                    """
+                    SELECT count(*) FROM subscription_lifecycle_receipts r
+                    JOIN subscription_first_invoice_completions c
+                      ON c.lifecycle_request_id = r.request_id AND c.subscription_id = r.subscription_id
+                      AND c.receipt_digest = r.receipt_digest
+                      AND c.committed_transaction_id = r.committed_transaction_id
+                    JOIN subscription_provisioning_work w
+                      ON w.subscription_id = r.subscription_id
+                    WHERE r.request_id = ? AND r.status = 'active' AND w.phase = 'CONFIRMED'
+                    """,
+                    result.requestId())
+                .get(0, Integer.class))
+        .isOne();
+  }
+
+  private static void assertCheckoutCompletionRequired(DriverManagerDataSource source) {
+    assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+    Connection connection = DataSourceUtils.getConnection(source);
+    try (var statement = connection.createStatement()) {
+      // Roll back only the probe. The real insert and queued deferred check remain in scope.
+      var probe = connection.setSavepoint();
+      try {
+        assertThatThrownBy(() ->
+                statement.execute(
+                    "SET CONSTRAINTS first_invoice_receipt_completion_consistency IMMEDIATE"))
+            .isInstanceOfSatisfying(
+                SQLException.class,
+                failure -> {
+                  assertThat(failure.getSQLState()).isEqualTo("23514");
+                  assertThat(failure.getMessage())
+                      .contains(
+                          "First authorizing hosting receipt requires same-transaction checkout completion");
+                });
+      } finally {
+        connection.rollback(probe);
+        connection.releaseSavepoint(probe);
+      }
+    } catch (SQLException failure) {
+      throw new AssertionError("Could not probe the deferred receipt constraint", failure);
+    } finally {
+      DataSourceUtils.releaseConnection(connection, source);
+    }
   }
 
   @Test

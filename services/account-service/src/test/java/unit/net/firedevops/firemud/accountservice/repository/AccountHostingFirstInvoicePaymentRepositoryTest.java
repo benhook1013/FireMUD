@@ -22,7 +22,9 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -140,22 +142,28 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 "reauthentication_evidence_id", UUID.randomUUID(),
                 "consented_at", java.time.OffsetDateTime.parse("2026-11-07T00:00:00Z"),
                 "valid_until", java.time.OffsetDateTime.parse("2026-11-07T00:02:00Z")));
+    List<String> boundIntentIds = new ArrayList<>();
     when(dsl.fetchOne(anyString(), any(Object[].class)))
         .thenAnswer(call -> {
           String sql = call.getArgument(0);
           Object[] values = (Object[]) call.getRawArguments()[1];
           assertThat(sql).contains("i.payment_intent_id = ?");
-          assertThat(values).containsExactly("pi_exact");
-          return confirmation;
+          assertThat(values).hasSize(1);
+          String boundIntentId = (String) values[0];
+          boundIntentIds.add(boundIntentId);
+          return "pi_exact".equals(boundIntentId) ? confirmation : null;
         });
     var event = signedPaymentIntentEvent("pi_exact");
 
-    assertThat(repository.candidateForSignedEvent(event)).isPresent();
-    doReturn(null).when(dsl).fetchOne(anyString(), any(Object[].class));
-    assertThat(repository.candidateForSignedEvent(signedPaymentIntentEvent("pi_renewal")))
-        .isEmpty();
-    assertThat(repository.candidateForSignedEvent(signedPaymentIntentEvent("pi_unrelated")))
-        .isEmpty();
+    var exactCandidate = repository.candidateForSignedEvent(event);
+    assertThat(exactCandidate).isPresent();
+    var renewalCandidate =
+        repository.candidateForSignedEvent(signedPaymentIntentEvent("pi_renewal"));
+    assertThat(renewalCandidate).isEmpty();
+    var unrelatedCandidate =
+        repository.candidateForSignedEvent(signedPaymentIntentEvent("pi_unrelated"));
+    assertThat(unrelatedCandidate).isEmpty();
+    assertThat(boundIntentIds).containsExactly("pi_exact", "pi_renewal", "pi_unrelated");
   }
 
   private static VerifiedEvent signedPaymentIntentEvent(String intentId) {

@@ -341,8 +341,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.clock(),
             f.owner(),
             custodyRoot);
+    var provisionalSuccess = checkout.unconfirmedSignedSuccess();
     var authorized = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     var successEventAtProviderSuccess = checkout.signedSuccess();
+    assertThat(successEventAtProviderSuccess.payload()).isNotEqualTo(provisionalSuccess.payload());
     long eventCreatedAt = f.clock().instant().getEpochSecond();
     assertThat(successEventAtProviderSuccess.payload()).contains("\"created\":" + eventCreatedAt);
     var generations = new AccountAuthorityGenerationRepository(c.dsl());
@@ -1329,7 +1331,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                       "\"cancel_at\":null",
                       "\"cancel_at\":" + f.clock().instant().getEpochSecond());
       String originalFacts = f.transport().json;
-      activate(f);
+      activateUnpaidTerminal(f);
       var receipt =
           one(
               c,
@@ -2313,6 +2315,20 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     payment.expectedRowVersion(),
                     f.providerId(),
                     null)
+                .outcome())
+        .isEqualTo(Outcome.COMMITTED);
+  }
+
+  private static void activateUnpaidTerminal(Fixture f) {
+    var claim = claim(f);
+    assertThat(
+            f.service()
+                .reconcile(
+                    UUID.randomUUID(),
+                    f.creation().requestId(),
+                    claim.subscriptionRowVersion(),
+                    f.providerId(),
+                    claim.attemptId())
                 .outcome())
         .isEqualTo(Outcome.COMMITTED);
   }

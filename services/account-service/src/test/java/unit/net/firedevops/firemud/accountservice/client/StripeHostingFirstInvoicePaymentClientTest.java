@@ -84,7 +84,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   static Stream<Long> invalidSubscriptionCreationTimes() {
-    return Stream.of(null, Long.MIN_VALUE, Long.MAX_VALUE, Instant.MAX.getEpochSecond());
+    return Stream.of(
+        null,
+        Long.MIN_VALUE,
+        Long.MAX_VALUE,
+        Instant.MAX.getEpochSecond(),
+        NOW.plusSeconds(2).getEpochSecond());
   }
 
   @Test
@@ -425,6 +430,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
             invoice("succeeded").replace("\"amount_received\":2400", "\"amount_received\":2300"),
             invoice("requires_confirmation").replace("\"amount_due\":2400", "\"amount_due\":2300"),
             invoice("requires_confirmation").replace("\"has_more\":false", "\"has_more\":true"),
+            invoice("requires_confirmation")
+                .replace("\"lines\":{\"has_more\":false", "\"lines\":{\"has_more\":true"),
+            invoice("requires_confirmation")
+                .replace(
+                    "\"payments\":{\"object\":\"list\",\"has_more\":false",
+                    "\"payments\":{\"object\":\"list\",\"has_more\":true"),
             invoice("requires_confirmation")
                 .replace("\"starting_balance\":0", "\"starting_balance\":100"),
             invoice("requires_confirmation").replace("\"total\":2400", "\"total\":2500"),

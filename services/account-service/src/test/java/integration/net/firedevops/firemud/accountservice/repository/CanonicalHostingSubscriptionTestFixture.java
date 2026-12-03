@@ -661,15 +661,28 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public synchronized SignedSuccess signedSuccess() {
       String payload = transport.confirmedSuccessPayload;
-      long deliveryTime = clock.instant().getEpochSecond();
       if (payload == null) {
-        payload =
-            transport.successEvent(
-                "evt_synthetic_" + deliveryTime + "_", deliveryTime, transport.intent("succeeded"));
-        // Model one provider event observed after asynchronous success. Redeliveries retain its
-        // exact ID and payload; only the Stripe signature timestamp changes.
-        transport.confirmedSuccessPayload = payload;
+        throw new IllegalStateException(
+            "A canonical signed success event is unavailable before provider confirmation");
       }
+      return signSuccess(payload);
+    }
+
+    /** Explicit provisional test input; it never becomes the canonical confirmed event. */
+    public synchronized SignedSuccess unconfirmedSignedSuccess() {
+      if (transport.confirmedSuccessPayload != null) {
+        throw new IllegalStateException("Provider confirmation has already established success");
+      }
+      String payload =
+          transport.successEvent(
+              "evt_provisional_" + clock.instant().getEpochSecond() + "_",
+              clock.instant().getEpochSecond(),
+              transport.intent("succeeded"));
+      return signSuccess(payload);
+    }
+
+    private SignedSuccess signSuccess(String payload) {
+      long deliveryTime = clock.instant().getEpochSecond();
       String timestamp = Long.toString(deliveryTime);
       try {
         Mac mac = Mac.getInstance("HmacSHA256");

@@ -4,14 +4,17 @@ import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ObservedSubscription;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisioner;
 import net.firedevops.firemud.accountservice.repository.AccountHostingBillingPolicyRepository.CurrentPolicyRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -23,7 +26,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * CreateSubscription callers or register any bean/route/worker. The authenticated create producer,
  * production custody and deployment remain held. Dispatch commits and independent owner readback
  * precede provider IO; provider output cannot directly write status or confer entitlement. Existing
- * lifecycle reconciliation performs its own SDK read, fenced commit, then independent current read.
+ * lifecycle reconciliation requires its own SDK read and fenced commit.
  */
 public final class AccountHostingSubscriptionProvisioningService {
   private final AccountHostingSubscriptionLifecycleRepository repository;
@@ -79,6 +82,9 @@ public final class AccountHostingSubscriptionProvisioningService {
     if (!(located instanceof StripeHostingSubscriptionProvisioner.Located actual)) {
       return deferOrRecover(dispatch.claim(), located);
     }
+    if (actual.observation().providerStatusIsCanceled()) {
+      return reconcileCancellation(dispatch.claim(), lifecycleRequestId, actual);
+    }
     // DEFAULT_INCOMPLETE only locates an existing invoice. Provisioning never confirms or grants.
     try {
       String providerId = actual.providerSubscriptionId();
@@ -101,6 +107,42 @@ public final class AccountHostingSubscriptionProvisioningService {
       return deferFirstInvoice(dispatch, null);
     } catch (com.stripe.exception.StripeException unresolved) {
       return deferFirstInvoice(dispatch, unresolved);
+    }
+  }
+
+  private Result reconcileCancellation(
+      ProvisioningClaim claim,
+      UUID lifecycleRequestId,
+      StripeHostingSubscriptionProvisioner.Located located) {
+    try {
+      var prepared =
+          Objects.requireNonNull(
+              transaction.execute(status ->
+                  repository.prepare(
+                      lifecycleRequestId,
+                      claim.creation().requestId(),
+                      claim.subscriptionRowVersion(),
+                      located.providerSubscriptionId(),
+                      claim.attemptId())));
+      if (prepared.outcome() != Outcome.READY) {
+        return new CancellationReconciliation(prepared.result());
+      }
+      requireNoAmbientTransaction();
+      var fresh = firstInvoiceProvider.observeSubscription(prepared.binding());
+      if (fresh instanceof ObservedSubscription observed && !observed.providerStatusIsCanceled()) {
+        // The lifecycle attempt remains held under its own lease and retry budget.
+        return new CancellationReconciliation(
+            new TransitionResult(
+                lifecycleRequestId, Outcome.RECONCILING, 0, "TERMINAL_CANCELLATION_UNCONFIRMED"));
+      }
+      var transition =
+          Objects.requireNonNull(transaction.execute(status -> repository.apply(prepared, fresh)));
+      return new CancellationReconciliation(transition);
+    } catch (FenceRejectedException refused) {
+      // A competing invoice or lifecycle commit may have taken ownership of this exact claim.
+      return new Pending(
+          Disposition.WAITING,
+          new StripeHostingSubscriptionProvisioner.Pending("CANCELLATION_FENCE_REJECTED", null));
     }
   }
 
@@ -193,11 +235,14 @@ public final class AccountHostingSubscriptionProvisioningService {
     }
   }
 
-  public sealed interface Result permits Pending, AwaitingPayment {}
+  public sealed interface Result permits Pending, AwaitingPayment, CancellationReconciliation {}
 
   public record Pending(
       Disposition disposition, StripeHostingSubscriptionProvisioner.Result providerResult)
       implements Result {}
+
+  /** Outcome of the existing cancellation-only lifecycle reconciliation. */
+  public record CancellationReconciliation(TransitionResult transition) implements Result {}
 
   /** Provider linkage is non-authorizing and still reserves the exact selected instrument. */
   public record AwaitingPayment(AccountHostingFirstInvoicePayment invoice) implements Result {}

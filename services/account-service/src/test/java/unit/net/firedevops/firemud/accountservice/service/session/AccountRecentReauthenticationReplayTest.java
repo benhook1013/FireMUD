@@ -21,21 +21,31 @@ import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
 
 /** Controlled replay orchestration; real MAC/custody and physical storage have separate proofs. */
 class AccountRecentReauthenticationReplayTest {
-  @Test
-  void exactReplayUsesRetainedKeyWithoutPrimaryAuthenticationAndClearsTransientBytes() {
-    var f = new Fixture();
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        AccountRecentReauthenticationPolicy.PURPOSE,
+        AccountRecentReauthenticationPolicy.BILLING_PURPOSE
+      })
+  void exactReplayUsesRetainedKeyWithoutPrimaryAuthenticationAndClearsTransientBytes(
+      String purpose) {
+    var f = new Fixture(purpose);
     AtomicReference<byte[]> transientRequest = new AtomicReference<>();
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenAnswer(invocation -> {
           transientRequest.set(invocation.getArgument(1));
           return "a".repeat(64);
         });
-    assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(f.evidence);
+    AccountRecentReauthenticationEvidence replayed =
+        f.service.reauthenticate(f.request(f.operation));
+    assertThat(replayed).isSameAs(f.evidence);
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.crypto, never()).currentKeyId();
     verify(f.repository).readExactOriginal(f.evidence);

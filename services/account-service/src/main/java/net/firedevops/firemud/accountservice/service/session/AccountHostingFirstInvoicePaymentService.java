@@ -72,11 +72,20 @@ public final class AccountHostingFirstInvoicePaymentService {
               invoice.currency(),
               invoice.digest(),
               payments.ownerRowVersion(subscriptionId, actor.accountId()),
-              payments.hasCompleted(subscriptionId) ? "COMMITTED" : "AWAITING_PAYMENT",
+              ownerState(subscriptionId),
               invoice.expiresAt(),
               payments.confirmationRequestId(subscriptionId),
               payments.authorizationVersion(subscriptionId));
         });
+  }
+
+  private String ownerState(UUID subscriptionId) {
+    if (payments.hasCompleted(subscriptionId)) return "COMMITTED";
+    return payments
+        .retainedSuccess(subscriptionId)
+        .map(success ->
+            success.terminalFailure() ? terminalState(success.failureReason()) : "RECONCILING")
+        .orElse("AWAITING_PAYMENT");
   }
 
   public UUID reauthenticate(
@@ -244,29 +253,34 @@ public final class AccountHostingFirstInvoicePaymentService {
             transaction.execute(status -> payments.candidateForSignedEvent(event)));
     if (matching.isEmpty()) return new Completion("IGNORED", null, null);
     var candidate = matching.orElseThrow();
+    UUID subscriptionId = candidate.invoice().subscriptionId();
+    UUID lifecycleRequestId = candidate.lifecycleRequestId();
     boolean alreadyCompleted =
         Boolean.TRUE.equals(
-            transaction.execute(status ->
-                payments.completed(
-                    candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())));
+            transaction.execute(status -> payments.completed(subscriptionId, lifecycleRequestId)));
     if (!alreadyCompleted) {
-      var observed = provider.observe(candidate.invoice());
-      transaction.executeWithoutResult(status -> {
-        payments.retainSignedSuccess(event, observed);
-      });
+      boolean retained =
+          Boolean.TRUE.equals(
+              transaction.execute(status ->
+                  payments
+                      .retainedSuccess(subscriptionId)
+                      .filter(success -> success.requestId().equals(candidate.requestId()))
+                      .filter(success -> success.lifecycleRequestId().equals(lifecycleRequestId))
+                      .isPresent()));
+      if (!retained) {
+        var observed = provider.observe(candidate.invoice());
+        transaction.executeWithoutResult(status -> payments.retainSignedSuccess(event, observed));
+      }
       var transition =
           lifecycle.reconcile(
-              candidate.lifecycleRequestId(),
+              lifecycleRequestId,
               candidate.invoice().creationRequestId(),
               candidate.expectedRowVersion(),
               candidate.invoice().providerSubscriptionId(),
               null);
       if (transition.outcome() == Outcome.TERMINAL_FAILURE) {
-        String state =
-            PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(transition.reason())
-                ? "OPERATOR_RECONCILIATION_REQUIRED"
-                : "TERMINAL_FAILURE";
-        return new Completion(state, candidate.requestId(), transition.reason());
+        return new Completion(
+            terminalState(transition.reason()), candidate.requestId(), transition.reason());
       }
       if (transition.outcome() != Outcome.COMMITTED) {
         return new Completion("RECONCILING", candidate.requestId(), transition.reason());
@@ -274,12 +288,16 @@ public final class AccountHostingFirstInvoicePaymentService {
     }
     // Read the exact immutable receipt and completion even if current authority has advanced.
     if (!Boolean.TRUE.equals(
-        transaction.execute(status ->
-            payments.completed(
-                candidate.invoice().subscriptionId(), candidate.lifecycleRequestId())))) {
+        transaction.execute(status -> payments.completed(subscriptionId, lifecycleRequestId)))) {
       throw new IllegalStateException("Independent first-invoice fulfillment readback refused");
     }
     return new Completion("COMMITTED", candidate.requestId(), null);
+  }
+
+  private static String terminalState(String reason) {
+    return PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(reason)
+        ? "OPERATOR_RECONCILIATION_REQUIRED"
+        : "TERMINAL_FAILURE";
   }
 
   private static void outsideSql() {

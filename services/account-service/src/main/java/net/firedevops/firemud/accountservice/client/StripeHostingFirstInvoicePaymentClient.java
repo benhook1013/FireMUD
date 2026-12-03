@@ -23,6 +23,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class StripeHostingFirstInvoicePaymentClient {
   private final StripeClient stripe;
   private final Clock clock;
+  private final StripeHostingSubscriptionObserver subscriptionObserver;
   private final RequestOptions options;
   private final Duration claimSafetyMargin;
 
@@ -35,6 +36,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
       StripeClient stripe, Clock clock, Duration connect, Duration read) {
     this.stripe = Objects.requireNonNull(stripe);
     this.clock = Objects.requireNonNull(clock);
+    subscriptionObserver = new StripeHostingSubscriptionObserver(stripe, clock, connect, read);
     int connectMillis = timeout(connect);
     int readMillis = timeout(read);
     claimSafetyMargin = Duration.ofMillis((long) connectMillis + readMillis);
@@ -75,7 +77,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
     require(invoiceId != null && invoiceId.matches("in_[A-Za-z0-9]+"));
     Instant expiry;
     try {
-      expiry = Instant.ofEpochSecond(subscription.getCreated()).plus(Duration.ofHours(23));
+      Instant created = Instant.ofEpochSecond(subscription.getCreated());
+      require(!created.isAfter(started));
+      expiry = created.plus(Duration.ofHours(23));
     } catch (DateTimeException invalidCreated) {
       throw refused();
     }
@@ -92,6 +96,13 @@ public final class StripeHostingFirstInvoicePaymentClient {
             expiry);
     require(!"succeeded".equals(result.status()));
     return result;
+  }
+
+  /** Re-reads the exact original subscription for cancellation reconciliation. */
+  public StripeHostingSubscriptionObserver.Result observeSubscription(
+      StripeHostingSubscriptionObserver.ExpectedBinding binding) {
+    outsideSql();
+    return subscriptionObserver.observe(binding);
   }
 
   public Observation observe(AccountHostingFirstInvoicePayment expected) throws StripeException {
