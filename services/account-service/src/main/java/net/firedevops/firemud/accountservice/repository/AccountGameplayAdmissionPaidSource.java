@@ -126,7 +126,7 @@ public final class AccountGameplayAdmissionPaidSource {
     return receipt;
   }
 
-  Instant requireReceiptStillCurrent(AccountHostingSubscriptionCurrentReceipt receipt) {
+  CommitDeadline requireReceiptStillCurrent(AccountHostingSubscriptionCurrentReceipt receipt) {
     Instant now = clock.instant();
     Instant evaluatedAt = receipt.evaluatedAt();
     Instant validUntil = receipt.validUntil();
@@ -138,7 +138,37 @@ public final class AccountGameplayAdmissionPaidSource {
     if (!now.isBefore(deadline)) {
       throw new IllegalStateException("Current paid NEW source has expired");
     }
-    return deadline;
+    return new CommitDeadline(clock, deadline);
+  }
+
+  static final class CommitDeadline {
+    private final Clock clock;
+    private final Instant deadline;
+
+    private CommitDeadline(Clock clock, Instant deadline) {
+      this.clock = clock;
+      this.deadline = deadline;
+    }
+
+    long toEpochMilli() {
+      return deadline.toEpochMilli();
+    }
+
+    void requireStillCurrent() {
+      requireBefore(clock.instant(), deadline);
+    }
+
+    void requireStillCurrent(long originalLeaseExpiresAtMs) {
+      Instant now = clock.instant();
+      requireBefore(now, deadline);
+      requireBefore(now, Instant.ofEpochMilli(originalLeaseExpiresAtMs));
+    }
+
+    private static void requireBefore(Instant now, Instant cutoff) {
+      if (!now.isBefore(cutoff)) {
+        throw new IllegalStateException("Original paid NEW commit deadline has elapsed");
+      }
+    }
   }
 
   private AccountHostingSubscriptionLifecycleRepository reader(DSLContext exactDsl) {

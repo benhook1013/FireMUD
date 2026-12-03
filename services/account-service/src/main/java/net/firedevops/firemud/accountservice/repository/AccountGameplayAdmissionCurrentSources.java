@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementEventV1Codec;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.CommitDeadline;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository.SourceKind;
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository.SourceSelection;
@@ -214,7 +215,7 @@ public final class AccountGameplayAdmissionCurrentSources {
     if (observed != null
         && (selected.kind() != observed.selected.kind()
             || !observed.selected.matches(selected.checkpoint()))) throw unavailable();
-    Long sourceValidUntilMs = null;
+    CommitDeadline paidCommitDeadline = null;
     if (selected.kind() == SourceKind.PAID_HOSTING) {
       if (paidReceipt == null) throw unavailable();
       var receipt = paidReceipt;
@@ -231,12 +232,12 @@ public final class AccountGameplayAdmissionCurrentSources {
       }
       requireSupportedPublicTenantTuple(
           caller.snapshot(), targetTenantId, event, receipt.tenantBillingSequence());
-      sourceValidUntilMs = observed.paidSource.requireReceiptStillCurrent(receipt).toEpochMilli();
+      paidCommitDeadline = observed.paidSource.requireReceiptStillCurrent(receipt);
     } else {
       if (paidReceipt != null) throw unavailable();
       requireCurrentDemo(caller.snapshot(), targetTenantId, selected.checkpoint());
     }
-    return new Current(caller.snapshot(), caller.candidate(), sourceValidUntilMs);
+    return new Current(caller.snapshot(), caller.candidate(), paidCommitDeadline);
   }
 
   private void requireCurrentDemo(
@@ -616,11 +617,16 @@ public final class AccountGameplayAdmissionCurrentSources {
   record Current(
       Snapshot snapshot,
       CommittedCandidateVerificationData currentCommittedCandidate,
-      Long sourceValidUntilMs) {
+      CommitDeadline paidCommitDeadline) {
     Current {
       Objects.requireNonNull(snapshot);
       Objects.requireNonNull(currentCommittedCandidate);
-      if (sourceValidUntilMs != null && sourceValidUntilMs <= 0L) throw unavailable();
+      if (paidCommitDeadline != null && paidCommitDeadline.toEpochMilli() <= 0L)
+        throw unavailable();
+    }
+
+    Long sourceValidUntilMs() {
+      return paidCommitDeadline == null ? null : paidCommitDeadline.toEpochMilli();
     }
 
     /** Returns exactly the five immutable, current-source subtrees used by lease capture. */
@@ -635,9 +641,9 @@ public final class AccountGameplayAdmissionCurrentSources {
               != AccountGameplayAdmissionLeaseEvidence.LeaseKind.NEW_BINDING) {
         throw unavailable();
       }
-      if (sourceValidUntilMs != null
-          && Long.parseLong((String) originalLease.carrier().get("expiresAt")) > sourceValidUntilMs)
-        throw unavailable();
+      if (paidCommitDeadline != null
+          && Long.parseLong((String) originalLease.carrier().get("expiresAt"))
+              > paidCommitDeadline.toEpochMilli()) throw unavailable();
       Map<String, Object> carrier = originalLease.carrier();
       Object scopeValue = carrier.get("bindingScope");
       if (!(scopeValue instanceof Map<?, ?> bindingScope)
