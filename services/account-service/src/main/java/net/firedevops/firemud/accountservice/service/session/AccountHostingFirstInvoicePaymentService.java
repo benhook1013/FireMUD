@@ -97,7 +97,8 @@ public final class AccountHostingFirstInvoicePaymentService {
           String state;
           if (completed) {
             state = "COMMITTED";
-          } else if (canceled && payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)) {
+          } else if (canceled
+              && payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)) {
             state = "OPERATOR_RECONCILIATION_REQUIRED";
           } else {
             state = uncompletedOwnerState(invoice, canceled);
@@ -121,13 +122,16 @@ public final class AccountHostingFirstInvoicePaymentService {
         });
   }
 
-  private String uncompletedOwnerState(AccountHostingFirstInvoicePayment invoice, boolean canceled) {
+  private String uncompletedOwnerState(
+      AccountHostingFirstInvoicePayment invoice, boolean canceled) {
     return payments
         .retainedSuccess(invoice.subscriptionId())
         .map(success -> {
-          if (success.terminalFailure() && PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(success.failureReason())) {
+          if (success.terminalFailure()
+              && PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(success.failureReason())) {
             return canceled
-                    && payments.hasCommittedCancellationForPaidFailure(invoice, success.lifecycleRequestId())
+                    && payments.hasCommittedCancellationForPaidFailure(
+                        invoice, success.lifecycleRequestId())
                 ? "CANCELED"
                 : "OPERATOR_RECONCILIATION_REQUIRED";
           }
@@ -313,7 +317,9 @@ public final class AccountHostingFirstInvoicePaymentService {
                               "Exact first-invoice billing binding required");
                         }
                         return payments.claimCommand(
-                            dispatch, actor.accountId(), provider.confirmationTransportBudget(),
+                            dispatch,
+                            actor.accountId(),
+                            provider.confirmationTransportBudget(),
                             actor.expiresAt());
                       }),
               claim -> authorizeDispatch(bearer, dispatch, claim));

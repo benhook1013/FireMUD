@@ -35,7 +35,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * or runtime route is registered. Stored status rows alone are never a positive internal read.
  */
 public final class AccountHostingSubscriptionLifecycleRepository {
-  public static final String PAID_FIRST_INVOICE_PROVIDER_CANCELED = "PAID_FIRST_INVOICE_PROVIDER_CANCELED";
+  public static final String PAID_FIRST_INVOICE_PROVIDER_CANCELED =
+      "PAID_FIRST_INVOICE_PROVIDER_CANCELED";
   private final DSLContext dsl;
   private final AccountSubscriptionIntentRepository intents;
   private final Clock clock;

@@ -139,7 +139,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
     assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(transactions.commits).isEqualTo(4);
-    verify(firstInvoices).findAwaitingPayment(claim);
+    verify(firstInvoices).findPayableAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(firstInvoiceProvider);
   }
@@ -165,7 +165,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             new AccountHostingSubscriptionProvisioningService.Pending(
                 Disposition.ATTEMPT_EXPIRED, providerResult));
     assertThat(transactions.commits).isEqualTo(4);
-    verify(firstInvoices).findAwaitingPayment(claim);
+    verify(firstInvoices).findPayableAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(firstInvoiceProvider);
   }
@@ -195,7 +195,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                 new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null)));
     assertThat(transactions.commits).isEqualTo(readbackRefused ? 4 : 3);
     verify(repository).deferUnresolved(claim);
-    verify(firstInvoices, times(2)).findAwaitingPayment(claim);
+    verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(provider, firstInvoiceProvider);
   }
@@ -217,17 +217,17 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(provider.provision(dispatch)).thenReturn(located);
       when(firstInvoiceProvider.capture(dispatch, "sub_original"))
           .thenThrow(mock(StripeException.class));
-      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, null, winner);
+      when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null, null, winner);
     } else {
       when(repository.prepareProviderDispatch(any(), any()))
           .thenThrow(new FenceRejectedException("dispatch refused"));
-      when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, null, winner);
+      when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null, null, winner);
     }
 
     assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(winner));
     verify(repository).deferUnresolved(claim);
-    verify(firstInvoices, times(3)).findAwaitingPayment(claim);
+    verify(firstInvoices, times(3)).findPayableAwaitingPayment(claim);
     verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
     if (captureFailure) {
       verify(provider).provision(any());
@@ -246,7 +246,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         .thenThrow(new FenceRejectedException("dispatch refused"));
     when(repository.deferUnresolved(claim)).thenThrow(stale);
     if (replacementRetained) {
-      when(firstInvoices.findAwaitingPayment(claim))
+      when(firstInvoices.findPayableAwaitingPayment(claim))
           .thenReturn(null)
           .thenReturn(null)
           .thenThrow(new FenceRejectedException("invoice belongs to a replacement claim"));
@@ -264,7 +264,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           .isSameAs(stale);
     }
     assertThat(transactions.commits).isEqualTo(replacementRetained ? 2 : 4);
-    verify(firstInvoices, times(3)).findAwaitingPayment(claim);
+    verify(firstInvoices, times(3)).findPayableAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);
     verify(repository, times(replacementRetained ? 0 : 1))
         .resumePendingProvisioningCancellation(claim);
@@ -357,7 +357,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .hasMessageContaining("readback rejected");
     assertThat(transactions.commits).isEqualTo(2);
-    verify(firstInvoices).findAwaitingPayment(claim);
+    verify(firstInvoices).findPayableAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(provider, firstInvoiceProvider);
   }
