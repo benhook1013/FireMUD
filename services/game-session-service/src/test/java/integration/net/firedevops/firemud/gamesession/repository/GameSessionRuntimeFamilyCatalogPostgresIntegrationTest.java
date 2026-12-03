@@ -2035,7 +2035,10 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               List.of("t.admission_request_id=NEW.request_id", "FOR SHARE"),
               "settle_gs_capacity_evidence_charge()",
               List.of(
-                  "FOR SHARE", "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN"),
+                  "FOR SHARE",
+                  "checked_at := clock_timestamp()",
+                  "IF OLD.account_send_evidence_expires_at <= checked_at THEN",
+                  "NEW.account_unsent_released_at := checked_at"),
               "preserve_gs_region_dispatch_apply()",
               List.of(
                   "NEW.fence_apply_issuance_xid := pg_current_xact_id()",
@@ -2049,16 +2052,23 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               List.of(
                   "current_setting('transaction_isolation') <> 'read committed'",
                   "(c.account_send_state IS NULL OR c.account_send_state='MAY_HAVE_SENT')",
-                  "Original capacity abort requires settlement of its possible send")));
+                  "Original capacity abort requires settlement of its possible send"),
+              "require_gs_frozen_region_owner_transfer_insert()",
+              List.of(
+                  "FROM game_session_capacity_evidence_budget WHERE tenant_id=NEW.tenant_id FOR UPDATE",
+                  "b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id",
+                  "c.account_send_evidence_expires_at <= statement_timestamp()",
+                  "WHERE e.admission_attempt_id=c.admission_attempt_id",
+                  "gs_region_has_unsettled_capacity_charge(NEW.tenant_id,NEW.game_instance_id,NEW.region_id)")));
       assertCapacityTransferTriggerShapes(f);
       var insertGuard = f.routines().get("guard_gs_capacity_evidence_charge()");
       assertThat(insertGuard).doesNotContain("game_session_original_new_capacity_execution");
       var sendGuard = f.routines().get("settle_gs_capacity_evidence_charge()");
-      assertThat(sendGuard).contains("require_gs_capacity_evidence_active_room(");
-      assertThat(
-              sendGuard.indexOf(
-                  "IF OLD.account_send_evidence_expires_at <= clock_timestamp() THEN"))
-          .isGreaterThan(sendGuard.indexOf("require_gs_capacity_evidence_active_room("));
+      assertThat(sendGuard)
+          .containsSubsequence(
+              "require_gs_capacity_evidence_active_room(",
+              "checked_at := clock_timestamp()",
+              "IF OLD.account_send_evidence_expires_at <= checked_at THEN");
     }
   }
 
