@@ -444,7 +444,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void lateSignedSuccessCompletesConsumedAuthorizationWithoutAnotherProviderConfirmation() throws Exception {
+  void lateSignedSuccessCompletesConsumedAuthorizationWithoutAnotherProviderConfirmation()
+      throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -488,11 +489,13 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     // consumed exact payment authorization or prevent read-only signed outcome reconciliation.
     f.clock().advance(Duration.ofSeconds(301));
     assertThat(f.clock().instant()).isAfter(authorized.validUntil());
-    var redeliveredSuccessEvent = checkout.signedSuccess();
+    // The authorization clock is deliberately advanced; signed intake and fresh provider
+    // observation still use the physical PostgreSQL wall-time domain.
+    Clock observationClock = Clock.systemUTC();
+    var redeliveredSuccessEvent = checkout.signedSuccess(observationClock);
     assertThat(redeliveredSuccessEvent.payload())
         .isEqualTo(successEventAtProviderSuccess.payload());
-    assertThat(redeliveredSuccessEvent.signature())
-        .contains("t=" + f.clock().instant().getEpochSecond());
+    assertThat(redeliveredSuccessEvent.signature()).isNotEqualTo(provisionalSuccess.signature());
     var owner =
         new net.firedevops.firemud.accountservice.service.session
             .AccountHostingFirstInvoicePaymentService(
@@ -502,10 +505,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             mock(
                 net.firedevops.firemud.accountservice.service.session
                     .AccountRecentReauthenticationService.class),
-            checkout.payments(),
+            new AccountHostingFirstInvoicePaymentRepository(c.dsl(), c.intents(), observationClock),
             new StripeEventInboxRepository(c.dsl()),
-            checkout.providerForReadback(Clock.systemUTC()),
-            checkout.verifier(),
+            checkout.providerForReadback(observationClock),
+            checkout.verifierForReadback(observationClock),
             f.service(),
             new DataSourceTransactionManager(c.source()));
     var completion =

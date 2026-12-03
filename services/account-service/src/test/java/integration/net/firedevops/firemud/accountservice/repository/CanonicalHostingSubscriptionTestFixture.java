@@ -558,7 +558,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return provider;
     }
 
-    StripeHostingFirstInvoicePaymentClient providerForReadback(Clock observationClock) {
+    public StripeHostingFirstInvoicePaymentClient providerForReadback(Clock observationClock) {
       return new StripeHostingFirstInvoicePaymentClient(
           new com.stripe.StripeClient(transport),
           observationClock,
@@ -568,6 +568,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public StripeHostingWebhookVerifier verifier() {
       return verifier;
+    }
+
+    public StripeHostingWebhookVerifier verifierForReadback(Clock observationClock) {
+      return new StripeHostingWebhookVerifier(WEBHOOK_SECRET, observationClock);
     }
 
     public void status(String status) {
@@ -921,12 +925,16 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public SignedSuccess signedSuccess() {
+      return signedSuccess(clock);
+    }
+
+    public SignedSuccess signedSuccess(Clock deliveryClock) {
       String payload = transport.confirmedSuccessPayload.get();
       if (payload == null) {
         throw new IllegalStateException(
             "A retained provider-success payload is required for signed success");
       }
-      long deliveryTime = clock.instant().getEpochSecond();
+      long deliveryTime = deliveryClock.instant().getEpochSecond();
       return signWebhookPayload(payload, deliveryTime);
     }
 

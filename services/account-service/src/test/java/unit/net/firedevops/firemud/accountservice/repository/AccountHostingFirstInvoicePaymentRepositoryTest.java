@@ -452,8 +452,36 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   @Test
   void retainedCheckoutCustodyRemainsReadableAfterWalletVersionStopsPayment() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
-    var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
+    var policy = new AccountHostingBillingPolicyRepository.Policy("price_exact", 1, 1, 2400, "usd");
+    var invoice =
+        invoice(
+            "in_exact",
+            "pi_exact",
+            2400,
+            "usd",
+            UUID.randomUUID(),
+            policy.digest(),
+            Instant.parse("2026-11-07T23:00:00Z"));
     var claim = mock(ProvisioningClaim.class);
+    var creation = mock(AccountSubscriptionCreationRecord.class);
+    var quote = mock(AccountHostingPlanQuote.class);
+    when(claim.creation()).thenReturn(creation);
+    when(creation.planQuote()).thenReturn(quote);
+    when(quote.providerPriceId()).thenReturn(invoice.providerPriceId());
+    when(quote.providerQuantity()).thenReturn(invoice.providerQuantity());
+    when(quote.digest()).thenReturn(invoice.quoteDigest());
+    var commercial =
+        row(
+            Map.of(
+                "provider_price_id", invoice.providerPriceId(),
+                "policy_version", invoice.billingPolicyVersion(),
+                "quantity", invoice.providerQuantity(),
+                "amount", invoice.amount(),
+                "currency", invoice.currency()));
+    when(dsl.fetchOne(
+            startsWith("SELECT v.* FROM account_hosting_billing_policy_current"),
+            eq(invoice.providerPriceId())))
+        .thenReturn(commercial);
     var repository =
         spy(
             new AccountHostingFirstInvoicePaymentRepository(

@@ -175,11 +175,19 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       var fenceCallbacks = new ArrayList<UUID>();
       var original =
           c.service.reauthenticateAndBindBilling(
-              request, actors, "controlled-bearer", policy -> {}, e -> fenceCallbacks.add(e.evidenceId()));
+              request,
+              actors,
+              "controlled-bearer",
+              policy -> {},
+              e -> fenceCallbacks.add(e.evidenceId()));
       Record row = c.evidenceRow(original.evidenceId());
       var replay =
           c.service.reauthenticateAndBindBilling(
-              request, actors, "controlled-bearer", policy -> {}, e -> fenceCallbacks.add(e.evidenceId()));
+              request,
+              actors,
+              "controlled-bearer",
+              policy -> {},
+              e -> fenceCallbacks.add(e.evidenceId()));
       assertThat(fenceCallbacks).containsExactly(original.evidenceId(), original.evidenceId());
 
       assertThat(original.billingContext()).isEqualTo(binding);

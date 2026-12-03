@@ -510,23 +510,35 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         });
     when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
         .thenReturn(invoice);
+    long rowVersion = 4;
+    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(rowVersion);
     var narrowPolicy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(narrowPolicy.recentAgeSeconds()).thenReturn(5L);
     when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
-    when(reauthentication.reauthenticate(any(), any()))
+    when(reauthentication.reauthenticateAndBindBilling(
+            any(), eq(actors), eq("bearer"), any(), any()))
         .thenAnswer(call -> {
           Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy =
-              call.getArgument(1);
+              call.getArgument(3);
           validatePolicy.accept(narrowPolicy);
           throw new AssertionError("The unusable policy must refuse before primary authentication");
         });
 
+    UUID originalRequest = UUID.randomUUID();
     assertThatThrownBy(() ->
             service.reauthenticate(
                 "bearer",
                 invoice.subscriptionId(),
                 UUID.randomUUID(),
-                UUID.randomUUID(),
+                originalRequest,
+                originalRequest,
+                rowVersion,
+                0,
+                invoice.digest(),
+                invoice.expiresAt(),
+                AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
+                    .INITIAL_CONFIRMATION,
                 "person@example.test",
                 "test-only-secret"))
         .isInstanceOf(IllegalStateException.class)

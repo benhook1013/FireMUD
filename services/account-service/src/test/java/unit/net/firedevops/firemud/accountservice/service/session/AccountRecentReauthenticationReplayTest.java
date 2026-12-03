@@ -162,10 +162,15 @@ class AccountRecentReauthenticationReplayTest {
     when(f.repository.findByRequest(f.requestId)).thenReturn(Optional.empty());
     var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(f.policies.resolveCurrentForPurpose(f.purpose)).thenReturn(policy);
-    var request = new AccountRecentReauthenticationService.Request(
-        f.requestId, f.account, f.purpose, f.operation,
-        billingContext(f, Instant.parse("2026-11-02T01:02:03Z")),
-        "person@example.test", "test-only-secret");
+    var request =
+        new AccountRecentReauthenticationService.Request(
+            f.requestId,
+            f.account,
+            f.purpose,
+            f.operation,
+            billingContext(f, Instant.parse("2026-11-02T01:02:03Z")),
+            "person@example.test",
+            "test-only-secret");
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(f.account);
     var actors = mock(AccountControlUiActorService.class);
@@ -185,10 +190,12 @@ class AccountRecentReauthenticationReplayTest {
                   assertThat(effective).isSameAs(policy);
                   throw new IllegalStateException("Insufficient effective billing window");
                 },
-                evidence -> { throw new AssertionError("Checkout binding must stay untouched"); }))
+                evidence -> {
+                  throw new AssertionError("Checkout binding must stay untouched");
+                }))
         .hasMessage("Insufficient effective billing window");
-    verify(f.primary).preverifyBillingPrimaryCredential(
-        f.account, "person@example.test", "test-only-secret");
+    verify(f.primary)
+        .preverifyBillingPrimaryCredential(f.account, "person@example.test", "test-only-secret");
     verify(f.primary, never()).applyBillingPrimaryVerification(any(), any());
   }
 

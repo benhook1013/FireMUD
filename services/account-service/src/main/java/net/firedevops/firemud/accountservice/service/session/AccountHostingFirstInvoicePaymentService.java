@@ -195,7 +195,9 @@ public final class AccountHostingFirstInvoicePaymentService {
                 secret),
             actors,
             bearer,
-            policy -> requireCompatibleBillingWindow(policy.recentAgeSeconds(), policy.maxClockSkewSeconds()),
+            policy ->
+                requireCompatibleBillingWindow(
+                    policy.recentAgeSeconds(), policy.maxClockSkewSeconds()),
             current ->
                 payments.bindReauthenticationContext(
                     snapshot.accountId(), subscriptionId, context, current));
