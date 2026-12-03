@@ -271,7 +271,9 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
         .locations("classpath:db/migration", "classpath:db/migration/saga")
         .load()
         .migrate();
-    var f = CanonicalHostingSubscriptionTestFixture.create(source);
+    var f =
+        CanonicalHostingSubscriptionTestFixture.create(source)
+            .withCheckoutDirectory(invoiceCheckoutDirectory);
     var identities = new FreshTenantIdentityAssociationRepository(f.dsl(), "prod");
     var generations = new AccountAuthorityGenerationRepository(f.dsl());
     var billing = new AccountTenantEntitlementOutboxRepository(f.dsl());
@@ -285,14 +287,13 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
     var demos =
         new AccountDemoTenantEntitlementRepository(
             f.dsl(), identities, generations, billing, events);
-    return new Context(f, events, demos, invoiceCheckoutDirectory);
+    return new Context(f, events, demos);
   }
 
   private record Context(
       CanonicalHostingSubscriptionTestFixture.Fixture fixture,
       AccountTenantAuthorityEventRepository events,
-      AccountDemoTenantEntitlementRepository demos,
-      Path invoiceCheckoutDirectory) {
+      AccountDemoTenantEntitlementRepository demos) {
     private SourceSelection select() {
       return Objects.requireNonNull(
           fixture
@@ -329,10 +330,7 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
     }
 
     private UUID activatePaid() {
-      return fixture
-          .withCheckoutDirectory(invoiceCheckoutDirectory)
-          .completeFirstInvoice()
-          .requestId();
+      return fixture.completeFirstInvoice().requestId();
     }
   }
 }

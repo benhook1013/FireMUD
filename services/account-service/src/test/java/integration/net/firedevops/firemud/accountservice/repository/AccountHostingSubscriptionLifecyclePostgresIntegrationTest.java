@@ -44,6 +44,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingSubscripti
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.Status;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReconciliationLimits;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionTerminalResolution.AuthorizedActor;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionTerminalResolution.Request;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
@@ -1233,25 +1234,29 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     Context c = f.context();
     c.tx()
         .executeWithoutResult(s -> {
-          c.dsl()
-              .execute(
-                  "INSERT INTO subscription_provider_history (provider_subscription_id,"
-                      + " subscription_id, operation_kind, request_id, provider_operation_id,"
-                      + " role, effective_at, evidence_digest) VALUES (?, ?,"
-                      + " 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical', ?::timestamptz, ?)",
-                  f.providerId(),
-                  f.creation().subscriptionId(),
-                  f.creation().requestId(),
-                  f.creation().subscriptionProvisioningRequestId(),
-                  f.clock().instant().atOffset(ZoneOffset.UTC),
-                  DIGEST);
-          c.dsl()
-              .execute(
-                  "UPDATE subscription SET status = ?, provider_subscription_id = ?,"
-                      + " row_version = row_version + 1 WHERE subscription_id = ?",
-                  status,
-                  f.providerId(),
-                  f.creation().subscriptionId());
+          int inserted =
+              c.dsl()
+                  .execute(
+                      "INSERT INTO subscription_provider_history (provider_subscription_id,"
+                          + " subscription_id, operation_kind, request_id, provider_operation_id,"
+                          + " role, effective_at, evidence_digest) VALUES (?, ?,"
+                          + " 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical', ?::timestamptz, ?)",
+                      f.providerId(),
+                      f.creation().subscriptionId(),
+                      f.creation().requestId(),
+                      f.creation().subscriptionProvisioningRequestId(),
+                      f.clock().instant().atOffset(ZoneOffset.UTC),
+                      DIGEST);
+          assertThat(inserted).isOne();
+          int updated =
+              c.dsl()
+                  .execute(
+                      "UPDATE subscription SET status = ?, provider_subscription_id = ?,"
+                          + " row_version = row_version + 1 WHERE subscription_id = ?",
+                      status,
+                      f.providerId(),
+                      f.creation().subscriptionId());
+          assertThat(updated).isOne();
         });
   }
 
@@ -1260,6 +1265,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   void committedPositiveWithoutCompletionIsRejectedAfterUpgrade(String status) {
     Context c = context("latest");
     Fixture f = fixture(c);
+    dispatchedClaim(f);
     List<String> before = firstInvoiceImage(c);
     assertSqlState(
         "23514",
@@ -1267,7 +1273,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         () -> retainUnqualifiedPositive(f, status));
     assertThat(firstInvoiceImage(c)).isEqualTo(before);
     assertThat(c.intents().findCurrentByTenant(f.creation().tenantId()).orElseThrow().status())
-        .isEqualTo("pending");
+        .isEqualTo("provisioning");
   }
 
   @Test
@@ -1319,6 +1325,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(
             c.intents().findCurrentByTenant(existing.creation().tenantId()).orElseThrow().status())
         .isEqualTo("pending");
+    dispatchedClaim(existing);
     String migrationName = "hosting_gate_" + UUID.randomUUID().toString().replace("-", "");
     String migrationSql = retainedPositiveGateMigrationSql();
     try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -1351,21 +1358,12 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                       return null;
                     });
                 try {
-                  awaitSubscriptionWriterLock(c, migrationName);
+                  awaitSubscriptionWriterLock(c, migrationName, writerPid);
                 } catch (InterruptedException interrupted) {
                   Thread.currentThread().interrupt();
                   throw new AssertionError(
                       "Interrupted while waiting for the migration lock", interrupted);
                 }
-                assertThat(
-                        one(
-                                c,
-                                "SELECT ? = ANY(pg_blocking_pids(pid)) FROM pg_stat_activity "
-                                    + "WHERE application_name = ?",
-                                writerPid,
-                                migrationName)
-                            .get(0, Boolean.class))
-                    .isTrue();
                 return result;
               });
       migration.get(5, TimeUnit.SECONDS);
@@ -1387,6 +1385,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   void upgradeSerializesConcurrentInsertAndUpdateThenEnforcesFinalCompletion() throws Exception {
     Context c = context("1046");
     Fixture existing = fixture(c);
+    dispatchedClaim(existing);
     String writerName = "hosting_gate_" + UUID.randomUUID().toString().replace("-", "");
     try (var workers = Executors.newVirtualThreadPerTaskExecutor();
         var migration = c.source().getConnection()) {
@@ -1394,6 +1393,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       try (var sql = migration.createStatement()) {
         sql.execute(retainedPositiveGateMigrationSql());
       }
+      int migrationPid =
+          DSL.using(migration, SQLDialect.POSTGRES)
+              .fetchSingle("SELECT pg_backend_pid()")
+              .get(0, Integer.class);
       var update =
           workers.submit(() -> {
             assertSqlState(
@@ -1420,8 +1423,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                             writerName + "_insert");
                     return fixture(c);
                   }));
-      awaitSubscriptionWriterLock(c, writerName + "_update");
-      awaitSubscriptionWriterLock(c, writerName + "_insert");
+      awaitSubscriptionWriterLock(c, writerName + "_update", migrationPid);
+      awaitSubscriptionWriterLock(c, writerName + "_insert", migrationPid);
       migration.commit();
       update.get(5, TimeUnit.SECONDS);
       Fixture pending = insert.get(5, TimeUnit.SECONDS);
@@ -1433,7 +1436,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                   .findCurrentByTenant(existing.creation().tenantId())
                   .orElseThrow()
                   .status())
-          .isEqualTo("pending");
+          .isEqualTo("provisioning");
       assertThat(count(c, "subscription_first_invoice_completions")).isZero();
       // Failed UPDATE cannot leave its inserted provider mapping behind. The successful INSERT
       // is an ordinary pending subscription, not synthesized payment or migration authority.
@@ -1515,22 +1518,22 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     }
   }
 
-  private static void awaitSubscriptionWriterLock(Context c, String applicationName)
+  private static void awaitSubscriptionWriterLock(Context c, String applicationName, int blockerPid)
       throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
     do {
       Boolean waiting =
-          Objects.requireNonNull(
-                  c.setup()
-                      .fetchOne(
-                          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = ? "
-                              + "AND wait_event_type = 'Lock')",
-                          applicationName))
+          c.setup()
+              .fetchSingle(
+                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = ? "
+                      + "AND wait_event_type = 'Lock' AND ? = ANY(pg_blocking_pids(pid)))",
+                  applicationName,
+                  blockerPid)
               .get(0, Boolean.class);
       if (Boolean.TRUE.equals(waiting)) return;
       Thread.sleep(10);
     } while (System.nanoTime() < deadline);
-    throw new AssertionError("Concurrent subscription writer never reached the migration lock");
+    throw new AssertionError(applicationName + " did not wait for subscription lock " + blockerPid);
   }
 
   private static void inspectRetainedPositivePrerequisite(Fixture f) {
@@ -1818,8 +1821,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var claim = paidClaim(f);
     assertThatThrownBy(() ->
             f.service()
-                .reconcile(UUID.randomUUID(), f.creation().requestId(), 1, f.providerId(), null))
-        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
+                .reconcile(
+                    claim.lifecycleRequestId(),
+                    f.creation().requestId(),
+                    claim.expectedRowVersion() - 1,
+                    f.providerId(),
+                    null))
+        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
+        .hasMessage("Pending claim owner/customer/instrument/subscription fence rejected");
     assertThat(f.transport().reads).isZero();
     var wrongOwner =
         new AccountSubscriptionCreateRequest(
@@ -2045,17 +2054,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     Context c = context("latest");
     Fixture f = fixture(c);
     f.transport().json = response(f, "canceled");
-    var claim = claim(f);
+    var canceled = commitInitialProviderCancellation(f);
     assertThat(
-            f.service()
-                .reconcile(
-                    UUID.randomUUID(),
-                    f.creation().requestId(),
-                    2,
-                    f.providerId(),
-                    claim.attemptId())
-                .outcome())
-        .isEqualTo(Outcome.COMMITTED);
+            one(
+                    c,
+                    "SELECT current_receipt_request_id FROM subscription WHERE subscription_id = ?",
+                    f.creation().subscriptionId())
+                .get("current_receipt_request_id", UUID.class))
+        .isEqualTo(canceled.requestId());
+    assertThat(count(c, "subscription_lifecycle_receipts")).isOne();
     assertThat(f.service().readCurrent(f.creation().tenantId()).gameplayAvailable()).isFalse();
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isOne();
     assertThat(
@@ -2443,7 +2450,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                         .isTrue();
                     var sourceCutoffs =
                         c.dsl()
-                            .fetchOne(
+                            .fetchSingle(
                                 "SELECT observation.read_started_at + operation.observation_age_millis * INTERVAL '1 millisecond' AS subscription_cutoff, "
                                     + "unpaid.read_started_at + operation.observation_age_millis * INTERVAL '1 millisecond' AS unpaid_cutoff "
                                     + "FROM subscription_lifecycle_receipts receipt "
@@ -3662,23 +3669,28 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     for (boolean providerCanceled : new boolean[] {true, false}) {
       Context c = context("latest");
       Fixture f = fixture(c);
-      String canceledFacts =
-          providerCanceled
-              ? response(f, "canceled")
-              : response(f, "active")
-                  .replace(
-                      "\"cancel_at\":null",
-                      "\"cancel_at\":" + f.clock().instant().getEpochSecond());
-      f.transport().json = providerCanceled ? canceledFacts : response(f, "active");
-      activate(f);
-      f.transport().json = canceledFacts;
-      if (!providerCanceled) refresh(f);
-      long expectedSequence = providerCanceled ? 1L : 2L;
-      var receipt =
-          one(
-              c,
-              "SELECT row_to_json(r)::text AS value, xmin::text AS xmin FROM subscription_lifecycle_receipts r WHERE entitlement_version = ?",
-              expectedSequence);
+      long expectedSequence;
+      if (providerCanceled) {
+        f.transport().json = response(f, "canceled");
+        commitInitialProviderCancellation(f);
+        expectedSequence = 1L;
+      } else {
+        activate(f);
+        assertThat(f.service().readCurrent(f.creation().tenantId()).gameplayAvailable()).isTrue();
+        Instant cancellation =
+            Instant.ofEpochSecond(f.clock().instant().plusSeconds(2).getEpochSecond());
+        f.transport().json =
+            response(f, "active")
+                .replace("\"cancel_at\":null", "\"cancel_at\":" + cancellation.getEpochSecond());
+        refresh(f);
+        f.clock().advance(Duration.between(f.clock().instant(), cancellation));
+        refresh(f);
+        expectedSequence = 3L;
+      }
+      String canceledFacts = f.transport().json;
+      String receiptRows =
+          "SELECT row_to_json(r)::text AS value, xmin::text AS xmin FROM subscription_lifecycle_receipts r ORDER BY request_id";
+      var receipts = c.setup().fetch(receiptRows).intoMaps();
       var authority =
           one(
               c,
@@ -3705,12 +3717,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
               AccountHostingSubscriptionLifecycleService.EntitlementUnavailableException.class);
       f.transport().json = canceledFacts;
       assertThat(f.service().readCurrent(f.creation().tenantId()).gameplayAvailable()).isFalse();
-      assertThat(
-              one(
-                  c,
-                  "SELECT row_to_json(r)::text AS value, xmin::text AS xmin FROM subscription_lifecycle_receipts r WHERE entitlement_version = ?",
-                  expectedSequence))
-          .isEqualTo(receipt);
+      assertThat(c.setup().fetch(receiptRows).intoMaps()).isEqualTo(receipts);
       assertThat(
               one(
                   c,
@@ -4079,7 +4086,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             c,
             "SELECT row_to_json(s)::text AS value, xmin::text AS xmin FROM subscription s WHERE subscription_id = ?",
             f.creation().subscriptionId());
-    configuration(c).target("1041").load().migrate();
+    Flyway current = configuration(c).load();
+    current.migrate();
+    current.validate();
     assertThat(
             one(
                 c,
@@ -4095,6 +4104,16 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var currentHistory =
         c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
     assertThat(currentHistory.subList(0, afterHistory.size())).isEqualTo(afterHistory);
+    assertThat(currentHistory.subList(afterHistory.size(), currentHistory.size()))
+        .anySatisfy(row -> {
+          assertThat(row.get("version")).isEqualTo("1046.9.0.20");
+          assertThat(row.get("script"))
+              .isEqualTo("V1046.9.0.20__qualify_first_invoice_evidence_at_commit.sql");
+          assertThat(row.get("checksum")).isNotNull();
+          assertThat(row.get("success")).isEqualTo(true);
+        });
+    assertThat(count(c, "subscription_provider_dispatch_claim")).isZero();
+    assertThat(count(c, "subscription_provider_history")).isZero();
     assertThat(count(c, "subscription_first_invoices")).isZero();
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();
     assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
@@ -4174,6 +4193,16 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   private static AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim claim(Fixture f) {
     return Objects.requireNonNull(
         f.service().claimProvisioning(f.creation().requestId(), 1, UUID.randomUUID()).claim());
+  }
+
+  private static AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim dispatchedClaim(
+      Fixture f) {
+    var claim = claim(f);
+    var prepared =
+        in(f.context(), () -> f.owner().prepareProviderDispatch(claim, UUID.randomUUID()));
+    var dispatch = in(f.context(), () -> f.owner().readProviderDispatch(prepared));
+    assertThat(dispatch.initialCallAllowed()).isTrue();
+    return dispatch.claim();
   }
 
   @Test
@@ -4551,13 +4580,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   private static FailedResolution failedResolution() {
     Context c = context("latest");
     Fixture f = fixture(c);
-    var claim = claim(f);
+    var claim = dispatchedClaim(f);
     UUID failed = UUID.randomUUID();
     f.transport().json = response(f, "active").replace("price_controlled", "price_wrong");
     for (int attempt = 1; attempt <= 3; attempt++) {
       assertThat(
               f.service()
-                  .reconcile(failed, f.creation().requestId(), 2, f.providerId(), claim.attemptId())
+                  .reconcile(
+                      failed,
+                      f.creation().requestId(),
+                      claim.subscriptionRowVersion(),
+                      f.providerId(),
+                      claim.attemptId())
                   .outcome())
           .isEqualTo(attempt == 3 ? Outcome.TERMINAL_FAILURE : Outcome.RECONCILING);
       f.clock().advance(Duration.ofSeconds(2));
@@ -4708,17 +4742,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     // Terminal initial provider evidence may release a hold without authorizing a payment.
     boolean terminal = f.transport().json.contains("\"status\":\"canceled\"");
     if (terminal) {
-      var claim = claim(f);
-      assertThat(
-              f.service()
-                  .reconcile(
-                      UUID.randomUUID(),
-                      f.creation().requestId(),
-                      claim.subscriptionRowVersion(),
-                      f.providerId(),
-                      claim.attemptId())
-                  .outcome())
-          .isEqualTo(Outcome.COMMITTED);
+      commitInitialProviderCancellation(f);
       return;
     }
     var payment = paidClaim(f);
@@ -4732,6 +4756,20 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     null)
                 .outcome())
         .isEqualTo(Outcome.COMMITTED);
+  }
+
+  private static TransitionResult commitInitialProviderCancellation(Fixture f) {
+    var claim = dispatchedClaim(f);
+    var result =
+        f.service()
+            .reconcile(
+                UUID.randomUUID(),
+                f.creation().requestId(),
+                claim.subscriptionRowVersion(),
+                f.providerId(),
+                claim.attemptId());
+    assertThat(result.outcome()).isEqualTo(Outcome.COMMITTED);
+    return result;
   }
 
   private static void refresh(Fixture f) {
