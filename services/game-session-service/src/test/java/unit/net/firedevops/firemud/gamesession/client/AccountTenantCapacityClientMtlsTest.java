@@ -535,6 +535,70 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void lostCommitReplyFallsBackToDurableQuotaDenialWhenReservationIsUnavailable() throws Exception {
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    UUID denialId = UUID.randomUUID();
+    var denial = denialResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED, denialId, true);
+    var commits = new AtomicInteger();
+    var reservationReads = new AtomicInteger();
+    var outcomeReads = new AtomicInteger();
+    Server server =
+        startServer(
+            "account",
+            new AccountServiceGrpc.AccountServiceImplBase() {
+              @Override
+              public void commitTenantCapacityAdmission(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                commits.incrementAndGet();
+                assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
+                observer.onError(
+                    Status.UNAVAILABLE.withDescription("Reply lost").asRuntimeException());
+              }
+
+              @Override
+              public void readTenantCapacityAdmissionReservation(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                reservationReads.incrementAndGet();
+                assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
+                observer.onError(Status.UNAVAILABLE.asRuntimeException());
+              }
+
+              @Override
+              public void readTenantCapacityAdmissionOutcome(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                outcomeReads.incrementAndGet();
+                assertThat(reservationReads).hasValue(1);
+                assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
+                observer.onNext(denial);
+                observer.onCompleted();
+              }
+            });
+    try (var client = client(server)) {
+      client.init();
+      assertThatThrownBy(() -> client.commit(request, deadline()))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      assertThatThrownBy(() -> client.readRetainedReservationOrDenial(request, deadline()))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityClient.CapacityRefusedException.class,
+              refusal -> {
+                assertThat(refusal.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+                assertThat(refusal.durableDenialId()).isEqualTo(denialId);
+              });
+      assertThat(commits).hasValue(1);
+      assertThat(reservationReads).hasValue(1);
+      assertThat(outcomeReads).hasValue(1);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void expiredAdmissionDeadlineCannotStartAClaimWithRemainingWallTime() throws Exception {
     var calls = new AtomicInteger();
     var server = server("account", calls, false);

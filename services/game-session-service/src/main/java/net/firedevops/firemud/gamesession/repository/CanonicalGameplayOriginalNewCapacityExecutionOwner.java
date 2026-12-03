@@ -396,7 +396,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 try {
                   owner.retainSkippedSend(source, request, selected, settlementDeadline);
                   break;
-                } catch (DataAccessException failure) {
+                } catch (DataAccessException | SkippedSendOwnerPaused failure) {
                   // Replay only the exact local CAS within the inherited permit and deadline.
                   try {
                     TimeUnit.NANOSECONDS.sleep(
@@ -559,7 +559,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
               .transaction(configuration -> {
                 var tx = DSL.using(configuration);
                 tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-                requireSelectedOwner(tx, candidate, selected);
+                requireSelectedOwner(tx, candidate, selected, true);
                 requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
                 var assignment =
                     owner
@@ -1134,6 +1134,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
 
   private static void requireSelectedOwner(
       DSLContext tx, CanonicalGameplayOriginalNewCandidate candidate, CurrentOwner selected) {
+    requireSelectedOwner(tx, candidate, selected, false);
+  }
+
+  private static void requireSelectedOwner(
+      DSLContext tx,
+      CanonicalGameplayOriginalNewCandidate candidate,
+      CurrentOwner selected,
+      boolean retryPausedSettlement) {
     var binding = candidate.bindingIdentity();
     Record current =
         tx.fetchOne(
@@ -1148,10 +1156,16 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         || !binding
             .regionEpoch()
             .equals(java.math.BigInteger.valueOf(current.get("region_epoch", Long.class)))
-        || !Boolean.FALSE.equals(current.get("paused", Boolean.class))
         || CanonicalGameplayRegionOwnerTransferRepository.frozen(
             tx, binding.tenantId(), binding.gameInstanceId(), binding.regionId()))
       throw unavailable();
+    Boolean paused = current.get("paused", Boolean.class);
+    if (Boolean.TRUE.equals(paused) && retryPausedSettlement) throw new SkippedSendOwnerPaused();
+    if (!Boolean.FALSE.equals(paused)) throw unavailable();
+  }
+
+  private static final class SkippedSendOwnerPaused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
   }
 
   private static void requireProvisionalTransitionForCapacity(DSLContext tx, UUID transitionId) {

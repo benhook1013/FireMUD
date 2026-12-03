@@ -485,6 +485,29 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     if (outcome != 1L) throw unavailable();
   }
 
+  void renew(
+      LeaseGrant grant,
+      Duration leaseTtl,
+      Clock clock,
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness freshness) {
+    if (coordinationUri == null) throw unavailable();
+    freshness.requireLive(clock);
+    long wallCutoff = freshness.expiresAtEpochMillis();
+    if (handoffClock != null) wallCutoff = Math.min(wallCutoff, handoffDeadlineMillis);
+    Deadline monotonicCutoff = freshness.deadline();
+    if (handoffMonotonicDeadline != null)
+      monotonicCutoff = monotonicCutoff.minimum(handoffMonotonicDeadline);
+    new CanonicalGameplayRegionLeaseRedisOwner(
+            redisClient,
+            coordinationUri,
+            catalog,
+            clock,
+            wallCutoff,
+            monotonicCutoff,
+            installationBudget)
+        .renew(grant, leaseTtl);
+  }
+
   void requireCurrent(LeaseGrant grant) {
     requireNoAmbientTransaction();
     long outcome =
@@ -929,6 +952,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       String action,
       long absoluteDeadlineMillis) {
     requireNoAmbientTransaction();
+    if (absoluteDeadlineMillis > 0 && handoffClock == null) throw unavailable();
     Objects.requireNonNull(grant, "grant");
     Objects.requireNonNull(durableOwner, "durableOwner");
     Objects.requireNonNull(runtimeEntityId, "runtimeEntityId");
@@ -1057,6 +1081,14 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
             Long.parseLong(new String(arguments[deadlineIndex], StandardCharsets.US_ASCII));
         long redisNowMillis = redisTimeMillis(await(commands::time, budget));
         long remainingMillis = TimeUnit.NANOSECONDS.toMillis(budget.remainingNanos());
+        remainingMillis =
+            Math.min(
+                remainingMillis, Math.subtractExact(handoffDeadlineMillis, handoffClock.millis()));
+        if (handoffMonotonicDeadline != null) {
+          remainingMillis =
+              Math.min(
+                  remainingMillis, handoffMonotonicDeadline.timeRemaining(TimeUnit.MILLISECONDS));
+        }
         // Project both applicable lifetimes onto Redis TIME, using remaining time only.
         if (suppliedCutoff != 0) {
           remainingMillis =

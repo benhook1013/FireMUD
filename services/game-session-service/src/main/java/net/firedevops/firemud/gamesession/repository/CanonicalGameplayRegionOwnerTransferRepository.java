@@ -463,7 +463,15 @@ final class CanonicalGameplayRegionOwnerTransferRepository
 
   FenceDispatch fenceDispatch(
       Item item, CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before) {
-    return sql()
+    var dispatchCreated = new java.util.concurrent.atomic.AtomicBoolean();
+    return budget()
+        .sqlWithCommitGuard(
+            dsl,
+            () -> {
+              if (dispatchCreated.get()
+                  && (clock.millis() >= before.expiresAtEpochMillis()
+                      || before.observationDeadline().isExpired())) throw unavailable();
+            })
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
@@ -521,6 +529,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   item.ordinal(),
                   item.execution().digest())
               != 1) throw unavailable();
+          dispatchCreated.set(true);
           return new FenceDispatch(
               item,
               dispatchId,

@@ -310,6 +310,14 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                     source, privateRegionInstallation, absoluteDeadlineMillis, admissionDeadline);
             requireSameCurrentness(beforeFinalCas, atDispatch);
             requireDeadline(absoluteDeadlineMillis);
+            var transferFreshness = atDispatch.regionCurrent.transferFreshness();
+            var finalWriteFreshness =
+                transferFreshness == null
+                    ? new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
+                        absoluteDeadlineMillis, admissionDeadline)
+                    : new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
+                        Math.min(absoluteDeadlineMillis, transferFreshness.expiresAtEpochMillis()),
+                        admissionDeadline.minimum(transferFreshness.deadline()));
             try (CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.Readback finalReadback =
                 finalRedis.finalizeOriginalNewOnce(
                     source,
@@ -318,7 +326,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                     atDispatch.issuerOpen,
                     execution,
                     absoluteDeadlineMillis,
-                    atDispatch.regionCurrent.transferFreshness())) {
+                    finalWriteFreshness)) {
               requireFinalReadback(
                   source, finalReadback, credential, canonicalSessionDurationMillis);
               // The verified positive effect must acquire its durable receipt and retained

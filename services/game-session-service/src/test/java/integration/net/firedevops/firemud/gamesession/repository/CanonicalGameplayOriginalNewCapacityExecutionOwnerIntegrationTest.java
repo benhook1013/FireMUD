@@ -529,8 +529,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         .isEqualTo(nextRequest.mutationDigest());
   }
 
-  @Test
-  void abandonedAccountSendClaimSettlesWhileAllOperationSlotsAreOccupied() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void abandonedAccountSendClaimSettlesWhileAllOperationSlotsAreOccupied(boolean pauseSameOwner)
+      throws Exception {
     repairAccountMember();
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -547,6 +549,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var allowCommitReturn = new CountDownLatch(1);
     var settlementRetryEntered = new CountDownLatch(1);
     var allowSettlementRetry = new CountDownLatch(1);
+    var pausedOwnerRead = new CountDownLatch(1);
     int otherSlots =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1;
     var otherSlotsAdmitted = new CountDownLatch(otherSlots);
@@ -585,6 +588,21 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             };
         var transientFailure =
             new DefaultExecuteListener() {
+              @Override
+              public void resultEnd(ExecuteContext context) {
+                String sql = context.sql();
+                var result = context.result();
+                if (pauseSameOwner
+                    && sql != null
+                    && sql.contains(
+                        "executor_fence, region_epoch, paused FROM game_session_region_runtime_status")
+                    && result != null
+                    && !result.isEmpty()
+                    && Boolean.TRUE.equals(result.getFirst().get("paused", Boolean.class))) {
+                  pausedOwnerRead.countDown();
+                }
+              }
+
               @Override
               public void executeEnd(ExecuteContext context) {
                 String sql = context.sql();
@@ -633,7 +651,40 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         caller.cancel(new TimeoutException("Controlled loss after acknowledged SQL commit"));
         assertThatThrownBy(() -> abandoned.get(2, TimeUnit.SECONDS))
             .hasCauseInstanceOf(IllegalStateException.class);
+        var binding = source.candidate().bindingIdentity();
+        String updatePause =
+            "UPDATE game_session_region_runtime_status SET paused=? "
+                + "WHERE (tenant_id,game_instance_id,region_id)=(?,?,?) AND executor_fence=?";
+        if (pauseSameOwner) {
+          assertThat(
+                  raw.execute(
+                      updatePause,
+                      true,
+                      binding.tenantId(),
+                      binding.gameInstanceId(),
+                      binding.regionId(),
+                      selected.fence()))
+              .isEqualTo(1);
+        }
         allowCommitReturn.countDown();
+        if (pauseSameOwner) {
+          assertThat(pausedOwnerRead.await(2, TimeUnit.SECONDS)).isTrue();
+          assertThat(
+                  raw.fetchSingle(
+                          "SELECT account_send_state FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                          request.admissionAttemptId())
+                      .get(0, String.class))
+              .isEqualTo("MAY_HAVE_SENT");
+          assertThat(
+                  raw.execute(
+                      updatePause,
+                      false,
+                      binding.tenantId(),
+                      binding.gameInstanceId(),
+                      binding.regionId(),
+                      selected.fence()))
+              .isEqualTo(1);
+        }
         assertThat(settlementRetryEntered.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(crossedCommit).isTrue();
         assertThat(inventoryLockRequested).isFalse();
@@ -669,6 +720,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 return false;
               }
             });
+        assertThat(inventoryLockRequested)
+            .as("settlement never takes the inventory lock, including before releasing its permit")
+            .isFalse();
       }
     }
   }
@@ -787,6 +841,21 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         }
       }
       inventoryLock.rollback();
+      long evidenceCutoff = request.evidence().expiresAt().toEpochMilli();
+      assertThat(CLOCK.millis())
+          .as("the original capacity evidence is still live before the retry")
+          .isLessThan(evidenceCutoff);
+      var releasedRetry =
+          owner.claimAccountSend(
+              source,
+              request,
+              selected,
+              evidenceCutoff,
+              io.grpc.Deadline.after(5, TimeUnit.SECONDS));
+      assertThat(releasedRetry.disposition()).isEqualTo(SendDisposition.EXPIRED_UNSENT);
+      assertThat(CLOCK.millis())
+          .as("the retry remained inside the original capacity evidence window")
+          .isLessThan(evidenceCutoff);
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,
