@@ -124,7 +124,13 @@ final class CanonicalGameplayCapacityEvidenceBudget {
 
   record RetainedCharge(Refusal accountDenial, boolean possibleSend) {}
 
-  static SendDisposition authorizeAccountSend(
+  record SendDecision(SendDisposition disposition, Refusal retainedDenial) {
+    SendDecision(SendDisposition disposition) {
+      this(disposition, null);
+    }
+  }
+
+  static SendDecision authorizeAccountSend(
       DSLContext tx,
       Request request,
       String candidateDigest,
@@ -133,11 +139,14 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     lockBudget(tx, request, tag);
     var charge = exactCharge(tx, request, candidateDigest, selected, tag);
     if (charge == null) throw unavailable();
-    if (charge.get("account_denial_id", UUID.class) != null) return SendDisposition.READ_RETAINED;
+    Refusal denial = retainedDenial(charge);
+    if (denial != null) return new SendDecision(SendDisposition.READ_RETAINED, denial);
     String state = charge.get("account_send_state", String.class);
-    if (state == null || "MAY_HAVE_SENT".equals(state)) return SendDisposition.READ_RETAINED;
+    if (state == null || "MAY_HAVE_SENT".equals(state))
+      return new SendDecision(SendDisposition.READ_RETAINED);
     if (!"UNCLAIMED".equals(state) && !"RELEASED_UNSENT".equals(state)) throw unavailable();
-    if (charge.get("account_send_skipped_at") != null) return SendDisposition.EXPIRED_UNSENT;
+    if (charge.get("account_send_skipped_at") != null)
+      return new SendDecision(SendDisposition.EXPIRED_UNSENT);
 
     if ("UNCLAIMED".equals(state)) {
       // Use the same statement-time expiry witness as the release trigger.
@@ -150,9 +159,10 @@ final class CanonicalGameplayCapacityEvidenceBudget {
                   + " RETURNING account_send_state",
               request.admissionAttemptId());
       if (claimed == null) throw unavailable();
-      return "RELEASED_UNSENT".equals(claimed.get("account_send_state", String.class))
-          ? SendDisposition.EXPIRED_UNSENT
-          : SendDisposition.AUTHORIZE_NEW;
+      return new SendDecision(
+          "RELEASED_UNSENT".equals(claimed.get("account_send_state", String.class))
+              ? SendDisposition.EXPIRED_UNSENT
+              : SendDisposition.AUTHORIZE_NEW);
     }
     var expiry = charge.get("account_send_evidence_expires_at", OffsetDateTime.class);
     var sqlNow = tx.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
@@ -160,9 +170,9 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     if (expiry == null || released == null) throw unavailable();
     // A release made at or after expiry stays final even if the database clock steps back.
     if (!released.isBefore(expiry) || !expiry.isAfter(sqlNow))
-      return SendDisposition.EXPIRED_UNSENT;
+      return new SendDecision(SendDisposition.EXPIRED_UNSENT);
     transitionSendState(tx, request.admissionAttemptId(), state, "MAY_HAVE_SENT");
-    return SendDisposition.AUTHORIZE_NEW;
+    return new SendDecision(SendDisposition.AUTHORIZE_NEW);
   }
 
   private static void transitionSendState(

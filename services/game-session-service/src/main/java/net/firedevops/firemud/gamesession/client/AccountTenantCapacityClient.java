@@ -9,6 +9,7 @@ import io.grpc.Contexts;
 import io.grpc.Deadline;
 import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
 import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -109,10 +110,20 @@ public final class AccountTenantCapacityClient
   }
 
   /** A creating claim carries the admitted slot until the client decides whether to invoke. */
-  public record SendClaim(SendDisposition disposition, Consumer<Boolean> finish) {
+  public record SendClaim(
+      SendDisposition disposition, Consumer<Boolean> finish, Refusal retainedDenial) {
+    public SendClaim(SendDisposition disposition, Consumer<Boolean> finish) {
+      this(disposition, finish, null);
+    }
+
     public SendClaim {
       Objects.requireNonNull(disposition);
       Objects.requireNonNull(finish);
+      if (retainedDenial != null
+          && (disposition != SendDisposition.READ_RETAINED
+              || retainedDenial.durableDenialId() == null)) {
+        throw new IllegalArgumentException("A claim denial requires exact retained evidence");
+      }
     }
   }
 
@@ -145,6 +156,9 @@ public final class AccountTenantCapacityClient
           long sendClaimDeadlineMillis =
               Math.min(absoluteDeadlineMillis, Math.addExact(sampledMillis, remainingMillis));
           SendClaim claim = authorize.apply(sendClaimDeadlineMillis, rpcDeadline);
+          if (claim.retainedDenial() != null) {
+            throw CapacityRefusedException.retainedAdmissionDenial(claim.retainedDenial());
+          }
           return switch (claim.disposition()) {
             case AUTHORIZE_NEW -> {
               var send =
@@ -155,8 +169,7 @@ public final class AccountTenantCapacityClient
                 yield readCommitResult(
                     request, stub.withInterceptors(send).commitTenantCapacityAdmission(wire));
               } finally {
-                // A delegated start, send or RPC failure remains ambiguous.
-                send.finish(true);
+                send.finish(send.bodyDelegateEntered);
               }
             }
             case READ_RETAINED ->
@@ -177,6 +190,7 @@ public final class AccountTenantCapacityClient
     private final Deadline deadline;
     private final Context caller;
     private final Instant wallCutoff;
+    private boolean bodyDelegateEntered;
     private boolean finished;
 
     private CreatingSendBoundary(
@@ -209,10 +223,21 @@ public final class AccountTenantCapacityClient
       }
       return new SimpleForwardingClientCall<>(call) {
         @Override
+        public void start(Listener<RespT> listener, Metadata headers) {
+          try {
+            super.start(listener, headers);
+          } catch (RuntimeException failure) {
+            finish(false);
+            throw new SendClaimNotInvoked(request, Status.UNAVAILABLE.withCause(failure));
+          }
+        }
+
+        @Override
         public void sendMessage(ReqT message) {
           // Call setup can consume the remaining budget. Only this call can hand the creating
           // request to gRPC, so a stop here proves that the Account handler cannot receive it.
           requireOpen();
+          bodyDelegateEntered = true;
           try {
             super.sendMessage(message);
           } finally {

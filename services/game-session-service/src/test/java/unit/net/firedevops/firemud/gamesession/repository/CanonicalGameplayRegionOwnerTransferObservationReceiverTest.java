@@ -585,6 +585,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
             }) {
       assertThat(peerEntered.await(2, TimeUnit.SECONDS)).isTrue();
       long requestedMillis = 250L;
+      long schedulingSlackMillis = 500L;
       long deadline = NOW + requestedMillis;
       var stopped = new java.util.concurrent.CompletableFuture<Long>();
       var caller =
@@ -612,8 +613,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .isPositive()
           .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(requestedMillis));
       assertThat(TimeUnit.NANOSECONDS.toMillis(stopped.get(2, TimeUnit.SECONDS)))
-          .as("caller does not time out before the admitted cutoff")
-          .isGreaterThanOrEqualTo(requestedMillis - 50L);
+          .as("caller returns near the admitted cutoff")
+          .isBetween(requestedMillis - 50L, requestedMillis + schedulingSlackMillis);
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();

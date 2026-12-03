@@ -337,7 +337,14 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     long retainedGrantExpiry = admin.pexpiretime(leaseKey);
     assertThat(retainedGrant).isNotEmpty();
     assertThat(retainedGrantExpiry).isPositive();
-    var recovered = successor.resumeCompletedTransfer(failure, deadline());
+    failAfterCommit.set(true);
+    var interruptedRetry =
+        org.junit.jupiter.api.Assertions.assertThrows(
+            CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
+            () -> successor.resumeCompletedTransfer(failure, deadline()));
+    assertThat(failAfterCommit).isFalse();
+    assertThat(admin.pexpiretime(leaseKey)).isEqualTo(retainedGrantExpiry);
+    var recovered = successor.resumeCompletedTransfer(interruptedRetry, deadline());
     assertThat(recovered.status).isEqualTo(durable);
     assertThat(recovered.grant.tokenCorrelation()).isEqualTo(durable.leaseTokenCorrelation());
     assertThat(fixture.dsl().fetchSingle(transferByOriginalFence, original.status.executorFence()))
@@ -372,6 +379,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             CLOCK);
     assertThatThrownBy(() -> restarted.resumeCompletedTransfer(failure, deadline()))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(regionFenceSequence())
+        .as("restarted missing-grant recovery refusal does not consume a fence")
+        .isEqualTo(completedFenceSequence);
     // A new object with the same stable runtime identity may recover only this exact live,
     // SQL-correlated grant; the process-local pending continuation above remains unavailable.
     var liveGrantRecovery =
@@ -412,6 +422,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     admin.pexpire(leaseKey, 0);
     assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, deadline()))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(regionFenceSequence())
+        .as("missing-grant recovery refusal does not consume a fence")
+        .isEqualTo(completedFenceSequence);
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
         .contains(durable);
@@ -426,6 +439,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(liveReplacementGrant).containsExactly(replacementToken);
     assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, deadline()))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(regionFenceSequence())
+        .as("foreign-grant recovery refusal does not consume a fence")
+        .isEqualTo(completedFenceSequence);
     assertThat(admin.get(leaseKey))
         .as("refused recovery preserves the exact live replacement grant")
         .containsExactly(liveReplacementGrant);
@@ -435,6 +451,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             restarted.installForTransition(
                 null, original.transitionId, original.worldRequest, transfer, deadline()))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(regionFenceSequence())
+        .as("foreign-grant restarted-install refusal does not consume a fence")
+        .isEqualTo(completedFenceSequence);
     assertThat(admin.get(leaseKey))
         .as("refused restarted installation preserves the exact live replacement grant")
         .containsExactly(replacementToken);

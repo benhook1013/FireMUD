@@ -10,6 +10,8 @@ import java.time.Clock;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class CanonicalGameplayRegionOwnerTransferFreshnessTest {
   private final AtomicLong monotonicMillis = new AtomicLong();
@@ -21,15 +23,18 @@ class CanonicalGameplayRegionOwnerTransferFreshnessTest {
         }
       };
 
-  @Test
-  void shortestObservationRemainsExpiredAfterWallClockMovesBack() {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void shortestObservationRemainsExpiredAfterWallClockMovesBack(boolean shorterFirst) {
     var wallMillis = new AtomicLong(9_500L);
     Clock clock = mock(Clock.class);
     when(clock.millis()).thenAnswer(ignored -> wallMillis.get());
+    var shorter = observation(11_000L, 300);
+    var longer = observation(10_000L, 450);
     var freshness =
         new CanonicalGameplayRegionOwnerTransferRepository.Freshness(20_000L, expiresIn(900))
-            .limitTo(observation(11_000L, 300))
-            .limitTo(observation(10_000L, 450));
+            .limitTo(shorterFirst ? shorter : longer)
+            .limitTo(shorterFirst ? longer : shorter);
 
     assertThat(freshness.isExpired(clock)).isFalse();
     monotonicMillis.set(299);
