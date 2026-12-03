@@ -8,12 +8,15 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
 import javax.sql.DataSource;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.util.PSQLException;
 
 class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
@@ -147,8 +150,10 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
         .isZero();
   }
 
-  @Test
-  void provisioningProviderLinkRequiresTheExactAtomicInvoiceCheckout(@TempDir Path custodyRoot) {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void provisioningProviderLinkRequiresTheExactAtomicInvoiceCheckout(
+      boolean deferred, @TempDir Path custodyRoot) {
     var fixture = fixture(custodyRoot);
     UUID attemptId = UUID.randomUUID();
     var claim =
@@ -157,10 +162,14 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             .execute(status ->
                 fixture.lifecycleRepository().claim(fixture.creation().requestId(), 1, attemptId));
     assertThat(claim).isNotNull();
-    assertThat(claim.disposition())
-        .isEqualTo(
-            net.firedevops.firemud.accountservice.repository
-                .AccountHostingSubscriptionLifecycleRepository.Disposition.CLAIMED);
+    assertThat(claim.disposition()).isEqualTo(Disposition.CLAIMED);
+    if (deferred) {
+      Disposition disposition =
+          fixture
+              .transaction()
+              .execute(status -> fixture.lifecycleRepository().deferUnresolved(claim.claim()));
+      assertThat(disposition).isEqualTo(Disposition.WAITING);
+    }
 
     String providerId = "sub_" + UUID.randomUUID().toString().replace("-", "");
     assertThatThrownBy(() ->
@@ -194,9 +203,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "Canonical provisioning provider linkage must commit with exact first-invoice checkout");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_provider_link_custody");
             });
     assertThat(
             fixture
@@ -219,7 +227,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                     "SELECT phase FROM subscription_provisioning_work WHERE request_id = ?",
                     String.class,
                     fixture.creation().requestId()))
-        .isEqualTo("CLAIMED");
+        .isEqualTo(deferred ? "RECONCILING" : "CLAIMED");
   }
 
   @Test

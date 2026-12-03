@@ -566,7 +566,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         dsl.fetchOne(
             "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ? FOR UPDATE",
             subscriptionId);
-    if (requestId.equals(authorizationRequestId)
+    if ((original == null && expectedAuthorizationVersion > 0L)
+        || requestId.equals(authorizationRequestId)
         || !invoice.digest().equals(acceptedTupleDigest)
         || !actor.equals(reauthentication.accountId())
         || !AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(reauthentication.purpose())

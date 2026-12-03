@@ -2,7 +2,7 @@
 local leaseKey = KEYS[1]
 local metaKey = KEYS[2]
 local bindingKey = KEYS[3]
-if #KEYS ~= 3 or #ARGV ~= 7 or ARGV[1] ~= 'gs_region_binding_bridge/v1' then
+if #KEYS ~= 3 or #ARGV ~= 7 or ARGV[1] ~= 'gs_region_binding_bridge/v2' then
   return -1
 end
 

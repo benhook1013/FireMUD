@@ -33,6 +33,7 @@ import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionL
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
@@ -120,8 +121,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verifyNoInteractions(actors, reauthentication);
   }
 
-  @Test
-  void delayedSignedSuccessReadsExactImmutableFulfillmentInOwnerOrder() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void delayedSignedSuccessReadsExactImmutableFulfillmentInOwnerOrder(boolean receiptReadable)
+      throws Exception {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
@@ -132,7 +135,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.classifySignedEvent(event))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
-    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false, true);
+    when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
+        .thenReturn(false, receiptReadable);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice)).thenReturn(observed);
     when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ofMillis(1));
@@ -149,10 +153,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .thenReturn(committed);
     UUID subscriptionId = invoice.subscriptionId();
 
-    assertThat(service.completeSigned("signed", "header"))
-        .isEqualTo(
-            new AccountHostingFirstInvoicePaymentService.Completion(
-                "COMMITTED", candidate.requestId()));
+    if (receiptReadable) {
+      assertThat(service.completeSigned("signed", "header"))
+          .isEqualTo(
+              new AccountHostingFirstInvoicePaymentService.Completion(
+                  "COMMITTED", candidate.requestId()));
+    } else {
+      assertThatThrownBy(() -> service.completeSigned("signed", "header"))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Independent first-invoice fulfillment readback refused");
+    }
     var delivery = inOrder(inbox, payments, provider, lifecycle);
     delivery.verify(inbox).retainOrReplay(event);
     delivery.verify(payments).classifySignedEvent(event);
@@ -716,16 +726,21 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(payments, never()).claimCommand(any(), any(), any());
   }
 
-  @Test
-  void secretHandoffIsWithheldWhenDisclosureTransactionReturnsAtExpiry() throws Exception {
+  @ParameterizedTest
+  @CsvSource({"0, 1, true", "1, 0, true", "1, 1, false"})
+  void secretHandoffRequiresCurrentBearerAndInvoiceAfterDisclosureTransaction(
+      long invoiceExpiryOffset, long bearerExpiryOffset, boolean expired) throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
         evidenceId = UUID.randomUUID();
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account);
-    Instant validUntil = Instant.parse("2026-11-10T00:00:00Z");
-    var now = new AtomicReference<>(validUntil.minusMillis(1));
+    Instant transactionReturnedAt = Instant.parse("2026-11-10T00:00:00Z");
+    Instant validUntil = transactionReturnedAt.plusMillis(invoiceExpiryOffset);
+    Instant bearerExpiry = transactionReturnedAt.plusMillis(bearerExpiryOffset);
+    when(actor.expiresAt()).thenReturn(bearerExpiry);
+    var now = new AtomicReference<>(transactionReturnedAt.minusMillis(1));
     var clock = mock(Clock.class);
     when(clock.instant()).thenAnswer(call -> now.get());
     var actorCalls = new AtomicLong();
@@ -735,7 +750,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                   AccountControlUiActorService.AccountAuthenticatedActor, Object>
               action = call.getArgument(1);
           Object result = action.apply(actor);
-          if (actorCalls.incrementAndGet() == 3) now.set(validUntil);
+          if (actorCalls.incrementAndGet() == 3) now.set(transactionReturnedAt);
           return result;
         });
     var proof = mock(AccountRecentReauthenticationEvidence.class);
@@ -753,7 +768,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(provider.confirm(eq(dispatch), any(), any())).thenReturn(providerHandoff);
     doAnswer(
             call -> {
-              assertThat(now.get()).isBefore(validUntil);
+              assertThat(now.get()).isBefore(validUntil).isBefore(bearerExpiry);
               return null;
             })
         .when(payments)
@@ -770,15 +785,23 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             new LocalTransactions(),
             clock);
 
-    assertThatThrownBy(
-            () -> checkout.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    if (expired) {
+      assertThatThrownBy(
+              () -> checkout.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    } else {
+      assertThat(
+              checkout
+                  .confirm("bearer", subscription, requestId, 4, evidenceId, "tuple")
+                  .clientSecret())
+          .isEqualTo("pi_exact_secret_controlled");
+    }
 
     var disclosure = inOrder(payments, actors);
     disclosure.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
     disclosure.verify(actors).requireCurrentOriginalToken(actor);
-    assertThat(now.get()).isEqualTo(validUntil);
+    assertThat(now.get()).isEqualTo(transactionReturnedAt);
   }
 
   private static ConfirmationDispatch signedCandidate() {

@@ -88,7 +88,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(19);
+      assertThat(catalog.catalogEpoch()).isEqualTo(20);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -202,7 +202,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.0.21",
               "catalog-installation:1065.0.22",
               "catalog-installation:1065.0.23",
-              "catalog-installation:1065.0.24")
+              "catalog-installation:1065.0.24",
+              "catalog-installation:1065.0.25")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -222,7 +223,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.0.21:")
                   || identity.contains(":1065.0.22:")
                   || identity.contains(":1065.0.23:")
-                  || identity.contains(":1065.0.24:"));
+                  || identity.contains(":1065.0.24:")
+                  || identity.contains(":1065.0.25:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -759,7 +761,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(19);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(20);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -922,7 +924,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.0.21",
               "1065.0.22",
               "1065.0.23",
-              "1065.0.24")) {
+              "1065.0.24",
+              "1065.0.25")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -967,7 +970,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(19);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(20);
     }
   }
 
@@ -1608,6 +1611,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .containsEntry(
               "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation",
               expectedReceiptBinding(current) + ":true");
+      assertCapacityTransferTriggerShapes(current);
     }
   }
 
@@ -1650,6 +1654,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
         f.dsl.fetch(
             "SELECT c.relname||'.'||t.tgname AS identity,t.tgtype::integer AS event_mask,"
                 + " t.tgenabled::text AS enabled,t.tgdeferrable,t.tginitdeferred,"
+                + " t.tgattr::text AS update_columns,"
                 + " 'sha256:'||encode(sha256(convert_to(jsonb_build_array("
                 + " pg_get_triggerdef(t.oid,true),t.tgenabled,t.tgtype,t.tgdeferrable,t.tginitdeferred"
                 + " )::text,'UTF8')),'hex') AS digest"
@@ -1665,6 +1670,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               .orElseThrow();
       boolean deferred = identity.endsWith(".gs_region_transfer_successor_installation");
       assertThat(trigger.get("event_mask", Integer.class)).isEqualTo(eventMask);
+      assertThat(trigger.get("update_columns", String.class)).isEmpty();
       assertThat(trigger.get("enabled", String.class)).isEqualTo("O");
       assertThat(trigger.get("tgdeferrable", Boolean.class)).isEqualTo(deferred);
       assertThat(trigger.get("tginitdeferred", Boolean.class)).isEqualTo(deferred);
@@ -1973,6 +1979,23 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               List.of(
                   "OLD.fence_dispatch_id IS NULL AND NEW.fence_dispatch_id IS NOT NULL",
                   "NEW.fence_prepare_ids IS NULL OR cardinality(NEW.fence_prepare_ids) <> 0")));
+    }
+  }
+
+  @Test
+  void retainedCapacityChargeUpgradePreservesPopulatedCatalog() {
+    try (Fixture f = fixture("1065.0.24")) {
+      assertCapacityCatalogGuardUpgrade(
+          f,
+          "1065.0.25",
+          19,
+          "V1065.0.25__qualify_retained_capacity_charge.sql",
+          Map.of(
+              "guard_gs_capacity_evidence_charge()",
+              List.of("NEW.account_send_evidence_expires_at <= clock_timestamp()"),
+              "guard_gs_original_capacity_abort()",
+              List.of("c.account_send_state IS DISTINCT FROM 'RELEASED_UNSENT'")));
+      assertCapacityTransferTriggerShapes(f);
     }
   }
 

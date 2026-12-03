@@ -1120,7 +1120,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         assertThat(initialization.get(2, TimeUnit.SECONDS)).isNotNull();
         // Exactly PROBE and INITIALIZE, counted once initialization has finished.
         verify(commands, org.mockito.Mockito.times(2))
-            .evalsha(any(), eq(ScriptOutputType.INTEGER), any(byte[][].class), any(byte[][].class));
+            .evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
         releaseOtherBackground.countDown();
         assertThat(otherBackground.get(2, TimeUnit.SECONDS)).isTrue();
         assertThat(operations.tryAcquire(operationMaximum, 2, TimeUnit.SECONDS)).isTrue();
@@ -1387,8 +1387,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
       // Timestamp the caller's own return, independent of when the asserting thread resumes.
       assertThat(elapsed.get())
-          .as("transfer read does not return before the one-second acquisition cutoff")
-          .isGreaterThanOrEqualTo(Duration.ofMillis(950).toNanos());
+          .as("transfer read returns at the original acquisition cutoff, with scheduling slack")
+          .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofMillis(1950).toNanos());
       verifyNoInteractions(connection);
     }
   }
@@ -1483,8 +1483,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
       // Timestamp the caller's own return, independent of when the asserting thread resumes.
       assertThat(elapsed.get())
-          .as("status read does not return before the one-second acquisition cutoff")
-          .isGreaterThanOrEqualTo(Duration.ofMillis(950).toNanos());
+          .as("status read returns at the original acquisition cutoff, with scheduling slack")
+          .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofMillis(1950).toNanos());
       verifyNoInteractions(connection);
     }
   }

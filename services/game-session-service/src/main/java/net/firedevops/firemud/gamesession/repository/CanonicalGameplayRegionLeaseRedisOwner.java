@@ -70,7 +70,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           "leaseTtlMs",
           "mayCreateFromAbsence",
           "absoluteDeadlineMillis");
-  private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v1";
+  private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v2";
   private static final List<String> BRIDGE_ARGUMENTS =
       List.of(
           "schema",
@@ -1055,11 +1055,16 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         int deadlineIndex = arguments.length - 1;
         long suppliedCutoff =
             Long.parseLong(new String(arguments[deadlineIndex], StandardCharsets.US_ASCII));
-        long remainingCutoff = redisCutoff(commands, budget)[0];
-        // A signed cutoff and a Redis-clock projection of the native budget are both ceilings.
-        long cutoff =
-            suppliedCutoff == 0 ? remainingCutoff : Math.min(suppliedCutoff, remainingCutoff);
-        arguments[deadlineIndex] = ascii(Long.toString(cutoff));
+        long redisNowMillis = redisTimeMillis(await(commands::time, budget));
+        long remainingMillis = TimeUnit.NANOSECONDS.toMillis(budget.remainingNanos());
+        // Project both applicable lifetimes onto Redis TIME, using remaining time only.
+        if (suppliedCutoff != 0) {
+          remainingMillis =
+              Math.min(remainingMillis, Math.subtractExact(suppliedCutoff, handoffClock.millis()));
+        }
+        if (remainingMillis <= 0) throw unavailable();
+        arguments[deadlineIndex] =
+            ascii(Long.toString(Math.addExact(redisNowMillis, remainingMillis)));
       }
       Long result =
           await(

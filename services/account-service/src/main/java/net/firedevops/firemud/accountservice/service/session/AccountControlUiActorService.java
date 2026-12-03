@@ -602,6 +602,10 @@ public final class AccountControlUiActorService {
       return tokenHash;
     }
 
+    Instant expiresAt() {
+      return expiresAt;
+    }
+
     @Override
     public String toString() {
       return "AccountControlUiActorService.AccountAuthenticatedActor[redacted]";

@@ -14,6 +14,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.stripe.exception.StripeException;
+import java.time.Instant;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
@@ -410,14 +411,18 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
   @ParameterizedTest
   @CsvSource({
-    "true, false, false",
-    "false, false, false",
-    "false, true, false",
-    "true, true, false",
-    "true, true, true"
+    "true, false, 2500, 2500",
+    "false, false, 2500, 2500",
+    "false, true, 2500, 2500",
+    "true, true, 2500, 2500",
+    "true, true, 2400, 2500",
+    "true, true, 2500, 2400"
   })
   void firstInvoiceNeedsIndependentMatchingReadbackAndDefersOnlyWithNoRetainedMapping(
-      boolean retentionWriteSucceeded, boolean matchingProviderIds, boolean differentAmount)
+      boolean retentionWriteSucceeded,
+      boolean hasReadback,
+      long readbackAmount,
+      long observedAmount)
       throws Exception {
     ProviderDispatch dispatch = mock(ProviderDispatch.class);
     when(dispatch.claim()).thenReturn(claim);
@@ -429,7 +434,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     when(provider.provision(dispatch)).thenReturn(located);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
-    var mapping = mock(AccountHostingFirstInvoicePayment.class);
+    UUID scopeId = UUID.randomUUID();
+    var mapping = retainedInvoice(scopeId, 2500L);
     if (retentionWriteSucceeded) {
       when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
           .thenReturn(mapping);
@@ -438,32 +444,24 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           .thenThrow(
               new FenceRejectedException("Invoice does not match the retained billing policy"));
     }
-    if (matchingProviderIds) {
-      when(mapping.providerSubscriptionId()).thenReturn("sub_exact");
-      when(mapping.invoiceId()).thenReturn("in_exact");
-      when(mapping.paymentIntentId()).thenReturn("pi_exact");
+    if (hasReadback) {
       when(observed.invoiceId()).thenReturn("in_exact");
       when(observed.paymentIntentId()).thenReturn("pi_exact");
-      var readback = mapping;
-      if (differentAmount) {
-        when(mapping.amount()).thenReturn(2400L);
-        readback = mock(AccountHostingFirstInvoicePayment.class);
-        when(readback.providerSubscriptionId()).thenReturn("sub_exact");
-        when(readback.invoiceId()).thenReturn("in_exact");
-        when(readback.paymentIntentId()).thenReturn("pi_exact");
-        when(readback.amount()).thenReturn(2500L);
-      }
+      when(observed.amount()).thenReturn(observedAmount);
+      when(observed.currency()).thenReturn("usd");
+      var readback = retainedInvoice(scopeId, readbackAmount);
+      assertThat(readback).isNotSameAs(mapping);
       when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, readback);
     } else {
       when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null);
     }
-    boolean shouldDefer = !retentionWriteSucceeded && !matchingProviderIds;
+    boolean shouldDefer = !retentionWriteSucceeded && !hasReadback;
     if (shouldDefer) {
       when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
     }
 
     var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
-    if (matchingProviderIds && !differentAmount) {
+    if (hasReadback && readbackAmount == 2500L && observedAmount == readbackAmount) {
       assertThat(result)
           .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(mapping));
     } else {
@@ -479,6 +477,32 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     verify(provider).provision(dispatch);
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
     verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);
+  }
+
+  private static AccountHostingFirstInvoicePayment retainedInvoice(UUID scopeId, long amount) {
+    var capturedAt = Instant.parse("2026-11-10T00:00:00Z");
+    return new AccountHostingFirstInvoicePayment(
+        scopeId,
+        scopeId,
+        scopeId,
+        scopeId,
+        scopeId,
+        1L,
+        "sub_exact",
+        "cus_exact",
+        "pm_exact",
+        "in_exact",
+        "pi_exact",
+        amount,
+        "usd",
+        "sha256:" + "a".repeat(64),
+        "price_exact",
+        1L,
+        1L,
+        "sha256:" + "b".repeat(64),
+        false,
+        capturedAt,
+        capturedAt.plusSeconds(300));
   }
 
   @ParameterizedTest

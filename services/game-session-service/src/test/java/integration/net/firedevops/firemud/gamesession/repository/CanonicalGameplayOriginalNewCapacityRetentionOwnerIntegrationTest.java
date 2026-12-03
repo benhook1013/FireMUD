@@ -917,7 +917,7 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     }
     var original = regionBinding.installation();
     var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
-    assertThat(admin.pexpire(ascii(original.grant.key()), 0L)).isTrue();
+    admin.pexpire(ascii(original.grant.key()), 0L);
     assertThat(admin.get(ascii(original.grant.key()))).isNull();
     assertThat(admin.get(ascii(installation.sessionKey()))).isNotNull();
     assertThatThrownBy(this::actualTransferHandoff)

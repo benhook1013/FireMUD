@@ -1754,6 +1754,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String frozen = proof.transferImage(transfer);
       String successor = "sql-proof-successor";
       String lease = "e".repeat(64);
+      var reachedCommit = new java.util.concurrent.atomic.AtomicBoolean();
       assertThatThrownBy(() ->
               proof.sql.transaction(configuration -> {
                 DSLContext transaction = DSL.using(configuration);
@@ -1789,6 +1790,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                               proof.prior.regionEpoch()))
                       .isEqualTo(1);
                 }
+                reachedCommit.set(true);
               }))
           .rootCause()
           .isInstanceOfSatisfying(
@@ -1799,6 +1801,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                 assertThat(failure.getServerErrorMessage().getMessage())
                     .isEqualTo("Region transfer completion lacks its exact installed successor");
               });
+      assertThat(reachedCommit).as("transaction callback reached the commit boundary").isTrue();
       assertThat(proof.transferImage(transfer)).isEqualTo(frozen);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
 
