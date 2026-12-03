@@ -669,8 +669,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void commandClaimUsesDatabaseTimeWhenFrozenApplicationClockStillHasBudget()
-      throws InterruptedException {
+  void commandClaimUsesDatabaseTimeWhenFrozenApplicationClockStillHasBudget() {
     Context c = context("1041");
     Fixture f = fixture(c);
     var checkout =
@@ -686,36 +685,20 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             custodyRoot);
     var dispatch =
         checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    Duration authorizationWindow = Duration.ofSeconds(2);
+    // Advance only the database clock enough to distinguish the two clocks without
+    // waiting for the full reauthentication window to expire.
+    one(c, "SELECT pg_sleep(0.25)");
+    var databaseNow =
+        one(c, "SELECT clock_timestamp() AS now")
+            .get(0, java.time.OffsetDateTime.class)
+            .toInstant();
+    Duration databaseRemaining = Duration.between(databaseNow, dispatch.validUntil());
+    assertThat(databaseRemaining).isGreaterThan(Duration.ZERO);
+    Duration authorizationWindow = Duration.ofMillis(databaseRemaining.toMillis() + 100);
+    assertThat(authorizationWindow).isGreaterThan(databaseRemaining);
     assertThat(Duration.between(f.clock().instant(), dispatch.validUntil()))
         .as("the frozen application clock has more time than the command budget")
         .isGreaterThan(authorizationWindow);
-
-    long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-    Duration databaseRemaining;
-    do {
-      databaseRemaining =
-          Duration.between(
-              one(c, "SELECT clock_timestamp() AS now")
-                  .get(0, java.time.OffsetDateTime.class)
-                  .toInstant(),
-              dispatch.validUntil());
-      if (databaseRemaining.isNegative() || databaseRemaining.isZero()) {
-        break;
-      }
-      if (databaseRemaining.compareTo(authorizationWindow) <= 0) {
-        break;
-      }
-      if (System.nanoTime() - waitDeadline >= 0) {
-        throw new AssertionError("PostgreSQL clock did not reach the command-budget boundary");
-      }
-      Thread.sleep(Duration.ofMillis(25));
-    } while (true);
-
-    assertThat(databaseRemaining)
-        .as("PostgreSQL reached the insufficient-budget window before expiry")
-        .isGreaterThan(Duration.ZERO)
-        .isLessThanOrEqualTo(authorizationWindow);
     var refused =
         c.tx()
             .execute(ignored ->
