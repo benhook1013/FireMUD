@@ -971,10 +971,14 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
               }))
           .rootCause()
           .isInstanceOfSatisfying(
-              java.sql.SQLException.class,
-              failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"))
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(Objects.requireNonNull(failure.getServerErrorMessage()).getConstraint())
+                    .isEqualTo("account_tenant_capacity_attempt_freshness");
+              })
           .hasMessageContaining(
-              "Retained capacity evaluation is outside its lifetime at deferred reservation validation");
+              "Capacity admission attempt is stale at the reservation write boundary");
       assertThat(provisional).isTrue();
       assertThat(originRows(dsl, tenantId)).isEqualTo(oldOrigins);
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
@@ -989,8 +993,12 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   status -> insertAcceptedCapacityAttempt(dsl, tenantId, notStarted, 1, 2)))
           .rootCause()
           .isInstanceOfSatisfying(
-              java.sql.SQLException.class,
-              failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"));
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(Objects.requireNonNull(failure.getServerErrorMessage()).getConstraint())
+                    .isEqualTo("account_tenant_capacity_attempt_freshness");
+              });
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
 
@@ -1003,8 +1011,12 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   status -> insertAcceptedCapacityAttempt(dsl, tenantId, outlivesEvaluation, 1, 2)))
           .rootCause()
           .isInstanceOfSatisfying(
-              java.sql.SQLException.class,
-              failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"));
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(Objects.requireNonNull(failure.getServerErrorMessage()).getConstraint())
+                    .isEqualTo("account_tenant_capacity_attempt_freshness");
+              });
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
 
       var fresh = freshAcceptedAttempt(dsl);
