@@ -841,6 +841,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     var recoveryFence = claimFence;
     var recoveryExpiry = claimExpiry;
     var original = capacityRows(f.dsl);
+    f.allowControlledClockCrossing = true;
     var beforeCommitReached = new AtomicBoolean();
     f.onCapacitySourceRead.set(candidate ->
         TransactionSynchronizationManager.registerSynchronization(
@@ -868,9 +869,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                 beforeCommitReached.set(true);
               }
             }));
-    // Let most of the evaluation lifetime pass before opening the five-second owner transaction.
-    // The staged write still starts before expiry and crosses it at the commit boundary.
-    awaitDatabaseExpiry(f.dsl, attempt.evidence().expiresAt().minusSeconds(3));
+    // Keep the full staging window; the independent database wait crosses expiry at commit.
     assertThatThrownBy(
             () -> {
               if (rearm) f.capacityOwner.rearm(prior, attempt, recoveryOwner, recoveryFence);

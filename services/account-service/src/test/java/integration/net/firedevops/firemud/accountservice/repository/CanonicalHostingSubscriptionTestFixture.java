@@ -369,6 +369,30 @@ public final class CanonicalHostingSubscriptionTestFixture {
       String providerId,
       MutableClock clock,
       AccountHostingSubscriptionLifecycleRepository lifecycle) {
+    return prepareFirstInvoice(
+        checkoutDirectory,
+        source,
+        dsl,
+        transaction,
+        creation,
+        instrument,
+        providerId,
+        clock,
+        lifecycle,
+        creation.createdAt());
+  }
+
+  public static FirstInvoiceCheckout prepareFirstInvoice(
+      Path checkoutDirectory,
+      DataSource source,
+      DSLContext dsl,
+      TransactionTemplate transaction,
+      AccountSubscriptionCreationRecord creation,
+      AccountPaymentInstrumentRecord instrument,
+      String providerId,
+      MutableClock clock,
+      AccountHostingSubscriptionLifecycleRepository lifecycle,
+      Instant providerSubscriptionCreatedAt) {
     Objects.requireNonNull(checkoutDirectory, "test-owned checkout directory required");
     AccountControlUiKeyring keyring = createCheckoutKeyring(checkoutDirectory);
     in(
@@ -393,7 +417,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
         in(transaction, () -> lifecycle.prepareProviderDispatch(claim, UUID.randomUUID()));
     var dispatch = in(transaction, () -> lifecycle.readProviderDispatch(prepared));
     var transport =
-        new ControlledFirstInvoiceTransport(creation, instrument, providerId, false, clock);
+        new ControlledFirstInvoiceTransport(
+            creation, instrument, providerId, false, clock, providerSubscriptionCreatedAt);
     var provider =
         new StripeHostingFirstInvoicePaymentClient(
             new com.stripe.StripeClient(transport),
@@ -436,6 +461,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
       throw new IllegalStateException("Test-only custody setup failed", failure);
     }
   }
+
+  public record LegacyNoSendMarker(
+      UUID requestId, Instant observedAt, long claimTransactionId, long markerTransactionId) {}
 
   /**
    * Real payment/reauth owners with test-only policy, keys, primary password and signed transport.
@@ -661,10 +689,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
       if (!(clock instanceof MutableClock mutableClock))
         throw new IllegalStateException("Mutable test clock required");
       Instant originalClock = clock.instant();
-      // The fixture's 300-second age less 30 seconds of skew leaves five real seconds to claim.
+      // Keep 30 seconds after the age and skew margins for ordinary fixture setup and commit.
       Instant databaseNow =
           dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-      mutableClock.advance(Duration.between(originalClock, databaseNow.minusSeconds(265)));
+      mutableClock.advance(Duration.between(originalClock, databaseNow.minusSeconds(240)));
       var dispatch = prepareConfirmationDispatch(password);
       StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost observation;
       try {
@@ -700,10 +728,65 @@ public final class CanonicalHostingSubscriptionTestFixture {
       in(
           transaction,
           () -> {
-            payments.retainExpiredBeforePost(observation);
+            payments.retainNoSendBeforePost(observation);
             return true;
           });
       return observation;
+    }
+
+    /**
+     * Registers the pre-1046.9.0.8 no-send evidence shape through its SQL guards. The real owner
+     * prepares the authorization; the historical claim and marker use their original columns in
+     * separate committed transactions so the migration can classify the retained marker.
+     */
+    public LegacyNoSendMarker registerLegacyNoSendMarker(String password) {
+      if (!(clock instanceof MutableClock mutableClock))
+        throw new IllegalStateException("Mutable test clock required");
+      Instant originalClock = clock.instant();
+      Instant databaseNow =
+          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+      mutableClock.advance(Duration.between(originalClock, databaseNow.minusSeconds(240)));
+      var dispatch = prepareConfirmationDispatch(password);
+      long claimTransactionId =
+          in(
+              transaction,
+              () -> {
+                dsl.execute(
+                    "INSERT INTO subscription_first_invoice_command_claims "
+                        + "(request_id, subscription_id, authorization_request_id, claimed_at) "
+                        + "VALUES (?, ?, ?, ?::timestamptz)",
+                    dispatch.requestId(),
+                    invoice.subscriptionId(),
+                    dispatch.authorizationRequestId(),
+                    OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC));
+                return dsl.fetchSingle(
+                        "SELECT created_transaction_id FROM subscription_first_invoice_command_claims "
+                            + "WHERE request_id = ?",
+                        dispatch.requestId())
+                    .get(0, Long.class);
+              });
+
+      dsl.execute(
+          "SELECT pg_sleep_until(?::timestamptz)",
+          OffsetDateTime.ofInstant(dispatch.validUntil(), ZoneOffset.UTC));
+      Instant observedAt =
+          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+      mutableClock.advanceToAtLeast(observedAt);
+      long markerTransactionId =
+          in(
+              transaction,
+              () -> {
+                dsl.execute(
+                    "INSERT INTO subscription_first_invoice_expired_before_post "
+                        + "(request_id, observed_at) VALUES (?, ?::timestamptz)",
+                    dispatch.requestId(),
+                    OffsetDateTime.ofInstant(observedAt, ZoneOffset.UTC));
+                return dsl.fetchSingle("SELECT txid_current()").get(0, Long.class);
+              });
+      if (claimTransactionId == markerTransactionId)
+        throw new IllegalStateException("Legacy no-send marker must follow its committed claim");
+      return new LegacyNoSendMarker(
+          dispatch.requestId(), observedAt, claimTransactionId, markerTransactionId);
     }
 
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch
@@ -811,12 +894,20 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public SignedSuccess signedSuccess() {
       String payload = transport.confirmedSuccessPayload.get();
+      if (payload == null) {
+        throw new IllegalStateException(
+            "A retained provider-success payload is required for signed success");
+      }
       long deliveryTime = clock.instant().getEpochSecond();
-      return signWebhookPayload(
-          payload == null ? transport.syntheticSuccessEvent(deliveryTime) : payload, deliveryTime);
+      return signWebhookPayload(payload, deliveryTime);
     }
 
-    public SignedSuccess signedSuccessAt(Instant createdAt) {
+    public SignedSuccess syntheticSignedSuccess() {
+      long deliveryTime = clock.instant().getEpochSecond();
+      return signWebhookPayload(transport.syntheticSuccessEvent(deliveryTime), deliveryTime);
+    }
+
+    public SignedSuccess syntheticSignedSuccessAt(Instant createdAt) {
       return signWebhookPayload(transport.syntheticSuccessEvent(createdAt.getEpochSecond()));
     }
 
@@ -859,6 +950,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final String providerId, invoiceId, intentId;
     private final boolean terminalReadOnly;
     private final Clock clock;
+    private final Instant providerSubscriptionCreatedAt;
     private String status = "requires_confirmation";
     private String terminalInvoiceStatus = "void";
     private String terminalIntentStatus = "canceled";
@@ -888,11 +980,22 @@ public final class CanonicalHostingSubscriptionTestFixture {
         String providerId,
         boolean terminalReadOnly,
         Clock clock) {
+      this(creation, instrument, providerId, terminalReadOnly, clock, creation.createdAt());
+    }
+
+    private ControlledFirstInvoiceTransport(
+        AccountSubscriptionCreationRecord creation,
+        AccountPaymentInstrumentRecord instrument,
+        String providerId,
+        boolean terminalReadOnly,
+        Clock clock,
+        Instant providerSubscriptionCreatedAt) {
       this.creation = creation;
       this.instrument = instrument;
       this.providerId = providerId;
       this.terminalReadOnly = terminalReadOnly;
       this.clock = clock;
+      this.providerSubscriptionCreatedAt = Objects.requireNonNull(providerSubscriptionCreatedAt);
       String suffix = creation.subscriptionId().toString().replace("-", "");
       invoiceId = "in_" + suffix;
       intentId = "pi_" + suffix;
@@ -975,7 +1078,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + "\",\"default_payment_method\":\""
                 + instrument.providerPaymentMethodId()
                 + "\",\"livemode\":false,\"status\":\"incomplete\",\"created\":"
-                + creation.createdAt().getEpochSecond()
+                + providerSubscriptionCreatedAt.getEpochSecond()
                 + ",\"latest_invoice\":\""
                 + invoiceId
                 + "\",\"metadata\":{\"firemud_metadata_schema_version\":\"1\","
@@ -1341,6 +1444,14 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public SignedSuccess signedSuccess() {
       return awaitFirstInvoice().signedSuccess();
+    }
+
+    public SignedSuccess syntheticSignedSuccess() {
+      return awaitFirstInvoice().syntheticSignedSuccess();
+    }
+
+    public SignedSuccess syntheticSignedSuccessAt(Instant createdAt) {
+      return awaitFirstInvoice().syntheticSignedSuccessAt(createdAt);
     }
 
     /** Genuine password reauthentication and signed completion over controlled provider inputs. */

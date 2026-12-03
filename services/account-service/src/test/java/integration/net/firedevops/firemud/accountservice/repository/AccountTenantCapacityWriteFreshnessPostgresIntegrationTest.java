@@ -300,24 +300,44 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
       var capacity = populateCapacity(database.dsl(), database.write());
       configureFlyway(database.data(), database.schema(), "1046.9.0.9").migrate();
       String evaluationIdentity = "sha256:" + hex('e');
+      var evaluationWindow =
+          database
+              .dsl()
+              .fetchSingle(
+                  "SELECT clock_timestamp() AS database_now, "
+                      + "clock_timestamp() + INTERVAL '10 minutes' AS evaluation_expires_at");
+      var databaseNow = evaluationWindow.get("database_now", java.time.OffsetDateTime.class);
+      var evaluationExpiresAt =
+          evaluationWindow.get("evaluation_expires_at", java.time.OffsetDateTime.class);
+      var reservationExpiresAt = databaseNow.plusMinutes(20);
       database
           .dsl()
           .execute(
               "INSERT INTO account_tenant_capacity_evaluations "
                   + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at) "
                   + "SELECT ?, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, "
-                  + "clock_timestamp(), clock_timestamp() + INTERVAL '30 seconds' "
+                  + "?::timestamptz, ?::timestamptz "
                   + "FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
               evaluationIdentity,
+              databaseNow,
+              evaluationExpiresAt,
               capacity.evaluationIdentity());
       var before = capacityFreshnessTableImages(database.dsl());
 
+      assertThat(reservationExpiresAt).isAfter(evaluationExpiresAt);
       assertThatThrownBy(() ->
               database
                   .write()
                   .executeWithoutResult(ignored -> {
+                    assertThat(
+                            database
+                                .dsl()
+                                .fetchSingle("SELECT clock_timestamp()")
+                                .get(0, java.time.OffsetDateTime.class))
+                        .isBefore(evaluationExpiresAt);
                     incrementUsage(database.dsl(), capacity);
-                    insertReservationAttempt(database.dsl(), capacity, evaluationIdentity, false);
+                    insertReservationAttempt(
+                        database.dsl(), capacity, evaluationIdentity, false, "20 minutes");
                   }))
           .satisfies(failure -> {
             PSQLException postgresFailure = postgresFailure(failure);
@@ -325,6 +345,12 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
             assertThat(postgresFailure.getServerErrorMessage().getConstraint())
                 .isEqualTo("account_tenant_capacity_attempt_freshness");
           });
+      assertThat(
+              database
+                  .dsl()
+                  .fetchSingle("SELECT clock_timestamp()")
+                  .get(0, java.time.OffsetDateTime.class))
+          .isBefore(evaluationExpiresAt);
       assertThat(capacityFreshnessTableImages(database.dsl())).isEqualTo(before);
     }
   }
@@ -436,6 +462,15 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
       CapacityFixture capacity,
       String evaluationIdentity,
       boolean expiredReservation) {
+    insertReservationAttempt(dsl, capacity, evaluationIdentity, expiredReservation, "1 minute");
+  }
+
+  private static void insertReservationAttempt(
+      DSLContext dsl,
+      CapacityFixture capacity,
+      String evaluationIdentity,
+      boolean expiredReservation,
+      String reservationTtl) {
     var source =
         dsl.fetchSingle(
             "SELECT mutation_digest, canonical_payload FROM account_tenant_capacity_reservations "
@@ -464,7 +499,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
             + "capacity_rearm_fence, reservation_fence, mutation_digest, canonical_payload, evaluation_identity, capacity_delta, "
             + "expires_at, reconcile_deadline, state, execution_status) "
             + "SELECT tenant_uuid, ?, ?, ?, owner_service, caller_workload, ?, 1, 1, ?, ?, ?, 1, "
-            + "CASE WHEN ? THEN clock_timestamp() - INTERVAL '1 minute' ELSE clock_timestamp() + INTERVAL '1 minute' END, "
+            + "CASE WHEN ? THEN clock_timestamp() - ?::interval "
+            + "ELSE clock_timestamp() + ?::interval END, "
             + "reconcile_deadline, 'RESERVED', 'OWNER_EXECUTION_PENDING' "
             + "FROM account_tenant_capacity_reservations WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
         requestId,
@@ -475,6 +511,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
         canonicalPayload,
         evaluationIdentity,
         expiredReservation,
+        reservationTtl,
+        reservationTtl,
         capacity.tenantUuid(),
         capacity.requestId(),
         capacity.admissionId());
@@ -539,7 +577,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
 
   private static List<String> guards(DSLContext dsl) {
     return dsl.fetch(
-            "SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t "
+            "SELECT relation.relname || ':' || t.tgname || ':' || t.tgenabled::text || ':' "
+                + "|| pg_get_triggerdef(t.oid) FROM pg_trigger t "
                 + "JOIN pg_class relation ON relation.oid = t.tgrelid "
                 + "JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace "
                 + "WHERE namespace.nspname = current_schema() AND NOT t.tgisinternal "

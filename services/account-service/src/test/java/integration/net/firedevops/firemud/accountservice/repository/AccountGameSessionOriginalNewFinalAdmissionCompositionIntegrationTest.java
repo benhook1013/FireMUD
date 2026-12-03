@@ -1350,7 +1350,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         OriginalNewCredential credential = session.issue();
         var worker = Executors.newSingleThreadExecutor();
         var lock = session.account.dataSource.getConnection()) {
-      var request = session.capacityRequest;
+      // Exercise the real Game Session client, mTLS transport, and Account owner SQL on this
+      // worker before measuring the lock wait. The non-creating request leaves no charge.
+      var warmup = session.retainControlledEvaluation(false, null);
+      assertThatThrownBy(
+              () -> worker.submit(() -> session.complete(warmup)).get(5, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(CapacityRefusedException.class)
+          .hasStackTraceContaining("TENANT_BILLING_BLOCKED");
+      var request = session.retainControlledEvaluation(true, null);
       assertThat(request.evidence().permitsCreation()).isTrue();
       byte[] candidate = session.gs.physicalSession();
       String accountBefore = session.capacityImage() + session.capacityDecisionImage();
@@ -1361,8 +1368,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.dsl().fetchOne(chargeLookup, request.admissionAttemptId())).isNull();
 
       int blocker = lockGameSessionUsage(lock, request.identity().tenantId());
-      // Start the worker thread before narrowing the window for reaching the actual SQL lock.
-      worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
       waitForDatabaseTime(session.dsl, request.evidence().expiresAt().minusSeconds(3));
       var result = worker.submit(() -> session.complete(request));
       try {

@@ -9,7 +9,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.NoSendBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
@@ -856,8 +856,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         dsl.execute(
             """
             INSERT INTO subscription_first_invoice_command_claims
-                (request_id, subscription_id, authorization_request_id, claimed_at)
-            SELECT ?, ?, ?, ?::timestamptz
+                (request_id, subscription_id, authorization_request_id, claimed_at, transport_budget_millis)
+            SELECT ?, ?, ?, ?::timestamptz, ?
             WHERE clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz
             ON CONFLICT (request_id) DO NOTHING
             """,
@@ -866,27 +866,44 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             dispatch.authorizationRequestId(),
             utc(now()),
             budgetMillis,
+            budgetMillis,
             utc(validUntil));
     return inserted == 1 ? new CommandClaim(dispatch) : null;
   }
 
   /** Retains the exact no-send observation without altering the original command claim. */
-  public void retainExpiredBeforePost(ExpiredBeforePost observation) {
+  public void retainNoSendBeforePost(NoSendBeforePost observation) {
     transaction();
     Instant observedAt = observation.observedAt().truncatedTo(ChronoUnit.MICROS);
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_expired_before_post (request_id, observed_at) "
-            + "VALUES (?, ?::timestamptz) ON CONFLICT (request_id) DO NOTHING",
+        "INSERT INTO subscription_first_invoice_expired_before_post "
+            + "(request_id, observed_at, transport_budget_exhausted) "
+            + "VALUES (?, ?::timestamptz, ?) ON CONFLICT (request_id) DO NOTHING",
         observation.requestId(),
-        utc(observedAt));
+        utc(observedAt),
+        observation.transportBudgetExhausted());
     Record retained =
         dsl.fetchOne(
-            "SELECT observed_at FROM subscription_first_invoice_expired_before_post WHERE request_id = ?",
+            "SELECT observed_at, transport_budget_exhausted "
+                + "FROM subscription_first_invoice_expired_before_post WHERE request_id = ?",
             observation.requestId());
-    if (retained == null || !observedAt.equals(instant(retained, "observed_at"))) throw refused();
+    if (retained == null
+        || !observedAt.equals(instant(retained, "observed_at"))
+        || !Boolean.valueOf(observation.transportBudgetExhausted())
+            .equals(retained.get("transport_budget_exhausted", Boolean.class))) throw refused();
   }
 
-  /** Final Account authorization ordered against renewal by the subscription lifecycle locks. */
+  /** The exact observation cannot be inserted until it is current on the database clock. */
+  public Duration noSendObservationClockDelay(NoSendBeforePost observation) {
+    transaction();
+    var delay =
+        Duration.between(
+            AccountTenantCapacityRepository.databaseNow(dsl),
+            observation.observedAt().truncatedTo(ChronoUnit.MICROS));
+    return delay.isNegative() ? Duration.ZERO : delay;
+  }
+
+  /** Final Account authorization ordered against renewal and the current wallet binding. */
   public void authorizeClaimedDispatch(
       ConfirmationDispatch dispatch,
       CommandClaim claim,
@@ -897,17 +914,21 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     long budgetMillis = requireTransportBudgetMillis(transportBudget);
     if (claim.dispatch != dispatch || claim.available.get()) throw refused();
     validateHandoffAuthorization(dispatch, actor, evidence);
+    intents.lockForFirstInvoiceCommand(
+        dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
     Record currentClaim =
         dsl.fetchOne(
             """
             SELECT request_id FROM subscription_first_invoice_command_claims
             WHERE request_id = ? AND subscription_id = ? AND authorization_request_id = ?
               AND created_transaction_id <> txid_current()
+              AND transport_budget_millis = ?
               AND clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz
             """,
             dispatch.requestId(),
             dispatch.invoice().subscriptionId(),
             dispatch.authorizationRequestId(),
+            budgetMillis,
             budgetMillis,
             utc(dispatch.validUntil()));
     if (currentClaim == null) throw refused();
@@ -942,7 +963,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (!now().isBefore(invoice.expiresAt())) throw refused();
   }
 
-  /** Reads the immutable captured invoice and its original consent in one SQL statement. */
+  /**
+   * Classifies the exact first intake using the immutable captured invoice and original consent.
+   */
   public SignedClassification classifySignedEvent(VerifiedEvent verified) {
     transaction();
     if (!"payment_intent.succeeded".equals(verified.eventType()))
@@ -951,20 +974,25 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         JSON.readTree(verified.rawPayload()).path("data").path("object").path("id").asText();
     Record row =
         dsl.fetchOne(
-            "SELECT c.*, i.subscription_id AS original_subscription_id, "
+            "SELECT c.*, i.subscription_id AS original_subscription_id, intake.received_at AS first_received_at, "
                 + "(s.status = 'canceled' OR "
                 + "(s.status = 'provisioning' AND EXISTS (SELECT 1 FROM subscription_provisioning_work w "
                 + "WHERE w.subscription_id = i.subscription_id AND w.request_id = i.creation_request_id "
                 + "AND w.phase = 'AWAITING_PAYMENT'))) AS original_checkout_held "
                 + "FROM subscription_first_invoices i JOIN subscription s USING (subscription_id) "
                 + "LEFT JOIN subscription_first_invoice_confirmations c USING (subscription_id) "
+                + "LEFT JOIN stripe_event_inbox intake ON intake.provider_event_id = ? "
                 + "WHERE i.payment_intent_id = ?",
+            verified.providerEventId(),
             intent);
     if (row == null) return new SignedClassification(null, false);
     var invoice = Objects.requireNonNull(find(row.get("original_subscription_id", UUID.class)));
-    var consent = row.get("consented_at", java.time.OffsetDateTime.class);
+    var consent = row.get("consented_at", OffsetDateTime.class);
+    var firstReceivedAt = row.get("first_received_at", OffsetDateTime.class);
     if (consent != null
-        && verified.eventCreatedAtEpochSeconds() >= consent.toInstant().getEpochSecond()) {
+        && firstReceivedAt != null
+        && !firstReceivedAt.isBefore(consent)
+        && verified.eventCreatedAtEpochSeconds() >= consent.toEpochSecond()) {
       requireSignedTuple(verified, invoice);
       return new SignedClassification(dispatch(row, invoice, false, false), false);
     }
@@ -1057,6 +1085,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       return new SignedOutcome(dispatch, true);
     }
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
+    if (intake.receivedAt().isBefore(instant(row, "consented_at"))) throw refused();
     dsl.execute(
         "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id,"
             + " provider_event_id, event_payload_digest, tuple_digest, observed_at) VALUES (?, ?,"

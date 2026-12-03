@@ -30,6 +30,7 @@ import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -56,11 +57,7 @@ class AccountRecentReauthenticationReplayTest {
             new AccountRecentReauthenticationPolicy.DeploymentValue(1L, 300L, 30L));
     when(f.policies.resolveCurrentForGameCreation()).thenReturn(policy);
     var scope = AuthorityScope.account(f.account);
-    var authority = mock(ScopeState.class);
-    when(authority.scope()).thenReturn(scope);
-    when(authority.generation()).thenReturn(1L);
-    when(authority.sourceVersion()).thenReturn(1L);
-    when(authority.issuanceFence()).thenReturn(new IssuanceFence(f.account, 1L, 1L));
+    var authority = new ScopeState(scope, 2L, 3L, new IssuanceFence(f.account, 5L, 7L));
     when(f.generations.read(scope)).thenReturn(authority);
     when(f.repository.findByRequest(f.requestId))
         .thenReturn(Optional.empty())
@@ -76,7 +73,18 @@ class AccountRecentReauthenticationReplayTest {
     order.verify(f.accounts).findByAccountUuidForUpdate(f.account);
     order.verify(f.repository).lockRequest(f.requestId);
     order.verify(f.repository).lockCreationOperation(f.operation);
-    order.verify(f.repository).insert(any(), any(), any());
+    var inserted = ArgumentCaptor.forClass(AccountRecentReauthenticationEvidence.class);
+    order.verify(f.repository).insert(inserted.capture(), any(), any());
+    var evidence = inserted.getValue();
+    assertThat(evidence.requestId()).isEqualTo(f.requestId);
+    assertThat(evidence.accountId()).isEqualTo(f.account);
+    assertThat(evidence.creationOperationId()).isEqualTo(f.operation);
+    assertThat(evidence.identityProvenance()).isEqualTo(account.getAccountUuidProvenance());
+    assertThat(evidence.identitySourceNumericId()).isEqualTo(account.getId());
+    assertThat(evidence.accountAuthorityGeneration()).isEqualTo(2L);
+    assertThat(evidence.accountAuthoritySourceVersion()).isEqualTo(3L);
+    assertThat(evidence.issuanceFence()).isEqualTo(5L);
+    assertThat(evidence.issuanceFenceSourceVersion()).isEqualTo(7L);
     verify(f.repository).readExactOriginal(f.evidence);
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.repository, never()).countReplayFailures(any());

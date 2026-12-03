@@ -3,11 +3,12 @@ package net.firedevops.firemud.accountservice.service.session;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
-import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Handoff;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.NoSendBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
@@ -21,6 +22,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Held owner composition. Provider IO follows durable consent and independent current readback. */
 public final class AccountHostingFirstInvoicePaymentService {
+  private static final Duration MAX_NO_SEND_CLOCK_WAIT = Duration.ofSeconds(1);
   private final AccountControlUiActorService actors;
   private final AccountRecentReauthenticationService reauthentication;
   private final AccountHostingFirstInvoicePaymentRepository payments;
@@ -314,10 +316,39 @@ public final class AccountHostingFirstInvoicePaymentService {
         }
       }
       return handoff;
-    } catch (ExpiredBeforePost observation) {
-      transaction.executeWithoutResult(status -> payments.retainExpiredBeforePost(observation));
+    } catch (NoSendBeforePost observation) {
+      boolean retained = retainOriginalNoSendObservation(observation);
+      if (retained && observation.transportBudgetExhausted()) {
+        return Handoff.authorizedNotConfirmed();
+      }
       throw observation;
     }
+  }
+
+  private boolean retainOriginalNoSendObservation(NoSendBeforePost observation) {
+    try {
+      Duration delay =
+          Objects.requireNonNull(
+              transaction.execute(status -> {
+                Duration pending = payments.noSendObservationClockDelay(observation);
+                if (pending.isZero()) payments.retainNoSendBeforePost(observation);
+                return pending;
+              }));
+      if (delay.isZero()) return true;
+      if (delay.compareTo(MAX_NO_SEND_CLOCK_WAIT) > 0) {
+        throw new IllegalStateException("The original no-send observation is ahead of PostgreSQL");
+      }
+      // The claim is already committed. Retain this same observation once, outside its transaction.
+      Thread.sleep(delay);
+      transaction.executeWithoutResult(status -> payments.retainNoSendBeforePost(observation));
+      return true;
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      observation.addSuppressed(interrupted);
+    } catch (RuntimeException retentionFailure) {
+      observation.addSuppressed(retentionFailure);
+    }
+    return false;
   }
 
   /** Immutable intake commits separately. A failed fulfillment resumes this exact completion. */

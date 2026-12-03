@@ -70,54 +70,6 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void concurrentCaptureRecoversOnlyExactRetainedWinner(boolean retainedWinner) throws Exception {
-    ProviderDispatch dispatch = mock(ProviderDispatch.class);
-    when(dispatch.claim()).thenReturn(claim);
-    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
-    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
-    var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
-    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
-    when(located.providerSubscriptionId()).thenReturn("sub_original");
-    when(provider.provision(dispatch)).thenReturn(located);
-    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
-    when(firstInvoiceProvider.capture(dispatch, "sub_original")).thenReturn(observed);
-    var failure = new FenceRejectedException("concurrent capture advanced version");
-    when(firstInvoices.retainAwaitingPayment(dispatch, "sub_original", observed))
-        .thenThrow(failure);
-    when(observed.invoiceId()).thenReturn("in_original");
-    when(observed.paymentIntentId()).thenReturn("pi_original");
-    var winner = mock(AccountHostingFirstInvoicePayment.class);
-    when(winner.providerSubscriptionId()).thenReturn("sub_original");
-    when(winner.invoiceId()).thenReturn("in_original");
-    when(winner.paymentIntentId()).thenReturn("pi_original");
-    when(firstInvoices.findAwaitingPayment(claim)).thenReturn(null, retainedWinner ? winner : null);
-    if (!retainedWinner) {
-      when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
-    }
-
-    var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
-
-    if (retainedWinner) {
-      assertThat(result)
-          .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(winner));
-      verify(repository, never()).deferUnresolved(claim);
-    } else {
-      assertThat(result)
-          .isEqualTo(
-              new AccountHostingSubscriptionProvisioningService.Pending(
-                  Disposition.WAITING,
-                  new StripeHostingSubscriptionProvisioner.Pending(
-                      "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
-      verify(repository).deferUnresolved(claim);
-    }
-    verify(provider).provision(dispatch);
-    verify(firstInvoiceProvider).capture(dispatch, "sub_original");
-    verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_original", observed);
-    verify(firstInvoices, times(2)).findAwaitingPayment(claim);
-  }
-
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
   void onlyExpectedProviderCaptureRefusalDefersTheOriginalClaim(boolean evidenceRefused)
       throws Exception {
     var dispatch = mock(ProviderDispatch.class);

@@ -563,6 +563,20 @@ public final class AccountHostingSubscriptionLifecycleRepository {
           unpaid.paymentIntentId(),
           utc(unpaid.readStartedAt().truncatedTo(ChronoUnit.MICROS)),
           utc(unpaid.observedAt().truncatedTo(ChronoUnit.MICROS)));
+    } else {
+      dsl.execute(
+          "INSERT INTO subscription_first_invoice_unclaimed_unpaid_evidence "
+              + "(cancellation_request_id, attempt_id, invoice_id, payment_intent_id, tuple_digest, "
+              + "read_started_at, observed_at, expires_at) "
+              + "VALUES (?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?::timestamptz)",
+          prepared.requestId(),
+          prepared.attemptId(),
+          unpaid.invoiceId(),
+          unpaid.paymentIntentId(),
+          unpaid.tupleDigest(),
+          utc(unpaid.readStartedAt().truncatedTo(ChronoUnit.MICROS)),
+          utc(unpaid.observedAt().truncatedTo(ChronoUnit.MICROS)),
+          utc(terminalUnpaidCutoff(unpaid)));
     }
     TransitionResult applied = apply(prepared, observed, ApplyMode.UNPAID_CANCELLATION);
     if (applied.outcome() == Outcome.COMMITTED) {
@@ -1247,9 +1261,14 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     if (claim == null) return null;
     UUID requestId = claim.get("request_id", UUID.class);
     if (dsl.fetchOne(
-            "SELECT request_id FROM subscription_first_invoice_expired_before_post "
-                + "WHERE request_id = ? AND original_creation_proven "
-                + "AND created_transaction_id <> txid_current()",
+            "SELECT marker.request_id FROM subscription_first_invoice_expired_before_post marker "
+                + "JOIN subscription_first_invoice_command_claims claim USING (request_id) "
+                + "JOIN subscription_first_invoice_authorizations auth "
+                + "ON (auth.authorization_request_id, auth.request_id, auth.subscription_id) "
+                + "= (claim.authorization_request_id, claim.request_id, claim.subscription_id) "
+                + "WHERE marker.request_id = ? AND marker.original_creation_proven "
+                + "AND marker.created_transaction_id <> txid_current() "
+                + "AND clock_timestamp() >= GREATEST(marker.observed_at, auth.valid_until)",
             requestId)
         == null) {
       throw new FenceRejectedException(

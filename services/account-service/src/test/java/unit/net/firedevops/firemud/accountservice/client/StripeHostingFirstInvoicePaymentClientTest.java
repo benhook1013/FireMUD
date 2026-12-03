@@ -464,56 +464,6 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
-  void claimLeavingOnlyTheProviderTimeoutBudgetPreventsConfirm() throws Exception {
-    var clock = mock(Clock.class);
-    when(clock.instant()).thenReturn(NOW);
-    var transport =
-        new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
-    var dispatch = dispatch();
-    var claim = claim();
-    var atMargin = dispatch.validUntil().minusMillis(1_250);
-    var handoff =
-        client(transport, clock)
-            .confirm(
-                dispatch,
-                () -> {
-                  when(clock.instant()).thenReturn(atMargin);
-                  return claim;
-                },
-                ignored -> {});
-
-    verify(claim).takePermission(dispatch);
-    assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
-    assertThat(handoff.clientSecret()).isNull();
-    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
-  }
-
-  @Test
-  void finalAuthorizationLeavingOnlyTheProviderTimeoutBudgetPreventsConfirm() throws Exception {
-    var clock = mock(Clock.class);
-    when(clock.instant()).thenReturn(NOW);
-    var transport =
-        new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
-    var dispatch = dispatch();
-    var claim = claim();
-    var atMargin = dispatch.validUntil().minusMillis(1_250);
-
-    var handoff =
-        client(transport, clock)
-            .confirm(
-                dispatch,
-                () -> claim,
-                authorized -> {
-                  assertThat(authorized).isSameAs(claim);
-                  when(clock.instant()).thenReturn(atMargin);
-                });
-
-    assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
-    assertThat(handoff.clientSecret()).isNull();
-    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
-  }
-
-  @Test
   void lostConfirmationResponseRecoversExistingActionWithoutRepeatingProviderPost()
       throws Exception {
     var transport =
@@ -688,7 +638,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
     when(clock.instant()).thenReturn(NOW);
     var provider = client(transport, clock);
     var original = dispatch();
-    when(original.requestId()).thenReturn(UUID.randomUUID());
+    UUID originalRequestId = UUID.randomUUID();
+    when(original.requestId()).thenReturn(originalRequestId);
+    when(original.authorizationRequestId()).thenReturn(UUID.randomUUID());
     Instant expiredAt = original.validUntil().plusSeconds(1);
     var originalClaim = claim();
     var held = new AtomicBoolean();
@@ -725,8 +677,20 @@ class StripeHostingFirstInvoicePaymentClientTest {
 
     // Fresh consent keeps the original invoice and provider key, and cannot reclaim its command.
     var renewed = dispatch();
+    when(renewed.requestId()).thenReturn(originalRequestId);
+    when(renewed.authorizationRequestId()).thenReturn(UUID.randomUUID());
+    when(renewed.initialCommandAvailable()).thenReturn(false);
+    when(renewed.takeInitialCommandPermission()).thenReturn(false);
     when(renewed.validUntil()).thenReturn(NOW.plusSeconds(240));
-    var handoff = provider.confirm(renewed, claimCommand, ignored -> {});
+    var handoff =
+        provider.confirm(
+            renewed,
+            () -> {
+              throw new AssertionError("Renewal must not claim the spent command");
+            },
+            ignored -> {
+              throw new AssertionError("Renewal must not authorize another command");
+            });
     assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(handoff.clientSecret()).isNull();
     assertThat(transport.methods)
@@ -745,6 +709,43 @@ class StripeHostingFirstInvoicePaymentClientTest {
                 .confirm(original, StripeHostingFirstInvoicePaymentClientTest::claim, claim -> {}))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void budgetExhaustionAfterClaimCarriesExactNoSendObservation(boolean afterFinalAuthorization) {
+    var transport =
+        new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW);
+    var provider = client(transport, clock);
+    var dispatch = dispatch();
+    UUID requestId = UUID.randomUUID();
+    when(dispatch.requestId()).thenReturn(requestId);
+    Instant cutoff = dispatch.validUntil().minus(provider.confirmationTransportBudget());
+    var claimedCommand = claim();
+
+    assertThatThrownBy(() ->
+            provider.confirm(
+                dispatch,
+                () -> {
+                  if (!afterFinalAuthorization) when(clock.instant()).thenReturn(cutoff);
+                  return claimedCommand;
+                },
+                claim -> {
+                  assertThat(afterFinalAuthorization).isTrue();
+                  assertThat(claim).isSameAs(claimedCommand);
+                  when(clock.instant()).thenReturn(cutoff);
+                }))
+        .isInstanceOfSatisfying(
+            StripeHostingFirstInvoicePaymentClient.TransportBudgetBeforePost.class,
+            observation -> {
+              assertThat(observation.requestId()).isEqualTo(requestId);
+              assertThat(observation.observedAt()).isEqualTo(cutoff);
+              assertThat(observation.transportBudgetExhausted()).isTrue();
+            });
+    verify(claimedCommand).takePermission(dispatch);
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
 
   @Test
@@ -869,14 +870,20 @@ class StripeHostingFirstInvoicePaymentClientTest {
         List.of(
             new Transport(unassignedInvoice, intent("canceled")),
             new Transport(terminalInvoice(), unassignedIntent),
-            new Transport(unassignedInvoice, chargedIntent),
-            new Transport(
-                unassignedInvoice.replace(unassignedIntent, chargedIntent), unassignedIntent));
+            new Transport(unassignedInvoice, chargedIntent));
     for (var transport : transports) {
       assertThatThrownBy(() -> client(transport).observeTerminalUnpaid(INVOICE, true))
           .isInstanceOf(IllegalStateException.class);
-      assertThat(transport.methods).allMatch(method -> method == RequestMethod.GET);
+      assertThat(transport.paths)
+          .containsExactly("/v1/invoices/in_exact", "/v1/payment_intents/pi_exact");
+      assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
     }
+
+    var chargedInvoice = new Transport(unassignedInvoice.replace(unassignedIntent, chargedIntent));
+    assertThatThrownBy(() -> client(chargedInvoice).observeTerminalUnpaid(INVOICE, true))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(chargedInvoice.paths).containsExactly("/v1/invoices/in_exact");
+    assertThat(chargedInvoice.methods).containsExactly(RequestMethod.GET);
   }
 
   @Test

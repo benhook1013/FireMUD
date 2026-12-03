@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
@@ -308,10 +309,19 @@ public final class AccountCanonicalPublicRealmScopeOwner {
         });
     // No value escapes a failed commit or a caller/source observation that expired during commit.
     requireSameCaller(original, authenticate.get());
-    Instant databaseTime = inTransaction(scopes::canonicalIssuanceTime);
-    requireFresh(entitlement);
     Instant expiresAt = Instant.parse(retained.scope().connectScopeExpiresAt());
-    if (!databaseTime.isBefore(expiresAt) || !now().isBefore(expiresAt)) {
+    record DatabaseTimeSample(Instant observedAt, long queryStartedAt) {}
+    var databaseTime =
+        inTransaction(() -> {
+          long queryStartedAt = System.nanoTime();
+          return new DatabaseTimeSample(scopes.canonicalIssuanceTime(), queryStartedAt);
+        });
+    requireFresh(entitlement);
+    // Charge the query and transaction return to the database's remaining lifetime.
+    Duration remaining = Duration.between(databaseTime.observedAt(), expiresAt);
+    if (!now().isBefore(expiresAt)
+        || Duration.ofNanos(System.nanoTime() - databaseTime.queryStartedAt()).compareTo(remaining)
+            >= 0) {
       throw authUnavailable("Canonical scope expired before publication", null);
     }
     return List.of(retained);

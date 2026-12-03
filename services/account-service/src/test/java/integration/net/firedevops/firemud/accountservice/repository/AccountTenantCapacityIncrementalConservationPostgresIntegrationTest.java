@@ -136,6 +136,42 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
   }
 
   @Test
+  void immediateReservationChecksSeeEveryDeltaInOneBulkFinalization() {
+    try (Database database = database("1046.9.0.13")) {
+      DSLContext dsl = database.dsl();
+      CapacityFixture capacity = populateCapacity(dsl, database.transaction());
+      database
+          .transaction()
+          .executeWithoutResult(status -> {
+            var first = insertReservation(dsl, capacity, 1);
+            var second = insertReservation(dsl, capacity, 1);
+            changeUsage(dsl, capacity, 2, 0);
+            dsl.execute(
+                "SET CONSTRAINTS account_tenant_capacity_reservation_complete_update IMMEDIATE");
+            changeUsage(dsl, capacity, -2, 2);
+            assertThat(
+                    dsl.execute(
+                        "UPDATE account_tenant_capacity_reservations SET state = 'FINALIZED',"
+                            + " execution_status = 'COMMITTED', recovery_owner = ?,"
+                            + " recovery_claim_fence = 1,"
+                            + " recovery_claim_expires_at = CURRENT_TIMESTAMP + INTERVAL '1 minute',"
+                            + " owner_readback = ?, owner_readback_digest = ?"
+                            + " WHERE tenant_uuid = ? AND request_id IN (?, ?) AND state = 'RESERVED'",
+                        UUID.randomUUID(),
+                        new byte[] {5},
+                        hex('5'),
+                        capacity.tenantUuid(),
+                        first.requestId(),
+                        second.requestId()))
+                .isEqualTo(2);
+            assertUsage(dsl, capacity, 3, 2);
+            assertConserved(dsl);
+          });
+      assertConserved(dsl);
+    }
+  }
+
+  @Test
   void lockedUpgradeRefusesHeldOrUsedDriftWithoutRepairingRowsOrHistory() {
     for (String column : List.of("held_units", "used_units")) {
       try (Database database = database("1043")) {

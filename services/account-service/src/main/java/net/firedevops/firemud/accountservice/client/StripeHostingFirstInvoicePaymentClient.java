@@ -266,18 +266,16 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (preConfirmation(intent.getStatus())) {
       require(preConfirmation(read.observation().status()));
       if (!claimWindowAvailable(clock.instant(), dispatch.validUntil())
-          || !dispatch.takeInitialCommandPermission())
-        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+          || !dispatch.takeInitialCommandPermission()) return Handoff.authorizedNotConfirmed();
       CommandClaim claim = claimCommand.get();
       outsideSql();
-      if (claim == null || !claim.takePermission(dispatch))
-        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+      if (claim == null || !claim.takePermission(dispatch)) return Handoff.authorizedNotConfirmed();
       Instant beforePost = clock.instant();
       if (!beforePost.isBefore(dispatch.validUntil())) {
         throw new ExpiredBeforePost(dispatch.requestId(), beforePost);
       }
       if (!claimWindowAvailable(beforePost, dispatch.validUntil()))
-        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+        throw new TransportBudgetBeforePost(dispatch.requestId(), beforePost);
       var params =
           PaymentIntentConfirmParams.builder()
               .setPaymentMethod(dispatch.invoice().providerPaymentMethodId())
@@ -295,7 +293,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
         throw new ExpiredBeforePost(dispatch.requestId(), beforePost);
       }
       if (!claimWindowAvailable(beforePost, dispatch.validUntil()))
-        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+        throw new TransportBudgetBeforePost(dispatch.requestId(), beforePost);
       intent = stripe.paymentIntents().confirm(intent.getId(), params, confirmOptions);
     }
     validateIntent(
@@ -500,12 +498,13 @@ public final class StripeHostingFirstInvoicePaymentClient {
   }
 
   /** The winning committed claim was consumed locally, before entry to the Stripe confirm call. */
-  public static final class ExpiredBeforePost extends IllegalStateException {
+  public static sealed class NoSendBeforePost extends IllegalStateException
+      permits ExpiredBeforePost, TransportBudgetBeforePost {
     private static final long serialVersionUID = 1L;
     private final UUID requestId;
     private final Instant observedAt;
 
-    private ExpiredBeforePost(UUID requestId, Instant observedAt) {
+    private NoSendBeforePost(UUID requestId, Instant observedAt) {
       super("Exact existing first-invoice provider binding refused");
       this.requestId = requestId;
       this.observedAt = observedAt;
@@ -517,6 +516,26 @@ public final class StripeHostingFirstInvoicePaymentClient {
 
     public Instant observedAt() {
       return observedAt;
+    }
+
+    public boolean transportBudgetExhausted() {
+      return this instanceof TransportBudgetBeforePost;
+    }
+  }
+
+  public static final class ExpiredBeforePost extends NoSendBeforePost {
+    private static final long serialVersionUID = 1L;
+
+    private ExpiredBeforePost(UUID requestId, Instant observedAt) {
+      super(requestId, observedAt);
+    }
+  }
+
+  public static final class TransportBudgetBeforePost extends NoSendBeforePost {
+    private static final long serialVersionUID = 1L;
+
+    private TransportBudgetBeforePost(UUID requestId, Instant observedAt) {
+      super(requestId, observedAt);
     }
   }
 
@@ -677,6 +696,10 @@ public final class StripeHostingFirstInvoicePaymentClient {
     private Handoff(String status, String secret) {
       this.status = status;
       this.clientSecret = secret;
+    }
+
+    public static Handoff authorizedNotConfirmed() {
+      return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
     }
 
     public String status() {

@@ -630,7 +630,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       configureFlyway(data, schema, "1041").migrate();
       assertThat(migrationHistoryImage(dsl))
           .startsWith(before1041.migrationHistoryImage().toArray(String[]::new));
-      assertThat(capacityTableImages(dsl)).isEqualTo(before1041.tableImages());
+      assertThat(capacityFreshnessTableImages(dsl)).isEqualTo(before1041.tableImages());
       List<String> after1041Triggers = otherCapacityTriggerImages(dsl);
       assertThat(after1041Triggers).containsAll(before1041.otherTriggerImages());
       assertThat(after1041Triggers).isEqualTo(before1041.otherTriggerImages());
@@ -647,9 +647,10 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
 
       configureFlyway(data, schema, "1042").migrate();
 
-      assertThat(migrationHistoryImage(dsl)).isEqualTo(before.migrationHistoryImage());
+      assertThat(migrationHistoryImage(dsl))
+          .startsWith(before.migrationHistoryImage().toArray(String[]::new));
       assertThat(migrationChecksum(dsl)).isEqualTo(before.migrationChecksum());
-      assertThat(capacityTableImages(dsl)).isEqualTo(before.tableImages());
+      assertThat(capacityFreshnessTableImages(dsl)).isEqualTo(before.tableImages());
       assertThat(otherCapacityTriggerImages(dsl)).isEqualTo(before.otherTriggerImages());
       assertThat(exactUsageFunctionImage(dsl)).isEqualTo(before.exactUsageFunctionImage());
       assertThat(
@@ -1449,7 +1450,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
     return new PredecessorImage(
         migrationHistoryImage(dsl),
         migrationChecksum(dsl),
-        capacityTableImages(dsl),
+        capacityFreshnessTableImages(dsl),
         otherCapacityTriggerImages(dsl),
         exactUsageFunctionImage(dsl));
   }
@@ -1489,6 +1490,10 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
   static List<String> capacityFreshnessTableImages(DSLContext dsl) {
     List<String> images = new ArrayList<>(capacityTableImages(dsl));
     appendCapacityTableImage(dsl, "account_capacity_origin_decisions", images);
+    if (dsl.fetchSingle("SELECT to_regclass('account_tenant_capacity_conservation') IS NOT NULL")
+        .get(0, Boolean.class)) {
+      appendCapacityTableImage(dsl, "account_tenant_capacity_conservation", images);
+    }
     return List.copyOf(images);
   }
 

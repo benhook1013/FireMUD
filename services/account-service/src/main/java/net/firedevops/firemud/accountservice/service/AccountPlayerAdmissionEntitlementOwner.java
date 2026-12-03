@@ -428,12 +428,21 @@ public final class AccountPlayerAdmissionEntitlementOwner {
   }
 
   private static void requireCurrentTimes(CurrentPlayer player, Instant evaluatedAt) {
-    CanonicalConnectScopeEvidence scope = player.scope();
+    requireCurrentScopeTime(player.scope(), evaluatedAt);
+    requireCurrentDelegationTime(player, evaluatedAt);
+  }
+
+  private static void requireCurrentScopeTime(CanonicalConnectScopeEvidence scope, Instant now) {
+    if (now.isBefore(Instant.parse(scope.evaluatedAt()))
+        || !now.isBefore(Instant.parse(scope.connectScopeExpiresAt()))) {
+      throw unavailable();
+    }
+  }
+
+  private static void requireCurrentDelegationTime(CurrentPlayer player, Instant now) {
     var identity = player.issuance().identity();
-    if (evaluatedAt.isBefore(Instant.parse(scope.evaluatedAt()))
-        || !evaluatedAt.isBefore(Instant.parse(scope.connectScopeExpiresAt()))
-        || evaluatedAt.getEpochSecond() < identity.notBeforeEpochSecond()
-        || evaluatedAt.getEpochSecond() >= identity.expiresAtEpochSecond()) {
+    if (now.getEpochSecond() < identity.notBeforeEpochSecond()
+        || now.getEpochSecond() >= identity.expiresAtEpochSecond()) {
       throw unavailable();
     }
   }
@@ -636,11 +645,14 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     sources.put("worldCaptureId", world.captureId().toString());
     sources.put("worldRowVersion", Long.toString(world.rowVersion()));
     Instant capacityEvaluatedAt = AccountTenantCapacityRepository.databaseNow(dsl);
-    requireCurrentTimes(player, capacityEvaluatedAt);
+    Instant applicationTime = now();
+    requireCurrentScopeTime(scope, capacityEvaluatedAt);
+    requireCurrentDelegationTime(player, applicationTime);
     Instant retainedPaidDeadline =
         paidReceiptValidUntil == null
             ? null
-            : conservativePaidReceiptDeadline(paidReceiptValidUntil, capacityEvaluatedAt, now());
+            : conservativePaidReceiptDeadline(
+                paidReceiptValidUntil, capacityEvaluatedAt, applicationTime);
     sources.put(
         "paidReceiptValidUntil",
         retainedPaidDeadline == null ? null : retainedPaidDeadline.toString());

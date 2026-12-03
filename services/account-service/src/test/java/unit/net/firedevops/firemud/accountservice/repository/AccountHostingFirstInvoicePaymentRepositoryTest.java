@@ -164,13 +164,16 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
   }
 
-  @Test
-  void signedSuccessLookupSelectsOnlyTheExactRetainedFirstInvoiceIntent() {
+  @ParameterizedTest
+  @CsvSource({"200, false", "700, true"})
+  void signedSuccessLookupSelectsOnlyTheExactRetainedFirstInvoiceIntent(
+      long firstReceiptMillis, boolean consentPrecedesIntake) {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
     var repository = spy(payments);
     doReturn(invoice).when(repository).find(invoice.subscriptionId());
     UUID requestId = UUID.randomUUID();
+    var providerSecond = OffsetDateTime.parse("2026-11-07T00:01:00Z");
     var confirmation =
         row(
             Map.of(
@@ -180,26 +183,35 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 "provider_idempotency_id", UUID.randomUUID(),
                 "lifecycle_request_id", UUID.randomUUID(),
                 "reauthentication_evidence_id", UUID.randomUUID(),
-                "consented_at", OffsetDateTime.parse("2026-11-07T00:00:00Z"),
+                "consented_at", providerSecond.plusNanos(500_000_000),
+                "first_received_at", providerSecond.plusNanos(firstReceiptMillis * 1_000_000),
+                "original_checkout_held", true,
                 "valid_until", OffsetDateTime.parse("2026-11-07T00:02:00Z")));
     List<String> boundIntentIds = new ArrayList<>();
     when(dsl.fetchOne(anyString(), any(Object[].class)))
         .thenAnswer(call -> {
           String sql = call.getArgument(0);
           Object[] values = (Object[]) call.getRawArguments()[1];
-          assertThat(sql).contains("i.payment_intent_id = ?");
-          assertThat(values).hasSize(1);
-          String boundIntentId = (String) values[0];
+          assertThat(sql).contains("intake.provider_event_id = ?", "i.payment_intent_id = ?");
+          assertThat(values).hasSize(2);
+          String boundIntentId = (String) values[1];
+          assertThat(values[0]).isEqualTo("evt_" + boundIntentId);
           boundIntentIds.add(boundIntentId);
           return invoice.paymentIntentId().equals(boundIntentId) ? confirmation : null;
         });
 
     var exact = repository.classifySignedEvent(signedPaymentIntentEvent("pi_exact"));
-    assertThat(exact.reconciliationOnly()).isFalse();
-    assertThat(exact.candidate()).isNotNull();
-    assertThat(exact.candidate().requestId()).isEqualTo(requestId);
-    assertThat(exact.candidate().invoice()).isEqualTo(invoice);
-    assertThat(exact.candidate().initialCommandAvailable()).isFalse();
+    if (consentPrecedesIntake) {
+      assertThat(exact.reconciliationOnly()).isFalse();
+      assertThat(exact.candidate()).isNotNull();
+      assertThat(exact.candidate().requestId()).isEqualTo(requestId);
+      assertThat(exact.candidate().invoice()).isEqualTo(invoice);
+      assertThat(exact.candidate().initialCommandAvailable()).isFalse();
+    } else {
+      assertThat(exact)
+          .isEqualTo(
+              new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
+    }
 
     var absent = new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, false);
     assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("pi_renewal")))
@@ -211,6 +223,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
 
   private static VerifiedEvent signedPaymentIntentEvent(String intentId) {
     var event = mock(VerifiedEvent.class);
+    when(event.providerEventId()).thenReturn("evt_" + intentId);
     when(event.eventType()).thenReturn("payment_intent.succeeded");
     when(event.rawPayload())
         .thenReturn(
@@ -720,9 +733,10 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   assertThat(values[0]).isEqualTo(originalId);
                   assertThat(values[1]).isEqualTo(invoice.subscriptionId());
                   assertThat(values[2]).isEqualTo(authorizationId);
-                  Instant validUntil = ((OffsetDateTime) values[5]).toInstant();
+                  assertThat(values[4]).isEqualTo(values[5]);
+                  Instant validUntil = ((OffsetDateTime) values[6]).toInstant();
                   if (commandClaimed
-                      || !databaseClaimTime.plusMillis((Long) values[4]).isBefore(validUntil))
+                      || !databaseClaimTime.plusMillis((Long) values[5]).isBefore(validUntil))
                     return 0;
                   commandClaimed = true;
                   return 1;
