@@ -473,10 +473,16 @@ class StripeHostingFirstInvoicePaymentClientTest {
 
   @Test
   void creditBalancePartialPaymentAndAmountChangesRefuseRatherThanFallback() {
+    String amountMismatch =
+        invoice("requires_confirmation")
+            .replace("\"total\":2400", "\"total\":2300")
+            .replace("\"amount_due\":2400", "\"amount_due\":2300")
+            .replace("\"amount_remaining\":2400", "\"amount_remaining\":2300")
+            .replace("\"amount\":2400", "\"amount\":2300");
     for (String response :
         List.of(
             invoice("succeeded").replace("\"amount_received\":2400", "\"amount_received\":2300"),
-            invoice("requires_confirmation").replace("\"amount_due\":2400", "\"amount_due\":2300"),
+            amountMismatch,
             invoice("requires_confirmation").replace("\"has_more\":false", "\"has_more\":true"),
             invoice("requires_confirmation")
                 .replace("\"lines\":{\"has_more\":false", "\"lines\":{\"has_more\":true"),

@@ -134,15 +134,28 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
     UUID confirmationId = candidate.requestId();
     UUID subscriptionId = invoice.subscriptionId();
+    var transactions = new LocalTransactions();
+    var redeliveryService =
+        new AccountHostingFirstInvoicePaymentService(
+            actors, reauthentication, payments, inbox, provider, verifier, lifecycle, transactions);
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.candidateForSignedEvent(event)).thenReturn(Optional.of(candidate));
     when(payments.completed(subscriptionId, lifecycleRequestId)).thenReturn(false, false, true);
     when(payments.retainedSuccess(subscriptionId))
-        .thenReturn(
-            Optional.empty(),
-            Optional.of(new RetainedSuccess(confirmationId, lifecycleRequestId, false, null)));
+        .thenAnswer(call ->
+            transactions.signedSuccessCommitted
+                ? Optional.of(new RetainedSuccess(confirmationId, lifecycleRequestId, false, null))
+                : Optional.empty());
+    doAnswer(
+            call -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+              transactions.signedSuccessPending = true;
+              return null;
+            })
+        .when(payments)
+        .retainSignedSuccess(event, observed);
     when(provider.observe(invoice)).thenReturn(observed);
     when(lifecycle.reconcile(
             lifecycleRequestId,
@@ -153,9 +166,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .thenThrow(new IllegalStateException("lifecycle interrupted"))
         .thenReturn(new TransitionResult(lifecycleRequestId, Outcome.COMMITTED, 5, null));
 
-    assertThatThrownBy(() -> service.completeSigned("signed", "header"))
+    assertThatThrownBy(() -> redeliveryService.completeSigned("signed", "header"))
         .hasMessage("lifecycle interrupted");
-    assertThat(service.completeSigned("signed", "header"))
+    assertThat(transactions.signedSuccessCommitted).isTrue();
+    assertThat(redeliveryService.completeSigned("signed", "header"))
         .isEqualTo(
             new AccountHostingFirstInvoicePaymentService.Completion(
                 "COMMITTED", confirmationId, null));
@@ -620,6 +634,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   private static final class LocalTransactions extends AbstractPlatformTransactionManager {
+    private boolean signedSuccessPending;
+    private boolean signedSuccessCommitted;
+
     @Override
     protected Object doGetTransaction() {
       return new Object();
@@ -629,9 +646,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     protected void doBegin(Object transaction, TransactionDefinition definition) {}
 
     @Override
-    protected void doCommit(DefaultTransactionStatus status) {}
+    protected void doCommit(DefaultTransactionStatus status) {
+      if (signedSuccessPending) {
+        signedSuccessCommitted = true;
+        signedSuccessPending = false;
+      }
+    }
 
     @Override
-    protected void doRollback(DefaultTransactionStatus status) {}
+    protected void doRollback(DefaultTransactionStatus status) {
+      signedSuccessPending = false;
+    }
   }
 }

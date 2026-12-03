@@ -231,6 +231,111 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   @Test
+  void providerHistoryTriggerRejectsHistoryWithoutSubscriptionLink() {
+    var fixture = fixture();
+    var creation = fixture.creation();
+    var attemptId = UUID.randomUUID();
+    var claim = fixture
+        .transaction()
+        .execute(status -> fixture.lifecycleRepository().claim(creation.requestId(), 1, attemptId));
+    assertThat(claim).isNotNull();
+    fixture
+        .transaction()
+        .execute(status -> fixture.lifecycleRepository().prepareProviderDispatch(
+            claim.claim(), UUID.randomUUID()));
+
+    assertThatThrownBy(() ->
+            fixture
+                .transaction()
+                .executeWithoutResult(status -> {
+                    fixture.jdbc().execute("SET CONSTRAINTS first_invoice_provider_history_custody IMMEDIATE");
+                    fixture
+                        .jdbc()
+                        .update(
+                            """
+                            INSERT INTO subscription_provider_history
+                                (provider_subscription_id, subscription_id, operation_kind,
+                                 request_id, provider_operation_id, role, effective_at, evidence_digest)
+                            VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical',
+                                    clock_timestamp(), ?)
+                            """,
+                            "sub_" + UUID.randomUUID().toString().replace("-", ""),
+                            creation.subscriptionId(),
+                            creation.requestId(),
+                            creation.subscriptionProvisioningRequestId(),
+                            "sha256:" + "a".repeat(64));
+                }))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_provider_link_custody");
+            });
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_provider_history", Integer.class))
+        .isZero();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT provider_subscription_id FROM subscription WHERE subscription_id = ?",
+                    String.class,
+                    creation.subscriptionId()))
+        .isNull();
+  }
+
+  @Test
+  void subscriptionLinkTriggerRejectsLinkWithoutProviderHistory() {
+    var fixture = fixture();
+    var creation = fixture.creation();
+    fixture
+        .transaction()
+        .execute(status ->
+            fixture.lifecycleRepository().claim(creation.requestId(), 1, UUID.randomUUID()));
+    String providerId = "sub_" + UUID.randomUUID().toString().replace("-", "");
+
+    assertThatThrownBy(() ->
+            fixture
+                .transaction()
+                .executeWithoutResult(status -> {
+                    fixture.jdbc().execute("SET CONSTRAINTS first_invoice_subscription_link_custody IMMEDIATE");
+                    fixture
+                        .jdbc()
+                        .update(
+                            "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ? AND provider_subscription_id IS NULL",
+                            providerId,
+                            creation.subscriptionId());
+                }))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_provider_link_custody");
+            });
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT provider_subscription_id FROM subscription WHERE subscription_id = ?",
+                    String.class,
+                    creation.subscriptionId()))
+        .isNull();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_provider_history", Integer.class))
+        .isZero();
+  }
+
+  @Test
   void initialConsentRejectsDispatchOrVersionOneOutsideExactCommit(@TempDir Path custodyRoot) {
     var staleDispatch = fixture(custodyRoot);
     stampInitialDispatchInEarlierTransaction(staleDispatch);

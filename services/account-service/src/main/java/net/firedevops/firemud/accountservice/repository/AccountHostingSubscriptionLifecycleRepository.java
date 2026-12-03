@@ -398,7 +398,11 @@ public final class AccountHostingSubscriptionLifecycleRepository {
                 + " WHERE l.creation_request_id = ? AND l.state = 'PENDING'"
                 + " AND l.provisioning_attempt_id IS NOT NULL AND s.superseded_at IS NULL",
             creationId);
-    if (operation == null) return null;
+    if (operation == null) {
+      var original = intents.findCreation(creationId).orElse(null);
+      if (original == null) return null;
+      return committedProvisioningCancellationReplay(original);
+    }
     var original = intents.findCreation(creationId).orElseThrow();
     Record attempt =
         dsl.fetchOne(
@@ -410,6 +414,62 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     if (attempt == null)
       throw new FenceRejectedException("Retained provisioning attempt is absent");
     return resumeProvisioningCancellation(claim(original, attempt), operation);
+  }
+
+  /** Replays only the exact committed cancellation receipt owned by the original creation. */
+  private Preparation committedProvisioningCancellationReplay(
+      AccountSubscriptionCreationRecord original) {
+    Record operation =
+        dsl.fetchOne(
+            "SELECT * FROM subscription_lifecycle_operations WHERE creation_request_id = ? "
+                + "AND subscription_id = ? AND tenant_id = ? AND provisioning_attempt_id IS NOT NULL "
+                + "AND state = 'COMMITTED'",
+            original.requestId(),
+            original.subscriptionId(),
+            original.tenantId());
+    if (operation == null) return null;
+    if (operation.get("last_attempt_id", UUID.class) == null
+        || operation.get("provider_subscription_id", String.class) == null) {
+      throw new FenceRejectedException("Committed provisioning cancellation binding is incomplete");
+    }
+    Record attempt =
+        dsl.fetchOne(
+            "SELECT attempt_id FROM subscription_provisioning_attempts WHERE attempt_id = ? "
+                + "AND request_id = ? AND subscription_id = ?",
+            operation.get("provisioning_attempt_id", UUID.class),
+            original.requestId(),
+            original.subscriptionId());
+    if (attempt == null) {
+      throw new FenceRejectedException("Committed provisioning cancellation attempt is absent");
+    }
+    Record receipt =
+        dsl.fetchOne(
+            "SELECT * FROM subscription_lifecycle_receipts WHERE request_id = ?",
+            operation.get("request_id", UUID.class));
+    byte[] payload = receipt == null ? null : receipt.get("receipt_payload", byte[].class);
+    long reservedVersion = operation.get("reserved_row_version", Long.class);
+    if (receipt == null
+        || !operation.get("request_id", UUID.class).equals(receipt.get("request_id", UUID.class))
+        || !original.subscriptionId().equals(receipt.get("subscription_id", UUID.class))
+        || !original.tenantId().equals(receipt.get("tenant_id", UUID.class))
+        || !operation
+            .get("request_digest", String.class)
+            .equals(receipt.get("request_digest", String.class))
+        || !"canceled".equals(receipt.get("status", String.class))
+        || !operation
+            .get("provider_subscription_id", String.class)
+            .equals(receipt.get("provider_subscription_id", String.class))
+        || !operation
+            .get("last_attempt_id", UUID.class)
+            .equals(receipt.get("attempt_id", UUID.class))
+        || reservedVersion == Long.MAX_VALUE
+        || reservedVersion + 1 != receipt.get("subscription_row_version", Long.class)
+        || payload == null
+        || !AccountHostingSubscriptionLifecycleEvidence.digest(payload)
+            .equals(receipt.get("receipt_digest", String.class))) {
+      throw new FenceRejectedException("Committed provisioning cancellation receipt differs");
+    }
+    return preparationOutcome(operation);
   }
 
   private Preparation resumeProvisioningCancellation(ProvisioningClaim claim, Record operation) {

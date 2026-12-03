@@ -550,7 +550,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   void freshAuthorizationAfterExpiredConsentKeepsClaimedOriginalCommandUnrepeatable() {
     var f = new RenewalFixture();
     Instant priorAuthorizationExpiry = RenewalFixture.NOW.plusSeconds(115);
-    f.seedAuthorization(UUID.randomUUID(), 1, priorAuthorizationExpiry);
+    f.seedAuthorization(f.originalId, 1, priorAuthorizationExpiry);
     when(f.clock.instant()).thenReturn(priorAuthorizationExpiry.plusSeconds(1));
     when(f.evidence.issuedAt()).thenReturn(priorAuthorizationExpiry.plusSeconds(1));
     f.commandClaimed = true;
@@ -849,13 +849,12 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       String paymentMethod,
       long billingPolicyVersion,
       Instant expiresAt) {
-    UUID id = UUID.fromString("d4bc0143-4bf9-48ac-86a7-88f422146cfa");
     return new AccountHostingFirstInvoicePayment(
-        id,
-        id,
-        id,
-        id,
-        id,
+        UUID.fromString("d4bc0143-4bf9-48ac-86a7-88f422146cfa"),
+        UUID.fromString("8ea707d6-b84d-4b7b-81eb-cfcbf3d76a65"),
+        UUID.fromString("e02a299e-b77e-4bde-8491-2e60de95227e"),
+        UUID.fromString("663ee9c1-e081-46ad-aea1-3e0d3d1669d9"),
+        UUID.fromString("c354a057-e35a-4a11-a811-bb5f8db00da0"),
         1,
         "sub_exact",
         "cus_exact",
