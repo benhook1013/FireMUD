@@ -236,20 +236,22 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   @Test
   void firstAuthorizationCannotOutliveItsExactOriginalConsent(@TempDir Path custodyRoot) {
     var shortenedConsent = fixture(custodyRoot);
+    // The owner calculates the version-one deadline before inserting consent. Shorten only
+    // the stored consent so the subsequent authorization insert must compare both deadlines.
     shortenOriginalConsentForTest(shortenedConsent);
 
     assertThatThrownBy(() ->
             shortenedConsent
                 .awaitFirstInvoice()
-                .prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
+                .prepareConfirmationDispatch(
+                    CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
         .rootCause()
         .isInstanceOfSatisfying(
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "First-invoice authorization requires fresh exact consumed consent and current version");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_initial_authorization_deadline");
             });
     assertThat(
             shortenedConsent
@@ -283,7 +285,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
     var dispatch =
         nominal
             .awaitFirstInvoice()
-            .prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+            .prepareConfirmationDispatch(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     assertThat(
             nominal
                 .jdbc()
@@ -507,15 +509,15 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
     assertThatThrownBy(() ->
             fixture
                 .awaitFirstInvoice()
-                .prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
+                .prepareConfirmationDispatch(
+                    CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
         .rootCause()
         .isInstanceOfSatisfying(
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "Initial first-invoice consent must commit with its exact dispatch and authorization version 1");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_initial_checkout_complete");
             });
     assertThat(
             fixture
