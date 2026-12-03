@@ -1347,11 +1347,14 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var leases = new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog);
     byte[] successorLease = admin.get(ascii(successor.grant.key()));
     assertThat(successorLease).isNotNull();
+    long successorLeaseExpiry = admin.pexpiretime(ascii(successor.grant.key()));
+    assertThat(successorLeaseExpiry).isGreaterThan(CLOCK.millis());
     // Present the actual predecessor grant to the same renewal path used by an incumbent.
     assertThatThrownBy(() -> leases.renew(original.grant, Duration.ofSeconds(30)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Canonical Game Session region lease is unavailable");
     assertThat(admin.get(ascii(successor.grant.key()))).containsExactly(successorLease);
+    assertThat(admin.pexpiretime(ascii(successor.grant.key()))).isEqualTo(successorLeaseExpiry);
     leases.requireCurrent(successor.grant);
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))

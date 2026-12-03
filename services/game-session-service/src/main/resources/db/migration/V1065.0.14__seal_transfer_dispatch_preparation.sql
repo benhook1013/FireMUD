@@ -32,6 +32,7 @@ BEGIN
        OR OLD.fence_readback IS NOT NULL OR OLD.fence_prepare_seal IS NOT NULL
        OR (OLD.fence_dispatch_id IS NOT NULL AND OLD.fence_prepare_ids IS NULL)
        OR NEW.fence_prepare_ids IS NULL OR NEW.fence_dispatch_id IS NULL
+       OR (cardinality(NEW.fence_prepare_ids)>0 AND array_lower(NEW.fence_prepare_ids,1)<>1)
        OR array_position(NEW.fence_prepare_ids,NULL) IS NOT NULL
        OR cardinality(NEW.fence_prepare_ids)>16
        OR (SELECT count(DISTINCT x) FROM unnest(NEW.fence_prepare_ids) x)<>cardinality(NEW.fence_prepare_ids) THEN

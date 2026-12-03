@@ -474,12 +474,14 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void expiredObservationSkipsTheSecondSourceRead() {
     var fixture = new Fixture();
-    fixture.ttl = Duration.ofMillis(100);
-    fixture.afterSign = () -> fixture.now.set(NOW + 100L);
-    assertThatThrownBy(() -> fixture.observe(NOW + 1_000L))
+    // The controlled wall clock expires the signed receipt, independent of the RPC timeout test.
+    fixture.ttl = Duration.ofSeconds(3);
+    fixture.afterSign = () -> fixture.now.set(NOW + fixture.ttl.toMillis());
+    assertThatThrownBy(() -> fixture.observe(NOW + 5_000L))
         .isInstanceOf(
             CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException.class)
         .hasMessage("Protected observation is expired or out of window");
+    assertThat(fixture.channelCalls).hasValue(1);
     assertThat(fixture.sourceReads).hasValue(1);
   }
 
@@ -556,8 +558,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
             });
     try {
       assertThat(peerEntered.await(2, TimeUnit.SECONDS)).isTrue();
-      long deadline =
-          NOW + CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS;
+      long requestedMillis = 250L;
+      long startedAt = System.nanoTime();
+      long deadline = NOW + requestedMillis;
       var stopped = new java.util.concurrent.CompletableFuture<Void>();
       Thread.ofVirtual()
           .start(() -> {
@@ -573,7 +576,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           });
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(stopped).isNotDone();
-      stopped.get(7, TimeUnit.SECONDS);
+      stopped.get(2, TimeUnit.SECONDS);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt))
+          .as("caller returns at the explicit deadline, before the operation cap")
+          .isBetween(requestedMillis - 50L, requestedMillis + 500L);
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();

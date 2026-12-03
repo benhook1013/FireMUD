@@ -357,17 +357,20 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     } catch (RuntimeException unavailable) {
       throw new ObservationUnavailableException("Protected observation source is unavailable");
     }
+    long receivedAt = clock.millis();
     requireNoAmbientTransaction();
     if (signed == null) {
       throw new ObservationUnavailableException("Protected observation source returned no bytes");
     }
     VerifiedPayload payload = verifyObservation(signed, request, before);
-    long receivedAt = clock.millis();
-    if (receivedAt >= absoluteDeadlineMillis) {
+    long verifiedAt = clock.millis();
+    if (receivedAt >= absoluteDeadlineMillis || verifiedAt >= absoluteDeadlineMillis) {
       throw new ObservationUnavailableException("Protected observation deadline expired");
     }
     if (receivedAt < issuedAt
         || receivedAt >= expiresAt
+        || verifiedAt < issuedAt
+        || verifiedAt >= expiresAt
         || payload.observedAtEpochMillis() > receivedAt
         || observationDeadline.isExpired()) {
       throw new ObservationRejectedException("Protected observation is expired or out of window");

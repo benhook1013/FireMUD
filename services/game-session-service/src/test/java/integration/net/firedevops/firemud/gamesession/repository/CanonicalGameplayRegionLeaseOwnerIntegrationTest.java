@@ -201,6 +201,31 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
   }
 
+  @Test
+  void finiteInstallationDeadlineRequiresAnAdmittedOwner() {
+    var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+    var status = mock(CanonicalGameplayRegionRuntimeStatusRepository.class);
+    var redis = mock(CanonicalGameplayRegionLeaseRedisOwner.class);
+    var incarnation = mock(CanonicalGameplayRegionIncarnationSource.class);
+    var world = mock(CanonicalInitialPlayerLocationRegionResolver.class);
+    var owner =
+        new CanonicalGameplayRegionLeaseOwner(
+            inventory,
+            status,
+            redis,
+            incarnation,
+            world,
+            runtimeIdentity("finite-cutoff-without-owner"),
+            Duration.ofSeconds(30),
+            Clock.fixed(NOW, ZoneOffset.UTC));
+    assertThatThrownBy(() ->
+            owner.installForTransition(null, TRANSITION_ID, null, null, NOW.toEpochMilli() + 1000))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            "Canonical Game Session region owner requires current exact assignment and lease evidence");
+    org.mockito.Mockito.verifyNoInteractions(inventory, status, redis, incarnation, world);
+  }
+
   @org.junit.jupiter.params.ParameterizedTest(
       name = "initialization interrupted before SQL install: {0}")
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})

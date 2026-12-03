@@ -914,9 +914,18 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                     blockerPid, "game_session_canonical_binding_inventory_clock", handoff, 2_000))
             .as("PostgreSQL blocked the selected committed inventory read")
             .isTrue();
+        int blockedBackendPid =
+            blockedBackendPid(blockerPid, "game_session_canonical_binding_inventory_clock");
         assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(6, TimeUnit.SECONDS)))
             .as("four-second handoff cutoff plus 650 ms scheduling allowance")
             .isLessThanOrEqualTo(4650);
+        assertThat(completed.await(2, TimeUnit.SECONDS))
+            .as("the cancellation worker finishes the blocked statement while the table is locked")
+            .isTrue();
+        org.awaitility.Awaitility.await()
+            .alias("PostgreSQL stopped the exact blocked inventory read before lock release")
+            .atMost(2, TimeUnit.SECONDS)
+            .until(() -> !isInventoryReadActive(blockedBackendPid));
       } finally {
         try {
           releaseLockAndDrainHandoff(lock, context, workers);
@@ -985,6 +994,42 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         Thread.sleep(10);
       }
       return false;
+    }
+  }
+
+  private static int blockedBackendPid(int blockerPid, String table) throws Exception {
+    try (var connection =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var probe =
+            connection.prepareStatement(
+                "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
+                    + " AND state='active' AND ? = ANY(pg_blocking_pids(pid))"
+                    + " AND position(? in query) > 0 LIMIT 1")) {
+      probe.setQueryTimeout(1);
+      probe.setInt(1, blockerPid);
+      probe.setString(2, table);
+      try (var rows = probe.executeQuery()) {
+        if (!rows.next()) throw new AssertionError("Blocked inventory backend disappeared");
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static boolean isInventoryReadActive(int pid) throws Exception {
+    try (var connection =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var probe =
+            connection.prepareStatement(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=? AND state='active'"
+                    + " AND position('game_session_canonical_binding_inventory_clock' in query) > 0)")) {
+      probe.setQueryTimeout(1);
+      probe.setInt(1, pid);
+      try (var rows = probe.executeQuery()) {
+        rows.next();
+        return rows.getBoolean(1);
+      }
     }
   }
 
@@ -1191,7 +1236,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 sources.resolver,
                 transfer,
                 deadline()))
-        .isInstanceOf(IllegalStateException.class);
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(
+            "CanonicalGameplayOriginalNewCapacityExecutionOwner.readTransferFence");
     assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
         .containsExactly(physical);
     assertThat(sqlImage()).isEqualTo(retained);

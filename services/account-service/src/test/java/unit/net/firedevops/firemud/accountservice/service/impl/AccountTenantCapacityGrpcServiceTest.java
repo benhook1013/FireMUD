@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.matches;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -707,9 +708,15 @@ class AccountTenantCapacityGrpcServiceTest {
       verify(dsl, never()).fetchOne(reservationSql, reservationKey);
       verifyNoInteractions(statement);
     } else {
-      verify(dsl).fetchOne(reservationSql, reservationKey);
+      var orderedSql = inOrder(statement, dsl);
+      orderedSql.verify(statement).execute(matches("SET LOCAL statement_timeout = \\d+"));
+      orderedSql.verify(dsl).fetchOne(reservationSql, reservationKey);
       verify(statement).close();
     }
+    var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
+    verify(transactions).getTransaction(definition.capture());
+    assertThat(definition.getValue().getIsolationLevel())
+        .isEqualTo(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     verifyNoMoreInteractions(observer);
     verifyNoMoreInteractions(dsl);
   }
