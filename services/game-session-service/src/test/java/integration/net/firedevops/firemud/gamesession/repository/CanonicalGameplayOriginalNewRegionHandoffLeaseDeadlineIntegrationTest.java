@@ -230,7 +230,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             renewalCutoff,
             CanonicalGameplayOriginalNewCapacityExecutionBudget::operationDeadline);
 
-    assertThat(renewalCutoff.isBefore(admitted)).isFalse();
+    assertThat(admitted)
+        .as("the wall step neither shortens nor extends the frozen renewal cutoff")
+        .isBetween(renewalCutoff.offset(-10, TimeUnit.MILLISECONDS), renewalCutoff);
   }
 
   private static net.firedevops.firemud.common.runtime.RuntimeIdentity deadlineTestIdentity(
@@ -519,14 +521,13 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                       .isInstanceOf(IllegalStateException.class);
                   return System.nanoTime() - started;
                 }));
-        assertThat(
-                awaitBlockedQuery(
-                    backendPid(lock), "game_session_region_runtime_status", handoff, 2_000))
-            .as("handoff reached the blocked region status read")
-            .isPositive();
+        String table = "game_session_region_runtime_status";
+        int blockedPid = awaitBlockedQuery(backendPid(lock), table, handoff, 2_000);
+        assertThat(blockedPid).as("handoff reached the blocked region status read").isPositive();
         assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(7, TimeUnit.SECONDS)))
             .as("five-second handoff cap plus 750 ms scheduling allowance")
             .isLessThanOrEqualTo(5750);
+        awaitBackendReadStopped(blockedPid, table);
       } finally {
         releaseLockAndDrainHandoff(lock, context, workers);
       }
@@ -884,6 +885,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var locked = new CountDownLatch(1);
     var completed = new CountDownLatch(1);
     var reads = new AtomicInteger();
+    var originalWallCutoff = new java.util.concurrent.atomic.AtomicLong();
+    var originalMonotonicCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
+    var inventoryWallCutoff = new java.util.concurrent.atomic.AtomicLong();
+    var inventoryMonotonicCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
     var workers = Executors.newVirtualThreadPerTaskExecutor();
     try (var context = Context.ROOT.withCancellation();
         var lock =
@@ -940,9 +945,23 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                   .dsl()
                   .configuration()
                   .derive(new org.jooq.impl.DefaultExecuteListenerProvider(observer)));
+      var successorInventory =
+          org.mockito.Mockito.spy(new CanonicalGameplayBindingInventoryRepository(successorSql));
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                inventoryWallCutoff.set(invocation.getArgument(1, Long.class));
+                inventoryMonotonicCutoff.set(invocation.getArgument(2, Deadline.class));
+                return invocation.callRealMethod();
+              })
+          .when(successorInventory)
+          .withinTransferRead(
+              org.mockito.ArgumentMatchers.any(java.time.Clock.class),
+              org.mockito.ArgumentMatchers.anyLong(),
+              org.mockito.ArgumentMatchers.any(Deadline.class),
+              org.mockito.ArgumentMatchers.any());
       var successor =
           new CanonicalGameplayRegionLeaseOwner(
-              new CanonicalGameplayBindingInventoryRepository(successorSql),
+              successorInventory,
               new CanonicalGameplayRegionRuntimeStatusRepository(successorSql),
               new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog),
               CanonicalGameplayRegionOwnerCompositionFixture::controlledStableIncarnation,
@@ -958,6 +977,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 context.wrap(() -> {
                   long started = System.nanoTime();
                   long handoffDeadline = CLOCK.millis() + 4000;
+                  originalWallCutoff.set(handoffDeadline);
+                  originalMonotonicCutoff.set(Deadline.after(4_000, TimeUnit.MILLISECONDS));
                   assertThatThrownBy(() ->
                           successor.installForTransition(
                               null,
@@ -981,16 +1002,18 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         assertThat(blockedBackendPid)
             .as("PostgreSQL returned the PID of the selected blocked inventory read")
             .isPositive();
+        assertThat(inventoryWallCutoff).hasValue(originalWallCutoff.get());
+        assertThat(inventoryMonotonicCutoff.get())
+            .isNotNull()
+            .isLessThanOrEqualTo(originalMonotonicCutoff.get().offset(25, TimeUnit.MILLISECONDS));
         assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(6, TimeUnit.SECONDS)))
             .as("four-second handoff cutoff plus 650 ms scheduling allowance")
             .isLessThanOrEqualTo(4650);
+        awaitBackendReadStopped(
+            blockedBackendPid, "game_session_canonical_binding_inventory_clock");
         assertThat(completed.await(2, TimeUnit.SECONDS))
-            .as("the cancellation worker finishes the blocked statement while the table is locked")
+            .as("the JDBC statement exits while the table remains locked")
             .isTrue();
-        org.awaitility.Awaitility.await()
-            .alias("PostgreSQL stopped the exact blocked inventory read before lock release")
-            .atMost(2, TimeUnit.SECONDS)
-            .until(() -> !isInventoryReadActive(blockedBackendPid));
       } finally {
         try {
           releaseLockAndDrainHandoff(lock, context, workers);
@@ -1062,16 +1085,25 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     }
   }
 
-  private static boolean isInventoryReadActive(int pid) throws Exception {
+  private static void awaitBackendReadStopped(int pid, String table) {
+    // This bound is a polling watchdog. PostgreSQL may already have retired the connection.
+    org.awaitility.Awaitility.await()
+        .alias("PostgreSQL stopped the exact blocked read before lock release")
+        .atMost(3, TimeUnit.SECONDS)
+        .until(() -> !isReadActive(pid, table));
+  }
+
+  private static boolean isReadActive(int pid, String table) throws Exception {
     try (var connection =
             java.sql.DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
         var probe =
             connection.prepareStatement(
                 "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=? AND state='active'"
-                    + " AND position('game_session_canonical_binding_inventory_clock' in query) > 0)")) {
+                    + " AND position(? in query) > 0)")) {
       probe.setQueryTimeout(1);
       probe.setInt(1, pid);
+      probe.setString(2, table);
       try (var rows = probe.executeQuery()) {
         rows.next();
         return rows.getBoolean(1);

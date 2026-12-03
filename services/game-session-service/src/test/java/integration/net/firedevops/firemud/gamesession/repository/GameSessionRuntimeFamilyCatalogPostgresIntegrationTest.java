@@ -1928,7 +1928,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "guard_gs_original_capacity_abort()",
               List.of(
                   "current_setting('transaction_isolation') <> 'read committed'",
-                  "c.account_send_state='MAY_HAVE_SENT'",
+                  "(c.account_send_state IS NULL OR c.account_send_state='MAY_HAVE_SENT')",
                   "Original capacity abort requires settlement of its possible send")));
       assertCapacityTransferTriggerShapes(f);
       var insertGuard = f.routines().get("guard_gs_capacity_evidence_charge()");
@@ -2033,8 +2033,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                       guards.keySet().stream(), java.util.stream.Stream.of(abortTrigger))
                   .toList());
       assertThat(installedGuards).containsAllEntriesOf(guards);
-      assertThat(installedGuards.get(abortTrigger))
-          .contains("new.status", "'ABORTED'", "guard_gs_original_capacity_abort()");
+      String installedAbortDefinition = installedGuards.get(abortTrigger);
+      assertThat(installedAbortDefinition)
+          .contains(
+              "WHEN (old.status::text = 'PROVISIONAL'::text"
+                  + " AND new.status::text = 'ABORTED'::text"
+                  + " AND old.original_new_candidate_digest IS NOT NULL)"
+                  + " EXECUTE FUNCTION guard_gs_original_capacity_abort()");
       var installedAbortTrigger =
           f.dsl.fetchSingle(
               "SELECT t.tgtype::integer AS event_mask,t.tgenabled::text AS enabled,"

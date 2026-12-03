@@ -228,9 +228,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         beforeEffects = afterRecovery;
       }
 
+      Deadline credentialDeadline =
+          admissionDeadline.minimum(operationDeadline(absoluteDeadlineMillis));
       try (OriginalNewCredential credential =
           accountClient.issueOriginalNewBoundGameplayCredential(
-              originalLoginJwt, originalLeaseBytes, admissionDeadline)) {
+              originalLoginJwt, originalLeaseBytes, credentialDeadline)) {
         requireDeadline(absoluteDeadlineMillis);
         requireCredentialLease(source, originalDecision, credential);
         try (CanonicalGameplayOriginalNewAuthenticatedSession.Template template =
