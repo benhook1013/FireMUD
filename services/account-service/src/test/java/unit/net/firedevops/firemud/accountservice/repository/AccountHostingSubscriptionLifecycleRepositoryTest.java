@@ -82,7 +82,12 @@ class AccountHostingSubscriptionLifecycleRepositoryTest {
     assertThatThrownBy(() -> repository.requireNoRetainedPositiveCompletionGaps(2))
         .hasMessageContaining("HOSTING_ACTIVATION_UNAVAILABLE");
     repository.requireNoRetainedPositiveCompletionGaps(2);
-    verify(query, org.mockito.Mockito.times(3)).queryTimeout(2);
+    var reads = org.mockito.Mockito.inOrder(query);
+    for (int read = 0; read < 3; read++) {
+      reads.verify(query).queryTimeout(2);
+      reads.verify(query).fetchOne();
+    }
+    reads.verifyNoMoreInteractions();
     when(query.fetchOne()).thenReturn(null);
     assertThatThrownBy(() -> repository.requireNoRetainedPositiveCompletionGaps(2))
         .isInstanceOf(NullPointerException.class);

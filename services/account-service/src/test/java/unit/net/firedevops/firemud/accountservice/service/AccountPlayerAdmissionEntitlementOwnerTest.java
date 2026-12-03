@@ -246,6 +246,20 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
   }
 
   @Test
+  void capacityCaptureRejectsDelegationExpiredAtDatabaseStamp() throws Exception {
+    Instant callerDeadline = NOW.plusSeconds(30);
+    Fixture f = new Fixture(false, "SHARED", callerDeadline);
+    f.databaseTime.set(callerDeadline);
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class)
+        .hasMessage("ENTITLEMENT_UNAVAILABLE: current player source evidence is unavailable")
+        .hasNoCause();
+    assertThat(f.retainedCapacity).isEmpty();
+    assertThat(f.transactions.events).containsExactly("begin", "commit", "begin", "rollback");
+  }
+
+  @Test
   void capacityCaptureRejectsPaidReceiptExpiredAtDatabaseStamp() throws Exception {
     Fixture f = new Fixture(true);
     when(f.sources.readCurrentSourceSelection(TENANT))
@@ -621,6 +635,32 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     f.transactions.afterThirdCommit = () -> f.time.set(callerDeadline);
     assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
+    assertThat(f.transactions.events)
+        .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
+  }
+
+  @Test
+  void finalDatabaseSampleCanAgePastDelegationDeadlineBeforePublication() throws Exception {
+    Instant callerDeadline = NOW.plusSeconds(5);
+    Fixture f = new Fixture(false, "SHARED", callerDeadline);
+    f.transactions.afterSecondCommit = () -> f.databaseTime.set(callerDeadline.minusMillis(1));
+    f.transactions.afterThirdCommit =
+        () -> {
+          try {
+            assertThat(
+                    new java.util.concurrent.CountDownLatch(1)
+                        .await(10, java.util.concurrent.TimeUnit.MILLISECONDS))
+                .isFalse();
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("The controlled commit wait was interrupted", interrupted);
+          }
+        };
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
+    assertThat(f.time.get()).isBefore(callerDeadline);
+    assertThat(f.databaseTime.get()).isBefore(callerDeadline);
     assertThat(f.transactions.events)
         .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
   }
@@ -1247,6 +1287,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
               return owner;
             }
             if (sql.startsWith("SELECT account_uuid FROM accounts WHERE account_uuid = ?")) {
+              assertThat(sql).endsWith("FOR UPDATE");
               Object[] values = (Object[]) invocation.getRawArguments()[1];
               UUID accountId = (UUID) values[0];
               accountLocks.add(accountId);

@@ -67,7 +67,7 @@ public final class AccountTenantCapacityRepository {
     retainedEvaluation(evidence);
   }
 
-  /** Returns the original application-clock cutoff for an exact fresh paid evaluation. */
+  /** Returns the retained application-clock cutoff. The caller must check evaluation freshness. */
   public Instant requireRetainedOriginalPaidCutoff(Evidence evidence) {
     OffsetDateTime cutoff =
         retainedEvaluation(evidence).get("original_paid_cutoff", OffsetDateTime.class);

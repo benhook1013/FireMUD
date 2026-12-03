@@ -39,16 +39,48 @@ import org.springframework.test.util.ReflectionTestUtils;
 class StripeFirstInvoiceHttpClientTest {
   @Test
   void cancelsASlowlyStreamingStripeBodyWithoutAnotherRequest() throws Exception {
-    var bodyBytesObserved = new AtomicBoolean();
+    var stopPeer = new AtomicBoolean();
+    var initialBodyBytesDelivered = new CompletableFuture<Void>();
+    var loopbackSetupTimeout = Duration.ofSeconds(8);
+    var bodyTimeout = Duration.ofSeconds(2);
     try (var server = new ServerSocket();
         var serverExecutor = Executors.newSingleThreadExecutor();
-        var transport = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build()) {
+        var transport = HttpClient.newBuilder().connectTimeout(loopbackSetupTimeout).build()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
-      server.setSoTimeout(5_000);
+      server.setSoTimeout(Math.toIntExact(loopbackSetupTimeout.toMillis()));
+      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), bodyTimeout);
+      var observedTransport = mock(HttpClient.class);
+      when(observedTransport.sendAsync(
+              any(HttpRequest.class),
+              org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
+          .thenAnswer(invocation -> {
+            HttpRequest request = invocation.getArgument(0);
+            HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
+            // Start the client's body wait only after the real peer has sent body bytes.
+            var loopbackRequest =
+                HttpRequest.newBuilder(request, (name, value) -> true)
+                    .timeout(loopbackSetupTimeout)
+                    .build();
+            var exchange =
+                transport.sendAsync(
+                    loopbackRequest,
+                    response ->
+                        observeBodyBytes(handler.apply(response), initialBodyBytesDelivered));
+            initialBodyBytesDelivered.get(loopbackSetupTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            return exchange;
+          });
+      ReflectionTestUtils.setField(client, "transport", observedTransport);
+      var stripe =
+          com.stripe.StripeClient.builder()
+              .setApiKey("sk_test_controlled")
+              .setApiBase("http://127.0.0.1:" + server.getLocalPort())
+              .setMaxNetworkRetries(0)
+              .setHttpClient(client)
+              .build();
       var peerClosed =
           serverExecutor.submit(() -> {
             try (var peer = server.accept()) {
-              peer.setSoTimeout(5_000);
+              peer.setSoTimeout(Math.toIntExact(loopbackSetupTimeout.toMillis()));
               var inbound =
                   new BufferedReader(
                       new InputStreamReader(peer.getInputStream(), StandardCharsets.US_ASCII));
@@ -70,10 +102,9 @@ class StripeFirstInvoiceHttpClientTest {
               // Keep making progress with valid JSON whitespace chunks. The provider deadline,
               // rather than an idle socket, must end this otherwise-live response body.
               peer.setSoTimeout(20);
-              long fixtureDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
               byte[] chunk = "1\r\n \r\n".getBytes(StandardCharsets.US_ASCII);
               boolean canStream = true;
-              while (System.nanoTime() - fixtureDeadline < 0) {
+              while (!stopPeer.get()) {
                 try {
                   assertThat(inbound.read())
                       .as("the client sent no more request data after its headers")
@@ -96,40 +127,34 @@ class StripeFirstInvoiceHttpClientTest {
               return false;
             }
           });
-      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), Duration.ofSeconds(2));
-      var observedTransport = mock(HttpClient.class);
-      when(observedTransport.sendAsync(
-              any(HttpRequest.class),
-              org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
-          .thenAnswer(invocation -> {
-            HttpRequest request = invocation.getArgument(0);
-            HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
-            return transport.sendAsync(
-                request, response -> observeBodyBytes(handler.apply(response), bodyBytesObserved));
-          });
-      ReflectionTestUtils.setField(client, "transport", observedTransport);
-      var stripe =
-          com.stripe.StripeClient.builder()
-              .setApiKey("sk_test_controlled")
-              .setApiBase("http://127.0.0.1:" + server.getLocalPort())
-              .setMaxNetworkRetries(0)
-              .setHttpClient(client)
-              .build();
-      assertTimeoutPreemptively(
-          Duration.ofSeconds(5),
-          () ->
-              assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
-                  .isInstanceOf(ApiConnectionException.class)
-                  .hasMessageContaining("First-invoice provider response deadline expired")
-                  .hasCauseInstanceOf(TimeoutException.class));
-      assertThat(bodyBytesObserved.get()).as("the client received the initial body bytes").isTrue();
-      assertThat(peerClosed.get(5, TimeUnit.SECONDS))
-          .as("the real client closed the peer connection after receiving body bytes")
-          .isTrue();
-      verify(observedTransport)
-          .sendAsync(
-              any(HttpRequest.class),
-              org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any());
+      try {
+        assertTimeoutPreemptively(
+            loopbackSetupTimeout.plus(bodyTimeout).plusSeconds(2),
+            () ->
+                assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
+                    .isInstanceOf(ApiConnectionException.class)
+                    .hasMessageContaining("First-invoice provider response deadline expired")
+                    .hasCauseInstanceOf(TimeoutException.class));
+        assertThat(peerClosed.get(5, TimeUnit.SECONDS))
+            .as("the real client closed the peer connection after receiving body bytes")
+            .isTrue();
+        server.setSoTimeout(250);
+        assertThatThrownBy(
+                () -> {
+                  try (var unexpected = server.accept()) {
+                    throw new AssertionError(
+                        "Unexpected second connection from " + unexpected.getRemoteSocketAddress());
+                  }
+                })
+            .as("no second connection reached the server after the first closed")
+            .isInstanceOf(SocketTimeoutException.class);
+        verify(observedTransport)
+            .sendAsync(
+                any(HttpRequest.class),
+                org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any());
+      } finally {
+        stopPeer.set(true);
+      }
     }
   }
 
@@ -206,7 +231,7 @@ class StripeFirstInvoiceHttpClientTest {
   }
 
   private static <T> HttpResponse.BodySubscriber<T> observeBodyBytes(
-      HttpResponse.BodySubscriber<T> delegate, AtomicBoolean bodyBytesObserved) {
+      HttpResponse.BodySubscriber<T> delegate, CompletableFuture<Void> initialBodyBytesDelivered) {
     return new HttpResponse.BodySubscriber<>() {
       @Override
       public CompletionStage<T> getBody() {
@@ -222,7 +247,7 @@ class StripeFirstInvoiceHttpClientTest {
       public void onNext(List<ByteBuffer> chunks) {
         boolean receivedBytes = chunks.stream().anyMatch(ByteBuffer::hasRemaining);
         delegate.onNext(chunks);
-        if (receivedBytes) bodyBytesObserved.set(true);
+        if (receivedBytes) initialBodyBytesDelivered.complete(null);
       }
 
       @Override

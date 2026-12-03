@@ -8,6 +8,10 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.codec.ByteArrayCodec;
+import io.lettuce.core.event.command.CommandListener;
+import io.lettuce.core.event.command.CommandSucceededEvent;
+import io.lettuce.core.protocol.CommandType;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -16,14 +20,21 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -31,8 +42,10 @@ import org.jooq.DSLContext;
 import org.jooq.ExecuteContext;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultExecuteListener;
+import org.jooq.impl.DefaultExecuteListenerProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.postgresql.util.PSQLException;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -82,6 +95,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(proof.executionState(original)).isEqualTo("INSTALL_DISPATCHED");
 
       var beforeDenial = readCharge(proof, original);
+      assertThat(beforeDenial).containsEntry("account_denial_id", null);
       var decision = proof.fixture.recordOriginalAccountAbort().originalDecision();
       var client = mock(AccountTenantCapacityClient.class);
       var coordinator =
@@ -90,7 +104,24 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThatThrownBy(() ->
               coordinator.completeOriginalNew(
                   decision, "unused", installed, 120_000L, transferDeadline(), original.request()))
-          .isInstanceOf(IllegalStateException.class);
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage(
+              "Original NEW final admission could not be safely confirmed; retry the exact original operation")
+          .cause()
+          .isInstanceOfSatisfying(
+              CanonicalGameplayBindingInventoryConflictException.class,
+              refusal -> {
+                assertThat(refusal)
+                    .hasMessage(
+                        "Only a provisional or committed original NEW can be a final source");
+                var suppressed = refusal.getSuppressed();
+                assertThat(suppressed).hasSize(1);
+                assertThat(suppressed[0])
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Original NEW capacity evidence budget is unavailable")
+                    .hasStackTraceContaining(
+                        "CanonicalGameplayCapacityEvidenceBudget.readRetainedDenial");
+              });
       verifyNoInteractions(client);
       assertThat(readCharge(proof, original)).isEqualTo(beforeDenial);
       assertThat(proof.executionState(original)).isEqualTo("INSTALL_DISPATCHED");
@@ -146,6 +177,21 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   void restoredPreparedReceiptCannotReapplyAfterDurableIssuance() throws Exception {
     try (var proof = new TransferSqlProof();
         var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
+      var applySubmissions = new AtomicInteger();
+      var recoveringRetainedReceipt = new AtomicBoolean();
+      var legacyFencesDuringRecovery = new AtomicInteger();
+      var observedRedis =
+          recordingTransferRedis(
+              proof.redis,
+              (action, cutoff) -> {
+                if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
+              },
+              () -> {
+                if (recoveringRetainedReceipt.get()) legacyFencesDuringRecovery.incrementAndGet();
+              });
+      var originalCapacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       proof.seedUndeliveredDispatch(proof.execution);
       UUID id = proof.begin();
       var item =
@@ -157,12 +203,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           budget -> {
             var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
             var dispatch = proof.transfers.fenceDispatch(item, before);
-            proof
-                .capacity(proof.sql)
-                .forTransferBudget(budget)
-                .fenceForTransfer(item, dispatch, deadline);
+            originalCapacity.forTransferBudget(budget).fenceForTransfer(item, dispatch, deadline);
             return null;
           });
+      assertThat(applySubmissions.getAndSet(0)).as("initial APPLY submission").isOne();
       byte[] receipt =
           ascii(
               "session:game:capacity-transfer-receipt:{"
@@ -178,7 +222,16 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.losePhysicalExecution(item.execution());
       String retained = proof.itemImage(id);
       proof.recreateTransferOwners();
-      assertThatThrownBy(() -> proof.fence(item)).isInstanceOf(IllegalStateException.class);
+      recoveringRetainedReceipt.set(true);
+      var recoveredCapacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
+      assertThatThrownBy(() -> proof.fence(item, recoveredCapacity))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(legacyFencesDuringRecovery.get())
+          .as("receipt recovery observes retained state without a legacy FENCE submission")
+          .isZero();
+      assertThat(applySubmissions.get()).as("APPLY submissions during recovery").isZero();
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThatThrownBy(() ->
@@ -307,6 +360,18 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var broken =
           new CanonicalGameplayRegionOwnerTransferRepository(
               DSL.using(proof.sql.configuration().derive(provider)), proof.clock, proof.tags);
+      var applySubmissions = new AtomicInteger();
+      var legacyFenceSubmissions = new AtomicInteger();
+      var observedRedis =
+          recordingTransferRedis(
+              proof.redis,
+              (action, cutoff) -> {
+                if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
+              },
+              legacyFenceSubmissions::incrementAndGet);
+      var capacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       long deadline = transferDeadline();
       assertThatThrownBy(() ->
               broken.within(
@@ -315,14 +380,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                     var before =
                         proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
                     var dispatch = broken.fenceDispatch(item, before);
-                    return proof
-                        .capacity(proof.sql)
+                    return capacity
                         .forTransferBudget(budget)
                         .fenceForTransfer(item, dispatch, deadline);
                   }))
           .isInstanceOf(RuntimeException.class)
           .hasStackTraceContaining("Controlled lost APPLY issuance commit acknowledgement");
       assertThat(failed).isTrue();
+      assertThat(applySubmissions.get()).as("APPLY after ambiguous commit").isZero();
+      assertThat(legacyFenceSubmissions.get()).as("legacy FENCE after ambiguous commit").isZero();
       assertThat(
               proof
                   .sql
@@ -334,7 +400,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
       String retained = proof.itemImage(id);
       proof.recreateTransferOwners();
-      assertThatThrownBy(() -> proof.fence(item)).isInstanceOf(IllegalStateException.class);
+      var recreatedCapacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
+      assertThatThrownBy(() -> proof.fence(item, recreatedCapacity))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(applySubmissions.get()).as("APPLY on recreated-owner retry").isZero();
+      assertThat(legacyFenceSubmissions.get()).as("legacy FENCE on recreated-owner retry").isZero();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
     }
@@ -350,21 +422,6 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     var listener =
         new DefaultExecuteListener() {
           @Override
-          public void executeStart(ExecuteContext context) {
-            String statement = context.sql();
-            if (statement != null && statement.contains("SET fence_apply_issued=true")) {
-              try (var query = context.connection().createStatement();
-                  var rows = query.executeQuery("SELECT pg_backend_pid()")) {
-                assertThat(rows.next()).isTrue();
-                claimBackendPid.compareAndSet(0, rows.getInt(1));
-              } catch (java.sql.SQLException failure) {
-                throw new IllegalStateException(
-                    "Could not identify the APPLY claim connection", failure);
-              }
-            }
-          }
-
-          @Override
           public void executeEnd(ExecuteContext context) {
             String statement = context.sql();
             if (statement != null
@@ -372,6 +429,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 && context.rows() == 1) {
               issued.incrementAndGet();
               if (claimUpdated.getCount() != 0) {
+                try (var query = context.connection().createStatement();
+                    var rows = query.executeQuery("SELECT pg_backend_pid()")) {
+                  assertThat(rows.next()).isTrue();
+                  claimBackendPid.set(rows.getInt(1));
+                } catch (java.sql.SQLException failure) {
+                  throw new IllegalStateException(
+                      "Could not identify the APPLY claim connection", failure);
+                }
                 claimUpdated.countDown();
                 try {
                   if (!releaseClaim.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
@@ -403,73 +468,72 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var item =
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.capture(id).getFirst());
-      var sealed =
-          proof.transfers.within(
-              transferDeadline(),
-              budget -> {
-                var before =
-                    proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
-                var first = proof.transfers.fenceDispatch(item, before);
-                var redisOwner =
-                    new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                        proof.redis,
-                        proof.scripts,
-                        proof.clock,
-                        proof.tags.forCapacityExecution(budget),
-                        () ->
-                            CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
-                                proof.redis, budget),
-                        budget::remainingMillis,
-                        budget::awaitAsyncClose);
-                var prepared =
-                    redisOwner.prepareTransferReceipt(
-                        item.execution(),
-                        item.candidate(),
-                        item.assignment(),
-                        first,
-                        budget.absoluteDeadlineMillis());
-                first.seal(prepared);
-                var second = proof.transfers.fenceDispatch(item, before);
-                assertThat(second.sealedNonce()).isEqualTo(first.sealedNonce());
-                return java.util.List.of(first, second);
-              });
+      proof.transfers.within(
+          transferDeadline(),
+          budget -> {
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+            var first = proof.transfers.fenceDispatch(item, before);
+            var redisOwner =
+                new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                    proof.redis,
+                    proof.scripts,
+                    proof.clock,
+                    proof.tags.forCapacityExecution(budget),
+                    () ->
+                        CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
+                            proof.redis, budget),
+                    budget::remainingMillis,
+                    budget::awaitAsyncClose);
+            var prepared =
+                redisOwner.prepareTransferReceipt(
+                    item.execution(),
+                    item.candidate(),
+                    item.assignment(),
+                    first,
+                    budget.absoluteDeadlineMillis());
+            first.seal(prepared);
+            return null;
+          });
+      var callersReady = new java.util.concurrent.CyclicBarrier(2);
       var ready = new java.util.concurrent.CountDownLatch(2);
       var start = new java.util.concurrent.CountDownLatch(1);
       try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
-        java.util.function.Function<
-                CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch,
-                java.util.concurrent.Callable<Boolean>>
-            race =
-                dispatch ->
-                    () -> {
+        java.util.concurrent.Callable<Boolean> race =
+            () -> {
+              callersReady.await(10, TimeUnit.SECONDS);
+              try {
+                long deadline = transferDeadline();
+                proof.transfers.within(
+                    deadline,
+                    budget -> {
+                      var before =
+                          proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+                      var dispatch = proof.transfers.fenceDispatch(item, before);
+                      assertThat(dispatch.sealed()).isTrue();
                       ready.countDown();
-                      if (!start.await(10, java.util.concurrent.TimeUnit.SECONDS))
-                        throw new AssertionError("race start timed out");
                       try {
-                        long deadline = transferDeadline();
-                        proof.transfers.within(
-                            deadline,
-                            budget -> {
-                              var before =
-                                  proof.receiver.observeForRegionOwnerTransfer(
-                                      id, item.ordinal(), deadline);
-                              var actual =
-                                  capacity
-                                      .forTransferBudget(budget)
-                                      .fenceForTransfer(item, dispatch, deadline);
-                              var after =
-                                  proof.receiver.observeForRegionOwnerTransfer(
-                                      id, item.ordinal(), deadline);
-                              proof.transfers.retainFence(item, actual, before, after);
-                              return null;
-                            });
-                        return true;
-                      } catch (IllegalStateException held) {
-                        return false;
+                        if (!start.await(budget.remainingMillis(), TimeUnit.MILLISECONDS))
+                          throw new AssertionError("race start timed out");
+                      } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("race start was interrupted", interrupted);
                       }
-                    };
-        var first = executor.submit(race.apply(sealed.getFirst()));
-        var second = executor.submit(race.apply(sealed.getLast()));
+                      var actual =
+                          capacity
+                              .forTransferBudget(budget)
+                              .fenceForTransfer(item, dispatch, deadline);
+                      var after =
+                          proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+                      proof.transfers.retainFence(item, actual, before, after);
+                      return null;
+                    });
+                return true;
+              } catch (IllegalStateException held) {
+                return false;
+              }
+            };
+        var first = executor.submit(race);
+        var second = executor.submit(race);
         assertThat(ready.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
         start.countDown();
         try {
@@ -625,6 +689,37 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(commands.get()).isEqualTo(2);
       assertThat(proof.itemImage(id)).doesNotContain("\"fence_readback\": null");
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+
+      var scriptLoads = new AtomicInteger();
+      var observations = new AtomicInteger();
+      var setup =
+          new CommandListener() {
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.SCRIPT) scriptLoads.incrementAndGet();
+              if (event.getCommand().getType() == CommandType.EVALSHA)
+                observations.incrementAndGet();
+            }
+          };
+      proof.redis.addListener(setup);
+      try {
+        long readbackDeadline = transferDeadline();
+        proof.transfers.within(
+            readbackDeadline,
+            budget ->
+                proof
+                    .capacity(proof.sql)
+                    .forTransferBudget(budget)
+                    .withTransferReadback(reader -> {
+                      reader.readTransferFence(item, readbackDeadline);
+                      reader.readTransferFence(item, readbackDeadline);
+                      return null;
+                    }));
+      } finally {
+        proof.redis.removeListener(setup);
+      }
+      assertThat(scriptLoads).hasValue(1);
+      assertThat(observations).hasValue(2);
     }
   }
 
@@ -727,10 +822,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             io.lettuce.core.api.async.RedisAsyncCommands.class.getClassLoader(),
             new Class<?>[] {io.lettuce.core.api.async.RedisAsyncCommands.class},
             (proxy, method, arguments) -> {
-              if (!"evalsha".equals(method.getName())
-                  || arguments.length != 4
-                  || !(arguments[3] instanceof byte[][] values)
-                  || values.length != 9) return invokeRedis(actual, method, arguments);
+              var values = transferSubmissionArguments(method, arguments);
+              if (values != null && isLegacyFence(values)) {
+                throw new AssertionError("Forward recovery submitted a legacy FENCE");
+              }
+              if (values == null || values.length != 9) {
+                return invokeRedis(actual, method, arguments);
+              }
               // Do not stringify, retain, or render any argument; classify only the action.
               ReceiptAction action = null;
               for (var candidate : ReceiptAction.values()) {
@@ -743,10 +841,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               }
               var outcome = completed.get(index);
               var result = (io.lettuce.core.RedisFuture<?>) invokeRedis(actual, method, arguments);
+              boolean committed =
+                  expectedCode
+                      == CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
+                          .CAPACITY_EXECUTION_COMMITTED_OBSERVED;
               result.whenComplete((value, failure) -> {
                 if (failure == null
                     && value instanceof List<?> row
-                    && row.size() == 3
+                    && row.size() == (committed ? 4 : 3)
+                    && (!committed || row.get(3) instanceof byte[] metadata && metadata.length > 0)
                     && Long.valueOf(expectedCode).equals(row.get(0))
                     && row.get(2) instanceof byte[] state
                     && java.util.Arrays.equals(ascii("APPLIED"), state)) {
@@ -932,45 +1035,86 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void freshPrechargeReclaimsOneExpiredUnclaimedSlotWithoutTouchingAccount() throws Exception {
-    try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
-      UUID expiredAttempt = proof.execution.request().admissionAttemptId();
+    try (var proof =
+        new TransferSqlProof(
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TransferSqlProof.InitialCharge.DEFERRED)) {
+      var secondOrigin = proof.newIndependentControlledOriginExecution();
+      var first = proof.newControlledExecution(Duration.ofSeconds(5));
+      var shortObservation =
+          CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(
+              proof.sourceFor(secondOrigin), Clock.offset(proof.clock, Duration.ofSeconds(-10)));
+      var second =
+          new OriginalNewCapacityExecution(
+              shortObservation.request(),
+              shortObservation.reservation(),
+              secondOrigin.transitionId(),
+              secondOrigin.candidateDigest(),
+              secondOrigin.selectedOwnerId(),
+              secondOrigin.selectedOwnerFence());
+      assertThat(second.transitionId()).isNotEqualTo(first.transitionId());
+      assertThat(second.request().identity().requestId())
+          .isNotEqualTo(first.request().identity().requestId());
+      assertThat(second.request().identity().tenantId())
+          .isEqualTo(first.request().identity().tenantId());
+      proof.precharge(first);
+      proof.precharge(second);
+      UUID firstAttempt = first.request().admissionAttemptId();
+      UUID secondAttempt = second.request().admissionAttemptId();
       proof.sql.fetchSingle(
-          "SELECT pg_sleep(greatest(0,extract(epoch FROM account_send_evidence_expires_at"
+          "SELECT pg_sleep(greatest(0,extract(epoch FROM max(account_send_evidence_expires_at)"
               + " - clock_timestamp()))) FROM game_session_capacity_evidence_charge"
-              + " WHERE admission_attempt_id=?",
-          expiredAttempt);
+              + " WHERE admission_attempt_id IN (?, ?)",
+          firstAttempt,
+          secondAttempt);
+      String chargeRows =
+          "SELECT account_send_state, account_denial_id, account_unsent_released_at,"
+              + " account_send_evidence_expires_at <= clock_timestamp() AS expired,"
+              + " (to_jsonb(c) - 'account_send_state' - 'account_unsent_released_at')::text AS body"
+              + " FROM game_session_capacity_evidence_charge c"
+              + " WHERE admission_attempt_id IN (?, ?) ORDER BY admission_attempt_id";
+      var before = proof.sql.fetch(chargeRows, firstAttempt, secondAttempt).intoMaps();
+      assertThat(before)
+          .hasSize(2)
+          .allSatisfy(row ->
+              assertThat(row)
+                  .containsEntry("expired", true)
+                  .containsEntry("account_send_state", "UNCLAIMED")
+                  .containsEntry("account_denial_id", null)
+                  .containsEntry("account_unsent_released_at", null));
+
       var mismatched = proof.newMismatchedRequestExecution();
       assertThatThrownBy(() -> proof.precharge(mismatched))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity evidence budget is unavailable");
-      assertThat(
-              proof
-                  .sql
-                  .fetchSingle(
-                      "SELECT account_send_state,account_unsent_released_at"
-                          + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
-                      expiredAttempt)
-                  .intoMap())
-          .containsEntry("account_send_state", "UNCLAIMED")
-          .containsEntry("account_unsent_released_at", null);
+      assertThat(proof.sql.fetch(chargeRows, firstAttempt, secondAttempt).intoMaps())
+          .isEqualTo(before);
+
       var fresh = proof.newIndependentControlledOriginExecution();
       assertThat(fresh.request().identity().requestId())
-          .isNotEqualTo(proof.execution.request().identity().requestId());
-      assertThat(fresh.transitionId()).isNotEqualTo(proof.execution.transitionId());
+          .isNotIn(first.request().identity().requestId(), second.request().identity().requestId());
+      assertThat(fresh.transitionId()).isNotIn(first.transitionId(), second.transitionId());
       assertThat(fresh.request().identity().tenantId())
-          .isEqualTo(proof.execution.request().identity().tenantId());
+          .isEqualTo(first.request().identity().tenantId());
       proof.precharge(fresh);
-      assertThat(
-              proof
-                  .sql
-                  .fetchSingle(
-                      "SELECT account_send_state,account_denial_id,account_unsent_released_at"
-                          + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
-                      expiredAttempt)
-                  .intoMap())
-          .containsEntry("account_send_state", "RELEASED_UNSENT")
-          .containsEntry("account_denial_id", null)
-          .satisfies(row -> assertThat(row.get("account_unsent_released_at")).isNotNull());
+      var after = proof.sql.fetch(chargeRows, firstAttempt, secondAttempt).intoMaps();
+      assertThat(after)
+          .extracting(row -> row.get("account_send_state"))
+          .containsExactlyInAnyOrder("RELEASED_UNSENT", "UNCLAIMED");
+      assertThat(after)
+          .allSatisfy(row -> {
+            assertThat(row.get("account_denial_id")).isNull();
+            if ("RELEASED_UNSENT".equals(row.get("account_send_state"))) {
+              assertThat(row.get("account_unsent_released_at")).isNotNull();
+            } else {
+              assertThat(row.get("account_unsent_released_at")).isNull();
+            }
+          });
+      assertThat(after)
+          .extracting(row -> row.get("body"))
+          .containsExactly(before.get(0).get("body"), before.get(1).get("body"));
       assertThat(
               proof
                   .sql
@@ -980,7 +1124,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       fresh.request().admissionAttemptId())
                   .get(0, String.class))
           .isEqualTo("UNCLAIMED");
-      assertThat(proof.physicalExecutionExists(proof.execution)).isFalse();
+      assertThat(proof.physicalExecutionExists(first)).isFalse();
+      assertThat(proof.physicalExecutionExists(second)).isFalse();
       assertThat(proof.physicalExecutionExists(fresh)).isFalse();
     }
   }
@@ -989,9 +1134,11 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   void expiredAccountAbortReleasesOnlyProvenUnsentCapacity(boolean accountSendWasAuthorized)
       throws Exception {
-    try (var proof = new TransferSqlProof()) {
+    try (var proof = new TransferSqlProof(Duration.ofSeconds(10))) {
       var original = proof.execution;
-      if (accountSendWasAuthorized) proof.authorizeAccountSend(original);
+      if (accountSendWasAuthorized) {
+        assertThat(proof.authorizeAccountSend(original)).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+      }
       var ownerBeforeAbort = proof.currentOwner();
       String retainedChargeIdentity =
           proof
@@ -1075,7 +1222,306 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @Test
-  void retainedDenialReleasesTheLastSlotAndCannotRaceAStoredDispatch() throws Exception {
+  void exactAccountAbortRetrySettlesTheOriginalUnclaimedChargeAfterExpiry() throws Exception {
+    try (var proof =
+        new TransferSqlProof(
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TransferSqlProof.InitialCharge.DEFERRED)) {
+      var repository = new CanonicalGameplayBindingInventoryRepository(proof.sql);
+      UUID transitionId = proof.execution.transitionId();
+      UUID cleanupId = UUID.randomUUID();
+      String credential = "controlled-initial-gsa";
+      var original = repository.readFirstNewAdmissionAbortRetrySource(transitionId);
+      var lease = original.originalDecision().leaseEvidence();
+      byte[] leaseBytes = lease.canonicalJson().getBytes(StandardCharsets.UTF_8);
+      var accountResult = mock(AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence.class);
+      org.mockito.Mockito.when(accountResult.originalLeaseEvidence()).thenReturn(lease);
+      org.mockito.Mockito.when(accountResult.state())
+          .thenReturn(AccountGameplayAdmissionLeaseGrpcCodec.State.ABORTED);
+      org.mockito.Mockito.when(accountResult.bindingDecisionId()).thenReturn(transitionId);
+      org.mockito.Mockito.when(accountResult.matchesAbortTransition(transitionId)).thenReturn(true);
+      org.mockito.Mockito.when(accountResult.orphanCleanupId()).thenReturn(cleanupId);
+      var account = mock(AccountGameplayAdmissionLeaseClient.class);
+      org.mockito.Mockito.when(account.abort(credential, leaseBytes, transitionId))
+          .thenReturn(accountResult);
+      var owner = new CanonicalGameplayAdmissionAbortOwner(repository, account);
+      var charge = proof.newControlledExecution(Duration.ofSeconds(10));
+      proof.precharge(charge);
+      UUID attemptId = charge.request().admissionAttemptId();
+      String chargeStateQuery =
+          "SELECT account_send_state, account_unsent_released_at, account_denial_id"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+
+      assertThatThrownBy(() -> owner.abortFirstNew(transitionId, credential))
+          .hasMessageContaining("waits for its undispatched capacity charge to settle");
+      org.mockito.Mockito.verify(account).abort(credential, leaseBytes, transitionId);
+      assertThat(proof.sql.fetchSingle(chargeStateQuery, attemptId).intoMap())
+          .containsEntry("account_send_state", "UNCLAIMED")
+          .containsEntry("account_unsent_released_at", null);
+      assertThat(repository.readFirstNewAdmissionAbortRetrySource(transitionId).isAccountAborted())
+          .isFalse();
+
+      proof.sql.fetchSingle(
+          "SELECT pg_sleep(greatest(0,extract(epoch FROM account_send_evidence_expires_at"
+              + " - clock_timestamp()))) FROM game_session_capacity_evidence_charge"
+              + " WHERE admission_attempt_id=?",
+          attemptId);
+
+      var retry = owner.abortFirstNew(transitionId, credential);
+      org.mockito.Mockito.verify(account, org.mockito.Mockito.times(2))
+          .abort(credential, leaseBytes, transitionId);
+      assertThat(retry.accountOperation()).isSameAs(accountResult);
+      assertThat(retry.orphanCleanupId()).isEqualTo(cleanupId);
+      var retained = repository.readFirstNewAdmissionAbortRetrySource(transitionId);
+      assertThat(retained.isAccountAborted()).isTrue();
+      assertThat(retained.orphanCleanupId()).isEqualTo(cleanupId);
+      assertThat(proof.sql.fetchSingle(chargeStateQuery, attemptId).intoMap())
+          .containsEntry("account_send_state", "RELEASED_UNSENT")
+          .containsEntry("account_denial_id", null)
+          .satisfies(row -> assertThat(row.get("account_unsent_released_at")).isNotNull());
+    }
+  }
+
+  @Test
+  void authorizationThatCrossesExpiryRetainsTerminatedUnclaimedCharge() throws Exception {
+    try (var proof =
+            new TransferSqlProof(
+                TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+                TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+                TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+                TransferSqlProof.InitialCharge.DEFERRED);
+        var lock =
+            java.sql.DriverManager.getConnection(
+                postgresContainer().getJdbcUrl(),
+                postgresContainer().getUsername(),
+                postgresContainer().getPassword());
+        var worker = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+      lock.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
+      lock.setAutoCommit(false);
+      var lockSql = DSL.using(lock, proof.sql.dialect());
+      var original = proof.newControlledExecution(Duration.ofSeconds(10));
+      UUID attemptId = original.request().admissionAttemptId();
+      proof.precharge(original);
+      var expiry =
+          proof
+              .sql
+              .fetchSingle(
+                  "SELECT account_send_evidence_expires_at FROM game_session_capacity_evidence_charge"
+                      + " WHERE admission_attempt_id=?",
+                  attemptId)
+              .get(0, java.time.OffsetDateTime.class);
+      var scope = proof.scope;
+      lockSql.fetchSingle(
+          "SELECT 1 FROM game_session_region_runtime_status"
+              + " WHERE tenant_id=? AND game_instance_id=? AND region_id=? FOR UPDATE",
+          scope.tenantId(),
+          scope.gameInstanceId(),
+          scope.regionId());
+      int blocker = lockSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      Future<String> claim;
+      try {
+        claim =
+            worker.submit(() ->
+                proof
+                    .sql
+                    .fetchSingle(
+                        "UPDATE game_session_capacity_evidence_charge SET account_send_state='MAY_HAVE_SENT'"
+                            + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'"
+                            + " RETURNING account_send_state",
+                        attemptId)
+                    .get(0, String.class));
+        org.awaitility.Awaitility.await()
+            .atMost(Duration.ofSeconds(3))
+            .until(() ->
+                lockSql
+                    .fetchSingle(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted"
+                            + " AND waitstart < ?::timestamptz"
+                            + " AND ? = ANY(pg_blocking_pids(pid)))",
+                        expiry,
+                        blocker)
+                    .get(0, Boolean.class));
+        lockSql.fetchSingle(
+            "SELECT pg_sleep(greatest(0,extract(epoch FROM (?::timestamptz - clock_timestamp()))))",
+            expiry);
+      } finally {
+        lock.rollback();
+      }
+      assertThat(claim.get(3, TimeUnit.SECONDS)).isEqualTo("RELEASED_UNSENT");
+      var retained =
+          proof.sql.fetchSingle(
+              "SELECT account_send_state,account_unsent_released_at,account_denial_id"
+                  + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+              attemptId);
+      assertThat(retained.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
+      assertThat(retained.get("account_unsent_released_at", java.time.OffsetDateTime.class))
+          .isAfterOrEqualTo(expiry);
+      assertThat(retained.get("account_denial_id")).isNull();
+      assertThat(proof.physicalExecutionExists(original)).isFalse();
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest(name = "previously released: {0}")
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void freezeRetainsExactUnsentExpiryEvidenceBeforeCompletion(boolean previouslyReleased)
+      throws Exception {
+    try (var proof =
+        new TransferSqlProof(
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TransferSqlProof.InitialCharge.DEFERRED)) {
+      var pending = proof.newIndependentControlledOriginExecution();
+      proof.seedUndeliveredDispatch(pending);
+      var original = proof.newControlledExecution(Duration.ofSeconds(5));
+      UUID attemptId = original.request().admissionAttemptId();
+      proof.precharge(original);
+      if (previouslyReleased) {
+        assertThat(
+                proof.sql.execute(
+                    "UPDATE game_session_capacity_evidence_charge"
+                        + " SET account_send_state='RELEASED_UNSENT'"
+                        + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'",
+                    attemptId))
+            .isEqualTo(1);
+      }
+      String chargeQuery =
+          "SELECT account_send_state,account_unsent_released_at,account_send_expiry_confirmed_at,"
+              + " account_send_evidence_expires_at,account_denial_id,account_send_skipped_at"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      var before = proof.sql.fetchSingle(chargeQuery, attemptId);
+      var expiry = before.get("account_send_evidence_expires_at", java.time.OffsetDateTime.class);
+      var earlyRelease = before.get("account_unsent_released_at", java.time.OffsetDateTime.class);
+      assertThat(before.get("account_send_state", String.class))
+          .isEqualTo(previouslyReleased ? "RELEASED_UNSENT" : "UNCLAIMED");
+      assertThat(before.get("account_send_expiry_confirmed_at")).isNull();
+      if (previouslyReleased) {
+        assertThat(earlyRelease).isBefore(expiry);
+      } else {
+        assertThat(earlyRelease).isNull();
+      }
+
+      proof.sql.fetchSingle(
+          "SELECT pg_sleep(greatest(0,extract(epoch FROM account_send_evidence_expires_at"
+              + " - clock_timestamp()))) FROM game_session_capacity_evidence_charge"
+              + " WHERE admission_attempt_id=?",
+          attemptId);
+      String unsettled = "SELECT gs_region_has_unsettled_capacity_charge(?, ?, ?)";
+      var scope = proof.scope;
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      unsettled, scope.tenantId(), scope.gameInstanceId(), scope.regionId())
+                  .get(0, Boolean.class))
+          .as("elapsed wall time alone does not qualify completion")
+          .isTrue();
+
+      UUID transferId = proof.begin();
+      var after = proof.sql.fetchSingle(chargeQuery, attemptId);
+      var released = after.get("account_unsent_released_at", java.time.OffsetDateTime.class);
+      var confirmed = after.get("account_send_expiry_confirmed_at", java.time.OffsetDateTime.class);
+      assertThat(after.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
+      assertThat(after.get("account_denial_id")).isNull();
+      assertThat(after.get("account_send_skipped_at")).isNull();
+      if (previouslyReleased) {
+        assertThat(released).isEqualTo(earlyRelease);
+        assertThat(confirmed).isAfterOrEqualTo(expiry);
+      } else {
+        assertThat(released).isAfterOrEqualTo(expiry);
+      }
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      unsettled, scope.tenantId(), scope.gameInstanceId(), scope.regionId())
+                  .get(0, Boolean.class))
+          .isFalse();
+      assertThat(proof.captureAndFence(transferId)).hasSize(1);
+      assertThat(proof.physicalExecutionExists(original)).isFalse();
+      proof.verifyPage(transferId);
+      boolean verificationComplete =
+          proof.transfers.within(
+              transferDeadline(), ignored -> proof.transfers.finishVerification(transferId));
+      assertThat(verificationComplete).isTrue();
+
+      var installed = proof.rawCompleteAndInstall(transferId, "expiry-successor", "e".repeat(64));
+      assertThat(installed.ownerInstanceId()).isEqualTo("expiry-successor");
+      assertThat(proof.currentOwner()).isEqualTo(installed);
+      assertThat(proof.sql.fetchSingle(chargeQuery, attemptId).intoMap())
+          .isEqualTo(after.intoMap());
+    }
+  }
+
+  @Test
+  void terminalSkippedSendFreesTheRegionAndItsLastTenantCapacitySlot() throws Exception {
+    try (var proof =
+        new TransferSqlProof(1, 1_048_576L, 3, TransferSqlProof.InitialCharge.DEFERRED)) {
+      var later = proof.newIndependentControlledOriginExecution();
+      var original = proof.newControlledExecution();
+      proof.precharge(original);
+      assertThatThrownBy(() -> proof.precharge(later)).isInstanceOf(IllegalStateException.class);
+      assertThat(proof.authorizeAccountSend(original)).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+      String unsettled =
+          "WITH region_state AS MATERIALIZED ("
+              + "SELECT gs_region_has_unsettled_capacity_charge(?, ?, ?) AS unsettled)"
+              + " SELECT unsettled, clock_timestamp() < (SELECT account_send_evidence_expires_at"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?)"
+              + " AS before_original_expiry FROM region_state";
+      var scope = proof.scope;
+      var beforeRelease =
+          proof.sql.fetchSingle(
+              unsettled,
+              scope.tenantId(),
+              scope.gameInstanceId(),
+              scope.regionId(),
+              original.request().admissionAttemptId());
+      assertThat(beforeRelease.get("unsettled", Boolean.class)).isTrue();
+      assertThat(beforeRelease.get("before_original_expiry", Boolean.class))
+          .as("the exact skipped charge is still strictly before its original expiry")
+          .isTrue();
+      var assignment = proof.tags.assignmentForTransition(original.transitionId());
+      proof.sql.transaction(configuration ->
+          CanonicalGameplayCapacityEvidenceBudget.settleSkippedSend(
+              DSL.using(configuration),
+              original.request(),
+              original.candidateDigest(),
+              new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                  original.selectedOwnerId(), original.selectedOwnerFence()),
+              assignment.tenantGameplayTag()));
+      var afterRelease =
+          proof.sql.fetchSingle(
+              unsettled,
+              scope.tenantId(),
+              scope.gameInstanceId(),
+              scope.regionId(),
+              original.request().admissionAttemptId());
+      assertThat(afterRelease.get("unsettled", Boolean.class)).isFalse();
+      assertThat(afterRelease.get("before_original_expiry", Boolean.class))
+          .as("settlement clears the exact charge before its original expiry")
+          .isTrue();
+      String charge =
+          "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      var released = proof.sql.fetchSingle(charge, original.request().admissionAttemptId());
+      assertThat(released.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
+      assertThat(released.get("account_send_skipped_at", java.time.OffsetDateTime.class))
+          .isNotNull();
+      proof.precharge(later);
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(charge, later.request().admissionAttemptId())
+                  .get("account_send_state", String.class))
+          .isEqualTo("UNCLAIMED");
+      assertThat(proof.sql.fetchSingle(charge, original.request().admissionAttemptId()).intoMap())
+          .isEqualTo(released.intoMap());
+    }
+  }
+
+  @Test
+  void retainedDenialReleasesTheLastSlotAndAStoredDispatchRefusesLaterDenial() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
       var original = proof.execution;
       var later = proof.newIndependentControlledOriginExecution();
@@ -1083,6 +1529,19 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var denial = UUID.randomUUID();
       proof.settle(original, denial);
       proof.settle(original, denial);
+      var replay =
+          proof
+              .capacity(proof.sql)
+              .claimAccountSend(
+                  proof.sourceFor(original),
+                  original.request(),
+                  new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                      original.selectedOwnerId(), original.selectedOwnerFence()),
+                  transferDeadline(),
+                  null);
+      assertThat(replay.disposition()).isEqualTo(SendDisposition.READ_RETAINED);
+      assertThat(replay.retainedDenial())
+          .isEqualTo(new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, denial));
       assertThatThrownBy(() -> proof.settle(original, UUID.randomUUID()))
           .isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(() -> proof.insertExecution(original, "INSTALL_DISPATCHED", null))
@@ -1139,6 +1598,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     // The byte and retention limits can hold three charges. Only the two active slots bind.
     try (var proof = new TransferSqlProof(2, 3_145_728L, 3);
         var callers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      assertThat(proof.authorizeAccountSend(proof.execution))
+          .isEqualTo(SendDisposition.AUTHORIZE_NEW);
       var first = proof.newIndependentControlledOriginExecution();
       var second = proof.newIndependentControlledOriginExecution();
       var assignment =
@@ -1158,11 +1619,86 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       attempt.request().evidence().evaluatedAt(), java.time.ZoneOffset.UTC));
       var winnerPid = new java.util.concurrent.CompletableFuture<Integer>();
       var allowCommit = new java.util.concurrent.CountDownLatch(1);
+      var rejection = new AtomicReference<PSQLException>();
+      var loserListener =
+          new DefaultExecuteListener() {
+            @Override
+            public void exception(ExecuteContext context) {
+              if (context.sqlException() instanceof PSQLException failure) {
+                rejection.set(failure);
+              }
+            }
+          };
+      var loserSql =
+          DSL.using(
+              proof.sql.configuration().derive(new DefaultExecuteListenerProvider(loserListener)));
+      var tenantBudgetPid = new java.util.concurrent.CompletableFuture<Integer>();
+      var releaseTenantBudget = new java.util.concurrent.CountDownLatch(1);
+      Future<?> tenantBudgetLocker =
+          callers.submit(() ->
+              proof.sql.transaction(configuration -> {
+                DSLContext tx = DSL.using(configuration);
+                tx.fetchSingle(
+                    "SELECT tenant_id FROM game_session_capacity_evidence_budget"
+                        + " WHERE tenant_id=? FOR UPDATE",
+                    assignment.tenantId());
+                tenantBudgetPid.complete(
+                    tx.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                if (!releaseTenantBudget.await(10, TimeUnit.SECONDS)) {
+                  throw new IllegalStateException("Tenant budget row-lock probe was not released");
+                }
+              }));
+      try {
+        int blockerPid = tenantBudgetPid.get(5, TimeUnit.SECONDS);
+        Future<?> tenantBudgetContender =
+            callers.submit(() ->
+                proof.sql.transaction(configuration -> {
+                  DSLContext tx = DSL.using(configuration);
+                  tx.execute("SAVEPOINT tenant_budget_lock_probe");
+                  precharge.accept(tx, first);
+                  // Roll back the probe charge while leaving the existing race fixture unchanged.
+                  tx.execute("ROLLBACK TO SAVEPOINT tenant_budget_lock_probe");
+                }));
+        assertDatabaseWaitsFor(proof.sql, blockerPid);
+        assertThat(
+                proof
+                    .sql
+                    .fetchSingle(
+                        "SELECT count(*) FROM game_session_capacity_evidence_charge"
+                            + " WHERE tenant_id=?",
+                        assignment.tenantId())
+                    .get(0, Long.class))
+            .isEqualTo(1L);
+        releaseTenantBudget.countDown();
+        tenantBudgetContender.get(10, TimeUnit.SECONDS);
+        assertThat(
+                proof
+                    .sql
+                    .fetchSingle(
+                        "SELECT count(*) FROM game_session_capacity_evidence_charge"
+                            + " WHERE tenant_id=?",
+                        assignment.tenantId())
+                    .get(0, Long.class))
+            .isEqualTo(1L);
+      } finally {
+        releaseTenantBudget.countDown();
+      }
+      tenantBudgetLocker.get(10, TimeUnit.SECONDS);
       Future<?> winner =
           callers.submit(() ->
               proof.sql.transaction(configuration -> {
                 DSLContext tx = DSL.using(configuration);
                 precharge.accept(tx, first);
+                // Keep the winning charge active even if its original send window closes.
+                assertThat(
+                        CanonicalGameplayCapacityEvidenceBudget.authorizeAccountSend(
+                                tx,
+                                first.request(),
+                                first.candidateDigest(),
+                                selected,
+                                assignment.tenantGameplayTag())
+                            .disposition())
+                    .isEqualTo(SendDisposition.AUTHORIZE_NEW);
                 winnerPid.complete(tx.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
                 if (!allowCommit.await(10, TimeUnit.SECONDS)) {
                   throw new IllegalStateException("Concurrent proof commit was not released");
@@ -1174,7 +1710,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         loser =
             callers.submit(() ->
                 assertThatThrownBy(() ->
-                        proof.sql.transaction(
+                        loserSql.transaction(
                             configuration -> precharge.accept(DSL.using(configuration), second)))
                     .isExactlyInstanceOf(IllegalStateException.class)
                     .hasMessage("Original NEW capacity evidence budget is unavailable"));
@@ -1185,6 +1721,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       }
       winner.get(10, TimeUnit.SECONDS);
       loser.get(10, TimeUnit.SECONDS);
+      var failure = rejection.get();
+      assertThat((Throwable) failure).isNotNull();
+      assertThat(failure.getSQLState()).isEqualTo("23514");
+      assertThat(failure.getServerErrorMessage()).isNotNull();
+      assertThat(failure.getServerErrorMessage().getMessage())
+          .isEqualTo("Capacity evidence budget is exhausted");
       assertThat(
               proof
                   .sql
@@ -1273,7 +1815,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         proof.seedUndeliveredDispatch(original);
       }
       UUID id = proof.begin();
-      var first = proof.captureAndFence(id);
+      var first = proof.stageFencedPage(id);
       assertThat(first).hasSize(32);
       assertThat(first)
           .extracting(item -> item.execution().transitionId())
@@ -1291,7 +1833,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .isInstanceOf(IllegalStateException.class);
       proof.recreateTransferOwners();
       assertThat(proof.begin()).isEqualTo(id);
-      assertThat(proof.captureAndFence(id)).hasSize(32);
+      assertThat(proof.stageFencedPage(id)).hasSize(32);
       assertThatThrownBy(() ->
               proof.transfers.within(
                   transferDeadline(), ignored -> proof.transfers.verificationCursor(id)))
@@ -1318,7 +1860,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.verificationCursor(id));
       assertThat(initialVerificationCursor).isEqualTo(-1L);
-      proof.verifyPage(id);
+      proof.stageVerifiedPage(id);
       boolean firstPageComplete =
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.finishVerification(id));
@@ -1329,7 +1871,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.verificationCursor(id));
       assertThat(resumedVerificationCursor).isEqualTo(31L);
-      proof.verifyPage(id);
+      proof.stageVerifiedPage(id);
       boolean secondPageComplete =
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.finishVerification(id));
@@ -1372,9 +1914,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         proof.seedUndeliveredDispatch(proof.newIndependentControlledOriginExecution());
       }
       UUID id = proof.begin();
-      assertThat(proof.captureAndFence(id)).hasSize(32);
+      assertThat(proof.stageFencedPage(id)).hasSize(32);
       assertThat(proof.captureAndFence(id)).hasSize(1);
-      proof.verifyPage(id);
+      proof.stageVerifiedPage(id);
       proof.recreateTransferOwners();
       proof.verifyPage(id);
       boolean allPagesComplete =
@@ -1388,7 +1930,34 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       String receipt = proof.itemImage(id);
       proof.losePhysicalExecution(last.execution());
       proof.recreateTransferOwners();
-      assertThatThrownBy(() -> proof.install(id)).isInstanceOf(IllegalStateException.class);
+      var missingKey =
+          ByteBuffer.wrap(
+              ascii(
+                  CanonicalGameplaySessionRedisKeys.capacityExecution(
+                      last.assignment().tenantGameplayTag(),
+                      last.execution().request().admissionAttemptId())));
+      var missingMarkerReads = new AtomicInteger();
+      var readback =
+          new CommandListener() {
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              var command = event.getCommand();
+              if (command.getType() == CommandType.TYPE
+                  && missingKey.equals(command.getArgs().getFirstEncodedKey())
+                  && "none".equals(command.getOutput().get())) {
+                missingMarkerReads.incrementAndGet();
+              }
+            }
+          };
+      proof.redis.addListener(readback);
+      try {
+        assertThatThrownBy(() -> proof.install(id))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Original NEW capacity execution is indeterminate");
+      } finally {
+        proof.redis.removeListener(readback);
+      }
+      assertThat(missingMarkerReads.get()).isEqualTo(1);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.transfers.readCurrent(id, 32).controlState()).isEqualTo("FROZEN");
       assertThat(proof.physicalExecutionExists(last.execution())).isFalse();
@@ -1418,6 +1987,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
       var connectionDuringInstall = new AtomicReference<String>();
       var checkedAfterCommit = new AtomicBoolean();
+      var ownerAfterCommit = new AtomicReference<String>();
+      var connectionAfterCommit = new AtomicReference<String>();
       var lostAfterInstall = new AtomicBoolean();
       var listener =
           new DefaultExecuteListener() {
@@ -1437,9 +2008,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                   && sql.contains("t.state='COMPLETED'")
                   && checkedAfterCommit.compareAndSet(false, true)) {
                 // The independent SQL read verifies commit before inspecting the same connection.
-                assertThat(proof.currentOwner().ownerInstanceId()).isEqualTo("sql-proof-successor");
-                assertThat(transferReadbackClientId(inspection.sync().clientList()))
-                    .isEqualTo(connectionDuringInstall.get());
+                ownerAfterCommit.set(proof.currentOwner().ownerInstanceId());
+                connectionAfterCommit.set(transferReadbackClientId(inspection.sync().clientList()));
               }
             }
           };
@@ -1452,19 +2022,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           new CanonicalGameplayRegionOwnerTransferCoordinator(
               installingSql, proof.clock, transfers, proof.capacity(installingSql), observations);
 
-      assertThatThrownBy(() ->
-              coordinator.install(
-                  id,
-                  proof.scope,
-                  proof.prior,
-                  "e".repeat(64),
-                  "game-session-service",
-                  "sql-proof-successor",
-                  transferDeadline()))
+      assertThatThrownBy(() -> proof.install(coordinator, id, transferDeadline()))
           .isInstanceOf(IllegalStateException.class);
 
       assertThat(lostAfterInstall).isTrue();
       assertThat(checkedAfterCommit).isTrue();
+      assertThat(ownerAfterCommit).hasValue("sql-proof-successor");
+      assertThat(connectionAfterCommit).hasValue(connectionDuringInstall.get());
       assertThat(proof.currentOwner().ownerInstanceId()).isEqualTo("sql-proof-successor");
       assertThat(proof.transfers.readCurrent(id, 0).controlState()).isEqualTo("COMPLETED");
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
@@ -1481,6 +2045,81 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         clientList.lines().filter(line -> line.contains(" user=gamesession_coord_app ")).toList();
     assertThat(clients).hasSize(1);
     return clients.getFirst().split(" ", 2)[0];
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @SuppressWarnings("unchecked")
+  void completedSuccessorIsHeldIfObservationExpiresDuringRedisClose(boolean alreadyInstalled)
+      throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID id = proof.begin();
+      assertThat(proof.captureAndFence(id)).hasSize(1);
+      proof.verifyPage(id);
+      boolean verified =
+          proof.transfers.within(
+              transferDeadline(), ignored -> proof.transfers.finishVerification(id));
+      assertThat(verified).isTrue();
+      if (alreadyInstalled) proof.install(id);
+
+      var wall = new AtomicLong(proof.clock.millis());
+      Clock clock = mock(Clock.class);
+      org.mockito.Mockito.when(clock.millis()).thenAnswer(ignored -> wall.get());
+      org.mockito.Mockito.when(clock.instant())
+          .thenAnswer(ignored -> Instant.ofEpochMilli(wall.get()));
+      var readbackClosed = new AtomicBoolean();
+      var redis = mock(RedisClient.class);
+      org.mockito.Mockito.when(redis.connect(ByteArrayCodec.INSTANCE))
+          .thenAnswer(ignored -> {
+            var connection = proof.redis.connect(ByteArrayCodec.INSTANCE);
+            return (io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>)
+                java.lang.reflect.Proxy.newProxyInstance(
+                    io.lettuce.core.api.StatefulRedisConnection.class.getClassLoader(),
+                    new Class<?>[] {io.lettuce.core.api.StatefulRedisConnection.class},
+                    (proxy, method, arguments) -> {
+                      if ("closeAsync".equals(method.getName())) {
+                        return connection
+                            .closeAsync()
+                            .thenRun(() -> {
+                              if (readbackClosed.compareAndSet(false, true)) wall.addAndGet(1_100);
+                            });
+                      }
+                      return invokeRedis(connection, method, arguments);
+                    });
+          });
+      var transfers =
+          new CanonicalGameplayRegionOwnerTransferRepository(proof.sql, clock, proof.tags);
+      var receiver =
+          new CanonicalGameplayControlledRegionTransferObservationFixture(
+                  clock, Duration.ofSeconds(1))
+              .receiver(transfers, proof.tags);
+      var capacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, redis, proof.scripts, clock, proof.tags);
+      var coordinator =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql, clock, transfers, capacity, receiver);
+      long deadline = clock.millis() + 5_000;
+      String correlation = "e".repeat(64);
+      String successor = "sql-proof-successor";
+      assertThatThrownBy(
+              () -> {
+                if (alreadyInstalled) {
+                  coordinator.recoverCompleted(id, successor, correlation, deadline);
+                } else {
+                  proof.install(coordinator, id, deadline);
+                }
+              })
+          .isInstanceOf(IllegalStateException.class);
+
+      assertThat(readbackClosed).isTrue();
+      assertThat(clock.millis()).isLessThan(deadline);
+      assertThat(proof.currentOwner().ownerInstanceId()).isEqualTo(successor);
+      assertThat(proof.transfers.readCurrent(id, 0).controlState()).isEqualTo("COMPLETED");
+      assertThat(proof.coordinator.recoverCompleted(id, successor, correlation, transferDeadline()))
+          .isEqualTo(proof.currentOwner());
+    }
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -1634,12 +2273,66 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-  void expiredProtectedObservationCannotIssueTransferMutation(boolean prepareBeforeExpiry)
+  @org.junit.jupiter.params.provider.CsvSource({
+    "false, false, false, false, false, false",
+    "true, false, false, false, false, false",
+    "false, true, false, false, false, false",
+    "true, true, false, false, false, false",
+    "true, false, true, false, false, false",
+    "true, false, false, true, false, false",
+    "false, false, false, false, true, false",
+    "false, false, false, false, false, true"
+  })
+  void expiredProtectedObservationCannotIssueTransferMutation(
+      boolean prepareBeforeExpiry,
+      boolean unchangedWallClock,
+      boolean expireAfterApplyUpdate,
+      boolean expireAfterSealUpdate,
+      boolean expireAfterDispatchUpdate,
+      boolean expireAfterDispatchObservationDeadline)
       throws Exception {
-    try (var proof = new TransferSqlProof()) {
+    var wall = new AtomicLong();
+    var expires = new AtomicLong();
+    var issued = new AtomicBoolean();
+    var sealWritten = new AtomicBoolean();
+    var dispatchWritten = new AtomicBoolean();
+    var dispatchObservationDeadline = new AtomicReference<io.grpc.Deadline>();
+    var listener =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String statement = context.sql();
+            if ((expireAfterDispatchUpdate || expireAfterDispatchObservationDeadline)
+                && statement != null
+                && statement.contains("SET fence_dispatch_id=")
+                && context.rows() == 1) {
+              dispatchWritten.set(true);
+              if (expireAfterDispatchUpdate) wall.set(expires.get());
+              if (expireAfterDispatchObservationDeadline) {
+                org.awaitility.Awaitility.await()
+                    .atMost(Duration.ofSeconds(4))
+                    .until(() -> dispatchObservationDeadline.get().isExpired());
+              }
+            }
+            if (expireAfterApplyUpdate
+                && statement != null
+                && statement.contains("SET fence_apply_issued=true")
+                && context.rows() == 1) {
+              issued.set(true);
+              wall.set(expires.get());
+            }
+            if (expireAfterSealUpdate
+                && statement != null
+                && statement.contains("SET fence_prepare_seal=")
+                && context.rows() == 1) {
+              sealWritten.set(true);
+              wall.set(expires.get());
+            }
+          }
+        };
+    try (var proof = new TransferSqlProof(listener)) {
       proof.seedUndeliveredDispatch(proof.execution);
-      var wall = new AtomicLong(proof.clock.millis());
+      wall.set(proof.clock.millis());
       Clock clock = org.mockito.Mockito.mock(Clock.class);
       org.mockito.Mockito.when(clock.millis()).thenAnswer(ignored -> wall.get());
       org.mockito.Mockito.when(clock.instant())
@@ -1657,6 +2350,31 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           budget -> {
             var item = transfers.capture(id).getFirst();
             var before = observations.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            expires.set(before.expiresAtEpochMillis());
+            dispatchObservationDeadline.set(before.observationDeadline());
+            if (expireAfterDispatchUpdate || expireAfterDispatchObservationDeadline) {
+              String retainedItem = proof.itemImage(id);
+              assertThatThrownBy(() -> transfers.fenceDispatch(item, before))
+                  .isInstanceOf(org.jooq.exception.DataAccessException.class);
+              assertThat(dispatchWritten).isTrue();
+              if (expireAfterDispatchUpdate) {
+                assertThat(wall.get()).isGreaterThanOrEqualTo(expires.get());
+              } else {
+                assertThat(wall.get()).isLessThan(expires.get());
+                assertThat(before.observationDeadline().isExpired()).isTrue();
+              }
+              assertThat(proof.itemImage(id)).isEqualTo(retainedItem);
+              assertThat(
+                      proof
+                          .sql
+                          .fetchSingle(
+                              "SELECT incarnation_digest FROM game_session_region_owner_transfer"
+                                  + " WHERE transfer_id=?",
+                              id)
+                          .get("incarnation_digest", String.class))
+                  .isNull();
+              return null;
+            }
             var dispatch = transfers.fenceDispatch(item, before);
             if (prepareBeforeExpiry) {
               var owner =
@@ -1670,22 +2388,48 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                               proof.redis, budget),
                       budget::remainingMillis,
                       budget::awaitAsyncClose);
-              dispatch.seal(
+              var prepared =
                   owner.prepareTransferReceipt(
-                      item.execution(), item.candidate(), item.assignment(), dispatch, deadline));
+                      item.execution(), item.candidate(), item.assignment(), dispatch, deadline);
+              if (expireAfterSealUpdate) {
+                String beforeSeal = proof.itemImage(id);
+                assertThatThrownBy(() -> dispatch.seal(prepared))
+                    .isInstanceOf(org.jooq.exception.DataAccessException.class);
+                assertThat(sealWritten).isTrue();
+                assertThat(dispatch.sealed()).isFalse();
+                assertThat(proof.itemImage(id)).isEqualTo(beforeSeal);
+                return null;
+              }
+              dispatch.seal(prepared);
             }
             String retainedItem = proof.itemImage(id);
-            wall.set(before.expiresAtEpochMillis());
+            if (unchangedWallClock) {
+              org.awaitility.Awaitility.await()
+                  .atMost(Duration.ofSeconds(4))
+                  .until(before.observationDeadline()::isExpired);
+              assertThat(wall.get()).isLessThan(before.expiresAtEpochMillis());
+            } else if (!expireAfterApplyUpdate) {
+              wall.set(before.expiresAtEpochMillis());
+            }
             assertThat(wall.get()).isLessThan(deadline);
             if (prepareBeforeExpiry) {
-              assertThatThrownBy(
-                      () -> dispatch.claimApply(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)))
-                  .isInstanceOf(IllegalStateException.class);
+              var refusal =
+                  assertThatThrownBy(
+                      () -> dispatch.claimApply(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)));
+              if (expireAfterApplyUpdate) {
+                refusal
+                    .isInstanceOf(org.jooq.exception.DataAccessException.class)
+                    .hasStackTraceContaining("requireBeforeFenceClaimCutoff");
+              } else {
+                refusal.isInstanceOf(IllegalStateException.class);
+              }
             } else {
               assertThatThrownBy(() ->
                       dispatch.issuePreparation(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)))
                   .isInstanceOf(IllegalStateException.class);
             }
+            assertThat(issued.get()).isEqualTo(expireAfterApplyUpdate);
+            assertThat(wall.get()).isLessThan(budget.absoluteDeadlineMillis());
             assertThat(proof.itemImage(id)).isEqualTo(retainedItem);
             return null;
           });
@@ -1694,24 +2438,35 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
-  @Test
-  void transferReceiptWireDeadlineCannotExceedProtectedObservation() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void transferReceiptWireDeadlineCannotExceedEitherCutoff(boolean operationEndsFirst)
+      throws Exception {
     try (var proof = new TransferSqlProof()) {
       proof.seedUndeliveredDispatch(proof.execution);
       var observations =
           new CanonicalGameplayControlledRegionTransferObservationFixture(
-                  proof.clock, Duration.ofSeconds(3))
+                  proof.clock, Duration.ofSeconds(operationEndsFirst ? 6 : 3))
               .receiver(proof.transfers, proof.tags);
       UUID id = proof.begin();
-      long deadline = proof.clock.millis() + 10_000;
+      long startedAt = proof.clock.millis();
+      long operationBudget = startedAt + 10_000;
+      long deadline = operationEndsFirst ? startedAt + 3_500 : operationBudget;
       var wireDeadlines = new java.util.EnumMap<ReceiptAction, Long>(ReceiptAction.class);
       proof.transfers.within(
-          deadline,
+          operationBudget,
           budget -> {
             var item = proof.transfers.capture(id).getFirst();
-            var before = observations.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            var before =
+                observations.observeForRegionOwnerTransfer(id, item.ordinal(), operationBudget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
-            assertThat(before.expiresAtEpochMillis()).isLessThan(deadline);
+            long observationExpiry = before.expiresAtEpochMillis();
+            if (operationEndsFirst) {
+              assertThat(deadline).isLessThan(observationExpiry);
+            } else {
+              assertThat(observationExpiry).isLessThan(deadline);
+            }
+            long expectedCutoff = Math.min(deadline, observationExpiry);
             var owner =
                 new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
                     proof.redis,
@@ -1722,7 +2477,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                         recordingReceiptDeadline(
                             CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
                                 proof.redis, budget),
-                            wireDeadlines),
+                            wireDeadlines,
+                            proof.clock),
                     budget::remainingMillis,
                     budget::awaitAsyncClose);
             dispatch.seal(
@@ -1734,16 +2490,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 .isEqualTo(
                     CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
                         .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
-            // The wire cutoff is the observation expiry translated into Redis time: Redis TIME
-            // plus the local budget left after that sample. It can be earlier than the expiry by
-            // the sampling delay, and never later (both clocks share this host).
+            // The controlled Redis TIME sample and the local clock share the same coordinates.
+            // Sampling and monotonic rounding can only move the wire cutoff earlier.
             assertThat(wireDeadlines).containsOnlyKeys(ReceiptAction.PREPARE, ReceiptAction.APPLY);
-            assertThat(wireDeadlines.values())
-                .allSatisfy(cutoff ->
-                    assertThat(cutoff)
-                        .isBetween(
-                            before.expiresAtEpochMillis() - 2_000L,
-                            before.expiresAtEpochMillis() + 5L));
+            assertThat(wireDeadlines.get(ReceiptAction.PREPARE)).isEqualTo(1L);
+            assertThat(wireDeadlines.get(ReceiptAction.APPLY))
+                .isBetween(expectedCutoff - 2_000L, expectedCutoff);
             return null;
           });
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
@@ -1754,36 +2506,76 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptDeadline(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
-          java.util.EnumMap<ReceiptAction, Long> deadlines) {
-    return recordingReceiptSubmission(
+          java.util.EnumMap<ReceiptAction, Long> deadlines,
+          java.time.Clock sampleClock) {
+    return recordingTransferSubmission(
         real,
         (action, cutoff) -> {
           if (deadlines.putIfAbsent(action, cutoff) != null) {
             throw new AssertionError("Transfer receipt action was submitted more than once");
           }
-        });
+        },
+        () -> {},
+        sampleClock);
   }
 
-  @SuppressWarnings("unchecked")
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptSubmission(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.function.BiConsumer<ReceiptAction, Long> onSubmission) {
+    return recordingTransferSubmission(real, onSubmission, () -> {}, null);
+  }
+
+  private static RedisClient recordingTransferRedis(
+      RedisClient real,
+      java.util.function.BiConsumer<ReceiptAction, Long> onSubmission,
+      Runnable onLegacyFence) {
+    var observed = mock(RedisClient.class);
+    org.mockito.Mockito.when(observed.connect(ByteArrayCodec.INSTANCE))
+        .thenAnswer(ignored ->
+            recordingTransferSubmission(
+                real.connect(ByteArrayCodec.INSTANCE), onSubmission, onLegacyFence, null));
+    return observed;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
+      recordingTransferSubmission(
+          io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
+          java.util.function.BiConsumer<ReceiptAction, Long> onSubmission,
+          Runnable onLegacyFence,
+          java.time.Clock sampleClock) {
     var actual = real.async();
     Object observed =
         java.lang.reflect.Proxy.newProxyInstance(
             io.lettuce.core.api.async.RedisAsyncCommands.class.getClassLoader(),
             new Class<?>[] {io.lettuce.core.api.async.RedisAsyncCommands.class},
             (proxy, method, arguments) -> {
-              if ("evalsha".equals(method.getName())
-                  && arguments.length == 4
-                  && arguments[3] instanceof byte[][] values
-                  && values.length == 9) {
-                // Inspect only operation type and numeric deadline, not candidate or proof bytes.
-                var action =
-                    ReceiptAction.valueOf(new String(values[0], StandardCharsets.US_ASCII));
-                long expires = Long.parseLong(new String(values[6], StandardCharsets.US_ASCII));
-                onSubmission.accept(action, expires);
+              if (sampleClock != null && "time".equals(method.getName())) {
+                long now = sampleClock.millis();
+                io.lettuce.core.RedisFuture<List<byte[]>> sample =
+                    mock(io.lettuce.core.RedisFuture.class);
+                org.mockito.Mockito.when(
+                        sample.get(
+                            org.mockito.ArgumentMatchers.anyLong(),
+                            org.mockito.ArgumentMatchers.eq(TimeUnit.MILLISECONDS)))
+                    .thenReturn(
+                        List.of(
+                            ascii(Long.toString(now / 1_000L)),
+                            ascii(Long.toString((now % 1_000L) * 1_000L))));
+                return sample;
+              }
+              var values = transferSubmissionArguments(method, arguments);
+              if (values != null) {
+                if (values.length == 9) {
+                  // Inspect only the operation type and numeric deadline.
+                  var action =
+                      ReceiptAction.valueOf(new String(values[0], StandardCharsets.US_ASCII));
+                  long expires = Long.parseLong(new String(values[6], StandardCharsets.US_ASCII));
+                  onSubmission.accept(action, expires);
+                } else if (isLegacyFence(values)) {
+                  onLegacyFence.run();
+                }
               }
               return invokeRedis(actual, method, arguments);
             });
@@ -1793,6 +2585,20 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             new Class<?>[] {io.lettuce.core.api.StatefulRedisConnection.class},
             (proxy, method, arguments) ->
                 "async".equals(method.getName()) ? observed : invokeRedis(real, method, arguments));
+  }
+
+  private static byte[][] transferSubmissionArguments(
+      java.lang.reflect.Method method, Object[] arguments) {
+    if ("evalsha".equals(method.getName())
+        && arguments.length == 4
+        && arguments[3] instanceof byte[][] values) {
+      return values;
+    }
+    return null;
+  }
+
+  private static boolean isLegacyFence(byte[][] values) {
+    return values.length == 19 && java.util.Arrays.equals(values[17], ascii("FENCE"));
   }
 
   @Test
@@ -1832,15 +2638,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       String before = proof.transferImage(id);
       expireAfterLock.set(true);
       long deadline = wall.get() + 5_000;
-      assertThatThrownBy(() ->
-              coordinator.install(
-                  id,
-                  proof.scope,
-                  proof.prior,
-                  "e".repeat(64),
-                  "game-session-service",
-                  "sql-proof-successor",
-                  deadline))
+      assertThatThrownBy(() -> proof.install(coordinator, id, deadline))
           .isInstanceOf(IllegalStateException.class);
       assertThat(expireAfterLock).isFalse();
       assertThat(wall.get()).isLessThan(deadline);
@@ -1884,6 +2682,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         new CanonicalGameplayBindingInventoryRepository(proof.sql)
             .commitOriginalNewFinalAdmission(readback);
         assertThat(proof.executionState(proof.execution)).isEqualTo("COMMITTED");
+        var frozenOriginal =
+            proof.transfers.within(
+                transferDeadline(),
+                ignored -> proof.transfers.frozenOriginal(proof.execution.transitionId()));
+        assertThat(frozenOriginal.transferId()).isEqualTo(id);
+        assertThat(frozenOriginal.executionDigest()).isEqualTo(proof.execution.digest());
         String frozen = proof.transferImage(id);
         String inventory = proof.itemImage(id);
         assertThatThrownBy(
@@ -2033,8 +2837,26 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void standaloneTransferObservationCancelsBlockedSqlAtItsExplicitDeadline() throws Exception {
-    try (var proof = new TransferSqlProof();
+    String observationQuery = "game_session_region_owner_transfer t JOIN";
+    var observationEntered = new CountDownLatch(1);
+    var observeStatement = new AtomicBoolean();
+    var listener =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeStart(ExecuteContext context) {
+            String statement = context.sql();
+            if (statement != null
+                && statement.contains(observationQuery)
+                && observeStatement.compareAndSet(true, false)) observationEntered.countDown();
+          }
+        };
+    try (var proof = new TransferSqlProof(listener);
         var lock =
+            java.sql.DriverManager.getConnection(
+                postgresContainer().getJdbcUrl(),
+                postgresContainer().getUsername(),
+                postgresContainer().getPassword());
+        var observer =
             java.sql.DriverManager.getConnection(
                 postgresContainer().getJdbcUrl(),
                 postgresContainer().getUsername(),
@@ -2044,6 +2866,22 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var captured =
           proof.transfers.within(transferDeadline(), ignored -> proof.transfers.capture(id));
       assertThat(captured).hasSize(1);
+      long ordinal = captured.getFirst().ordinal();
+      var cutoffAtRead = new AtomicLong();
+      var receiver = org.mockito.Mockito.spy(proof.receiver);
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                CanonicalGameplayOriginalNewCapacityExecutionBudget budget =
+                    invocation.getArgument(2);
+                cutoffAtRead.set(budget.absoluteDeadlineMillis());
+                return invocation.callRealMethod();
+              })
+          .when(receiver)
+          .observeForRegionOwnerTransfer(
+              org.mockito.ArgumentMatchers.eq(id),
+              org.mockito.ArgumentMatchers.eq(ordinal),
+              org.mockito.ArgumentMatchers.any(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.class));
       lock.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
       lock.setAutoCommit(false);
       int blockerPid;
@@ -2063,25 +2901,77 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 .isTrue();
           }) {
         var elapsedNanos = new AtomicLong();
+        var completedAtNanos = new AtomicLong();
+        observeStatement.set(true);
+        long cutoffNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        long absoluteCutoff = proof.clock.millis() + 3_000L;
         var pending =
             worker.submit(() -> {
               long started = System.nanoTime();
               try {
-                proof.receiver.observeForRegionOwnerTransfer(
-                    id, captured.getFirst().ordinal(), proof.clock.millis() + 500L);
+                receiver.observeForRegionOwnerTransfer(id, ordinal, absoluteCutoff);
               } finally {
                 elapsedNanos.set(System.nanoTime() - started);
+                completedAtNanos.set(System.nanoTime());
               }
             });
         try (AutoCloseable cancel = () -> pending.cancel(true);
             AutoCloseable rollback = lock::rollback) {
-          assertDatabaseWaitsFor(proof.sql, blockerPid);
-          assertThatThrownBy(() -> pending.get(3, java.util.concurrent.TimeUnit.SECONDS))
+          awaitGate(observationEntered, pending, "Protected observation did not reach its read");
+          assertThat(cutoffAtRead)
+              .as("blocked SQL read retains the original three-second cutoff")
+              .hasValue(absoluteCutoff);
+          var observerSql = DSL.using(observer, proof.sql.dialect());
+          String observationQueryPattern = "%" + observationQuery + "%";
+          int waitingPid =
+              org.awaitility.Awaitility.await()
+                  .atMost(Duration.ofSeconds(2))
+                  .pollInterval(Duration.ofMillis(10))
+                  .until(
+                      () ->
+                          observerSql
+                              .fetchSingle(
+                                  "SELECT min(pid) FROM pg_stat_activity"
+                                      + " WHERE datname = current_database()"
+                                      + " AND wait_event_type = 'Lock'"
+                                      + " AND ? = ANY(pg_blocking_pids(pid)) AND query LIKE ?",
+                                  blockerPid,
+                                  observationQueryPattern)
+                              .get(0, Integer.class),
+                      java.util.Objects::nonNull);
+          // Sample the exact backend independently of the caller's return and test scheduling.
+          var retirement =
+              worker.submit(() ->
+                  org.awaitility.Awaitility.await()
+                      .pollDelay(Duration.ZERO)
+                      .atMost(Duration.ofSeconds(5))
+                      .pollInterval(Duration.ofMillis(10))
+                      .until(
+                          () -> {
+                            boolean stillActive =
+                                observerSql
+                                    .fetchSingle(
+                                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
+                                            + " WHERE pid = ? AND state = 'active' AND query LIKE ?)",
+                                        waitingPid,
+                                        observationQueryPattern)
+                                    .get(0, Boolean.class);
+                            return stillActive ? null : System.nanoTime();
+                          },
+                          java.util.Objects::nonNull));
+          assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS))
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
+          assertThat(completedAtNanos.get())
+              .as(
+                  "the protected observation caller returns by its original three-second cutoff plus 650 ms")
+              .isLessThanOrEqualTo(cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650));
           assertThat(Duration.ofNanos(elapsedNanos.get()))
-              .as("500 ms observation cutoff with scheduling allowance")
-              .isBetween(Duration.ofMillis(400), Duration.ofSeconds(1));
+              .as("blocked observation caller elapsed time remains within its cutoff allowance")
+              .isLessThanOrEqualTo(Duration.ofMillis(3_650));
+          assertThat(retirement.get(3, TimeUnit.SECONDS))
+              .as("the blocked observation stops before releasing its table lock")
+              .isLessThanOrEqualTo(cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650));
         }
       }
       org.awaitility.Awaitility.await()
@@ -2122,6 +3012,84 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void firstFenceReceiptRequiresApplyIssuanceInAnEarlierCommittedTransaction(boolean savepoint)
+      throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID id = proof.insertRawFrozenTransfer(proof.sql);
+      proof.insertRawTransferItem(proof.sql, id, 0);
+      String incarnation = "sha256:" + "a".repeat(64);
+      UUID nonce = UUID.randomUUID();
+      proof.sql.execute(
+          "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
+          incarnation,
+          id);
+      String update = "UPDATE game_session_region_owner_transfer_item SET ";
+      assertThat(
+              proof.sql.execute(
+                  update
+                      + "fence_dispatch_id=?,fence_dispatch_incarnation=?,fence_prepare_ids=ARRAY[]::uuid[]"
+                      + " WHERE transfer_id=?",
+                  UUID.randomUUID(),
+                  incarnation,
+                  id))
+          .isEqualTo(1);
+      String emptyPreparation = proof.itemImage(id);
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  update + "fence_prepare_ids=?::uuid[] WHERE transfer_id=?",
+                  "[0:0]={" + nonce + "}",
+                  id))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Historical or sealed dispatch cannot be rearmed");
+      assertThat(proof.itemImage(id)).isEqualTo(emptyPreparation);
+      assertThat(
+              proof.sql.execute(
+                  update + "fence_prepare_ids=ARRAY[?]::uuid[] WHERE transfer_id=?", nonce, id))
+          .isEqualTo(1);
+      assertThat(proof.sql.execute(update + "fence_prepare_seal=? WHERE transfer_id=?", nonce, id))
+          .isEqualTo(1);
+
+      String issue = update + "fence_apply_issued=true WHERE transfer_id=?";
+      String retain =
+          update
+              + "fence_readback=?,incarnation_digest=?,before_payload_digest=?,after_payload_digest=?"
+              + " WHERE transfer_id=?";
+      byte[] readback = {1};
+      String prepared = proof.itemImage(id);
+      assertThatThrownBy(() ->
+              proof.sql.transaction(configuration -> {
+                var tx = DSL.using(configuration);
+                if (savepoint) tx.execute("SAVEPOINT apply_issuance");
+                assertThat(tx.execute(issue, id)).isEqualTo(1);
+                if (savepoint) tx.execute("RELEASE SAVEPOINT apply_issuance");
+                tx.execute(retain, readback, incarnation, incarnation, incarnation, id);
+              }))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Effect retention requires previously committed apply issuance");
+      assertThat(proof.itemImage(id)).isEqualTo(prepared);
+
+      assertThat(proof.sql.execute(issue, id)).isEqualTo(1);
+      assertThatThrownBy(() ->
+              proof.sql.execute(update + "fence_apply_issuance_xid=NULL WHERE transfer_id=?", id))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Apply issuance transaction is SQL-owned and immutable");
+      assertThat(proof.sql.execute(retain, readback, incarnation, incarnation, incarnation, id))
+          .isEqualTo(1);
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT fence_readback FROM game_session_region_owner_transfer_item"
+                          + " WHERE transfer_id=?",
+                      id)
+                  .get("fence_readback", byte[].class))
+          .isEqualTo(readback);
+    }
+  }
+
   @Test
   void resumedFenceReceiptCannotChangeDispatchedStorageIncarnation() throws Exception {
     try (var proof = new TransferSqlProof()) {
@@ -2130,9 +3098,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.insertRawTransferItem(proof.sql, id, 0);
       String dispatchSql =
           "UPDATE game_session_region_owner_transfer_item"
-              + " SET fence_dispatch_id=?,fence_dispatch_incarnation=? WHERE transfer_id=?";
+              + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?,"
+              + " fence_prepare_ids=ARRAY[]::uuid[] WHERE transfer_id=?";
       UUID dispatch = UUID.randomUUID();
-      String observed = "sha256:" + "a".repeat(64);
+      long deadline = transferDeadline();
+      var before =
+          proof.transfers.within(
+              deadline, budget -> proof.receiver.observeForRegionOwnerTransfer(id, 0, budget));
+      String observed = before.incarnationDigest();
       String changed = "sha256:" + "b".repeat(64);
       assertThatThrownBy(() -> proof.sql.execute(dispatchSql, dispatch, observed, id))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
@@ -2144,8 +3117,21 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThatThrownBy(() -> proof.sql.execute(dispatchSql, dispatch, changed, id))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("exact bound incarnation");
-      assertThat(proof.sql.execute(dispatchSql, dispatch, observed, id)).isEqualTo(1);
+      proof.transfers.within(
+          transferDeadline(),
+          budget -> {
+            var item = proof.transfers.page(id, -1).getFirst();
+            var current = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+            var exactDispatch = proof.transfers.fenceDispatch(item, current);
+            // Complete the normal physical submission while leaving the SQL readback unretained.
+            proof
+                .capacity(proof.sql)
+                .forTransferBudget(budget)
+                .fenceForTransfer(item, exactDispatch, budget.absoluteDeadlineMillis());
+            return null;
+          });
       String dispatched = proof.itemImage(id);
+      assertThat(dispatched).contains("\"fence_apply_issued\": true", "\"fence_readback\": null");
       assertThatThrownBy(() ->
               proof.sql.transaction(configuration -> {
                 var transaction = DSL.using(configuration);
@@ -2363,10 +3349,21 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .hasMessage("Normal region owner transfer is held");
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       proof.seedUndeliveredDispatch(proof.execution);
-      // A distinct origin: the unique origin index allows one charge per origin and fence.
-      // Decision A: an undispatched charge would refuse the freeze, so this one stays uncharged.
+      // Leave the independent origin uncharged and exercise that guard before freezing its region.
       var lateExecution = proof.newIndependentControlledOriginExecution();
       String original = proof.originalImage();
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+      assertThatThrownBy(
+              () -> proof.insertRawExecution(proof.sql, lateExecution, "INSTALL_DISPATCHED", null))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(failure.getServerErrorMessage().getMessage())
+                    .isEqualTo("Exact retained capacity evidence charge required");
+              });
+      assertThat(proof.originalImage()).isEqualTo(original);
       assertSqlGuard(() -> proof.rawReplaceOwner("unretained-successor", "e".repeat(64)));
       String forgedOwner = "forged-successor";
       String forgedLease = "e".repeat(64);
@@ -2444,10 +3441,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThatThrownBy(() -> proof.retainExactChargeForControlledSeed(newCharge))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("Capacity send boundary requires the exact current selected owner");
-      // Without a send witness under the installed owner, the late dispatch is refused.
       assertThatThrownBy(
-              () -> proof.insertExecution(proof.sql, lateExecution, "INSTALL_DISPATCHED", null))
-          .isInstanceOf(IllegalStateException.class);
+              () -> proof.insertRawExecution(proof.sql, lateExecution, "INSTALL_DISPATCHED", null))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Region dispatch requires the exact current selected owner");
       assertThat(proof.currentOwner()).isEqualTo(installed);
       assertThat(proof.transferImage(id)).isEqualTo(completed);
     }
@@ -2455,7 +3452,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void lostFenceDispatchReplyRecoversOnlyItsPhysicalWitnessAndCannotRecreateIt() throws Exception {
-    try (var proof = new TransferSqlProof()) {
+    try (var proof = new TransferSqlProof();
+        var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
       proof.seedUndeliveredDispatch(proof.execution);
       UUID id = proof.begin();
       var item =
@@ -2481,8 +3479,31 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var installed = proof.install(id);
       String receipt = proof.itemImage(id);
       String completion = proof.transferImage(id);
+      byte[] receiptKey =
+          ascii(
+              "session:game:capacity-transfer-receipt:{"
+                  + item.assignment().tenantGameplayTag()
+                  + "}:"
+                  + item.execution().request().admissionAttemptId());
+      var commands = connection.sync();
+      assertThat(commands.hget(receiptKey, ascii("state"))).isEqualTo(ascii("APPLIED"));
+      assertThat(
+              proof.coordinator.recoverCompleted(
+                  id,
+                  installed.ownerInstanceId(),
+                  installed.leaseTokenCorrelation(),
+                  transferDeadline()))
+          .isEqualTo(installed);
       proof.losePhysicalExecution(item.execution());
-      assertThatThrownBy(() -> proof.fence(item)).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              proof.coordinator.recoverCompleted(
+                  id,
+                  installed.ownerInstanceId(),
+                  installed.leaseTokenCorrelation(),
+                  transferDeadline()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate");
+      assertThat(commands.hget(receiptKey, ascii("state"))).isEqualTo(ascii("APPLIED"));
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
       assertThat(proof.currentOwner()).isEqualTo(installed);
       assertThat(proof.transferImage(id)).isEqualTo(completion);
@@ -2490,105 +3511,44 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
-  @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-  void interruptedFenceRetentionRecoversExactTerminalProofWithoutDispatchingAgain(boolean committed)
-      throws Exception {
-    try (var proof = new TransferSqlProof();
-        var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(
-                proof.admission.candidate(), proof.clock);
-        var raw = credential.template();
-        var template = raw.bindCapacityExecution(proof.execution)) {
-      var account = proof.controlledAccountOpen();
-      var issuer = proof.issuerOpen();
-      proof.authorizeAccountSend(proof.execution);
-      proof
-          .capacity(proof.sql)
-          .authorize(
-              proof.admission, template, account, issuer, proof.execution, transferDeadline());
-      var finalOwner =
-          new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-              proof.redis, proof.scripts, proof.clock, proof.tags);
-      var assignment = proof.tags.assignmentForTransition(proof.execution.transitionId());
-      if (!committed) {
-        finalOwner.closeCapacityExecutionOnce(
-            proof.execution, proof.admission.candidate(), assignment, transferDeadline());
-      }
-      try (var physicalCommit =
-          committed
-              ? new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                      proof.redis, proof.scripts, proof.clock, proof.tags)
-                  .finalizeOriginalNewOnce(
-                      proof.admission,
-                      template,
-                      account,
-                      issuer,
-                      proof.execution,
-                      transferDeadline())
-              : null) {
-        UUID id = proof.begin();
-        long deadline = transferDeadline();
-        var item =
-            proof.transfers.within(deadline, ignored -> proof.transfers.capture(id).getFirst());
-        proof.transfers.within(
-            deadline,
-            budget -> {
-              var before =
-                  proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
-              // Recreate only the retained shape from before preparation nonces existed.
-              assertThat(
-                      proof.sql.execute(
-                          "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
-                          before.incarnationDigest(),
-                          id))
-                  .isEqualTo(1);
-              UUID submission = UUID.randomUUID();
-              assertThat(
-                      proof.sql.execute(
-                          "UPDATE game_session_region_owner_transfer_item SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
-                              + " WHERE transfer_id=? AND target_ordinal=?",
-                          submission,
-                          before.incarnationDigest(),
-                          id,
-                          item.ordinal()))
-                  .isEqualTo(1);
-              var resumed = proof.transfers.fenceDispatch(item, before);
-              assertThat(resumed.hasReceipt(item)).isFalse();
-              assertThat(resumed.takeSubmission(item)).isNull();
-              finalOwner.fenceCapacityExecutionOnce(
-                  item.execution(), item.candidate(), item.assignment(), submission, deadline);
-              // Simulate process loss after terminal Redis observation but before SQL retention.
-              return null;
-            });
-        assertThat(proof.executionState(proof.execution)).isEqualTo("AUTHORIZED");
-        assertThat(proof.itemImage(id)).contains("\"fence_readback\": null");
-        UUID retainedDispatch =
-            proof
-                .sql
-                .fetchSingle(
-                    "SELECT fence_dispatch_id FROM game_session_region_owner_transfer_item WHERE"
-                        + " transfer_id=?",
-                    id)
-                .get("fence_dispatch_id", UUID.class);
-        assertThat(retainedDispatch).isNotNull();
-        proof.recreateTransferOwners();
-        proof.fence(item);
-        assertThat(proof.itemImage(id))
-            .contains(
-                retainedDispatch.toString(),
-                "\"fence_prepare_ids\": null",
-                "\"fence_apply_issued\": false")
-            .doesNotContain("\"fence_readback\": null");
-        assertThat(proof.executionState(proof.execution))
-            .isEqualTo(committed ? "COMMITTED" : "CLOSED");
-        proof.verifyPage(id);
-        boolean verified =
-            proof.transfers.within(
-                transferDeadline(), ignored -> proof.transfers.finishVerification(id));
-        assertThat(verified).isTrue();
-        assertThat(proof.install(id).executorFence()).isGreaterThan(proof.prior.executorFence());
-      }
+  @Test
+  void newFenceDispatchRequiresAnExplicitPreparationProtocol() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID id = proof.begin();
+      long deadline = transferDeadline();
+      var item =
+          proof.transfers.within(deadline, ignored -> proof.transfers.capture(id).getFirst());
+      var before =
+          proof.transfers.within(
+              deadline,
+              budget -> proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget));
+      assertThat(
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
+                  before.incarnationDigest(),
+                  id))
+          .isEqualTo(1);
+      String unarmed = proof.itemImage(id);
+
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer_item"
+                      + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
+                      + " WHERE transfer_id=? AND target_ordinal=?",
+                  UUID.randomUUID(),
+                  before.incarnationDigest(),
+                  id,
+                  item.ordinal()))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
+      assertThat(proof.itemImage(id)).isEqualTo(unarmed);
+
+      proof.fence(item);
+      assertThat(proof.itemImage(id))
+          .contains("\"fence_apply_issued\": true")
+          .doesNotContain("\"fence_prepare_ids\": null", "\"fence_readback\": null");
     }
   }
 

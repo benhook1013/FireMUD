@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.service;
 
 import com.stripe.exception.StripeException;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
@@ -25,6 +26,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * supplied here.
  */
 public final class AccountHostingSubscriptionLifecycleService {
+  private static final Duration MAX_OBSERVATION_CLOCK_WAIT = Duration.ofSeconds(1);
+
   private final AccountHostingSubscriptionLifecycleRepository repository;
   private final StripeHostingSubscriptionObserver observer;
   private final StripeHostingFirstInvoicePaymentClient firstInvoice;
@@ -114,15 +117,34 @@ public final class AccountHostingSubscriptionLifecycleService {
       try {
         unpaid = firstInvoice.observeTerminalUnpaid(invoice, captured.allowsUnassignedIntent());
       } catch (StripeException | IllegalStateException unproven) {
-        return new TransitionResult(
-            requestId, Outcome.RECONCILING, 0, "UNPAID_CANCELLATION_UNCONFIRMED");
+        // The owner can still replay an exact cancellation committed by another invocation.
+        unpaid = null;
       }
     }
-    TerminalUnpaidObservation retainedObservation = unpaid;
+    TerminalUnpaidObservation retainedObservation =
+        unpaid != null && awaitTerminalUnpaidObservationTime(unpaid) ? unpaid : null;
     return Objects.requireNonNull(
         unpaidCancellationTransaction.execute(s ->
             repository.applyUnpaidFirstInvoiceCancellation(
                 captured, observed, retainedObservation)));
+  }
+
+  private boolean awaitTerminalUnpaidObservationTime(TerminalUnpaidObservation unpaid) {
+    long startedAt = System.nanoTime();
+    Duration delay =
+        Objects.requireNonNull(
+            transaction.execute(status -> repository.terminalUnpaidObservationClockDelay(unpaid)));
+    if (delay.isZero()) return true;
+    Duration remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(System.nanoTime() - startedAt);
+    if (delay.compareTo(remaining) > 0) return false;
+    try {
+      // Preserve the original terminal observations and their cutoffs through the lock-free wait.
+      Thread.sleep(delay);
+      return System.nanoTime() - startedAt < MAX_OBSERVATION_CLOCK_WAIT.toNanos();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
   }
 
   /**

@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Exact original-NEW execution binding. Content is not an Account grant or owner attestation. */
 public record OriginalNewCapacityExecution(
@@ -19,6 +20,8 @@ public record OriginalNewCapacityExecution(
     String candidateDigest,
     String selectedOwnerId,
     long selectedOwnerFence) {
+  private static final JsonMapper MAPPER = JsonMapper.builder().build();
+
   public OriginalNewCapacityExecution {
     requireOriginalNewRequest(request);
     Objects.requireNonNull(reservation).requireBinding(request);
@@ -72,8 +75,7 @@ public record OriginalNewCapacityExecution(
         "canonicalAttemptPayload",
         Base64.getEncoder().encodeToString(CapacityAdmissionDigest.preimage(request)));
     try {
-      return Rfc8785CanonicalJson.canonicalizeUtf8(
-          tools.jackson.databind.json.JsonMapper.builder().build().writeValueAsString(fields));
+      return Rfc8785CanonicalJson.canonicalizeUtf8(MAPPER.writeValueAsString(fields));
     } catch (java.io.IOException malformed) {
       throw new IllegalArgumentException("Invalid capacity execution", malformed);
     }

@@ -3,12 +3,15 @@ package net.firedevops.firemud.accountservice.service.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -19,6 +22,7 @@ import io.grpc.Status;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.sql.Connection;
+import java.sql.Statement;
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.UUID;
@@ -34,6 +38,7 @@ import net.firedevops.firemud.accountservice.security.AccountTenantCapacityWorkl
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
@@ -75,6 +80,7 @@ class AccountTenantCapacityGrpcServiceTest {
 
   private enum RetainedReservation {
     EXACT_POSITIVE,
+    EXPIRED_BEFORE_EVALUATION,
     ABSENT,
     MISMATCHED_POSITIVE,
     MISMATCHED_ATTEMPT,
@@ -216,7 +222,7 @@ class AccountTenantCapacityGrpcServiceTest {
   void ambientSqlScopeBlocksTheDenialReadAsAPrecondition() {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var peer = request.evidence().callerWorkload();
-    try (var guards = retainedAdmissionReader(peer)) {
+    try (var guards = retainedAdmissionOutcomeReader(peer)) {
       AccountTenantCapacityOwner owner = mock();
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       TransactionSynchronizationManager.setActualTransactionActive(true);
@@ -248,7 +254,7 @@ class AccountTenantCapacityGrpcServiceTest {
     var peer = request.evidence().callerWorkload();
     var decisionId = UUID.randomUUID();
     var completionFailure = new IllegalStateException("Controlled completion callback failure");
-    try (var guards = readDenial ? retainedAdmissionReader(peer) : authenticatedCaller()) {
+    try (var guards = readDenial ? retainedAdmissionOutcomeReader(peer) : authenticatedCaller()) {
       AccountTenantCapacityOwner owner = mock();
       if (readDenial) {
         when(owner.readRetainedAdmissionOutcome(request, peer))
@@ -296,7 +302,14 @@ class AccountTenantCapacityGrpcServiceTest {
       request.capacityRearmFence()
     };
     DSLContext dsl = mock();
-    Connection connection = mock();
+    Statement statement = mock();
+    Connection connection =
+        mock(
+            Connection.class,
+            invocation ->
+                invocation.getMethod().getName().equals("createStatement")
+                    ? statement
+                    : RETURNS_DEFAULTS.answer(invocation));
     when(connection.isReadOnly()).thenReturn(evidence != RetainedEvidence.WRITABLE_CONNECTION);
     when(connection.getAutoCommit()).thenReturn(evidence == RetainedEvidence.AUTOCOMMIT_CONNECTION);
     doAnswer(
@@ -446,7 +459,7 @@ class AccountTenantCapacityGrpcServiceTest {
             })
         .when(observer)
         .onError(any());
-    try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
+    try (var guards = retainedAdmissionOutcomeReader(CapacityAdmissionTestFixture.PEER)) {
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionOutcome(
               TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
@@ -483,16 +496,25 @@ class AccountTenantCapacityGrpcServiceTest {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
     verifyNoMoreInteractions(observer);
-    verify(dsl).connection(any(ConnectionRunnable.class));
+    boolean readsReservation =
+        accepted
+            || evidence == RetainedEvidence.EXACT_QUOTA_DENIAL
+            || evidence == RetainedEvidence.EXACT_EXPIRY_DENIAL
+            || evidence == RetainedEvidence.GENERIC_NO_ACCEPT;
+    int statementBudgets =
+        evidence == RetainedEvidence.MATCHING_RESERVATION ? 3 : readsReservation ? 2 : 1;
+    verify(dsl, org.mockito.Mockito.times(statementBudgets))
+        .connection(any(ConnectionRunnable.class));
     if (evidence == RetainedEvidence.WRITABLE_CONNECTION
         || evidence == RetainedEvidence.AUTOCOMMIT_CONNECTION) {
       verify(dsl, never()).fetchOne(sql, key);
+      verifyNoInteractions(statement);
     } else {
+      verify(statement, org.mockito.Mockito.times(statementBudgets))
+          .execute(
+              org.mockito.ArgumentMatchers.matches("SET LOCAL statement_timeout = [1-9][0-9]*"));
       verify(dsl).fetchOne(sql, key);
-      if (evidence == RetainedEvidence.EXACT_QUOTA_DENIAL
-          || evidence == RetainedEvidence.EXACT_EXPIRY_DENIAL
-          || evidence == RetainedEvidence.GENERIC_NO_ACCEPT
-          || accepted) {
+      if (readsReservation) {
         verify(dsl)
             .fetchOne(
                 "SELECT * FROM account_tenant_capacity_reservations WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
@@ -517,13 +539,13 @@ class AccountTenantCapacityGrpcServiceTest {
     var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
     AccountTenantCapacityOwner owner = mock();
     try (var guards =
-        retainedAdmissionReader("spiffe://firemud/ns/prod/sa/world-management-service")) {
+        retainedAdmissionOutcomeReader("spiffe://firemud/ns/prod/sa/world-management-service")) {
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionOutcome(wire, observer);
       assertFailure(observer, Failure.PERMISSION_DENIED);
     }
-    try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
+    try (var guards = retainedAdmissionOutcomeReader(CapacityAdmissionTestFixture.PEER)) {
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionOutcome(
@@ -539,13 +561,14 @@ class AccountTenantCapacityGrpcServiceTest {
     var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
     AccountTenantCapacityOwner owner = mock();
     try (var guards =
-        retainedAdmissionReader("spiffe://firemud/ns/prod/sa/world-management-service")) {
+        retainedAdmissionReservationReader(
+            "spiffe://firemud/ns/prod/sa/world-management-service")) {
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionReservation(wire, observer);
       assertFailure(observer, Failure.PERMISSION_DENIED);
     }
-    try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
+    try (var guards = retainedAdmissionReservationReader(CapacityAdmissionTestFixture.PEER)) {
       StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
       new AccountTenantCapacityGrpcService(owner, "prod")
           .readTenantCapacityAdmissionReservation(
@@ -561,7 +584,19 @@ class AccountTenantCapacityGrpcServiceTest {
       RetainedReservation retainedReservation) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     DSLContext dsl = mock();
-    Connection connection = mock();
+    Statement statement = mock();
+    Connection connection =
+        mock(
+            Connection.class,
+            invocation ->
+                "createStatement".equals(invocation.getMethod().getName())
+                    ? statement
+                    : RETURNS_DEFAULTS.answer(invocation));
+    boolean connectionRejected =
+        retainedReservation == RetainedReservation.WRITABLE_CONNECTION
+            || retainedReservation == RetainedReservation.AUTOCOMMIT_CONNECTION;
+    boolean expiredBeforeEvaluation =
+        retainedReservation == RetainedReservation.EXPIRED_BEFORE_EVALUATION;
     when(connection.isReadOnly())
         .thenReturn(retainedReservation != RetainedReservation.WRITABLE_CONNECTION);
     when(connection.getAutoCommit())
@@ -581,8 +616,10 @@ class AccountTenantCapacityGrpcServiceTest {
       request.identity().requestId(),
       request.identity().admissionId()
     };
+    UUID expectedReservationId = UUID.randomUUID();
     Record reservation = null;
     if (retainedReservation == RetainedReservation.EXACT_POSITIVE
+        || expiredBeforeEvaluation
         || retainedReservation == RetainedReservation.MISMATCHED_POSITIVE
         || retainedReservation == RetainedReservation.MISMATCHED_ATTEMPT
         || retainedReservation == RetainedReservation.MISMATCHED_CANONICAL_PAYLOAD) {
@@ -590,41 +627,62 @@ class AccountTenantCapacityGrpcServiceTest {
       when(reservation.get("mutation_digest", String.class))
           .thenReturn(
               retainedReservation == RetainedReservation.MISMATCHED_POSITIVE
-                  ? "wrong-digest"
+                  ? CapacityAdmissionTestFixture.playerRequest(false).mutationDigest()
                   : request.mutationDigest());
       when(reservation.get("admission_attempt_id", UUID.class))
           .thenReturn(
               retainedReservation == RetainedReservation.MISMATCHED_ATTEMPT
-                  ? UUID.randomUUID()
+                  ? WRONG_ATTEMPT_ID
                   : request.admissionAttemptId());
-      when(reservation.get("capacity_rearm_fence", Long.class)).thenReturn(1L);
+      when(reservation.get("capacity_rearm_fence", Long.class))
+          .thenReturn(request.capacityRearmFence());
       when(reservation.get("canonical_payload", byte[].class))
           .thenReturn(
               retainedReservation == RetainedReservation.MISMATCHED_CANONICAL_PAYLOAD
-                  ? new byte[] {0}
+                  ? CapacityAdmissionDigest.preimage(
+                      CapacityAdmissionTestFixture.playerRequest(false))
                   : CapacityAdmissionDigest.preimage(request));
       when(reservation.get("caller_workload", String.class))
           .thenReturn(request.evidence().callerWorkload());
-      if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
-        when(reservation.get("tenant_uuid", UUID.class)).thenReturn(request.identity().tenantId());
-        when(reservation.get("request_id", UUID.class)).thenReturn(request.identity().requestId());
-        when(reservation.get("admission_id", UUID.class))
-            .thenReturn(request.identity().admissionId());
-        when(reservation.get("reservation_id", UUID.class)).thenReturn(UUID.randomUUID());
-        when(reservation.get("reservation_fence", Long.class)).thenReturn(1L);
-        when(reservation.get("expires_at", OffsetDateTime.class))
-            .thenReturn(
-                request
-                    .evidence()
-                    .expiresAt()
-                    .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
-                    .atOffset(java.time.ZoneOffset.UTC));
-        when(reservation.get("state", String.class)).thenReturn("RESERVED");
-        when(reservation.get("evaluation_identity", String.class))
-            .thenReturn(request.evidence().evaluationIdentity());
-      }
+      when(reservation.get("tenant_uuid", UUID.class)).thenReturn(request.identity().tenantId());
+      when(reservation.get("request_id", UUID.class)).thenReturn(request.identity().requestId());
+      when(reservation.get("admission_id", UUID.class))
+          .thenReturn(request.identity().admissionId());
+      when(reservation.get("reservation_id", UUID.class)).thenReturn(expectedReservationId);
+      when(reservation.get("reservation_fence", Long.class)).thenReturn(1L);
+      when(reservation.get("expires_at", OffsetDateTime.class))
+          .thenReturn(
+              request
+                  .evidence()
+                  .expiresAt()
+                  .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+                  .atOffset(java.time.ZoneOffset.UTC));
+      when(reservation.get("state", String.class)).thenReturn("RESERVED");
+      when(reservation.get("evaluation_identity", String.class))
+          .thenReturn(request.evidence().evaluationIdentity());
     }
-    when(dsl.fetchOne(reservationSql, reservationKey)).thenReturn(reservation);
+    var elapsedNanos = new java.util.concurrent.atomic.AtomicLong();
+    var ticker =
+        new io.grpc.Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsedNanos.get();
+          }
+        };
+    Runnable requireActiveReadOnlyTransaction =
+        () -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly()).isTrue();
+        };
+    Record reservationResult = reservation;
+    when(dsl.fetchOne(reservationSql, reservationKey))
+        .thenAnswer(ignored -> {
+          requireActiveReadOnlyTransaction.run();
+          elapsedNanos.addAndGet(
+              java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                  expiredBeforeEvaluation ? 4_000 : 750));
+          return reservationResult;
+        });
 
     String evaluationSql =
         "SELECT snapshot_identity FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?";
@@ -632,15 +690,37 @@ class AccountTenantCapacityGrpcServiceTest {
     when(evaluation.get("snapshot_identity", String.class))
         .thenReturn(request.evidence().snapshotIdentity());
     when(dsl.fetchOne(evaluationSql, request.evidence().evaluationIdentity()))
-        .thenReturn(evaluation);
+        .thenAnswer(ignored -> {
+          requireActiveReadOnlyTransaction.run();
+          return evaluation;
+        });
 
     PlatformTransactionManager transactions = mock();
+    Runnable endReadTransaction =
+        () -> {
+          TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
+          TransactionSynchronizationManager.setActualTransactionActive(false);
+        };
+    doAnswer(
+            invocation -> {
+              endReadTransaction.run();
+              return null;
+            })
+        .when(transactions)
+        .commit(any());
+    doAnswer(
+            invocation -> {
+              endReadTransaction.run();
+              return null;
+            })
+        .when(transactions)
+        .rollback(any());
     when(transactions.getTransaction(any(TransactionDefinition.class)))
         .thenAnswer(invocation -> {
           var definition = invocation.getArgument(0, TransactionDefinition.class);
           assertThat(definition.getPropagationBehavior())
               .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-          assertThat(definition.getTimeout()).isEqualTo(5);
+          assertThat(definition.getTimeout()).isEqualTo(4);
           assertThat(definition.isReadOnly()).isTrue();
           TransactionSynchronizationManager.setActualTransactionActive(true);
           TransactionSynchronizationManager.setCurrentTransactionReadOnly(true);
@@ -657,10 +737,43 @@ class AccountTenantCapacityGrpcServiceTest {
             mock(Clock.class),
             "prod");
     StreamObserver<CommitTenantCapacityAdmissionResponse> observer = mock();
-    try (var guards = retainedAdmissionReader(CapacityAdmissionTestFixture.PEER)) {
-      new AccountTenantCapacityGrpcService(owner, "prod")
-          .readTenantCapacityAdmissionReservation(
-              TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              return null;
+            })
+        .when(observer)
+        .onNext(any());
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              return null;
+            })
+        .when(observer)
+        .onCompleted();
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly())
+                  .isFalse();
+              return null;
+            })
+        .when(observer)
+        .onError(any());
+    var scheduler = mock(java.util.concurrent.ScheduledExecutorService.class);
+    doReturn(mock(java.util.concurrent.ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
+    try (var caller =
+            io.grpc.Context.current()
+                .withDeadline(
+                    io.grpc.Deadline.after(4, java.util.concurrent.TimeUnit.SECONDS, ticker),
+                    scheduler);
+        var guards = retainedAdmissionReservationReader(CapacityAdmissionTestFixture.PEER)) {
+      caller.run(() ->
+          new AccountTenantCapacityGrpcService(owner, "prod")
+              .readTenantCapacityAdmissionReservation(
+                  TenantCapacityAdmissionGrpcCodec.toRequest(request), observer));
     } finally {
       TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
       TransactionSynchronizationManager.setActualTransactionActive(false);
@@ -668,21 +781,61 @@ class AccountTenantCapacityGrpcServiceTest {
 
     if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
       var response = ArgumentCaptor.forClass(CommitTenantCapacityAdmissionResponse.class);
-      var ordered = inOrder(observer);
+      var ordered = inOrder(transactions, observer);
+      ordered.verify(transactions).commit(any());
       ordered.verify(observer).onNext(response.capture());
-      assertThat(TenantCapacityAdmissionGrpcCodec.requireResponse(request, response.getValue()))
-          .isNotNull();
+      var result = TenantCapacityAdmissionGrpcCodec.requireResponse(request, response.getValue());
+      assertThat(result.identity()).isEqualTo(request.identity());
+      assertThat(result.admissionAttemptId()).isEqualTo(request.admissionAttemptId());
+      assertThat(result.capacityRearmFence()).isEqualTo(request.capacityRearmFence());
+      assertThat(result.mutationDigest()).isEqualTo(request.mutationDigest());
+      assertThat(result.reservationId()).isEqualTo(expectedReservationId);
+      assertThat(result.reservationFence()).isEqualTo(1L);
+      assertThat(result.expiresAt())
+          .isEqualTo(
+              request.evidence().expiresAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+      assertThat(result.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      assertThat(result.snapshotIdentity()).isEqualTo(request.evidence().snapshotIdentity());
+      assertThat(result.evaluationIdentity()).isEqualTo(request.evidence().evaluationIdentity());
       ordered.verify(observer).onCompleted();
       verify(dsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
     } else {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
-    verify(dsl).connection(any(ConnectionRunnable.class));
-    boolean connectionRejected =
-        retainedReservation == RetainedReservation.WRITABLE_CONNECTION
-            || retainedReservation == RetainedReservation.AUTOCOMMIT_CONNECTION;
-    if (connectionRejected) verify(dsl, never()).fetchOne(reservationSql, reservationKey);
-    else verify(dsl).fetchOne(reservationSql, reservationKey);
+    if (expiredBeforeEvaluation) {
+      verify(transactions).rollback(any());
+      verify(transactions, never()).commit(any());
+      verify(dsl, never()).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
+    }
+    int expectedConnections = reservation == null || expiredBeforeEvaluation ? 1 : 2;
+    verify(dsl, times(expectedConnections)).connection(any(ConnectionRunnable.class));
+    if (connectionRejected) {
+      verify(dsl, never()).fetchOne(reservationSql, reservationKey);
+      verifyNoInteractions(statement);
+    } else {
+      var orderedSql = inOrder(statement, dsl);
+      var statementTimeouts = ArgumentCaptor.forClass(String.class);
+      orderedSql.verify(statement).execute(statementTimeouts.capture());
+      orderedSql.verify(dsl).fetchOne(reservationSql, reservationKey);
+      if (expectedConnections == 2) {
+        orderedSql.verify(statement).execute(statementTimeouts.capture());
+        if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
+          orderedSql.verify(dsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
+        }
+      }
+      String timeoutPrefix = "SET LOCAL statement_timeout = ";
+      assertThat(statementTimeouts.getAllValues())
+          .containsExactlyElementsOf(
+              expectedConnections == 1
+                  ? java.util.List.of(timeoutPrefix + "4000")
+                  : java.util.List.of(timeoutPrefix + "4000", timeoutPrefix + "3250"));
+      verify(statement, times(expectedConnections)).close();
+      verifyNoMoreInteractions(statement);
+    }
+    var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
+    verify(transactions).getTransaction(definition.capture());
+    assertThat(definition.getValue().getIsolationLevel())
+        .isEqualTo(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     verifyNoMoreInteractions(observer);
     verifyNoMoreInteractions(dsl);
   }
@@ -713,13 +866,25 @@ class AccountTenantCapacityGrpcServiceTest {
             when(guard.requireAuthenticatedCaller()).thenReturn(CapacityAdmissionTestFixture.PEER));
   }
 
-  private static MockedConstruction<AccountTenantCapacityWorkloadGuard> retainedAdmissionReader(
-      String peer) {
+  private static MockedConstruction<AccountTenantCapacityWorkloadGuard>
+      retainedAdmissionOutcomeReader(String peer) {
     return mockConstruction(
         AccountTenantCapacityWorkloadGuard.class,
         (guard, context) -> {
           when(guard.requireAdmissionOutcomeReader()).thenReturn(peer);
+          when(guard.requireAdmissionReservationReader())
+              .thenThrow(Status.UNAUTHENTICATED.asRuntimeException());
+        });
+  }
+
+  private static MockedConstruction<AccountTenantCapacityWorkloadGuard>
+      retainedAdmissionReservationReader(String peer) {
+    return mockConstruction(
+        AccountTenantCapacityWorkloadGuard.class,
+        (guard, context) -> {
           when(guard.requireAdmissionReservationReader()).thenReturn(peer);
+          when(guard.requireAdmissionOutcomeReader())
+              .thenThrow(Status.UNAUTHENTICATED.asRuntimeException());
         });
   }
 

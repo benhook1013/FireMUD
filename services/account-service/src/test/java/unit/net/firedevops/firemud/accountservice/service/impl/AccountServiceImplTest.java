@@ -595,6 +595,41 @@ class AccountServiceImplTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
+  void billingVerificationPreservesPasswordWhenMatchingOtpBecomesStale(boolean replaceChallenge) {
+    Account account = ordinaryIssuanceAccount();
+    var original = ordinaryIssuanceChallenge(account);
+    original.setCodeHash(hash("password"));
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), "password");
+
+    var current = original;
+    if (replaceChallenge) {
+      current = ordinaryIssuanceChallenge(account);
+      current.setId(4L);
+      current.setCodeHash(hash("replacement-otp"));
+    } else {
+      current.setExpiresAt(java.time.LocalDateTime.now().minusSeconds(1));
+    }
+    when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
+        .thenReturn(true);
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      assertEquals(
+          account.getAccountUuid(),
+          service.applyBillingPrimaryVerification(account, verification).accountId());
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+
+    verify(accountEmailLoginChallengeRepository, never())
+        .delete(org.mockito.ArgumentMatchers.any());
+    verify(accountEmailLoginChallengeRepository, never()).save(org.mockito.ArgumentMatchers.any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
   void billingVerificationStillRequiresCurrentPasswordHashAndMode(boolean changedPassword) {
     Account account = ordinaryIssuanceAccount();
     ordinaryIssuanceChallenge(account);
@@ -621,6 +656,45 @@ class AccountServiceImplTest {
     }
 
     verify(accountEmailLoginChallengeRepository, never()).tryLockAccountChallenge(account.getId());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"1,true", "5,false"})
+  void billingVerificationConsumesMatchedOtpAfterAnotherAttemptOnlyWhileStillActive(
+      int invalidAttempts, boolean active) {
+    Account account = ordinaryIssuanceAccount();
+    var original = ordinaryIssuanceChallenge(account);
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), "123456");
+    var current = ordinaryIssuanceChallenge(account);
+    current.setCodeHash(original.getCodeHash());
+    current.setExpiresAt(original.getExpiresAt());
+    current.setInvalidAttemptCount(invalidAttempts);
+    current.setUpdatedAt(java.time.LocalDateTime.now());
+    when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
+        .thenReturn(true);
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      if (active) {
+        assertEquals(
+            account.getAccountUuid(),
+            service.applyBillingPrimaryVerification(account, verification).accountId());
+      } else {
+        assertThrows(
+            IllegalStateException.class,
+            () -> service.applyBillingPrimaryVerification(account, verification));
+      }
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+    if (active) {
+      verify(accountEmailLoginChallengeRepository).delete(current);
+    } else {
+      verify(accountEmailLoginChallengeRepository, never()).delete(current);
+    }
+    verify(accountEmailLoginChallengeRepository, never()).save(org.mockito.ArgumentMatchers.any());
   }
 
   @Test
@@ -965,6 +1039,15 @@ class AccountServiceImplTest {
     assertEquals(generation, result.membershipAuthorityGeneration());
     assertFalse(result.replayed());
     assertTrue(result.gameplayAdmissionAllowed());
+    var sourceOrder = org.mockito.Mockito.inOrder(accountRepository, f.sources);
+    sourceOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    sourceOrder.verify(f.sources).readCurrentSourceSelection(f.scope.tenantId());
+    sourceOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    sourceOrder.verify(f.sources).readCurrentSourceSelection(f.scope.tenantId());
     org.mockito.Mockito.verify(f.demos).revalidate(f.demo);
     org.mockito.Mockito.verify(f.targets, org.mockito.Mockito.times(2))
         .readPublishedRealmAdmissionOwner(org.mockito.ArgumentMatchers.any());
@@ -2284,10 +2367,36 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any()))
         .thenReturn(List.of());
     assertTrue(f.characters().isEmpty());
-    org.mockito.Mockito.verify(f.roster)
+    var membershipOrder =
+        org.mockito.Mockito.inOrder(accountRepository, accountTenantMembershipRepository, f.roster);
+    membershipOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    membershipOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    membershipOrder
+        .verify(f.roster)
         .read(
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.eq(f.scope.accountId()),
+            org.mockito.ArgumentMatchers.any());
+    membershipOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    verify(f.roster)
+        .read(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any());
     verifyNoInteractions(accountJoinOperationRepository, accountAuditOutboxRepository);
   }

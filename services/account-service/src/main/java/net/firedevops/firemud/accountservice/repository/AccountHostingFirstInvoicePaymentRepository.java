@@ -7,8 +7,9 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
-import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.NoSendBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
@@ -33,9 +34,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
           .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
           .build();
   static final String AWAITING_PAYMENT_SQL =
-      "SELECT s.status, s.row_version, s.provider_subscription_id, w.phase "
-          + "FROM subscription s JOIN subscription_provisioning_work w ON w.subscription_id = s.subscription_id "
-          + "WHERE s.subscription_id = ? AND w.request_id = ? AND s.superseded_at IS NULL";
+      "SELECT s.status, s.row_version, s.provider_subscription_id, w.phase FROM subscription s JOIN"
+          + " subscription_provisioning_work w ON w.subscription_id = s.subscription_id WHERE"
+          + " s.subscription_id = ? AND w.request_id = ? AND s.superseded_at IS NULL";
+  static final String CURRENT_RESERVED_INSTRUMENT_SQL =
+      "SELECT 1 FROM payment_instrument WHERE account_uuid = ? AND instrument_uuid = ?"
+          + " AND row_version = ? AND state = 'ATTACHABLE' AND provider_customer_id = ?"
+          + " AND provider_payment_method_id = ?";
   private final DSLContext dsl;
   private final AccountSubscriptionIntentRepository intents;
   private final AccountHostingBillingPolicyRepository policies;
@@ -44,7 +49,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
-          "Private injected transaction collaborators must preserve the Account owner transaction boundary and are never exposed.")
+          "Private injected transaction collaborators must preserve the Account owner transaction"
+              + " boundary and are never exposed.")
   public AccountHostingFirstInvoicePaymentRepository(
       DSLContext dsl, AccountSubscriptionIntentRepository intents, Clock clock) {
     this.dsl = Objects.requireNonNull(dsl);
@@ -60,7 +66,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (!dispatch.readyForProviderIo()) throw awaitingPaymentRefused();
     var claim = dispatch.claim();
     var creation = claim.creation();
-    AccountHostingFirstInvoicePayment retained = findAwaitingPayment(claim);
+    AccountHostingFirstInvoicePayment retained = findPayableAwaitingPayment(claim);
     if (retained != null) {
       if (!retained.providerSubscriptionId().equals(providerId)
           || !retained.invoiceId().equals(observation.invoiceId())
@@ -69,17 +75,22 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       return retained;
     }
     var current = intents.lockForLifecycle(creation.requestId(), claim.subscriptionRowVersion());
+    if (!isCurrentReservedInstrument(
+        creation.owner().accountUuid(),
+        creation.paymentInstrumentId(),
+        creation.reservedInstrumentVersion(),
+        creation.providerCustomerId(),
+        dispatch.providerPaymentMethodId())) throw awaitingPaymentRefused();
     var policy = policies.requireCurrent(creation.planQuote());
     Instant databaseNow =
         dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-    Instant now = now();
+    Instant now = clock.instant();
     if (!"provisioning".equals(current.status())
         || current.providerSubscriptionId() != null
         || !databaseNow.isBefore(claim.expiresAt())
         || !now.isBefore(observation.expiresAt())
-        || now.isBefore(observation.observedAt())
+        || !isFreshObservation(observation, now)
         || observation.readStartedAt().isBefore(claim.claimedAt())
-        || Duration.between(observation.readStartedAt(), now).compareTo(Duration.ofSeconds(20)) >= 0
         || !providerId.equals(observation.providerSubscriptionId())
         || !creation.providerCustomerId().equals(observation.providerCustomerId())
         || !dispatch.providerPaymentMethodId().equals(observation.providerPaymentMethodId())
@@ -112,19 +123,24 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             now,
             observation.expiresAt());
     dsl.execute(
-        "INSERT INTO subscription_provider_history (provider_subscription_id, subscription_id, operation_kind, request_id, "
-            + "provider_operation_id, role, effective_at, evidence_digest) VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical', ?::timestamptz, ?)",
+        "INSERT INTO subscription_provider_history (provider_subscription_id, subscription_id,"
+            + " operation_kind, request_id, provider_operation_id, role, effective_at,"
+            + " evidence_digest) VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical',"
+            + " ?::timestamptz, ?)",
         providerId,
         creation.subscriptionId(),
         creation.requestId(),
         creation.subscriptionProvisioningRequestId(),
-        utc(now),
+        utc(invoice.capturedAt()),
         invoice.digest());
     dsl.execute(
-        "INSERT INTO subscription_first_invoices (subscription_id, creation_request_id, tenant_id, account_uuid, payment_instrument_id, "
-            + "instrument_version, provider_subscription_id, provider_customer_id, provider_payment_method_id, invoice_id, payment_intent_id, amount, currency, "
-            + "quote_digest, provider_price_id, provider_quantity, billing_policy_version, billing_policy_digest, livemode, captured_at, expires_at, tuple_digest) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?)",
+        "INSERT INTO subscription_first_invoices (subscription_id, creation_request_id, tenant_id,"
+            + " account_uuid, payment_instrument_id, instrument_version, provider_subscription_id,"
+            + " provider_customer_id, provider_payment_method_id, invoice_id, payment_intent_id,"
+            + " amount, currency, quote_digest, provider_price_id, provider_quantity,"
+            + " billing_policy_version, billing_policy_digest, livemode, captured_at, expires_at,"
+            + " tuple_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+            + " ?::timestamptz, ?::timestamptz, ?)",
         invoice.subscriptionId(),
         invoice.creationRequestId(),
         invoice.tenantId(),
@@ -148,19 +164,39 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         utc(invoice.expiresAt()),
         invoice.digest());
     if (dsl.execute(
-            "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ? "
-                + "AND row_version = ? AND provider_subscription_id IS NULL AND status = 'provisioning' AND superseded_at IS NULL",
+            "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1"
+                + " WHERE subscription_id = ? AND row_version = ? AND provider_subscription_id IS"
+                + " NULL AND status = 'provisioning' AND superseded_at IS NULL",
             providerId,
             creation.subscriptionId(),
             current.rowVersion())
         != 1) throw awaitingPaymentRefused();
     if (dsl.execute(
-            "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version = row_version + 1 "
-                + "WHERE request_id = ? AND phase = 'CLAIMED' AND last_attempt_id = ?",
+            "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version ="
+                + " row_version + 1 WHERE request_id = ? AND phase = 'CLAIMED' AND last_attempt_id"
+                + " = ? AND clock_timestamp() < ?::timestamptz",
             creation.requestId(),
-            claim.attemptId())
+            claim.attemptId(),
+            utc(claim.expiresAt()))
         != 1) throw awaitingPaymentRefused();
     return Objects.requireNonNull(find(invoice.subscriptionId()));
+  }
+
+  /**
+   * Projects a retained invoice as payable only before its original expiry and with the same
+   * reserved wallet and commercial policy fences as confirmation.
+   */
+  public AccountHostingFirstInvoicePayment findPayableAwaitingPayment(ProvisioningClaim claim) {
+    var retained = findAwaitingPayment(claim);
+    if (retained == null) return null;
+    if (!isCurrentReservedInstrument(retained)) throw awaitingPaymentRefused();
+    try {
+      policies.requireUnchanged(retained, claim.creation().planQuote());
+    } catch (AccountHostingBillingPolicyRepository.CurrentPolicyRefused refused) {
+      throw awaitingPaymentRefused();
+    }
+    if (!now().isBefore(retained.expiresAt())) throw awaitingPaymentRefused();
+    return retained;
   }
 
   /**
@@ -257,7 +293,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (invoice == null) throw refused();
     var row =
         dsl.fetchOne(
-            "SELECT row_version FROM subscription WHERE subscription_id = ? AND account_uuid = ? AND superseded_at IS NULL",
+            "SELECT row_version FROM subscription WHERE subscription_id = ? AND account_uuid = ?"
+                + " AND superseded_at IS NULL",
             subscriptionId,
             actor);
     if (!invoice.ownerAccountId().equals(actor) || row == null) throw refused();
@@ -269,7 +306,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     requireOwner(subscriptionId, actor);
     return Objects.requireNonNull(
             dsl.fetchOne(
-                "SELECT row_version FROM subscription WHERE subscription_id = ? AND superseded_at IS NULL",
+                "SELECT row_version FROM subscription WHERE subscription_id = ? AND superseded_at"
+                    + " IS NULL",
                 subscriptionId))
         .get("row_version", Long.class);
   }
@@ -284,11 +322,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         != null;
   }
 
+  public boolean hasRetainedLatePaidConflict(
+      AccountHostingFirstInvoicePayment invoice, UUID confirmationRequestId) {
+    transaction();
+    return confirmationRequestId != null
+        && new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
+            .hasOwnerConflict(invoice, confirmationRequestId);
+  }
+
   public UUID confirmationRequestId(UUID subscriptionId) {
     transaction();
     Record row =
         dsl.fetchOne(
-            "SELECT request_id FROM subscription_first_invoice_confirmations WHERE subscription_id = ?",
+            "SELECT request_id FROM subscription_first_invoice_confirmations WHERE subscription_id"
+                + " = ?",
             subscriptionId);
     return row == null ? null : row.get("request_id", UUID.class);
   }
@@ -308,7 +355,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     return Objects.requireNonNull(
             dsl.fetchOne(
-                "SELECT COALESCE(MAX(authorization_version), 0) AS version FROM subscription_first_invoice_authorizations WHERE subscription_id = ?",
+                "SELECT COALESCE(MAX(authorization_version), 0) AS version FROM"
+                    + " subscription_first_invoice_authorizations WHERE subscription_id = ?",
                 subscriptionId))
         .get("version", Long.class);
   }
@@ -387,7 +435,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !context.tupleDigest().equals(original.get("tuple_digest", String.class))
         || context.expectedRowVersion() != original.get("expected_row_version", Long.class)
         || !actor.equals(original.get("account_uuid", UUID.class))) throw refused();
-    if (fence != null) requireFenceMatches(fence, invoice, actor, context, null);
+    requireFenceMatches(fence, invoice, actor, context, null);
     Record priorAttempt = authorization(context.authorizationRequestId());
     if (priorAttempt != null) {
       if (priorAttempt.get("authorization_version", Long.class)
@@ -405,10 +453,74 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Record row =
         dsl.fetchOne(
-            "SELECT lifecycle_request_id FROM subscription_first_invoice_completions WHERE subscription_id = ?",
+            "SELECT lifecycle_request_id FROM subscription_first_invoice_completions WHERE"
+                + " subscription_id = ?",
             subscriptionId);
     return row != null && completed(subscriptionId, row.get("lifecycle_request_id", UUID.class));
   }
+
+  /** Reads cancellation following the exact paid failure while the current owner fence is held. */
+  public boolean hasCommittedCancellationForPaidFailure(
+      AccountHostingFirstInvoicePayment invoice, UUID failedRequestId) {
+    transaction();
+    return dsl.fetchOne(
+            """
+            SELECT 1 FROM subscription_lifecycle_terminal_resolutions resolution
+            JOIN subscription s ON s.subscription_id = resolution.subscription_id
+               AND s.creation_request_id = resolution.creation_request_id
+               AND s.current_receipt_request_id = resolution.resolution_request_id
+            JOIN subscription_lifecycle_receipts receipt
+              ON receipt.request_id = resolution.resolution_request_id
+             AND receipt.subscription_id = resolution.subscription_id
+             AND receipt.receipt_digest = resolution.receipt_digest
+             AND receipt.subscription_row_version = resolution.result_row_version
+            WHERE resolution.failed_request_id = ? AND resolution.subscription_id = ?
+              AND resolution.creation_request_id = ? AND resolution.tenant_id = ?
+              AND resolution.state = 'COMMITTED' AND receipt.status = 'canceled'
+              AND s.account_uuid = ? AND s.superseded_at IS NULL AND s.status = 'canceled'
+              AND s.terminal_resolution_id IS NOT NULL
+            """,
+            failedRequestId,
+            invoice.subscriptionId(),
+            invoice.creationRequestId(),
+            invoice.tenantId(),
+            invoice.ownerAccountId())
+        != null;
+  }
+
+  /** Durable payment evidence for the original confirmation and its exact lifecycle operation. */
+  public Optional<RetainedSuccess> retainedSuccess(UUID subscriptionId) {
+    transaction();
+    Record row =
+        dsl.fetchOne(
+            """
+            SELECT c.request_id, c.lifecycle_request_id, o.state, o.failure_reason
+            FROM subscription_first_invoice_confirmations c
+            JOIN subscription_first_invoice_success_evidence e
+              ON e.request_id = c.request_id AND e.subscription_id = c.subscription_id
+              AND e.tuple_digest = c.tuple_digest
+            JOIN subscription_first_invoices i
+              ON i.subscription_id = c.subscription_id AND i.tuple_digest = c.tuple_digest
+            LEFT JOIN subscription_lifecycle_operations o
+              ON o.request_id = c.lifecycle_request_id AND o.subscription_id = c.subscription_id
+              AND o.creation_request_id = i.creation_request_id
+              AND o.provider_subscription_id = i.provider_subscription_id
+              AND o.expected_row_version = c.expected_row_version
+              AND o.provisioning_attempt_id IS NULL
+            WHERE c.subscription_id = ?
+            """,
+            subscriptionId);
+    if (row == null) return Optional.empty();
+    return Optional.of(
+        new RetainedSuccess(
+            row.get("request_id", UUID.class),
+            row.get("lifecycle_request_id", UUID.class),
+            "BILLING_RECONCILIATION_TERMINAL_FAILURE".equals(row.get("state", String.class)),
+            row.get("failure_reason", String.class)));
+  }
+
+  public record RetainedSuccess(
+      UUID requestId, UUID lifecycleRequestId, boolean terminalFailure, String failureReason) {}
 
   /**
    * First dispatch permission is durable consent plus real purpose-bound consumed reauthentication.
@@ -432,7 +544,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     Record fence = operationFence(subscriptionId, true);
     Record existing =
         dsl.fetchOne(
-            "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ? FOR UPDATE",
+            "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ? FOR"
+                + " UPDATE",
             subscriptionId);
     if (existing != null) {
       if (!requestId.equals(existing.get("request_id", UUID.class))
@@ -441,7 +554,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
               .evidenceId()
               .equals(existing.get("reauthentication_evidence_id", UUID.class))
           || expectedVersion != existing.get("expected_row_version", Long.class)) throw refused();
-      return authorizedDispatch(existing, authorization(requestId), invoice, false, false);
+      return authorizedDispatch(existing, authorization(requestId), invoice, null, false);
     }
     var context = reauthentication.billingContext();
     if (context == null
@@ -463,8 +576,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                     reauthentication.recentAgeSeconds() - reauthentication.maxClockSkewSeconds()));
     if (!now().isBefore(validUntil)) throw refused();
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_confirmations (request_id, subscription_id, account_uuid, tuple_digest, expected_row_version, "
-            + "reauthentication_evidence_id, provider_idempotency_id, lifecycle_request_id, audit_event_id, consented_at, valid_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz)",
+        "INSERT INTO subscription_first_invoice_confirmations (request_id, subscription_id,"
+            + " account_uuid, tuple_digest, expected_row_version, reauthentication_evidence_id,"
+            + " provider_idempotency_id, lifecycle_request_id, audit_event_id, consented_at,"
+            + " valid_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz)",
         requestId,
         subscriptionId,
         actor,
@@ -477,7 +592,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         utc(now()),
         utc(validUntil));
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_dispatches (request_id, subscription_id, authorized_at) VALUES (?, ?, ?::timestamptz)",
+        "INSERT INTO subscription_first_invoice_dispatches (request_id, subscription_id,"
+            + " authorized_at) VALUES (?, ?, ?::timestamptz)",
         requestId,
         subscriptionId,
         utc(now()));
@@ -487,7 +603,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                 "SELECT * FROM subscription_first_invoice_confirmations WHERE request_id = ?",
                 requestId));
     retainAuthorization(original, invoice, requestId, 1, reauthentication, validUntil);
-    return authorizedDispatch(original, authorization(requestId), invoice, false, true);
+    return authorizedDispatch(original, authorization(requestId), invoice, null, true);
   }
 
   /** Fresh consent renews only authorization. It never replaces the immutable payment operation. */
@@ -511,7 +627,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         dsl.fetchOne(
             "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ? FOR UPDATE",
             subscriptionId);
-    if (requestId.equals(authorizationRequestId)
+    if ((original == null && expectedAuthorizationVersion > 0L)
+        || requestId.equals(authorizationRequestId)
         || !invoice.digest().equals(acceptedTupleDigest)
         || !actor.equals(reauthentication.accountId())
         || !AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(reauthentication.purpose())
@@ -530,26 +647,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
           || !acceptedTupleDigest.equals(original.get("tuple_digest", String.class))
           || expectedVersion != original.get("expected_row_version", Long.class)) throw refused();
       var context = reauthentication.billingContext();
-      if (context != null) {
-        requireContext(invoice, actor, context, reauthentication);
-        if (!requestId.equals(context.originalRequestId())
-            || !authorizationRequestId.equals(context.authorizationRequestId())
-            || context.expectedAuthorizationVersion() != expectedAuthorizationVersion
-            || context.expectedRowVersion() != expectedVersion
-            || !context.tupleDigest().equals(acceptedTupleDigest)
-            || (expectedAuthorizationVersion == 0L
-                && context.authorizationPurpose() != BillingAuthorizationPurpose.PRE_ROW_RENEWAL)
-            || (expectedAuthorizationVersion > 0L
-                && context.authorizationPurpose() != BillingAuthorizationPurpose.FOLLOWUP_RENEWAL))
-          throw refused();
-        if (context.authorizationPurpose() == BillingAuthorizationPurpose.PRE_ROW_RENEWAL
-            || fence != null) {
-          requireFenceMatches(fence, invoice, actor, context, null);
-        }
-      } else if (existing.get("authorization_version", Long.class) <= 1L) {
+      if (context == null) throw refused();
+      requireContext(invoice, actor, context, reauthentication);
+      if (!requestId.equals(context.originalRequestId())
+          || !authorizationRequestId.equals(context.authorizationRequestId())
+          || context.expectedAuthorizationVersion() != expectedAuthorizationVersion
+          || context.expectedRowVersion() != expectedVersion
+          || !context.tupleDigest().equals(acceptedTupleDigest)
+          || (expectedAuthorizationVersion == 0L
+              && context.authorizationPurpose() != BillingAuthorizationPurpose.PRE_ROW_RENEWAL)
+          || (expectedAuthorizationVersion > 0L
+              && context.authorizationPurpose() != BillingAuthorizationPurpose.FOLLOWUP_RENEWAL))
         throw refused();
-      }
-      return authorizedDispatch(original, existing, invoice, false, false);
+      requireFenceMatches(fence, invoice, actor, context, null);
+      return authorizedDispatch(original, existing, invoice, null, false);
     }
     if (expectedAuthorizationVersion < 0L
         || authorizationVersion(subscriptionId) != expectedAuthorizationVersion) throw refused();
@@ -609,7 +720,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
           || expectedAuthorizationVersion < 1L
           || context.authorizationPurpose() != BillingAuthorizationPurpose.FOLLOWUP_RENEWAL)
         throw refused();
-      if (fence != null) requireFenceMatches(fence, invoice, actor, context, null);
+      requireFenceMatches(fence, invoice, actor, context, null);
     }
     retainAuthorization(
         original,
@@ -618,13 +729,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         Math.addExact(expectedAuthorizationVersion, 1),
         reauthentication,
         validUntil);
-    return authorizedDispatch(
-        original, authorization(authorizationRequestId), invoice, false, true);
+    return authorizedDispatch(original, authorization(authorizationRequestId), invoice, null, true);
   }
 
   private Record authorization(UUID authorizationRequestId) {
     return dsl.fetchOne(
-        "SELECT * FROM subscription_first_invoice_authorizations WHERE authorization_request_id = ?",
+        "SELECT * FROM subscription_first_invoice_authorizations WHERE authorization_request_id ="
+            + " ?",
         authorizationRequestId);
   }
 
@@ -677,7 +788,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       AccountRecentReauthenticationEvidence evidence,
       Instant validUntil) {
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_authorizations (authorization_request_id, request_id, subscription_id, authorization_version, reauthentication_evidence_id, consented_at, valid_until) VALUES (?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz)",
+        "INSERT INTO subscription_first_invoice_authorizations (authorization_request_id,"
+            + " request_id, subscription_id, authorization_version, reauthentication_evidence_id,"
+            + " consented_at, valid_until) VALUES (?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz)",
         authorizationRequestId,
         original.get("request_id"),
         invoice.subscriptionId(),
@@ -690,11 +803,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   /** A separate transaction and current owner/policy readback precede any provider confirmation. */
   public ConfirmationDispatch readDispatch(ConfirmationDispatch prepared, UUID actor) {
     var current = requireCurrentDispatch(prepared, actor);
+    var provisioningOperationId = current.creation().subscriptionProvisioningRequestId();
+    AccountBillingCustomerRecord.requireUuid(provisioningOperationId);
     return authorizedDispatch(
         current.confirmation(),
         current.authorization(),
         current.invoice(),
-        true,
+        provisioningOperationId,
         prepared.takeInitialCommandPermission());
   }
 
@@ -706,6 +821,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       ConfirmationDispatch dispatch, UUID actor, AccountRecentReauthenticationEvidence evidence) {
     Objects.requireNonNull(evidence);
     var current = requireCurrentDispatch(dispatch, actor);
+    requireCurrentReservedInstrument(current.invoice());
     var context = evidence.billingContext();
     if (context == null) throw refused();
     requireContext(current.invoice(), actor, context, evidence);
@@ -758,7 +874,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             requestId);
     if (row == null) throw refused();
     var invoice = requireOwner(row.get("subscription_id", UUID.class), actor);
-    requireCheckoutCurrent(invoice);
+    var creation = requireCheckoutCurrent(invoice);
     requireAwaitingPayment(invoice, row.get("expected_row_version", Long.class));
     Record authorization = authorization(prepared.authorizationRequestId());
     if (authorization == null) throw refused();
@@ -770,20 +886,27 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || authorization.get("created_transaction_id", Long.class) == transactionId()
         || !invoice.digest().equals(row.get("tuple_digest", String.class))
         || !now().isBefore(validUntil)) throw refused();
-    return new CurrentDispatch(row, authorization, invoice);
+    return new CurrentDispatch(row, authorization, invoice, creation);
   }
 
   /**
    * Commits before provider POST. Any lost response, including a crash after this claim, fences all
    * later POSTs permanently; provider observation/signed completion must resolve that outcome.
    */
-  public CommandClaim claimCommand(ConfirmationDispatch dispatch, UUID actor) {
+  public CommandClaim claimCommand(
+      ConfirmationDispatch dispatch,
+      UUID actor,
+      Duration transportBudget,
+      Instant bearerExpiresAt) {
     transaction();
+    long budgetMillis = requireTransportBudgetMillis(transportBudget);
     var invoice = requireOwner(dispatch.invoice().subscriptionId(), actor);
+    requireCurrentReservedInstrument(invoice);
     requireCheckoutCurrent(invoice);
     requireAwaitingPayment(invoice, dispatch.expectedRowVersion());
     intents.lockForFirstInvoiceCommand(invoice.creationRequestId(), dispatch.expectedRowVersion());
     Record auth = Objects.requireNonNull(authorization(dispatch.authorizationRequestId()));
+    Instant validUntil = instant(auth, "valid_until");
     if (!dispatch.independentlyRead()
         || !dispatch.requestId().equals(auth.get("request_id", UUID.class))
         || !dispatch
@@ -791,31 +914,176 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             .equals(auth.get("reauthentication_evidence_id", UUID.class))
         || dispatch.authorizationVersion() != auth.get("authorization_version", Long.class)
         || dispatch.authorizationVersion() != authorizationVersion(invoice.subscriptionId())
-        || !now().isBefore(instant(auth, "valid_until"))) throw refused();
+        || !dispatch.validUntil().equals(validUntil)
+        || !now().isBefore(validUntil)) throw refused();
+    // Preserve the consent clock for the journal and enforce the transport budget with database
+    // wall time. A claim requires the same headroom under the original bearer before spending the
+    // only command permission. Fresh authorization is still required at the final dispatch guard.
     int inserted =
         dsl.execute(
-            "INSERT INTO subscription_first_invoice_command_claims (request_id, subscription_id, authorization_request_id, claimed_at) VALUES (?, ?, ?, ?::timestamptz) ON CONFLICT (request_id) DO NOTHING",
+            """
+            INSERT INTO subscription_first_invoice_command_claims
+                (request_id, subscription_id, authorization_request_id, claimed_at, transport_budget_millis)
+            SELECT ?, ?, ?, ?::timestamptz, ?
+            WHERE clock_timestamp() + (?::bigint * interval '1 millisecond')
+                < LEAST(?::timestamptz, ?::timestamptz)
+            ON CONFLICT (request_id) DO NOTHING
+            """,
             dispatch.requestId(),
             invoice.subscriptionId(),
             dispatch.authorizationRequestId(),
-            utc(now()));
+            utc(now()),
+            budgetMillis,
+            budgetMillis,
+            utc(validUntil),
+            utc(Objects.requireNonNull(bearerExpiresAt)));
     return inserted == 1 ? new CommandClaim(dispatch) : null;
   }
 
   /** Retains the exact no-send observation without altering the original command claim. */
-  public void retainExpiredBeforePost(ExpiredBeforePost observation) {
+  public void retainNoSendBeforePost(NoSendBeforePost observation) {
     transaction();
     Instant observedAt = observation.observedAt().truncatedTo(ChronoUnit.MICROS);
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_expired_before_post (request_id, observed_at) "
-            + "VALUES (?, ?::timestamptz) ON CONFLICT (request_id) DO NOTHING",
+        "INSERT INTO subscription_first_invoice_expired_before_post "
+            + "(request_id, observed_at, transport_budget_exhausted) "
+            + "VALUES (?, ?::timestamptz, ?) ON CONFLICT (request_id) DO NOTHING",
         observation.requestId(),
-        utc(observedAt));
+        utc(observedAt),
+        observation.transportBudgetExhausted());
     Record retained =
         dsl.fetchOne(
-            "SELECT observed_at FROM subscription_first_invoice_expired_before_post WHERE request_id = ?",
+            "SELECT observed_at, transport_budget_exhausted "
+                + "FROM subscription_first_invoice_expired_before_post WHERE request_id = ?",
             observation.requestId());
-    if (retained == null || !observedAt.equals(instant(retained, "observed_at"))) throw refused();
+    if (retained == null
+        || !observedAt.equals(instant(retained, "observed_at"))
+        || !Boolean.valueOf(observation.transportBudgetExhausted())
+            .equals(retained.get("transport_budget_exhausted", Boolean.class))) throw refused();
+  }
+
+  /** The exact observation cannot be inserted until it is current on the database clock. */
+  public Duration noSendObservationClockDelay(NoSendBeforePost observation) {
+    return observationClockDelay(observation.observedAt());
+  }
+
+  public Duration signedSuccessObservationClockDelay(Observation observation) {
+    if (!"succeeded".equals(observation.status())) throw refused();
+    return observationClockDelay(observation.observedAt());
+  }
+
+  private Duration observationClockDelay(Instant observedAt) {
+    transaction();
+    var delay =
+        Duration.between(
+            AccountTenantCapacityRepository.databaseNow(dsl),
+            observedAt.truncatedTo(ChronoUnit.MICROS));
+    return delay.isNegative() ? Duration.ZERO : delay;
+  }
+
+  /** Final Account authorization ordered against renewal and the current wallet binding. */
+  public void authorizeClaimedDispatch(
+      ConfirmationDispatch dispatch,
+      CommandClaim claim,
+      UUID actor,
+      AccountRecentReauthenticationEvidence evidence,
+      Duration transportBudget,
+      Instant bearerExpiresAt) {
+    transaction();
+    requireExactCommandInvocation(dispatch, claim, actor);
+    validateHandoffAuthorization(dispatch, actor, evidence);
+    intents.lockForFirstInvoiceCommand(
+        dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
+    Instant authorizedAt = requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
+    if (!authorizedAt.plus(transportBudget).isBefore(bearerExpiresAt)) throw refused();
+  }
+
+  private static void requireExactCommandInvocation(
+      ConfirmationDispatch dispatch, CommandClaim claim, UUID actor) {
+    if (claim.dispatch != dispatch
+        || claim.available.get()
+        || !dispatch.invoice().ownerAccountId().equals(actor)) throw refused();
+  }
+
+  /** Reads only the exact irrevocable command authorization for this still-local invocation. */
+  public Instant requireClaimTransportAvailable(
+      ConfirmationDispatch dispatch, CommandClaim claim, UUID actor, Duration transportBudget) {
+    transaction();
+    requireExactCommandInvocation(dispatch, claim, actor);
+    long budgetMillis = requireTransportBudgetMillis(transportBudget);
+    Record currentClaim =
+        dsl.fetchOne(
+            """
+            WITH sampled AS MATERIALIZED (SELECT clock_timestamp() AS observed_at)
+            SELECT observed_at,
+                   observed_at + (?::bigint * interval '1 millisecond') < ?::timestamptz
+                       AS transport_available
+            FROM subscription_first_invoice_command_claims CROSS JOIN sampled
+            WHERE request_id = ? AND subscription_id = ? AND authorization_request_id = ?
+              AND created_transaction_id <> txid_current()
+              AND transport_budget_millis = ?
+            """,
+            budgetMillis,
+            utc(dispatch.validUntil()),
+            dispatch.requestId(),
+            dispatch.invoice().subscriptionId(),
+            dispatch.authorizationRequestId(),
+            budgetMillis);
+    if (currentClaim == null) throw refused();
+    Boolean transportAvailable = currentClaim.get("transport_available", Boolean.class);
+    if (transportAvailable == null) throw refused();
+    Instant observedAt = instant(currentClaim, "observed_at");
+    if (!transportAvailable) throw new ClaimTransportBudgetRefused(claim, observedAt);
+    return observedAt;
+  }
+
+  /** Authoritative time sample for a transport refusal on the exact committed command claim. */
+  public static final class ClaimTransportBudgetRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+    private final transient CommandClaim claim;
+    private final Instant observedAt;
+
+    private ClaimTransportBudgetRefused(CommandClaim claim, Instant observedAt) {
+      super("The retained first-invoice transport budget is unavailable");
+      this.claim = claim;
+      this.observedAt = observedAt;
+    }
+
+    public Instant observedAtFor(CommandClaim expected) {
+      if (claim != expected) throw refused();
+      return observedAt;
+    }
+  }
+
+  /** The lifecycle owner read already holds the wallet lock for this original reservation. */
+  private void requireCurrentReservedInstrument(AccountHostingFirstInvoicePayment invoice) {
+    if (!isCurrentReservedInstrument(invoice)) throw refused();
+  }
+
+  private boolean isCurrentReservedInstrument(AccountHostingFirstInvoicePayment invoice) {
+    return isCurrentReservedInstrument(
+        invoice.ownerAccountId(),
+        invoice.paymentInstrumentId(),
+        invoice.instrumentVersion(),
+        invoice.providerCustomerId(),
+        invoice.providerPaymentMethodId());
+  }
+
+  private boolean isCurrentReservedInstrument(
+      UUID owner, UUID instrument, long version, String customer, String method) {
+    return dsl.fetchOne(
+            CURRENT_RESERVED_INSTRUMENT_SQL, owner, instrument, version, customer, method)
+        != null;
+  }
+
+  private static long requireTransportBudgetMillis(Duration transportBudget) {
+    long budgetMillis = transportBudget.toMillis();
+    if (budgetMillis <= 0
+        || budgetMillis > 2L * Integer.MAX_VALUE
+        || !transportBudget.equals(Duration.ofMillis(budgetMillis))) {
+      throw new IllegalArgumentException("Bounded whole-millisecond transport budget required");
+    }
+    return budgetMillis;
   }
 
   void requireAwaitingPayment(AccountHostingFirstInvoicePayment invoice, long expectedVersion) {
@@ -831,13 +1099,17 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             .equals(row.get("provider_subscription_id", String.class))) throw refused();
   }
 
-  private void requireCheckoutCurrent(AccountHostingFirstInvoicePayment invoice) {
-    policies.requireUnchanged(
-        invoice, intents.findCreation(invoice.creationRequestId()).orElseThrow().planQuote());
+  private AccountSubscriptionCreationRecord requireCheckoutCurrent(
+      AccountHostingFirstInvoicePayment invoice) {
+    var creation = intents.findCreation(invoice.creationRequestId()).orElseThrow();
+    policies.requireUnchanged(invoice, creation.planQuote());
     if (!now().isBefore(invoice.expiresAt())) throw refused();
+    return creation;
   }
 
-  /** Reads the immutable captured invoice and its original consent in one SQL statement. */
+  /**
+   * Classifies the exact first intake using the immutable captured invoice and original consent.
+   */
   public SignedClassification classifySignedEvent(VerifiedEvent verified) {
     transaction();
     if (!"payment_intent.succeeded".equals(verified.eventType()))
@@ -846,20 +1118,25 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         JSON.readTree(verified.rawPayload()).path("data").path("object").path("id").asText();
     Record row =
         dsl.fetchOne(
-            "SELECT c.*, i.subscription_id AS original_subscription_id, "
+            "SELECT c.*, i.subscription_id AS original_subscription_id, intake.received_at AS first_received_at, "
                 + "(s.status = 'canceled' OR "
                 + "(s.status = 'provisioning' AND EXISTS (SELECT 1 FROM subscription_provisioning_work w "
                 + "WHERE w.subscription_id = i.subscription_id AND w.request_id = i.creation_request_id "
                 + "AND w.phase = 'AWAITING_PAYMENT'))) AS original_checkout_held "
                 + "FROM subscription_first_invoices i JOIN subscription s USING (subscription_id) "
                 + "LEFT JOIN subscription_first_invoice_confirmations c USING (subscription_id) "
+                + "LEFT JOIN stripe_event_inbox intake ON intake.provider_event_id = ? "
                 + "WHERE i.payment_intent_id = ?",
+            verified.providerEventId(),
             intent);
     if (row == null) return new SignedClassification(null, false);
     var invoice = Objects.requireNonNull(find(row.get("original_subscription_id", UUID.class)));
-    var consent = row.get("consented_at", java.time.OffsetDateTime.class);
+    var consent = row.get("consented_at", OffsetDateTime.class);
+    var firstReceivedAt = row.get("first_received_at", OffsetDateTime.class);
     if (consent != null
-        && verified.eventCreatedAtEpochSeconds() >= consent.toInstant().getEpochSecond()) {
+        && firstReceivedAt != null
+        && !firstReceivedAt.isBefore(consent)
+        && verified.eventCreatedAtEpochSeconds() >= consent.toEpochSecond()) {
       requireSignedTuple(verified, invoice);
       return new SignedClassification(dispatch(row, invoice, false, false), false);
     }
@@ -882,11 +1159,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Record row =
         dsl.fetchOne(
-            "SELECT c.receipt_digest AS completed_digest, r.receipt_digest AS actual_digest, r.receipt_payload, "
-                + "c.tuple_digest, a.payload AS audit_payload, a.payload_digest AS audit_digest "
-                + "FROM subscription_first_invoice_completions c JOIN subscription_lifecycle_receipts r "
-                + "ON r.request_id = c.lifecycle_request_id JOIN account_audit_outbox a ON a.audit_event_id = c.audit_event_id "
-                + "WHERE c.subscription_id = ? AND c.lifecycle_request_id = ?",
+            """
+            SELECT c.receipt_digest AS completed_digest, r.receipt_digest AS actual_digest,
+                   r.receipt_payload, c.tuple_digest, a.payload AS audit_payload,
+                   a.payload_digest AS audit_digest, f.request_id, i.invoice_id, i.payment_intent_id
+              FROM subscription_first_invoice_completions c
+              JOIN subscription_lifecycle_receipts r ON r.request_id = c.lifecycle_request_id
+              JOIN account_audit_outbox a ON a.audit_event_id = c.audit_event_id
+              JOIN subscription_first_invoice_confirmations f
+                ON (f.request_id, f.subscription_id, f.tuple_digest) =
+                   (c.request_id, c.subscription_id, c.tuple_digest)
+              JOIN subscription_first_invoices i
+                ON (i.subscription_id, i.tuple_digest) = (f.subscription_id, f.tuple_digest)
+             WHERE c.subscription_id = ? AND c.lifecycle_request_id = ?
+            """,
             subscriptionId,
             lifecycleRequestId);
     if (row == null) return false;
@@ -898,9 +1184,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     JsonNode audit = JSON.readTree(auditPayload);
     if (!net.firedevops.firemud.accountservice.dto.AccountAuditDigest.ofPayload(auditPayload)
             .equals(row.get("audit_digest", String.class))
-        || !row.get("tuple_digest", String.class).equals(audit.path("tupleDigest").asText())
-        || !row.get("actual_digest", String.class).equals(audit.path("receiptDigest").asText()))
-      throw refused();
+        || !row.get("tuple_digest", String.class).equals(audit.path("tupleDigest").textValue())
+        || !row.get("actual_digest", String.class).equals(audit.path("receiptDigest").textValue())
+        || !row.get("request_id", UUID.class)
+            .toString()
+            .equals(audit.path("checkoutRequestId").textValue())
+        || !subscriptionId.toString().equals(audit.path("subscriptionId").textValue())
+        || !row.get("invoice_id", String.class).equals(audit.path("invoiceId").textValue())
+        || !row.get("payment_intent_id", String.class)
+            .equals(audit.path("paymentIntentId").textValue())) throw refused();
     return true;
   }
 
@@ -930,8 +1222,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (row == null) throw refused();
     var invoice = Objects.requireNonNull(find(subscriptionId));
     requireSignedTuple(verified, invoice);
-    if (verified.eventCreatedAtEpochSeconds() < instant(row, "consented_at").getEpochSecond())
-      throw refused();
+    Instant consentedAt = instant(row, "consented_at");
+    if (verified.eventCreatedAtEpochSeconds() < consentedAt.getEpochSecond()) throw refused();
     if (!"succeeded".equals(observed.status())
         || !invoice.invoiceId().equals(observed.invoiceId())
         || !invoice.paymentIntentId().equals(observed.paymentIntentId())
@@ -944,29 +1236,33 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || invoice.amount() != observed.amount()
         || !invoice.currency().equals(observed.currency())
         || observed.readStartedAt().isBefore(verified.receivedAt())
-        || now().isBefore(observed.observedAt())
-        || Duration.between(observed.readStartedAt(), now()).compareTo(Duration.ofSeconds(20)) >= 0)
-      throw refused();
+        || !isFreshObservation(observed, clock.instant())) throw refused();
     var dispatch = dispatch(row, invoice, true, false);
     if (new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
-        .retainIfCanceled(verified, dispatch, observed)) {
+        .retainIfCanceled(verified, dispatch, observed, consentedAt)) {
       return new SignedOutcome(dispatch, true);
     }
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
+    if (intake.receivedAt().isBefore(consentedAt) || !isFreshObservation(observed, clock.instant()))
+      throw refused();
     dsl.execute(
-        "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id, provider_event_id, event_payload_digest, tuple_digest, observed_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?::timestamptz) ON CONFLICT (request_id) DO NOTHING",
+        "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id,"
+            + " provider_event_id, event_payload_digest, tuple_digest, observed_at) VALUES (?, ?,"
+            + " ?, ?, ?, ?::timestamptz) ON CONFLICT (request_id) DO NOTHING",
         row.get("request_id"),
         invoice.subscriptionId(),
         intake.providerEventId(),
         intake.payloadSha256(),
         invoice.digest(),
-        utc(observed.observedAt()));
+        utc(observed.observedAt().truncatedTo(ChronoUnit.MICROS)));
     return new SignedOutcome(dispatch, false);
   }
 
   private record CurrentDispatch(
-      Record confirmation, Record authorization, AccountHostingFirstInvoicePayment invoice) {}
+      Record confirmation,
+      Record authorization,
+      AccountHostingFirstInvoicePayment invoice,
+      AccountSubscriptionCreationRecord creation) {}
 
   public record SignedOutcome(ConfirmationDispatch dispatch, boolean latePaidConflict) {}
 
@@ -1037,6 +1333,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         row.get("expected_row_version", Long.class),
         instant(row, "valid_until"),
         read,
+        null,
         commandAllowed);
   }
 
@@ -1044,7 +1341,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       Record original,
       Record authorization,
       AccountHostingFirstInvoicePayment invoice,
-      boolean read,
+      UUID provisioningOperationId,
       boolean commandAllowed) {
     return new ConfirmationDispatch(
         invoice,
@@ -1056,7 +1353,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         authorization.get("authorization_version", Long.class),
         original.get("expected_row_version", Long.class),
         instant(authorization, "valid_until"),
-        read,
+        provisioningOperationId != null,
+        provisioningOperationId,
         commandAllowed);
   }
 
@@ -1065,8 +1363,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         .get("id", Long.class);
   }
 
+  private static boolean isFreshObservation(Observation observation, Instant now) {
+    return !now.isBefore(observation.observedAt())
+        && Duration.between(observation.readStartedAt(), now).compareTo(Duration.ofSeconds(20)) < 0;
+  }
+
   private Instant now() {
-    return clock.instant().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    return clock.instant().truncatedTo(ChronoUnit.MICROS);
   }
 
   private static Instant instant(Record row, String field) {
@@ -1127,6 +1430,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     private final long expectedRowVersion, authorizationVersion;
     private final Instant validUntil;
     private final boolean independentlyRead;
+    private final UUID provisioningOperationId;
     private final java.util.concurrent.atomic.AtomicBoolean initialCommandAllowed;
 
     private ConfirmationDispatch(
@@ -1140,6 +1444,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         long expectedRowVersion,
         Instant validUntil,
         boolean independentlyRead,
+        UUID provisioningOperationId,
         boolean initialCommandAllowed) {
       this.invoice = invoice;
       this.requestId = requestId;
@@ -1151,6 +1456,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       this.expectedRowVersion = expectedRowVersion;
       this.validUntil = validUntil;
       this.independentlyRead = independentlyRead;
+      this.provisioningOperationId = provisioningOperationId;
       this.initialCommandAllowed =
           new java.util.concurrent.atomic.AtomicBoolean(initialCommandAllowed);
     }
@@ -1193,6 +1499,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
     public boolean independentlyRead() {
       return independentlyRead;
+    }
+
+    public UUID provisioningOperationId() {
+      return provisioningOperationId;
     }
 
     /**

@@ -8,6 +8,37 @@ import org.junit.jupiter.api.Test;
 class CanonicalGameplayOriginalNewFinalAdmissionRedisOwnerTest {
 
   @Test
+  void transferReceiptClosePreservesPrimaryOperationFailure() {
+    var operationFailure = new IllegalStateException("controlled SQL claim failure");
+    var closeFailure = new IllegalStateException("controlled local close failure");
+
+    CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.closeTransferReceiptConnection(
+        () -> {
+          throw closeFailure;
+        },
+        operationFailure);
+
+    assertThat(operationFailure.getSuppressed()).containsExactly(closeFailure);
+  }
+
+  @Test
+  void transferReceiptClosePropagatesFailureAfterSuccessfulOperation() {
+    var closeFailure = new IllegalStateException("controlled local close failure");
+
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
+                        .closeTransferReceiptConnection(
+                            () -> {
+                              throw closeFailure;
+                            },
+                            null)))
+        .isSameAs(closeFailure);
+  }
+
+  @Test
   void closeReadbackRetainsReturnedBytesAfterSuccessfulClose() {
     byte[] readback = {1, 2, 3};
     var closes = new java.util.concurrent.atomic.AtomicInteger();

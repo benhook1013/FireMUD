@@ -31,6 +31,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import javax.sql.DataSource;
 import org.jooq.ConnectionProvider;
 import org.jooq.DSLContext;
@@ -92,6 +94,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private final AtomicBoolean cancelled = new AtomicBoolean();
   private final CompletableFuture<Object> result = new CompletableFuture<>();
   private final CompletableFuture<Void> physicallyReleased = new CompletableFuture<>();
+  private final CompletableFuture<Void> resourcesDrained = new CompletableFuture<>();
   private final Object resources = new Object();
   private final Object lifecycle = new Object();
   private final Map<Connection, OwnedConnection> connections = new IdentityHashMap<>();
@@ -105,6 +108,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private boolean cancellationDone;
   private boolean released;
   private Runnable onPhysicalRelease;
+  private Runnable settleAfterDrain;
+  private boolean releaseDeferred;
 
   private CanonicalGameplayOriginalNewCapacityExecutionBudget(
       Clock clock,
@@ -171,6 +176,22 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads) {
     return run(clock, explicitDeadline, operation, cancellationThreads, false, null, null);
+  }
+
+  static <T> T runWithin(
+      Clock clock,
+      long explicitDeadline,
+      Deadline enclosingDeadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
+    return run(
+        clock,
+        explicitDeadline,
+        operation,
+        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        false,
+        null,
+        null,
+        Objects.requireNonNull(enclosingDeadline));
   }
 
   static <T> T runBackground(
@@ -256,6 +277,36 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         null);
   }
 
+  /** A local settlement inherits the abandoned claim's slot after its resources drain. */
+  static <T> T runWithAbandonedSettlement(
+      Clock clock,
+      long explicitDeadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
+      Deadline enclosingDeadline,
+      Predicate<T> needsSettlement,
+      Supplier<T> acknowledgedResult,
+      BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> settleAbandoned,
+      Consumer<Consumer<Boolean>> exposePermit) {
+    return run(
+        clock,
+        explicitDeadline,
+        operation,
+        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        false,
+        new OwnedResult<>(
+            (budget, value) ->
+                budget.settleWithInheritedPermit(scoped -> {
+                  settleAbandoned.accept(scoped, value);
+                  return null;
+                }),
+            true,
+            needsSettlement,
+            acknowledgedResult,
+            exposePermit),
+        null,
+        enclosingDeadline);
+  }
+
   static <T extends StatefulConnection<?, ?>> T runOwnedRedisConnection(
       Clock clock, Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
     return run(
@@ -272,7 +323,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   private record OwnedResult<T>(
       BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
-      boolean awaitPhysicalRelease) {}
+      boolean awaitPhysicalRelease,
+      Predicate<T> needsSettlement,
+      Supplier<T> acknowledgedResult,
+      Consumer<Consumer<Boolean>> exposePermit) {
+    private OwnedResult(
+        BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> disposeAbandoned,
+        boolean awaitPhysicalRelease) {
+      this(disposeAbandoned, awaitPhysicalRelease, null, null, null);
+    }
+  }
 
   private static <T> T run(
       Clock clock,
@@ -324,6 +384,30 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Runnable onPhysicalRelease,
       Deadline enclosingDeadline,
       Runnable onLogicalFinish) {
+    return run(
+        clock,
+        explicitDeadline,
+        operation,
+        cancellationThreads,
+        background,
+        ownedResult,
+        onPhysicalRelease,
+        enclosingDeadline,
+        onLogicalFinish,
+        false);
+  }
+
+  private static <T> T run(
+      Clock clock,
+      long explicitDeadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
+      ThreadFactory cancellationThreads,
+      boolean background,
+      OwnedResult<T> ownedResult,
+      Runnable onPhysicalRelease,
+      Deadline enclosingDeadline,
+      Runnable onLogicalFinish,
+      boolean inheritedPermit) {
     Deadline entryDeadline = Deadline.after(MAX_OPERATION_MILLIS, TimeUnit.MILLISECONDS);
     final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
     try {
@@ -339,16 +423,20 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       // Background reads and transfer work share the same four-operation ceiling, but cannot
       // consume the two slots reserved for final admission. Neither class waits in a queue.
       if (background && !BACKGROUND_OPERATIONS.tryAcquire()) throw unavailable();
-      if (!OPERATIONS.tryAcquire()) {
+      if (!inheritedPermit && !OPERATIONS.tryAcquire()) {
         if (background) BACKGROUND_OPERATIONS.release();
         throw unavailable();
       }
     } catch (RuntimeException | Error refusal) {
+      if (inheritedPermit) OPERATIONS.release();
       if (onLogicalFinish != null) onLogicalFinish.run();
       if (onPhysicalRelease != null) onPhysicalRelease.run();
       throw refusal;
     }
     budget.onPhysicalRelease = onPhysicalRelease;
+    boolean deferRelease = ownedResult != null && ownedResult.needsSettlement() != null;
+    budget.releaseDeferred = deferRelease;
+    boolean permitExposed = false;
     var resultClaimed = ownedResult == null ? null : new CompletableFuture<Boolean>();
     Context.CancellationListener listener = ignored -> budget.cancel();
     budget.caller.addListener(listener, Runnable::run);
@@ -376,7 +464,18 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
               }
               try {
-                if (resultClaimed != null) {
+                if (deferRelease) {
+                  // The creating commit can be acknowledged before jOOQ cleanup returns.
+                  T completed = value != null ? value : ownedResult.acknowledgedResult().get();
+                  synchronized (budget.lifecycle) {
+                    budget.settleAfterDrain =
+                        completed == null || !ownedResult.needsSettlement().test(completed)
+                            ? null
+                            : () -> ownedResult.disposeAbandoned().accept(budget, completed);
+                  }
+                  budget.workerFinished();
+                  budget.publishResult(value, failure);
+                } else if (resultClaimed != null) {
                   try {
                     budget.publishResult(value, failure);
                     if (!resultClaimed.join() && value != null) {
@@ -413,7 +512,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       @SuppressWarnings("unchecked")
       T value = (T) budget.result.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
       budget.check();
-      if (resultClaimed != null) {
+      if (deferRelease) {
+        // The slot stays reserved until exposure or abandonment wins this deadline check.
+        budget.resourcesDrained.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
+        budget.check();
+        if (ownedResult.exposePermit() != null && ownedResult.needsSettlement().test(value)) {
+          ownedResult.exposePermit().accept(budget::finishSendClaim);
+          permitExposed = true;
+        }
+        resultClaimed.complete(true);
+      } else if (resultClaimed != null) {
         resultClaimed.complete(true);
         // A claimed connection transfers directly to the caller. An abandoned one must be
         // retired by the worker before that worker can release the operation permit.
@@ -442,6 +550,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     } finally {
       if (resultClaimed != null) resultClaimed.complete(false);
       budget.caller.removeListener(listener);
+      if (deferRelease && !permitExposed) budget.finishSendClaim(resultClaimed.join());
+    }
+  }
+
+  private void finishSendClaim(boolean enteringStub) {
+    synchronized (lifecycle) {
+      if (!releaseDeferred) throw new IllegalStateException("Account send claim already finished");
+      releaseDeferred = false;
+      if (enteringStub) settleAfterDrain = null;
+      releaseIfFinished();
     }
   }
 
@@ -483,6 +601,42 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   long remainingMillis() {
     return Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos()));
+  }
+
+  /** Caps an already opened, explicitly read-only PostgreSQL transaction. */
+  void boundReadOnlyTransaction(DSLContext transaction) {
+    // Cap the whole read, including later statements that wait on locks even after
+    // the JDBC loan has been retired. Preserve stricter server timeouts.
+    long timeoutMillis = remainingMillis();
+    transaction.fetchSingle(
+        "SELECT set_config('statement_timeout', LEAST(?::bigint,"
+            + " COALESCE(NULLIF(setting::bigint, 0), ?::bigint))::text, true)"
+            + " FROM pg_settings WHERE name='statement_timeout'",
+        timeoutMillis,
+        timeoutMillis);
+    // PostgreSQL does not shorten an already active transaction timer just by setting
+    // another nonzero duration. Rearm it only if its current deadline is later.
+    timeoutMillis = remainingMillis();
+    transaction
+        .fetchOptional(
+            """
+            SELECT CASE
+              WHEN setting::bigint = 0
+                THEN set_config(name, ?::text, true)
+              WHEN setting::bigint - EXTRACT(EPOCH FROM clock_timestamp() - transaction_timestamp()) * 1000 > ?
+                THEN CASE WHEN set_config(name, '0', true) = '0'
+                  THEN set_config(name, ?::text, true)
+                END
+              ELSE setting
+            END
+            FROM pg_settings WHERE name='transaction_timeout'
+            """,
+            timeoutMillis,
+            timeoutMillis,
+            timeoutMillis)
+        .orElseThrow(() ->
+            new IllegalStateException(
+                "Bounded Game Session reads require PostgreSQL transaction_timeout"));
   }
 
   Deadline operationDeadline() {
@@ -627,16 +781,25 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   /** Both acquisition and statements run only inside the capped resource worker. */
   DSLContext sql(DSLContext source) {
     check();
-    return contexts.computeIfAbsent(source, original -> scopedSql(original, null));
+    synchronized (contexts) {
+      return contexts.computeIfAbsent(source, original -> scopedSql(original, null, null));
+    }
   }
 
   /** Uses the same operation budget for one transaction with an additional commit guard. */
   DSLContext sqlWithCommitGuard(DSLContext source, Runnable beforeCommit) {
     check();
-    return scopedSql(source, Objects.requireNonNull(beforeCommit));
+    return scopedSql(source, Objects.requireNonNull(beforeCommit), null);
   }
 
-  private DSLContext scopedSql(DSLContext original, Runnable beforeCommit) {
+  /** Reports physical commit acknowledgment before the transaction provider performs cleanup. */
+  DSLContext sqlWithCommitAcknowledgement(DSLContext source, Runnable onCommitAcknowledged) {
+    check();
+    return scopedSql(source, null, Objects.requireNonNull(onCommitAcknowledged));
+  }
+
+  private DSLContext scopedSql(
+      DSLContext original, Runnable beforeCommit, Runnable onCommitAcknowledged) {
     ConnectionProvider provider = original.configuration().connectionProvider();
     ConnectionProvider scoped =
         new ConnectionProvider() {
@@ -645,7 +808,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
             check();
             Connection acquired = provider.acquire();
             if (acquired == null) throw unavailable();
-            OwnedConnection owned = new OwnedConnection(provider, acquired, beforeCommit);
+            var owned = new OwnedConnection(provider, acquired, beforeCommit, onCommitAcknowledged);
             try {
               // No query can run on a connection that arrives after cancellation/deadline.
               synchronized (resources) {
@@ -683,11 +846,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       if (workerDone && outstandingRetainedWork == 0) return;
       cancellationStarted = true;
     }
-    // At most one cancellation worker per admitted operation. Its exit also owns the permit.
+    // One coordinator retires the loans while at most one statement cancellation runs separately.
+    // Both must finish before returning the operation permit.
     Runnable cancellation =
         () -> {
+          CompletableFuture<Void> statementCancellation = null;
           try {
             synchronized (resources) {
+              if (activeConnection != null) {
+                statementCancellation = activeConnection.cancelStatement(active);
+              }
               for (OwnedConnection connection : new ArrayList<>(connections.values())) {
                 try {
                   connection.retire();
@@ -695,15 +863,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                   // Unproved retirement leaves the connection owned and this operation admitted.
                 }
               }
-              if (active != null) {
-                try {
-                  active.cancel();
-                } catch (SQLException ignored) {
-                  /* Remains indeterminate. */
-                }
-              }
             }
           } finally {
+            if (statementCancellation != null) statementCancellation.join();
             synchronized (lifecycle) {
               cancellationDone = true;
               releaseIfFinished();
@@ -759,8 +921,14 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         && outstandingAsyncCloses == 0
         && outstandingRetainedWork == 0
         && (!cancellationStarted || cancellationDone)) {
+      resourcesDrained.complete(null);
+      if (releaseDeferred) return;
       released = true;
-      OPERATIONS.release();
+      if (settleAfterDrain == null) {
+        OPERATIONS.release();
+      } else {
+        startAbandonedSettlement();
+      }
       if (background) BACKGROUND_OPERATIONS.release();
       physicallyReleased.complete(null);
       // A notification failure must not keep the worker from publishing its result.
@@ -774,6 +942,33 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         }
       }
     }
+  }
+
+  private void startAbandonedSettlement() {
+    // The original worker and cancellation have returned their resources. The new operation
+    // takes custody of the still-admitted slot and is responsible for releasing it.
+    Runnable settlement = settleAfterDrain;
+    settleAfterDrain = null;
+    try {
+      Thread.ofVirtual()
+          .name("original-new-capacity-abandoned-settlement")
+          .start(() -> {
+            try {
+              settlement.run();
+            } catch (RuntimeException failure) {
+              LOG.warn("Committed Account send permission was abandoned; settlement unconfirmed");
+            }
+          });
+    } catch (RuntimeException | Error startupFailure) {
+      OPERATIONS.release();
+      LOG.warn("Could not start abandoned Account send settlement");
+    }
+  }
+
+  private <T> T settleWithInheritedPermit(
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
+    return run(
+        clock, Long.MAX_VALUE, operation, cancellationThreads, false, null, null, null, null, true);
   }
 
   private void recordRetirementFailure(Throwable failure) {
@@ -874,10 +1069,15 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     private boolean retired;
     private boolean retirementFailed;
     private boolean rollbackFailed;
+    private CompletableFuture<Void> statementCancellation;
     // Until the owner acknowledges a full transaction end, an auto-commit reset can commit work.
     private boolean transactionMayHaveWork = true;
 
-    OwnedConnection(ConnectionProvider provider, Connection raw, Runnable beforeCommit) {
+    OwnedConnection(
+        ConnectionProvider provider,
+        Connection raw,
+        Runnable beforeCommit,
+        Runnable onCommitAcknowledged) {
       this.provider = provider;
       this.raw = raw;
       this.beforeCommit = beforeCommit;
@@ -920,25 +1120,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                             || raw.getAutoCommit()) return invoke(raw, method, args);
                       }
                     }
-                    // Admit the driver call under the same monitor cancellation uses, so a
-                    // cancelled or retired connection cannot start a new COMMIT. The blocking
-                    // call itself stays outside so cancellation can still abort it.
-                    synchronized (resources) {
-                      check();
-                      if (releaseAttempted || retired || retirementFailed) {
-                        throw new java.sql.SQLException("Connection is no longer owned");
-                      }
-                      if (beforeCommit != null && (commit || resetAutoCommit)) {
-                        beforeCommit.run();
-                        // The guard may block while the deadline expires or cancellation begins.
-                        // Recheck before admitting the driver call, still serialized with
-                        // retirement.
-                        check();
-                      }
+                    requireOwnedCall();
+                    if (beforeCommit != null && (commit || resetAutoCommit)) {
+                      // A blocking guard must leave cancellation free to retire this loan.
+                      beforeCommit.run();
+                      requireOwnedCall();
                     }
                     // This qualifies entry only. An admitted COMMIT can still lose its reply.
                     Object value = invoke(raw, method, args);
                     if (commit || resetAutoCommit) transactionMayHaveWork = false;
+                    if (commit && onCommitAcknowledged != null) onCommitAcknowledged.run();
                     if (value instanceof Statement statement) {
                       try {
                         check();
@@ -951,6 +1142,15 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                     }
                     return value;
                   });
+    }
+
+    private void requireOwnedCall() throws SQLException {
+      synchronized (resources) {
+        check();
+        if (releaseAttempted || retired || retirementFailed) {
+          throw new SQLException("Connection is no longer owned");
+        }
+      }
     }
 
     private Object rollback(Method method, Object[] args) throws Throwable {
@@ -1012,33 +1212,68 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
           });
     }
 
-    void release() {
-      // Detach cancellation before pool return, serialized against a cancellation already running.
-      synchronized (resources) {
-        if (returned || releaseAttempted) return;
-        if (cancelled.get() || rollbackFailed || retirementFailed) retire();
-        releaseAttempted = true;
-        if (activeConnection == this) {
-          active = null;
-          activeConnection = null;
-        }
-        // A throwing provider release has uncertain ownership. Do not retry it blindly or free
-        // the resource permit as though that connection were known to have returned to its pool.
-        try {
-          provider.release(raw);
-        } catch (RuntimeException | Error uncertainReturn) {
-          if (releaseFailureRecorded.compareAndSet(false, true)) {
-            RELEASE_FAILURE_RETAINED_OPERATIONS.incrementAndGet();
-            // The caller may already have timed out; keep a redacted record for the runbook.
-            LOG.warn(
-                "Original NEW SQL provider release failed; operation permit retained (category={})",
-                uncertainReturn.getClass().getSimpleName());
-          }
-          throw uncertainReturn;
-        }
-        returned = true;
-        if (connections.remove(proxy) != null) outstandingConnections.decrementAndGet();
+    // Called under resources while this statement and connection still identify the same loan.
+    CompletableFuture<Void> cancelStatement(Statement statement) {
+      var finished = new CompletableFuture<Void>();
+      statementCancellation = finished;
+      try {
+        Thread.ofVirtual()
+            .name("original-new-capacity-statement-cancel")
+            .start(() -> {
+              try {
+                statement.cancel();
+              } catch (SQLException | RuntimeException ignored) {
+                // Cancellation is best effort. The coordinator still retires the loan.
+              } finally {
+                finished.complete(null);
+              }
+            });
+      } catch (RuntimeException | Error startupFailure) {
+        finished.complete(null);
       }
+      return finished;
+    }
+
+    void release() {
+      CompletableFuture<Void> pendingCancellation;
+      synchronized (resources) {
+        pendingCancellation = statementCancellation;
+        if (pendingCancellation == null || pendingCancellation.isDone()) {
+          releaseUnderCustody();
+          return;
+        }
+      }
+      // The cancel request can still touch this loan even after physical retirement.
+      pendingCancellation.join();
+      synchronized (resources) {
+        releaseUnderCustody();
+      }
+    }
+
+    private void releaseUnderCustody() {
+      if (returned || releaseAttempted) return;
+      if (cancelled.get() || rollbackFailed || retirementFailed) retire();
+      releaseAttempted = true;
+      if (activeConnection == this) {
+        active = null;
+        activeConnection = null;
+      }
+      // A throwing provider release has uncertain ownership. Do not retry it blindly or free
+      // the resource permit as though that connection were known to have returned to its pool.
+      try {
+        provider.release(raw);
+      } catch (RuntimeException | Error uncertainReturn) {
+        if (releaseFailureRecorded.compareAndSet(false, true)) {
+          RELEASE_FAILURE_RETAINED_OPERATIONS.incrementAndGet();
+          // The caller may already have timed out; keep a redacted record for the runbook.
+          LOG.warn(
+              "Original NEW SQL provider release failed; operation permit retained (category={})",
+              uncertainReturn.getClass().getSimpleName());
+        }
+        throw uncertainReturn;
+      }
+      returned = true;
+      if (connections.remove(proxy) != null) outstandingConnections.decrementAndGet();
     }
 
     /**
@@ -1079,7 +1314,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     }
   }
 
-  private static BudgetUnavailable unavailable() {
+  static BudgetUnavailable unavailable() {
     return new BudgetUnavailable();
   }
 }

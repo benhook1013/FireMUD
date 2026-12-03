@@ -83,6 +83,7 @@ public final class AccountRecentReauthenticationService {
     return reauthenticate(
         request,
         action -> transaction.execute(ignored -> action.get()),
+        policy -> {},
         account ->
             primaryAuthentication.authenticateControlUiPrimaryIdentity(
                 EmailCanonicalization.normalize(request.email), request.secret));
@@ -92,6 +93,7 @@ public final class AccountRecentReauthenticationService {
       Request request,
       AccountControlUiActorService actors,
       String bearer,
+      Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy,
       Consumer<AccountRecentReauthenticationEvidence> bind) {
     requireRequest(request);
     if (!AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(request.purpose)
@@ -122,10 +124,12 @@ public final class AccountRecentReauthenticationService {
                             actor.accountId(),
                             request.creationOperationId);
                     bind.accept(evidence);
+                    requireCurrentEvidence(evidence);
                     actors.requireCurrentOriginalToken(actor);
                   }
                   return attempt;
                 }),
+        validatePolicy,
         account -> primaryAuthentication.applyBillingPrimaryVerification(account, verification));
   }
 
@@ -154,6 +158,7 @@ public final class AccountRecentReauthenticationService {
   private AccountRecentReauthenticationEvidence reauthenticate(
       Request request,
       Function<Supplier<Attempt>, Attempt> retainInOwnerTransaction,
+      Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy,
       Function<Account, ControlUiPrimaryIdentity> authenticate) {
     byte[] credentialRequest = credentialRequest(request);
     Attempt attempt;
@@ -190,9 +195,8 @@ public final class AccountRecentReauthenticationService {
             // Resolve and lock the current policy before primary authentication. Missing policy
             // therefore cannot consume an OTP or commit a new authentication grant.
             AccountRecentReauthenticationPolicy.Effective policy =
-                AccountRecentReauthenticationPolicy.PURPOSE.equals(request.purpose)
-                    ? policyRepository.resolveCurrentForGameCreation()
-                    : policyRepository.resolveCurrentForPurpose(request.purpose);
+                policyRepository.resolveCurrentForPurpose(request.purpose);
+            validatePolicy.accept(policy);
             Account account = requireCurrentAccount(request.accountId, lockedAccount);
             String email = EmailCanonicalization.normalize(request.email);
             if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {
@@ -456,9 +460,7 @@ public final class AccountRecentReauthenticationService {
     }
 
     AccountRecentReauthenticationPolicy.Effective policy =
-        AccountRecentReauthenticationPolicy.PURPOSE.equals(evidence.purpose())
-            ? policyRepository.resolveCurrentForGameCreation()
-            : policyRepository.resolveCurrentForPurpose(evidence.purpose());
+        policyRepository.resolveCurrentForPurpose(evidence.purpose());
     if (policy.platformVersion() != evidence.platformPolicyVersion()
         || policy.deploymentVersion() != evidence.deploymentPolicyVersion()
         || !policy.effectivePolicyVersion().equals(evidence.effectivePolicyVersion())

@@ -789,8 +789,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest) {
+    removeInitialBarrierForFault();
+    if (!initialBarrierAbsent())
+      throw new IllegalStateException("Controlled INITIAL OPEN barrier was not removed");
     // The controlled attestor can refresh its 30-second proof on each read. Advance only the
-    // admission coordinator, so it evaluates even that fresh readback beyond its OPEN window.
+    // admission coordinator. The barrier stays absent, so the retained Account denial must be
+    // settled before the coordinator could depend on a refreshed INITIAL OPEN proof.
     var expiredClock = Clock.offset(CLOCK, Duration.ofMinutes(2));
     return complete(
         decision,
@@ -815,6 +819,34 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest,
       Clock coordinatorClock) {
+    var result =
+        coordinator(account, jwks, capacityClient, coordinatorClock)
+            .completeOriginalNew(
+                admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
+    return new Receipt(
+        result.transitionId(),
+        result.admissionAtMillis(),
+        result.continuityExpiresAtMillis(),
+        result.canonicalSessionDurationMillis(),
+        result.finalSessionSha256());
+  }
+
+  public net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal
+      settlePredecessorDenial(
+          AccountGameplayAdmissionLeaseClient account,
+          AccountPublicJwksCache jwks,
+          net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+          net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+          Clock coordinatorClock) {
+    return coordinator(account, jwks, capacityClient, coordinatorClock)
+        .settlePredecessorDenial(decision, request, coordinatorClock.millis() + 5_000L);
+  }
+
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator coordinator(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      Clock coordinatorClock) {
     // Recreate the coordinator and its SQL/INITIAL/issuer/final owners on every invocation.
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -824,29 +856,19 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             new CanonicalGameplayIssuerAdmissionBarrierRepository(
                 binding.dsl(), tags, issuerSource),
             issuerSource);
-    var coordinator =
-        new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
-            new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
-            account,
-            initialOwner(),
-            issuer,
-            region,
-            new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
-            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                coordination, scripts, CLOCK, tags),
-            coordinatorClock,
-            capacityClient,
-            new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-                binding.dsl(), coordination, scripts, CLOCK, tags));
-    var result =
-        coordinator.completeOriginalNew(
-            admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
-    return new Receipt(
-        result.transitionId(),
-        result.admissionAtMillis(),
-        result.continuityExpiresAtMillis(),
-        result.canonicalSessionDurationMillis(),
-        result.finalSessionSha256());
+    return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
+        account,
+        initialOwner(),
+        issuer,
+        region,
+        new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+            coordination, scripts, CLOCK, tags),
+        coordinatorClock,
+        capacityClient,
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            binding.dsl(), coordination, scripts, CLOCK, tags));
   }
 
   public Candidate candidate() {
@@ -871,11 +893,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var selected = executionOwner.requireRequestBinding(source, request, deadline);
     executionOwner.precharge(source, request, selected, deadline);
     var reservation =
-        capacityClient.commitWithSendBoundary(
+        capacityClient.commitWithOwnedSendBoundary(
             request,
             deadline,
-            sendClaimDeadline ->
-                executionOwner.authorizeAccountSend(source, request, selected, sendClaimDeadline));
+            (wall, monotonic) ->
+                executionOwner.claimAccountSend(source, request, selected, wall, monotonic));
     var execution = executionOwner.bind(source, request, reservation, deadline, selected);
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -1041,11 +1063,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var selected = executionOwner.requireRequestBinding(source, request, deadline);
     executionOwner.precharge(source, request, selected, deadline);
     var result =
-        client.commitWithSendBoundary(
+        client.commitWithOwnedSendBoundary(
             request,
             deadline,
-            sendClaimDeadline ->
-                executionOwner.authorizeAccountSend(source, request, selected, sendClaimDeadline));
+            (wall, monotonic) ->
+                executionOwner.claimAccountSend(source, request, selected, wall, monotonic));
     var identity = source.candidate().bindingIdentity();
     return new OwnerMovementFault(
         result,
@@ -1150,6 +1172,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         });
     commands.srem(ascii(candidateInstallation.accountTenantIndexKey()), sessionId);
     commands.srem(ascii(candidateInstallation.tenantIndexKey()), sessionId);
+  }
+
+  public void expirePrivateRegionGrantForFault() {
+    administration.sync().pexpire(ascii(regionInstallation.grant.key()), 0);
   }
 
   public void removeInitialBarrierForFault() {

@@ -1,5 +1,5 @@
 -- Keep V1065.0.17's send custody while requiring the typed denial introduced in V1065.0.11.1.
--- Historical untyped quota receipts remain immutable and continue to replay.
+-- Historical untyped quota receipts remain immutable and confer no replay or settlement authority.
 
 -- [jooq ignore start]
 CREATE OR REPLACE FUNCTION settle_gs_capacity_evidence_charge() RETURNS TRIGGER LANGUAGE plpgsql AS $$

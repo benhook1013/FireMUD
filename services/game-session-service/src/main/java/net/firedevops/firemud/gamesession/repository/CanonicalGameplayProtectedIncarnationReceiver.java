@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -21,6 +22,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -280,7 +282,6 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction();
     requireAvailable(OwnerKind.REGION_OWNER_TRANSFER);
-    long absoluteDeadlineMillis = budget.absoluteDeadlineMillis();
     CurrentContext before =
         loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, budget);
     budget.check();
@@ -290,18 +291,22 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
           budget.check();
           return loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, budget);
         },
-        absoluteDeadlineMillis);
+        budget);
   }
 
   private VerifiedIncarnation observeCurrentContext(
       CurrentContext before, java.util.function.Supplier<CurrentContext> reload) {
-    return observeCurrentContext(before, reload, Long.MAX_VALUE);
+    return observeCurrentContext(before, reload, null);
   }
 
   private VerifiedIncarnation observeCurrentContext(
       CurrentContext before,
       java.util.function.Supplier<CurrentContext> reload,
-      long absoluteDeadlineMillis) {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    long absoluteDeadlineMillis = budget == null ? Long.MAX_VALUE : budget.absoluteDeadlineMillis();
+    // Anchor the lifetime before sampling the wall clock. Later wall-clock corrections cannot
+    // add time to the proof's original observation window.
+    Deadline issuedMonotonic = Deadline.after(0, TimeUnit.NANOSECONDS);
     long issuedAt = clock.millis();
     if (issuedAt <= 0L || absoluteDeadlineMillis <= issuedAt) {
       throw new ObservationUnavailableException("Protected observation clock is unavailable");
@@ -319,6 +324,11 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     } catch (ArithmeticException overflow) {
       throw new ObservationUnavailableException("Protected observation time window is invalid");
     }
+    Deadline observationDeadline =
+        issuedMonotonic.offset(expiresAt - issuedAt, TimeUnit.MILLISECONDS);
+    if (budget != null) {
+      observationDeadline = observationDeadline.minimum(budget.operationDeadline());
+    }
     byte[] nonceBytes = new byte[32];
     secureRandom.nextBytes(nonceBytes);
     String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
@@ -335,6 +345,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
             trustedConfiguration.coordRedisConfigObservedDigest());
 
     requireNoAmbientTransaction();
+    if (budget != null) budget.check();
+    if (clock.millis() >= expiresAt || observationDeadline.isExpired()) {
+      throw new ObservationUnavailableException("Protected observation deadline expired");
+    }
     SignedObservation signed;
     try {
       signed = observationChannel.observe(request);
@@ -343,16 +357,22 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     } catch (RuntimeException unavailable) {
       throw new ObservationUnavailableException("Protected observation source is unavailable");
     }
+    long receivedAt = clock.millis();
     requireNoAmbientTransaction();
     if (signed == null) {
       throw new ObservationUnavailableException("Protected observation source returned no bytes");
     }
     VerifiedPayload payload = verifyObservation(signed, request, before);
-    long receivedAt = clock.millis();
-    if (receivedAt >= absoluteDeadlineMillis) {
+    long verifiedAt = clock.millis();
+    if (receivedAt >= absoluteDeadlineMillis || verifiedAt >= absoluteDeadlineMillis) {
       throw new ObservationUnavailableException("Protected observation deadline expired");
     }
-    if (receivedAt < issuedAt || receivedAt >= expiresAt) {
+    if (receivedAt < issuedAt
+        || receivedAt >= expiresAt
+        || verifiedAt < issuedAt
+        || verifiedAt >= expiresAt
+        || payload.observedAtEpochMillis() > receivedAt
+        || observationDeadline.isExpired()) {
       throw new ObservationRejectedException("Protected observation is expired or out of window");
     }
     CurrentContext after = reload.get();
@@ -362,6 +382,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     long now = clock.millis();
     if (now < issuedAt
         || now >= expiresAt
+        || observationDeadline.isExpired()
         || payload.observedAtEpochMillis() < issuedAt
         || payload.observedAtEpochMillis() > now
         || payload.expiresAtEpochMillis() != expiresAt) {
@@ -375,6 +396,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         issuedAt,
         payload.observedAtEpochMillis(),
         expiresAt,
+        observationDeadline,
         payload.payloadDigest(),
         incarnationDigest(trustedConfiguration));
   }
@@ -1234,6 +1256,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     private final long issuedAtEpochMillis;
     private final long observedAtEpochMillis;
     private final long expiresAtEpochMillis;
+    private final Deadline observationDeadline;
     private final String payloadDigest;
     private final String incarnationDigest;
 
@@ -1245,6 +1268,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         long issuedAtEpochMillis,
         long observedAtEpochMillis,
         long expiresAtEpochMillis,
+        Deadline observationDeadline,
         String payloadDigest,
         String incarnationDigest) {
       this.context = Objects.requireNonNull(context);
@@ -1254,6 +1278,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       this.issuedAtEpochMillis = issuedAtEpochMillis;
       this.observedAtEpochMillis = observedAtEpochMillis;
       this.expiresAtEpochMillis = expiresAtEpochMillis;
+      this.observationDeadline = Objects.requireNonNull(observationDeadline);
       this.payloadDigest = Objects.requireNonNull(payloadDigest);
       this.incarnationDigest = Objects.requireNonNull(incarnationDigest);
     }
@@ -1364,6 +1389,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
 
     long expiresAtEpochMillis() {
       return expiresAtEpochMillis;
+    }
+
+    Deadline observationDeadline() {
+      return observationDeadline;
     }
 
     String payloadDigest() {

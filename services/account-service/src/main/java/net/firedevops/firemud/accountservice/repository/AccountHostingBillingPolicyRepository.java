@@ -49,7 +49,7 @@ public final class AccountHostingBillingPolicyRepository {
         || current.amount() != invoice.amount()
         || !current.currency().equals(invoice.currency())
         || !quote.digest().equals(invoice.quoteDigest())) {
-      throw new IllegalStateException(
+      throw new CurrentPolicyRefused(
           "Hosting billing policy changed; first-invoice checkout refused");
     }
   }

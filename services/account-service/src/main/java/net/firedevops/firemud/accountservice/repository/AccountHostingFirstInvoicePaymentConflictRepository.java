@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.repository;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Objects;
@@ -34,6 +35,27 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     this.dsl = Objects.requireNonNull(dsl, "DSLContext is required");
   }
 
+  boolean hasOwnerConflict(AccountHostingFirstInvoicePayment invoice, UUID confirmationRequestId) {
+    requireTransaction();
+    return dsl.fetchExists(
+        dsl.selectOne()
+            .from(TABLE + " conflict")
+            .join("subscription s")
+            .on(
+                "s.subscription_id = conflict.subscription_id "
+                    + "AND s.current_receipt_request_id = conflict.cancellation_request_id")
+            .where(
+                """
+                s.subscription_id = ? AND s.account_uuid = ? AND s.status = 'canceled'
+                  AND s.superseded_at IS NULL AND conflict.request_id = ?
+                  AND conflict.tuple_digest = ?
+                """,
+                invoice.subscriptionId(),
+                invoice.ownerAccountId(),
+                confirmationRequestId,
+                invoice.digest()));
+  }
+
   /**
    * Returns the original first-invoice confirmation request for an exact verified-event replay. The
    * cancellation record remains addressable after its subscription row is superseded.
@@ -47,8 +69,8 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
                 + " conflict.event_payload_digest) AS event_payload_digest, inbox.raw_payload,"
                 + " inbox.payload_sha256, inbox.event_type,"
                 + " inbox.provider_created_at_epoch_seconds, inbox.provider_api_version,"
-                + " inbox.livemode, replay.provider_event_id IS NOT NULL AS linked_replay,"
-                + " confirmation.consented_at FROM stripe_event_inbox inbox LEFT JOIN"
+                + " inbox.livemode,"
+                + " inbox.received_at, confirmation.consented_at FROM stripe_event_inbox inbox LEFT JOIN"
                 + " subscription_first_invoice_late_paid_event_replays replay USING"
                 + " (provider_event_id) JOIN "
                 + TABLE
@@ -61,11 +83,9 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
             verified.providerEventId());
     if (row == null) return null;
     requireExactEvent(verified, row);
-    if (Boolean.TRUE.equals(row.get("linked_replay", Boolean.class))
-        && verified.eventCreatedAtEpochSeconds()
-            < Objects.requireNonNull(row.get("consented_at", OffsetDateTime.class))
-                .toInstant()
-                .getEpochSecond()) {
+    Instant consentedAt = row.get("consented_at", OffsetDateTime.class).toInstant();
+    if (verified.eventCreatedAtEpochSeconds() < consentedAt.getEpochSecond()
+        || row.get("received_at", OffsetDateTime.class).toInstant().isBefore(consentedAt)) {
       // A historical link is not consent. Let the signed classifier retain this as read-only
       // reconciliation without provider I/O or fulfillment.
       return null;
@@ -79,7 +99,10 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
    * tuple and provider readback. False leaves its existing fulfillment path in charge.
    */
   boolean retainIfCanceled(
-      VerifiedEvent verified, ConfirmationDispatch candidate, Observation observed) {
+      VerifiedEvent verified,
+      ConfirmationDispatch candidate,
+      Observation observed,
+      Instant consentedAt) {
     requireWritableTransaction();
     Objects.requireNonNull(verified, "verified Stripe event is required");
 
@@ -111,6 +134,7 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     // cannot be rebound to the first immutable inbox receipt.
     StripeEventInboxRecord intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
     if (!intake.payloadSha256().equals(StripeEventInboxRecord.sha256(intake.rawPayload()))
+        || intake.receivedAt().isBefore(consentedAt)
         || !sameSignedSuccessTuple(intake.rawPayload(), verified.rawPayload())) throw refused();
 
     int inserted =

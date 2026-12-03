@@ -1439,10 +1439,10 @@ public class AccountServiceImpl implements AccountService {
             : null;
     boolean active = billingOtpActive(challenge, LocalDateTime.now());
     boolean otpAccepted = active && matchesEmailLoginOtp(challenge, secret);
-    boolean accepted =
-        otpAccepted
-            || (allowsPassword(account) && verifyPassword(secret, account.getPasswordHash()));
-    return new BillingPrimaryVerification(account, challenge, active, otpAccepted, accepted);
+    boolean passwordAccepted =
+        allowsPassword(account) && verifyPassword(secret, account.getPasswordHash());
+    return new BillingPrimaryVerification(
+        account, challenge, active, otpAccepted, passwordAccepted);
   }
 
   /** Applies an exact, still-current verification in the billing evidence owner's transaction. */
@@ -1471,21 +1471,30 @@ public class AccountServiceImpl implements AccountService {
     }
     LocalDateTime now = LocalDateTime.now();
     boolean challengeUnchanged =
-        Objects.equals(verification.challenge, challenge)
+        sameBillingOtpChallenge(verification.challenge, challenge)
             && verification.activeChallenge == billingOtpActive(challenge, now);
-    boolean passwordAccepted = verification.accepted && !verification.otpAccepted;
-    if (!challengeUnchanged && !passwordAccepted) {
+    if (!challengeUnchanged && !verification.passwordAccepted) {
       throw new IllegalStateException("Account billing email challenge changed before retention");
     }
-    if (verification.otpAccepted) {
+    if (verification.otpAccepted && challengeUnchanged) {
       accountEmailLoginChallengeRepository.delete(challenge);
-    } else if (challengeUnchanged
+    } else if (!verification.otpAccepted
+        && challengeUnchanged
         && challenge != null
-        && (!verification.activeChallenge || !verification.accepted)) {
+        && (!verification.activeChallenge || !verification.accepted())) {
       recordFailedEmailLoginAttempt(challenge, now);
     }
-    if (!verification.accepted) throw invalidCredentials();
+    if (!verification.accepted()) throw invalidCredentials();
     return new ControlUiPrimaryIdentity(lockedAccount.getAccountUuid());
+  }
+
+  private static boolean sameBillingOtpChallenge(
+      AccountEmailLoginChallenge verified, AccountEmailLoginChallenge current) {
+    if (verified == null || current == null) return verified == current;
+    return Objects.equals(verified.getId(), current.getId())
+        && Objects.equals(verified.getAccountId(), current.getAccountId())
+        && Objects.equals(verified.getCodeHash(), current.getCodeHash())
+        && Objects.equals(verified.getExpiresAt(), current.getExpiresAt());
   }
 
   private static boolean billingOtpActive(AccountEmailLoginChallenge challenge, LocalDateTime now) {
@@ -1500,19 +1509,23 @@ public class AccountServiceImpl implements AccountService {
     private final AccountEmailLoginChallenge challenge;
     private final boolean activeChallenge;
     private final boolean otpAccepted;
-    private final boolean accepted;
+    private final boolean passwordAccepted;
 
     private BillingPrimaryVerification(
         Account account,
         AccountEmailLoginChallenge challenge,
         boolean activeChallenge,
         boolean otpAccepted,
-        boolean accepted) {
+        boolean passwordAccepted) {
       this.account = account;
       this.challenge = challenge;
       this.activeChallenge = activeChallenge;
       this.otpAccepted = otpAccepted;
-      this.accepted = accepted;
+      this.passwordAccepted = passwordAccepted;
+    }
+
+    private boolean accepted() {
+      return otpAccepted || passwordAccepted;
     }
 
     private boolean matches(Account current) {

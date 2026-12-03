@@ -248,14 +248,20 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
               NAMESPACE,
               Clock.fixed(expected.evaluatedAt(), ZoneOffset.UTC))) {
         client.init();
+        var evaluationsBefore =
+            f.dsl
+                .fetch("SELECT evaluation_identity FROM account_tenant_capacity_evaluations")
+                .getValues(0, String.class);
         var received = client.read(context, request.requestId(), login, () -> true);
+        String receivedIdentity = (String) received.fields().get("evaluationIdentity");
+        assertThat(evaluationsBefore).doesNotContain(receivedIdentity);
         assertThat(received.fields().get("snapshotIdentity"))
             .isEqualTo(expected.fields().get("snapshotIdentity"));
         assertThat(
                 f.dsl
                     .fetchSingle(
                         "SELECT canonical_evidence FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
-                        received.fields().get("evaluationIdentity"))
+                        receivedIdentity)
                     .get(0, byte[].class))
             .containsExactly(received.canonicalBytes());
         assertThat(received.membershipSource().membershipExists()).isEqualTo(joined);
@@ -422,10 +428,10 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     MutableClock aheadOfDatabase = new MutableClock(Instant.EPOCH, ZoneOffset.UTC);
     Fixture f = fixture(false, aheadOfDatabase);
     Instant databaseBeforeEvaluation = databaseNow(f.dsl);
-    aheadOfDatabase.setInstant(databaseBeforeEvaluation.plusSeconds(5));
+    aheadOfDatabase.setInstant(databaseBeforeEvaluation.plusSeconds(30));
+    assertThat(aheadOfDatabase.instant()).isAfter(databaseBeforeEvaluation);
     var value = f.owner.evaluate(f.request(), CONTROLLED_COMPACT_TOKEN);
     Instant databaseAfterEvaluation = databaseNow(f.dsl);
-    assertThat(aheadOfDatabase.instant()).isAfter(databaseAfterEvaluation);
     assertThat(value.evaluatedAt()).isAfterOrEqualTo(databaseBeforeEvaluation);
     assertThat(value.evaluatedAt()).isBeforeOrEqualTo(databaseAfterEvaluation);
 
@@ -453,6 +459,39 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
 
     var capacity = new AccountTenantCapacityRepository(f.dsl);
     f.transaction.executeWithoutResult(status -> capacity.requireFresh(Evidence.player(value)));
+  }
+
+  @Test
+  void capacityEvaluationRefusesWhenElapsedTimeConsumesFinalApplicationClockMargin() {
+    var clockReads = new AtomicInteger();
+    var applicationCutoff = new AtomicReference<Instant>();
+    var finalSample = new AtomicBoolean();
+    var applicationClock = mock(Clock.class);
+    when(applicationClock.instant())
+        .thenAnswer(ignored -> {
+          if (!finalSample.get()) return Instant.now();
+          Instant sampledAt = applicationCutoff.get().minus(1, ChronoUnit.MICROS);
+          Thread.sleep(Duration.ofMillis(20));
+          return sampledAt;
+        });
+    Fixture f =
+        fixture(
+            false,
+            applicationClock,
+            new org.jooq.impl.DefaultExecuteListener() {
+              @Override
+              public void renderEnd(org.jooq.ExecuteContext context) {
+                if ("SELECT clock_timestamp() AS observed_at".equals(context.sql())
+                    && clockReads.incrementAndGet() == 2) {
+                  finalSample.set(true);
+                }
+              }
+            });
+    applicationCutoff.set(f.baseTime.plusSeconds(120).truncatedTo(ChronoUnit.SECONDS));
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request(), CONTROLLED_COMPACT_TOKEN))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class);
+    assertThat(finalSample).isTrue();
   }
 
   @Test
@@ -841,6 +880,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     var recoveryFence = claimFence;
     var recoveryExpiry = claimExpiry;
     var original = capacityRows(f.dsl);
+    f.allowControlledClockCrossing = true;
     var beforeCommitReached = new AtomicBoolean();
     f.onCapacitySourceRead.set(candidate ->
         TransactionSynchronizationManager.registerSynchronization(
@@ -868,9 +908,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                 beforeCommitReached.set(true);
               }
             }));
-    // Let most of the evaluation lifetime pass before opening the five-second owner transaction.
-    // The staged write still starts before expiry and crosses it at the commit boundary.
-    awaitDatabaseExpiry(f.dsl, attempt.evidence().expiresAt().minusSeconds(3));
+    // Keep the full staging window; the independent database wait crosses expiry at commit.
     assertThatThrownBy(
             () -> {
               if (rearm) f.capacityOwner.rearm(prior, attempt, recoveryOwner, recoveryFence);
