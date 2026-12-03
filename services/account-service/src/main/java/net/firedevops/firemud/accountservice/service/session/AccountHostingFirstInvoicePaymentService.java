@@ -308,38 +308,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                         return payments.claimCommand(
                             dispatch, actor.accountId(), provider.confirmationTransportBudget());
                       }),
-              claim ->
-                  actors.withCurrentAccount(
-                      bearer,
-                      actor -> {
-                        var transportBudget = provider.confirmationTransportBudget();
-                        try {
-                          var evidence =
-                              reauthentication.requireCurrentBillingEvidenceLocked(
-                                  dispatch.reauthenticationEvidenceId(),
-                                  actor.accountId(),
-                                  dispatch.authorizationRequestId());
-                          payments.authorizeClaimedDispatch(
-                              dispatch, claim, actor.accountId(), evidence, transportBudget, actor.expiresAt());
-                          actors.requireCurrentOriginalToken(actor);
-                        } catch (ClaimTransportBudgetRefused exactRefusal) {
-                          throw exactRefusal;
-                        } catch (IllegalStateException authorizationRefusal) {
-                          // A generic refusal is never a no-send receipt. Only the same
-                          // invocation's
-                          // consumed claim and a fresh matching database cutoff can supply one.
-                          try {
-                            payments.requireClaimTransportAvailable(
-                                dispatch, claim, actor.accountId(), transportBudget);
-                          } catch (ClaimTransportBudgetRefused exactRefusal) {
-                            throw exactRefusal;
-                          } catch (RuntimeException unprovenExpiry) {
-                            authorizationRefusal.addSuppressed(unprovenExpiry);
-                          }
-                          throw authorizationRefusal;
-                        }
-                        return null;
-                      }));
+              claim -> authorizeDispatch(bearer, dispatch, claim));
       if (handoff.clientSecret() != null) {
         Instant bearerExpiry =
             actors.withCurrentAccount(
@@ -367,6 +336,45 @@ public final class AccountHostingFirstInvoicePaymentService {
         return Handoff.authorizedNotConfirmed();
       }
       throw observation;
+    }
+  }
+
+  private void authorizeDispatch(
+      String bearer,
+      AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
+      AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {
+    var transportBudget = provider.confirmationTransportBudget();
+    try {
+      actors.withCurrentAccount(
+          bearer,
+          actor -> {
+            var evidence =
+                reauthentication.requireCurrentBillingEvidenceLocked(
+                    dispatch.reauthenticationEvidenceId(),
+                    actor.accountId(),
+                    dispatch.authorizationRequestId());
+            payments.authorizeClaimedDispatch(
+                dispatch, claim, actor.accountId(), evidence, transportBudget, actor.expiresAt());
+            actors.requireCurrentOriginalToken(actor);
+            return null;
+          });
+    } catch (ClaimTransportBudgetRefused exactRefusal) {
+      throw exactRefusal;
+    } catch (IllegalStateException authorizationRefusal) {
+      // The pre-send callback owns the consumed claim even if authentication refused before
+      // entering the owner transaction. Only a matching retained claim and database cutoff can
+      // produce a no-send observation. This read cannot authorize dispatch.
+      try {
+        outsideSql();
+        transaction.executeWithoutResult(status ->
+            payments.requireClaimTransportAvailable(
+                dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
+      } catch (ClaimTransportBudgetRefused exactRefusal) {
+        throw exactRefusal;
+      } catch (RuntimeException unprovenExpiry) {
+        authorizationRefusal.addSuppressed(unprovenExpiry);
+      }
+      throw authorizationRefusal;
     }
   }
 

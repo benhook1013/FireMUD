@@ -1355,7 +1355,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     try (Session session = session();
         OriginalNewCredential credential = session.issue();
         var worker = Executors.newSingleThreadExecutor();
-        var lock = session.account.dataSource.getConnection()) {
+        var lock = session.account.dataSource.getConnection();
+        var inspector = session.account.dataSource.getConnection()) {
       // Exercise the real Game Session client, mTLS transport, and Account owner SQL on this
       // worker before measuring the lock wait. The non-creating request leaves no charge.
       var warmup = session.retainControlledEvaluation(false, null);
@@ -1377,7 +1378,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       waitForDatabaseTime(session.dsl, request.evidence().expiresAt().minusSeconds(3));
       var result = worker.submit(() -> session.complete(request));
       try {
-        requireUsageWaitBeforeExpiry(session.dsl, blocker, request.evidence().expiresAt());
+        requireUsageWaitBeforeExpiry(inspector, blocker, request.evidence().expiresAt());
         // The actual Account owner is waiting on the held row, after Game Session precharges.
         assertThat(session.gs.dsl().fetchOne(chargeLookup, request.admissionAttemptId()))
             .isNotNull();
@@ -1856,7 +1857,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       throws Exception {
     try (Session session = session();
         var worker = Executors.newSingleThreadExecutor();
-        var lock = session.account.dataSource.getConnection()) {
+        var lock = session.account.dataSource.getConnection();
+        var inspector = session.account.dataSource.getConnection()) {
       // Exercise the same owner, transaction, and SQL path on the worker before timing the
       // actual lock wait. Non-creating evidence makes the warm-up refuse without a reservation.
       var warmup = session.retainControlledEvaluation(false, null);
@@ -1880,7 +1882,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(beforeSubmit).as("database time before submitting the owner").isBefore(expiry);
       var result = worker.submit(() -> owner.commit(request, GS));
       try {
-        requireUsageWaitBeforeExpiry(session.dsl, blocker, request.evidence().expiresAt());
+        requireUsageWaitBeforeExpiry(inspector, blocker, request.evidence().expiresAt());
         waitForDatabaseTime(session.dsl, request.evidence().expiresAt());
       } finally {
         lock.rollback();
@@ -1915,29 +1917,35 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     return blocker;
   }
 
-  private static void requireUsageWaitBeforeExpiry(DSLContext dsl, int blocker, Instant expiry)
-      throws InterruptedException {
+  private static void requireUsageWaitBeforeExpiry(
+      Connection connection, int blocker, Instant expiry)
+      throws InterruptedException, SQLException {
+    var inspector = DSL.using(connection, SQLDialect.POSTGRES);
     long watchdog = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-    java.time.OffsetDateTime waitStartedAt;
-    Instant databaseTime;
-    do {
+    for (long remaining = watchdog - System.nanoTime();
+        remaining > 0L;
+        remaining = watchdog - System.nanoTime()) {
+      connection.setNetworkTimeout(
+          Runnable::run, (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
       var sample =
-          dsl.fetchSingle(
+          inspector.fetchSingle(
               "SELECT min(waiter.waitstart),clock_timestamp() FROM pg_locks waiter "
                   + "JOIN pg_stat_activity activity ON activity.pid = waiter.pid "
                   + "WHERE NOT waiter.granted AND ? = ANY(pg_blocking_pids(waiter.pid)) "
                   + "AND activity.query LIKE 'SELECT * FROM account_tenant_capacity_usage%'",
               blocker);
-      waitStartedAt = sample.get(0, java.time.OffsetDateTime.class);
-      databaseTime = sample.get(1, java.time.OffsetDateTime.class).toInstant();
-      if (waitStartedAt == null && databaseTime.isBefore(expiry)) Thread.sleep(10);
-    } while (waitStartedAt == null
-        && databaseTime.isBefore(expiry)
-        && System.nanoTime() < watchdog);
-    assertThat(waitStartedAt).as("the actual owner must wait on the held usage row").isNotNull();
-    assertThat(waitStartedAt.toInstant())
-        .as("the database recorded the usage lock wait starting before expiry")
-        .isBefore(expiry);
+      OffsetDateTime waitStartedAt = sample.get(0, OffsetDateTime.class);
+      if (waitStartedAt != null) {
+        assertThat(waitStartedAt.toInstant())
+            .as("the database recorded the usage lock wait starting before expiry")
+            .isBefore(expiry);
+        return;
+      }
+      if (!sample.get(1, OffsetDateTime.class).toInstant().isBefore(expiry)) break;
+      TimeUnit.NANOSECONDS.sleep(
+          Math.min(TimeUnit.MILLISECONDS.toNanos(10), Math.max(0, watchdog - System.nanoTime())));
+    }
+    throw new AssertionError("The actual owner did not wait on the held usage row before expiry");
   }
 
   private static void waitForDatabaseTime(DSLContext dsl, Instant target) {

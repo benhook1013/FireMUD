@@ -502,7 +502,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
               .evidenceId()
               .equals(existing.get("reauthentication_evidence_id", UUID.class))
           || expectedVersion != existing.get("expected_row_version", Long.class)) throw refused();
-      return authorizedDispatch(existing, authorization(requestId), invoice, false, false);
+      return authorizedDispatch(existing, authorization(requestId), invoice, null, false);
     }
     var context = reauthentication.billingContext();
     if (context == null
@@ -551,7 +551,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                 "SELECT * FROM subscription_first_invoice_confirmations WHERE request_id = ?",
                 requestId));
     retainAuthorization(original, invoice, requestId, 1, reauthentication, validUntil);
-    return authorizedDispatch(original, authorization(requestId), invoice, false, true);
+    return authorizedDispatch(original, authorization(requestId), invoice, null, true);
   }
 
   /** Fresh consent renews only authorization. It never replaces the immutable payment operation. */
@@ -614,7 +614,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       } else if (existing.get("authorization_version", Long.class) <= 1L) {
         throw refused();
       }
-      return authorizedDispatch(original, existing, invoice, false, false);
+      return authorizedDispatch(original, existing, invoice, null, false);
     }
     if (expectedAuthorizationVersion < 0L
         || authorizationVersion(subscriptionId) != expectedAuthorizationVersion) throw refused();
@@ -683,8 +683,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         Math.addExact(expectedAuthorizationVersion, 1),
         reauthentication,
         validUntil);
-    return authorizedDispatch(
-        original, authorization(authorizationRequestId), invoice, false, true);
+    return authorizedDispatch(original, authorization(authorizationRequestId), invoice, null, true);
   }
 
   private Record authorization(UUID authorizationRequestId) {
@@ -758,11 +757,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   /** A separate transaction and current owner/policy readback precede any provider confirmation. */
   public ConfirmationDispatch readDispatch(ConfirmationDispatch prepared, UUID actor) {
     var current = requireCurrentDispatch(prepared, actor);
+    var provisioningOperationId = current.creation().subscriptionProvisioningRequestId();
+    AccountBillingCustomerRecord.requireUuid(provisioningOperationId);
     return authorizedDispatch(
         current.confirmation(),
         current.authorization(),
         current.invoice(),
-        true,
+        provisioningOperationId,
         prepared.takeInitialCommandPermission());
   }
 
@@ -827,7 +828,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             requestId);
     if (row == null) throw refused();
     var invoice = requireOwner(row.get("subscription_id", UUID.class), actor);
-    requireCheckoutCurrent(invoice);
+    var creation = requireCheckoutCurrent(invoice);
     requireAwaitingPayment(invoice, row.get("expected_row_version", Long.class));
     Record authorization = authorization(prepared.authorizationRequestId());
     if (authorization == null) throw refused();
@@ -839,7 +840,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || authorization.get("created_transaction_id", Long.class) == transactionId()
         || !invoice.digest().equals(row.get("tuple_digest", String.class))
         || !now().isBefore(validUntil)) throw refused();
-    return new CurrentDispatch(row, authorization, invoice);
+    return new CurrentDispatch(row, authorization, invoice, creation);
   }
 
   /**
@@ -1037,10 +1038,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             .equals(row.get("provider_subscription_id", String.class))) throw refused();
   }
 
-  private void requireCheckoutCurrent(AccountHostingFirstInvoicePayment invoice) {
-    policies.requireUnchanged(
-        invoice, intents.findCreation(invoice.creationRequestId()).orElseThrow().planQuote());
+  private AccountSubscriptionCreationRecord requireCheckoutCurrent(
+      AccountHostingFirstInvoicePayment invoice) {
+    var creation = intents.findCreation(invoice.creationRequestId()).orElseThrow();
+    policies.requireUnchanged(invoice, creation.planQuote());
     if (!now().isBefore(invoice.expiresAt())) throw refused();
+    return creation;
   }
 
   /**
@@ -1181,7 +1184,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   }
 
   private record CurrentDispatch(
-      Record confirmation, Record authorization, AccountHostingFirstInvoicePayment invoice) {}
+      Record confirmation,
+      Record authorization,
+      AccountHostingFirstInvoicePayment invoice,
+      AccountSubscriptionCreationRecord creation) {}
 
   public record SignedOutcome(ConfirmationDispatch dispatch, boolean latePaidConflict) {}
 
@@ -1252,6 +1258,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         row.get("expected_row_version", Long.class),
         instant(row, "valid_until"),
         read,
+        null,
         commandAllowed);
   }
 
@@ -1259,7 +1266,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       Record original,
       Record authorization,
       AccountHostingFirstInvoicePayment invoice,
-      boolean read,
+      UUID provisioningOperationId,
       boolean commandAllowed) {
     return new ConfirmationDispatch(
         invoice,
@@ -1271,7 +1278,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         authorization.get("authorization_version", Long.class),
         original.get("expected_row_version", Long.class),
         instant(authorization, "valid_until"),
-        read,
+        provisioningOperationId != null,
+        provisioningOperationId,
         commandAllowed);
   }
 
@@ -1347,6 +1355,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     private final long expectedRowVersion, authorizationVersion;
     private final Instant validUntil;
     private final boolean independentlyRead;
+    private final UUID provisioningOperationId;
     private final java.util.concurrent.atomic.AtomicBoolean initialCommandAllowed;
 
     private ConfirmationDispatch(
@@ -1360,6 +1369,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         long expectedRowVersion,
         Instant validUntil,
         boolean independentlyRead,
+        UUID provisioningOperationId,
         boolean initialCommandAllowed) {
       this.invoice = invoice;
       this.requestId = requestId;
@@ -1371,6 +1381,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       this.expectedRowVersion = expectedRowVersion;
       this.validUntil = validUntil;
       this.independentlyRead = independentlyRead;
+      this.provisioningOperationId = provisioningOperationId;
       this.initialCommandAllowed =
           new java.util.concurrent.atomic.AtomicBoolean(initialCommandAllowed);
     }
@@ -1413,6 +1424,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
     public boolean independentlyRead() {
       return independentlyRead;
+    }
+
+    public UUID provisioningOperationId() {
+      return provisioningOperationId;
     }
 
     /**

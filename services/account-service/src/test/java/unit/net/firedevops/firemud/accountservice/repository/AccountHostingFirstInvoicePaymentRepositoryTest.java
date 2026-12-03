@@ -488,6 +488,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(prepared.invoice()).isEqualTo(f.invoice);
     assertThat(prepared.authorizationVersion()).isEqualTo(2);
     var dispatch = f.repository.readDispatch(prepared, f.invoice.ownerAccountId());
+    assertThat(dispatch.provisioningOperationId())
+        .isEqualTo(f.provisioningOperationId)
+        .isNotEqualTo(f.invoice.creationRequestId());
     assertThat(dispatch.takeInitialCommandPermission()).isTrue();
     var claim = f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET);
     assertThat(claim).isNotNull();
@@ -547,15 +550,14 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var claim = f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET);
     assertThat(claim.takePermission(dispatch)).isTrue();
 
-    assertThatThrownBy(
-            () ->
-                f.repository.authorizeClaimedDispatch(
-                    dispatch,
-                    claim,
-                    f.invoice.ownerAccountId(),
-                    f.evidence,
-                    COMMAND_BUDGET,
-                    RenewalFixture.NOW))
+    assertThatThrownBy(() ->
+            f.repository.authorizeClaimedDispatch(
+                dispatch,
+                claim,
+                f.invoice.ownerAccountId(),
+                f.evidence,
+                COMMAND_BUDGET,
+                RenewalFixture.NOW))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
     assertThat(f.commandClaimed).isTrue();
@@ -738,6 +740,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     final AccountRecentReauthenticationEvidence evidence =
         mock(AccountRecentReauthenticationEvidence.class);
     final Map<UUID, Record> authorizations = new HashMap<>();
+    final UUID provisioningOperationId = UUID.randomUUID();
     final AccountHostingFirstInvoicePayment invoice;
     final AccountHostingFirstInvoicePaymentRepository repository;
     long latestVersion = 1;
@@ -791,6 +794,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       when(quote.providerQuantity()).thenReturn(1L);
       when(quote.digest()).thenReturn(invoice.quoteDigest());
       when(creation.planQuote()).thenReturn(quote);
+      when(creation.subscriptionProvisioningRequestId()).thenReturn(provisioningOperationId);
       when(intents.findCreation(invoice.creationRequestId())).thenReturn(Optional.of(creation));
       when(evidence.accountId()).thenReturn(invoice.ownerAccountId());
       when(evidence.evidenceId()).thenReturn(evidenceId);

@@ -1039,6 +1039,15 @@ class AccountServiceImplTest {
     assertEquals(generation, result.membershipAuthorityGeneration());
     assertFalse(result.replayed());
     assertTrue(result.gameplayAdmissionAllowed());
+    var sourceOrder = org.mockito.Mockito.inOrder(accountRepository, f.sources);
+    sourceOrder
+        .verify(accountRepository)
+        .lockAdmissionAccounts(f.scope.tenantId(), f.scope.accountId());
+    sourceOrder.verify(f.sources).readCurrentSourceSelection(f.scope.tenantId());
+    sourceOrder
+        .verify(accountRepository)
+        .lockAdmissionAccounts(f.scope.tenantId(), f.scope.accountId());
+    sourceOrder.verify(f.sources).readCurrentSourceSelection(f.scope.tenantId());
     org.mockito.Mockito.verify(f.demos).revalidate(f.demo);
     org.mockito.Mockito.verify(f.targets, org.mockito.Mockito.times(2))
         .readPublishedRealmAdmissionOwner(org.mockito.ArgumentMatchers.any());
@@ -2275,6 +2284,20 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any()))
         .thenReturn(List.of());
     assertTrue(f.characters().isEmpty());
+    var membershipOrder =
+        org.mockito.Mockito.inOrder(accountRepository, accountTenantMembershipRepository);
+    membershipOrder
+        .verify(accountRepository)
+        .lockAdmissionAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    membershipOrder
+        .verify(accountRepository)
+        .lockAdmissionAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
     org.mockito.Mockito.verify(f.roster)
         .read(
             org.mockito.ArgumentMatchers.any(),

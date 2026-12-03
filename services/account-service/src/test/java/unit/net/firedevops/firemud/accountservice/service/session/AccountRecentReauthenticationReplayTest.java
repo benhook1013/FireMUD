@@ -401,15 +401,16 @@ class AccountRecentReauthenticationReplayTest {
     when(bound.evidence.accountAuthoritySourceVersion()).thenReturn(1L);
     when(bound.evidence.issuanceFence()).thenReturn(1L);
     when(bound.evidence.issuanceFenceSourceVersion()).thenReturn(1L);
-    when(bound.evidence.evidenceId()).thenReturn(bound.requestId);
+    UUID evidenceId = UUID.randomUUID();
+    assertThat(evidenceId).isNotEqualTo(bound.requestId);
+    when(bound.evidence.evidenceId()).thenReturn(evidenceId);
     when(bound.evidence.effectivePolicyVersion()).thenReturn("controlled-policy");
     when(bound.evidence.issuedAt()).thenReturn(expiry);
     var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(policy.effectivePolicyVersion()).thenReturn("controlled-policy");
     when(policy.isRecent(eq(expiry), any())).thenReturn(true);
     when(bound.policies.resolveCurrentForPurpose(bound.purpose)).thenReturn(policy);
-    when(bound.repository.findByEvidenceId(bound.requestId))
-        .thenReturn(Optional.of(bound.evidence));
+    when(bound.repository.findByEvidenceId(evidenceId)).thenReturn(Optional.of(bound.evidence));
     when(bound.repository.lockExact(bound.evidence)).thenReturn(bound.evidence);
     @SuppressWarnings("unchecked")
     Consumer<AccountRecentReauthenticationEvidence> bind = mock(Consumer.class);
@@ -418,6 +419,7 @@ class AccountRecentReauthenticationReplayTest {
                 exactRequest, actors, "controlled-bearer", bind))
         .isSameAs(bound.evidence);
     verify(bind).accept(bound.evidence);
+    verify(bound.repository).findByEvidenceId(evidenceId);
     verify(bound.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(bound.crypto, never()).currentKeyId();
     verify(bound.repository).readExactOriginal(bound.evidence);

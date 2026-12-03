@@ -190,8 +190,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
             client(transport, clock)
                 .confirm(
                     dispatch(), StripeHostingFirstInvoicePaymentClientTest::claim, ignored -> {}))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("Exact existing first-invoice provider binding refused");
+        .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
     assertThat(transport.methods.stream().filter(RequestMethod.POST::equals).count()).isOne();
@@ -255,6 +254,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
   void unassignedObservationDoesNotReplaceTheDurableOneShotClaim() throws Exception {
     String unpaidInvoice = unassigned(invoice("requires_payment_method"));
     String unpaidIntent = unassigned(intent("requires_payment_method"));
+    UUID provisioningOperationId = UUID.randomUUID();
     String exactSubscription =
         subscription(
             new ExpectedBinding(
@@ -265,18 +265,22 @@ class StripeHostingFirstInvoicePaymentClientTest {
                 "price_exact",
                 1,
                 OperationType.SUBSCRIPTION_PROVISIONING,
-                INVOICE.creationRequestId(),
+                provisioningOperationId,
                 false),
             NOW.minusSeconds(60).getEpochSecond());
     var transport = new Transport(unpaidInvoice, unpaidIntent, exactSubscription);
-    assertThat(client(transport).confirm(dispatch(), () -> null, ignored -> {}).status())
+    var original = dispatch();
+    when(original.provisioningOperationId()).thenReturn(provisioningOperationId);
+    assertThat(client(transport).confirm(original, () -> null, ignored -> {}).status())
         .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
     var changedBinding =
         new Transport(
             unpaidInvoice, unpaidIntent, exactSubscription.replace("pm_exact", "pm_other"));
-    assertThatThrownBy(() -> client(changedBinding).confirm(dispatch(), () -> null, ignored -> {}))
+    var refused = dispatch();
+    when(refused.provisioningOperationId()).thenReturn(provisioningOperationId);
+    assertThatThrownBy(() -> client(changedBinding).confirm(refused, () -> null, ignored -> {}))
         .isInstanceOf(IllegalStateException.class);
     assertThat(changedBinding.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
@@ -336,6 +340,8 @@ class StripeHostingFirstInvoicePaymentClientTest {
         .isInstanceOf(IllegalStateException.class);
     assertThat(readTransport.methods).containsExactly(RequestMethod.GET);
 
+    UUID provisioningOperationId = UUID.randomUUID();
+    assertThat(provisioningOperationId).isNotEqualTo(INVOICE.creationRequestId());
     String exactSubscription =
         subscription(
             new ExpectedBinding(
@@ -346,10 +352,11 @@ class StripeHostingFirstInvoicePaymentClientTest {
                 "price_exact",
                 1,
                 OperationType.SUBSCRIPTION_PROVISIONING,
-                INVOICE.creationRequestId(),
+                provisioningOperationId,
                 false),
             NOW.minusSeconds(60).getEpochSecond());
     var recovery = dispatch();
+    when(recovery.provisioningOperationId()).thenReturn(provisioningOperationId);
     when(recovery.initialCommandAvailable()).thenReturn(false);
     var recoveryTransport = new Transport(unpaidInvoice, unpaidIntent, exactSubscription);
     var handoff =
@@ -370,22 +377,27 @@ class StripeHostingFirstInvoicePaymentClientTest {
     assertThat(recoveryTransport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
 
-    var changedDefault =
-        new Transport(
-            unpaidInvoice, unpaidIntent, exactSubscription.replace("pm_exact", "pm_other"));
-    assertThatThrownBy(() ->
-            client(changedDefault)
-                .confirm(
-                    recovery,
-                    () -> {
-                      throw new AssertionError("Recovery cannot claim");
-                    },
-                    ignored -> {
-                      throw new AssertionError("Recovery cannot authorize a dispatch");
-                    }))
-        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
-    assertThat(changedDefault.methods)
-        .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
+    for (String conflictingSubscription :
+        List.of(
+            exactSubscription.replace("pm_exact", "pm_other"),
+            exactSubscription.replace(
+                provisioningOperationId.toString(), INVOICE.creationRequestId().toString()))) {
+      var conflicting = new Transport(unpaidInvoice, unpaidIntent, conflictingSubscription);
+      assertThatThrownBy(() ->
+              client(conflicting)
+                  .confirm(
+                      recovery,
+                      () -> {
+                        throw new AssertionError("Recovery cannot claim");
+                      },
+                      ignored -> {
+                        throw new AssertionError("Recovery cannot authorize a dispatch");
+                      }))
+          .isExactlyInstanceOf(
+              StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+      assertThat(conflicting.methods)
+          .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
+    }
   }
 
   @Test

@@ -174,18 +174,18 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
       assertConserved(dsl);
       var before = capacityImage(dsl);
       var aggregate = conservationImages(dsl);
-      assertThatThrownBy(() ->
-              database
-                  .transaction()
-                  .executeWithoutResult(status -> {
-                    dsl.execute(
-                        "SET CONSTRAINTS account_tenant_capacity_reservation_complete_insert IMMEDIATE");
-                    changeUsage(dsl, capacity, 1, 0);
-                    insertReservationBatchWithDuplicates(dsl, capacity);
-                  }))
-          .satisfies(
-              AccountTenantCapacityIncrementalConservationPostgresIntegrationTest
-                  ::assertConservationRefusal);
+      database
+          .transaction()
+          .executeWithoutResult(status -> {
+            dsl.execute(
+                "SET CONSTRAINTS account_tenant_capacity_reservation_complete_insert IMMEDIATE");
+            changeUsage(dsl, capacity, 1, 0);
+            assertThatThrownBy(() -> insertReservationBatchWithDuplicates(dsl, capacity))
+                .satisfies(
+                    AccountTenantCapacityIncrementalConservationPostgresIntegrationTest
+                        ::assertConservationRefusal);
+            status.setRollbackOnly();
+          });
       assertThatThrownBy(() ->
               dsl.execute(
                   "UPDATE account_tenant_capacity_conservation SET insert_batch_witness = NOT insert_batch_witness"

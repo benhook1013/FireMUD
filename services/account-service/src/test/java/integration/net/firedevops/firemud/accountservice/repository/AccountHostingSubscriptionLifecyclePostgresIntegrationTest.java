@@ -35,6 +35,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
@@ -2165,6 +2166,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var linkedCheckout = firstInvoiceImage(c);
     configuration(c).load().migrate();
     assertThat(firstInvoiceImage(c)).isEqualTo(linkedCheckout);
+    var subscriptionGuard =
+        one(
+            c,
+            """
+            SELECT tgdeferrable, tginitdeferred, tgfoid = 'account_awaiting_payment_first_invoice_consistency()'::regprocedure AS exact_function
+            FROM pg_trigger
+            WHERE tgrelid = 'subscription'::regclass
+                AND tgname = 'subscription_awaiting_payment_work_consistency'
+            """);
+    assertThat(subscriptionGuard.get("tgdeferrable", Boolean.class)).isTrue();
+    assertThat(subscriptionGuard.get("tginitdeferred", Boolean.class)).isTrue();
+    assertThat(subscriptionGuard.get("exact_function", Boolean.class)).isTrue();
     assertSqlState(
         "23514",
         "Provisioning identity, limits or terminal fence rejected",
@@ -2326,11 +2339,36 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         "SELECT request_id, observed_at, created_transaction_id "
             + "FROM subscription_first_invoice_expired_before_post WHERE request_id = ?";
     var markerBefore = one(c, markerSelect, marker.requestId());
+    String claimSelect =
+        "SELECT request_id, authorization_request_id, claimed_at, created_transaction_id, xmin::text AS xmin "
+            + "FROM subscription_first_invoice_command_claims WHERE request_id = ?";
+    var claimBefore = one(c, claimSelect, marker.requestId());
 
     configuration(c).target("latest").load().migrate();
 
     assertThat(one(c, markerSelect, marker.requestId()).intoMap())
         .isEqualTo(markerBefore.intoMap());
+    assertThat(one(c, claimSelect, marker.requestId()).intoMap()).isEqualTo(claimBefore.intoMap());
+    assertThat(
+            one(
+                    c,
+                    "SELECT transport_budget_millis FROM subscription_first_invoice_command_claims WHERE request_id = ?",
+                    marker.requestId())
+                .get("transport_budget_millis", Long.class))
+        .isNull();
+    var budgetGuard =
+        one(
+            c,
+            """
+            SELECT contype = 'c' AS check_constraint, convalidated, pg_get_constraintdef(oid) AS definition
+            FROM pg_constraint
+            WHERE conrelid = 'subscription_first_invoice_command_claims'::regclass
+                AND conname = 'first_invoice_command_claim_transport_budget_required'
+            """);
+    assertThat(budgetGuard.get("check_constraint", Boolean.class)).isTrue();
+    assertThat(budgetGuard.get("convalidated", Boolean.class)).isFalse();
+    assertThat(budgetGuard.get("definition", String.class))
+        .contains("transport_budget_millis IS NOT NULL");
     assertThat(
             one(
                     c,
@@ -2384,9 +2422,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @ParameterizedTest
-  @org.junit.jupiter.params.provider.CsvSource({"0, false", "5, false", "0, true"})
+  @org.junit.jupiter.params.provider.CsvSource({
+    "0, false, true",
+    "5, false, true",
+    "0, true, true",
+    "5, true, true",
+    "5, true, false"
+  })
   void terminalSourceCutoffRollsBackFreshOwnerCommitAndPreservesExactReplay(
-      int subscriptionReadAdvanceSeconds, boolean deferToDatabaseCommit) {
+      int subscriptionReadAdvanceSeconds, boolean deferToDatabaseCommit, boolean claimed) {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -2400,7 +2444,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.providerId(),
             f.clock(),
             f.owner());
-    checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    if (claimed) {
+      checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    }
     UUID creationId = f.creation().requestId();
     UUID cancellationId = UUID.randomUUID();
     long version =
@@ -2420,6 +2466,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           () -> f.clock().advance(Duration.ofSeconds(subscriptionReadAdvanceSeconds));
     }
     var initialImage = firstInvoiceImage(c);
+    var remainingUnpaidFreshness = new AtomicReference<Duration>();
     var transactions =
         new DataSourceTransactionManager(c.source()) {
           private static final long serialVersionUID = 1L;
@@ -2432,7 +2479,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
               return;
             TransactionSynchronizationManager.registerSynchronization(
                 new TransactionSynchronization() {
-                  private Instant terminalCutoff;
+                  private Instant subscriptionCutoff;
+                  private Instant unpaidCutoff;
 
                   @Override
                   public int getOrder() {
@@ -2452,16 +2500,17 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                         c.dsl()
                             .fetchSingle(
                                 "SELECT observation.read_started_at + operation.observation_age_millis * INTERVAL '1 millisecond' AS subscription_cutoff, "
-                                    + "unpaid.read_started_at + operation.observation_age_millis * INTERVAL '1 millisecond' AS unpaid_cutoff "
+                                    + "COALESCE(claimed.read_started_at, unclaimed.read_started_at) + operation.observation_age_millis * INTERVAL '1 millisecond' AS unpaid_cutoff "
                                     + "FROM subscription_lifecycle_receipts receipt "
                                     + "JOIN subscription_lifecycle_operations operation ON operation.request_id = receipt.request_id "
                                     + "JOIN subscription_lifecycle_observations observation ON observation.request_id = receipt.request_id AND observation.attempt_id = receipt.attempt_id AND observation.evidence_digest = receipt.observation_digest "
-                                    + "JOIN subscription_first_invoice_no_send_cancellations unpaid ON unpaid.cancellation_request_id = receipt.request_id "
+                                    + "LEFT JOIN subscription_first_invoice_no_send_cancellations claimed ON claimed.cancellation_request_id = receipt.request_id "
+                                    + "LEFT JOIN subscription_first_invoice_unclaimed_unpaid_evidence unclaimed ON (unclaimed.cancellation_request_id, unclaimed.attempt_id) = (receipt.request_id, receipt.attempt_id) "
                                     + "WHERE receipt.request_id = ?",
                                 cancellationId);
-                    Instant subscriptionCutoff =
+                    subscriptionCutoff =
                         sourceCutoffs.get("subscription_cutoff", OffsetDateTime.class).toInstant();
-                    Instant unpaidCutoff =
+                    unpaidCutoff =
                         sourceCutoffs.get("unpaid_cutoff", OffsetDateTime.class).toInstant();
                     assertThat(subscriptionCutoff).isBeforeOrEqualTo(unpaidCutoff);
                     if (subscriptionReadAdvanceSeconds > 0) {
@@ -2473,13 +2522,22 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                                 .get(0, OffsetDateTime.class)
                                 .toInstant())
                         .isBefore(subscriptionCutoff);
-                    if (deferToDatabaseCommit) terminalCutoff = unpaidCutoff;
-                    else waitUntil(subscriptionCutoff);
+                    if (!deferToDatabaseCommit) waitUntil(subscriptionCutoff);
                   }
 
                   @Override
                   public void beforeCompletion() {
-                    if (terminalCutoff != null) waitUntil(terminalCutoff);
+                    if (deferToDatabaseCommit && subscriptionCutoff != null) {
+                      waitUntil(subscriptionCutoff);
+                      if (subscriptionReadAdvanceSeconds > 0) {
+                        Instant databaseTime =
+                            c.dsl()
+                                .fetchSingle("SELECT clock_timestamp()")
+                                .get(0, OffsetDateTime.class)
+                                .toInstant();
+                        remainingUnpaidFreshness.set(Duration.between(databaseTime, unpaidCutoff));
+                      }
+                    }
                   }
 
                   private void waitUntil(Instant cutoff) {
@@ -2507,6 +2565,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             service.reconcileUnpaidFirstInvoiceCancellation(
                 cancellationId, creationId, version, f.providerId()));
     if (deferToDatabaseCommit) {
+      if (subscriptionReadAdvanceSeconds > 0) {
+        assertThat(remainingUnpaidFreshness.get()).isPositive();
+      }
       refusal
           .rootCause()
           .isInstanceOfSatisfying(
@@ -2515,7 +2576,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 assertThat(failure.getSQLState()).isEqualTo("23514");
                 assertThat(failure.getMessage())
                     .contains(
-                        "Claimed first-invoice unpaid observation expired before database commit");
+                        claimed
+                            ? "Claimed first-invoice unpaid observation expired before database commit"
+                            : "Unclaimed first-invoice release requires exact fresh terminal unpaid evidence");
               });
     } else {
       refusal
@@ -2588,6 +2651,13 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isTrue();
     assertThat(witnessImage).hasSize(1);
     assertThat(claimImage).hasSize(1);
+    assertThat(
+            one(
+                    c,
+                    "SELECT transport_budget_millis FROM subscription_first_invoice_command_claims WHERE request_id = ?",
+                    witness.requestId())
+                .get("transport_budget_millis", Long.class))
+        .isBetween(1L, 4_294_967_294L);
     assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
     assertThat(checkout.confirmations()).isZero();
     assertThat(count(c, "subscription_first_invoice_no_send_cancellations")).isZero();

@@ -158,6 +158,13 @@ public class AccountRepository {
             .fetchOne(this::toEntity));
   }
 
+  /** Acquires admission Account locks before any tenant, membership, or wallet lock. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public void lockAdmissionAccounts(UUID tenantId, UUID callerAccountId) {
+    AccountGameplayAdmissionCurrentSources.lockRequiredAccountsBeforeTenantSources(
+        dsl, tenantId, callerAccountId);
+  }
+
   public Optional<Account> findByUsername(String username) {
     return Optional.ofNullable(
         dsl.selectFrom(ACCOUNTS).where(ACCOUNTS.USERNAME.eq(username)).fetchOne(this::toEntity));

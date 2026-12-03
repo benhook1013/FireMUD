@@ -326,11 +326,12 @@ public final class AccountCanonicalPublicRealmScopeOwner {
         break;
       if (databaseTime.observedAt().isBefore(evaluatedAt)) continue;
       long publicationTime = System.nanoTime();
-      if (Duration.ofNanos(publicationTime - applicationSampleStartedAt)
-              .compareTo(Duration.between(applicationTime, entitlement.validUntil()))
+      Duration applicationElapsed = Duration.ofNanos(publicationTime - applicationSampleStartedAt);
+      if (applicationElapsed.compareTo(Duration.between(applicationTime, entitlement.validUntil()))
           >= 0) {
         throw entitlementUnavailable(null);
       }
+      if (applicationElapsed.compareTo(Duration.between(applicationTime, expiresAt)) >= 0) break;
       // Charge the whole query and transaction return. If that bound is inconclusive, a
       // single fresh sample can prove the same retained scope is still current.
       if (Duration.ofNanos(publicationTime - databaseTime.queryStartedAt()).compareTo(remaining)

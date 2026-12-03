@@ -248,14 +248,20 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
               NAMESPACE,
               Clock.fixed(expected.evaluatedAt(), ZoneOffset.UTC))) {
         client.init();
+        var evaluationsBefore =
+            f.dsl
+                .fetch("SELECT evaluation_identity FROM account_tenant_capacity_evaluations")
+                .getValues(0, String.class);
         var received = client.read(context, request.requestId(), login, () -> true);
+        String receivedIdentity = (String) received.fields().get("evaluationIdentity");
+        assertThat(evaluationsBefore).doesNotContain(receivedIdentity);
         assertThat(received.fields().get("snapshotIdentity"))
             .isEqualTo(expected.fields().get("snapshotIdentity"));
         assertThat(
                 f.dsl
                     .fetchSingle(
                         "SELECT canonical_evidence FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
-                        received.fields().get("evaluationIdentity"))
+                        receivedIdentity)
                     .get(0, byte[].class))
             .containsExactly(received.canonicalBytes());
         assertThat(received.membershipSource().membershipExists()).isEqualTo(joined);

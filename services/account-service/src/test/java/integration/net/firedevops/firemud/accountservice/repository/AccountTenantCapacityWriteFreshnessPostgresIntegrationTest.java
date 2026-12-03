@@ -582,7 +582,8 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
 
   private static List<String> history(DSLContext dsl) {
     return dsl.fetch(
-            "SELECT to_jsonb(h)::text FROM flyway_schema_history h ORDER BY installed_rank")
+            "SELECT (to_jsonb(h) || jsonb_build_object('_original_xmin', h.xmin::text))::text "
+                + "FROM flyway_schema_history h ORDER BY installed_rank")
         .getValues(0, String.class);
   }
 

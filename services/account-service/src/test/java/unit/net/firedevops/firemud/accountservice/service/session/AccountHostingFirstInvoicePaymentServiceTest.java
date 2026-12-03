@@ -140,7 +140,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .thenReturn(false, receiptReadable);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice)).thenReturn(observed);
-    when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ofMillis(1));
+    when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, observed))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
@@ -590,8 +590,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(reauthentication, times(3))
         .requireCurrentBillingEvidenceLocked(evidenceId, account, authorization);
     verify(payments).claimCommand(dispatch, account, transportBudget);
-    verify(payments, never())
-        .authorizeClaimedDispatch(any(), any(), any(), any(), any(), any());
+    verify(payments, never()).authorizeClaimedDispatch(any(), any(), any(), any(), any(), any());
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
@@ -615,6 +614,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(proof.evidenceId()).thenReturn(evidenceId);
     when(proof.billingContext())
         .thenReturn(mock(AccountRecentReauthenticationEvidence.BillingContext.class));
+    when(proof.recentAgeSeconds()).thenReturn(8L);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
     when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
         .thenReturn(proof);
     var prepared = mock(ConfirmationDispatch.class);
@@ -645,11 +646,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"true, false", "true, true", "false, false", "false, true"})
+  @CsvSource({
+    "before_callback, false", "before_callback, true",
+    "authorization, false", "authorization, true",
+    "final_bearer_check, false", "final_bearer_check, true"
+  })
   void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff(
-      boolean bearerExpiresAfterAuthorization, boolean provedClaimExpiry) throws Exception {
-  void finalDispatchAuthorizationUsesExactClaimActorEvidenceBudgetAndBearerExpiry()
-      throws Exception {
+      String refusalPoint, boolean provedClaimExpiry) throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -660,8 +663,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(actor.accountId()).thenReturn(account);
     var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
     when(actor.expiresAt()).thenReturn(bearerExpiry);
+    var originalRefusal = new IllegalStateException("final dispatch authorization refused");
+    var actorReads = new java.util.concurrent.atomic.AtomicInteger();
     when(actors.withCurrentAccount(eq("bearer"), any()))
         .thenAnswer(call -> {
+          if (actorReads.incrementAndGet() == 4 && "before_callback".equals(refusalPoint)) {
+            throw originalRefusal;
+          }
           java.util.function.Function<
                   AccountControlUiActorService.AccountAuthenticatedActor, Object>
               action = call.getArgument(1);
@@ -677,6 +685,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(prepared.reauthenticationEvidenceId()).thenReturn(evidenceId);
     when(prepared.authorizationRequestId()).thenReturn(requestId);
     var dispatch = mock(ConfirmationDispatch.class);
+    var invoice = mock(AccountHostingFirstInvoicePayment.class);
+    when(invoice.ownerAccountId()).thenReturn(account);
+    when(dispatch.invoice()).thenReturn(invoice);
     when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
     when(dispatch.authorizationRequestId()).thenReturn(requestId);
     when(payments.prepareConfirmation(
@@ -690,22 +701,25 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             net.firedevops.firemud.accountservice.repository
                 .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
     when(payments.claimCommand(dispatch, account, transportBudget)).thenReturn(claim);
-    String refusal =
-        bearerExpiresAfterAuthorization ? "original bearer expired" : "final authorization refused";
-    var originalRefusal = new IllegalStateException(refusal);
     var exactRefusal = mock(ClaimTransportBudgetRefused.class);
-    if (provedClaimExpiry) {
-      org.mockito.Mockito.doThrow(exactRefusal)
-          .when(payments)
-          .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
-    }
-    if (bearerExpiresAfterAuthorization) {
-      org.mockito.Mockito.doThrow(originalRefusal).when(actors).requireCurrentOriginalToken(actor);
-    } else {
-      org.mockito.Mockito.doThrow(originalRefusal)
-          .when(payments)
-          .authorizeClaimedDispatch(
-              dispatch, claim, account, proof, transportBudget, bearerExpiry);
+    when(payments.requireClaimTransportAvailable(dispatch, claim, account, transportBudget))
+        .thenAnswer(call -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          if (provedClaimExpiry) throw exactRefusal;
+          return bearerExpiry;
+        });
+    switch (refusalPoint) {
+      case "before_callback" -> {}
+      case "final_bearer_check" ->
+          org.mockito.Mockito.doThrow(originalRefusal)
+              .when(actors)
+              .requireCurrentOriginalToken(actor);
+      case "authorization" ->
+          org.mockito.Mockito.doThrow(originalRefusal)
+              .when(payments)
+              .authorizeClaimedDispatch(
+                  dispatch, claim, account, proof, transportBudget, bearerExpiry);
+      default -> throw new AssertionError(refusalPoint);
     }
     when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
@@ -739,10 +753,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(payments).claimCommand(dispatch, account, transportBudget);
     var finalAuthorization = inOrder(payments, actors);
     finalAuthorization
-        .verify(payments)
+        .verify(payments, times("before_callback".equals(refusalPoint) ? 0 : 1))
         .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
     finalAuthorization
-        .verify(actors, times(bearerExpiresAfterAuthorization ? 1 : 0))
+        .verify(actors, times("final_bearer_check".equals(refusalPoint) ? 1 : 0))
         .requireCurrentOriginalToken(actor);
     finalAuthorization
         .verify(payments)

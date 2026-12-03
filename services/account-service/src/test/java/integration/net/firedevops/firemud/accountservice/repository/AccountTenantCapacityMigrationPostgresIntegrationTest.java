@@ -1565,8 +1565,13 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
     assertThat(definition).contains(event);
     assertThat(definition).contains("execute function account_tenant_capacity_exact_usage()");
     if (condition != null) {
-      assertThat(definition.replace("::text", "").replace("(", "").replace(")", ""))
-          .contains(condition);
+      String normalized =
+          definition
+              .replace("::text", "")
+              .replace("(", "")
+              .replace(")", "")
+              .replaceAll("\\s+", " ");
+      assertThat(normalized).contains(" when " + condition + " execute function ");
     }
   }
 
