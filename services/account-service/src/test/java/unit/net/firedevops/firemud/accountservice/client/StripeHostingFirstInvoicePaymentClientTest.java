@@ -255,18 +255,27 @@ class StripeHostingFirstInvoicePaymentClientTest {
   void unassignedObservationDoesNotReplaceTheDurableOneShotClaim() throws Exception {
     String unpaidInvoice = unassigned(invoice("requires_payment_method"));
     String unpaidIntent = unassigned(intent("requires_payment_method"));
-    String exactSubscription = subscription(
-        new ExpectedBinding(
-            "sub_exact", INVOICE.subscriptionId(), "cus_exact", "pm_exact", "price_exact",
-            1, OperationType.SUBSCRIPTION_PROVISIONING, INVOICE.creationRequestId(), false),
-        NOW.minusSeconds(60).getEpochSecond());
+    String exactSubscription =
+        subscription(
+            new ExpectedBinding(
+                "sub_exact",
+                INVOICE.subscriptionId(),
+                "cus_exact",
+                "pm_exact",
+                "price_exact",
+                1,
+                OperationType.SUBSCRIPTION_PROVISIONING,
+                INVOICE.creationRequestId(),
+                false),
+            NOW.minusSeconds(60).getEpochSecond());
     var transport = new Transport(unpaidInvoice, unpaidIntent, exactSubscription);
     assertThat(client(transport).confirm(dispatch(), () -> null, ignored -> {}).status())
         .isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.GET);
-    var changedBinding = new Transport(
-        unpaidInvoice, unpaidIntent, exactSubscription.replace("pm_exact", "pm_other"));
+    var changedBinding =
+        new Transport(
+            unpaidInvoice, unpaidIntent, exactSubscription.replace("pm_exact", "pm_other"));
     assertThatThrownBy(() -> client(changedBinding).confirm(dispatch(), () -> null, ignored -> {}))
         .isInstanceOf(IllegalStateException.class);
     assertThat(changedBinding.methods)

@@ -603,7 +603,7 @@ class AccountServiceImplTest {
         service.preverifyBillingPrimaryCredential(
             account.getAccountUuid(), account.getEmail(), "password");
 
-    AccountEmailLoginChallenge current = original;
+    var current = original;
     if (replaceChallenge) {
       current = ordinaryIssuanceChallenge(account);
       current.setId(4L);
@@ -625,8 +625,7 @@ class AccountServiceImplTest {
 
     verify(accountEmailLoginChallengeRepository, never())
         .delete(org.mockito.ArgumentMatchers.any());
-    verify(accountEmailLoginChallengeRepository, never())
-        .save(org.mockito.ArgumentMatchers.any());
+    verify(accountEmailLoginChallengeRepository, never()).save(org.mockito.ArgumentMatchers.any());
   }
 
   @ParameterizedTest

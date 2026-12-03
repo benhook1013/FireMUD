@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
@@ -391,11 +392,16 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               eq("sub_exact"),
               eq(invoice.subscriptionId()),
               eq(1L));
+      var retainedClaimExpiry = claim.expiresAt().atOffset(ZoneOffset.UTC);
       verify(dsl)
           .execute(
-              startsWith("UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT'"),
+              argThat(sql ->
+                  sql.startsWith(
+                          "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT'")
+                      && sql.contains("clock_timestamp() < ?::timestamptz")),
               eq(invoice.creationRequestId()),
-              eq(attemptId));
+              eq(attemptId),
+              eq(retainedClaimExpiry));
     } else {
       assertThatThrownBy(() -> repository.retainAwaitingPayment(dispatch, "sub_exact", observation))
           .isInstanceOf(FenceRejectedException.class);

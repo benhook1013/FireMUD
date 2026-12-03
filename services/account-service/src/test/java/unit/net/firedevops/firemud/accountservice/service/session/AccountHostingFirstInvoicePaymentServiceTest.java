@@ -205,22 +205,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
     when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, observed))
-        .thenReturn(
-            new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
+        .thenAnswer(call -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          transactions.signedSuccessPending = true;
+          return new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false);
+        });
     when(payments.completed(subscriptionId, lifecycleRequestId)).thenReturn(false, false, true);
     when(payments.retainedSuccess(subscriptionId))
         .thenAnswer(call ->
             transactions.signedSuccessCommitted
                 ? Optional.of(new RetainedSuccess(confirmationId, lifecycleRequestId, false, null))
                 : Optional.empty());
-    doAnswer(
-            call -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-              transactions.signedSuccessPending = true;
-              return null;
-            })
-        .when(payments)
-        .retainSignedSuccess(event, observed);
     when(provider.observe(invoice)).thenReturn(observed);
     when(lifecycle.reconcile(
             lifecycleRequestId,

@@ -587,14 +587,15 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
   }
 
   private static List<String> guards(DSLContext dsl) {
-    var triggerImages = dsl.fetch(
-            "SELECT relation.relname || ':' || t.tgname || ':' || t.tgenabled::text || ':' "
-                + "|| pg_get_triggerdef(t.oid) FROM pg_trigger t "
-                + "JOIN pg_class relation ON relation.oid = t.tgrelid "
-                + "JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace "
-                + "WHERE namespace.nspname = current_schema() AND NOT t.tgisinternal "
-                + "ORDER BY relation.relname, t.tgname")
-        .getValues(0, String.class);
+    var triggerImages =
+        dsl.fetch(
+                "SELECT relation.relname || ':' || t.tgname || ':' || t.tgenabled::text || ':' "
+                    + "|| pg_get_triggerdef(t.oid) FROM pg_trigger t "
+                    + "JOIN pg_class relation ON relation.oid = t.tgrelid "
+                    + "JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace "
+                    + "WHERE namespace.nspname = current_schema() AND NOT t.tgisinternal "
+                    + "ORDER BY relation.relname, t.tgname")
+            .getValues(0, String.class);
     var functionImages =
         dsl.fetch(
                 "SELECT p.proname || ':' || pg_get_functiondef(p.oid) "

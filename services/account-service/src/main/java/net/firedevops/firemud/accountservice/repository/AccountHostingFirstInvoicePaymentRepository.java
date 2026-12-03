@@ -1163,8 +1163,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       return new SignedOutcome(dispatch, true);
     }
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
-    if (intake.receivedAt().isBefore(consentedAt)
-        || !isFreshObservation(observed, clock.instant())) throw refused();
+    if (intake.receivedAt().isBefore(consentedAt) || !isFreshObservation(observed, clock.instant()))
+      throw refused();
     dsl.execute(
         "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id,"
             + " provider_event_id, event_payload_digest, tuple_digest, observed_at) VALUES (?, ?,"
