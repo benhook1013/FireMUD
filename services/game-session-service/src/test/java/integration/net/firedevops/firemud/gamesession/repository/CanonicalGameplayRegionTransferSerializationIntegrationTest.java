@@ -1535,8 +1535,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
     }
   }
 
-  @Test
-  void retainedTransferReadbackDisconnectBeforeCommitKeepsPredecessor() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @SuppressWarnings("unchecked")
+  void retainedTransferReadbackDisconnectBeforeCommitKeepsPredecessor(boolean duringFinalChecks)
+      throws Exception {
     try (var proof = new TransferSqlProof();
         var administrator =
             RedisClient.create(RedisURI.create(REDIS.getHost(), REDIS.getMappedPort(6379)));
@@ -1551,15 +1554,19 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       assertThat(verified).isTrue();
 
       var killedClients = new java.util.concurrent.atomic.AtomicReference<Long>();
-      AtomicBoolean disconnected = new AtomicBoolean();
+      var checkedDisconnectedReader = new AtomicBoolean();
+      Runnable disconnect =
+          () ->
+              killedClients.set(
+                  redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")));
       var disconnectAfterOwnerWrite =
           ExecuteListener.onExecuteEnd(context -> {
             String statement = context.sql();
-            if (statement != null
+            if (!duringFinalChecks
+                && statement != null
                 && statement.startsWith("UPDATE game_session_region_runtime_status")
-                && disconnected.compareAndSet(false, true)) {
-              killedClients.set(
-                  redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")));
+                && killedClients.get() == null) {
+              disconnect.run();
             }
           });
       var installationSql =
@@ -1568,17 +1575,58 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                   .sql
                   .configuration()
                   .derive(new DefaultExecuteListenerProvider(disconnectAfterOwnerWrite)));
+      var observedRedis = org.mockito.Mockito.mock(RedisClient.class);
+      org.mockito.Mockito.when(observedRedis.connect(ByteArrayCodec.INSTANCE))
+          .thenAnswer(ignored -> {
+            var actual = proof.redis.connect(ByteArrayCodec.INSTANCE);
+            return (io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>)
+                java.lang.reflect.Proxy.newProxyInstance(
+                    actual.getClass().getClassLoader(),
+                    new Class<?>[] {io.lettuce.core.api.StatefulRedisConnection.class},
+                    (proxy, method, arguments) -> {
+                      if (killedClients.get() != null && method.getName().equals("isOpen")) {
+                        checkedDisconnectedReader.set(true);
+                      }
+                      try {
+                        return method.invoke(actual, arguments);
+                      } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                      }
+                    });
+          });
       var coordinator =
           new CanonicalGameplayRegionOwnerTransferCoordinator(
               installationSql,
               proof.clock,
               proof.transfers,
-              proof.capacity(proof.sql),
+              new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                  proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags),
               proof.receiver);
-      assertThatThrownBy(() -> proof.install(coordinator, transfer, transferDeadline()))
+      var preparation =
+          new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql)
+              .findTimelinePreparation(proof.scope)
+              .orElseThrow();
+      assertThatThrownBy(() ->
+              coordinator.install(
+                  transfer,
+                  proof.scope,
+                  proof.prior,
+                  "e".repeat(64),
+                  "game-session-service",
+                  "sql-proof-successor",
+                  transferDeadline(),
+                  null,
+                  preparation,
+                  null,
+                  budget -> budget::check,
+                  budget -> {
+                    budget.check();
+                    if (duringFinalChecks) disconnect.run();
+                  }))
           .isInstanceOf(IllegalStateException.class);
 
       assertThat(killedClients).hasValue(1L);
+      assertThat(checkedDisconnectedReader).isTrue();
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.transfers.readCurrent(transfer, 0).controlState()).isEqualTo("FROZEN");
       var installed = proof.install(transfer);

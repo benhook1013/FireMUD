@@ -106,7 +106,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
     if (budget != null) budget.boundReadOnlyTransaction(transaction);
   }
 
-  private <T> T readWithinTransferBudget(
+  private <T> T readWithinBudget(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
       java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
     try {
@@ -126,7 +126,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
     requireNoAmbientTransaction();
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-        clock, absoluteDeadlineMillis, budget -> readWithinTransferBudget(budget, read));
+        clock, absoluteDeadlineMillis, budget -> readWithinBudget(budget, read));
   }
 
   <T> T withinTransferRead(
@@ -139,7 +139,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
         clock,
         absoluteDeadlineMillis,
         enclosingDeadline,
-        budget -> readWithinTransferBudget(budget, read),
+        budget -> readWithinBudget(budget, read),
         null);
   }
 
@@ -149,7 +149,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(retainedBudget, "retainedBudget").check();
-    return readWithinTransferBudget(retainedBudget, read);
+    return readWithinBudget(retainedBudget, read);
   }
 
   CanonicalGameplayBindingTransitionSnapshot prepare(
@@ -965,6 +965,22 @@ public final class CanonicalGameplayBindingInventoryRepository {
   OriginalNewFinalAdmissionSource readOriginalNewFinalAdmissionSource(
       CanonicalGameplayAdmissionDecision originalDecision) {
     return readOriginalNewSource(originalDecision, OriginalNewSourcePurpose.FINAL_ADMISSION);
+  }
+
+  OriginalNewFinalAdmissionSource readOriginalNewFinalAdmissionSource(
+      CanonicalGameplayAdmissionDecision originalDecision,
+      Clock clock,
+      long absoluteDeadlineMillis,
+      Deadline admissionDeadline) {
+    requireNoAmbientTransaction();
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock,
+        absoluteDeadlineMillis,
+        admissionDeadline,
+        budget ->
+            readWithinBudget(
+                budget,
+                repository -> repository.readOriginalNewFinalAdmissionSource(originalDecision)));
   }
 
   /** Locks the retained first-NEW abort as denial evidence, with no final-admission capability. */

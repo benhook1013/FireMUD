@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -370,7 +371,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                 issuerPayload,
                 execution,
                 "FINAL",
-                transferFreshness);
+                transferFreshness,
+                accountOpen.observationDeadline());
         if (result != 1L && result != 2L) throw unavailable();
         finalBytes =
             readExactPostimages(
@@ -870,6 +872,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           ascii(dispatchId.toString()),
           execution,
           "FENCE",
+          null,
           null);
     } finally {
       wipe(script);
@@ -914,6 +917,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           ascii("closure"),
           execution,
           "CLOSE",
+          null,
           null);
     } finally {
       wipe(script);
@@ -1364,7 +1368,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       byte[] issuerPayload,
       OriginalNewCapacityExecution execution,
       String action,
-      CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness) {
+      CanonicalGameplayRegionOwnerTransferRepository.Freshness transferFreshness,
+      Deadline accountOpenDeadline) {
     requireNoAmbientTransaction();
     if (scopedConnection == null) {
       return withinConnectionBudget(
@@ -1385,7 +1390,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                   issuerPayload,
                   execution,
                   action,
-                  transferFreshness));
+                  transferFreshness,
+                  accountOpenDeadline));
     }
     StatefulRedisConnection<byte[], byte[]> connection = null;
     try {
@@ -1399,19 +1405,27 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                 Math.min(absoluteDeadlineMillis, operationDeadlineMillis);
             default -> absoluteDeadlineMillis;
           };
-      // Transfer observation freshness bounds command admission only. Keep the operation
-      // deadline available to read back and durably retain an already-applied result.
-      if (transferFreshness != null) {
+      // Keep the observation limits on the mutation budget. Exact postimage readback
+      // and durable retention of an already-applied FINAL use the original operation budget.
+      if (transferFreshness != null || accountOpenDeadline != null) {
         long redisNow = redisTimeMillis(awaitCommand(commands::time));
-        long applicationCutoff =
-            Math.min(wireDeadlineMillis, transferFreshness.expiresAtEpochMillis());
-        long remainingMillis =
-            Math.min(
-                Math.subtractExact(applicationCutoff, clock.millis()),
-                transferFreshness.deadline().timeRemaining(TimeUnit.MILLISECONDS));
+        long remainingMillis = Long.MAX_VALUE;
+        if (transferFreshness != null) {
+          long applicationCutoff =
+              Math.min(wireDeadlineMillis, transferFreshness.expiresAtEpochMillis());
+          remainingMillis =
+              Math.min(
+                  Math.subtractExact(applicationCutoff, clock.millis()),
+                  transferFreshness.deadline().timeRemaining(TimeUnit.MILLISECONDS));
+        }
+        if (accountOpenDeadline != null) {
+          remainingMillis =
+              Math.min(remainingMillis, accountOpenDeadline.timeRemaining(TimeUnit.MILLISECONDS));
+        }
         if (remainingMillis <= 0) throw unavailable();
-        // Translate the duration once. Application epoch values are not Redis clock cutoffs.
-        wireDeadlineMillis = Math.addExact(redisNow, remainingMillis);
+        long redisCutoff = Math.addExact(redisNow, remainingMillis);
+        wireDeadlineMillis =
+            transferFreshness == null ? Math.min(wireDeadlineMillis, redisCutoff) : redisCutoff;
       }
       return executeLoaded(
           commands,

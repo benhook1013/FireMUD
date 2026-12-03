@@ -1584,52 +1584,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThat(physicalImage()).isEqualTo(physicalBefore);
   }
 
-  private static java.sql.Connection failDispatchCommitReplyAfterMarker(
-      java.sql.Connection actual,
-      javax.sql.DataSource independentDataSource,
-      String executionDigest,
-      java.util.concurrent.atomic.AtomicBoolean stopped)
-      throws java.sql.SQLException {
-    try {
-      return (java.sql.Connection)
-          java.lang.reflect.Proxy.newProxyInstance(
-              java.sql.Connection.class.getClassLoader(),
-              new Class<?>[] {java.sql.Connection.class},
-              (proxy, method, values) -> {
-                Object result;
-                try {
-                  result = method.invoke(actual, values);
-                } catch (java.lang.reflect.InvocationTargetException failure) {
-                  throw failure.getCause();
-                }
-                if (method.getName().equals("commit") && !stopped.get()) {
-                  try (var independent = independentDataSource.getConnection();
-                      var check =
-                          independent.prepareStatement(
-                              "SELECT status FROM game_session_original_new_capacity_execution WHERE execution_digest=?")) {
-                    check.setString(1, executionDigest);
-                    try (var rows = check.executeQuery()) {
-                      if (rows.next()
-                          && "INSTALL_DISPATCHED".equals(rows.getString(1))
-                          && stopped.compareAndSet(false, true)) {
-                        throw new java.sql.SQLException(
-                            "Controlled lost INSTALL_DISPATCHED commit reply");
-                      }
-                    }
-                  }
-                }
-                return result;
-              });
-    } catch (RuntimeException | Error failure) {
-      try {
-        actual.close();
-      } catch (java.sql.SQLException closeFailure) {
-        failure.addSuppressed(closeFailure);
-      }
-      throw failure;
-    }
-  }
-
   @Test
   void ownerMovementBeforeCapacityAuthorizationRefusesOriginalDispatchWithoutMutation()
       throws Exception {

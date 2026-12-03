@@ -180,7 +180,9 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
   @Test
   void bindingApplyUsesRedisCutoffBeforeCreatingButPreservesExactReplay() throws Exception {
     try (RedisFixture redis = RedisFixture.open()) {
-      var owner = new CanonicalGameplayRegionLeaseRedisOwner(redis.ownerClient(), redis.catalog());
+      var owner =
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              redis.ownerClient(), RedisFixture.redisUri(PRINCIPAL, PASSWORD), redis.catalog());
       var source = source();
       var identity = runtimeIdentity("instance-a");
       seedMeta(redis.admin(), source, "1");
@@ -235,10 +237,40 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
           .isInstanceOf(IllegalStateException.class);
       assertThat(redis.admin().type(key)).isEqualTo("none");
 
-      long liveRedisSecond =
-          Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII));
-      long livePositiveCutoff = liveRedisSecond * 1_000L + 10_000L;
-      assertThat(applyWithRedisCutoff.applyAsLong(livePositiveCutoff)).isEqualTo(1L);
+      var applicationClock = java.time.Clock.systemUTC();
+      long boundedDeadline = applicationClock.millis() + 10_000L;
+      var boundedOwner = owner.forHandoffDeadline(applicationClock, boundedDeadline);
+      var appliedCutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      io.lettuce.core.event.command.CommandListener cutoffRecorder =
+          new io.lettuce.core.event.command.CommandListener() {
+            @Override
+            public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
+              if (event.getCommand().getType() != CommandType.EVALSHA) return;
+              String arguments = event.getCommand().getArgs().toCommandString();
+              if (!arguments.contains("value<APPLY>")) return;
+              String last = arguments.substring(arguments.lastIndexOf(' ') + 1);
+              appliedCutoffs.add(
+                  last.matches("value<[0-9]+>")
+                      ? Long.parseLong(last.substring("value<".length(), last.length() - 1))
+                      : -1L);
+            }
+          };
+      redis.ownerClient().addListener(cutoffRecorder);
+      try {
+        long redisBeforeApply =
+            Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII))
+                * 1_000L;
+        boundedOwner.applySessionBinding(
+            grant, status, entity, SESSION_ID.toString(), generation, boundedDeadline);
+        long redisAfterApply =
+            Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII))
+                * 1_000L;
+        assertThat(appliedCutoffs).hasSize(1);
+        assertThat(appliedCutoffs.getFirst())
+            .isBetween(redisBeforeApply + 1, redisAfterApply + 10_005L);
+      } finally {
+        redis.ownerClient().removeListener(cutoffRecorder);
+      }
       byte[] applied = redis.admin().dump(key);
       assertThat(applied).isNotNull();
       assertThat(applyWithRedisCutoff.applyAsLong(elapsedCutoff)).isEqualTo(2L);
@@ -601,13 +633,17 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
     }
 
     private static RedisClient createClient(String username, String password) {
+      RedisClient client = RedisClient.create(redisUri(username, password));
+      client.setOptions(ClientOptions.builder().autoReconnect(false).build());
+      return client;
+    }
+
+    private static RedisURI redisUri(String username, String password) {
       RedisURI.Builder builder =
           RedisURI.Builder.redis(REDIS.getHost(), REDIS.getMappedPort(PORT))
               .withTimeout(Duration.ofSeconds(3));
       if (username != null) builder.withAuthentication(username, password);
-      RedisClient client = RedisClient.create(builder.build());
-      client.setOptions(ClientOptions.builder().autoReconnect(false).build());
-      return client;
+      return builder.build();
     }
 
     RedisClient ownerClient() {

@@ -646,7 +646,12 @@ final class CanonicalGameplayRegionLeaseOwner {
               worldRequest, evidence, source, transferSource, transferTopologyCandidate);
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant =
           budget -> handoffRedisOwner.forInstallation(clock, budget).requireCurrent(grant);
-      var handoffPreparation = pending == null ? null : preparation;
+      var handoffPreparation =
+          pending != null || transferOwner != null && prior == null ? preparation : null;
+      var provisionalSource =
+          transferOwner != null
+              ? provisionalInstallationSource(evidence, transferSource, transferTopologyCandidate)
+              : null;
       CanonicalGameplayRegionRuntimeStatus installed;
       if (transferId != null) {
         var successor =
@@ -660,6 +665,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                 installDeadline.wallMillis(),
                 installDeadline.monotonic(),
                 preparation,
+                provisionalSource,
                 prepareCurrentSourceCheck,
                 requireCurrentGrant);
         installed = successor.status();
@@ -685,7 +691,8 @@ final class CanonicalGameplayRegionLeaseOwner {
                             grant.ownerInstanceId(),
                             clock.instant(),
                             null,
-                            handoffPreparation));
+                            handoffPreparation,
+                            provisionalSource));
       }
       // A terminal (committed or aborted) source is topology only and carries no provisional
       // evidence into the installation.
@@ -923,6 +930,9 @@ final class CanonicalGameplayRegionLeaseOwner {
               transferTopologyCandidate);
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant =
           budget -> installRedisOwner.forInstallation(clock, budget).requireCurrent(grant);
+      var provisionalSource =
+          provisionalInstallationSource(
+              pending.evidence(), transferSource, transferTopologyCandidate);
       try {
         if (transferId == null) {
           requireSameIncarnation(
@@ -947,7 +957,8 @@ final class CanonicalGameplayRegionLeaseOwner {
                           grant.ownerInstanceId(),
                           clock.instant(),
                           null,
-                          pending.preparation()));
+                          pending.preparation(),
+                          provisionalSource));
         } else {
           var successor =
               transferOwner.install(
@@ -960,6 +971,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                   installDeadline.wallMillis(),
                   installDeadline.monotonic(),
                   pending.preparation(),
+                  provisionalSource,
                   prepareCurrentSourceCheck,
                   requireCurrentGrant);
           installed = successor.status();
@@ -1814,6 +1826,17 @@ final class CanonicalGameplayRegionLeaseOwner {
                 readCurrentInstallationIdentity(
                     inventory, original, transferSource, transferTopologyCandidate));
     return resolveExactBridgeSource(request, identity, worldDeadline).source;
+  }
+
+  private CanonicalGameplayRegionRuntimeStatusRepository.ProvisionalInstallationSource
+      provisionalInstallationSource(
+          CanonicalGameplayBindingProvisionalCasEvidence original,
+          CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
+              transferSource,
+          CanonicalGameplayOriginalNewCandidate transferTopologyCandidate) {
+    if (transferSource != null || transferTopologyCandidate != null) return null;
+    return new CanonicalGameplayRegionRuntimeStatusRepository.ProvisionalInstallationSource(
+        bindingInventory, Objects.requireNonNull(original, "provisional source"));
   }
 
   private Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Runnable>
