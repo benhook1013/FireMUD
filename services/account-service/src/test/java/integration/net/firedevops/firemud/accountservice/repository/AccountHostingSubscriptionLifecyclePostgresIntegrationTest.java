@@ -566,7 +566,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     do {
       databaseRemaining =
           Duration.between(
-              one(c, "SELECT clock_timestamp() AS now").get(0, java.time.OffsetDateTime.class)
+              one(c, "SELECT clock_timestamp() AS now")
+                  .get(0, java.time.OffsetDateTime.class)
                   .toInstant(),
               dispatch.validUntil());
       if (databaseRemaining.isNegative() || databaseRemaining.isZero()) {

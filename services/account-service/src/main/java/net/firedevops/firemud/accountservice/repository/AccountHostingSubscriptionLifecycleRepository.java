@@ -389,7 +389,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             operation.get("provisioning_attempt_id", UUID.class),
             creationId,
             original.subscriptionId());
-    if (attempt == null) throw new FenceRejectedException("Retained provisioning attempt is absent");
+    if (attempt == null)
+      throw new FenceRejectedException("Retained provisioning attempt is absent");
     return resumeProvisioningCancellation(claim(original, attempt), operation);
   }
 

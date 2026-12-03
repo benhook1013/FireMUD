@@ -390,12 +390,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
     when(dispatch.authorizationRequestId()).thenReturn(requestId);
     when(payments.prepareConfirmation(
-            account,
-            requestId,
-            subscription,
-            expectedRowVersion,
-            acceptedTupleDigest,
-            proof))
+            account, requestId, subscription, expectedRowVersion, acceptedTupleDigest, proof))
         .thenReturn(prepared);
     when(payments.readDispatch(prepared, account)).thenReturn(dispatch);
     var transportBudget = Duration.ofSeconds(2);
@@ -424,29 +419,22 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           throw new AssertionError("provider handoff must not follow refused final authorization");
         });
 
-    assertThatThrownBy(
-            () ->
-                service.confirm(
-                    "bearer",
-                    subscription,
-                    requestId,
-                    expectedRowVersion,
-                    evidenceId,
-                    acceptedTupleDigest))
+    assertThatThrownBy(() ->
+            service.confirm(
+                "bearer",
+                subscription,
+                requestId,
+                expectedRowVersion,
+                evidenceId,
+                acceptedTupleDigest))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("final authorization refused");
 
     verify(payments)
         .prepareConfirmation(
-            account,
-            requestId,
-            subscription,
-            expectedRowVersion,
-            acceptedTupleDigest,
-            proof);
+            account, requestId, subscription, expectedRowVersion, acceptedTupleDigest, proof);
     verify(payments).claimCommand(dispatch, account, transportBudget);
-    verify(payments)
-        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    verify(payments).authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }

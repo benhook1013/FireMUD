@@ -753,7 +753,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + creation.createdAt().getEpochSecond()
                 + ",\"latest_invoice\":\""
                 + invoiceId
-                + "\",\"metadata\":{\"firemud_operation_id\":\""
+                + "\",\"metadata\":{\"firemud_metadata_schema_version\":\"1\","
+                + "\"firemud_operation_type\":\"subscription_provisioning\","
+                + "\"firemud_operation_id\":\""
                 + creation.subscriptionProvisioningRequestId()
                 + "\",\"firemud_subscription_id\":\""
                 + creation.subscriptionId()

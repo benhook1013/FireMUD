@@ -37,26 +37,25 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
         .executeWithoutResult(
             status -> fixture.lifecycleRepository().claim(requestId, 1, UUID.randomUUID()));
 
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .transaction()
-                    .executeWithoutResult(
-                        status ->
-                            assertThat(
-                                    fixture
-                                        .jdbc()
-                                        .update(
-                                            "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version = row_version + 1 WHERE request_id = ? AND phase = 'CLAIMED'",
-                                            requestId))
-                                .isEqualTo(1)))
+    assertThatThrownBy(() ->
+            fixture
+                .transaction()
+                .executeWithoutResult(status ->
+                    assertThat(
+                            fixture
+                                .jdbc()
+                                .update(
+                                    "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version = row_version + 1 WHERE request_id = ? AND phase = 'CLAIMED'",
+                                    requestId))
+                        .isEqualTo(1)))
         .rootCause()
         .isInstanceOfSatisfying(
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
               assertThat(failure.getMessage())
-                  .contains("First invoice and exact awaiting-payment custody must commit together");
+                  .contains(
+                      "First invoice and exact awaiting-payment custody must commit together");
             });
     assertClaimedWithoutInvoice(fixture);
   }
@@ -91,13 +90,15 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
               assertThat(failure.getMessage())
-                  .contains("First invoice and exact awaiting-payment custody must commit together");
+                  .contains(
+                      "First invoice and exact awaiting-payment custody must commit together");
             });
     assertClaimedWithoutInvoice(fixture);
     assertThat(
             fixture
                 .jdbc()
-                .queryForObject("SELECT count(*) FROM subscription_provider_history", Integer.class))
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_provider_history", Integer.class))
         .isZero();
   }
 
