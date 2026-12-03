@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -589,11 +590,21 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       long requestedMillis = 3_000L;
       long schedulingSlackMillis = 500L;
       long deadline = NOW + requestedMillis;
-      var stopped = new java.util.concurrent.CompletableFuture<Long>();
+      var admittedDeadline = new AtomicReference<io.grpc.Deadline>();
+      fixture.beforeObservation =
+          budget -> {
+            admittedDeadline.set(budget.operationDeadline());
+            try {
+              Thread.sleep(650);
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError("Interrupted before the first source read", interrupted);
+            }
+          };
+      var stopped = new java.util.concurrent.CompletableFuture<io.grpc.Deadline>();
       var caller =
           Thread.ofVirtual()
               .unstarted(() -> {
-                long startedAt = System.nanoTime();
                 try {
                   fixture.observe(deadline);
                   stopped.completeExceptionally(
@@ -601,7 +612,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                 } catch (
                     CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
                         expired) {
-                  stopped.complete(System.nanoTime() - startedAt);
+                  stopped.complete(io.grpc.Deadline.after(0, TimeUnit.NANOSECONDS));
                 } catch (Throwable failure) {
                   stopped.completeExceptionally(failure);
                 }
@@ -612,13 +623,17 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .as("the resource worker reaches the controlled channel stall within the setup window")
           .isTrue();
       assertThat(fixture.admittedCutoffMillis).hasValue(deadline);
-      assertThat(fixture.admittedRemainingNanos.get())
-          .as("the admitted worker cannot renew the requested monotonic budget")
-          .isPositive()
-          .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(requestedMillis));
-      assertThat(TimeUnit.NANOSECONDS.toMillis(stopped.get(4, TimeUnit.SECONDS)))
-          .as("caller returns near the admitted cutoff")
-          .isBetween(requestedMillis - 50L, requestedMillis + schedulingSlackMillis);
+      var cutoff = admittedDeadline.get();
+      var readCutoff = fixture.readDeadline.get();
+      assertThat(readCutoff.isBefore(cutoff.offset(-125, TimeUnit.MILLISECONDS))).isFalse();
+      assertThat(cutoff.offset(125, TimeUnit.MILLISECONDS).isBefore(readCutoff))
+          .as("the delayed worker reads with the original admitted deadline")
+          .isFalse();
+      var returnedAt = stopped.get(4, TimeUnit.SECONDS);
+      assertThat(returnedAt.isBefore(cutoff.offset(-50, TimeUnit.MILLISECONDS))).isFalse();
+      assertThat(cutoff.offset(schedulingSlackMillis, TimeUnit.MILLISECONDS).isBefore(returnedAt))
+          .as("caller returns by the admitted cutoff plus scheduling allowance")
+          .isFalse();
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();
@@ -883,7 +898,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private final Clock clock = mock(Clock.class);
     private final AtomicInteger sourceReads = new AtomicInteger();
     private final AtomicLong admittedCutoffMillis = new AtomicLong();
-    private final AtomicLong admittedRemainingNanos = new AtomicLong();
+    private final AtomicReference<io.grpc.Deadline> readDeadline = new AtomicReference<>();
+    private Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> beforeObservation =
+        ignored -> {};
     private final AtomicInteger channelCalls = new AtomicInteger();
     private final AtomicInteger signedBytes = new AtomicInteger();
     private final CanonicalGameplayRegionOwnerTransferObservationSource.Context original;
@@ -957,13 +974,26 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       return CanonicalGameplayProtectedIncarnationReceiver.forRegionOwnerTransfer(
           new CanonicalGameplayRegionOwnerTransferObservationSource() {
             @Override
+            public <T> T withinObservation(
+                Clock clock,
+                long deadline,
+                Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> observation) {
+              return CanonicalGameplayRegionOwnerTransferObservationSource.super.withinObservation(
+                  clock,
+                  deadline,
+                  budget -> {
+                    beforeObservation.accept(budget);
+                    return observation.apply(budget);
+                  });
+            }
+
+            @Override
             public Context readCurrent(
                 UUID transferId,
                 long ordinal,
                 CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
               admittedCutoffMillis.set(budget.absoluteDeadlineMillis());
-              admittedRemainingNanos.set(
-                  budget.operationDeadline().timeRemaining(TimeUnit.NANOSECONDS));
+              readDeadline.set(budget.operationDeadline());
               return readCurrent(transferId, ordinal);
             }
 

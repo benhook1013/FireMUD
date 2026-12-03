@@ -354,16 +354,22 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     }
   }
 
-  @Test
-  void finalRegionProofUsesTheOriginalWorldDeadline() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      value =
+          CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources.WorldRead
+              .class,
+      names = {"PLACEMENT", "LIFECYCLE"})
+  void finalRegionProofUsesTheOriginalWorldDeadline(
+      CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources.WorldRead
+          worldRead)
+      throws Exception {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
     String beforeSql = sqlImage();
     var beforeRedis = physicalImage();
-    sources.withholdWorldRead =
-        CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources.WorldRead
-            .PLACEMENT;
+    sources.withholdWorldRead = worldRead;
     long wallCutoff = CLOCK.millis() + 2_000;
     var cutoff = io.grpc.Deadline.after(900, TimeUnit.MILLISECONDS);
     var remainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);

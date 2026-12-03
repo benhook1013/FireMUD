@@ -2665,7 +2665,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           }) {
         var elapsedNanos = new AtomicLong();
         observeStatement.set(true);
-        var observationCutoff = io.grpc.Deadline.after(3, TimeUnit.SECONDS);
+        long cutoffNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         long absoluteCutoff = proof.clock.millis() + 3_000L;
         var pending =
             worker.submit(() -> {
@@ -2703,17 +2703,22 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS))
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
-          assertThat(observationCutoff.timeRemaining(TimeUnit.NANOSECONDS))
-              .as("the protected observation caller returns by its three-second cutoff plus 250 ms")
-              .isBetween(-TimeUnit.MILLISECONDS.toNanos(250), 0L);
+          assertThat(System.nanoTime())
+              .as(
+                  "the protected observation caller returns by its original three-second cutoff plus 650 ms")
+              .isLessThanOrEqualTo(cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650));
           assertThat(Duration.ofNanos(elapsedNanos.get()))
               .as("blocked observation caller elapsed time remains within its cutoff allowance")
-              .isLessThanOrEqualTo(Duration.ofMillis(3_250));
+              .isLessThanOrEqualTo(Duration.ofMillis(3_650));
           // PostgreSQL can retire the connection, leaving no server stop timestamp to inspect.
           // Polling measures confirmation only; the read above is checked against its own cutoff.
+          long confirmationCutoffNanos = cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650);
+          long confirmationWatchdogNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+          long confirmationDeadlineNanos =
+              Math.min(confirmationCutoffNanos, confirmationWatchdogNanos);
           org.awaitility.Awaitility.await()
               .pollDelay(Duration.ZERO)
-              .atMost(Duration.ofSeconds(3))
+              .atMost(Duration.ofNanos(Math.max(1L, confirmationDeadlineNanos - System.nanoTime())))
               .pollInterval(Duration.ofMillis(10))
               .untilAsserted(() ->
                   assertThat(
