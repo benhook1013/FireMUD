@@ -302,9 +302,14 @@ class AccountTenantCapacityGrpcServiceTest {
       request.capacityRearmFence()
     };
     DSLContext dsl = mock();
-    Connection connection = mock();
     Statement statement = mock();
-    when(connection.createStatement()).thenReturn(statement);
+    Connection connection =
+        mock(
+            Connection.class,
+            invocation ->
+                invocation.getMethod().getName().equals("createStatement")
+                    ? statement
+                    : RETURNS_DEFAULTS.answer(invocation));
     when(connection.isReadOnly()).thenReturn(evidence != RetainedEvidence.WRITABLE_CONNECTION);
     when(connection.getAutoCommit()).thenReturn(evidence == RetainedEvidence.AUTOCOMMIT_CONNECTION);
     doAnswer(
