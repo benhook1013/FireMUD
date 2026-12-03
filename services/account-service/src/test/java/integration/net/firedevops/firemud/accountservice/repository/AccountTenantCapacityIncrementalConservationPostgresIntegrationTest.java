@@ -472,14 +472,16 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
           .executeWithoutResult(status -> {
             long before = reservationRowsRead(dsl);
             changeUsage(dsl, capacity, 1, 0);
-            dsl.execute(
-                "UPDATE account_tenant_capacity_reservations SET recovery_owner = ?, recovery_claim_fence = 1, "
-                    + "recovery_claim_expires_at = CURRENT_TIMESTAMP + INTERVAL '1 minute' "
-                    + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
-                UUID.randomUUID(),
-                capacity.tenantUuid(),
-                capacity.requestId(),
-                capacity.admissionId());
+            assertThat(
+                    dsl.execute(
+                        "UPDATE account_tenant_capacity_reservations SET recovery_owner = ?, recovery_claim_fence = 1, "
+                            + "recovery_claim_expires_at = CURRENT_TIMESTAMP + INTERVAL '1 minute' "
+                            + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
+                        UUID.randomUUID(),
+                        capacity.tenantUuid(),
+                        capacity.requestId(),
+                        capacity.admissionId()))
+                .isOne();
             dsl.execute(
                 "SET CONSTRAINTS account_tenant_capacity_reservation_complete_update IMMEDIATE");
             changeUsage(dsl, capacity, -1, 0);

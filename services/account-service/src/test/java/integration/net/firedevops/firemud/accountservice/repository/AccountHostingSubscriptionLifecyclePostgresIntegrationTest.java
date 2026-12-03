@@ -3424,7 +3424,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   @ValueSource(booleans = {false, true})
   void lateSignedPaymentAfterUnpaidCancellationRetainsOneOperatorConflict(boolean noSendWitness)
       throws Exception {
-    Context c = context("latest");
+    Context c = context(noSendWitness ? "latest" : "1046.9.0.23");
     Fixture f = fixture(c);
     Instant databaseNow =
         one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
@@ -3615,10 +3615,32 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     java.time.OffsetDateTime.ofInstant(f.clock().instant(), ZoneOffset.UTC)));
     assertThat(firstInvoiceImage(c)).isEqualTo(canceledImage);
 
+    if (!noSendWitness) {
+      String conflictQuery =
+          "SELECT to_jsonb(conflict)::text || ':' || conflict.xmin::text "
+              + "FROM subscription_first_invoice_late_paid_conflicts conflict WHERE subscription_id = ?";
+      var original =
+          one(c, conflictQuery, checkout.invoice().subscriptionId()).get(0, String.class);
+      configuration(c).target("1046.9.0.24").load().migrate();
+      assertThat(one(c, conflictQuery, checkout.invoice().subscriptionId()).get(0, String.class))
+          .isEqualTo(original);
+    }
     var distinctSuccess =
         checkout.signWebhookPayload(signed.payload().replace("evt_", "evt_second_success_"));
     assertThat(owner.completeSigned(distinctSuccess.payload(), distinctSuccess.signature()))
         .isEqualTo(conflict);
+    var distinctVerified =
+        checkout.verifier().verify(distinctSuccess.payload(), distinctSuccess.signature());
+    var replayLink =
+        one(
+            c,
+            "SELECT subscription_id, event_payload_digest "
+                + "FROM subscription_first_invoice_late_paid_event_replays WHERE provider_event_id = ?",
+            distinctVerified.providerEventId());
+    assertThat(replayLink.get("subscription_id", UUID.class))
+        .isEqualTo(checkout.invoice().subscriptionId());
+    assertThat(replayLink.get("event_payload_digest", String.class))
+        .isEqualTo(distinctVerified.payloadSha256());
     assertThat(count(c, "subscription_first_invoice_late_paid_conflicts")).isOne();
     assertThat(
             c.setup()
