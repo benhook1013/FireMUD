@@ -516,6 +516,21 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     return result.code();
   }
 
+  static TransferReceiptReader retainedTransferReceiptReader(
+      StatefulRedisConnection<byte[], byte[]> connection) {
+    return new TransferReceiptReader(connection);
+  }
+
+  /** Owned by one transfer readback scope and never reused across physical connections. */
+  static final class TransferReceiptReader {
+    private final StatefulRedisConnection<byte[], byte[]> connection;
+    private String scriptSha;
+
+    private TransferReceiptReader(StatefulRedisConnection<byte[], byte[]> connection) {
+      this.connection = Objects.requireNonNull(connection);
+    }
+  }
+
   long observeAppliedTransferReceipt(
       OriginalNewCapacityExecution execution,
       CanonicalGameplayOriginalNewCandidate candidate,
@@ -523,17 +538,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       String expectedCommittedMetadata,
       long deadline,
-      StatefulRedisConnection<byte[], byte[]> retainedConnection) {
+      TransferReceiptReader retainedReader) {
     ReceiptResult result =
         receiptAction(
-            "OBSERVE",
-            execution,
-            candidate,
-            assignment,
-            dispatch,
-            deadline,
-            retainedConnection,
-            null);
+            "OBSERVE", execution, candidate, assignment, dispatch, deadline, retainedReader, null);
     byte[] expected = expectedCommittedMetadata == null ? null : ascii(expectedCommittedMetadata);
     if (!Arrays.equals(expected, result.committedMetadata())) throw unavailable();
     return result.code();
@@ -556,10 +564,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       long deadline,
-      StatefulRedisConnection<byte[], byte[]> retainedConnection,
+      TransferReceiptReader retainedReader,
       Runnable beforeApply) {
     requireNoAmbientTransaction();
-    if (retainedConnection != null && !"OBSERVE".equals(action)) throw unavailable();
+    if (retainedReader != null && !"OBSERVE".equals(action)) throw unavailable();
     if (scopedConnection == null)
       return withinConnectionBudget(
           deadline,
@@ -571,7 +579,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                   assignment,
                   dispatch,
                   deadline,
-                  retainedConnection,
+                  retainedReader,
                   beforeApply));
     requireAssignment(assignment, candidate);
     requireExecutionBinding(candidate, execution);
@@ -604,15 +612,21 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     Throwable operationFailure = null;
     try {
       commandWaitMillis();
-      connection = retainedConnection != null ? retainedConnection : scopedConnection.get();
+      connection = retainedReader != null ? retainedReader.connection : scopedConnection.get();
       var commands = requireCommands(connection);
-      requirePrincipal(awaitCommand(commands::aclWhoami));
-      String sha = awaitCommand(() -> commands.scriptLoad(script));
-      if (!digest("SHA-1", script).equals(sha)) throw unavailable();
-      String tenantGameplayTag = assignment.tenantGameplayTag();
-      UUID admissionAttemptId = execution.request().admissionAttemptId();
       if (connection.getOptions() == null || connection.getOptions().isAutoReconnect())
         throw unavailable();
+      String sha;
+      if (retainedReader != null && retainedReader.scriptSha != null) {
+        sha = retainedReader.scriptSha;
+      } else {
+        requirePrincipal(awaitCommand(commands::aclWhoami));
+        sha = awaitCommand(() -> commands.scriptLoad(script));
+        if (!digest("SHA-1", script).equals(sha)) throw unavailable();
+        if (retainedReader != null) retainedReader.scriptSha = sha;
+      }
+      String tenantGameplayTag = assignment.tenantGameplayTag();
+      UUID admissionAttemptId = execution.request().admissionAttemptId();
       // Only APPLY uses a Redis mutation cutoff. Preparation is bounded by SQL issuance
       // and uses the same monotonic observation and command lifetimes without Redis TIME.
       boolean prepares = "PREPARE".equals(action);
@@ -733,7 +747,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       throw failure;
     } finally {
       wipe(script);
-      if (connection != null && retainedConnection == null) {
+      if (connection != null && retainedReader == null) {
         var acquiredConnection = connection;
         closeTransferReceiptConnection(
             () ->
@@ -1388,8 +1402,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       // Transfer observation freshness bounds command admission only. Keep the operation
       // deadline available to read back and durably retain an already-applied result.
       if (transferFreshness != null) {
+        long redisNow = redisTimeMillis(awaitCommand(commands::time));
         transferFreshness.requireLive(clock);
+        long remainingMillis = transferFreshness.deadline().timeRemaining(TimeUnit.MILLISECONDS);
+        if (remainingMillis <= 0) throw unavailable();
+        // Anchor the remaining monotonic lifetime to the earlier Redis clock sample.
         wireDeadlineMillis = Math.min(wireDeadlineMillis, transferFreshness.expiresAtEpochMillis());
+        wireDeadlineMillis = Math.min(wireDeadlineMillis, Math.addExact(redisNow, remainingMillis));
       }
       return executeLoaded(
           commands,

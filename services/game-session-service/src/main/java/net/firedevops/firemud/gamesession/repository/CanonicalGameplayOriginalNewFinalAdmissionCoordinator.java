@@ -216,7 +216,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
             accountClient.confirmOriginalNewGameplayAdmission(
                 originalLoginJwt,
                 originalLeaseBytes,
-                admissionDeadline,
+                admissionDeadline.minimum(operationDeadline(absoluteDeadlineMillis)),
                 committedCapacity.selector());
         requireDeadline(absoluteDeadlineMillis);
         requireConfirmation(source, recoveredConfirmation, null, originalDecision);
@@ -373,7 +373,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   accountClient.confirmOriginalNewGameplayAdmission(
                       originalLoginJwt,
                       originalLeaseBytes,
-                      admissionDeadline,
+                      admissionDeadline.minimum(operationDeadline(absoluteDeadlineMillis)),
                       committedCapacity == null ? null : committedCapacity.selector());
               requireDeadline(absoluteDeadlineMillis);
               requireConfirmation(source, confirmation, credential, originalDecision);

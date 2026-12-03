@@ -159,11 +159,8 @@ public final class AccountTenantCapacityClient
                 send.finish(true);
               }
             }
-            case READ_RETAINED -> {
-              Status stopped = localStop(rpcDeadline, caller);
-              if (stopped != null) throw stopped.asRuntimeException();
-              yield readRetainedReservationOrDenial(stub, wire, request);
-            }
+            case READ_RETAINED ->
+                readRetainedReservationOrDenial(stub, wire, request, absoluteDeadlineMillis);
             case EXPIRED_UNSENT -> throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           };
         });
@@ -267,19 +264,24 @@ public final class AccountTenantCapacityClient
     return invoke(
         request,
         absoluteDeadlineMillis,
-        (stub, wire) -> readRetainedReservationOrDenial(stub, wire, request));
+        (stub, wire) ->
+            readRetainedReservationOrDenial(stub, wire, request, absoluteDeadlineMillis));
   }
 
-  private static Result readRetainedReservationOrDenial(
-      AccountServiceBlockingStub stub, CommitTenantCapacityAdmissionRequest wire, Request request) {
+  private Result readRetainedReservationOrDenial(
+      AccountServiceBlockingStub stub,
+      CommitTenantCapacityAdmissionRequest wire,
+      Request request,
+      long absoluteDeadlineMillis) {
+    Deadline deadline = stub.getCallOptions().getDeadline();
+    Context caller = Context.current();
+    requireRetainedReadOpen(deadline, caller, absoluteDeadlineMillis);
     final CommitTenantCapacityAdmissionResponse reservation;
     try {
       reservation = stub.readTenantCapacityAdmissionReservation(wire);
     } catch (StatusRuntimeException unavailable) {
-      if (unavailable.getStatus().getCode() != Status.Code.UNAVAILABLE
-          || stub.getCallOptions().getDeadline().isExpired()) {
-        throw unavailable;
-      }
+      if (unavailable.getStatus().getCode() != Status.Code.UNAVAILABLE) throw unavailable;
+      requireRetainedReadOpen(deadline, caller, absoluteDeadlineMillis);
       // Account may have committed after the reservation read. The outcome read
       // corroborates the exact reservation or proves a denial under the same deadline.
       return readRetainedOutcome(request, stub.readTenantCapacityAdmissionOutcome(wire));
@@ -291,6 +293,14 @@ public final class AccountTenantCapacityClient
           .withDescription("Account retained reservation was not proven")
           .asRuntimeException();
     }
+  }
+
+  private void requireRetainedReadOpen(
+      Deadline deadline, Context caller, long absoluteDeadlineMillis) {
+    if (clock.millis() >= absoluteDeadlineMillis)
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    Status stopped = localStop(deadline, caller);
+    if (stopped != null) throw stopped.asRuntimeException();
   }
 
   private static Result readCommitResult(

@@ -266,6 +266,17 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
                 laterRequest, laterRequest.readRequestId(), "different-control-plane-request"));
     assertThatThrownBy(() -> repository.find(changedTargetSelector))
         .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() ->
+            repository.installOwner(
+                changedTargetSelector,
+                later.regionEpoch(),
+                later,
+                "c".repeat(64),
+                "game-session-service",
+                "instance-c",
+                Instant.parse("2026-10-26T00:00:03Z")))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(repository.find(laterSource)).contains(later);
   }
 
   @Test
@@ -408,13 +419,14 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
       }
       var firstResult = first.get(10, TimeUnit.SECONDS);
       var secondResult = second.get(10, TimeUnit.SECONDS);
-      assertThat((firstResult == null) ^ (secondResult == null)).isTrue();
+      assertThat(firstResult).isNotNull();
+      assertThat(secondResult).isNull();
 
       var committed = repository.find(source).orElseThrow();
       assertThat(committed.executorFence()).isGreaterThan(prior.executorFence());
       assertThat(committed.regionEpoch()).isEqualTo(prior.regionEpoch());
       assertThat(fenceSequenceValue()).isEqualTo(sequenceBefore + 1L);
-      assertThat(committed).isEqualTo(firstResult == null ? secondResult : firstResult);
+      assertThat(committed).isEqualTo(firstResult);
       assertThat(committed.lastCommittedTickId()).isEqualTo(prior.lastCommittedTickId());
       assertThat(committed.lastCommittedTickBatchId()).isEqualTo(prior.lastCommittedTickBatchId());
 

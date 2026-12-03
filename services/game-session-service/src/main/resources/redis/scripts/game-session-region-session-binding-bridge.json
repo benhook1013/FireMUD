@@ -1,7 +1,7 @@
 {
-  "scriptId": "game-session.region-session-binding-bridge.v1",
+  "scriptId": "game-session.region-session-binding-bridge.v2",
   "resourcePath": "redis/lua/game-session-region-session-binding-bridge.lua",
-  "sha256": "d775fdea9ba34f7aee4c2159a3b3cb8cff66c984c243838408181dc635652f49",
+  "sha256": "b92ae9a4756af58674d5ea75c6f3901b02236db5d4cc0981633e0cb35fa275de",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -31,8 +31,8 @@
   ],
   "resetSensitivity": "REGION",
   "lossClass": "STAGED_EFFECT_OR_RETRY",
-  "tailLossBehavior": "The script requires the same live opaque region lease and an already-established separate tick metadata epoch. It never initializes or resets metadata. A new SQL operation requires a lease- and epoch-checked absent binding preimage; a retained operation may retry only absence or its exact session and binding generation. A different or malformed region binding is preserved and refused.",
+  "tailLossBehavior": "The script requires the same live opaque region lease and an already-established separate tick metadata epoch. It never initializes or resets metadata. A new SQL operation requires a lease- and epoch-checked absent binding preimage; a retained operation may retry only absence or its exact session and binding generation. A different or malformed region binding is preserved and refused. The v2 caller loads exact v2 bytes and accepts only the v2 argument contract. An older binary invokes only its own pinned script bytes against the same binding format.",
   "compatibilityLevel": "COMPATIBLE",
-  "supportedCoexistence": [{"callerVersion": "v1", "payloadVersion": "none"}],
+  "supportedCoexistence": [{"callerVersion": "v2", "payloadVersion": "none"}],
   "legacyPayloadShape": null
 }

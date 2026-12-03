@@ -73,6 +73,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
   private final RedisScriptCatalog scripts;
   private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
   private final StatefulRedisConnection<byte[], byte[]> transferReadConnection;
+  private final CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.TransferReceiptReader
+      transferReceiptReader;
 
   public CanonicalGameplayOriginalNewCapacityExecutionOwner(
       DSLContext dsl,
@@ -98,6 +100,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     this.scripts = Objects.requireNonNull(scripts);
     this.budget = budget;
     this.transferReadConnection = transferReadConnection;
+    this.transferReceiptReader =
+        transferReadConnection == null
+            ? null
+            : CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.retainedTransferReceiptReader(
+                transferReadConnection);
   }
 
   OriginalNewCapacityExecution bind(
@@ -1347,7 +1354,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                   receipt,
                   committedMetadata,
                   deadline,
-                  transferReadConnection);
+                  transferReceiptReader);
       long expected =
           switch (state) {
             case "FENCED_INDETERMINATE" -> CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED;

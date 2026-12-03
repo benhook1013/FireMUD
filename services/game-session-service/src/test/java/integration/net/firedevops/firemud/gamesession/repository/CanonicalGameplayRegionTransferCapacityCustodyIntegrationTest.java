@@ -347,14 +347,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           new CanonicalGameplayRegionOwnerTransferRepository(
               DSL.using(proof.sql.configuration().derive(provider)), proof.clock, proof.tags);
       var applySubmissions = new AtomicInteger();
-      var observedRedis = mock(RedisClient.class);
-      org.mockito.Mockito.when(observedRedis.connect(ByteArrayCodec.INSTANCE))
-          .thenAnswer(ignored ->
-              recordingReceiptSubmission(
-                  proof.redis.connect(ByteArrayCodec.INSTANCE),
-                  (action, cutoff) -> {
-                    if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
-                  }));
+      var legacyFenceSubmissions = new AtomicInteger();
+      var observedRedis =
+          recordingTransferRedis(
+              proof.redis,
+              (action, cutoff) -> {
+                if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
+              },
+              legacyFenceSubmissions::incrementAndGet);
       var capacity =
           new CanonicalGameplayOriginalNewCapacityExecutionOwner(
               proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
@@ -374,6 +374,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .hasStackTraceContaining("Controlled lost APPLY issuance commit acknowledgement");
       assertThat(failed).isTrue();
       assertThat(applySubmissions.get()).as("APPLY after ambiguous commit").isZero();
+      assertThat(legacyFenceSubmissions.get()).as("legacy FENCE after ambiguous commit").isZero();
       assertThat(
               proof
                   .sql
@@ -391,6 +392,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThatThrownBy(() -> proof.fence(item, recreatedCapacity))
           .isInstanceOf(IllegalStateException.class);
       assertThat(applySubmissions.get()).as("APPLY on recreated-owner retry").isZero();
+      assertThat(legacyFenceSubmissions.get()).as("legacy FENCE on recreated-owner retry").isZero();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
     }
@@ -673,6 +675,37 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(commands.get()).isEqualTo(2);
       assertThat(proof.itemImage(id)).doesNotContain("\"fence_readback\": null");
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+
+      var scriptLoads = new AtomicInteger();
+      var observations = new AtomicInteger();
+      var setup =
+          new CommandListener() {
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.SCRIPT) scriptLoads.incrementAndGet();
+              if (event.getCommand().getType() == CommandType.EVALSHA)
+                observations.incrementAndGet();
+            }
+          };
+      proof.redis.addListener(setup);
+      try {
+        long readbackDeadline = transferDeadline();
+        proof.transfers.within(
+            readbackDeadline,
+            budget ->
+                proof
+                    .capacity(proof.sql)
+                    .forTransferBudget(budget)
+                    .withTransferReadback(reader -> {
+                      reader.readTransferFence(item, readbackDeadline);
+                      reader.readTransferFence(item, readbackDeadline);
+                      return null;
+                    }));
+      } finally {
+        proof.redis.removeListener(setup);
+      }
+      assertThat(scriptLoads).hasValue(1);
+      assertThat(observations).hasValue(2);
     }
   }
 
@@ -1132,11 +1165,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
   @Test
   void terminalSkippedSendFreesTheRegionAndItsLastTenantCapacitySlot() throws Exception {
-    try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
-      var original = proof.execution;
+    try (var proof =
+        new TransferSqlProof(1, 1_048_576L, 3, TransferSqlProof.InitialCharge.DEFERRED)) {
       var later = proof.newIndependentControlledOriginExecution();
+      var original = proof.newControlledExecution();
+      proof.precharge(original);
       assertThatThrownBy(() -> proof.precharge(later)).isInstanceOf(IllegalStateException.class);
-      proof.authorizeAccountSend(original);
+      assertThat(proof.authorizeAccountSend(original)).isEqualTo(SendDisposition.AUTHORIZE_NEW);
       String unsettled =
           "WITH region_state AS MATERIALIZED ("
               + "SELECT gs_region_has_unsettled_capacity_charge(?, ?, ?) AS unsettled)"
