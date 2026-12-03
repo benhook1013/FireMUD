@@ -322,6 +322,11 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         .isInstanceOf(IllegalStateException.class);
     var completedSql = sqlImage();
     long completedFenceSequence = regionFenceSequence();
+    byte[] leaseKey = ascii(original.grant.key());
+    byte[] retainedGrant = admin.get(leaseKey);
+    long retainedGrantExpiry = admin.pexpiretime(leaseKey);
+    assertThat(retainedGrant).isNotEmpty();
+    assertThat(retainedGrantExpiry).isPositive();
     var recovered = successor.resumeCompletedTransfer(failure, deadline());
     assertThat(recovered.status).isEqualTo(durable);
     assertThat(recovered.grant.tokenCorrelation()).isEqualTo(durable.leaseTokenCorrelation());
@@ -330,9 +335,13 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(fixture.dsl().fetchOne(transferByOriginalFence, durable.executorFence())).isNull();
     assertThat(sqlImage()).isEqualTo(completedSql);
     assertThat(regionFenceSequence()).isEqualTo(completedFenceSequence);
+    assertThat(admin.get(leaseKey)).containsExactly(retainedGrant);
+    assertThat(admin.pexpiretime(leaseKey)).isEqualTo(retainedGrantExpiry);
     assertThat(successor.resumeCompletedTransfer(failure, deadline()).status).isEqualTo(durable);
     assertThat(sqlImage()).isEqualTo(completedSql);
     assertThat(regionFenceSequence()).isEqualTo(completedFenceSequence);
+    assertThat(admin.get(leaseKey)).containsExactly(retainedGrant);
+    assertThat(admin.pexpiretime(leaseKey)).isEqualTo(retainedGrantExpiry);
     var restarted =
         CanonicalGameplayRegionLeaseOwnerFactory.compose(
             fixture.dsl(),
@@ -353,7 +362,6 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             CLOCK);
     assertThatThrownBy(() -> restarted.resumeCompletedTransfer(failure, deadline()))
         .isInstanceOf(IllegalStateException.class);
-    byte[] leaseKey = ascii(recovered.grant.key());
     // A new object with the same stable runtime identity may recover only this exact live,
     // SQL-correlated grant; the process-local pending continuation above remains unavailable.
     var liveGrantRecovery =

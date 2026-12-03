@@ -239,7 +239,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
         CanonicalGameplayRegionRedisKeys.tenantRegionTag(
             source.tenantId(), source.gameInstanceId(), source.regionId());
     Record row =
-        dsl.fetchOne(
+        fetchStatus(
             "SELECT * FROM "
                 + PREPARATION_TABLE
                 + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",

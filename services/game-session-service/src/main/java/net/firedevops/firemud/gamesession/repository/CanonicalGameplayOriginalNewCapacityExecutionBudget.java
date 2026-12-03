@@ -596,22 +596,26 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     // PostgreSQL does not shorten an already active transaction timer just by setting
     // another nonzero duration. Rearm it only if its current deadline is later.
     timeoutMillis = remainingMillis();
-    transaction.fetchSingle(
-        """
-        SELECT CASE
-          WHEN setting::bigint = 0
-            THEN set_config(name, ?::text, true)
-          WHEN setting::bigint - EXTRACT(EPOCH FROM clock_timestamp() - transaction_timestamp()) * 1000 > ?
-            THEN CASE WHEN set_config(name, '0', true) = '0'
-              THEN set_config(name, ?::text, true)
+    transaction
+        .fetchOptional(
+            """
+            SELECT CASE
+              WHEN setting::bigint = 0
+                THEN set_config(name, ?::text, true)
+              WHEN setting::bigint - EXTRACT(EPOCH FROM clock_timestamp() - transaction_timestamp()) * 1000 > ?
+                THEN CASE WHEN set_config(name, '0', true) = '0'
+                  THEN set_config(name, ?::text, true)
+                END
+              ELSE setting
             END
-          ELSE setting
-        END
-        FROM pg_settings WHERE name='transaction_timeout'
-        """,
-        timeoutMillis,
-        timeoutMillis,
-        timeoutMillis);
+            FROM pg_settings WHERE name='transaction_timeout'
+            """,
+            timeoutMillis,
+            timeoutMillis,
+            timeoutMillis)
+        .orElseThrow(() ->
+            new IllegalStateException(
+                "Bounded Game Session reads require PostgreSQL transaction_timeout"));
   }
 
   Deadline operationDeadline() {
