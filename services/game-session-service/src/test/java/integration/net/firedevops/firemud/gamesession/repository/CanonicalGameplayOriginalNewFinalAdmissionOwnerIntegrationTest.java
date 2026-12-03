@@ -177,6 +177,50 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
+  void finalRegionProofRefusesGrantLostDuringSecondEntityReadAndKeepsReceipt() throws Exception {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var accountOpen = controlledAccountOpen();
+    var issuerOpen = issuerOpen();
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var readback =
+            finalOwner()
+                .finalizeOriginalNewOnce(
+                    source, template, accountOpen, issuerOpen, controlledCapacity, deadline())) {
+      assertThat(inventory.commitOriginalNewFinalAdmission(readback).status())
+          .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
+    }
+    var committed = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var receipt = committed.finalReceipt().orElseThrow();
+
+    var installation = regionBinding.installation();
+    byte[] grantKey = ascii(installation.grant.key());
+    var entityReads = new java.util.concurrent.atomic.AtomicInteger();
+    sources.beforeEntityReply =
+        () -> {
+          if (entityReads.incrementAndGet() == 2) admin.pexpire(grantKey, 0);
+        };
+
+    assertThatThrownBy(() ->
+            regionBinding
+                .owner()
+                .revalidateOriginalNewFinalBinding(
+                    installation,
+                    committed,
+                    deadline(),
+                    io.grpc.Deadline.after(5, TimeUnit.SECONDS)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Canonical Game Session region lease is unavailable");
+    assertThat(entityReads.get()).isEqualTo(2);
+    assertThat(admin.get(grantKey)).isNull();
+    assertThat(inventory.readOriginalNewFinalAdmissionSource(decision).finalReceipt())
+        .contains(receipt);
+  }
+
+  @Test
   void finalRegionProofUsesForegroundCapacityWhileBackgroundQuotaIsFull() {
     repairAccountMember();
     bridge();
@@ -229,16 +273,21 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             .PLACEMENT;
     long wallCutoff = CLOCK.millis() + 2_000;
     var cutoff = io.grpc.Deadline.after(900, TimeUnit.MILLISECONDS);
+    var remainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
 
     var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
     try (var context = io.grpc.Context.ROOT.withCancellation()) {
       var read =
           worker.submit(
               context.wrap(() -> {
-                regionBinding
-                    .owner()
-                    .revalidateOriginalNewFinalBinding(
-                        regionBinding.installation(), source, wallCutoff, cutoff);
+                try {
+                  regionBinding
+                      .owner()
+                      .revalidateOriginalNewFinalBinding(
+                          regionBinding.installation(), source, wallCutoff, cutoff);
+                } finally {
+                  remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.MILLISECONDS));
+                }
               }));
       assertThatThrownBy(() -> read.get(3, TimeUnit.SECONDS))
           .isInstanceOf(java.util.concurrent.ExecutionException.class)
@@ -254,6 +303,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(sources.withheldReadEntered.getCount()).isZero();
     assertThat(sources.dispatchedWorldReadDeadline).isNotNull();
     assertThat(sources.dispatchedWorldReadDeadline.compareTo(cutoff)).isLessThanOrEqualTo(0);
+    assertThat(remainingAtReturn.get())
+        .as("FINAL returns within 400 ms of its native cutoff")
+        .isGreaterThanOrEqualTo(-400L);
     assertThat(sqlImage()).isEqualTo(beforeSql);
     assertThat(physicalImage()).isEqualTo(beforeRedis);
   }
@@ -366,7 +418,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
-  void expiredCompletedTransferObservationCannotAuthorizeFinalMutation() throws Exception {
+  void redisFinalRejectsExpiredSuppliedFreshnessWithoutMutation() throws Exception {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);

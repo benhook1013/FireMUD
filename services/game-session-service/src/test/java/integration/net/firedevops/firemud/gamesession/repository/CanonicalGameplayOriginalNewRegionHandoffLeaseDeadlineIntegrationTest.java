@@ -126,6 +126,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               Deadline cutoff = call.getArgument(1);
               assertThat(sampledCutoff.get()).isNotNull();
               assertThat(cutoff).isSameAs(sampledCutoff.get());
+              assertThat(cutoff.timeRemaining(TimeUnit.NANOSECONDS))
+                  .isLessThanOrEqualTo(leaseTtl.toNanos());
               java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, Object>
                   action = call.getArgument(2);
               return actualTransfer.withInstallationStatusRepository(

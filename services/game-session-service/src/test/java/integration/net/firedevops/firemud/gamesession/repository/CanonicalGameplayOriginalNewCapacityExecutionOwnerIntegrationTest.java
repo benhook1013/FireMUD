@@ -778,8 +778,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         }
       }
       inventoryLock.rollback();
-      assertThat(owner.authorizeAccountSend(source, request, selected, deadline()))
-          .isEqualTo(SendDisposition.EXPIRED_UNSENT);
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  deadline(),
+                  (wall, monotonic) ->
+                      owner.claimAccountSend(source, request, selected, wall, monotonic)))
+          .isInstanceOfSatisfying(
+              io.grpc.StatusRuntimeException.class,
+              refusal ->
+                  assertThat(refusal.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       verify(channel, never()).newCall(any(), any());
       var counts =
           dsl.fetchSingle(
@@ -789,6 +798,20 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               request.identity().tenantId());
       assertThat(counts.get(0, Long.class)).isEqualTo(1L);
       assertThat(counts.get(1, Long.class)).isZero();
+
+      UUID nextAttempt = UUID.randomUUID();
+      insertChargeForRequest(
+          nextAttempt, request.identity().requestId(), request.admissionAttemptId());
+      var retainedStates =
+          dsl.fetch(
+                  "SELECT admission_attempt_id, account_send_state"
+                      + " FROM game_session_capacity_evidence_charge WHERE tenant_id = ?",
+                  request.identity().tenantId())
+              .intoMap(row -> row.get(0, UUID.class), row -> row.get(1, String.class));
+      assertThat(retainedStates)
+          .containsExactlyInAnyOrderEntriesOf(
+              java.util.Map.of(
+                  request.admissionAttemptId(), "RELEASED_UNSENT", nextAttempt, "UNCLAIMED"));
     }
   }
 

@@ -188,16 +188,36 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
             org.mockito.ArgumentMatchers.same(source));
     record ReadOutcome(Throwable failure, Deadline latestCutoff, Deadline returnedAt) {}
-    var read =
-        CompletableFuture.supplyAsync(() -> {
-          Deadline latestCutoff = Deadline.after(suppliedMillis + 100L, TimeUnit.MILLISECONDS);
-          Throwable failure =
-              catchThrowable(
-                  () -> owner.readInstallationIncarnation(transferOwner, deadline, source));
-          return new ReadOutcome(failure, latestCutoff, Deadline.after(0, TimeUnit.NANOSECONDS));
-        });
-
-    try {
+    var read = new CompletableFuture<ReadOutcome>();
+    var caller =
+        Thread.ofVirtual()
+            .start(() -> {
+              Deadline latestCutoff = Deadline.after(suppliedMillis + 100L, TimeUnit.MILLISECONDS);
+              Throwable failure =
+                  catchThrowable(
+                      () -> owner.readInstallationIncarnation(transferOwner, deadline, source));
+              read.complete(
+                  new ReadOutcome(failure, latestCutoff, Deadline.after(0, TimeUnit.NANOSECONDS)));
+            });
+    var permits =
+        (java.util.concurrent.Semaphore)
+            org.springframework.test.util.ReflectionTestUtils.getField(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "BACKGROUND_OPERATIONS");
+    int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+    try (AutoCloseable drain =
+        () -> {
+          blockedSource.release.countDown();
+          assertThat(caller.join(Duration.ofSeconds(5))).as("stalled read caller exited").isTrue();
+          // The caller may time out before its budget worker reaches the observed read.
+          assertThat(permits.tryAcquire(slots, 5, TimeUnit.SECONDS))
+              .as("all background permits returned after the caller exited")
+              .isTrue();
+          permits.release(slots);
+          if (blockedSource.entered.getCount() == 0L) {
+            assertThat(blockedSource.exited.await(2, TimeUnit.SECONDS)).isTrue();
+            physicalRelease.get().get(5, TimeUnit.SECONDS);
+          }
+        }) {
       assertThat(blockedSource.entered.await(2, TimeUnit.SECONDS)).isTrue();
       // The source ignores interruption, so this longer wait is only a test watchdog.
       var outcome = read.get(4, TimeUnit.SECONDS);
@@ -210,12 +230,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(outcome.returnedAt())
           .as("caller returns by the effective cutoff plus JVM scheduling allowance")
           .isLessThanOrEqualTo(cutoff.offset(250, TimeUnit.MILLISECONDS));
-    } finally {
-      blockedSource.release.countDown();
-      if (blockedSource.entered.getCount() == 0L) {
-        assertThat(blockedSource.exited.await(2, TimeUnit.SECONDS)).isTrue();
-        physicalRelease.get().get(5, TimeUnit.SECONDS);
-      }
     }
   }
 

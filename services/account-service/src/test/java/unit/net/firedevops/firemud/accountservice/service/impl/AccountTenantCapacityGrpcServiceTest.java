@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -640,7 +641,20 @@ class AccountTenantCapacityGrpcServiceTest {
       when(reservation.get("evaluation_identity", String.class))
           .thenReturn(request.evidence().evaluationIdentity());
     }
-    when(dsl.fetchOne(reservationSql, reservationKey)).thenReturn(reservation);
+    var elapsedNanos = new java.util.concurrent.atomic.AtomicLong();
+    var ticker =
+        new io.grpc.Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsedNanos.get();
+          }
+        };
+    Record reservationResult = reservation;
+    when(dsl.fetchOne(reservationSql, reservationKey))
+        .thenAnswer(ignored -> {
+          elapsedNanos.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(750));
+          return reservationResult;
+        });
 
     String evaluationSql =
         "SELECT snapshot_identity FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?";
@@ -715,10 +729,20 @@ class AccountTenantCapacityGrpcServiceTest {
             })
         .when(observer)
         .onError(any());
-    try (var guards = retainedAdmissionReservationReader(CapacityAdmissionTestFixture.PEER)) {
-      new AccountTenantCapacityGrpcService(owner, "prod")
-          .readTenantCapacityAdmissionReservation(
-              TenantCapacityAdmissionGrpcCodec.toRequest(request), observer);
+    var scheduler = mock(java.util.concurrent.ScheduledExecutorService.class);
+    doReturn(mock(java.util.concurrent.ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
+    try (var caller =
+            io.grpc.Context.current()
+                .withDeadline(
+                    io.grpc.Deadline.after(4, java.util.concurrent.TimeUnit.SECONDS, ticker),
+                    scheduler);
+        var guards = retainedAdmissionReservationReader(CapacityAdmissionTestFixture.PEER)) {
+      caller.run(() ->
+          new AccountTenantCapacityGrpcService(owner, "prod")
+              .readTenantCapacityAdmissionReservation(
+                  TenantCapacityAdmissionGrpcCodec.toRequest(request), observer));
     } finally {
       TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
       TransactionSynchronizationManager.setActualTransactionActive(false);
@@ -763,10 +787,11 @@ class AccountTenantCapacityGrpcServiceTest {
         }
       }
       String timeoutPrefix = "SET LOCAL statement_timeout = ";
-      for (String timeout : statementTimeouts.getAllValues()) {
-        assertThat(timeout).startsWith(timeoutPrefix);
-        assertThat(Long.parseLong(timeout.substring(timeoutPrefix.length()))).isBetween(1L, 5_000L);
-      }
+      assertThat(statementTimeouts.getAllValues())
+          .containsExactlyElementsOf(
+              reservation == null
+                  ? java.util.List.of(timeoutPrefix + "4000")
+                  : java.util.List.of(timeoutPrefix + "4000", timeoutPrefix + "3250"));
       verify(statement, times(expectedConnections)).close();
       verifyNoMoreInteractions(statement);
     }

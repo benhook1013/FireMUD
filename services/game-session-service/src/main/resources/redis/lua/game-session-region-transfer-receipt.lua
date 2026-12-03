@@ -33,15 +33,6 @@ if #digest~=71 or string.sub(digest,1,7)~='sha256:' or not string.match(string.s
  or #incarnation~=71 or string.sub(incarnation,1,7)~='sha256:'
  or not string.match(string.sub(incarnation,8),'^[0-9a-f]+$')
  or #dispatch~=36 or not string.match(dispatch,'^[0-9a-f%-]+$') then return {-2,'',''} end
--- The cutoff applies at script start: Redis serves TIME from the time cached when the script
--- began, and the script runs atomically, so a mutation is admitted only if it started before
--- the cutoff.
-local time=redis.call('TIME')
-local seconds,micros=tonumber(time[1]),tonumber(time[2])
-if not seconds or not micros or seconds<=0 or micros<0 or micros>=1000000
- or seconds>math.floor((9007199254740991-999)/1000) then return {-1,'',''} end
-local startedAt=seconds*1000+math.floor(micros/1000)
-local function expired() return startedAt>=mutateUntil end
 local capacity = decode(binding, 1048576)
 if not capacity or capacity.schema ~= 'gs-original-new-capacity-execution/v1'
  or not uuid(capacity.admissionAttemptId) or not uuid(capacity.tenantId)
@@ -52,7 +43,7 @@ if KEYS[1]~='session:game:capacity-execution:'..slot..':'..capacity.admissionAtt
  or KEYS[2]~='session:game:capacity-transfer-receipt:'..slot..':'..capacity.admissionAttemptId then return {-2,'',''} end
 local kind=redis.call('TYPE',KEYS[2]).ok
 if kind=='none' then
- if action~='PREPARE' or expired() then return {-1,'',''} end
+ if action~='PREPARE' then return {-1,'',''} end
  -- A nonce has exactly one transport submission. No clock wait or replay permission.
  redis.call('HSET',KEYS[2],'digest',digest,'dispatch',dispatch,'incarnation',incarnation,
   'nonce',nonce,'state','PREPARED')
@@ -65,7 +56,6 @@ local state=redis.call('HGET',KEYS[2],'state')
 local winner=redis.call('HGET',KEYS[2],'nonce')
 if not uuid(winner) or (state~='PREPARED' and state~='APPLIED') then return {-1,'',''} end
 if action=='PREPARE' then
- if expired() then return {-1,'',''} end
  return {2,winner,state}
 end
 if action=='READ_PREPARED' then
@@ -103,6 +93,15 @@ end
 -- Once SQL has issued APPLY, later callers may only observe. A restored PREPARED
 -- receipt is not authority to reapply, even with the same nonce/incarnation.
 if action=='OBSERVE' then return {-1,winner,state} end
+-- The cutoff applies at script start: Redis serves TIME from the time cached when the script
+-- began, and the script runs atomically, so APPLY is admitted only if it started before
+-- the cutoff.
+local time=redis.call('TIME')
+local seconds,micros=tonumber(time[1]),tonumber(time[2])
+if not seconds or not micros or seconds<=0 or micros<0 or micros>=1000000
+ or seconds>math.floor((9007199254740991-999)/1000) then return {-1,'',''} end
+local startedAt=seconds*1000+math.floor(micros/1000)
+local function expired() return startedAt>=mutateUntil end
 if expired() then return {-1,winner,state} end
 -- A script command error does not roll back an earlier write. Check the receipt
 -- permission before either the receipt-only terminal path or the two-key apply.

@@ -85,6 +85,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
     return new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl), budget);
   }
 
+  CanonicalGameplayBindingInventoryRepository forBudgetWithCommitGuard(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget, Runnable beforeCommit) {
+    return new CanonicalGameplayBindingInventoryRepository(
+        budget.sqlWithCommitGuard(dsl, beforeCommit), budget);
+  }
+
   CanonicalGameplayBindingInventoryRepository(DSLContext dsl) {
     this(dsl, null);
   }
@@ -1650,6 +1656,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
         }
         return new RegionBridgeAcknowledgement(current);
       }
+      if (budget != null) budget.check();
       BigInteger oldRevision = currentEvidence.transition().inventoryRevision();
       BigInteger nextRevision = currentRevision.add(BigInteger.ONE);
       writeRevisionRows(transaction, currentEvidence, oldRevision, nextRevision);

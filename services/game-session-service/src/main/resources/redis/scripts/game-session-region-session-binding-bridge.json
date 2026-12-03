@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.region-session-binding-bridge.v1",
   "resourcePath": "redis/lua/game-session-region-session-binding-bridge.lua",
-  "sha256": "b65358cd964d6147eeba69cc401d2b2caa1a307fa0720490c8f56959ec91fb1a",
+  "sha256": "d775fdea9ba34f7aee4c2159a3b3cb8cff66c984c243838408181dc635652f49",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -16,7 +16,8 @@
     {"name": "leaseToken"},
     {"name": "expectedRegionEpoch"},
     {"name": "sessionId"},
-    {"name": "bindingGeneration"}
+    {"name": "bindingGeneration"},
+    {"name": "absoluteDeadlineMillis"}
   ],
   "category": "TICK_LOCK",
   "outcomes": [

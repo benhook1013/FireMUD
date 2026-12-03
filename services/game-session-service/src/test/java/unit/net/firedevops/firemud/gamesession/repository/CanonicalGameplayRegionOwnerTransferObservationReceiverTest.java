@@ -556,6 +556,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                 // The peer caller can expire while its physical worker still holds a permit.
               }
             });
+    var observationCaller = new AtomicReference<Thread>();
     int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
     // Resources close in reverse order, and cleanup failures stay secondary to a test failure.
     try (AutoCloseable drainPermits =
@@ -567,6 +568,15 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
             };
         AutoCloseable joinPeer =
             () -> assertThat(peer.join(Duration.ofSeconds(2))).as("peer caller joined").isTrue();
+        AutoCloseable joinObservation =
+            () -> {
+              var caller = observationCaller.get();
+              if (caller != null) {
+                assertThat(caller.join(Duration.ofSeconds(2)))
+                    .as("observation caller joined")
+                    .isTrue();
+              }
+            };
         AutoCloseable openWorkerGates =
             () -> {
               release.countDown();
@@ -576,21 +586,24 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       long requestedMillis = 250L;
       long deadline = NOW + requestedMillis;
       var stopped = new java.util.concurrent.CompletableFuture<Long>();
-      Thread.ofVirtual()
-          .start(() -> {
-            long startedAt = System.nanoTime();
-            try {
-              fixture.observe(deadline);
-              stopped.completeExceptionally(
-                  new AssertionError("Stalled observation returned a result"));
-            } catch (
-                CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
-                    expired) {
-              stopped.complete(System.nanoTime() - startedAt);
-            } catch (Throwable failure) {
-              stopped.completeExceptionally(failure);
-            }
-          });
+      var caller =
+          Thread.ofVirtual()
+              .unstarted(() -> {
+                long startedAt = System.nanoTime();
+                try {
+                  fixture.observe(deadline);
+                  stopped.completeExceptionally(
+                      new AssertionError("Stalled observation returned a result"));
+                } catch (
+                    CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
+                        expired) {
+                  stopped.complete(System.nanoTime() - startedAt);
+                } catch (Throwable failure) {
+                  stopped.completeExceptionally(failure);
+                }
+              });
+      caller.start();
+      observationCaller.set(caller);
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(fixture.admittedCutoffMillis).hasValue(deadline);
       assertThat(fixture.admittedRemainingNanos.get())
