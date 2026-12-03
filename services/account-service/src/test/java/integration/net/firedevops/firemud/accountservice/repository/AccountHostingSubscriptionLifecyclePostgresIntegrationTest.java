@@ -3017,6 +3017,11 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       confirmationRequestId = dispatch.requestId();
       expectedRowVersion = dispatch.expectedRowVersion();
     }
+    // The controlled clock can start ahead of PostgreSQL in a fast fixture setup.
+    one(
+        c,
+        "SELECT pg_sleep_until(?::timestamptz)",
+        f.clock().instant().atOffset(ZoneOffset.UTC));
     UUID cancellationId = UUID.randomUUID();
     f.transport().json = response(f, "canceled");
     assertThat(
