@@ -363,6 +363,95 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
+  void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff()
+      throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    long expectedRowVersion = 7;
+    String acceptedTupleDigest = "sha256:" + "d".repeat(64);
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
+        .thenReturn(proof);
+    var prepared = mock(ConfirmationDispatch.class);
+    when(prepared.reauthenticationEvidenceId()).thenReturn(evidenceId);
+    when(prepared.authorizationRequestId()).thenReturn(requestId);
+    var dispatch = mock(ConfirmationDispatch.class);
+    when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
+    when(dispatch.authorizationRequestId()).thenReturn(requestId);
+    when(payments.prepareConfirmation(
+            account,
+            requestId,
+            subscription,
+            expectedRowVersion,
+            acceptedTupleDigest,
+            proof))
+        .thenReturn(prepared);
+    when(payments.readDispatch(prepared, account)).thenReturn(dispatch);
+    var transportBudget = Duration.ofSeconds(2);
+    when(provider.confirmationTransportBudget()).thenReturn(transportBudget);
+    var claim =
+        mock(
+            net.firedevops.firemud.accountservice.repository
+                .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
+    when(payments.claimCommand(dispatch, account, transportBudget)).thenReturn(claim);
+    org.mockito.Mockito.doThrow(new IllegalStateException("final authorization refused"))
+        .when(payments)
+        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    when(provider.confirm(eq(dispatch), any(), any()))
+        .thenAnswer(call -> {
+          java.util.function.Supplier<
+                  net.firedevops.firemud.accountservice.repository
+                      .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
+              claimCommand = call.getArgument(1);
+          java.util.function.Consumer<
+                  net.firedevops.firemud.accountservice.repository
+                      .AccountHostingFirstInvoicePaymentRepository.CommandClaim>
+              authorizeDispatch = call.getArgument(2);
+          var exactClaim = claimCommand.get();
+          assertThat(exactClaim).isSameAs(claim);
+          authorizeDispatch.accept(exactClaim);
+          throw new AssertionError("provider handoff must not follow refused final authorization");
+        });
+
+    assertThatThrownBy(
+            () ->
+                service.confirm(
+                    "bearer",
+                    subscription,
+                    requestId,
+                    expectedRowVersion,
+                    evidenceId,
+                    acceptedTupleDigest))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("final authorization refused");
+
+    verify(payments)
+        .prepareConfirmation(
+            account,
+            requestId,
+            subscription,
+            expectedRowVersion,
+            acceptedTupleDigest,
+            proof);
+    verify(payments).claimCommand(dispatch, account, transportBudget);
+    verify(payments)
+        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
+    verifyNoInteractions(inbox, lifecycle, verifier);
+  }
+
+  @Test
   void secretHandoffIsWithheldWhenAuthorizationChangesDuringProviderRead() throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),

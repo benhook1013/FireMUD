@@ -92,6 +92,23 @@ class StripeHostingFirstInvoicePaymentClientTest {
         NOW.plusSeconds(2).getEpochSecond());
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"", "subscription_update"})
+  void captureRequiresExactTypedCorrelationBeforeInvoiceRead(String operationType) {
+    var binding = initialBinding();
+    var response = subscription(binding, NOW.minusSeconds(60).getEpochSecond());
+    var invalidResponse =
+        operationType.isEmpty()
+            ? response.replace("\"firemud_metadata_schema_version\":\"1\",", "")
+            : response.replace("subscription_provisioning", operationType);
+    var transport = new Transport(invalidResponse);
+
+    assertThatThrownBy(() -> client(transport).capture(provisioningDispatch(binding), "sub_exact"))
+        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(transport.paths).containsExactly("/v1/subscriptions/sub_exact");
+    assertThat(transport.methods).containsExactly(RequestMethod.GET);
+  }
+
   @Test
   void validSubscriptionCreationTimeSetsOriginalTwentyThreeHourExpiry() throws Exception {
     var binding = initialBinding();
@@ -286,6 +303,31 @@ class StripeHostingFirstInvoicePaymentClientTest {
                 ignored -> {});
 
     verify(claim).takePermission(dispatch);
+    assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(handoff.clientSecret()).isNull();
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
+  void finalAuthorizationLeavingOnlyTheProviderTimeoutBudgetPreventsConfirm() throws Exception {
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW);
+    var transport =
+        new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
+    var dispatch = dispatch();
+    var claim = claim();
+    var atMargin = dispatch.validUntil().minusMillis(1_250);
+
+    var handoff =
+        client(transport, clock)
+            .confirm(
+                dispatch,
+                () -> claim,
+                authorized -> {
+                  assertThat(authorized).isSameAs(claim);
+                  when(clock.instant()).thenReturn(atMargin);
+                });
+
     assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
     assertThat(handoff.clientSecret()).isNull();
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
@@ -677,7 +719,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
     return ("{\"object\":\"subscription\",\"id\":\"sub_exact\",\"customer\":\"cus_exact\","
             + "\"default_payment_method\":\"pm_exact\",\"livemode\":false,\"status\":\"incomplete\","
             + "\"latest_invoice\":\"in_exact\",\"created\":%s,"
-            + "\"metadata\":{\"firemud_operation_id\":\"%s\",\"firemud_subscription_id\":\"%s\"}}")
+            + "\"metadata\":{\"firemud_metadata_schema_version\":\"1\","
+            + "\"firemud_operation_type\":\"subscription_provisioning\","
+            + "\"firemud_operation_id\":\"%s\",\"firemud_subscription_id\":\"%s\"}}")
         .formatted(created, binding.operationId(), binding.subscriptionId());
   }
 

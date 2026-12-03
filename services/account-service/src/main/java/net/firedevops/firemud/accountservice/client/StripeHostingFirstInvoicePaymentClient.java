@@ -64,15 +64,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && Boolean.valueOf(binding.livemode()).equals(subscription.getLivemode())
             && "incomplete".equals(subscription.getStatus())
             && subscription.getCreated() != null
-            && subscription.getMetadata() != null
-            && binding
-                .operationId()
-                .toString()
-                .equals(subscription.getMetadata().get("firemud_operation_id"))
-            && binding
-                .subscriptionId()
-                .toString()
-                .equals(subscription.getMetadata().get("firemud_subscription_id")));
+            && StripeHostingSubscriptionObserver.hasExactCorrelation(subscription, binding));
     String invoiceId = subscription.getLatestInvoice();
     require(invoiceId != null && invoiceId.matches("in_[A-Za-z0-9]+"));
     Instant expiry;

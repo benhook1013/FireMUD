@@ -199,14 +199,14 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     var waiting =
         (AccountHostingSubscriptionProvisioningService.CancellationReconciliation)
-            composeProvisioning(f).provision(claim, dispatchId, lifecycleId);
+            composeProvisioning(f).resumeCancellation(f.creation().requestId());
     assertThat(waiting.transition().reason()).isEqualTo("BACKOFF_OR_INFLIGHT");
     assertThat(f.transport().subscriptionReads).isEqualTo(2);
 
     f.clock().now = f.clock().instant().plusSeconds(2);
     var recovered =
         (AccountHostingSubscriptionProvisioningService.CancellationReconciliation)
-            composeProvisioning(f).provision(claim, dispatchId, lifecycleId);
+            composeProvisioning(f).resumeCancellation(f.creation().requestId());
     assertThat(recovered.transition().requestId()).isEqualTo(lifecycleId);
     assertThat(recovered.transition().outcome())
         .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Outcome.COMMITTED);
@@ -1005,7 +1005,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     when(changedClaim.subscriptionRowVersion()).thenReturn(replacement.subscriptionRowVersion());
     assertThatThrownBy(() -> f.tx().execute(s -> f.owner().deferUnresolved(changedClaim)))
         .isInstanceOf(FenceRejectedException.class)
-        .hasMessage("Exact retained provisioning settlement claim rejected");
+        .hasMessage("Exact retained provisioning claim rejected");
     // The database also retains its existing owner-change guard; this component cannot invent an
     // unaudited transfer merely to manufacture a changed-current-owner state.
     assertThatThrownBy(() ->
