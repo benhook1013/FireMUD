@@ -1447,7 +1447,7 @@ public class AccountServiceImpl implements AccountService {
     }
     LocalDateTime now = LocalDateTime.now();
     boolean challengeUnchanged =
-        Objects.equals(verification.challenge, challenge)
+        sameBillingOtpChallenge(verification.challenge, challenge)
             && verification.activeChallenge == billingOtpActive(challenge, now);
     boolean passwordAccepted = verification.accepted && !verification.otpAccepted;
     if (!challengeUnchanged && !passwordAccepted) {
@@ -1462,6 +1462,15 @@ public class AccountServiceImpl implements AccountService {
     }
     if (!verification.accepted) throw invalidCredentials();
     return new ControlUiPrimaryIdentity(lockedAccount.getAccountUuid());
+  }
+
+  private static boolean sameBillingOtpChallenge(
+      AccountEmailLoginChallenge verified, AccountEmailLoginChallenge current) {
+    if (verified == null || current == null) return verified == current;
+    return Objects.equals(verified.getId(), current.getId())
+        && Objects.equals(verified.getAccountId(), current.getAccountId())
+        && Objects.equals(verified.getCodeHash(), current.getCodeHash())
+        && Objects.equals(verified.getExpiresAt(), current.getExpiresAt());
   }
 
   private static boolean billingOtpActive(AccountEmailLoginChallenge challenge, LocalDateTime now) {

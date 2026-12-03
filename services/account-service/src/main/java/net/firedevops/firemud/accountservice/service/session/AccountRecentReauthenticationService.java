@@ -122,6 +122,7 @@ public final class AccountRecentReauthenticationService {
                             actor.accountId(),
                             request.creationOperationId);
                     bind.accept(evidence);
+                    requireCurrentEvidence(evidence);
                     actors.requireCurrentOriginalToken(actor);
                   }
                   return attempt;

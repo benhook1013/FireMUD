@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.CommandClaim;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
@@ -286,7 +287,15 @@ public final class StripeHostingFirstInvoicePaymentClient {
               .toBuilderFullCopy()
               .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
               .build();
-      authorizeDispatch.accept(claim);
+      try {
+        authorizeDispatch.accept(claim);
+      } catch (ClaimTransportBudgetRefused refused) {
+        Instant observedAt = refused.observedAtFor(claim);
+        if (!observedAt.isBefore(dispatch.validUntil())) {
+          throw new ExpiredBeforePost(dispatch.requestId(), observedAt);
+        }
+        throw new TransportBudgetBeforePost(dispatch.requestId(), observedAt);
+      }
       outsideSql();
       beforePost = clock.instant();
       if (!beforePost.isBefore(dispatch.validUntil())) {

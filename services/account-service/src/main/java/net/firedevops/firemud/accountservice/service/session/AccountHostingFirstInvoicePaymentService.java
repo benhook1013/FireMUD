@@ -2,6 +2,9 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
+import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTransientException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
@@ -15,6 +18,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -22,7 +26,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Held owner composition. Provider IO follows durable consent and independent current readback. */
 public final class AccountHostingFirstInvoicePaymentService {
-  private static final Duration MAX_NO_SEND_CLOCK_WAIT = Duration.ofSeconds(1);
+  private static final Duration MAX_OBSERVATION_CLOCK_WAIT = Duration.ofSeconds(1);
   private final AccountControlUiActorService actors;
   private final AccountRecentReauthenticationService reauthentication;
   private final AccountHostingFirstInvoicePaymentRepository payments;
@@ -296,6 +300,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                             actor.accountId(),
                             evidence,
                             provider.confirmationTransportBudget());
+                        actors.requireCurrentOriginalToken(actor);
                         return null;
                       }));
       if (handoff.clientSecret() != null) {
@@ -308,6 +313,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                       actor.accountId(),
                       dispatch.authorizationRequestId());
               payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
+              actors.requireCurrentOriginalToken(actor);
               return null;
             });
         if (!clock.instant().isBefore(dispatch.validUntil())) {
@@ -326,27 +332,55 @@ public final class AccountHostingFirstInvoicePaymentService {
   }
 
   private boolean retainOriginalNoSendObservation(NoSendBeforePost observation) {
-    try {
-      Duration delay =
-          Objects.requireNonNull(
-              transaction.execute(status -> {
-                Duration pending = payments.noSendObservationClockDelay(observation);
-                if (pending.isZero()) payments.retainNoSendBeforePost(observation);
-                return pending;
-              }));
-      if (delay.isZero()) return true;
-      if (delay.compareTo(MAX_NO_SEND_CLOCK_WAIT) > 0) {
-        throw new IllegalStateException("The original no-send observation is ahead of PostgreSQL");
+    long startedAt = System.nanoTime();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      try {
+        Duration delay =
+            Objects.requireNonNull(
+                transaction.execute(status -> {
+                  Duration pending = payments.noSendObservationClockDelay(observation);
+                  if (pending.isZero()) payments.retainNoSendBeforePost(observation);
+                  return pending;
+                }));
+        if (delay.isZero()) return true;
+        Duration remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(System.nanoTime() - startedAt);
+        if (delay.compareTo(remaining) > 0) {
+          throw new IllegalStateException(
+              "The original no-send observation is ahead of PostgreSQL");
+        }
+        // The claim is already committed. Preserve that observation through the clock wait.
+        Thread.sleep(delay);
+        transaction.executeWithoutResult(status -> payments.retainNoSendBeforePost(observation));
+        return true;
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        observation.addSuppressed(interrupted);
+        return false;
+      } catch (RuntimeException retentionFailure) {
+        observation.addSuppressed(retentionFailure);
+        if (!isTransientNoSendRetentionFailure(retentionFailure)
+            || Thread.currentThread().isInterrupted()
+            || System.nanoTime() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos()) return false;
       }
-      // The claim is already committed. Retain this same observation once, outside its transaction.
-      Thread.sleep(delay);
-      transaction.executeWithoutResult(status -> payments.retainNoSendBeforePost(observation));
-      return true;
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      observation.addSuppressed(interrupted);
-    } catch (RuntimeException retentionFailure) {
-      observation.addSuppressed(retentionFailure);
+    }
+    return false;
+  }
+
+  private static boolean isTransientNoSendRetentionFailure(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof TransientDataAccessException
+          || cause instanceof SQLTransientException
+          || cause instanceof SQLRecoverableException) return true;
+      String sqlState =
+          cause instanceof SQLException jdbc
+              ? jdbc.getSQLState()
+              : cause instanceof org.jooq.exception.DataAccessException jooq
+                  ? jooq.sqlState()
+                  : null;
+      if (sqlState != null
+          && (sqlState.startsWith("08") || "40001".equals(sqlState) || "40P01".equals(sqlState))) {
+        return true;
+      }
     }
     return false;
   }
@@ -384,9 +418,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                       .isPresent()));
       if (!retained) {
         var observed = provider.observe(candidate.invoice());
-        var signed =
-            Objects.requireNonNull(
-                transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
+        var signed = retainOriginalSignedObservation(event, observed);
         if (signed.latePaidConflict()) {
           return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
         }
@@ -410,6 +442,32 @@ public final class AccountHostingFirstInvoicePaymentService {
       throw new IllegalStateException("Independent first-invoice fulfillment readback refused");
     }
     return new Completion("COMMITTED", candidate.requestId());
+  }
+
+  private AccountHostingFirstInvoicePaymentRepository.SignedOutcome retainOriginalSignedObservation(
+      StripeHostingWebhookVerifier.VerifiedEvent event,
+      StripeHostingFirstInvoicePaymentClient.Observation observed) {
+    long startedAt = System.nanoTime();
+    var delay =
+        Objects.requireNonNull(
+            transaction.execute(status -> payments.signedSuccessObservationClockDelay(observed)));
+    if (!delay.isZero()) {
+      Duration remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(System.nanoTime() - startedAt);
+      if (delay.compareTo(remaining) > 0) {
+        throw new IllegalStateException("The original signed observation is ahead of PostgreSQL");
+      }
+      try {
+        Thread.sleep(delay);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("Signed observation clock wait interrupted", interrupted);
+      }
+      if (System.nanoTime() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos()) {
+        throw new IllegalStateException("Signed observation clock wait expired");
+      }
+    }
+    return Objects.requireNonNull(
+        transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
   }
 
   private static void outsideSql() {

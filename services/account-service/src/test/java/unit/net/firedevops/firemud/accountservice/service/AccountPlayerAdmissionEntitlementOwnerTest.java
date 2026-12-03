@@ -246,6 +246,20 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
   }
 
   @Test
+  void capacityCaptureRejectsDelegationExpiredAtDatabaseStamp() throws Exception {
+    Instant callerDeadline = NOW.plusSeconds(30);
+    Fixture f = new Fixture(false, "SHARED", callerDeadline);
+    f.databaseTime.set(callerDeadline);
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class)
+        .hasMessage("ENTITLEMENT_UNAVAILABLE: current player source evidence is unavailable")
+        .hasNoCause();
+    assertThat(f.retainedCapacity).isEmpty();
+    assertThat(f.transactions.events).containsExactly("begin", "commit", "begin", "rollback");
+  }
+
+  @Test
   void capacityCaptureRejectsPaidReceiptExpiredAtDatabaseStamp() throws Exception {
     Fixture f = new Fixture(true);
     when(f.sources.readCurrentSourceSelection(TENANT))

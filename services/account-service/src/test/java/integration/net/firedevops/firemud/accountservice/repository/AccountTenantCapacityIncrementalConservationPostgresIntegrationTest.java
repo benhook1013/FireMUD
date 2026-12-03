@@ -66,7 +66,7 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
                 insertReservation(dsl, capacity, 0);
               });
         }
-        List<String> rows = capacityImage(dsl);
+        List<String> rows = preConservationSourceImage(dsl);
         List<String> history = historyImages(dsl);
         List<String> triggers = triggerImages(dsl);
 
@@ -74,7 +74,7 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
         assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1044");
 
-        assertThat(capacityImage(dsl)).isEqualTo(rows);
+        assertThat(preConservationSourceImage(dsl)).isEqualTo(rows);
         assertThat(historyImages(dsl))
             .hasSize(history.size() + 1)
             .startsWith(history.toArray(String[]::new));
@@ -136,8 +136,70 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
   }
 
   @Test
+  void immediateReservationInsertChecksSeeOnlySuccessfulRowsInTheWholeBatch() {
+    try (Database database = database("1046.9.0.18")) {
+      DSLContext dsl = database.dsl();
+      CapacityFixture capacity = populateCapacity(dsl, database.transaction());
+      boolean originalWitness = insertBatchWitness(dsl, capacity);
+      assertUsage(dsl, capacity, 3, 0);
+      database
+          .transaction()
+          .executeWithoutResult(status -> {
+            dsl.execute(
+                "SET CONSTRAINTS account_tenant_capacity_reservation_complete_insert IMMEDIATE");
+            changeUsage(dsl, capacity, 2, 0);
+            assertThat(insertReservationBatchWithDuplicates(dsl, capacity)).isEqualTo(2);
+            assertUsage(dsl, capacity, 5, 0);
+            assertConserved(dsl);
+          });
+      assertThat(insertBatchWitness(dsl, capacity)).isNotEqualTo(originalWitness);
+      assertConserved(dsl);
+    }
+  }
+
+  @Test
+  void reservationInsertBatchCheckRetainsDeferralAndRollsBackAnUnbalancedImmediateBatch() {
+    try (Database database = database("1046.9.0.18")) {
+      DSLContext dsl = database.dsl();
+      CapacityFixture capacity = populateCapacity(dsl, database.transaction());
+      assertUsage(dsl, capacity, 3, 0);
+      database
+          .transaction()
+          .executeWithoutResult(status -> {
+            assertThat(insertReservationBatchWithDuplicates(dsl, capacity)).isEqualTo(2);
+            changeUsage(dsl, capacity, 2, 0);
+          });
+      assertUsage(dsl, capacity, 5, 0);
+      assertConserved(dsl);
+      var before = capacityImage(dsl);
+      var aggregate = conservationImages(dsl);
+      assertThatThrownBy(() ->
+              database
+                  .transaction()
+                  .executeWithoutResult(status -> {
+                    dsl.execute(
+                        "SET CONSTRAINTS account_tenant_capacity_reservation_complete_insert IMMEDIATE");
+                    changeUsage(dsl, capacity, 1, 0);
+                    insertReservationBatchWithDuplicates(dsl, capacity);
+                  }))
+          .satisfies(
+              AccountTenantCapacityIncrementalConservationPostgresIntegrationTest
+                  ::assertConservationRefusal);
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE account_tenant_capacity_conservation SET insert_batch_witness = NOT insert_batch_witness"
+                      + " WHERE tenant_uuid = ?",
+                  capacity.tenantUuid()))
+          .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23514"));
+      assertThat(capacityImage(dsl)).isEqualTo(before);
+      assertThat(conservationImages(dsl)).isEqualTo(aggregate);
+      assertConserved(dsl);
+    }
+  }
+
+  @Test
   void immediateReservationChecksSeeEveryDeltaInOneBulkFinalization() {
-    try (Database database = database("1046.9.0.13")) {
+    try (Database database = database("1046.9.0.18")) {
       DSLContext dsl = database.dsl();
       CapacityFixture capacity = populateCapacity(dsl, database.transaction());
       database
@@ -485,6 +547,69 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         });
   }
 
+  private static boolean insertBatchWitness(DSLContext dsl, CapacityFixture capacity) {
+    return dsl.fetchSingle(
+            "SELECT insert_batch_witness FROM account_tenant_capacity_conservation"
+                + " WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
+            capacity.tenantUuid())
+        .get(0, Boolean.class);
+  }
+
+  private static int insertReservationBatchWithDuplicates(
+      DSLContext dsl, CapacityFixture capacity) {
+    var rows = new Object[2][4];
+    String mutationDigest = hex('4');
+    byte[] canonicalPayload = new byte[] {4};
+    for (var row : rows) {
+      UUID request = UUID.randomUUID(), admission = UUID.randomUUID();
+      UUID attempt = UUID.randomUUID();
+      row[0] = request;
+      row[1] = admission;
+      row[2] = UUID.randomUUID();
+      row[3] = attempt;
+      insertOriginDecision(
+          dsl,
+          capacity.tenantUuid(),
+          request,
+          admission,
+          1,
+          attempt,
+          mutationDigest,
+          canonicalPayload,
+          capacity.evaluationIdentity());
+    }
+    return dsl.execute(
+        """
+        INSERT INTO account_tenant_capacity_reservations
+            (tenant_uuid, request_id, admission_id, reservation_id, owner_service, caller_workload,
+             admission_attempt_id, capacity_rearm_fence, reservation_fence, mutation_digest,
+             canonical_payload, evaluation_identity, capacity_delta, expires_at, state,
+             execution_status, reconcile_deadline)
+        SELECT ?, seed.request_id, seed.admission_id, seed.reservation_id, 'game-session-service', ?,
+               seed.attempt_id, 1, 1, ?, ?, evaluation.evaluation_identity, 1, evaluation.expires_at,
+               'RESERVED', 'OWNER_EXECUTION_PENDING', CURRENT_TIMESTAMP - INTERVAL '1 second'
+        FROM (VALUES (?::uuid, ?::uuid, ?::uuid, ?::uuid), (?::uuid, ?::uuid, ?::uuid, ?::uuid))
+               AS seed(request_id, admission_id, reservation_id, attempt_id)
+        CROSS JOIN generate_series(1, 2)
+        CROSS JOIN account_tenant_capacity_evaluations evaluation
+        WHERE evaluation.evaluation_identity = ?
+        ON CONFLICT DO NOTHING
+        """,
+        capacity.tenantUuid(),
+        capacity.callerWorkload(),
+        mutationDigest,
+        canonicalPayload,
+        rows[0][0],
+        rows[0][1],
+        rows[0][2],
+        rows[0][3],
+        rows[1][0],
+        rows[1][1],
+        rows[1][2],
+        rows[1][3],
+        capacity.evaluationIdentity());
+  }
+
   private static CapacityFixture insertReservation(
       DSLContext dsl, CapacityFixture capacity, long delta) {
     UUID request = UUID.randomUUID(), admission = UUID.randomUUID();
@@ -814,6 +939,17 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         data,
         DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES),
         new TransactionTemplate(new DataSourceTransactionManager(data)));
+  }
+
+  private static List<String> preConservationSourceImage(DSLContext dsl) {
+    var images = new java.util.ArrayList<>(capacityTableImages(dsl));
+    images.add("account_capacity_origin_decisions");
+    images.addAll(
+        dsl.fetch(
+                "SELECT (to_jsonb(origin) || jsonb_build_object('_original_xmin', origin.xmin::text))::text AS row_image "
+                    + "FROM account_capacity_origin_decisions origin ORDER BY row_image")
+            .getValues("row_image", String.class));
+    return List.copyOf(images);
   }
 
   private static List<String> capacityImage(DSLContext dsl) {

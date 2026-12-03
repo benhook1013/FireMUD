@@ -78,6 +78,9 @@ import tools.jackson.databind.json.JsonMapper;
 class AccountTenantCapacityOwnerTest {
   @AfterEach
   void clear() {
+    if (TransactionSynchronizationManager.isSynchronizationActive()) {
+      TransactionSynchronizationManager.clearSynchronization();
+    }
     TransactionSynchronizationManager.setActualTransactionActive(false);
     TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
   }
@@ -1373,6 +1376,7 @@ class AccountTenantCapacityOwnerTest {
     assertThat(f.originDecision).isNull();
     assertThat(f.pendingOriginDecision).isNull();
     assertThat(f.existing).isFalse();
+    assertThat(f.pendingReservation).isFalse();
     verify(f.dsl, times(quotaFull ? 0 : 1))
         .execute(
             startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class));
@@ -1489,12 +1493,21 @@ class AccountTenantCapacityOwnerTest {
     when(f.dsl.execute(
             startsWith("UPDATE account_tenant_capacity_reservations "), any(Object[].class)))
         .thenAnswer(ignored -> {
-          when(row.get("admission_attempt_id", UUID.class)).thenReturn(next.admissionAttemptId());
-          when(row.get("capacity_rearm_fence", Long.class)).thenReturn(next.capacityRearmFence());
-          when(row.get("reservation_fence", Long.class)).thenReturn(2L);
-          when(row.get("mutation_digest", String.class)).thenReturn(next.mutationDigest());
-          when(row.get("canonical_payload", byte[].class))
-              .thenReturn(CapacityAdmissionDigest.preimage(next));
+          var staged = mock(Record.class, org.mockito.AdditionalAnswers.delegatesTo(row));
+          org.mockito.Mockito.doReturn(next.admissionAttemptId())
+              .when(staged)
+              .get("admission_attempt_id", UUID.class);
+          org.mockito.Mockito.doReturn(next.capacityRearmFence())
+              .when(staged)
+              .get("capacity_rearm_fence", Long.class);
+          org.mockito.Mockito.doReturn(2L).when(staged).get("reservation_fence", Long.class);
+          org.mockito.Mockito.doReturn(next.mutationDigest())
+              .when(staged)
+              .get("mutation_digest", String.class);
+          org.mockito.Mockito.doReturn(CapacityAdmissionDigest.preimage(next))
+              .when(staged)
+              .get("canonical_payload", byte[].class);
+          f.pendingRearm = staged;
           return 1;
         });
     f.transactions.beforeCommit = () -> when(f.clock.instant()).thenReturn(cutoff);
@@ -1511,6 +1524,15 @@ class AccountTenantCapacityOwnerTest {
     assertThat(f.pendingOriginDecision).isNull();
     verify(f.dsl)
         .execute(startsWith("UPDATE account_tenant_capacity_reservations "), any(Object[].class));
+    assertThat(f.pendingRearm).isNull();
+    var retained =
+        f.dsl.fetchOne("SELECT * FROM account_tenant_capacity_reservations ", new Object[0]);
+    assertThat(retained).isSameAs(row);
+    assertThat(retained.get("admission_attempt_id", UUID.class))
+        .isEqualTo(f.request.admissionAttemptId());
+    assertThat(retained.get("capacity_rearm_fence", Long.class))
+        .isEqualTo(f.request.capacityRearmFence());
+    assertThat(retained.get("reservation_fence", Long.class)).isEqualTo(1L);
   }
 
   @ParameterizedTest
@@ -1812,6 +1834,8 @@ class AccountTenantCapacityOwnerTest {
     private boolean databaseExpired;
     private boolean databaseRejectsDeferredCommit;
     private boolean pendingReservation;
+    private Record pendingRearm;
+    private Record committedRearm;
     private long retainedReservationFence = 1;
     private boolean readOnlyTransaction;
     private boolean readOnlyConnection;
@@ -1899,8 +1923,11 @@ class AccountTenantCapacityOwnerTest {
       when(dsl.fetchOne(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             String sql = invocation.getArgument(0, String.class);
-            if (sql.startsWith("SELECT * FROM account_tenant_capacity_reservations "))
+            if (sql.startsWith("SELECT * FROM account_tenant_capacity_reservations ")) {
+              if (pendingRearm != null) return pendingRearm;
+              if (committedRearm != null) return committedRearm;
               return existing || pendingReservation ? row : null;
+            }
             if (sql.startsWith("SELECT 1 FROM (SELECT tenant_uuid")) return null;
             if (sql.startsWith("SELECT * FROM account_capacity_origin_decisions "))
               return pendingOriginDecision != null ? pendingOriginDecision : originDecision;
@@ -1984,7 +2011,7 @@ class AccountTenantCapacityOwnerTest {
         beforeCommit.run();
         TransactionSynchronizationUtils.triggerBeforeCommit(
             TransactionSynchronizationManager.isCurrentTransactionReadOnly());
-      } catch (RuntimeException refusal) {
+      } catch (RuntimeException | Error refusal) {
         rollback(status);
         throw refusal;
       }
@@ -2002,6 +2029,8 @@ class AccountTenantCapacityOwnerTest {
       if (fixture.pendingOriginDecision != null)
         fixture.originDecision = fixture.pendingOriginDecision;
       fixture.pendingOriginDecision = null;
+      if (fixture.pendingRearm != null) fixture.committedRearm = fixture.pendingRearm;
+      fixture.pendingRearm = null;
       TransactionSynchronizationManager.clearSynchronization();
       TransactionSynchronizationManager.setActualTransactionActive(false);
       TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
@@ -2011,6 +2040,7 @@ class AccountTenantCapacityOwnerTest {
     public void rollback(TransactionStatus status) {
       fixture.transactionEvents.add("rollback");
       fixture.pendingReservation = false;
+      fixture.pendingRearm = null;
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.clearSynchronization();
       TransactionSynchronizationManager.setActualTransactionActive(false);

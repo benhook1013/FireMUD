@@ -895,11 +895,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
   /** The exact observation cannot be inserted until it is current on the database clock. */
   public Duration noSendObservationClockDelay(NoSendBeforePost observation) {
+    return observationClockDelay(observation.observedAt());
+  }
+
+  public Duration signedSuccessObservationClockDelay(Observation observation) {
+    if (!"succeeded".equals(observation.status())) throw refused();
+    return observationClockDelay(observation.observedAt());
+  }
+
+  private Duration observationClockDelay(Instant observedAt) {
     transaction();
     var delay =
         Duration.between(
             AccountTenantCapacityRepository.databaseNow(dsl),
-            observation.observedAt().truncatedTo(ChronoUnit.MICROS));
+            observedAt.truncatedTo(ChronoUnit.MICROS));
     return delay.isNegative() ? Duration.ZERO : delay;
   }
 
@@ -919,19 +928,45 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     Record currentClaim =
         dsl.fetchOne(
             """
-            SELECT request_id FROM subscription_first_invoice_command_claims
+            WITH sampled AS MATERIALIZED (SELECT clock_timestamp() AS observed_at)
+            SELECT observed_at,
+                   observed_at + (?::bigint * interval '1 millisecond') < ?::timestamptz
+                       AS transport_available
+            FROM subscription_first_invoice_command_claims CROSS JOIN sampled
             WHERE request_id = ? AND subscription_id = ? AND authorization_request_id = ?
               AND created_transaction_id <> txid_current()
               AND transport_budget_millis = ?
-              AND clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz
             """,
+            budgetMillis,
+            utc(dispatch.validUntil()),
             dispatch.requestId(),
             dispatch.invoice().subscriptionId(),
             dispatch.authorizationRequestId(),
-            budgetMillis,
-            budgetMillis,
-            utc(dispatch.validUntil()));
+            budgetMillis);
     if (currentClaim == null) throw refused();
+    Boolean transportAvailable = currentClaim.get("transport_available", Boolean.class);
+    if (transportAvailable == null) throw refused();
+    if (!transportAvailable) {
+      throw new ClaimTransportBudgetRefused(claim, instant(currentClaim, "observed_at"));
+    }
+  }
+
+  /** Authoritative time sample for a transport refusal on the exact committed command claim. */
+  public static final class ClaimTransportBudgetRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+    private final transient CommandClaim claim;
+    private final Instant observedAt;
+
+    private ClaimTransportBudgetRefused(CommandClaim claim, Instant observedAt) {
+      super("The retained first-invoice transport budget is unavailable");
+      this.claim = claim;
+      this.observedAt = observedAt;
+    }
+
+    public Instant observedAtFor(CommandClaim expected) {
+      if (claim != expected) throw refused();
+      return observedAt;
+    }
   }
 
   private static long requireTransportBudgetMillis(Duration transportBudget) {

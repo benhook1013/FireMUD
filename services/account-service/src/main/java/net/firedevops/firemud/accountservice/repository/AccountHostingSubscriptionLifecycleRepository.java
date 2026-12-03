@@ -534,6 +534,21 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         || unpaid.readStartedAt().isBefore(observed.observedAt())
         || evaluated.isBefore(unpaid.observedAt().truncatedTo(ChronoUnit.MICROS))
         || !evaluated.isBefore(terminalUnpaidCutoff(unpaid))) {
+      var original = intents.findCreation(captured.creationId).orElseThrow();
+      lockReconciliationWallet(original);
+      Record operation =
+          matchingOperation(
+              captured.requestId,
+              reconciliationInput(
+                  captured.requestId,
+                  captured.creationId,
+                  captured.expectedVersion,
+                  captured.binding().providerSubscriptionId(),
+                  null,
+                  true));
+      if (operation != null && "COMMITTED".equals(operation.get("state", String.class))) {
+        return preparationOutcome(operation).result();
+      }
       return new TransitionResult(
           captured.requestId, Outcome.RECONCILING, 0, "UNPAID_CANCELLATION_UNCONFIRMED");
     }

@@ -969,14 +969,18 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     assertThatThrownBy(() ->
             f.tx()
-                .executeWithoutResult(status ->
-                    assertThat(
-                            f.dsl()
-                                .execute(
-                                    "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', "
-                                        + "row_version = row_version + 1 WHERE request_id = ?",
-                                    f.creation().requestId()))
-                        .isOne()))
+                .executeWithoutResult(status -> {
+                  assertThat(
+                          f.dsl()
+                              .execute(
+                                  "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', "
+                                      + "row_version = row_version + 1 WHERE request_id = ?",
+                                  f.creation().requestId()))
+                      .isOne();
+                  f.dsl()
+                      .execute(
+                          "SET CONSTRAINTS subscription_provisioning_awaiting_payment_link IMMEDIATE");
+                }))
         .hasStackTraceContaining("Awaiting payment requires its exact retained first invoice")
         .rootCause()
         .isInstanceOfSatisfying(
@@ -1079,8 +1083,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void liveFinalBudgetDispatchSurvivesDisplayRefreshAndCompetingClaim() {
-    Fixture f = fixture("1032");
-    var provisioning = service(f);
+    Fixture f = fixture("1041.3");
+    var provisioning = migratedService(f);
     var first = claim(f, 1);
     awaitProvisioningTime(f, "retry_at");
     var second = claim(f, first.subscriptionRowVersion());
@@ -1114,7 +1118,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap();
     var originalInvoice =
         f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap();
-    migrate(f.source(), f.schema(), null);
+    assertThat(migrate(f.source(), f.schema(), null).migrationsExecuted).isPositive();
     var linkedWork = f.dsl().fetchSingle("SELECT * FROM subscription_provisioning_work").intoMap();
     var linkedInvoice = f.dsl().fetchSingle("SELECT * FROM subscription_first_invoices").intoMap();
     assertThat(originalWork.get("checkout_transaction_id")).isNotNull();

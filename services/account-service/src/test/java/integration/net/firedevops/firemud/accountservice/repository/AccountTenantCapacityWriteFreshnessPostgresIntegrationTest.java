@@ -75,15 +75,30 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
             .isTrue();
         if (populated) {
           // Same-attempt diagnostic/recovery writes are not new authorization, even when expired.
-          database
-              .write()
-              .executeWithoutResult(ignored ->
+          var recoveryTime =
+              database
+                  .write()
+                  .execute(ignored -> {
+                    var updated =
+                        database
+                            .dsl()
+                            .fetch(
+                                "UPDATE account_tenant_capacity_reservations SET next_reconcile_at = clock_timestamp() "
+                                    + "WHERE evaluation_identity = ? RETURNING next_reconcile_at",
+                                expiredEvaluation());
+                    assertThat(updated).hasSize(1);
+                    return updated.getFirst().get(0, java.time.OffsetDateTime.class);
+                  });
+          assertThat(recoveryTime).isNotNull();
+          assertThat(
                   database
                       .dsl()
-                      .execute(
-                          "UPDATE account_tenant_capacity_reservations SET next_reconcile_at = clock_timestamp() "
-                              + "WHERE evaluation_identity = ?",
-                          expiredEvaluation()));
+                      .fetchSingle(
+                          "SELECT next_reconcile_at FROM account_tenant_capacity_reservations"
+                              + " WHERE evaluation_identity = ?",
+                          expiredEvaluation())
+                      .get(0, java.time.OffsetDateTime.class))
+              .isEqualTo(recoveryTime);
         }
       }
     }

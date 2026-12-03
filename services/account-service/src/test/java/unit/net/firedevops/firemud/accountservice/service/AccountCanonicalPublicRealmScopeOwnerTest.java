@@ -348,6 +348,7 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
         .isInstanceOf(AuthenticationException.class)
         .hasMessageContaining("Canonical scope expired before publication");
     assertThat(f.retained.get()).isNotNull();
+    verify(f.scopes, org.mockito.Mockito.times(2)).canonicalIssuanceTime();
   }
 
   @Test

@@ -308,23 +308,27 @@ public final class AccountCanonicalPublicRealmScopeOwner {
           return new RealmScope(target, scope, current.membership(), entitlement);
         });
     // No value escapes a failed commit or a caller/source observation that expired during commit.
-    requireSameCaller(original, authenticate.get());
     Instant expiresAt = Instant.parse(retained.scope().connectScopeExpiresAt());
     record DatabaseTimeSample(Instant observedAt, long queryStartedAt) {}
-    var databaseTime =
-        inTransaction(() -> {
-          long queryStartedAt = System.nanoTime();
-          return new DatabaseTimeSample(scopes.canonicalIssuanceTime(), queryStartedAt);
-        });
-    requireFresh(entitlement);
-    // Charge the query and transaction return to the database's remaining lifetime.
-    Duration remaining = Duration.between(databaseTime.observedAt(), expiresAt);
-    if (!now().isBefore(expiresAt)
-        || Duration.ofNanos(System.nanoTime() - databaseTime.queryStartedAt()).compareTo(remaining)
-            >= 0) {
-      throw authUnavailable("Canonical scope expired before publication", null);
+    for (int attempt = 0; attempt < 2; attempt++) {
+      requireSameCaller(original, authenticate.get());
+      if (!now().isBefore(expiresAt)) break;
+      var databaseTime =
+          inTransaction(() -> {
+            long queryStartedAt = System.nanoTime();
+            return new DatabaseTimeSample(scopes.canonicalIssuanceTime(), queryStartedAt);
+          });
+      requireFresh(entitlement);
+      Duration remaining = Duration.between(databaseTime.observedAt(), expiresAt);
+      if (!now().isBefore(expiresAt) || !databaseTime.observedAt().isBefore(expiresAt)) break;
+      // Charge the whole query and transaction return. If that bound is inconclusive, a
+      // single fresh sample can prove the same retained scope is still current.
+      if (Duration.ofNanos(System.nanoTime() - databaseTime.queryStartedAt()).compareTo(remaining)
+          < 0) {
+        return List.of(retained);
+      }
     }
-    return List.of(retained);
+    throw authUnavailable("Canonical scope expired before publication", null);
   }
 
   private Caller verifyCaller(String token) {

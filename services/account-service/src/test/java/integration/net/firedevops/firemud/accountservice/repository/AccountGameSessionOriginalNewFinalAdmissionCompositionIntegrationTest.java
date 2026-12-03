@@ -1917,19 +1917,23 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
   private static void requireUsageWaitBeforeExpiry(DSLContext dsl, int blocker, Instant expiry)
       throws InterruptedException {
-    long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    long watchdog = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
     java.time.OffsetDateTime waitStartedAt;
+    Instant databaseTime;
     do {
-      waitStartedAt =
+      var sample =
           dsl.fetchSingle(
-                  "SELECT min(waiter.waitstart) FROM pg_locks waiter "
-                      + "JOIN pg_stat_activity activity ON activity.pid = waiter.pid "
-                      + "WHERE NOT waiter.granted AND ? = ANY(pg_blocking_pids(waiter.pid)) "
-                      + "AND activity.query LIKE 'SELECT * FROM account_tenant_capacity_usage%'",
-                  blocker)
-              .get(0, java.time.OffsetDateTime.class);
-      if (waitStartedAt == null) Thread.sleep(10);
-    } while (waitStartedAt == null && System.nanoTime() < waitUntil);
+              "SELECT min(waiter.waitstart),clock_timestamp() FROM pg_locks waiter "
+                  + "JOIN pg_stat_activity activity ON activity.pid = waiter.pid "
+                  + "WHERE NOT waiter.granted AND ? = ANY(pg_blocking_pids(waiter.pid)) "
+                  + "AND activity.query LIKE 'SELECT * FROM account_tenant_capacity_usage%'",
+              blocker);
+      waitStartedAt = sample.get(0, java.time.OffsetDateTime.class);
+      databaseTime = sample.get(1, java.time.OffsetDateTime.class).toInstant();
+      if (waitStartedAt == null && databaseTime.isBefore(expiry)) Thread.sleep(10);
+    } while (waitStartedAt == null
+        && databaseTime.isBefore(expiry)
+        && System.nanoTime() < watchdog);
     assertThat(waitStartedAt).as("the actual owner must wait on the held usage row").isNotNull();
     assertThat(waitStartedAt.toInstant())
         .as("the database recorded the usage lock wait starting before expiry")

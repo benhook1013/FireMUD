@@ -621,9 +621,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     var world = target.worldLifecycleEvidence();
     Map<String, Object> sources = new LinkedHashMap<>();
     sources.put("callerTokenJti", caller.identity().tokenJti().toString());
-    sources.put(
-        "callerTokenExpiresAt",
-        Instant.ofEpochSecond(caller.identity().expiresAtEpochSecond()).toString());
+    Instant callerTokenExpiresAt = Instant.ofEpochSecond(caller.identity().expiresAtEpochSecond());
+    sources.put("callerTokenExpiresAt", callerTokenExpiresAt.toString());
     sources.put("callerTokenSha256", caller.tokenSha256());
     sources.put("callerRegistryRecordSha256", caller.canonicalRegistryRecordSha256());
     sources.put("callerCommitProofSha256", caller.commitProofSha256());
@@ -648,6 +647,9 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     Instant applicationTime = now();
     requireCurrentScopeTime(scope, capacityEvaluatedAt);
     requireCurrentDelegationTime(player, applicationTime);
+    // The bundle must retain the exact expiry from the signed delegation. The database
+    // may already have reached that same cutoff even while the application accepts it.
+    if (!capacityEvaluatedAt.isBefore(callerTokenExpiresAt)) throw unavailable();
     Instant retainedPaidDeadline =
         paidReceiptValidUntil == null
             ? null

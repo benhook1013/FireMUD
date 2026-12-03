@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -12,8 +13,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
@@ -59,15 +63,62 @@ class AccountRecentReauthenticationReplayTest {
     var scope = AuthorityScope.account(f.account);
     var authority = new ScopeState(scope, 2L, 3L, new IssuanceFence(f.account, 5L, 7L));
     when(f.generations.read(scope)).thenReturn(authority);
+    var payload =
+        AccountRecentReauthenticationRepository.requestPayload(
+            f.requestId, f.account, f.purpose, f.operation);
+    var email = "person@example.test".getBytes(StandardCharsets.UTF_8);
+    var secret = "test-only-secret".getBytes(StandardCharsets.UTF_8);
+    var credentialFrame =
+        ByteBuffer.allocate(3 * Integer.BYTES + payload.length + email.length + secret.length)
+            .putInt(payload.length)
+            .put(payload)
+            .putInt(email.length)
+            .put(email)
+            .putInt(secret.length)
+            .put(secret)
+            .array();
+    var expectedMac =
+        AccountRecentReauthenticationRepository.digest(credentialFrame)
+            .substring("sha256:".length());
+    var retained = new AtomicReference<AccountRecentReauthenticationEvidence>();
+    var retainedProof = new AtomicReference<AccountRecentReauthenticationRepository.ReplayProof>();
+    doAnswer(
+            call -> {
+              retained.set(call.getArgument(0));
+              retainedProof.set(call.getArgument(2));
+              assertThat(call.<byte[]>getArgument(1)).containsExactly(payload);
+              assertThat(retained.get().requestDigest())
+                  .isEqualTo(AccountRecentReauthenticationRepository.digest(payload));
+              assertThat(retainedProof.get().keyId()).isEqualTo("prior-key");
+              assertThat(retainedProof.get().mac().equals(expectedMac)).isTrue();
+              return null;
+            })
+        .when(f.repository)
+        .insert(any(), any(), any());
     when(f.repository.findByRequest(f.requestId))
-        .thenReturn(Optional.empty())
-        .thenReturn(Optional.of(f.evidence));
-    when(f.repository.countReplayFailures(f.evidence)).thenReturn(5);
+        .thenAnswer(ignored -> Optional.ofNullable(retained.get()));
+    when(f.repository.readExactOriginal(any()))
+        .thenAnswer(call -> {
+          assertThat(call.<AccountRecentReauthenticationEvidence>getArgument(0))
+              .isSameAs(retained.get());
+          return retained.get();
+        });
+    when(f.repository.findReplayProof(any()))
+        .thenAnswer(call -> {
+          assertThat(call.<AccountRecentReauthenticationEvidence>getArgument(0))
+              .isSameAs(retained.get());
+          return Optional.ofNullable(retainedProof.get());
+        });
     when(f.crypto.currentKeyId()).thenReturn("prior-key");
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
-        .thenReturn("a".repeat(64));
+        .thenAnswer(call -> {
+          assertThat(java.util.Arrays.equals(call.<byte[]>getArgument(1), credentialFrame))
+              .as("fresh and readback MAC inputs bind the requested credentials and identity")
+              .isTrue();
+          return expectedMac;
+        });
 
-    assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(f.evidence);
+    assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(retained.get());
 
     var order = inOrder(f.accounts, f.repository);
     order.verify(f.accounts).findByAccountUuidForUpdate(f.account);
@@ -85,7 +136,7 @@ class AccountRecentReauthenticationReplayTest {
     assertThat(evidence.accountAuthoritySourceVersion()).isEqualTo(3L);
     assertThat(evidence.issuanceFence()).isEqualTo(5L);
     assertThat(evidence.issuanceFenceSourceVersion()).isEqualTo(7L);
-    verify(f.repository).readExactOriginal(f.evidence);
+    verify(f.repository).readExactOriginal(retained.get());
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.repository, never()).countReplayFailures(any());
     verify(f.repository, never()).recordReplayFailure(any());
@@ -94,10 +145,10 @@ class AccountRecentReauthenticationReplayTest {
   @Test
   void exactReplayUsesRetainedKeyWithoutPrimaryAuthenticationAndClearsTransientBytes() {
     var f = new Fixture();
-    AtomicReference<byte[]> transientRequest = new AtomicReference<>();
+    var transientRequests = new ArrayList<byte[]>();
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenAnswer(invocation -> {
-          transientRequest.set(invocation.getArgument(1));
+          transientRequests.add(invocation.getArgument(1));
           return "a".repeat(64);
         });
     AccountRecentReauthenticationEvidence replayed =
@@ -108,7 +159,9 @@ class AccountRecentReauthenticationReplayTest {
     verify(f.repository).readExactOriginal(f.evidence);
     verify(f.repository).countReplayFailures(f.evidence);
     verifyNoInteractions(f.primary, f.generations, f.policies);
-    assertThat(transientRequest.get()).containsOnly((byte) 0);
+    assertThat(transientRequests)
+        .hasSize(2)
+        .allSatisfy(requestBytes -> assertThat(requestBytes).containsOnly((byte) 0));
     assertThat(f.proof.toString()).doesNotContain("prior-key", "a".repeat(64));
   }
 
@@ -289,10 +342,10 @@ class AccountRecentReauthenticationReplayTest {
     Instant expiry = Instant.parse("2026-11-02T01:02:03.123400Z");
     var context = billingContext(bound, expiry);
     when(bound.evidence.billingContext()).thenReturn(context);
-    AtomicReference<byte[]> transientRequest = new AtomicReference<>();
+    var transientRequests = new ArrayList<byte[]>();
     when(bound.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenAnswer(call -> {
-          transientRequest.set(call.getArgument(1));
+          transientRequests.add(call.getArgument(1));
           return "a".repeat(64);
         });
     when(bound.evidence.requestDigest())
@@ -368,7 +421,9 @@ class AccountRecentReauthenticationReplayTest {
     verify(bound.crypto, never()).currentKeyId();
     verify(bound.repository).readExactOriginal(bound.evidence);
     verify(bound.repository).countReplayFailures(bound.evidence);
-    assertThat(transientRequest.get()).containsOnly((byte) 0);
+    assertThat(transientRequests)
+        .hasSize(2)
+        .allSatisfy(requestBytes -> assertThat(requestBytes).containsOnly((byte) 0));
 
     var changedContext =
         new AccountRecentReauthenticationEvidence.BillingContext(

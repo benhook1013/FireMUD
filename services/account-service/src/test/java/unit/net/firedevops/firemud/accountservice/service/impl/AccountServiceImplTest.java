@@ -623,6 +623,45 @@ class AccountServiceImplTest {
     verify(accountEmailLoginChallengeRepository, never()).tryLockAccountChallenge(account.getId());
   }
 
+  @ParameterizedTest
+  @CsvSource({"1,true", "5,false"})
+  void billingVerificationConsumesMatchedOtpAfterAnotherAttemptOnlyWhileStillActive(
+      int invalidAttempts, boolean active) {
+    Account account = ordinaryIssuanceAccount();
+    var original = ordinaryIssuanceChallenge(account);
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), "123456");
+    var current = ordinaryIssuanceChallenge(account);
+    current.setCodeHash(original.getCodeHash());
+    current.setExpiresAt(original.getExpiresAt());
+    current.setInvalidAttemptCount(invalidAttempts);
+    current.setUpdatedAt(java.time.LocalDateTime.now());
+    when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
+        .thenReturn(true);
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      if (active) {
+        assertEquals(
+            account.getAccountUuid(),
+            service.applyBillingPrimaryVerification(account, verification).accountId());
+      } else {
+        assertThrows(
+            IllegalStateException.class,
+            () -> service.applyBillingPrimaryVerification(account, verification));
+      }
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+    if (active) {
+      verify(accountEmailLoginChallengeRepository).delete(current);
+    } else {
+      verify(accountEmailLoginChallengeRepository, never()).delete(current);
+    }
+    verify(accountEmailLoginChallengeRepository, never()).save(org.mockito.ArgumentMatchers.any());
+  }
+
   @Test
   void billingVerificationCountsFailedCredentialAgainstUnchangedChallenge() {
     Account account = ordinaryIssuanceAccount();

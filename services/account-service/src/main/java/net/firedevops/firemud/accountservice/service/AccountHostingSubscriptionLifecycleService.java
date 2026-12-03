@@ -114,8 +114,8 @@ public final class AccountHostingSubscriptionLifecycleService {
       try {
         unpaid = firstInvoice.observeTerminalUnpaid(invoice, captured.allowsUnassignedIntent());
       } catch (StripeException | IllegalStateException unproven) {
-        return new TransitionResult(
-            requestId, Outcome.RECONCILING, 0, "UNPAID_CANCELLATION_UNCONFIRMED");
+        // The owner can still replay an exact cancellation committed by another invocation.
+        unpaid = null;
       }
     }
     TerminalUnpaidObservation retainedObservation = unpaid;

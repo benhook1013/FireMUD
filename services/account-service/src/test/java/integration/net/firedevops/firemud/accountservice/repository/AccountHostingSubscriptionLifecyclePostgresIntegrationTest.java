@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
+import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.RecoveryTiming;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.Status;
@@ -2066,6 +2067,46 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
+  void unconfirmedProviderReadReplaysTheExactConcurrentUnpaidCancellation() {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout = prepareFirstInvoice(f);
+    UUID creationId = checkout.invoice().creationRequestId();
+    UUID cancellationId = UUID.randomUUID();
+    long version =
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .ownerRowVersion(
+                        checkout.invoice().subscriptionId(), checkout.invoice().ownerAccountId()));
+    one(c, "SELECT pg_sleep_until(?::timestamptz)", f.clock().instant().atOffset(ZoneOffset.UTC));
+    f.transport().json = response(f, "canceled");
+    var winner =
+        new java.util.concurrent.atomic.AtomicReference<
+            AccountHostingSubscriptionLifecycleRepository.TransitionResult>();
+    f.terminalInvoiceTransport()
+        .duringRead(() -> {
+          winner.set(
+              f.service()
+                  .reconcileUnpaidFirstInvoiceCancellation(
+                      cancellationId, creationId, version, f.providerId()));
+          f.terminalInvoiceTransport().terminalInvoiceStatus("open");
+        });
+
+    var replay =
+        f.service()
+            .reconcileUnpaidFirstInvoiceCancellation(
+                cancellationId, creationId, version, f.providerId());
+
+    assertThat(winner.get().outcome()).isEqualTo(Outcome.COMMITTED);
+    assertThat(replay).isEqualTo(winner.get());
+    assertThat(count(c, "subscription_lifecycle_receipts")).isOne();
+    assertThat(count(c, "subscription_first_invoice_unclaimed_unpaid_evidence")).isOne();
+  }
+
+  @Test
   void unclaimedFirstInvoiceCancellationKeepsAmbiguityHeldThenReleasesExactReservation() {
     Context c = context("1046.1");
     Fixture f = fixture(c);
@@ -2164,6 +2205,36 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();
 
     f.terminalInvoiceTransport().terminalIntentUnassigned(false);
+    c.setup()
+        .execute(
+            """
+            CREATE FUNCTION shorten_unclaimed_observation_window() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.expires_at := NEW.expires_at - interval '1 second';
+                RETURN NEW;
+            END;
+            $$
+            """);
+    c.setup()
+        .execute(
+            """
+            CREATE TRIGGER zz_shorten_unclaimed_observation_window
+            BEFORE INSERT ON subscription_first_invoice_unclaimed_unpaid_evidence
+            FOR EACH ROW EXECUTE FUNCTION shorten_unclaimed_observation_window()
+            """);
+    assertSqlState(
+        "23514",
+        "Unclaimed first-invoice release requires exact fresh terminal unpaid evidence",
+        () ->
+            f.service()
+                .reconcileUnpaidFirstInvoiceCancellation(
+                    cancellationId, creationId, version, f.providerId()));
+    assertThat(firstInvoiceImage(c)).isEqualTo(linkedCheckout);
+    c.setup()
+        .execute(
+            "DROP TRIGGER zz_shorten_unclaimed_observation_window ON subscription_first_invoice_unclaimed_unpaid_evidence");
+
     var committed =
         f.service()
             .reconcileUnpaidFirstInvoiceCancellation(
@@ -2208,6 +2279,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .containsExactly(
             invoiceRead,
             invoiceRead,
+            invoiceRead,
+            "/v1/payment_intents/" + checkout.invoice().paymentIntentId(),
             invoiceRead,
             "/v1/payment_intents/" + checkout.invoice().paymentIntentId());
     assertThat(f.terminalInvoiceTransport().confirmations()).isZero();
@@ -3011,6 +3084,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                           checkout.invoice().subscriptionId(),
                           checkout.invoice().ownerAccountId()));
     } else {
+      Instant consentSecond = Instant.ofEpochSecond(f.clock().instant().getEpochSecond() + 1);
+      f.clock().advanceToAtLeast(consentSecond.plusMillis(500));
       var dispatch =
           checkout.prepareConfirmationDispatch(
               CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
@@ -3018,10 +3093,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       expectedRowVersion = dispatch.expectedRowVersion();
     }
     // The controlled clock can start ahead of PostgreSQL in a fast fixture setup.
-    one(
-        c,
-        "SELECT pg_sleep_until(?::timestamptz)",
-        f.clock().instant().atOffset(ZoneOffset.UTC));
+    one(c, "SELECT pg_sleep_until(?::timestamptz)", f.clock().instant().atOffset(ZoneOffset.UTC));
     UUID cancellationId = UUID.randomUUID();
     f.transport().json = response(f, "canceled");
     assertThat(
@@ -3187,6 +3259,51 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     checkout.invoice().subscriptionId(),
                     early.payloadSha256()));
     assertThat(count(c, "subscription_first_invoice_late_paid_event_replays")).isOne();
+
+    if (!noSendWitness) {
+      var normalTime = f.clock().instant();
+      var beforeConsent = consent.toInstant().minusMillis(1);
+      String sameSecondPayload =
+          signed
+              .payload()
+              .replace("evt_", "evt_same_second_early_receipt_")
+              .replace(
+                  "\"created\":" + verified.eventCreatedAtEpochSeconds() + ",",
+                  "\"created\":" + consent.toEpochSecond() + ",");
+      StripeHostingWebhookVerifier.VerifiedEvent firstDelivery;
+      // Authenticate the delivery at its original controlled receipt time.
+      f.clock().advance(Duration.between(normalTime, beforeConsent));
+      try {
+        var sameSecond = checkout.signWebhookPayload(sameSecondPayload);
+        firstDelivery = checkout.verifier().verify(sameSecond.payload(), sameSecond.signature());
+        in(c, () -> new StripeEventInboxRepository(c.dsl()).retainOrReplay(firstDelivery));
+      } finally {
+        f.clock().advanceToAtLeast(normalTime);
+      }
+      assertThat(firstDelivery.eventCreatedAtEpochSeconds()).isEqualTo(consent.toEpochSecond());
+      assertThat(
+              one(
+                      c,
+                      "SELECT received_at FROM stripe_event_inbox WHERE provider_event_id = ?",
+                      firstDelivery.providerEventId())
+                  .get(0, OffsetDateTime.class)
+                  .toInstant())
+          .isEqualTo(beforeConsent)
+          .isBefore(consent.toInstant());
+      assertSqlState(
+          "23514",
+          "Late first-invoice payment event predates original consent",
+          () ->
+              c.setup()
+                  .execute(
+                      "INSERT INTO subscription_first_invoice_late_paid_event_replays "
+                          + "(provider_event_id, subscription_id, event_payload_digest) VALUES (?, ?, ?)",
+                      firstDelivery.providerEventId(),
+                      checkout.invoice().subscriptionId(),
+                      firstDelivery.payloadSha256()));
+      assertThat(count(c, "subscription_first_invoice_late_paid_conflicts")).isOne();
+      assertThat(count(c, "subscription_first_invoice_late_paid_event_replays")).isOne();
+    }
 
     checkout.status("requires_confirmation");
     int providerReadsBeforeReplay = checkout.providerReads();

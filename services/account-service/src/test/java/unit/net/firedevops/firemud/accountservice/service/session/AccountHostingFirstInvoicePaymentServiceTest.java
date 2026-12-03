@@ -89,6 +89,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
           return observed;
         });
+    when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, observed))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
@@ -134,6 +135,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false, true);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice)).thenReturn(observed);
+    when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ofMillis(1));
     when(payments.retainSignedOutcome(event, observed))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
@@ -156,7 +158,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     delivery.verify(payments).classifySignedEvent(event);
     delivery.verify(payments).completed(subscriptionId, lifecycleRequestId);
     delivery.verify(provider).observe(invoice);
+    delivery.verify(payments).signedSuccessObservationClockDelay(observed);
     delivery.verify(payments).retainSignedOutcome(event, observed);
+    verify(provider).observe(invoice);
     delivery
         .verify(lifecycle)
         .reconcile(
@@ -184,6 +188,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.classifySignedEvent(event))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
+    when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, observed))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
@@ -210,10 +215,32 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 "COMMITTED", confirmationId, null));
 
     verify(provider).observe(invoice);
+    verify(payments).signedSuccessObservationClockDelay(observed);
     verify(payments).retainSignedOutcome(event, observed);
     verify(provider, never()).confirm(any(), any(), any());
     verify(inbox, times(2)).retainOrReplay(event);
     verify(payments, times(3)).completed(subscriptionId, lifecycleRequestId);
+  }
+
+  @Test
+  void signedSuccessAheadOfDatabaseBeyondBoundStaysHeld() throws Exception {
+    var candidate = signedCandidate();
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
+    when(provider.observe(candidate.invoice())).thenReturn(observed);
+    when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ofSeconds(2));
+
+    assertThatThrownBy(() -> service.completeSigned("signed", "header"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("The original signed observation is ahead of PostgreSQL");
+
+    verify(provider).observe(candidate.invoice());
+    verify(payments, never()).retainSignedOutcome(any(), any());
+    verifyNoInteractions(lifecycle);
   }
 
   @Test
@@ -294,6 +321,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
     when(provider.observe(invoice)).thenReturn(observed);
+    when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, observed))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
@@ -531,9 +559,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(payments, times(0)).claimCommand(eq(dispatch), eq(account), any());
   }
 
-  @Test
-  void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff()
-      throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff(
+      boolean bearerExpiresAfterAuthorization) throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -571,9 +600,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             net.firedevops.firemud.accountservice.repository
                 .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
     when(payments.claimCommand(dispatch, account, transportBudget)).thenReturn(claim);
-    org.mockito.Mockito.doThrow(new IllegalStateException("final authorization refused"))
-        .when(payments)
-        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    String refusal =
+        bearerExpiresAfterAuthorization ? "original bearer expired" : "final authorization refused";
+    if (bearerExpiresAfterAuthorization) {
+      org.mockito.Mockito.doThrow(new IllegalStateException(refusal))
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    } else {
+      org.mockito.Mockito.doThrow(new IllegalStateException(refusal))
+          .when(payments)
+          .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    }
     when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
           java.util.function.Supplier<
@@ -599,13 +636,19 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 evidenceId,
                 acceptedTupleDigest))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessage("final authorization refused");
+        .hasMessage(refusal);
 
     verify(payments)
         .prepareConfirmation(
             account, requestId, subscription, expectedRowVersion, acceptedTupleDigest, proof);
     verify(payments).claimCommand(dispatch, account, transportBudget);
-    verify(payments).authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    var finalAuthorization = inOrder(payments, actors);
+    finalAuthorization
+        .verify(payments)
+        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    finalAuthorization
+        .verify(actors, times(bearerExpiresAfterAuthorization ? 1 : 0))
+        .requireCurrentOriginalToken(actor);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
@@ -727,7 +770,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
 
-    verify(payments).validateHandoffAuthorization(dispatch, account, proof);
+    var disclosure = inOrder(payments, actors);
+    disclosure.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
+    disclosure.verify(actors).requireCurrentOriginalToken(actor);
     assertThat(now.get()).isEqualTo(validUntil);
   }
 

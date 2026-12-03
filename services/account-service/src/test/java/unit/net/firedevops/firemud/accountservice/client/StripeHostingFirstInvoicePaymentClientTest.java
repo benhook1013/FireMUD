@@ -29,6 +29,7 @@ import java.util.stream.Stream;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.OperationType;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.CommandClaim;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingPlanQuote;
@@ -745,6 +746,39 @@ class StripeHostingFirstInvoicePaymentClientTest {
               assertThat(observation.transportBudgetExhausted()).isTrue();
             });
     verify(claimedCommand).takePermission(dispatch);
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
+  void exactSqlTransportRefusalCarriesDatabaseObservationWithoutPost() {
+    var transport =
+        new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
+    var provider = client(transport);
+    var dispatch = dispatch();
+    UUID requestId = UUID.randomUUID();
+    when(dispatch.requestId()).thenReturn(requestId);
+    var claimedCommand = claim();
+    Instant observedAt = dispatch.validUntil().minus(provider.confirmationTransportBudget());
+    var refused = mock(ClaimTransportBudgetRefused.class);
+    when(refused.observedAtFor(claimedCommand)).thenReturn(observedAt);
+
+    assertThatThrownBy(() ->
+            provider.confirm(
+                dispatch,
+                () -> claimedCommand,
+                claim -> {
+                  assertThat(claim).isSameAs(claimedCommand);
+                  throw refused;
+                }))
+        .isInstanceOfSatisfying(
+            StripeHostingFirstInvoicePaymentClient.TransportBudgetBeforePost.class,
+            observation -> {
+              assertThat(observation.requestId()).isEqualTo(requestId);
+              assertThat(observation.observedAt()).isEqualTo(observedAt);
+              assertThat(observation.transportBudgetExhausted()).isTrue();
+            });
+
+    verify(refused).observedAtFor(claimedCommand);
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
 
