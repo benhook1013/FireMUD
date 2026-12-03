@@ -321,6 +321,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             () -> successor.installForTransition(original.transitionId, original.worldRequest))
         .isInstanceOf(IllegalStateException.class);
     var completedSql = sqlImage();
+    long completedFenceSequence = regionFenceSequence();
     var recovered = successor.resumeCompletedTransfer(failure, deadline());
     assertThat(recovered.status).isEqualTo(durable);
     assertThat(recovered.grant.tokenCorrelation()).isEqualTo(durable.leaseTokenCorrelation());
@@ -328,8 +329,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         .isEqualTo(completed);
     assertThat(fixture.dsl().fetchOne(transferByOriginalFence, durable.executorFence())).isNull();
     assertThat(sqlImage()).isEqualTo(completedSql);
+    assertThat(regionFenceSequence()).isEqualTo(completedFenceSequence);
     assertThat(successor.resumeCompletedTransfer(failure, deadline()).status).isEqualTo(durable);
     assertThat(sqlImage()).isEqualTo(completedSql);
+    assertThat(regionFenceSequence()).isEqualTo(completedFenceSequence);
     var restarted =
         CanonicalGameplayRegionLeaseOwnerFactory.compose(
             fixture.dsl(),
@@ -745,6 +748,20 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             installerSql, CLOCK, repository, capacityOwner(), receiver);
+    var resolver = org.mockito.Mockito.spy(sources.resolver);
+    var resumeWorldReads = new java.util.concurrent.atomic.AtomicInteger();
+    var refuseFinalWorldRead = new AtomicBoolean();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              if (refuseFinalWorldRead.get() && resumeWorldReads.incrementAndGet() == 2) {
+                throw new IllegalStateException("Controlled final World source unavailable");
+              }
+              return invocation.callRealMethod();
+            })
+        .when(resolver)
+        .resolve(
+            org.mockito.ArgumentMatchers.eq(original.worldRequest),
+            org.mockito.ArgumentMatchers.any(io.grpc.Deadline.class));
     var owner =
         CanonicalGameplayRegionLeaseOwnerFactory.compose(
             installerSql,
@@ -752,7 +769,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             ownerUri,
             catalog,
             incarnation,
-            sources.resolver,
+            resolver,
             new net.firedevops.firemud.common.runtime.RuntimeIdentity(
                 "game-session-service",
                 "empty-transfer-successor",
@@ -771,17 +788,39 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                     null, original.transitionId, original.worldRequest, transfer, deadline()));
     assertThat(failedOnce).isTrue();
     var installed = statusRepository.find(original.source).orElseThrow();
-    var successor = owner.resumeCompletedTransfer(interrupted, deadline());
+    long fenceSequence = regionFenceSequence();
     if (fault == EmptyHandoffFault.BEFORE_INSTALL_COMMIT) {
       assertThat(installed).isEqualTo(original.status);
+      refuseFinalWorldRead.set(true);
+      try {
+        assertThatThrownBy(() -> owner.resumeCompletedTransfer(interrupted, deadline()))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Controlled final World source unavailable");
+      } finally {
+        refuseFinalWorldRead.set(false);
+      }
+      assertThat(statusRepository.find(original.source)).contains(installed);
+      assertThat(regionFenceSequence()).isEqualTo(fenceSequence);
+    }
+    var successor = owner.resumeCompletedTransfer(interrupted, deadline());
+    if (fault == EmptyHandoffFault.BEFORE_INSTALL_COMMIT) {
       assertThat(successor.status.executorFence()).isGreaterThan(installed.executorFence());
+      assertThat(regionFenceSequence()).isEqualTo(fenceSequence + 1);
     } else {
       assertThat(successor.status).isEqualTo(installed);
+      assertThat(regionFenceSequence()).isEqualTo(fenceSequence);
     }
     assertThat(
             fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
         .isZero();
     return successor;
+  }
+
+  private long regionFenceSequence() {
+    return fixture
+        .dsl()
+        .fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
+        .get(0, Long.class);
   }
 
   @Test
@@ -1307,11 +1346,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                     + " execution_digest=?",
                 controlledCapacity.digest())
             .get(0, String.class);
-    long sequence =
-        fixture
-            .dsl()
-            .fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
-            .get(0, Long.class);
+    long sequence = regionFenceSequence();
     failRetention.set(false);
     var successor = contender.resumeCompletedTransfer(incomplete, deadline());
     assertThat(admin.get(leaseKey)).containsExactly(retainedContenderGrant);
@@ -1320,12 +1355,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(completed.get("transfer_id", UUID.class)).isEqualTo(transferId);
     assertThat(completed.get("intent_digest", String.class)).isEqualTo(intent);
     assertThat(completed.get("state", String.class)).isEqualTo("COMPLETED");
-    assertThat(
-            fixture
-                .dsl()
-                .fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
-                .get(0, Long.class))
-        .isEqualTo(sequence + 1);
+    assertThat(regionFenceSequence()).isEqualTo(sequence + 1);
     assertThat(
             inventory
                 .readRegionTransferOriginalSource(fixture.transitionId(), retained)
@@ -1359,12 +1389,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
         .contains(successor.status);
-    assertThat(
-            fixture
-                .dsl()
-                .fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
-                .get(0, Long.class))
-        .isEqualTo(sequence + 1);
+    assertThat(regionFenceSequence()).isEqualTo(sequence + 1);
   }
 
   private net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus

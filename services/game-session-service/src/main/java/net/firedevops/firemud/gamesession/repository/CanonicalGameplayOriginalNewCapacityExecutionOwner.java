@@ -1162,8 +1162,17 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayRegionOwnerTransferRepository.Item item,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       long deadline) {
+    return fenceForTransfer(item, dispatch, deadline, null);
+  }
+
+  TransferFence fenceForTransfer(
+      CanonicalGameplayRegionOwnerTransferRepository.Item item,
+      CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
+      long deadline,
+      Runnable beforeApply) {
     if (budget == null)
-      return within(deadline, owner -> owner.fenceForTransfer(item, dispatch, deadline));
+      return within(
+          deadline, owner -> owner.fenceForTransfer(item, dispatch, deadline, beforeApply));
     budget.check();
     if (dispatch.hasReceipt(item)) {
       var execution = item.execution();
@@ -1181,7 +1190,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       }
       long result =
           finalOwner.applyTransferReceipt(
-              execution, item.candidate(), item.assignment(), dispatch, deadline);
+              execution, item.candidate(), item.assignment(), dispatch, deadline, beforeApply);
       if (result == CAPACITY_EXECUTION_COMMITTED_OBSERVED) {
         retainCommittedBeforeCleanup(execution.request(), execution.reservation(), deadline);
       } else if (result == CAPACITY_EXECUTION_CLOSED_OBSERVED) {
@@ -1212,6 +1221,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     exact(row, execution);
     CanonicalGameplayCapacityEvidenceBudget.requireCharge(
         sql(), execution, item.assignment().tenantGameplayTag());
+    if (beforeApply != null) beforeApply.run();
     long result =
         scopedFinalOwner()
             .fenceCapacityExecutionOnce(

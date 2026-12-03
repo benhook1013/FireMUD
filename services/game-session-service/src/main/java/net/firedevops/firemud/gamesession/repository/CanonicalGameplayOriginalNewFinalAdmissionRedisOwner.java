@@ -479,9 +479,20 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       long deadline) {
+    return applyTransferReceipt(execution, candidate, assignment, dispatch, deadline, null);
+  }
+
+  long applyTransferReceipt(
+      OriginalNewCapacityExecution execution,
+      CanonicalGameplayOriginalNewCandidate candidate,
+      CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
+      CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
+      long deadline,
+      Runnable beforeApply) {
     if (!dispatch.sealed()) throw unavailable();
     ReceiptResult result =
-        receiptAction("APPLY_ONCE", execution, candidate, assignment, dispatch, deadline);
+        receiptAction(
+            "APPLY_ONCE", execution, candidate, assignment, dispatch, deadline, null, beforeApply);
     return result.code();
   }
 
@@ -494,7 +505,14 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       StatefulRedisConnection<byte[], byte[]> retainedConnection) {
     ReceiptResult result =
         receiptAction(
-            "OBSERVE", execution, candidate, assignment, dispatch, deadline, retainedConnection);
+            "OBSERVE",
+            execution,
+            candidate,
+            assignment,
+            dispatch,
+            deadline,
+            retainedConnection,
+            null);
     return result.code();
   }
 
@@ -505,7 +523,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       long deadline) {
-    return receiptAction(action, execution, candidate, assignment, dispatch, deadline, null);
+    return receiptAction(action, execution, candidate, assignment, dispatch, deadline, null, null);
   }
 
   private ReceiptResult receiptAction(
@@ -515,7 +533,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       long deadline,
-      StatefulRedisConnection<byte[], byte[]> retainedConnection) {
+      StatefulRedisConnection<byte[], byte[]> retainedConnection,
+      Runnable beforeApply) {
     requireNoAmbientTransaction();
     if (retainedConnection != null && !"OBSERVE".equals(action)) throw unavailable();
     if (scopedConnection == null)
@@ -529,7 +548,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                   assignment,
                   dispatch,
                   deadline,
-                  retainedConnection));
+                  retainedConnection,
+                  beforeApply));
     requireAssignment(assignment, candidate);
     requireExecutionBinding(candidate, execution);
     RedisScriptDescriptor descriptor = catalog.require("game-session.region-transfer-receipt.v1");
@@ -604,10 +624,16 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         }
       } else {
         nonce = dispatch.sealedNonce();
-        if ("APPLY_ONCE".equals(action))
+        if ("APPLY_ONCE".equals(action)) {
           // Once the mutation window closes, an exact applied receipt can still be observed.
-          actualAction =
-              remaining > 1 && dispatch.claimApply(claimCutoffNanos) ? "APPLY" : "OBSERVE";
+          actualAction = "OBSERVE";
+          if (remaining > 1) {
+            // This check occurs before the irreversible SQL claim. The region grant and
+            // tenant receipt occupy different Redis slots, so the APPLY cutoff remains separate.
+            if (beforeApply != null) beforeApply.run();
+            if (dispatch.claimApply(claimCutoffNanos)) actualAction = "APPLY";
+          }
+        }
       }
       final String submittedAction = actualAction;
       final long submittedDeadline = remaining <= 0 ? redisNow : Math.addExact(redisNow, remaining);

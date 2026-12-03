@@ -523,7 +523,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 awaitBlockedQuery(
                     backendPid(lock), "game_session_region_runtime_status", handoff, 2_000))
             .as("handoff reached the blocked region status read")
-            .isTrue();
+            .isPositive();
         assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(7, TimeUnit.SECONDS)))
             .as("five-second handoff cap plus 750 ms scheduling allowance")
             .isLessThanOrEqualTo(5750);
@@ -543,6 +543,72 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(
             fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
         .isZero();
+  }
+
+  @Test
+  void resumedTransferRefusesNewApplyWhenSuccessorGrantExpiresBeforeClaim() throws Exception {
+    repairAccountMember();
+    bridge();
+    var original = regionBinding.installation();
+    var leaseKey = ascii(original.grant.key());
+    var grantExpired = new java.util.concurrent.atomic.AtomicBoolean();
+    var scopedSql =
+        org.jooq.impl.DSL.using(
+            fixture
+                .dsl()
+                .configuration()
+                .derive(
+                    new org.jooq.impl.DefaultExecuteListener() {
+                      @Override
+                      public void executeEnd(org.jooq.ExecuteContext context) {
+                        String sql = context.sql();
+                        if (sql != null && sql.contains(" SET fence_prepare_seal=")) {
+                          grantExpired.set(Boolean.TRUE.equals(admin.pexpire(leaseKey, 0L)));
+                        }
+                      }
+                    }));
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(scopedSql, CLOCK, tags);
+    var receiver =
+        new CanonicalGameplayControlledRegionTransferObservationFixture()
+            .receiver(repository, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            scopedSql, CLOCK, repository, capacityOwner(), receiver);
+    var transferId =
+        repository.within(
+            deadline(), ignored -> repository.begin(original.source, original.status));
+    assertThat(transferId).isNotNull();
+    assertThat(admin.pexpire(leaseKey, 0L)).isTrue();
+    var capacityKey = ascii(capacityKey(tags.assignmentForTransition(fixture.transitionId())));
+    byte[] before = admin.dump(capacityKey);
+
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
+                fixture.dsl(),
+                ownerClient,
+                ownerUri,
+                catalog,
+                original,
+                sources.resolver,
+                transfer,
+                deadline()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining("CanonicalGameplayRegionLeaseRedisOwner.requireCurrent");
+
+    assertThat(grantExpired).isTrue();
+    var retained =
+        fixture
+            .dsl()
+            .fetchSingle(
+                "SELECT fence_prepare_seal, fence_apply_issued"
+                    + " FROM game_session_region_owner_transfer_item WHERE transfer_id=?",
+                transferId);
+    assertThat(retained.get("fence_prepare_seal", UUID.class)).isNotNull();
+    assertThat(retained.get("fence_apply_issued", Boolean.class)).isFalse();
+    assertThat(admin.dump(capacityKey)).containsExactly(before);
+    assertThat(
+            new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
+        .contains(original.status);
   }
 
   @Test
@@ -909,13 +975,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         lockTable(lock, "game_session_canonical_binding_inventory_clock");
         int blockerPid = backendPid(lock);
         locked.countDown();
-        assertThat(
-                awaitBlockedQuery(
-                    blockerPid, "game_session_canonical_binding_inventory_clock", handoff, 2_000))
-            .as("PostgreSQL blocked the selected committed inventory read")
-            .isTrue();
         int blockedBackendPid =
-            blockedBackendPid(blockerPid, "game_session_canonical_binding_inventory_clock");
+            awaitBlockedQuery(
+                blockerPid, "game_session_canonical_binding_inventory_clock", handoff, 2_000);
+        assertThat(blockedBackendPid)
+            .as("PostgreSQL returned the PID of the selected blocked inventory read")
+            .isPositive();
         assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(6, TimeUnit.SECONDS)))
             .as("four-second handoff cutoff plus 650 ms scheduling allowance")
             .isLessThanOrEqualTo(4650);
@@ -973,7 +1038,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     }
   }
 
-  private static boolean awaitBlockedQuery(
+  private static int awaitBlockedQuery(
       int blockerPid, String table, Future<?> handoff, long waitMillis) throws Exception {
     long stopAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis);
     try (var connection =
@@ -989,30 +1054,11 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
       probe.setString(2, table);
       while (System.nanoTime() < stopAt && !handoff.isDone()) {
         try (var rows = probe.executeQuery()) {
-          if (rows.next()) return true;
+          if (rows.next()) return rows.getInt(1);
         }
         Thread.sleep(10);
       }
-      return false;
-    }
-  }
-
-  private static int blockedBackendPid(int blockerPid, String table) throws Exception {
-    try (var connection =
-            java.sql.DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-        var probe =
-            connection.prepareStatement(
-                "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
-                    + " AND state='active' AND ? = ANY(pg_blocking_pids(pid))"
-                    + " AND position(? in query) > 0 LIMIT 1")) {
-      probe.setQueryTimeout(1);
-      probe.setInt(1, blockerPid);
-      probe.setString(2, table);
-      try (var rows = probe.executeQuery()) {
-        if (!rows.next()) throw new AssertionError("Blocked inventory backend disappeared");
-        return rows.getInt(1);
-      }
+      return -1;
     }
   }
 

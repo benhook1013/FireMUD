@@ -643,9 +643,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     .satisfies(row -> assertThat(row.get("account_send_skipped_at")).isNotNull()));
         org.awaitility.Awaitility.await()
             .atMost(2, TimeUnit.SECONDS)
-            .untilAsserted(() ->
+            .until(() -> {
+              try {
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                    CLOCK, Long.MAX_VALUE, operation -> null));
+                    CLOCK, Long.MAX_VALUE, operation -> null);
+                return true;
+              } catch (
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable
+                      unavailable) {
+                return false;
+              }
+            });
       } finally {
         allowCommitReturn.countDown();
         allowSettlementRetry.countDown();
@@ -746,6 +754,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           assertThat(probe.get())
               .isInstanceOf(
                   CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+          var slotsField =
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.class.getDeclaredField(
+                  "OPERATIONS");
+          slotsField.setAccessible(true);
+          var slots = (java.util.concurrent.Semaphore) slotsField.get(null);
+          org.awaitility.Awaitility.await()
+              .atMost(5, TimeUnit.SECONDS)
+              .untilAsserted(() -> assertThat(slots.availablePermits()).isEqualTo(1));
         } finally {
           releaseOtherSlots.complete(null);
         }
