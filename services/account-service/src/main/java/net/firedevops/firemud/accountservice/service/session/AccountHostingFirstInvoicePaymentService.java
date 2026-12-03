@@ -5,6 +5,7 @@ import static net.firedevops.firemud.accountservice.repository.AccountHostingSub
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
@@ -154,6 +155,7 @@ public final class AccountHostingFirstInvoicePaymentService {
               var evidence =
                   reauthentication.requireCurrentBillingEvidenceLocked(
                       reauthenticationEvidenceId, actor.accountId(), requestId);
+              requireCompatibleBillingWindow(evidence);
               reauthentication.validateAndConsumeLocked(
                   evidence,
                   actor.accountId(),
@@ -189,6 +191,7 @@ public final class AccountHostingFirstInvoicePaymentService {
               var evidence =
                   reauthentication.requireCurrentBillingEvidenceLocked(
                       reauthenticationEvidenceId, actor.accountId(), authorizationRequestId);
+              requireCompatibleBillingWindow(evidence);
               reauthentication.validateAndConsumeLocked(
                   evidence,
                   actor.accountId(),
@@ -205,6 +208,16 @@ public final class AccountHostingFirstInvoicePaymentService {
                   evidence);
             });
     return dispatch(bearer, prepared);
+  }
+
+  private void requireCompatibleBillingWindow(AccountRecentReauthenticationEvidence evidence) {
+    // The evidence values have already been checked against the locked effective billing policy.
+    Duration billingWindow =
+        Duration.ofSeconds(evidence.recentAgeSeconds() - evidence.maxClockSkewSeconds());
+    if (billingWindow.compareTo(provider.confirmationTransportBudget()) <= 0) {
+      throw new IllegalStateException(
+          "Effective billing reauthentication window must exceed the confirmation transport budget");
+    }
   }
 
   private Handoff dispatch(
@@ -249,7 +262,8 @@ public final class AccountHostingFirstInvoicePaymentService {
                           claim,
                           actor.accountId(),
                           evidence,
-                          provider.confirmationTransportBudget());
+                          provider.confirmationTransportBudget(),
+                          actor.expiresAt());
                       return null;
                     }));
     if (handoff.clientSecret() != null) {

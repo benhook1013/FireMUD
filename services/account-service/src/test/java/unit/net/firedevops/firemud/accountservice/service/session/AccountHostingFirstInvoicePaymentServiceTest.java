@@ -334,6 +334,55 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verifyNoInteractions(provider, inbox, payments, lifecycle);
   }
 
+  @ParameterizedTest
+  @CsvSource({"false, 7, 0", "false, 9, 3", "true, 9, 2", "true, 6, 0"})
+  void billingPolicyWithoutConfirmationHeadroomRefusesConsent(
+      boolean renewal, long ageSeconds, long skewSeconds) throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        authorizationRequestId = renewal ? UUID.randomUUID() : requestId,
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(ageSeconds);
+    when(proof.maxClockSkewSeconds()).thenReturn(skewSeconds);
+    when(reauthentication.requireCurrentBillingEvidenceLocked(
+            evidenceId, account, authorizationRequestId))
+        .thenReturn(proof);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
+
+    assertThatThrownBy(
+            () -> {
+              if (renewal) {
+                service.renew(
+                    "bearer",
+                    subscription,
+                    requestId,
+                    authorizationRequestId,
+                    4,
+                    1,
+                    evidenceId,
+                    "tuple");
+              } else {
+                service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple");
+              }
+            })
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("billing reauthentication window must exceed");
+    verify(reauthentication, never()).validateAndConsumeLocked(any(), any(), any(), any());
+    verifyNoInteractions(payments);
+    verify(provider, never()).confirm(any(), any(), any());
+  }
+
   @Test
   void renewedProofIsConsumedForItsOwnIdentityAndClaimRechecksCurrentOwnerAfterProviderReads()
       throws Exception {
@@ -352,6 +401,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return action.apply(actor);
         });
     var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
     when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, authorization))
         .thenReturn(proof);
     var prepared = mock(ConfirmationDispatch.class);
@@ -394,7 +444,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
-  void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff()
+  void finalDispatchAuthorizationUsesExactClaimActorEvidenceBudgetAndBearerExpiry()
       throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
@@ -404,6 +454,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     String acceptedTupleDigest = "sha256:" + "d".repeat(64);
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account);
+    var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
+    when(actor.expiresAt()).thenReturn(bearerExpiry);
     when(actors.withCurrentAccount(eq("bearer"), any()))
         .thenAnswer(call -> {
           java.util.function.Function<
@@ -412,6 +464,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return action.apply(actor);
         });
     var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
     when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
         .thenReturn(proof);
     var prepared = mock(ConfirmationDispatch.class);
@@ -433,7 +486,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.claimCommand(dispatch, account, transportBudget)).thenReturn(claim);
     org.mockito.Mockito.doThrow(new IllegalStateException("final authorization refused"))
         .when(payments)
-        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
     when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
           java.util.function.Supplier<
@@ -465,7 +518,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .prepareConfirmation(
             account, requestId, subscription, expectedRowVersion, acceptedTupleDigest, proof);
     verify(payments).claimCommand(dispatch, account, transportBudget);
-    verify(payments).authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
+    verify(payments)
+        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
@@ -486,6 +540,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return action.apply(actor);
         });
     var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
     when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
         .thenReturn(proof);
     var dispatch = mock(ConfirmationDispatch.class);
@@ -495,6 +550,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", proof))
         .thenReturn(dispatch);
     when(payments.readDispatch(dispatch, account)).thenReturn(dispatch);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
     var providerHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(providerHandoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
     var currentAuthorizationVersion = new AtomicLong(1);
@@ -553,6 +609,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return result;
         });
     var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
     when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
         .thenReturn(proof);
     var dispatch = mock(ConfirmationDispatch.class);
@@ -562,6 +619,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", proof))
         .thenReturn(dispatch);
     when(payments.readDispatch(dispatch, account)).thenReturn(dispatch);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
     var providerHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(providerHandoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
     when(provider.confirm(eq(dispatch), any(), any())).thenReturn(providerHandoff);

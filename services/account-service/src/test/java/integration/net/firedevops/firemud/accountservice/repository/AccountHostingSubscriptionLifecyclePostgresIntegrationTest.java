@@ -39,6 +39,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingSubscripti
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.Status;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReconciliationLimits;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionTerminalResolution.AuthorizedActor;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionTerminalResolution.Request;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
@@ -1064,8 +1065,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var claim = paidClaim(f);
     assertThatThrownBy(() ->
             f.service()
-                .reconcile(UUID.randomUUID(), f.creation().requestId(), 1, f.providerId(), null))
-        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
+                .reconcile(
+                    claim.lifecycleRequestId(),
+                    f.creation().requestId(),
+                    claim.expectedRowVersion() - 1,
+                    f.providerId(),
+                    null))
+        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
+        .hasMessage("Pending claim owner/customer/instrument/subscription fence rejected");
     assertThat(f.transport().reads).isZero();
     var wrongOwner =
         new AccountSubscriptionCreateRequest(
@@ -1288,20 +1295,17 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
 
   @Test
   void realInitialCanceledEvidenceRetiresOnlyItsHoldAndCommittedReceiptCannotBeDetached() {
-    Context c = context("1041");
+    Context c = context("1041.8");
     Fixture f = fixture(c);
-    f.transport().json = response(f, "canceled");
-    var claim = claim(f);
+    var canceled = commitInitialProviderCancellation(f);
     assertThat(
-            f.service()
-                .reconcile(
-                    UUID.randomUUID(),
-                    f.creation().requestId(),
-                    2,
-                    f.providerId(),
-                    claim.attemptId())
-                .outcome())
-        .isEqualTo(Outcome.COMMITTED);
+            one(
+                    c,
+                    "SELECT current_receipt_request_id FROM subscription WHERE subscription_id = ?",
+                    f.creation().subscriptionId())
+                .get("current_receipt_request_id", UUID.class))
+        .isEqualTo(canceled.requestId());
+    assertThat(count(c, "subscription_lifecycle_receipts")).isOne();
     assertThat(f.service().readCurrent(f.creation().tenantId()).gameplayAvailable()).isFalse();
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isOne();
     assertThat(
@@ -1390,25 +1394,32 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   @Test
   void canceledReceiptsReturnFreshNegativeProjectionAfterOriginalObservationAgeWithoutMutation() {
     for (boolean providerCanceled : new boolean[] {true, false}) {
-      Context c = context("1041");
+      Context c = context("1041.8");
       Fixture f = fixture(c);
-      f.transport().json =
-          providerCanceled
-              ? response(f, "canceled")
-              : response(f, "active")
-                  .replace(
-                      "\"cancel_at\":null",
-                      "\"cancel_at\":" + f.clock().instant().getEpochSecond());
+      int checkpoints;
+      if (providerCanceled) {
+        commitInitialProviderCancellation(f);
+        checkpoints = 1;
+      } else {
+        activate(f);
+        assertThat(f.service().readCurrent(f.creation().tenantId()).gameplayAvailable()).isTrue();
+        Instant cancellation =
+            Instant.ofEpochSecond(f.clock().instant().plusSeconds(2).getEpochSecond());
+        f.transport().json =
+            response(f, "active")
+                .replace("\"cancel_at\":null", "\"cancel_at\":" + cancellation.getEpochSecond());
+        refresh(f);
+        f.clock().advance(Duration.between(f.clock().instant(), cancellation));
+        refresh(f);
+        checkpoints = 3;
+      }
       String originalFacts = f.transport().json;
-      activateUnpaidTerminal(f);
-      var receipt =
-          one(
-              c,
-              "SELECT row_to_json(r)::text AS value, xmin::text AS xmin FROM subscription_lifecycle_receipts r");
-      var authority =
-          one(
-              c,
-              "SELECT row_to_json(a)::text AS value, xmin::text AS xmin FROM account_tenant_authority_source_records a");
+      String receiptRows =
+          "SELECT row_to_json(r)::text AS value, xmin::text AS xmin FROM subscription_lifecycle_receipts r ORDER BY request_id";
+      String authorityRow =
+          "SELECT row_to_json(a)::text AS value, xmin::text AS xmin FROM account_tenant_authority_source_records a WHERE tenant_uuid = ?";
+      var receipts = c.setup().fetch(receiptRows).intoMaps();
+      var authority = one(c, authorityRow, f.creation().tenantId());
       for (int laterRead = 0; laterRead < 2; laterRead++) {
         f.clock().advance(Duration.ofSeconds(30));
         var canceled = f.service().readCurrent(f.creation().tenantId());
@@ -1418,7 +1429,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         assertThat(canceled.allowNewGameplayBindings()).isFalse();
         assertThat(canceled.allowNewInstanceStarts()).isFalse();
         assertThat(canceled.validUntil()).isEqualTo(f.clock().instant().plusSeconds(15));
-        assertThat(canceled.tenantBillingSequence()).isOne();
+        assertThat(canceled.tenantBillingSequence()).isEqualTo(checkpoints);
       }
       // An aged terminal receipt is not permission to turn unknown or changed facts into denial.
       f.transport().duringRead = () -> f.clock().advance(Duration.ofSeconds(15));
@@ -1431,19 +1442,11 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
               AccountHostingSubscriptionLifecycleService.EntitlementUnavailableException.class);
       f.transport().json = originalFacts;
       assertThat(f.service().readCurrent(f.creation().tenantId()).gameplayAvailable()).isFalse();
-      assertThat(
-              one(
-                  c,
-                  "SELECT row_to_json(r)::text AS value, xmin::text AS xmin FROM subscription_lifecycle_receipts r"))
-          .isEqualTo(receipt);
-      assertThat(
-              one(
-                  c,
-                  "SELECT row_to_json(a)::text AS value, xmin::text AS xmin FROM account_tenant_authority_source_records a"))
-          .isEqualTo(authority);
-      assertThat(count(c, "account_tenant_entitlement_outbox_events")).isOne();
-      assertThat(count(c, "account_authority_outbox_events")).isOne();
-      assertThat(count(c, "subscription_lifecycle_receipts")).isOne();
+      assertThat(c.setup().fetch(receiptRows).intoMaps()).isEqualTo(receipts);
+      assertThat(one(c, authorityRow, f.creation().tenantId())).isEqualTo(authority);
+      assertThat(count(c, "account_tenant_entitlement_outbox_events")).isEqualTo(checkpoints);
+      assertThat(count(c, "account_authority_outbox_events")).isEqualTo(checkpoints);
+      assertThat(count(c, "subscription_lifecycle_receipts")).isEqualTo(checkpoints);
       assertThat(count(c, "subscription_provider_terminal_resolutions"))
           .isEqualTo(providerCanceled ? 1 : 0);
     }
@@ -1804,7 +1807,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             c,
             "SELECT row_to_json(s)::text AS value, xmin::text AS xmin FROM subscription s WHERE subscription_id = ?",
             f.creation().subscriptionId());
-    configuration(c).target("1041").load().migrate();
+    Flyway current = configuration(c).load();
+    current.migrate();
+    current.validate();
     assertThat(
             one(
                 c,
@@ -1820,6 +1825,16 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var currentHistory =
         c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
     assertThat(currentHistory.subList(0, afterHistory.size())).isEqualTo(afterHistory);
+    assertThat(currentHistory.subList(afterHistory.size(), currentHistory.size()))
+        .anySatisfy(row -> {
+          assertThat(row.get("version")).isEqualTo("1041.8");
+          assertThat(row.get("script"))
+              .isEqualTo("V1041.8__require_dispatch_bound_first_invoice_custody.sql");
+          assertThat(row.get("checksum")).isNotNull();
+          assertThat(row.get("success")).isEqualTo(true);
+        });
+    assertThat(count(c, "subscription_provider_dispatch_claim")).isZero();
+    assertThat(count(c, "subscription_provider_history")).isZero();
     assertThat(count(c, "subscription_first_invoices")).isZero();
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();
     assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
@@ -2388,18 +2403,23 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isEqualTo(Outcome.COMMITTED);
   }
 
-  private static void activateUnpaidTerminal(Fixture f) {
+  private static TransitionResult commitInitialProviderCancellation(Fixture f) {
     var claim = claim(f);
-    assertThat(
-            f.service()
-                .reconcile(
-                    UUID.randomUUID(),
-                    f.creation().requestId(),
-                    claim.subscriptionRowVersion(),
-                    f.providerId(),
-                    claim.attemptId())
-                .outcome())
-        .isEqualTo(Outcome.COMMITTED);
+    var prepared =
+        in(f.context(), () -> f.owner().prepareProviderDispatch(claim, UUID.randomUUID()));
+    var dispatch = in(f.context(), () -> f.owner().readProviderDispatch(prepared));
+    assertThat(dispatch.initialCallAllowed()).isTrue();
+    f.transport().json = response(f, "canceled");
+    var result =
+        f.service()
+            .reconcile(
+                UUID.randomUUID(),
+                f.creation().requestId(),
+                dispatch.claim().subscriptionRowVersion(),
+                f.providerId(),
+                dispatch.claim().attemptId());
+    assertThat(result.outcome()).isEqualTo(Outcome.COMMITTED);
+    return result;
   }
 
   private static void refresh(Fixture f) {

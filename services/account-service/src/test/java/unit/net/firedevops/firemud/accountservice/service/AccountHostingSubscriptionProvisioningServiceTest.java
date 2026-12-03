@@ -333,18 +333,20 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
   @ParameterizedTest
   @CsvSource({
-    "true, false, 2500, 2500",
-    "false, false, 2500, 2500",
-    "false, true, 2500, 2500",
-    "true, true, 2500, 2500",
-    "true, true, 2400, 2500",
-    "true, true, 2500, 2400"
+    "true, false, 2500, 2500, usd",
+    "false, false, 2500, 2500, usd",
+    "false, true, 2500, 2500, usd",
+    "true, true, 2500, 2500, usd",
+    "true, true, 2400, 2500, usd",
+    "true, true, 2500, 2400, usd",
+    "true, true, 2500, 2500, eur"
   })
   void firstInvoiceNeedsIndependentMatchingReadbackAndDefersOnlyWithNoRetainedMapping(
       boolean retentionWriteSucceeded,
       boolean hasReadback,
       long readbackAmount,
-      long observedAmount)
+      long observedAmount,
+      String readbackCurrency)
       throws Exception {
     var readbacks = new AtomicInteger();
     var commitCountAtRetention = new AtomicInteger(-1);
@@ -383,7 +385,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(observed.paymentIntentId()).thenReturn("pi_exact");
       when(observed.amount()).thenReturn(observedAmount);
       when(observed.currency()).thenReturn("usd");
-      var readback = retainedInvoice(scopeId, readbackAmount);
+      var readback = retainedInvoice(scopeId, readbackAmount, readbackCurrency);
       assertThat(readback).isNotSameAs(mapping);
       when(firstInvoices.findAwaitingPayment(claim))
           .thenAnswer(call -> {
@@ -408,7 +410,10 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     }
 
     var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
-    if (hasReadback && readbackAmount == 2500L && observedAmount == readbackAmount) {
+    if (hasReadback
+        && readbackAmount == 2500L
+        && observedAmount == readbackAmount
+        && readbackCurrency.equals("usd")) {
       assertThat(result)
           .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(mapping));
     } else {
@@ -427,6 +432,11 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   private static AccountHostingFirstInvoicePayment retainedInvoice(UUID scopeId, long amount) {
+    return retainedInvoice(scopeId, amount, "usd");
+  }
+
+  private static AccountHostingFirstInvoicePayment retainedInvoice(
+      UUID scopeId, long amount, String currency) {
     var capturedAt = Instant.parse("2026-11-10T00:00:00Z");
     return new AccountHostingFirstInvoicePayment(
         scopeId,
@@ -441,7 +451,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         "in_exact",
         "pi_exact",
         amount,
-        "usd",
+        currency,
         "sha256:" + "a".repeat(64),
         "price_exact",
         1L,

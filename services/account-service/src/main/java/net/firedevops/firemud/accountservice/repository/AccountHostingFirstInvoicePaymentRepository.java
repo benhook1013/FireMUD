@@ -167,9 +167,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (dsl.execute(
             "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version ="
                 + " row_version + 1 WHERE request_id = ? AND phase = 'CLAIMED' AND last_attempt_id"
-                + " = ?",
+                + " = ? AND clock_timestamp() < ?::timestamptz",
             creation.requestId(),
-            dispatch.claim().attemptId())
+            dispatch.claim().attemptId(),
+            utc(dispatch.claim().expiresAt()))
         != 1) throw awaitingPaymentRefused();
     return Objects.requireNonNull(find(invoice.subscriptionId()));
   }
@@ -629,7 +630,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       CommandClaim claim,
       UUID actor,
       AccountRecentReauthenticationEvidence evidence,
-      Duration transportBudget) {
+      Duration transportBudget,
+      Instant bearerExpiresAt) {
     transaction();
     long budgetMillis = requireTransportBudgetMillis(transportBudget);
     if (claim.dispatch != dispatch || claim.available.get()) throw refused();
@@ -641,12 +643,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             WHERE request_id = ? AND subscription_id = ? AND authorization_request_id = ?
               AND created_transaction_id <> txid_current()
               AND clock_timestamp() + (?::bigint * interval '1 millisecond') < ?::timestamptz
+              AND clock_timestamp() < ?::timestamptz
             """,
             dispatch.requestId(),
             dispatch.invoice().subscriptionId(),
             dispatch.authorizationRequestId(),
             budgetMillis,
-            utc(dispatch.validUntil()));
+            utc(dispatch.validUntil()),
+            utc(bearerExpiresAt));
     if (currentClaim == null) throw refused();
   }
 
