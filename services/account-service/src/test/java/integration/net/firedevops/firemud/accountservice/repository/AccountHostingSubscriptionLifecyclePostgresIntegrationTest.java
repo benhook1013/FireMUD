@@ -684,10 +684,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.clock(),
             f.owner());
     var dispatch =
-        checkout.prepareConfirmationDispatch(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+        checkout.prepareConfirmationDispatch(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     // Advance only the database clock enough to distinguish the two clocks without
     // waiting for the full reauthentication window to expire.
-    one(c, "SELECT pg_sleep(0.25)");
+    var frozenAppNow = f.clock().instant();
+    one(
+        c,
+        "SELECT pg_sleep(LEAST(3, GREATEST(0, EXTRACT(EPOCH FROM (?::timestamptz - clock_timestamp())))))",
+        frozenAppNow.plusMillis(250).atOffset(ZoneOffset.UTC));
     var databaseNow =
         one(c, "SELECT clock_timestamp() AS now")
             .get(0, java.time.OffsetDateTime.class)
@@ -696,7 +701,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(databaseRemaining).isGreaterThan(Duration.ZERO);
     Duration authorizationWindow = Duration.ofMillis(databaseRemaining.toMillis() + 100);
     assertThat(authorizationWindow).isGreaterThan(databaseRemaining);
-    assertThat(Duration.between(f.clock().instant(), dispatch.validUntil()))
+    assertThat(Duration.between(frozenAppNow, dispatch.validUntil()))
         .as("the frozen application clock has more time than the command budget")
         .isGreaterThan(authorizationWindow);
     var refused =
