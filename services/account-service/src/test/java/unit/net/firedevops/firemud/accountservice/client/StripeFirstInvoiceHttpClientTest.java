@@ -42,12 +42,14 @@ class StripeFirstInvoiceHttpClientTest {
     var bodyBytesObserved = new AtomicBoolean();
     var stopPeer = new AtomicBoolean();
     var initialBodyBytesDelivered = new CompletableFuture<Void>();
+    var loopbackSetupTimeout = Duration.ofSeconds(8);
+    var bodyTimeout = Duration.ofSeconds(2);
     try (var server = new ServerSocket();
         var serverExecutor = Executors.newSingleThreadExecutor();
-        var transport = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build()) {
+        var transport = HttpClient.newBuilder().connectTimeout(loopbackSetupTimeout).build()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
-      server.setSoTimeout(5_000);
-      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), Duration.ofSeconds(2));
+      server.setSoTimeout(Math.toIntExact(loopbackSetupTimeout.toMillis()));
+      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), bodyTimeout);
       var observedTransport = mock(HttpClient.class);
       when(observedTransport.sendAsync(
               any(HttpRequest.class),
@@ -55,13 +57,18 @@ class StripeFirstInvoiceHttpClientTest {
           .thenAnswer(invocation -> {
             HttpRequest request = invocation.getArgument(0);
             HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
+            // Start the client's body wait only after the real peer has sent body bytes.
+            var loopbackRequest =
+                HttpRequest.newBuilder(request, (name, value) -> true)
+                    .timeout(loopbackSetupTimeout)
+                    .build();
             var exchange =
                 transport.sendAsync(
-                    request,
+                    loopbackRequest,
                     response ->
                         observeBodyBytes(
                             handler.apply(response), bodyBytesObserved, initialBodyBytesDelivered));
-            initialBodyBytesDelivered.get(2, TimeUnit.SECONDS);
+            initialBodyBytesDelivered.get(loopbackSetupTimeout.toMillis(), TimeUnit.MILLISECONDS);
             return exchange;
           });
       ReflectionTestUtils.setField(client, "transport", observedTransport);
@@ -75,7 +82,7 @@ class StripeFirstInvoiceHttpClientTest {
       var peerClosed =
           serverExecutor.submit(() -> {
             try (var peer = server.accept()) {
-              peer.setSoTimeout(5_000);
+              peer.setSoTimeout(Math.toIntExact(loopbackSetupTimeout.toMillis()));
               var inbound =
                   new BufferedReader(
                       new InputStreamReader(peer.getInputStream(), StandardCharsets.US_ASCII));
@@ -124,7 +131,7 @@ class StripeFirstInvoiceHttpClientTest {
           });
       try {
         assertTimeoutPreemptively(
-            Duration.ofSeconds(5),
+            loopbackSetupTimeout.plus(bodyTimeout).plusSeconds(2),
             () ->
                 assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
                     .isInstanceOf(ApiConnectionException.class)

@@ -638,6 +638,14 @@ public final class CanonicalHostingSubscriptionTestFixture {
                     .status())
             .isEqualTo("succeeded");
         assertThat(transport.confirmations).isOne();
+        UUID retainedProviderKey =
+            dsl.fetchSingle(
+                    "SELECT provider_idempotency_id FROM subscription_first_invoice_confirmations"
+                        + " WHERE request_id = ? AND subscription_id = ?",
+                    dispatch.requestId(),
+                    invoice.subscriptionId())
+                .get(0, UUID.class);
+        assertThat(transport.confirmationIdempotencyKey).isEqualTo(retainedProviderKey.toString());
         return dispatch;
       } catch (StripeException failure) {
         throw new IllegalStateException("Controlled confirmation failed", failure);
@@ -710,6 +718,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final Clock clock;
     private String status = "requires_confirmation";
     private int confirmations;
+    private String confirmationIdempotencyKey;
     private String confirmationStatus = "succeeded";
     private volatile String confirmedSuccessPayload;
 
@@ -788,7 +797,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
         json = intent(status);
       } else if (path.equals("/v1/payment_intents/" + intentId + "/confirm")) {
         assertThat(method).isEqualTo(RequestMethod.POST);
-        assertThat(options.getIdempotencyKey()).isNotBlank();
+        confirmationIdempotencyKey = options.getIdempotencyKey();
+        assertThat(confirmationIdempotencyKey).isNotBlank();
         assertThat(params)
             .containsEntry("payment_method", instrument.providerPaymentMethodId())
             .containsEntry("use_stripe_sdk", true);

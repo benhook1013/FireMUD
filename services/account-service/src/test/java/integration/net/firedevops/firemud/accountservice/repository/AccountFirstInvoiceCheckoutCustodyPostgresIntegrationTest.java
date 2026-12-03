@@ -55,9 +55,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "First invoice and exact awaiting-payment custody must commit together");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_provider_link_custody");
             });
     assertClaimedWithoutInvoice(fixture);
   }
@@ -91,9 +90,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "First invoice and exact awaiting-payment custody must commit together");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_provider_link_custody");
             });
     assertClaimedWithoutInvoice(fixture);
     assertThat(
@@ -147,6 +145,92 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                 .queryForObject(
                     "SELECT count(*) FROM subscription_provider_history", Integer.class))
         .isZero();
+  }
+
+  @Test
+  void provisioningProviderLinkRequiresTheExactAtomicInvoiceCheckout(@TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    UUID attemptId = UUID.randomUUID();
+    var claim =
+        fixture
+            .transaction()
+            .execute(status ->
+                fixture.lifecycleRepository().claim(fixture.creation().requestId(), 1, attemptId));
+    assertThat(claim).isNotNull();
+    assertThat(claim.disposition())
+        .isEqualTo(
+            net.firedevops.firemud.accountservice.repository
+                .AccountHostingSubscriptionLifecycleRepository.Disposition.CLAIMED);
+
+    String providerId = "sub_" + UUID.randomUUID().toString().replace("-", "");
+    assertThatThrownBy(() ->
+            fixture
+                .transaction()
+                .executeWithoutResult(status -> {
+                  fixture
+                      .jdbc()
+                      .update(
+                          """
+                          INSERT INTO subscription_provider_history
+                              (provider_subscription_id, subscription_id, operation_kind,
+                               request_id, provider_operation_id, role, effective_at, evidence_digest)
+                          VALUES (?, ?, 'SUBSCRIPTION_PROVISIONING', ?, ?, 'canonical',
+                                  clock_timestamp(), ?)
+                          """,
+                          providerId,
+                          fixture.creation().subscriptionId(),
+                          fixture.creation().requestId(),
+                          fixture.creation().subscriptionProvisioningRequestId(),
+                          "sha256:" + "a".repeat(64));
+                  fixture
+                      .jdbc()
+                      .update(
+                          "UPDATE subscription SET provider_subscription_id = ?, row_version = row_version + 1 WHERE subscription_id = ? AND provider_subscription_id IS NULL",
+                          providerId,
+                          fixture.creation().subscriptionId());
+                }))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getMessage())
+                  .contains(
+                      "Canonical provisioning provider linkage must commit with exact first-invoice checkout");
+            });
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT provider_subscription_id FROM subscription WHERE subscription_id = ?",
+                    String.class,
+                    fixture.creation().subscriptionId()))
+        .isNull();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_provider_history", Integer.class))
+        .isZero();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT phase FROM subscription_provisioning_work WHERE request_id = ?",
+                    String.class,
+                    fixture.creation().requestId()))
+        .isEqualTo("CLAIMED");
+  }
+
+  @Test
+  void initialConsentRejectsDispatchOrVersionOneOutsideExactCommit(@TempDir Path custodyRoot) {
+    var staleDispatch = fixture(custodyRoot);
+    stampInitialDispatchInEarlierTransaction(staleDispatch);
+    assertInitialConsentCustodyRejected(staleDispatch);
+
+    var missingVersionOne = fixture(custodyRoot);
+    rewriteInitialAuthorizationVersionForTest(missingVersionOne);
+    assertInitialConsentCustodyRejected(missingVersionOne);
   }
 
   @Test
@@ -417,6 +501,89 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             CREATE TRIGGER a_shorten_original_consent_for_test
             BEFORE INSERT ON subscription_first_invoice_confirmations
             FOR EACH ROW EXECUTE FUNCTION shorten_original_consent_for_test();
+            """);
+  }
+
+  private static void assertInitialConsentCustodyRejected(
+      CanonicalHostingSubscriptionTestFixture.Fixture fixture) {
+    assertThatThrownBy(() ->
+            fixture
+                .awaitFirstInvoice()
+                .prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getMessage())
+                  .contains(
+                      "Initial first-invoice consent must commit with its exact dispatch and authorization version 1");
+            });
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_first_invoice_confirmations", Integer.class))
+        .isZero();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_first_invoice_dispatches", Integer.class))
+        .isZero();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_first_invoice_authorizations",
+                    Integer.class))
+        .isZero();
+    assertThat(fixture.awaitFirstInvoice().confirmations()).isZero();
+  }
+
+  private static void stampInitialDispatchInEarlierTransaction(
+      CanonicalHostingSubscriptionTestFixture.Fixture fixture) {
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE FUNCTION stamp_initial_dispatch_in_earlier_transaction() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.created_transaction_id := txid_current() - 1;
+                RETURN NEW;
+            END;
+            $$;
+            """);
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE TRIGGER zz_stamp_initial_dispatch_in_earlier_transaction
+            BEFORE INSERT ON subscription_first_invoice_dispatches
+            FOR EACH ROW EXECUTE FUNCTION stamp_initial_dispatch_in_earlier_transaction();
+            """);
+  }
+
+  private static void rewriteInitialAuthorizationVersionForTest(
+      CanonicalHostingSubscriptionTestFixture.Fixture fixture) {
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE FUNCTION rewrite_initial_authorization_version_for_test() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.authorization_version := 2;
+                RETURN NEW;
+            END;
+            $$;
+            """);
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE TRIGGER zz_rewrite_initial_authorization_version_for_test
+            BEFORE INSERT ON subscription_first_invoice_authorizations
+            FOR EACH ROW EXECUTE FUNCTION rewrite_initial_authorization_version_for_test();
             """);
   }
 

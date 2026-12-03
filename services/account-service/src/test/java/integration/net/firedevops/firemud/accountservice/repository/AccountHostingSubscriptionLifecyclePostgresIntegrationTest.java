@@ -419,6 +419,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     claim -> {
                       throw new AssertionError("Expired consent must not authorize dispatch");
                     }))
+        .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("consent");
     assertThat(checkout.confirmations()).isOne();
     assertThat(count(c, "subscription_first_invoice_dispatches")).isOne();

@@ -229,9 +229,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     String reason = "RETRY_BUDGET_EXHAUSTED";
+    var retained = new RetainedSuccess(candidate.requestId(), lifecycleRequestId, true, reason);
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.candidateForSignedEvent(event)).thenReturn(Optional.of(candidate));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false);
+    when(payments.retainedSuccess(invoice.subscriptionId()))
+        .thenReturn(Optional.empty(), Optional.of(retained));
     when(provider.observe(invoice)).thenReturn(observed);
     when(lifecycle.reconcile(
             lifecycleRequestId,
@@ -248,6 +251,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThat(completion.requestId()).isEqualTo(candidate.requestId());
     assertThat(completion.reason()).isEqualTo(reason);
     assertThat(repeated).isEqualTo(completion);
+    verify(provider).observe(invoice);
+    verify(payments).retainSignedSuccess(event, observed);
     verify(lifecycle, never()).readCurrent(invoice.tenantId());
     verify(payments, times(2)).completed(invoice.subscriptionId(), lifecycleRequestId);
     verify(lifecycle, times(2))

@@ -199,6 +199,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var dispatch = mock(ProviderDispatch.class);
     var claim = mock(ProvisioningClaim.class);
     var quote = new AccountHostingPlanQuote("basic", "price_exact", 1, 1, 1, 1);
+    var policy = new AccountHostingBillingPolicyRepository.Policy("price_exact", 1, 1, 2400, "usd");
     var providerOperationId = UUID.randomUUID();
     when(creation.requestId()).thenReturn(invoice.creationRequestId());
     when(creation.subscriptionId()).thenReturn(invoice.subscriptionId());
@@ -267,6 +268,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     if (fresh) {
       assertThat(repository.retainAwaitingPayment(dispatch, "sub_exact", observation))
           .isSameAs(invoice);
+      String quoteDigest = quote.digest();
+      String policyDigest = policy.digest();
+      UUID attemptId = claim.attemptId();
       verify(dsl)
           .execute(
               startsWith("INSERT INTO subscription_provider_history"),
@@ -276,6 +280,42 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               eq(providerOperationId),
               eq(storedNow),
               anyString());
+      verify(dsl)
+          .execute(
+              startsWith("INSERT INTO subscription_first_invoices"),
+              eq(invoice.subscriptionId()),
+              eq(invoice.creationRequestId()),
+              eq(invoice.tenantId()),
+              eq(invoice.ownerAccountId()),
+              eq(invoice.paymentInstrumentId()),
+              eq(invoice.instrumentVersion()),
+              eq(invoice.providerSubscriptionId()),
+              eq(invoice.providerCustomerId()),
+              eq(invoice.providerPaymentMethodId()),
+              eq(invoice.invoiceId()),
+              eq(invoice.paymentIntentId()),
+              eq(invoice.amount()),
+              eq(invoice.currency()),
+              eq(quoteDigest),
+              eq(invoice.providerPriceId()),
+              eq(invoice.providerQuantity()),
+              eq(invoice.billingPolicyVersion()),
+              eq(policyDigest),
+              eq(invoice.livemode()),
+              eq(storedNow),
+              eq(invoice.expiresAt().atOffset(ZoneOffset.UTC)),
+              anyString());
+      verify(dsl)
+          .execute(
+              startsWith("UPDATE subscription SET provider_subscription_id"),
+              eq("sub_exact"),
+              eq(invoice.subscriptionId()),
+              eq(1L));
+      verify(dsl)
+          .execute(
+              startsWith("UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT'"),
+              eq(invoice.creationRequestId()),
+              eq(attemptId));
     } else {
       assertThatThrownBy(() -> repository.retainAwaitingPayment(dispatch, "sub_exact", observation))
           .isInstanceOf(FenceRejectedException.class);
@@ -345,6 +385,36 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(claim.takePermission(dispatch)).isFalse();
     assertThat(f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET))
         .isNull();
+  }
+
+  @Test
+  void changedReservedInstrumentCannotConsumeCommandClaim() {
+    var f = new RenewalFixture();
+    var prepared = f.renew();
+    var dispatch = f.repository.readDispatch(prepared, f.invoice.ownerAccountId());
+    f.reservedInstrumentCurrent = false;
+
+    assertThatThrownBy(
+            () -> f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.commandClaimed).isFalse();
+  }
+
+  @Test
+  void changedReservedInstrumentAfterClaimCannotAuthorizeProviderDispatch() {
+    var f = new RenewalFixture();
+    var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
+    var claim = f.repository.claimCommand(dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET);
+    assertThat(claim.takePermission(dispatch)).isTrue();
+    f.reservedInstrumentCurrent = false;
+
+    assertThatThrownBy(() ->
+            f.repository.authorizeClaimedDispatch(
+                dispatch, claim, f.invoice.ownerAccountId(), f.evidence, COMMAND_BUDGET))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.commandClaimed).isTrue();
   }
 
   @Test
@@ -525,6 +595,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     final AccountHostingFirstInvoicePaymentRepository repository;
     long latestVersion = 1;
     boolean commandClaimed;
+    boolean reservedInstrumentCurrent = true;
     Instant databaseClaimTime = NOW;
 
     RenewalFixture() {
@@ -564,6 +635,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       doReturn(invoice)
           .when(repository)
           .requireOwner(invoice.subscriptionId(), invoice.ownerAccountId());
+      var instrument = mock(Record.class);
       doNothing().when(repository).requireAwaitingPayment(invoice, 3);
       doNothing().when(repository).requireAwaitingPayment(invoice, 4);
       var creation = mock(AccountSubscriptionCreationRecord.class);
@@ -614,6 +686,17 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
           .thenAnswer(call -> {
             String sql = call.getArgument(0);
             Object[] values = (Object[]) call.getRawArguments()[1];
+            if (sql.equals(
+                AccountHostingFirstInvoicePaymentRepository.CURRENT_RESERVED_INSTRUMENT_SQL)) {
+              assertThat(values)
+                  .containsExactly(
+                      invoice.ownerAccountId(),
+                      invoice.paymentInstrumentId(),
+                      invoice.instrumentVersion(),
+                      invoice.providerCustomerId(),
+                      invoice.providerPaymentMethodId());
+              return reservedInstrumentCurrent ? instrument : null;
+            }
             if (sql.contains("account_hosting_billing_policy_current")) return commercial;
             if (sql.contains("FROM subscription_first_invoice_confirmations")) return original;
             if (sql.contains("COALESCE(MAX")) return row(Map.of("version", latestVersion));
