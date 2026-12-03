@@ -558,6 +558,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
             != RedisScriptDescriptor.LossClass.EMPTY_REDIS_COLD_START_OR_RESET) throw unavailable();
     byte[] script = scriptSource(descriptor);
     StatefulRedisConnection<byte[], byte[]> connection = null;
+    Throwable operationFailure = null;
     try {
       commandWaitMillis();
       connection = retainedConnection != null ? retainedConnection : scopedConnection.get();
@@ -666,11 +667,29 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           && code != CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED
           && code != CAPACITY_EXECUTION_COMMITTED_OBSERVED) throw unavailable();
       return new ReceiptResult(code, winner);
+    } catch (RuntimeException | Error failure) {
+      operationFailure = failure;
+      throw failure;
     } finally {
       wipe(script);
-      if (connection != null && retainedConnection == null)
-        scopedClose.accept(
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+      if (connection != null && retainedConnection == null) {
+        var acquiredConnection = connection;
+        closeTransferReceiptConnection(
+            () ->
+                scopedClose.accept(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(
+                        acquiredConnection)),
+            operationFailure);
+      }
+    }
+  }
+
+  static void closeTransferReceiptConnection(Runnable close, Throwable operationFailure) {
+    try {
+      close.run();
+    } catch (RuntimeException | Error closeFailure) {
+      if (operationFailure == null) throw closeFailure;
+      if (operationFailure != closeFailure) operationFailure.addSuppressed(closeFailure);
     }
   }
 

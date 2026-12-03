@@ -3,6 +3,10 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.lettuce.core.KillArgs;
+import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisURI;
+import io.lettuce.core.codec.ByteArrayCodec;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -10,14 +14,18 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
+import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteContext;
@@ -1500,6 +1508,116 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                   .fetchSingle("SELECT count(*) FROM game_session_region_owner_transfer")
                   .get(0, Long.class))
           .isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void retainedTransferReadbackDisconnectBeforeCommitKeepsPredecessor() throws Exception {
+    try (var proof = new TransferSqlProof();
+        var administrator =
+            RedisClient.create(RedisURI.create(REDIS.getHost(), REDIS.getMappedPort(6379)));
+        var redis = administrator.connect(ByteArrayCodec.INSTANCE)) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID transfer = proof.begin();
+      assertThat(proof.captureAndFence(transfer)).hasSize(1);
+      proof.verifyPage(transfer);
+      boolean verified =
+          proof.transfers.within(
+              transferDeadline(), ignored -> proof.transfers.finishVerification(transfer));
+      assertThat(verified).isTrue();
+
+      AtomicBoolean disconnected = new AtomicBoolean();
+      var disconnectAfterOwnerWrite =
+          ExecuteListener.onExecuteEnd(context -> {
+            if (context.sql() != null
+                && context.sql().startsWith("UPDATE game_session_region_runtime_status")
+                && disconnected.compareAndSet(false, true)) {
+              assertThat(redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")))
+                  .isEqualTo(1L);
+            }
+          });
+      var installationSql =
+          DSL.using(
+              proof
+                  .sql
+                  .configuration()
+                  .derive(new DefaultExecuteListenerProvider(disconnectAfterOwnerWrite)));
+      var coordinator =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              installationSql,
+              proof.clock,
+              proof.transfers,
+              proof.capacity(proof.sql),
+              proof.receiver);
+      assertThatThrownBy(() ->
+              coordinator.install(
+                  transfer,
+                  proof.scope,
+                  proof.prior,
+                  "e".repeat(64),
+                  "game-session-service",
+                  "sql-proof-successor",
+                  transferDeadline()))
+          .isInstanceOf(IllegalStateException.class);
+
+      assertThat(disconnected).isTrue();
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+      assertThat(proof.transfers.readCurrent(transfer, 0).controlState()).isEqualTo("FROZEN");
+      assertThat(proof.install(transfer)).isEqualTo(proof.currentOwner());
+    }
+  }
+
+  @Test
+  void successorGrantLossAfterFreezeInsertRollsBackBeforeCommit() throws Exception {
+    try (var proof = new TransferSqlProof();
+        var gate = new TransferInsertGate();
+        var administrator =
+            RedisClient.create(RedisURI.create(REDIS.getHost(), REDIS.getMappedPort(6379)));
+        var redis = administrator.connect(ByteArrayCodec.INSTANCE);
+        ExecutorService worker = Executors.newSingleThreadExecutor()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      var original = proof.region.installation();
+      byte[] leaseKey = ascii(original.grant.key());
+      assertThat(redis.sync().pexpire(leaseKey, 0)).isTrue();
+      var guardedTransfers = proof.transfers(gate.attach(proof.sql));
+      var receiver =
+          new CanonicalGameplayControlledRegionTransferObservationFixture(proof.clock)
+              .receiver(guardedTransfers, proof.tags);
+      var coordinator =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql, proof.clock, guardedTransfers, proof.capacity(proof.sql), receiver);
+
+      var handoff =
+          worker.submit(() ->
+              CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
+                  proof.sql,
+                  proof.redis,
+                  proof.coordinationUri,
+                  RedisScriptCatalog.fromContributions(
+                      List.of(new CanonicalGameplayRegionLeaseRedisScriptContribution())),
+                  original,
+                  proof.upstream.resolver,
+                  coordinator,
+                  transferDeadline()));
+      try {
+        gate.awaitInsert();
+        assertThat(redis.sync().get(leaseKey)).isNotEmpty();
+        assertThat(redis.sync().pexpire(leaseKey, 0)).isTrue();
+      } finally {
+        gate.release();
+      }
+
+      assertThatThrownBy(() -> handoff.get(10, TimeUnit.SECONDS))
+          .isInstanceOf(ExecutionException.class)
+          .hasCauseInstanceOf(
+              CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class);
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle("SELECT count(*) FROM game_session_region_owner_transfer")
+                  .get(0, Long.class))
+          .isZero();
     }
   }
 

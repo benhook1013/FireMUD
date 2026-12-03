@@ -262,48 +262,55 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   UUID begin(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus prior) {
+    return begin(source, prior, null);
+  }
+
+  UUID begin(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      Runnable requireCurrentSuccessorGrant) {
     noSql();
     String sourceDigest = sourceDigest(source, prior);
-    return sql()
-        .transactionResult(configuration -> {
-          var tx = DSL.using(configuration);
-          tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-          requireOldOwner(tx, source, prior);
-          Record old =
-              tx.fetchOne(
-                  "SELECT * FROM " + TRANSFER + " WHERE old_owner_fence=?",
-                  prior.executorFence().longValueExact());
-          if (old != null) {
-            if (!sourceDigest.equals(old.get("source_digest", String.class))
-                || !"FROZEN".equals(old.get("state", String.class))) throw unavailable();
-            return old.get("transfer_id", UUID.class);
-          }
-          if (!exists(
-              tx,
-              "SELECT 1" + PENDING,
+    DSLContext freezeSql =
+        requireCurrentSuccessorGrant == null
+            ? sql()
+            : budget().sqlWithCommitGuard(dsl, requireCurrentSuccessorGrant);
+    return freezeSql.transactionResult(configuration -> {
+      var tx = DSL.using(configuration);
+      tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+      requireOldOwner(tx, source, prior);
+      Record old =
+          tx.fetchOne(
+              "SELECT * FROM " + TRANSFER + " WHERE old_owner_fence=?",
+              prior.executorFence().longValueExact());
+      if (old != null) {
+        if (!sourceDigest.equals(old.get("source_digest", String.class))
+            || !"FROZEN".equals(old.get("state", String.class))) throw unavailable();
+        return old.get("transfer_id", UUID.class);
+      }
+      if (!exists(
+          tx, "SELECT 1" + PENDING, source.tenantId(), source.gameInstanceId(), source.regionId()))
+        return null;
+      UUID id = UUID.randomUUID();
+      String intentDigest = digest(bytes("region-owner-transfer/v1/" + id + "/" + sourceDigest));
+      if (tx.execute(
+              "INSERT INTO "
+                  + TRANSFER
+                  + " (transfer_id,tenant_id,game_instance_id,region_id,region_epoch,old_owner_id,old_owner_fence,old_lease_correlation,source_digest,intent_digest,state)"
+                  + " VALUES (?,?,?,?,?,?,?,?,?,?,'FROZEN')",
+              id,
               source.tenantId(),
               source.gameInstanceId(),
-              source.regionId())) return null;
-          UUID id = UUID.randomUUID();
-          String intentDigest =
-              digest(bytes("region-owner-transfer/v1/" + id + "/" + sourceDigest));
-          if (tx.execute(
-                  "INSERT INTO "
-                      + TRANSFER
-                      + " (transfer_id,tenant_id,game_instance_id,region_id,region_epoch,old_owner_id,old_owner_fence,old_lease_correlation,source_digest,intent_digest,state) VALUES (?,?,?,?,?,?,?,?,?,?,'FROZEN')",
-                  id,
-                  source.tenantId(),
-                  source.gameInstanceId(),
-                  source.regionId(),
-                  prior.regionEpoch(),
-                  prior.ownerInstanceId(),
-                  prior.executorFence().longValueExact(),
-                  prior.leaseTokenCorrelation(),
-                  sourceDigest,
-                  intentDigest)
-              != 1) throw unavailable();
-          return id;
-        });
+              source.regionId(),
+              prior.regionEpoch(),
+              prior.ownerInstanceId(),
+              prior.executorFence().longValueExact(),
+              prior.leaseTokenCorrelation(),
+              sourceDigest,
+              intentDigest)
+          != 1) throw unavailable();
+      return id;
+    });
   }
 
   /**

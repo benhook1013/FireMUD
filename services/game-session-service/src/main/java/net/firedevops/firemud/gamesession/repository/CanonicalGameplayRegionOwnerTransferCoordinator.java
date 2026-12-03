@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
@@ -121,7 +122,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       CanonicalGameplayRegionRuntimeStatus prior,
       long deadline,
       Deadline monotonicDeadline) {
-    return advance(source, prior, deadline, monotonicDeadline, original);
+    return advance(source, prior, deadline, monotonicDeadline, original, null);
   }
 
   /** A bounded step; incomplete progress remains durable and the caller must resume this intent. */
@@ -137,7 +138,22 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       CanonicalGameplayRegionRuntimeStatus prior,
       long deadline,
       Deadline monotonicDeadline) {
-    return advance(source, prior, deadline, monotonicDeadline, null);
+    return advance(source, prior, deadline, monotonicDeadline, null, null);
+  }
+
+  UUID advanceWithSuccessorGrant(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      long deadline,
+      Deadline monotonicDeadline,
+      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
+    return advance(
+        source,
+        prior,
+        deadline,
+        monotonicDeadline,
+        null,
+        Objects.requireNonNull(requireCurrentSuccessorGrant));
   }
 
   private UUID advance(
@@ -145,14 +161,21 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       CanonicalGameplayRegionRuntimeStatus prior,
       long deadline,
       Deadline monotonicDeadline,
-      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original) {
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original,
+      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
     return repository.within(
         deadline,
         monotonicDeadline,
         budget -> {
           if (original != null) repository.requireFrozenOriginal(original, source, prior);
+          Runnable freezeGuard =
+              requireCurrentSuccessorGrant == null
+                  ? null
+                  : () -> requireCurrentSuccessorGrant.accept(budget);
           UUID transfer =
-              original == null ? repository.begin(source, prior) : original.transferId();
+              original == null
+                  ? repository.begin(source, prior, freezeGuard)
+                  : original.transferId();
           if (transfer == null) return null;
           var owner = capacity.forTransferBudget(budget);
           for (var item : repository.capture(transfer)) {
@@ -251,7 +274,13 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                 var proof = repository.qualify(transferId, before, after, inventory.freshness());
                 var installed =
                     new CanonicalGameplayRegionRuntimeStatusRepository(
-                            budget.sqlWithCommitGuard(dsl, proof::requireFresh))
+                            budget.sqlWithCommitGuard(
+                                dsl,
+                                () -> {
+                                  proof.requireFresh();
+                                  reader.requireTransferReadbackConnection();
+                                  proof.requireFresh();
+                                }))
                         .installOwner(
                             source,
                             prior.regionEpoch(),

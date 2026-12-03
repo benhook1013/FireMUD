@@ -53,6 +53,18 @@ class CanonicalGameplayRegionOwnerTransferFreshnessTest {
     assertThat(freshness.isExpired(clock)).isTrue();
   }
 
+  @Test
+  void earliestWallExpiryBoundsTheOperationWhenObservedFirst() {
+    Clock clock = mock(Clock.class);
+    when(clock.millis()).thenReturn(10_000L);
+    var freshness =
+        new CanonicalGameplayRegionOwnerTransferRepository.Freshness(20_000L, expiresIn(900))
+            .limitTo(observation(10_000L, 450))
+            .limitTo(observation(11_000L, 300));
+
+    assertThat(freshness.isExpired(clock)).isTrue();
+  }
+
   private Deadline expiresIn(long millis) {
     return Deadline.after(millis, TimeUnit.MILLISECONDS, ticker);
   }

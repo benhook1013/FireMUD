@@ -641,6 +641,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     .containsEntry("account_send_state", "RELEASED_UNSENT")
                     .containsEntry("account_denial_id", null)
                     .satisfies(row -> assertThat(row.get("account_send_skipped_at")).isNotNull()));
+        org.awaitility.Awaitility.await()
+            .atMost(2, TimeUnit.SECONDS)
+            .untilAsserted(() ->
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                    CLOCK, Long.MAX_VALUE, operation -> null));
       } finally {
         allowCommitReturn.countDown();
         allowSettlementRetry.countDown();
@@ -679,14 +684,16 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             request.targetNamespace(),
             CLOCK)) {
       client.init();
-      var otherSlotsAdmitted = new CountDownLatch(3);
+      int otherSlotCount =
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1;
+      var otherSlotsAdmitted = new CountDownLatch(otherSlotCount);
       var releaseOtherSlots = new CompletableFuture<Void>();
       try (var workers = Executors.newVirtualThreadPerTaskExecutor();
           var context = Context.current().withCancellation()) {
         var busy = new ArrayList<SlotHolder>();
         var probe = new AtomicReference<RuntimeException>();
         try {
-          for (int slot = 0; slot < 3; slot++) {
+          for (int slot = 0; slot < otherSlotCount; slot++) {
             busy.add(startSlotHolder(workers, otherSlotsAdmitted, releaseOtherSlots));
           }
           assertThat(otherSlotsAdmitted.await(2, TimeUnit.SECONDS)).isTrue();

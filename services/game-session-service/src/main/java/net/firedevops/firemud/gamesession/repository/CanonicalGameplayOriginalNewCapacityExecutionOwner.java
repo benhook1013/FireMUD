@@ -1150,6 +1150,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     }
   }
 
+  /** Reauthenticates the same retained session at successor commit admission. */
+  void requireTransferReadbackConnection() {
+    if (transferReadConnection == null || !transferReadConnection.isOpen()) throw unavailable();
+    principal(transferReadConnection.async());
+    if (!transferReadConnection.isOpen()) throw unavailable();
+  }
+
   /** Fences future work without resolving the retained original or its Account capacity hold. */
   TransferFence fenceForTransfer(
       CanonicalGameplayRegionOwnerTransferRepository.Item item,

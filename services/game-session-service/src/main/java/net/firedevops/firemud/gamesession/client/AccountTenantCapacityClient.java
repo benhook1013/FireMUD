@@ -18,6 +18,7 @@ import java.net.URISyntaxException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -162,11 +163,12 @@ public final class AccountTenantCapacityClient
   }
 
   /** Per-call interceptor on the synchronous creating unary RPC. */
-  private static final class CreatingSendBoundary implements ClientInterceptor {
+  private final class CreatingSendBoundary implements ClientInterceptor {
     private final Request request;
     private final SendClaim claim;
     private final Deadline deadline;
     private final Context caller;
+    private final Instant evidenceExpiry;
     private boolean finished;
 
     private CreatingSendBoundary(
@@ -175,6 +177,8 @@ public final class AccountTenantCapacityClient
       this.claim = claim;
       this.deadline = deadline;
       this.caller = caller;
+      // Match the precision of the durable Game Session charge.
+      evidenceExpiry = request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS);
     }
 
     @Override
@@ -186,14 +190,21 @@ public final class AccountTenantCapacityClient
           // Call setup can consume the remaining budget. Only this call can hand the creating
           // request to gRPC, so a stop here proves that the Account handler cannot receive it.
           requireOpen();
-          finish(true);
-          super.sendMessage(message);
+          try {
+            super.sendMessage(message);
+          } finally {
+            // Entry to the delegate makes delivery ambiguous, including on a throw.
+            finish(true);
+          }
         }
       };
     }
 
     private void requireOpen() {
-      Status stopped = localStop(deadline, caller);
+      Status stopped =
+          clock.instant().isBefore(evidenceExpiry)
+              ? localStop(deadline, caller)
+              : Status.DEADLINE_EXCEEDED;
       if (stopped != null) {
         finish(false);
         throw new SendClaimNotInvoked(request, stopped);

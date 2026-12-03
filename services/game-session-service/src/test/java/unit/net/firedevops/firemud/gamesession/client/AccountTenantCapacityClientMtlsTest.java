@@ -484,6 +484,52 @@ class AccountTenantCapacityClientMtlsTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void evidenceExpiryStopsCreatingBodyWithRpcDeadlineStillOpen(boolean duringCallSetup)
+      throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var finishes = new CopyOnWriteArrayList<Boolean>();
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(2));
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
+    Runnable expireEvidence = () -> now.set(request.evidence().expiresAt());
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      if (duringCallSetup) channelFactory.afterCallStart = expireEvidence;
+      long rpcDeadline = request.evidence().expiresAt().plusSeconds(3).toEpochMilli();
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  rpcDeadline,
+                  (wall, monotonic) -> {
+                    if (!duringCallSetup) expireEvidence.run();
+                    return new AccountTenantCapacityClient.SendClaim(
+                        AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, finishes::add);
+                  }))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityClient.SendClaimNotInvoked.class,
+              proof -> {
+                assertThat(proof.matches(request)).isTrue();
+                assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+              });
+      assertThat(finishes).containsExactly(false);
+      assertThat(channelFactory.callsCreated).hasValue(duringCallSetup ? 1 : 0);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
   @Test
   void deadlineFromInvokedCommitDoesNotSupplyAnUninvokedClaimWitness() throws Exception {
     var calls = new AtomicInteger();
@@ -500,7 +546,10 @@ class AccountTenantCapacityClientMtlsTest {
                 observer.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());
               }
             });
-    try (var client = client(server)) {
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    channelFactory.beforeSendMessage = () -> assertThat(finishes).isEmpty();
+    try (var client =
+        client(server, pki.clientProperties(directory, pki.identity("client")), channelFactory)) {
       client.init();
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
@@ -1634,6 +1683,7 @@ class AccountTenantCapacityClientMtlsTest {
     private final AtomicReference<Deadline> capturedDeadline = new AtomicReference<>();
     private final AtomicInteger callsCreated = new AtomicInteger();
     private Runnable afterCallStart;
+    private Runnable beforeSendMessage;
 
     @Override
     public ManagedChannel buildChannel(
@@ -1672,12 +1722,18 @@ class AccountTenantCapacityClientMtlsTest {
       capture.callsCreated.incrementAndGet();
       capture.capturedDeadline.set(callOptions.getDeadline());
       var call = delegate.newCall(methodDescriptor, callOptions);
-      if (capture.afterCallStart == null) return call;
+      if (capture.afterCallStart == null && capture.beforeSendMessage == null) return call;
       return new io.grpc.ForwardingClientCall.SimpleForwardingClientCall<>(call) {
         @Override
         public void start(Listener<ResponseT> listener, Metadata headers) {
           super.start(listener, headers);
-          capture.afterCallStart.run();
+          if (capture.afterCallStart != null) capture.afterCallStart.run();
+        }
+
+        @Override
+        public void sendMessage(RequestT message) {
+          if (capture.beforeSendMessage != null) capture.beforeSendMessage.run();
+          super.sendMessage(message);
         }
       };
     }

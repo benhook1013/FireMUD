@@ -233,6 +233,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     var guardEntered = new CompletableFuture<Thread>();
     var expireGuard = new CountDownLatch(1);
     var commitFailure = new CompletableFuture<Throwable>();
+    var rollbackFailure = new CompletableFuture<Throwable>();
     var callerFailure = new CompletableFuture<Throwable>();
 
     var caller =
@@ -259,8 +260,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                                   java.util.Objects.requireNonNull(scoped.acquire());
                               try {
                                 commitFailure.complete(catchThrowable(connection::commit));
-                                org.assertj.core.api.Assertions.assertThatCode(connection::rollback)
-                                    .doesNotThrowAnyException();
+                                rollbackFailure.complete(catchThrowable(connection::rollback));
                               } finally {
                                 scoped.release(connection);
                               }
@@ -285,6 +285,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     assertThat(worker.join(Duration.ofSeconds(2))).as("physical SQL cleanup finished").isTrue();
     assertThat(commitFailure.get(2, TimeUnit.SECONDS))
         .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+    assertThat(rollbackFailure.get(2, TimeUnit.SECONDS)).isNull();
 
     verify(raw, never()).commit();
     verify(raw).rollback();

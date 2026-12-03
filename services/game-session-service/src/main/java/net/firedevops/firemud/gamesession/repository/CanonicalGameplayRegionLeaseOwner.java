@@ -112,6 +112,11 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRegionOwnerTransferCoordinator transferOwner,
       long absoluteDeadlineMillis) {
     requireNoAmbientTransaction();
+    if (transferOwner == null
+        && !deadlineBoundInstallation
+        && absoluteDeadlineMillis != Long.MAX_VALUE) {
+      throw unavailable();
+    }
     if (!deadlineBoundInstallation || transferOwner != null) {
       return installForTransition(
           existingRegionInstallation,
@@ -533,7 +538,8 @@ final class CanonicalGameplayRegionLeaseOwner {
               readInstallationIncarnation(transferOwner, handoffDeadline, worldDeadline, source));
           handoffRedisOwner.verifyInitializedTimeline(grant, preparation);
           handoffRedisOwner.requireCurrent(grant);
-          pending = qualifyPendingAdvance(pending, handoffDeadline, worldDeadline);
+          pending =
+              qualifyPendingAdvance(pending, handoffRedisOwner, handoffDeadline, worldDeadline);
           transferId = ((QualifiedAdvance) pending.advance()).transferId();
         } catch (RuntimeException failure) {
           throw new TransferCompletionUnconfirmed(pending, failure);
@@ -671,12 +677,23 @@ final class CanonicalGameplayRegionLeaseOwner {
   }
 
   private PendingTransfer qualifyPendingAdvance(
-      PendingTransfer pending, long deadline, Deadline worldDeadline) {
+      PendingTransfer pending,
+      CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner,
+      long deadline,
+      Deadline worldDeadline) {
     var original = ((UnqualifiedAdvance) pending.advance()).original();
     var transferOwner = pending.transferOwner();
     var transferId =
         original == null
-            ? transferOwner.advance(pending.source(), pending.prior(), deadline, worldDeadline)
+            ? transferOwner.advanceWithSuccessorGrant(
+                pending.source(),
+                pending.prior(),
+                deadline,
+                worldDeadline,
+                budget ->
+                    handoffRedisOwner
+                        .forInstallation(clock, budget)
+                        .requireCurrent(pending.grant()))
             : transferOwner.resume(
                 original, pending.source(), pending.prior(), deadline, worldDeadline);
     return pending.afterQualifiedAdvance(transferId);
@@ -754,7 +771,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       }
       handoffRedisOwner.requireCurrent(grant);
       try {
-        continuation = qualifyPendingAdvance(pending, deadline, worldDeadline);
+        continuation = qualifyPendingAdvance(pending, handoffRedisOwner, deadline, worldDeadline);
       } catch (RuntimeException failure) {
         throw new TransferCompletionUnconfirmed(pending, failure);
       }
