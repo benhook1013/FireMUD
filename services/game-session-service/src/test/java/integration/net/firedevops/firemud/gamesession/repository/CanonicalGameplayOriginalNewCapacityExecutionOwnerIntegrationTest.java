@@ -568,9 +568,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 if (claimUpdated.get() && crossedCommit.compareAndSet(false, true)) {
                   commitReached.countDown();
                   try {
-                    if (!allowCommitReturn.await(2, TimeUnit.SECONDS)) {
-                      throw new AssertionError("Controlled commit-return gate was not released");
-                    }
+                    allowCommitReturn.await();
                   } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(

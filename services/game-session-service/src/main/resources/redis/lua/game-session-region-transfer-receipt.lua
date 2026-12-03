@@ -83,14 +83,23 @@ local function exactOutcome()
  if phase=='CLOSED' and fields==3 then return 7 end
  if phase=='COMMITTED' and fields==6 then
   local sha=redis.call('HGET',KEYS[1],'sessionSha1')
-  local at=exactNumber(redis.call('HGET',KEYS[1],'admissionAt'))
-  local untilTime=exactNumber(redis.call('HGET',KEYS[1],'continuityExpiresAt'))
+  local admissionAt=redis.call('HGET',KEYS[1],'admissionAt')
+  local continuityExpiresAt=redis.call('HGET',KEYS[1],'continuityExpiresAt')
+  local at,untilTime=exactNumber(admissionAt),exactNumber(continuityExpiresAt)
   if type(sha)=='string' and #sha==40 and string.match(sha,'^[0-9a-f]+$')
-   and at and untilTime and untilTime>at and untilTime-at<=300000 then return 9 end
+   and at and untilTime and untilTime>at and untilTime-at<=300000 then
+   return 9,sha..':'..admissionAt..':'..continuityExpiresAt
+  end
  end
  return -1
 end
-if state=='APPLIED' then return {exactOutcome(),winner,state} end
+if state=='APPLIED' then
+ local outcome,committedMetadata=exactOutcome()
+ if action=='OBSERVE' and outcome==9 then
+  return {outcome,winner,state,committedMetadata}
+ end
+ return {outcome,winner,state}
+end
 -- Once SQL has issued APPLY, later callers may only observe. A restored PREPARED
 -- receipt is not authority to reapply, even with the same nonce/incarnation.
 if action=='OBSERVE' then return {-1,winner,state} end

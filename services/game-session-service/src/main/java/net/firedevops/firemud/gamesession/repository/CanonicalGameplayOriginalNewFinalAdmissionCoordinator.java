@@ -331,7 +331,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                     requireAccountOpen(atDispatch.accountOpen, source.candidate()),
                     atDispatch.issuerOpen,
                     execution,
-                    absoluteDeadlineMillis)) {
+                    absoluteDeadlineMillis,
+                    atDispatch.regionCurrent.transferFreshness())) {
               requireFinalReadback(
                   source, finalReadback, credential, canonicalSessionDurationMillis);
               // The verified positive effect must acquire its durable receipt and retained
@@ -542,7 +543,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       wipe(observedPayload);
     }
 
-    CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof regionCurrent =
+    CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness regionCurrent =
         regionBridge.revalidateOriginalNewFinalBinding(
             privateRegionInstallation, source, absoluteDeadlineMillis, admissionDeadline);
     return new Currentness(accountOpen, issuerOpen, regionCurrent);
@@ -795,7 +796,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         || !Arrays.equals(
             expected.issuerOpen.exactPhysicalPayload(), current.issuerOpen.exactPhysicalPayload())
         || (!allowCommitRevisionAdvance
-            && !expected.regionCurrent.sameRetainedBindingEvidenceAs(current.regionCurrent))) {
+            && !expected
+                .regionCurrent
+                .proof()
+                .sameRetainedBindingEvidenceAs(current.regionCurrent.proof()))) {
       throw unavailable();
     }
   }
@@ -864,13 +868,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
   private static final class Currentness {
     private final CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen;
     private final CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen;
-    private final CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof
+    private final CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness
         regionCurrent;
 
     private Currentness(
         CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
         CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen,
-        CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof regionCurrent) {
+        CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness regionCurrent) {
       this.accountOpen = accountOpen;
       this.issuerOpen = issuerOpen;
       this.regionCurrent = regionCurrent;

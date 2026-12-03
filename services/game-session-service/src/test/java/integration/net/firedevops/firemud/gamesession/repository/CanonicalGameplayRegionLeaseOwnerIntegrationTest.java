@@ -972,12 +972,12 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  void ordinaryCompanionInventoryConnectionOutlivesCancelledOuterWorker() throws Exception {
+  void ordinaryCompanionInventoryConnectionStaysOwnedDuringCancellation() throws Exception {
     assertOrdinaryCompanionOwnsConnections(true);
   }
 
   @Test
-  void ordinaryCompanionStatusConnectionOutlivesCancelledOuterWorker() throws Exception {
+  void ordinaryCompanionStatusConnectionStaysOwnedDuringCancellation() throws Exception {
     assertOrdinaryCompanionOwnsConnections(false);
   }
 
@@ -1022,6 +1022,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         var release = new java.util.concurrent.CountDownLatch(1);
         var releasedConnection = new java.util.concurrent.CountDownLatch(1);
         var providerReleaseFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        var blockedConnection = new java.util.concurrent.atomic.AtomicReference<Connection>();
+        var blockedDriver =
+            new java.util.concurrent.atomic.AtomicReference<org.postgresql.jdbc.PgConnection>();
+        var retiredBlockedConnection = new java.util.concurrent.CountDownLatch(1);
         var block = new java.util.concurrent.atomic.AtomicBoolean(true);
         var originalProvider = testSchema.dsl().configuration().connectionProvider();
         var originals =
@@ -1048,6 +1052,9 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                                   (unused, statementMethod, statementArguments) -> {
                                     if (statementMethod.getName().startsWith("execute")
                                         && block.compareAndSet(true, false)) {
+                                      blockedConnection.set(raw);
+                                      blockedDriver.set(
+                                          raw.unwrap(org.postgresql.jdbc.PgConnection.class));
                                       entered.countDown();
                                       boolean done = false;
                                       long stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -1091,7 +1098,9 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
           @Override
           public void retire(Connection connection) throws java.sql.SQLException {
-            retireControlledPostgresConnection(originals.get(connection));
+            Connection raw = originals.get(connection);
+            retireControlledPostgresConnection(raw);
+            if (raw == blockedConnection.get()) retiredBlockedConnection.countDown();
           }
         }
         var instrumentedProvider = new InstrumentedConnectionProvider();
@@ -1161,6 +1170,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                         outcome.complete(result);
                       }));
           assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+          assertThat(blockedDriver.get().isClosed()).isFalse();
           assertThat(outcome).isNotCompleted();
           var cancellationStartedAt = System.nanoTime();
           context.cancel(new IllegalStateException("cancel outer installation"));
@@ -1174,8 +1184,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               .isPositive();
           caller.join(5000);
           assertThat(caller.isAlive()).isFalse();
+          assertThat(retiredBlockedConnection.await(5, TimeUnit.SECONDS))
+              .as("cancellation retires the exact loan while its statement worker is blocked")
+              .isTrue();
+          assertThat(blockedDriver.get().isClosed()).isTrue();
           assertThat(lifetime.isDone()).isFalse();
-          assertThat(releasedConnection.await(300, TimeUnit.MILLISECONDS)).isFalse();
+          assertThat(releasedConnection.getCount())
+              .as("physical retirement does not return the loan while the worker is blocked")
+              .isEqualTo(1);
           release.countDown();
           lifetime.get(5, TimeUnit.SECONDS);
           assertThat(providerReleaseFailure.get()).isNull();

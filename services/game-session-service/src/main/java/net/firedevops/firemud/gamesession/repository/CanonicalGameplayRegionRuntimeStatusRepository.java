@@ -843,7 +843,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
             }
             throw unavailable();
           }
-          if (prior == null || !current.equals(prior)) {
+          if (prior == null || current.paused() || !current.equals(prior)) {
             throw new ExistingOwnerReplacementRefused();
           }
           // The caller must hold the fresh Redis grant for this exact region generation.

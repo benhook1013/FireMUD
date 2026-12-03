@@ -809,9 +809,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     Map<String, String> beforeRedis = physicalImage();
     sources.withholdWorldRead = stalledRead;
     Duration handoffBudget = Duration.ofMillis(1500);
+    var handoffStarted = Deadline.after(0, TimeUnit.NANOSECONDS);
     long handoffDeadline = CLOCK.millis() + handoffBudget.toMillis();
+    var originalCutoff = handoffStarted.offset(handoffBudget.toNanos(), TimeUnit.NANOSECONDS);
     var watchdog = Deadline.after(3500, TimeUnit.MILLISECONDS);
-    var originalCutoff = Deadline.after(handoffBudget.toNanos(), TimeUnit.NANOSECONDS);
     // Spend part of the original budget before dispatch to distinguish a reset from propagation.
     Thread.sleep(Duration.ofMillis(150));
     var workers = Executors.newVirtualThreadPerTaskExecutor();

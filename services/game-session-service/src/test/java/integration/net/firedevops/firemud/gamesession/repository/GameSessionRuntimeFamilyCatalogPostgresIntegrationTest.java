@@ -1699,6 +1699,17 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       var original = f.owner().capture(request());
       assertThat(original.catalog().catalogEpoch()).isEqualTo(11);
+      var installedRoutines = f.routines();
+      assertThat(installedRoutines.get("preserve_gs_region_fence_dispatch()"))
+          .contains(
+              "parent.incarnation_digest IS NULL",
+              "parent.incarnation_digest IS DISTINCT FROM NEW.fence_dispatch_incarnation");
+      assertThat(installedRoutines.get("require_gs_region_owner_transfer_custody()"))
+          .contains(
+              "t.new_owner_id=NEW.owner_instance_id",
+              "t.new_owner_fence=NEW.executor_fence",
+              "t.new_lease_correlation=NEW.lease_token_correlation",
+              "t.verification_complete");
       // The SQL generator projects the installed schema and migration inventory.
       // Reconstruct each frontier while its matching generator is installed.
       assertThat(
