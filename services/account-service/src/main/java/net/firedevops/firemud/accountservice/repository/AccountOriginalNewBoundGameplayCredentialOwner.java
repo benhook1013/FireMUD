@@ -8,6 +8,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -27,6 +28,7 @@ import net.firedevops.firemud.accountservice.dto.AccountGameplayAdmissionOrigina
 import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence.SourceKind;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence.TokenIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.CommitDeadline;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.ObservationBudget;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayIssuanceRepository.Genesis;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier.VerifiedCaller;
@@ -211,13 +213,15 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
 
   private IssuedOriginalNew issueChecked(
       String presentedInitialGsACompactJwt, AccountGameplayAdmissionLeaseEvidence requestedLease) {
+    long startedAtNanos = System.nanoTime();
     GrpcPeerIdentity peer = requireGameSessionCaller();
     requireNoAmbientSql();
     Objects.requireNonNull(requestedLease, "Original NEW lease is required");
     VerifiedCaller caller = verifyCaller(presentedInitialGsACompactJwt, peer);
     requireCallerMatchesLease(caller, peer, requestedLease);
 
-    SourceRead initial = readCurrentOriginalSource(caller, requestedLease);
+    ObservationBudget observationBudget = paidObservationBudget(caller, startedAtNanos);
+    SourceRead initial = readCurrentOriginalSource(caller, requestedLease, observationBudget);
     if (initial.operation().state() != State.COMMITTED
         || initial.operation().bindingDecisionId() == null) throw unavailable();
     AccountGameplayAdmissionOriginalAckReceipt receipt =
@@ -254,7 +258,8 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                     expirySeconds));
 
     if (genesis.tokenHash() == null) {
-      genesis = signAndPersistCandidate(caller, requestedLease, receipt, genesis);
+      genesis =
+          signAndPersistCandidate(caller, requestedLease, receipt, genesis, observationBudget);
     }
     if (genesis.tokenHash() == null || genesis.encryptedResultEnvelopeBytes() == null) {
       throw unavailable();
@@ -279,7 +284,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
     final Genesis exactGenesisForCommit = genesis;
     AccountGameplayAdmissionCurrentSources.Observed currentObservation =
-        prepareCurrentOriginalSource(currentCaller, requestedLease);
+        prepareCurrentOriginalSource(currentCaller, requestedLease, observationBudget);
     Genesis committed =
         inWritableSerializableTransaction(dsl -> {
           SourceRead current =
@@ -314,7 +319,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     // The caller receives the result only after Account's issuance row and active identity fence
     // committed together. Opening requires a fresh source and exact active-fence readback.
     return new IssuedOriginalNew(
-        openCommittedResult(currentCaller, requestedLease, receipt, committed),
+        openCommittedResult(currentCaller, requestedLease, receipt, committed, observationBudget),
         receipt,
         initial.operation().bindingDecisionId());
   }
@@ -386,19 +391,21 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       String presentedInitialGsACompactJwt,
       AccountGameplayAdmissionLeaseEvidence requestedLease,
       CommittedCapacityRequest committedCapacityRequest) {
+    long startedAtNanos = System.nanoTime();
     if (finalAdmissionReadClient == null) throw unavailable();
     GrpcPeerIdentity peer = requireGameSessionCaller();
     requireNoAmbientSql();
     VerifiedCaller caller = verifyCaller(presentedInitialGsACompactJwt, peer);
     requireCallerMatchesLease(caller, peer, requestedLease);
-    SourceRead beforeRead = readCurrentOriginalSource(caller, requestedLease);
+    ObservationBudget observationBudget = paidObservationBudget(caller, startedAtNanos);
+    SourceRead beforeRead = readCurrentOriginalSource(caller, requestedLease, observationBudget);
     if (beforeRead.operation().state() != State.COMMITTED
         || beforeRead.operation().bindingDecisionId() == null) throw unavailable();
     AccountGameplayAdmissionOriginalAckReceipt receipt =
         receiptExecutor.read(requestedLease, beforeRead.operation().bindingDecisionId());
     requireExactReceipt(receipt, beforeRead.operation(), requestedLease);
     AccountGameplayAdmissionCurrentSources.Observed beforeGenesisObservation =
-        prepareCurrentOriginalSource(caller, requestedLease);
+        prepareCurrentOriginalSource(caller, requestedLease, observationBudget);
     Genesis beforeGenesis =
         inWritableSerializableTransaction(dsl -> {
           SourceRead current =
@@ -418,8 +425,9 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     OriginalNewCredential storedCredential =
         beforeGenesis.confirmedAdmissionAtMillis() == null
             ? openFrozenCredentialForFinalAdmissionVerification(
-                caller, requestedLease, receipt, beforeGenesis)
-            : openCommittedResult(caller, requestedLease, receipt, beforeGenesis);
+                caller, requestedLease, receipt, beforeGenesis, observationBudget)
+            : openCommittedResult(
+                caller, requestedLease, receipt, beforeGenesis, observationBudget);
     String storedCompactJwt = storedCredential.signedBoundGsACompactJwt();
     String boundTenantId = tenantId(requestedLease).toString();
     try {
@@ -449,7 +457,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         throw unavailable();
       }
       AccountGameplayAdmissionCurrentSources.Observed recoveryObservation =
-          prepareCurrentOriginalSource(currentCaller, requestedLease);
+          prepareCurrentOriginalSource(currentCaller, requestedLease, observationBudget);
       ConfirmedSource recovered =
           inWritableSerializableTransaction(dsl -> {
             SourceRead current =
@@ -511,7 +519,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
 
     AccountGameplayAdmissionCurrentSources.Observed beforeActivationObservation =
-        prepareCurrentOriginalSource(beforeActivationCaller, requestedLease);
+        prepareCurrentOriginalSource(beforeActivationCaller, requestedLease, observationBudget);
     SourceRead beforeActivation =
         inWritableSerializableTransaction(dsl -> {
           SourceRead current =
@@ -549,7 +557,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         stringStringMap(beforeGenesis.membershipVersionCanonicalBytes()));
     String confirmationDigest = confirmationDigest(finalReadback, activation);
     AccountGameplayAdmissionCurrentSources.Observed confirmationObservation =
-        prepareCurrentOriginalSource(currentCaller, requestedLease);
+        prepareCurrentOriginalSource(currentCaller, requestedLease, observationBudget);
     ConfirmedSource confirmed =
         inWritableSerializableTransaction(dsl -> {
           SourceRead current =
@@ -713,7 +721,8 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       VerifiedCaller caller,
       AccountGameplayAdmissionLeaseEvidence lease,
       AccountGameplayAdmissionOriginalAckReceipt receipt,
-      Genesis genesis) {
+      Genesis genesis,
+      ObservationBudget observationBudget) {
     Map<String, Object> tuple = stringObjectMap(genesis.authorityTupleCanonicalBytes());
     Map<String, String> membershipVersion =
         stringStringMap(genesis.membershipVersionCanonicalBytes());
@@ -769,7 +778,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         byte[] exactEnvelope = envelopeBytes.clone();
         try {
           AccountGameplayAdmissionCurrentSources.Observed currentObservation =
-              prepareCurrentOriginalSource(caller, lease);
+              prepareCurrentOriginalSource(caller, lease, observationBudget);
           return inWritableSerializableTransaction(dsl -> {
             SourceRead current = readCurrentOriginalSource(dsl, caller, lease, currentObservation);
             if (current.operation().state() != State.COMMITTED
@@ -813,8 +822,10 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       VerifiedCaller caller,
       AccountGameplayAdmissionLeaseEvidence lease,
       AccountGameplayAdmissionOriginalAckReceipt receipt,
-      Genesis expectedGenesis) {
-    CredentialOpen opened = readCredentialForOpen(caller, lease, receipt, expectedGenesis);
+      Genesis expectedGenesis,
+      ObservationBudget observationBudget) {
+    CredentialOpen opened =
+        readCredentialForOpen(caller, lease, receipt, expectedGenesis, observationBudget);
     requireCommittedRegistryProjection(opened.genesis());
     return openFrozenCredentialResult(lease, receipt, opened.source(), opened.genesis());
   }
@@ -829,8 +840,10 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       VerifiedCaller caller,
       AccountGameplayAdmissionLeaseEvidence lease,
       AccountGameplayAdmissionOriginalAckReceipt receipt,
-      Genesis expectedGenesis) {
-    CredentialOpen opened = readCredentialForOpen(caller, lease, receipt, expectedGenesis);
+      Genesis expectedGenesis,
+      ObservationBudget observationBudget) {
+    CredentialOpen opened =
+        readCredentialForOpen(caller, lease, receipt, expectedGenesis, observationBudget);
     return openFrozenCredentialResult(lease, receipt, opened.source(), opened.genesis());
   }
 
@@ -838,9 +851,10 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       VerifiedCaller caller,
       AccountGameplayAdmissionLeaseEvidence lease,
       AccountGameplayAdmissionOriginalAckReceipt receipt,
-      Genesis expectedGenesis) {
+      Genesis expectedGenesis,
+      ObservationBudget observationBudget) {
     AccountGameplayAdmissionCurrentSources.Observed currentObservation =
-        prepareCurrentOriginalSource(caller, lease);
+        prepareCurrentOriginalSource(caller, lease, observationBudget);
     return inWritableSerializableTransaction(dsl -> {
       SourceRead current = readCurrentOriginalSource(dsl, caller, lease, currentObservation);
       // The owner already proved the immutable ACK's independent durability. Bind that exact
@@ -913,16 +927,34 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
   }
 
+  private ObservationBudget paidObservationBudget(VerifiedCaller caller, long startedAtNanos) {
+    var inbound = Context.current().getDeadline();
+    if (inbound == null || paidSource == null) return null;
+    // Requalification of an already committed original uses current authority. Its historic
+    // lease expiry bounded the original COMMIT, not current credential issuance or recovery.
+    long sampledAtNanos = System.nanoTime();
+    long callerRemainingNanos =
+        Duration.between(
+                clock.instant(), Instant.ofEpochSecond(caller.identity().expiresAtEpochSecond()))
+            .toNanos();
+    return ObservationBudget.fromCutoffs(
+        startedAtNanos, sampledAtNanos, inbound, callerRemainingNanos);
+  }
+
   private SourceRead readCurrentOriginalSource(
-      VerifiedCaller caller, AccountGameplayAdmissionLeaseEvidence lease) {
+      VerifiedCaller caller,
+      AccountGameplayAdmissionLeaseEvidence lease,
+      ObservationBudget observationBudget) {
     AccountGameplayAdmissionCurrentSources.Observed observed =
-        prepareCurrentOriginalSource(caller, lease);
+        prepareCurrentOriginalSource(caller, lease, observationBudget);
     return inWritableSerializableTransaction(
         dsl -> readCurrentOriginalSource(dsl, caller, lease, observed));
   }
 
   private AccountGameplayAdmissionCurrentSources.Observed prepareCurrentOriginalSource(
-      VerifiedCaller caller, AccountGameplayAdmissionLeaseEvidence lease) {
+      VerifiedCaller caller,
+      AccountGameplayAdmissionLeaseEvidence lease,
+      ObservationBudget observationBudget) {
     UUID targetTenantId = tenantId(lease);
     if (paidSource == null) {
       requireNoAmbientSql();
@@ -935,7 +967,8 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                     targetTenantId,
                     caller.identity().tokenJti(),
                     caller.currentCandidate(),
-                    paidSource));
+                    paidSource,
+                    () -> observationBudget));
     requireNoAmbientSql();
     return prepared.observeOutsideSql();
   }

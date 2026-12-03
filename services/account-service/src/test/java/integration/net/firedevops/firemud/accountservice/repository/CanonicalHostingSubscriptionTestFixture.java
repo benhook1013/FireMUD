@@ -3,15 +3,20 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import com.stripe.exception.ApiConnectionException;
 import com.stripe.exception.StripeException;
 import com.stripe.model.StripeObject;
 import com.stripe.net.ApiMode;
 import com.stripe.net.ApiResource.RequestMethod;
 import com.stripe.net.BaseAddress;
+import com.stripe.net.HttpHeaders;
 import com.stripe.net.RequestOptions;
+import com.stripe.net.StripeResponse;
 import com.stripe.net.StripeResponseGetter;
 import de.mkammerer.argon2.Argon2Factory;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -44,6 +49,7 @@ import java.util.function.Supplier;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.sql.DataSource;
+import net.firedevops.firemud.accountservice.client.StripeFirstInvoiceHttpClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
@@ -312,7 +318,14 @@ public final class CanonicalHostingSubscriptionTestFixture {
             lifecycleRepository,
             observer,
             new AccountGameplayAdmissionPaidSource(
-                catalog, clock, Duration.ofSeconds(1), limits, policy, observer, namespace, false),
+                catalog,
+                clock,
+                Duration.ofSeconds(1),
+                limits,
+                policy,
+                transport.boundedObserver(clock),
+                namespace,
+                false),
             source);
     fixture.providerStatus("active");
     return fixture;
@@ -1613,6 +1626,31 @@ public final class CanonicalHostingSubscriptionTestFixture {
       duringRead = Objects.requireNonNull(action);
     }
 
+    private StripeHostingSubscriptionObserver boundedObserver(Clock clock) {
+      var http =
+          spy(new StripeFirstInvoiceHttpClient(Duration.ofMillis(250), Duration.ofSeconds(1)));
+      try {
+        doAnswer(
+                invocation -> {
+                  com.stripe.net.StripeRequest request = invocation.getArgument(0);
+                  return new StripeResponse(
+                      200,
+                      HttpHeaders.of(Map.of()),
+                      subscriptionResponse(request.method(), request.url().getPath()));
+                })
+            .when(http)
+            .request(any());
+      } catch (ApiConnectionException failure) {
+        throw new AssertionError("Controlled Stripe response setup failed", failure);
+      }
+      return new StripeHostingSubscriptionObserver(
+          com.stripe.StripeClient.builder().setApiKey("sk_test_controlled"),
+          http,
+          clock,
+          Duration.ofMillis(250),
+          Duration.ofSeconds(1));
+    }
+
     @Override
     @SuppressWarnings("unchecked")
     public <T extends StripeObject> T request(
@@ -1624,6 +1662,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
         RequestOptions options,
         ApiMode mode)
         throws StripeException {
+      return (T) com.stripe.net.ApiResource.GSON.fromJson(subscriptionResponse(method, path), type);
+    }
+
+    private String subscriptionResponse(RequestMethod method, String path) {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       assertThat(method).isEqualTo(RequestMethod.GET);
       assertThat(path).startsWith("/v1/subscriptions/");
@@ -1631,7 +1673,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       Runnable action = duringRead;
       duringRead = null;
       if (action != null) action.run();
-      return (T) com.stripe.net.ApiResource.GSON.fromJson(json, type);
+      return json;
     }
 
     @Override

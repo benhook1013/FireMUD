@@ -382,18 +382,20 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     when(f.hosting.prepareCurrentRead(TENANT))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          assertThat(f.accountLocks).containsExactly(BILLING_OWNER, ACCOUNT);
           return fence;
         });
     when(f.observer.observe(fence.binding()))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-          assertThat(f.accountLocks).isEmpty();
+          assertThat(f.accountLocks).containsExactly(BILLING_OWNER, ACCOUNT);
           return observed;
         });
     when(f.hosting.readCurrent(fence, observed))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-          assertThat(f.accountLocks).containsExactly(BILLING_OWNER, ACCOUNT);
+          assertThat(f.accountLocks)
+              .containsExactly(BILLING_OWNER, ACCOUNT, BILLING_OWNER, ACCOUNT);
           return f.receipt(status);
         });
     var value = f.owner.evaluate(f.request, "controlled-token");
@@ -635,6 +637,23 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     f.transactions.afterThirdCommit = () -> f.time.set(callerDeadline);
     assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
+    assertThat(f.transactions.events)
+        .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
+  }
+
+  @Test
+  void finalDatabaseSampleRefusesEvidenceAtRetainedCapacityExpiry() throws Exception {
+    Fixture f = new Fixture(false);
+    Instant capacityDeadline = NOW.plusSeconds(15);
+    assertThat(Instant.parse(f.scope.connectScopeExpiresAt())).isAfter(capacityDeadline);
+    assertThat(Instant.ofEpochSecond(f.identity.expiresAtEpochSecond())).isAfter(capacityDeadline);
+    f.transactions.afterSecondCommit = () -> f.databaseTime.set(capacityDeadline);
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class);
+    assertThat(f.retainedCapacity.values())
+        .extracting(row -> AccountTenantCapacityRepository.time(row, "expires_at"))
+        .containsExactly(capacityDeadline);
     assertThat(f.transactions.events)
         .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
   }

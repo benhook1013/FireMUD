@@ -34,11 +34,15 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class StripeFirstInvoiceHttpClientTest {
-  @Test
-  void cancelsASlowlyStreamingStripeBodyWithoutAnotherRequest() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void cancelsASlowlyStreamingStripeBodyWithoutAnotherRequest(boolean scopedObservation)
+      throws Exception {
     var stopPeer = new AtomicBoolean();
     var initialBodyBytesDelivered = new CompletableFuture<Void>();
     var loopbackSetupTimeout = Duration.ofSeconds(8);
@@ -48,7 +52,9 @@ class StripeFirstInvoiceHttpClientTest {
         var transport = HttpClient.newBuilder().connectTimeout(loopbackSetupTimeout).build()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
       server.setSoTimeout(Math.toIntExact(loopbackSetupTimeout.toMillis()));
-      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), bodyTimeout);
+      var client =
+          new StripeFirstInvoiceHttpClient(
+              Duration.ofSeconds(1), scopedObservation ? Duration.ofSeconds(30) : bodyTimeout);
       var observedTransport = mock(HttpClient.class);
       when(observedTransport.sendAsync(
               any(HttpRequest.class),
@@ -56,6 +62,9 @@ class StripeFirstInvoiceHttpClientTest {
           .thenAnswer(invocation -> {
             HttpRequest request = invocation.getArgument(0);
             HttpResponse.BodyHandler<String> handler = invocation.getArgument(1);
+            if (scopedObservation) {
+              assertThat(request.timeout().orElseThrow()).isLessThan(bodyTimeout);
+            }
             // Start the client's body wait only after the real peer has sent body bytes.
             var loopbackRequest =
                 HttpRequest.newBuilder(request, (name, value) -> true)
@@ -130,11 +139,18 @@ class StripeFirstInvoiceHttpClientTest {
       try {
         assertTimeoutPreemptively(
             loopbackSetupTimeout.plus(bodyTimeout).plusSeconds(2),
-            () ->
-                assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
-                    .isInstanceOf(ApiConnectionException.class)
-                    .hasMessageContaining("First-invoice provider response deadline expired")
-                    .hasCauseInstanceOf(TimeoutException.class));
+            () -> {
+              if (scopedObservation) {
+                client.withinObservationDeadline(
+                    System.nanoTime() + bodyTimeout.toNanos(),
+                    () -> {
+                      assertBodyDeadline(stripe);
+                      return null;
+                    });
+              } else {
+                assertBodyDeadline(stripe);
+              }
+            });
         assertThat(peerClosed.get(5, TimeUnit.SECONDS))
             .as("the real client closed the peer connection after receiving body bytes")
             .isTrue();
@@ -156,6 +172,13 @@ class StripeFirstInvoiceHttpClientTest {
         stopPeer.set(true);
       }
     }
+  }
+
+  private static void assertBodyDeadline(com.stripe.StripeClient stripe) {
+    assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
+        .isInstanceOf(ApiConnectionException.class)
+        .hasMessageContaining("First-invoice provider response deadline expired")
+        .hasCauseInstanceOf(TimeoutException.class);
   }
 
   @Test

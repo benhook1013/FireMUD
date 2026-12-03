@@ -39,6 +39,7 @@ import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorit
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator.Snapshot;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Codec;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Evidence;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence;
@@ -141,6 +142,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
           case NON_PAID_DEMO -> new Captured(captureDemoSources(request, caller, prepared), null);
         };
     RuntimePlayerAdmissionEntitlementEvidence evidence = captured.evidence();
+    Evidence capacityEvidence = Evidence.player(evidence);
+    Instant capacityDeadline = capacityEvidence.expiresAt().truncatedTo(ChronoUnit.MICROS);
     // Preserve the live caller-scope deadline after the final source transaction commits. This
     // check uses Account's application clock; the evidence timestamp comparison below uses the
     // same PostgreSQL clock that stamped the retained bundle.
@@ -152,12 +155,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
           return new DatabaseTimeSample(
               AccountTenantCapacityRepository.databaseNow(dsl), queryStartedAt);
         });
-    try {
-      evidence.requireCurrentAt(finalDatabaseTime.observedAt());
-    } catch (IllegalArgumentException expired) {
-      // This final post-commit check only rejects an expired or future source observation.
+    if (finalDatabaseTime.observedAt().isBefore(capacityEvidence.evaluatedAt()))
       throw unavailable();
-    }
     long applicationSampleStartedAt = System.nanoTime();
     Instant completedAt = now();
     var player = prepared.player();
@@ -173,7 +172,7 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     }
     long completedNanos = System.nanoTime();
     if (Duration.ofNanos(completedNanos - finalDatabaseTime.queryStartedAt())
-                .compareTo(Duration.between(finalDatabaseTime.observedAt(), evidence.validUntil()))
+                .compareTo(Duration.between(finalDatabaseTime.observedAt(), capacityDeadline))
             >= 0
         || Duration.ofNanos(completedNanos - applicationSampleStartedAt)
                 .compareTo(Duration.between(completedAt, applicationDeadline))
@@ -186,6 +185,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
   private Captured capturePaidSources(Request request, VerifiedCaller caller, Prepared prepared) {
     var fence =
         inSourceTransaction(() -> {
+          AccountGameplayAdmissionCurrentSources.lockRequiredAccountsBeforeTenantSources(
+              dsl, request.tenantId(), caller.identity().accountId());
           try {
             return hosting.prepareCurrentRead(request.tenantId());
           } catch (FenceRejectedException rejected) {

@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementEventV1Codec;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.CommitDeadline;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
@@ -147,6 +148,16 @@ public final class AccountGameplayAdmissionCurrentSources {
       UUID originalTokenJti,
       CommittedCandidateVerificationData candidate,
       AccountGameplayAdmissionPaidSource paidSource) {
+    return prepareCurrentPublicProductionNew(
+        tenantId, originalTokenJti, candidate, paidSource, () -> null);
+  }
+
+  Prepared prepareCurrentPublicProductionNew(
+      UUID tenantId,
+      UUID originalTokenJti,
+      CommittedCandidateVerificationData candidate,
+      AccountGameplayAdmissionPaidSource paidSource,
+      Supplier<AccountGameplayAdmissionPaidSource.ObservationBudget> budget) {
     UUID accountId = verifiedCallerAccountId(tenantId, originalTokenJti, candidate);
     requireWritableSerializableAccountTransaction();
 
@@ -157,7 +168,7 @@ public final class AccountGameplayAdmissionCurrentSources {
     if (paidSource != null
         && paidSource.hasCurrentPaidSourceCandidate(dsl, workloadNamespace, tenantId)) {
       lockRequiredAccountsBeforeTenantSources(dsl, tenantId, accountId);
-      paidPreparation = paidSource.prepare(dsl, workloadNamespace, tenantId);
+      paidPreparation = paidSource.prepare(dsl, workloadNamespace, tenantId, budget.get());
     } else {
       lockExactAccountFirst(accountId);
     }

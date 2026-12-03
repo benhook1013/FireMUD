@@ -37,6 +37,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayIssuanceRepository.Genesis;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationRedisClient.ActiveRegistryReadback;
+import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationRedisClient.OriginalNewActivationReadback;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistry;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeKeyring;
@@ -168,6 +169,14 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     exerciseFinalConfirmation(false, false, FinalWindowExpiry.PAID_OBSERVATION, false);
   }
 
+  @Test
+  void paidObservationCutoffDuringActivationRefusesConfirmationAndRetainsExactActiveRecord()
+      throws Exception {
+    paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
+    sourceFixture = paidFixture.caller();
+    exerciseFinalConfirmation(false, false, FinalWindowExpiry.PAID_ACTIVATION, false);
+  }
+
   private void exerciseFinalConfirmation(boolean revokeCallerDuringFinalRead) throws Exception {
     exerciseFinalConfirmation(revokeCallerDuringFinalRead, false);
   }
@@ -240,6 +249,8 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
             Clock.systemUTC(),
             GameSessionAccountDelegationProfile.MAX_REGISTRY_RECORD_BYTES,
             REDIS_CLEANUP_MARGIN_MILLIS);
+    var credentialRegistry =
+        finalWindowExpiry == FinalWindowExpiry.PAID_ACTIVATION ? spy(tokenRegistry) : tokenRegistry;
     AccountResponseEnvelopeCryptography responseCryptography =
         testResponseCryptography(temporaryDirectory.resolve("original-new-response-keyring"));
     AtomicInteger finalReadCalls = new AtomicInteger();
@@ -251,13 +262,16 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     List<AuthenticatedFinalAdmissionReadback> finalReadResults = new ArrayList<>();
     long controlledAdmissionAtMillis = ownerClock.millis() - 100L;
     AtomicInteger paidChecksBeforeExpiry = new AtomicInteger();
+    AtomicReference<CommitDeadline> latestPaidDeadline = new AtomicReference<>();
     AccountGameplayAdmissionPaidSource paidSource =
         paidFixture == null ? null : paidFixture.hosting().admissionPaidSource();
-    if (finalWindowExpiry == FinalWindowExpiry.PAID_OBSERVATION) {
+    if (finalWindowExpiry == FinalWindowExpiry.PAID_OBSERVATION
+        || finalWindowExpiry == FinalWindowExpiry.PAID_ACTIVATION) {
       paidSource = spy(paidSource);
       doAnswer(
               invocation -> {
                 CommitDeadline deadline = (CommitDeadline) invocation.callRealMethod();
+                latestPaidDeadline.set(deadline);
                 if (paidChecksBeforeExpiry.getAndUpdate(remaining -> Math.max(0, remaining - 1))
                     == 1) {
                   assertThat(deadline.toEpochMilli())
@@ -273,6 +287,27 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
               })
           .when(paidSource)
           .requireReceiptStillCurrent(any());
+    }
+    if (finalWindowExpiry == FinalWindowExpiry.PAID_ACTIVATION) {
+      doAnswer(
+              invocation -> {
+                CommitDeadline deadline = latestPaidDeadline.get();
+                assertThat(deadline).isNotNull();
+                deadline.requireStillCurrent();
+                // Let the owned physical Redis CAS, AOF acknowledgement and exact readback finish.
+                // Expire the observation before the already-started activation returns to Account.
+                var activation = (OriginalNewActivationReadback) invocation.callRealMethod();
+                assertThat(activation).isNotNull();
+                long expiredAt = deadline.toEpochMilli() + 1;
+                assertThat(expiredAt)
+                    .isGreaterThan(controlledAdmissionAtMillis)
+                    .isLessThan(controlledAdmissionAtMillis + SESSION_DURATION_MILLIS);
+                paidFixture.hosting().clock().advanceToAtLeast(Instant.ofEpochMilli(expiredAt));
+                windowAdvances.incrementAndGet();
+                return activation;
+              })
+          .when(credentialRegistry)
+          .activateOriginalNewCommittedPending(any());
     }
     AccountOriginalNewFinalAdmissionReadClient controlledFinalReadback =
         expected -> {
@@ -296,7 +331,8 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
           when(readback.canonicalSessionDurationMillis()).thenReturn(SESSION_DURATION_MILLIS);
           when(readback.canonicalReadbackSha256()).thenReturn("f".repeat(64));
           finalReadResults.add(readback);
-          if (finalWindowExpiry != FinalWindowExpiry.NONE) {
+          if (finalWindowExpiry == FinalWindowExpiry.CONTINUITY
+              || finalWindowExpiry == FinalWindowExpiry.PAID_OBSERVATION) {
             selectedOwnerClock.set(
                 Clock.fixed(
                     Instant.ofEpochMilli(controlledAdmissionAtMillis + 1), ZoneId.of("UTC")));
@@ -362,7 +398,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
                 NAMESPACE,
                 callerVerifier,
                 sourceFixture.signerFixture.signer(),
-                tokenRegistry,
+                credentialRegistry,
                 responseCryptography,
                 ownerClock,
                 controlledFinalReadback)
@@ -371,7 +407,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
                 NAMESPACE,
                 callerVerifier,
                 sourceFixture.signerFixture.signer(),
-                tokenRegistry,
+                credentialRegistry,
                 responseCryptography,
                 ownerClock,
                 controlledFinalReadback,
@@ -520,6 +556,21 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
           Math.addExact(
               Math.multiplyExact(committed.expiresAtEpochSecond(), 1_000L),
               REDIS_CLEANUP_MARGIN_MILLIS);
+      if (finalWindowExpiry == FinalWindowExpiry.PAID_ACTIVATION) {
+        String before = issuancePhysicalImage(dsl);
+        int paidReadsBeforeConfirmation = paidObservationReads();
+        assertFinalConfirmationUnavailable(owner, peer, loginJwt, originalLease);
+        assertThat(finalReadCalls.get()).isOne();
+        assertThat(windowAdvances.get()).isOne();
+        // The post-activation check refuses before Account obtains another paid observation.
+        assertPaidObservationReadsSince(paidReadsBeforeConfirmation, 4);
+        Genesis unconfirmed = assertUnconfirmed(dsl, serializable, originalLease);
+        var active = tokenRegistry.requireExactOriginalNewActiveRecord(unconfirmed);
+        assertThat(active.absoluteExpiryMillis()).isEqualTo(exactRedisExpiryMillis);
+        assertThat(issuancePhysicalImage(dsl)).isEqualTo(before);
+        assertOriginalLeaseAndAckRemainExact(dsl, originalLease, originalEvidenceSha256);
+        return;
+      }
       if (finalWindowExpiry != FinalWindowExpiry.NONE) {
         String before = issuancePhysicalImage(dsl);
         assertFinalConfirmationUnavailable(owner, peer, loginJwt, originalLease);
@@ -1089,7 +1140,8 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
   private enum FinalWindowExpiry {
     NONE,
     CONTINUITY,
-    PAID_OBSERVATION
+    PAID_OBSERVATION,
+    PAID_ACTIVATION
   }
 
   private enum FinalReadMode {

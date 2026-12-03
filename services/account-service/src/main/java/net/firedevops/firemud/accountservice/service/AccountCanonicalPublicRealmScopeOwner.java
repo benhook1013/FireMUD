@@ -312,7 +312,6 @@ public final class AccountCanonicalPublicRealmScopeOwner {
     Instant expiresAt = Instant.parse(retained.scope().connectScopeExpiresAt());
     record DatabaseTimeSample(Instant observedAt, long queryStartedAt) {}
     for (int attempt = 0; attempt < 2; attempt++) {
-      requireSameCaller(original, authenticate.get());
       if (!now().isBefore(expiresAt)) break;
       var databaseTime =
           inTransaction(() -> {
@@ -325,6 +324,7 @@ public final class AccountCanonicalPublicRealmScopeOwner {
       if (!applicationTime.isBefore(expiresAt) || !databaseTime.observedAt().isBefore(expiresAt))
         break;
       if (databaseTime.observedAt().isBefore(evaluatedAt)) continue;
+      requireSameCaller(original, authenticate.get());
       long publicationTime = System.nanoTime();
       Duration applicationElapsed = Duration.ofNanos(publicationTime - applicationSampleStartedAt);
       if (applicationElapsed.compareTo(Duration.between(applicationTime, entitlement.validUntil()))
