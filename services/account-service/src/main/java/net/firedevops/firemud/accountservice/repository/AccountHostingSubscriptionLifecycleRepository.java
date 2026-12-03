@@ -356,6 +356,32 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     }
   }
 
+  /** Re-enters only the operation already reserved by this exact original provisioning claim. */
+  public Preparation resumeProvisioningCancellation(ProvisioningClaim claim, UUID requestId) {
+    requireTransaction();
+    Objects.requireNonNull(claim);
+    AccountBillingCustomerRecord.requireUuid(requestId);
+    Record operation =
+        dsl.fetchOne(
+            "SELECT * FROM subscription_lifecycle_operations WHERE request_id = ?", requestId);
+    if (operation == null) return null;
+    var creation = claim.creation();
+    if (!creation.requestId().equals(operation.get("creation_request_id", UUID.class))
+        || !creation.subscriptionId().equals(operation.get("subscription_id", UUID.class))
+        || !creation.tenantId().equals(operation.get("tenant_id", UUID.class))
+        || claim.subscriptionRowVersion() != operation.get("expected_row_version", Long.class)
+        || !claim.attemptId().equals(operation.get("provisioning_attempt_id", UUID.class))) {
+      throw new FenceRejectedException("Exact retained provisioning cancellation differs");
+    }
+    requireRetainedProvisioningClaim(claim);
+    return prepare(
+        requestId,
+        creation.requestId(),
+        claim.subscriptionRowVersion(),
+        operation.get("provider_subscription_id", String.class),
+        claim.attemptId());
+  }
+
   /**
    * Reserves currentness before an SDK read; stable request replay never issues a second
    * transition.
@@ -600,6 +626,18 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             AccountHostingSubscriptionLifecycleEvidence.encode(
                 AccountHostingSubscriptionLifecycleEvidence.facts(result)));
     ObservedSubscription observed = result instanceof ObservedSubscription value ? value : null;
+    boolean paidFirstInvoiceCancellation =
+        oldReceipt == null
+            && "provisioning".equals(current.status())
+            && decision.status() == Status.CANCELED
+            && firstPaymentProof(current.subscriptionId(), prepared.requestId()) != null;
+    boolean unconfirmedPaidCancellation =
+        paidFirstInvoiceCancellation
+            && !Objects.requireNonNull(observed).providerStatusIsCanceled();
+    String mappingReason =
+        unconfirmedPaidCancellation
+            ? "TERMINAL_CANCELLATION_UNCONFIRMED"
+            : decision.reason().name();
     dsl.execute(
         "INSERT INTO subscription_lifecycle_observations (attempt_id, request_id, payload, evidence_digest, facts_digest, "
             + "raw_status, period_start, period_end, read_started_at, observed_at, mapping_reason) VALUES (?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?::timestamptz, ?::timestamptz, ?)",
@@ -613,8 +651,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         observed == null ? null : utcNullable(observed.currentPeriodEnd().orElse(null)),
         utc(result.readStartedAt().truncatedTo(ChronoUnit.MICROS)),
         utc(result.observedAt().truncatedTo(ChronoUnit.MICROS)),
-        decision.reason().name());
-    if (!decision.resolved()) {
+        mappingReason);
+    if (!decision.resolved() || unconfirmedPaidCancellation) {
       int stalled =
           factsDigest.equals(operation.get("last_facts_digest", String.class))
               ? operation.get("stalled_count", Integer.class) + 1
@@ -624,7 +662,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
               + "retry_at = ?::timestamptz, row_version = row_version + 1 WHERE request_id = ?",
           factsDigest,
           stalled,
-          decision.reason().name(),
+          mappingReason,
           utc(
               earlier(
                   now.plusMillis(operation.get("backoff_millis", Long.class)),
@@ -639,8 +677,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         return new TransitionResult(
             prepared.requestId(), Outcome.TERMINAL_FAILURE, 0, terminalReason);
       }
-      return new TransitionResult(
-          prepared.requestId(), Outcome.RECONCILING, 0, decision.reason().name());
+      return new TransitionResult(prepared.requestId(), Outcome.RECONCILING, 0, mappingReason);
     }
     Objects.requireNonNull(observed);
     Record firstPayment = null;
@@ -663,10 +700,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     if (!prepared.requestId().equals(inflight)) {
       throw new FenceRejectedException("Lifecycle operation lost its current fence");
     }
-    if (oldReceipt == null
-        && "provisioning".equals(current.status())
-        && decision.status() == Status.CANCELED
-        && firstPaymentProof(current.subscriptionId(), prepared.requestId()) != null) {
+    if (paidFirstInvoiceCancellation) {
       terminalLifecycle(operation, PAID_FIRST_INVOICE_PROVIDER_CANCELED, now);
       return new TransitionResult(
           prepared.requestId(), Outcome.TERMINAL_FAILURE, 0, PAID_FIRST_INVOICE_PROVIDER_CANCELED);
@@ -1319,6 +1353,13 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     if (now.isBefore(original.createdAt())) {
       throw new FenceRejectedException("Provisioning clock predates the durable intent");
     }
+    if (awaitingExactFirstInvoice(current, original, work)) {
+      return new ClaimResult(Disposition.WAITING, null);
+    }
+    if (current.providerSubscriptionId() != null) {
+      throw new FenceRejectedException(
+          "Mapped provider work requires lifecycle reconciliation, not a create claim");
+    }
     if ("BILLING_RECONCILIATION_TERMINAL_FAILURE".equals(work.get("phase", String.class))) {
       return new ClaimResult(Disposition.TERMINAL_FAILURE, null);
     }
@@ -1350,10 +1391,6 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     }
     if (now.isBefore(instant(work, "retry_at"))) {
       return new ClaimResult(Disposition.WAITING, null);
-    }
-    if (current.providerSubscriptionId() != null) {
-      throw new FenceRejectedException(
-          "Mapped provider work requires lifecycle reconciliation, not a create claim");
     }
     Instant expiresAt =
         earlier(now.plusMillis(work.get("lease_millis", Long.class)), instant(work, "deadline_at"));
@@ -1402,6 +1439,29 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     return new ClaimResult(Disposition.CLAIMED, claim(original, Objects.requireNonNull(attempt)));
   }
 
+  private boolean awaitingExactFirstInvoice(
+      AccountSubscriptionCurrentRecord current,
+      AccountSubscriptionCreationRecord original,
+      Record work) {
+    if (current.providerSubscriptionId() == null
+        || !"provisioning".equals(current.status())
+        || !"AWAITING_PAYMENT".equals(work.get("phase", String.class))
+        || !current.subscriptionId().equals(work.get("subscription_id", UUID.class))) {
+      return false;
+    }
+    var invoice =
+        new AccountHostingFirstInvoicePaymentRepository(dsl, intents, clock)
+            .find(current.subscriptionId());
+    return invoice != null
+        && original.requestId().equals(invoice.creationRequestId())
+        && original.tenantId().equals(invoice.tenantId())
+        && original.owner().accountUuid().equals(invoice.ownerAccountId())
+        && original.paymentInstrumentId().equals(invoice.paymentInstrumentId())
+        && original.reservedInstrumentVersion() == invoice.instrumentVersion()
+        && current.providerCustomerId().equals(invoice.providerCustomerId())
+        && current.providerSubscriptionId().equals(invoice.providerSubscriptionId());
+  }
+
   private void retainUnclaimedWork(AccountSubscriptionCreationRecord original) {
     dsl.execute(
         "INSERT INTO subscription_provisioning_work (request_id, subscription_id, phase, row_version, "
@@ -1445,6 +1505,9 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       // No claim is issued and no provider absence is inferred. Keep the reservation held and
       // retain one operator item even when the wallet changed before work was first claimed.
       return fail(work, "RESERVED_INSTRUMENT_CHANGED", now);
+    }
+    if (awaitingExactFirstInvoice(current, original, work)) {
+      return new ClaimResult(Disposition.WAITING, null);
     }
     requireUnmappedProvisioningWork(current, work);
     if (prior != null
@@ -1730,22 +1793,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             claim.creation().requestId(), claim.subscriptionRowVersion());
     Record work = workForUpdate(claim.creation().requestId());
     requireUnmappedProvisioningWork(current, work);
-    Record retained =
-        dsl.fetchOne(
-            "SELECT * FROM subscription_provisioning_attempts WHERE attempt_id = ?",
-            claim.attemptId());
-    if (retained == null
-        || !claim
-            .creation()
-            .equals(intents.findCreation(claim.creation().requestId()).orElseThrow())
-        || !claim.creation().requestId().equals(retained.get("request_id", UUID.class))
-        || !claim.creation().subscriptionId().equals(retained.get("subscription_id", UUID.class))
-        || claim.attemptNumber() != retained.get("attempt_number", Integer.class)
-        || claim.subscriptionRowVersion() != retained.get("claimed_row_version", Long.class)
-        || !claim.claimedAt().equals(instant(retained, "claimed_at"))
-        || !claim.expiresAt().equals(instant(retained, "expires_at"))) {
-      throw new FenceRejectedException("Exact retained provisioning settlement claim rejected");
-    }
+    requireRetainedProvisioningClaim(claim);
     Instant now = databaseNow();
     if (now.isBefore(claim.claimedAt())) {
       throw new FenceRejectedException("Provisioning clock predates its retained claim");
@@ -1789,6 +1837,25 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       throw new FenceRejectedException("Provisioning deferred-attempt CAS rejected");
     }
     return Disposition.WAITING;
+  }
+
+  private void requireRetainedProvisioningClaim(ProvisioningClaim claim) {
+    Record retained =
+        dsl.fetchOne(
+            "SELECT * FROM subscription_provisioning_attempts WHERE attempt_id = ?",
+            claim.attemptId());
+    if (retained == null
+        || !claim
+            .creation()
+            .equals(intents.findCreation(claim.creation().requestId()).orElseThrow())
+        || !claim.creation().requestId().equals(retained.get("request_id", UUID.class))
+        || !claim.creation().subscriptionId().equals(retained.get("subscription_id", UUID.class))
+        || claim.attemptNumber() != retained.get("attempt_number", Integer.class)
+        || claim.subscriptionRowVersion() != retained.get("claimed_row_version", Long.class)
+        || !claim.claimedAt().equals(instant(retained, "claimed_at"))
+        || !claim.expiresAt().equals(instant(retained, "expires_at"))) {
+      throw new FenceRejectedException("Exact retained provisioning claim rejected");
+    }
   }
 
   private ClaimResult fail(Record work, String reason, Instant now) {
