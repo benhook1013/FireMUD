@@ -128,7 +128,7 @@ public final class AccountTenantCapacityClient
           Deadline rpcDeadline = stub.getCallOptions().getDeadline();
           long sampledMillis = clock.millis();
           long remainingMillis = rpcDeadline.timeRemaining(TimeUnit.MILLISECONDS);
-          if (remainingMillis <= 0) {
+          if (remainingMillis <= 0 || sampledMillis >= absoluteDeadlineMillis) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
           Context caller = Context.current();
@@ -138,7 +138,9 @@ public final class AccountTenantCapacityClient
           SendClaim claim = authorize.apply(sendClaimDeadlineMillis, rpcDeadline);
           return switch (claim.disposition()) {
             case AUTHORIZE_NEW -> {
-              var send = new CreatingSendBoundary(request, claim, rpcDeadline, caller);
+              var send =
+                  new CreatingSendBoundary(
+                      request, claim, rpcDeadline, caller, absoluteDeadlineMillis);
               try {
                 send.requireOpen();
                 yield readCommitResult(
@@ -168,17 +170,23 @@ public final class AccountTenantCapacityClient
     private final SendClaim claim;
     private final Deadline deadline;
     private final Context caller;
-    private final Instant evidenceExpiry;
+    private final Instant wallCutoff;
     private boolean finished;
 
     private CreatingSendBoundary(
-        Request request, SendClaim claim, Deadline deadline, Context caller) {
+        Request request,
+        SendClaim claim,
+        Deadline deadline,
+        Context caller,
+        long absoluteDeadlineMillis) {
       this.request = request;
       this.claim = claim;
       this.deadline = deadline;
       this.caller = caller;
       // Match the precision of the durable Game Session charge.
-      evidenceExpiry = request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS);
+      Instant evidenceExpiry = request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS);
+      Instant admissionCutoff = Instant.ofEpochMilli(absoluteDeadlineMillis);
+      wallCutoff = evidenceExpiry.isBefore(admissionCutoff) ? evidenceExpiry : admissionCutoff;
     }
 
     @Override
@@ -211,7 +219,7 @@ public final class AccountTenantCapacityClient
 
     private void requireOpen() {
       Status stopped =
-          clock.instant().isBefore(evidenceExpiry)
+          clock.instant().isBefore(wallCutoff)
               ? localStop(deadline, caller)
               : Status.DEADLINE_EXCEEDED;
       if (stopped != null) {

@@ -70,9 +70,10 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
   @Test
   void suppliedDeadlineBoundsReadAndExpiredDeadlineRefusesBeforeNetwork() throws Exception {
     var stub = stub();
+    var deadlineStub = stub();
     Deadline callerDeadline = Deadline.after(5, TimeUnit.SECONDS);
-    when(stub.withDeadline(callerDeadline)).thenReturn(stub);
-    when(stub.readPreseededActorRuntimeReference(request()))
+    when(stub.withDeadline(callerDeadline)).thenReturn(deadlineStub);
+    when(deadlineStub.readPreseededActorRuntimeReference(request()))
         .thenReturn(assignedResponse(request()));
     try (var client = client(stub)) {
       assertThatThrownBy(() -> client.read(request(), Deadline.after(0, TimeUnit.NANOSECONDS)))
@@ -84,7 +85,8 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
       verify(stub, never()).readPreseededActorRuntimeReference(any());
       assertThat(client.read(request(), callerDeadline).runtimeEntityId().value()).isEqualTo(7301);
       verify(stub).withDeadline(callerDeadline);
-      verify(stub).readPreseededActorRuntimeReference(request());
+      verify(deadlineStub).readPreseededActorRuntimeReference(request());
+      verify(stub, never()).readPreseededActorRuntimeReference(any());
     }
   }
 

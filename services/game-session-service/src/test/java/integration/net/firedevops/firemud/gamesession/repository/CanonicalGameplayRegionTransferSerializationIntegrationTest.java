@@ -677,10 +677,13 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                 proof
                     .sql
                     .fetchSingle(
-                        "SELECT account_denial_id FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                        "SELECT account_send_state, account_denial_id, account_unsent_released_at"
+                            + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
                         original.request().admissionAttemptId())
-                    .get(0))
-            .isNull();
+                    .intoMap())
+            .containsEntry("account_send_state", "MAY_HAVE_SENT")
+            .containsEntry("account_denial_id", null)
+            .containsEntry("account_unsent_released_at", null);
       } finally {
         release.countDown();
       }

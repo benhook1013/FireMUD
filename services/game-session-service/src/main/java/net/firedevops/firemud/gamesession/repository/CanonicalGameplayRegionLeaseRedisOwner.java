@@ -549,8 +549,9 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     }
 
     /**
-     * Completes {@code exitObserver} only after the companion worker has actually exited. The
-     * budget tracks its own lifetime, so a caller completing the observer cannot release it.
+     * Completes {@code exitObserver} after the companion finishes its work and releases its owned
+     * resources. The observer may complete before the thread terminates. The budget tracks its own
+     * lifetime, so a caller completing the observer cannot release it.
      */
     <T> T runWithinRetainedPermit(
         Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,

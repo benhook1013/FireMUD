@@ -522,8 +522,6 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         deadline,
         owner -> {
           var candidate = source.candidate();
-          var assignment =
-              owner.scopedTags().assignmentForTransition(candidate.bindingDecisionId());
           owner
               .sql()
               .transaction(configuration -> {
@@ -531,6 +529,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
                 requireSelectedOwner(tx, candidate, selected);
                 requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
+                var assignment =
+                    owner
+                        .scopedTags()
+                        .readAssignmentForRetainedCapacityExecution(
+                            tx, candidate.bindingDecisionId());
                 CanonicalGameplayCapacityEvidenceBudget.settleSkippedSend(
                     tx,
                     request,

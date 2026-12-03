@@ -177,6 +177,22 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     return run(clock, explicitDeadline, operation, cancellationThreads, false, null, null);
   }
 
+  static <T> T runWithin(
+      Clock clock,
+      long explicitDeadline,
+      Deadline enclosingDeadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
+    return run(
+        clock,
+        explicitDeadline,
+        operation,
+        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        false,
+        null,
+        null,
+        Objects.requireNonNull(enclosingDeadline));
+  }
+
   static <T> T runBackground(
       Clock clock,
       long explicitDeadline,
