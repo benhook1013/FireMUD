@@ -182,12 +182,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   }
 
   /**
-   * Projects a retained invoice as payable only with the same reserved wallet fence as
-   * confirmation.
+   * Projects a retained invoice as payable only before its original expiry and with the same
+   * reserved wallet fence as confirmation.
    */
   public AccountHostingFirstInvoicePayment findPayableAwaitingPayment(ProvisioningClaim claim) {
     var retained = findAwaitingPayment(claim);
-    if (retained != null && !isCurrentReservedInstrument(retained)) throw awaitingPaymentRefused();
+    if (retained != null
+        && (!now().isBefore(retained.expiresAt()) || !isCurrentReservedInstrument(retained))) {
+      throw awaitingPaymentRefused();
+    }
     return retained;
   }
 

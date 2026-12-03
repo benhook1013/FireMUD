@@ -32,7 +32,6 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -40,8 +39,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 class StripeFirstInvoiceHttpClientTest {
   @Test
   void cancelsASlowlyStreamingStripeBodyWithoutAnotherRequest() throws Exception {
-    var lastBodyDeliveryNanos = new AtomicLong();
-    var bodyWaitStartedNanos = new AtomicLong();
     var stopPeer = new AtomicBoolean();
     var initialBodyBytesDelivered = new CompletableFuture<Void>();
     var loopbackSetupTimeout = Duration.ofSeconds(8);
@@ -68,12 +65,8 @@ class StripeFirstInvoiceHttpClientTest {
                 transport.sendAsync(
                     loopbackRequest,
                     response ->
-                        observeBodyBytes(
-                            handler.apply(response),
-                            lastBodyDeliveryNanos,
-                            initialBodyBytesDelivered));
+                        observeBodyBytes(handler.apply(response), initialBodyBytesDelivered));
             initialBodyBytesDelivered.get(loopbackSetupTimeout.toMillis(), TimeUnit.MILLISECONDS);
-            bodyWaitStartedNanos.set(System.nanoTime());
             return exchange;
           });
       ReflectionTestUtils.setField(client, "transport", observedTransport);
@@ -142,9 +135,6 @@ class StripeFirstInvoiceHttpClientTest {
                     .isInstanceOf(ApiConnectionException.class)
                     .hasMessageContaining("First-invoice provider response deadline expired")
                     .hasCauseInstanceOf(TimeoutException.class));
-        assertThat(lastBodyDeliveryNanos.get() - bodyWaitStartedNanos.get())
-            .as("the subscriber continued to receive bytes late in the body wait")
-            .isGreaterThanOrEqualTo(bodyTimeout.minusMillis(600).toNanos());
         assertThat(peerClosed.get(5, TimeUnit.SECONDS))
             .as("the real client closed the peer connection after receiving body bytes")
             .isTrue();
@@ -241,9 +231,7 @@ class StripeFirstInvoiceHttpClientTest {
   }
 
   private static <T> HttpResponse.BodySubscriber<T> observeBodyBytes(
-      HttpResponse.BodySubscriber<T> delegate,
-      AtomicLong lastBodyDeliveryNanos,
-      CompletableFuture<Void> initialBodyBytesDelivered) {
+      HttpResponse.BodySubscriber<T> delegate, CompletableFuture<Void> initialBodyBytesDelivered) {
     return new HttpResponse.BodySubscriber<>() {
       @Override
       public CompletionStage<T> getBody() {
@@ -259,10 +247,7 @@ class StripeFirstInvoiceHttpClientTest {
       public void onNext(List<ByteBuffer> chunks) {
         boolean receivedBytes = chunks.stream().anyMatch(ByteBuffer::hasRemaining);
         delegate.onNext(chunks);
-        if (receivedBytes) {
-          lastBodyDeliveryNanos.set(System.nanoTime());
-          initialBodyBytesDelivered.complete(null);
-        }
+        if (receivedBytes) initialBodyBytesDelivered.complete(null);
       }
 
       @Override

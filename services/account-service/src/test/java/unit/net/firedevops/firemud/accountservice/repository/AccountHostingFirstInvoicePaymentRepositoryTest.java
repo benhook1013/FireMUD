@@ -131,16 +131,18 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
     var repository = spy(payments);
     doReturn(invoice).when(repository).find(invoice.subscriptionId());
+    UUID confirmationRequestId = UUID.randomUUID();
+    UUID lifecycleRequestId = UUID.randomUUID();
     var confirmation =
         row(
             Map.of(
-                "request_id", UUID.randomUUID(),
+                "request_id", confirmationRequestId,
                 "subscription_id", invoice.subscriptionId(),
                 "account_uuid", invoice.ownerAccountId(),
                 "tuple_digest", invoice.digest(),
                 "expected_row_version", 3L,
                 "provider_idempotency_id", UUID.randomUUID(),
-                "lifecycle_request_id", UUID.randomUUID(),
+                "lifecycle_request_id", lifecycleRequestId,
                 "reauthentication_evidence_id", UUID.randomUUID(),
                 "consented_at", java.time.OffsetDateTime.parse("2026-11-07T00:00:00Z"),
                 "valid_until", java.time.OffsetDateTime.parse("2026-11-07T00:02:00Z")));
@@ -159,6 +161,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
 
     var exactCandidate = repository.candidateForSignedEvent(event);
     assertThat(exactCandidate).isPresent();
+    assertThat(exactCandidate.orElseThrow().requestId()).isEqualTo(confirmationRequestId);
+    assertThat(exactCandidate.orElseThrow().lifecycleRequestId()).isEqualTo(lifecycleRequestId);
     var renewalCandidate =
         repository.candidateForSignedEvent(signedPaymentIntentEvent("pi_renewal"));
     assertThat(renewalCandidate).isEmpty();
@@ -370,7 +374,12 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
     var claim = mock(ProvisioningClaim.class);
-    var repository = spy(payments);
+    var repository =
+        spy(
+            new AccountHostingFirstInvoicePaymentRepository(
+                dsl,
+                mock(AccountSubscriptionIntentRepository.class),
+                Clock.fixed(invoice.capturedAt(), ZoneOffset.UTC)));
     doReturn(invoice).when(repository).findAwaitingPayment(claim);
     when(dsl.fetchOne(
             AccountHostingFirstInvoicePaymentRepository.CURRENT_RESERVED_INSTRUMENT_SQL,

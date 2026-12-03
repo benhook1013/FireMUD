@@ -1525,6 +1525,28 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   @Test
+  void billingEvidenceBoundaryRejectsGameCreationPurposeWithoutConsumption() {
+    Context c = context();
+    Account account = c.account("PASSWORD");
+    UUID operationId = UUID.randomUUID();
+    var gameCreationEvidence =
+        c.service.reauthenticate(c.request(account, UUID.randomUUID(), operationId, PASSWORD));
+    Record original = c.evidenceRow(gameCreationEvidence.evidenceId());
+
+    assertThat(gameCreationEvidence.purpose())
+        .isEqualTo(AccountRecentReauthenticationPolicy.PURPOSE);
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.service.requireCurrentBillingEvidenceLocked(
+                    gameCreationEvidence.evidenceId(), account.getAccountUuid(), operationId)))
+        .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
+
+    assertThat(c.evidenceRow(gameCreationEvidence.evidenceId())).isEqualTo(original);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
+        .isZero();
+  }
+
+  @Test
   void pendingCreationRechecksActualAccountAuthorityAfterEarlierSuccessfulValidation() {
     Context c = context();
     Account account = c.account("PASSWORD");

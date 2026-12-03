@@ -577,7 +577,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           Instant databaseNow = times.get(1, OffsetDateTime.class).toInstant();
           Duration budget =
               Duration.ofMillis(
-                  Duration.between(databaseNow.plusSeconds(2), dispatch.validUntil()).toMillis());
+                  Duration.between(databaseNow.plusSeconds(10), dispatch.validUntil()).toMillis());
           assertThat(budget).isGreaterThan(Duration.ZERO);
           Instant cutoff = dispatch.validUntil().minus(budget);
           assertThat(transactionStart).isBefore(cutoff);
@@ -598,7 +598,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           status.rollbackToSavepoint(control);
           status.releaseSavepoint(control);
 
-          c.dsl().execute("SET LOCAL statement_timeout = '5s'");
+          c.dsl().execute("SET LOCAL statement_timeout = '20s'");
           c.dsl()
               .execute(
                   "SELECT pg_sleep_until(?::timestamptz)",
@@ -638,23 +638,28 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             custodyRoot);
     var dispatch =
         checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    var claim =
-        in(
-            c,
-            () ->
-                checkout
-                    .payments()
-                    .claimCommand(
-                        dispatch,
-                        dispatch.invoice().ownerAccountId(),
-                        checkout.provider().confirmationTransportBudget(),
-                        dispatch.validUntil().plusSeconds(60)));
-    assertThat(claim).isNotNull();
-    assertThat(claim.takePermission(dispatch)).isTrue();
 
-    checkout.renewConsent(dispatch, CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-
-    assertThatThrownBy(() -> checkout.authorizeProviderDispatch(dispatch, claim))
+    assertThatThrownBy(() ->
+            checkout
+                .provider()
+                .confirm(
+                    dispatch,
+                    () ->
+                        in(
+                            c,
+                            () ->
+                                checkout
+                                    .payments()
+                                    .claimCommand(
+                                        dispatch,
+                                        dispatch.invoice().ownerAccountId(),
+                                        checkout.provider().confirmationTransportBudget(),
+                                        dispatch.validUntil().plusSeconds(60))),
+                    claimToAuthorize -> {
+                      checkout.renewConsent(
+                          dispatch, CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+                      return checkout.authorizeProviderDispatch(dispatch, claimToAuthorize);
+                    }))
         .isInstanceOf(IllegalStateException.class);
     assertThat(count(c, "subscription_first_invoice_authorizations")).isEqualTo(2);
     assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();

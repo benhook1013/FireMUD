@@ -153,6 +153,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         .isEqualTo(retained);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isZero();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provider_dispatch_claim"))).isZero();
+    migrate(f.source(), f.schema(), null);
     var provisioning = service(f);
     var first = claim(f, 1);
     assertThat(first.attemptNumber()).isOne();
@@ -451,7 +452,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void expiredUndispatchedFirstClaimRecoversThroughExactlyOneInitialCreate() {
-    Fixture f = fixture("1032");
+    Fixture f = fixture(null);
     var provisioning = service(f);
     var first = claim(f, 1);
     awaitProvisioningTime(f, "retry_at");
@@ -494,7 +495,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void realInitialSdkCreateOnlyLinksAwaitingInvoiceAndCannotCommitHostingAuthority() {
-    Fixture f = fixture("1032");
+    Fixture f = fixture(null);
     var provisioning = service(f);
     var claim = claim(f, 1);
     var result =
@@ -519,6 +520,37 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(repeatedClaim.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(repeatedClaim.claim()).isNull();
     assertThat(f.transport().creates).isOne();
+  }
+
+  @Test
+  void originalInvoiceExpiryStopsPayableReadbackWhileRetainingExactCustody() {
+    Fixture f = fixture(null);
+    var provisioning = service(f);
+    var claim = claim(f, 1);
+    UUID dispatchId = UUID.randomUUID();
+    UUID lifecycleId = UUID.randomUUID();
+    var awaiting =
+        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
+            provisioning.provision(claim, dispatchId, lifecycleId);
+    var invoice = awaiting.invoice();
+    int subscriptionReads = f.transport().subscriptionReads;
+    var firstInvoices =
+        new AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock());
+
+    f.clock().now = invoice.expiresAt().minusSeconds(1);
+    assertThat(provisioning.provision(claim, dispatchId, lifecycleId)).isEqualTo(awaiting);
+
+    for (Instant now : List.of(invoice.expiresAt(), invoice.expiresAt().plusSeconds(1))) {
+      f.clock().now = now;
+      assertThat(provisioning.provision(claim, dispatchId, lifecycleId))
+          .isInstanceOfSatisfying(
+              AccountHostingSubscriptionProvisioningService.Pending.class,
+              pending -> assertThat(pending.disposition()).isEqualTo(Disposition.WAITING));
+      assertThat(in(f.tx(), () -> firstInvoices.findAwaitingPayment(claim))).isEqualTo(invoice);
+    }
+    assertThat(f.transport().creates).isOne();
+    assertThat(f.transport().subscriptionReads).isEqualTo(subscriptionReads);
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
   }
 
   @Test
@@ -691,7 +723,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void unavailableInvoiceAfterProviderCreationLeavesWorkWithoutHostingAuthority() {
-    Fixture f = fixture("1032");
+    Fixture f = fixture(null);
     f.transport().failInvoiceRead = true;
     var provisioning = service(f);
     var firstClaim = claim(f, 1);
@@ -724,7 +756,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @ValueSource(booleans = {false, true})
   void liveFinalBudgetDispatchRetainsOriginalCustodyAcrossWalletChangesAndCompetingClaim(
       boolean refreshDuringCreate) {
-    Fixture f = fixture("1032");
+    Fixture f = fixture(refreshDuringCreate ? null : "1041");
     var provisioning = service(f);
     var first = claim(f, 1);
     awaitProvisioningTime(f, "retry_at");
@@ -841,8 +873,59 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   @Test
+  void checkoutInsertRefusesRefreshedWalletEvenWhenPaymentMethodIsUnchanged() {
+    Fixture f = fixture(null);
+    seedBillingPolicy(f.dsl(), f.creation().planQuote());
+    var dispatch = prepareAndRead(f, claim(f, 1));
+    String previousMethod = dispatch.providerPaymentMethodId();
+    refreshDisplay(f);
+    var refreshed =
+        new AccountPaymentInstrumentRepository(f.dsl())
+            .findByOwner(f.creation().owner().accountUuid(), f.creation().paymentInstrumentId())
+            .orElseThrow();
+    assertThat(refreshed.providerPaymentMethodId()).isEqualTo(previousMethod);
+    assertThat(refreshed.rowVersion()).isGreaterThan(f.creation().reservedInstrumentVersion());
+
+    assertThatThrownBy(() ->
+            f.dsl()
+                .execute(
+                    """
+                    INSERT INTO subscription_first_invoices(
+                      subscription_id, creation_request_id, tenant_id, account_uuid,
+                      payment_instrument_id, instrument_version, provider_subscription_id,
+                      provider_customer_id, provider_payment_method_id, invoice_id, payment_intent_id,
+                      amount, currency, quote_digest, provider_price_id, provider_quantity,
+                      billing_policy_version, billing_policy_digest, livemode, captured_at,
+                      expires_at, tuple_digest)
+                    SELECT c.subscription_id, c.request_id, c.tenant_id, c.account_uuid,
+                      c.payment_instrument_id, c.reserved_instrument_version, 'sub_exact',
+                      c.provider_customer_id, ?, 'in_exact', 'pi_exact',
+                      p.amount, p.currency, c.plan_quote_digest, c.provider_price_id,
+                      c.provider_quantity, p.policy_version, ?, false,
+                      clock_timestamp(), clock_timestamp() + interval '1 hour', ?
+                    FROM subscription_create_operations c
+                    JOIN account_hosting_billing_policy_values p ON p.provider_price_id=c.provider_price_id
+                    WHERE c.request_id=?
+                    """,
+                    previousMethod,
+                    DIGEST,
+                    DIGEST,
+                    f.creation().requestId()))
+        .isInstanceOfSatisfying(
+            org.jooq.exception.DataAccessException.class,
+            failure -> {
+              assertThat(failure.sqlState()).isEqualTo("23514");
+              assertThat(failure)
+                  .hasMessageContaining(
+                      "First invoice requires the exact current reserved instrument version");
+            });
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoices"))).isZero();
+    assertThat(f.dsl().fetchCount(DSL.table("subscription_provider_dispatch_claim"))).isOne();
+  }
+
+  @Test
   void lostCreateResponseRecoversAfterTransientEmptySearchWithoutRecreating() {
-    Fixture f = fixture("1032");
+    Fixture f = fixture(null);
     f.transport().loseCreateResponse = true;
     var provisioning = service(f);
     var first = claim(f, 1);
@@ -874,7 +957,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void prolongedEmptySearchAfterLostCreateStopsWithOneOperatorItemAndHeldReservation() {
-    Fixture f = fixture("1032");
+    Fixture f = fixture(null);
     f.transport().loseCreateResponse = true;
     var provisioning = service(f);
     var first = claim(f, 1);
@@ -946,8 +1029,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void displayRefreshAfterClaimRefusesDispatchButRetainedWorkReachesOperatorDeadline() {
-    Fixture f = fixture("1041", Duration.ofSeconds(5));
-    var provisioning = composeProvisioning(f);
+    Fixture f = fixture(null, Duration.ofSeconds(5));
+    var provisioning = service(f);
     var original = claim(f, 1);
     var originalRows = f.dsl().fetch("SELECT * FROM subscription_create_operations").intoMaps();
     var reservation =
@@ -1212,7 +1295,6 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   private static AccountHostingSubscriptionProvisioningService service(Fixture f) {
-    migrate(f.source(), f.schema(), "1041");
     seedBillingPolicy(f.dsl(), f.creation().planQuote());
     return composeProvisioning(f);
   }
@@ -1260,9 +1342,6 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             List.of(
                 new AccountHostingPlanCatalog.ConfiguredPlan(
                     "hosting", "price_controlled", "1", "100", "2", "1048576")));
-    if ("1041".equals(target)) {
-      seedBillingPolicy(dsl, catalog.resolve("hosting"));
-    }
     var intents = new AccountSubscriptionIntentRepository(dsl, catalog);
     long row = GAME_ROWS.incrementAndGet();
     UUID accountUuid = enroll(dsl, transaction, row);
