@@ -1110,14 +1110,31 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     }
 
     CanonicalGameplayRegionRuntimeStatus install(UUID id) {
-      return coordinator.install(
-          id,
-          scope,
-          prior,
-          "e".repeat(64),
-          "game-session-service",
-          "sql-proof-successor",
-          transferDeadline());
+      return install(coordinator, id, transferDeadline());
+    }
+
+    CanonicalGameplayRegionRuntimeStatus install(
+        CanonicalGameplayRegionOwnerTransferCoordinator coordinator, UUID id, long deadline) {
+      var preparation =
+          new CanonicalGameplayRegionRuntimeStatusRepository(sql)
+              .findTimelinePreparation(scope)
+              .orElseThrow();
+      // The SQL fixture controls the World observation and the synthetic successor grant.
+      // Full handoff tests use the real bounded World and live Redis grant checks.
+      return coordinator
+          .install(
+              id,
+              scope,
+              prior,
+              "e".repeat(64),
+              "game-session-service",
+              "sql-proof-successor",
+              deadline,
+              null,
+              preparation,
+              budget -> budget::check,
+              CanonicalGameplayOriginalNewCapacityExecutionBudget::check)
+          .status();
     }
 
     CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen() {

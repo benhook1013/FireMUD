@@ -1553,8 +1553,12 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             grant.tokenCorrelation(),
             identity.service(),
             identity.serviceInstanceId(),
-            transferClock.millis() + 5000L);
+            transferClock.millis() + 5000L,
+            null,
+            preparation,
+            budget -> () -> {},
+            budget -> leases.forInstallation(transferClock, budget).requireCurrent(grant));
     leases.requireCurrent(grant);
-    return installed;
+    return installed.status();
   }
 }

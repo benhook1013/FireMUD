@@ -2140,7 +2140,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "new.fence_prepare_seal IS DISTINCT FROM old.fence_prepare_seal",
               "EXECUTE FUNCTION require_gs_region_dispatch_active_predecessor()")
           .containsPattern(
-              "\\(?NOT old\\.fence_apply_issued\\)?\\s+AND\\s+new\\.fence_apply_issued");
+              "\\(?NOT old\\.fence_apply_issued\\)?\\s+AND\\s+new\\.fence_apply_issued")
+          .endsWith(":O");
     } else {
       assertThat(installedGuards).isEqualTo(guards);
     }

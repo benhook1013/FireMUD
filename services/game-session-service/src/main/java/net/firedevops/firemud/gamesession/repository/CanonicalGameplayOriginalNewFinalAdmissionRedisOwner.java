@@ -1403,12 +1403,15 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       // deadline available to read back and durably retain an already-applied result.
       if (transferFreshness != null) {
         long redisNow = redisTimeMillis(awaitCommand(commands::time));
-        transferFreshness.requireLive(clock);
-        long remainingMillis = transferFreshness.deadline().timeRemaining(TimeUnit.MILLISECONDS);
+        long applicationCutoff =
+            Math.min(wireDeadlineMillis, transferFreshness.expiresAtEpochMillis());
+        long remainingMillis =
+            Math.min(
+                Math.subtractExact(applicationCutoff, clock.millis()),
+                transferFreshness.deadline().timeRemaining(TimeUnit.MILLISECONDS));
         if (remainingMillis <= 0) throw unavailable();
-        // Anchor the remaining monotonic lifetime to the earlier Redis clock sample.
-        wireDeadlineMillis = Math.min(wireDeadlineMillis, transferFreshness.expiresAtEpochMillis());
-        wireDeadlineMillis = Math.min(wireDeadlineMillis, Math.addExact(redisNow, remainingMillis));
+        // Translate the duration once. Application epoch values are not Redis clock cutoffs.
+        wireDeadlineMillis = Math.addExact(redisNow, remainingMillis);
       }
       return executeLoaded(
           commands,

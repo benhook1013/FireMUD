@@ -17,6 +17,7 @@ import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -69,7 +70,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
-  void explicitHandoffPreservesAcknowledgementAndRefusesRewritingBridgeForNewGrant()
+  void emptyOwnerReplacementPreservesAcknowledgementAndRefusesRewritingBridgeForNewGrant()
       throws Exception {
     regionBinding =
         CanonicalGameplayRegionOwnerCompositionFixture.installExistingOriginalCandidate(
@@ -124,6 +125,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     var installed =
         successor.installForTransition(
             null, fixture.transitionId(), sources.request, transfer, deadline());
+    assertThat(
+            fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
+        .isZero();
     assertThat(installed.status.executorFence()).isGreaterThan(original.status.executorFence());
     assertThat(admin.dump(sessionBindingKey)).containsExactly(sessionBindingBefore);
     assertThat(admin.pexpiretime(sessionBindingKey)).isEqualTo(-1L);
@@ -542,15 +546,19 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(physicalImage()).isEqualTo(initialRedis);
   }
 
-  @Test
-  void redisFinalRejectsExpiredSuppliedFreshnessWithoutMutation() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(longs = {0L, -3L})
+  void redisFinalRejectsExpiredSuppliedFreshnessWithoutMutation(long applicationOffsetSeconds)
+      throws Exception {
     repairAccountMember();
     bridge();
+    var applicationClock = Clock.offset(CLOCK, Duration.ofSeconds(applicationOffsetSeconds));
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
     var issuerOpen = issuerOpen();
-    var accountOpen = controlledAccountOpen();
+    var accountOpen = controlledAccountOpen(applicationClock);
     var owner =
-        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(ownerClient, catalog, CLOCK, tags);
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+            ownerClient, catalog, applicationClock, tags);
     var beforeSql = sqlImage();
     var beforeRedis = physicalImage();
 
@@ -558,7 +566,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template();
         var bound = template.bindCapacityExecution(controlledCapacity)) {
-      long operationDeadline = CLOCK.millis() + 5_000L;
+      long operationDeadline = applicationClock.millis() + 5_000L;
       var expiredNativeCutoff =
           new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
               operationDeadline, io.grpc.Deadline.after(-1, TimeUnit.NANOSECONDS));
@@ -575,7 +583,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(sqlImage()).isEqualTo(beforeSql);
       assertThat(physicalImage()).isEqualTo(beforeRedis);
 
-      long retryDeadline = CLOCK.millis() + 5_000L;
+      long retryDeadline = applicationClock.millis() + 2_500L;
       long nativeLifetimeMillis = 3_000L;
       var elapsedNanos = new AtomicLong();
       var ticker =
@@ -598,7 +606,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
           new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
               ownerClient,
               catalog,
-              CLOCK,
+              applicationClock,
               tags,
               () ->
                   recordFinalCutoff(
@@ -610,29 +618,38 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                         remainingAtRedisSample.set(
                             observationDeadline.timeRemaining(TimeUnit.MILLISECONDS));
                       }),
-              () -> retryDeadline - CLOCK.millis(),
+              () -> retryDeadline - applicationClock.millis(),
               java.util.concurrent.CompletableFuture::join);
       try (var readback =
-          recordingOwner.finalizeOriginalNewOnce(
-              source,
-              bound,
-              accountOpen,
-              issuerOpen,
-              controlledCapacity,
-              retryDeadline,
-              freshObservation)) {
+          org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+              () ->
+                  recordingOwner.finalizeOriginalNewOnce(
+                      source,
+                      bound,
+                      accountOpen,
+                      issuerOpen,
+                      controlledCapacity,
+                      retryDeadline,
+                      freshObservation),
+              () ->
+                  "Redis clock sampled: "
+                      + (redisTime.get() != null)
+                      + ", forwarded FINAL cutoff: "
+                      + forwardedFinalCutoff.get())) {
         assertThat(readback.finalSessionSha256()).isNotBlank();
       }
       var sample = redisTime.get().get();
       long sampledMillis =
           Long.parseLong(new String(sample.get(0), StandardCharsets.US_ASCII)) * 1_000
               + Long.parseLong(new String(sample.get(1), StandardCharsets.US_ASCII)) / 1_000;
+      if (applicationOffsetSeconds < 0) {
+        assertThat(retryDeadline).isLessThan(sampledMillis);
+      }
       assertThat(remainingAtRedisSample.get())
           .isEqualTo(nativeLifetimeMillis - spentBeforeRedisSampleMillis);
       assertThat(forwardedFinalCutoff.get())
           .isGreaterThan(sampledMillis)
-          .isLessThanOrEqualTo(sampledMillis + remainingAtRedisSample.get() + 1L)
-          .isLessThan(retryDeadline);
+          .isLessThanOrEqualTo(sampledMillis + remainingAtRedisSample.get() + 1L);
     }
   }
 

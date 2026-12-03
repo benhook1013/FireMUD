@@ -620,7 +620,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   @Test
   void settlementWaitsForUncommittedDispatchAndPreservesItsActiveCharge() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3);
+        var workerDataSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      DSLContext workerSql = DSL.using(workerDataSource, SQLDialect.POSTGRES);
       var original = proof.execution;
       proof.authorizeAccountSend(original);
       var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
@@ -633,7 +635,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var blockerPid = new AtomicInteger();
       Future<?> dispatch =
           executor.submit(() ->
-              proof.sql.transaction(configuration -> {
+              workerSql.transaction(configuration -> {
                 DSLContext transaction = DSL.using(configuration);
                 transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
                 proof.insertExecution(transaction, original, "INSTALL_DISPATCHED", null);
@@ -653,7 +655,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         Future<?> settlement =
             executor.submit(() ->
                 assertThatThrownBy(() ->
-                        proof.sql.transaction(configuration -> {
+                        workerSql.transaction(configuration -> {
                           var transaction = DSL.using(configuration);
                           transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
                           CanonicalGameplayCapacityEvidenceBudget.settleDenied(
@@ -1284,7 +1286,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   @Test
   void lateTransferVerificationWaitsOnAlreadyCompletedLockedParentThenIsRefused() throws Exception {
     try (var proof = new TransferSqlProof();
+        var workerDataSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newSingleThreadExecutor()) {
+      DSLContext workerSql = DSL.using(workerDataSource, SQLDialect.POSTGRES);
       proof.seedUndeliveredDispatch(proof.execution);
       UUID transferId = proof.begin();
       proof.captureAndFence(transferId);
@@ -1333,7 +1337,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         Future<String> lateVerification =
             executor.submit(() -> {
               try {
-                proof.sql.execute(
+                workerSql.execute(
                     "UPDATE game_session_region_owner_transfer_item SET verified_round=?"
                         + " WHERE transfer_id=? AND target_ordinal=0",
                     lateRound,
@@ -1571,15 +1575,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               proof.transfers,
               proof.capacity(proof.sql),
               proof.receiver);
-      assertThatThrownBy(() ->
-              coordinator.install(
-                  transfer,
-                  proof.scope,
-                  proof.prior,
-                  "e".repeat(64),
-                  "game-session-service",
-                  "sql-proof-successor",
-                  transferDeadline()))
+      assertThatThrownBy(() -> proof.install(coordinator, transfer, transferDeadline()))
           .isInstanceOf(IllegalStateException.class);
 
       assertThat(killedClients).hasValue(1L);
@@ -1636,8 +1632,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
 
       assertThatThrownBy(() -> handoff.get(10, TimeUnit.SECONDS))
           .isInstanceOf(ExecutionException.class)
-          .hasCauseInstanceOf(
-              CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class);
+          .hasCauseInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
+          .hasRootCauseMessage("Canonical Game Session region lease is unavailable");
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(
               proof
@@ -1690,7 +1686,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   @Test
   void postgresSerializesTheLastTransferParentAcrossRegionsOfTheSameTenant() throws Exception {
     try (var proof = withTransferHistoryBudget(1, 2);
+        var workerDataSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      DSLContext workerSql = DSL.using(workerDataSource, SQLDialect.POSTGRES);
       proof.seedUndeliveredDispatch(proof.execution);
       var otherScope =
           new CanonicalGameplayRegionRuntimeStatusRepository.Source(
@@ -1742,7 +1740,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var second =
           executor.submit(() ->
               assertTransferHistoryGuard(
-                  () -> proof.insertRawFrozenTransfer(proof.sql, otherScope, otherPrior),
+                  () -> proof.insertRawFrozenTransfer(workerSql, otherScope, otherPrior),
                   "Transfer history is exhausted"));
       try {
         assertDatabaseWaitsFor(proof.sql, blockerPid.get());
@@ -2060,5 +2058,16 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   private String rawWorkerUrl() {
     String url = postgresContainer().getJdbcUrl();
     return url + (url.contains("?") ? "&" : "?") + "connectTimeout=3&socketTimeout=30";
+  }
+
+  private HikariDataSource boundedWorkerDataSource(TransferSqlProof proof) {
+    var dataSource = new HikariDataSource();
+    dataSource.setDriverClassName(postgresContainer().getDriverClassName());
+    dataSource.setJdbcUrl(rawWorkerUrl());
+    dataSource.setUsername(postgresContainer().getUsername());
+    dataSource.setPassword(postgresContainer().getPassword());
+    dataSource.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
+    dataSource.setMaximumPoolSize(2);
+    return dataSource;
   }
 }

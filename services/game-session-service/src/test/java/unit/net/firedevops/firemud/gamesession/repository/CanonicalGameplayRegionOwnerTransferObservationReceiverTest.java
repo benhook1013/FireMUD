@@ -702,6 +702,23 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   }
 
   @Test
+  void signatureBindsTheObservationTimestampWithinItsValidWindow() {
+    var changedAfterSigning = new Fixture();
+    changedAfterSigning.encodingFailure = "observed-time-after-signing";
+    changedAfterSigning.afterSign = () -> changedAfterSigning.now.set(NOW + 2L);
+    assertThatThrownBy(() -> changedAfterSigning.observe(NOW + 1_000L))
+        .isInstanceOf(
+            CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException.class)
+        .hasMessage("Protected observation signature is invalid");
+
+    var signedAtChangedTime = new Fixture();
+    signedAtChangedTime.mutation = root -> root.put("observationObservedAtEpochMillis", NOW + 1L);
+    signedAtChangedTime.afterSign = () -> signedAtChangedTime.now.set(NOW + 2L);
+    assertThat(signedAtChangedTime.observe(NOW + 1_000L).regionOwnerTransferContext())
+        .isSameAs(signedAtChangedTime.original);
+  }
+
+  @Test
   void signedByteLimitIncludesBothValidPayloadAndSignature() {
     var fixture = new Fixture();
     fixture.observe(NOW + 1_000L);
@@ -1095,6 +1112,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               (new String(bytes, StandardCharsets.UTF_8) + " ").getBytes(StandardCharsets.UTF_8);
         }
         if ("signature".equals(encodingFailure)) signature[0] ^= 1;
+        if ("observed-time-after-signing".equals(encodingFailure)) {
+          root.put("observationObservedAtEpochMillis", request.issuedAtEpochMillis() + 1L);
+          bytes = Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(root));
+        }
         signedBytes.set(bytes.length + signature.length);
         afterSign.run();
         return new CanonicalGameplayProtectedIncarnationReceiver.SignedObservation(
