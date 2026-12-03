@@ -616,8 +616,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       commandWaitMillis();
       connection = retainedReader != null ? retainedReader.connection : scopedConnection.get();
       var commands = requireCommands(connection);
-      if (connection.getOptions() == null || connection.getOptions().isAutoReconnect())
-        throw unavailable();
+      requireNonReconnecting(connection);
       String sha;
       if (retainedReader != null && retainedReader.scriptSha != null) {
         sha = retainedReader.scriptSha;
@@ -1408,6 +1407,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       // Keep the observation limits on the mutation budget. Exact postimage readback
       // and durable retention of an already-applied FINAL use the original operation budget.
       if (transferFreshness != null || accountOpenDeadline != null) {
+        requireNonReconnecting(connection);
         long redisNow = redisTimeMillis(awaitCommand(commands::time));
         long remainingMillis = Long.MAX_VALUE;
         if (transferFreshness != null) {
@@ -1768,6 +1768,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       ascii(keys.issuerAdmissionBarrier()),
       ascii(keys.capacityExecution())
     };
+  }
+
+  private static void requireNonReconnecting(StatefulRedisConnection<byte[], byte[]> connection) {
+    var options = connection.getOptions();
+    if (options == null || options.isAutoReconnect()) throw unavailable();
   }
 
   private static RedisAsyncCommands<byte[], byte[]> requireCommands(

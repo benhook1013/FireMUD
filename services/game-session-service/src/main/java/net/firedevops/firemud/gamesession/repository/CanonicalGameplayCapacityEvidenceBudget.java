@@ -19,8 +19,9 @@ final class CanonicalGameplayCapacityEvidenceBudget {
 
   /**
    * Retires only exact-admission charges whose Account send permission is still provably unclaimed
-   * and whose PostgreSQL send window has closed. The caller holds the current region owner and
-   * transition locks; this method then takes the tenant budget lock before changing charge rows.
+   * and whose PostgreSQL send window has closed. The abort caller holds the exact transition lock
+   * and this method takes the tenant budget lock. The expiry-only trigger does not require the
+   * region owner lock because it permits only a still-unclaimed charge without execution custody.
    */
   static void releaseExpiredUnclaimedForAbort(DSLContext tx, UUID tenantId, UUID admissionId) {
     Record candidate =
@@ -145,7 +146,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     if (state == null || "MAY_HAVE_SENT".equals(state))
       return new SendDecision(SendDisposition.READ_RETAINED);
     if (!"UNCLAIMED".equals(state) && !"RELEASED_UNSENT".equals(state)) throw unavailable();
-    if (charge.get("account_send_skipped_at") != null)
+    if (charge.get("account_send_skipped_at") != null
+        || charge.get("account_send_expiry_confirmed_at") != null)
       return new SendDecision(SendDisposition.EXPIRED_UNSENT);
 
     if ("UNCLAIMED".equals(state)) {
@@ -347,7 +349,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
             "SELECT c.tenant_id,c.request_id,c.admission_id,c.capacity_rearm_fence,c.mutation_digest,"
                 + " c.candidate_digest,c.selected_owner_id,c.selected_owner_fence,t.tenant_gameplay_tag,"
                 + " c.account_denial_id,c.account_denial_kind,c.account_send_state,c.account_send_evidence_expires_at,"
-                + " c.account_unsent_released_at,c.account_send_skipped_at"
+                + " c.account_unsent_released_at,c.account_send_skipped_at,"
+                + " c.account_send_expiry_confirmed_at"
                 + " FROM game_session_capacity_evidence_charge c"
                 + " JOIN game_session_canonical_tenant_gameplay_tag t USING (tenant_id)"
                 + " WHERE c.admission_attempt_id=?",

@@ -257,17 +257,15 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
           };
       redis.ownerClient().addListener(cutoffRecorder);
       try {
-        long redisBeforeApply =
-            Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII))
-                * 1_000L;
+        long redisBeforeApply = redisTimeMillis(redis.admin());
+        long applyWindowMillis = 2_000L;
+        long applyDeadline = applicationClock.millis() + applyWindowMillis;
         boundedOwner.applySessionBinding(
-            grant, status, entity, SESSION_ID.toString(), generation, boundedDeadline);
-        long redisAfterApply =
-            Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII))
-                * 1_000L;
+            grant, status, entity, SESSION_ID.toString(), generation, applyDeadline);
+        long redisAfterApply = redisTimeMillis(redis.admin());
         assertThat(appliedCutoffs).hasSize(1);
         assertThat(appliedCutoffs.getFirst())
-            .isBetween(redisBeforeApply + 1, redisAfterApply + 10_005L);
+            .isBetween(redisBeforeApply + 1, redisAfterApply + applyWindowMillis);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }
@@ -277,6 +275,12 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
       assertThat(redis.admin().dump(key)).containsExactly(applied);
       assertThat(redis.admin().pexpiretime(key)).isEqualTo(-1L);
     }
+  }
+
+  private static long redisTimeMillis(RedisCommands<byte[], byte[]> admin) {
+    var time = admin.time();
+    return Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)) * 1000L
+        + Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII)) / 1000L;
   }
 
   @Test

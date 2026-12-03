@@ -219,7 +219,8 @@ class AccountTenantCapacityOwnerTest {
     try {
       assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(borrowerMarker.get()).isEqualTo("caller");
-      invocation.get(5, TimeUnit.SECONDS);
+      // Distinguish the 1.9 second caller deadline from the five second local transaction cap.
+      invocation.get(3, TimeUnit.SECONDS);
       assertThat(closed.getCount()).isEqualTo(1);
     } finally {
       allowBorrow.release();

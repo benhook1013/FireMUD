@@ -753,6 +753,58 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void pauseAfterTheSendWallSampleCannotExtendTheEvidenceWindow() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var finishes = new CopyOnWriteArrayList<Boolean>();
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(3));
+    var pauseAfterSample = new AtomicBoolean();
+    var clock = mock(Clock.class);
+    when(clock.instant())
+        .thenAnswer(ignored -> {
+          Instant sampled = now.get();
+          if (pauseAfterSample.getAndSet(false)) {
+            assertThat(new CountDownLatch(1).await(750, TimeUnit.MILLISECONDS)).isFalse();
+          }
+          return sampled;
+        });
+    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
+    var bodies = new AtomicInteger();
+    channelFactory.beforeSendMessage = bodies::incrementAndGet;
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      channelFactory.afterCallStart = () -> pauseAfterSample.set(true);
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  request.evidence().expiresAt().plusSeconds(3).toEpochMilli(),
+                  (wall, monotonic) -> {
+                    now.set(request.evidence().expiresAt().minusMillis(500));
+                    return new AccountTenantCapacityClient.SendClaim(
+                        AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, finishes::add);
+                  }))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityClient.SendClaimNotInvoked.class,
+              proof ->
+                  assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      assertThat(channelFactory.callsCreated).hasValue(1);
+      assertThat(pauseAfterSample).isFalse();
+      assertThat(finishes).containsExactly(false);
+      assertThat(bodies).hasValue(0);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void absoluteAdmissionCutoffStopsCreatingBodyWhileRpcAndEvidenceAreLive() throws Exception {
     var calls = new AtomicInteger();
     var server = server("account", calls, false);
