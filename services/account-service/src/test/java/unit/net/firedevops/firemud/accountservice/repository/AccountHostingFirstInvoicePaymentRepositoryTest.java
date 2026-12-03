@@ -367,7 +367,6 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       String quoteDigest = quote.digest();
       String policyDigest = policy.digest();
       UUID attemptId = claim.attemptId();
-      OffsetDateTime claimExpiry = claim.expiresAt().atOffset(ZoneOffset.UTC);
       String checkoutDigest =
           new AccountHostingFirstInvoicePayment(
                   invoice.subscriptionId(),
