@@ -1160,14 +1160,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(connection.async()).thenReturn(commands);
     when(commands.aclWhoami()).thenReturn(principal);
     when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn("gamesession_coord_app");
-    // A failed observation must be reported even if physical disposal later completes.
+    // A pending close can time out while physical disposal continues.
     CompletableFuture<Void> close =
         new CompletableFuture<>() {
           @Override
           public Void get(long timeout, TimeUnit unit)
-              throws java.util.concurrent.ExecutionException {
-            throw new java.util.concurrent.ExecutionException(
-                new IllegalStateException("close read failed"));
+              throws java.util.concurrent.TimeoutException {
+            throw new java.util.concurrent.TimeoutException("close still pending");
           }
         };
     when(connection.closeAsync()).thenReturn(close);
@@ -1181,6 +1180,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             CLOCK,
             new CanonicalGameplayTenantGameplayTagRepository(dsl, "prod", 1));
     var primary = new IllegalArgumentException("read failed");
+    var permits = operationPermits();
+    int availableBefore = permits.availablePermits();
 
     try {
       assertThatThrownBy(() ->
@@ -1207,6 +1208,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                       CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
             }
           });
+      assertThat(close).isNotDone();
+      assertThat(permits.availablePermits()).isEqualTo(availableBefore - 1);
     } finally {
       close.complete(null);
     }

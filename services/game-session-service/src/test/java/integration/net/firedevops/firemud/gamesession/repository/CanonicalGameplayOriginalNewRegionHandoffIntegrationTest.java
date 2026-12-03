@@ -508,8 +508,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
 
           @Override
           public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-              UUID transitionId, CanonicalGameplayTenantGameplayTagRepository sourceTags) {
-            return repository.readAssignment(transitionId, sourceTags);
+              UUID transitionId,
+              CanonicalGameplayTenantGameplayTagRepository sourceTags,
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+            return repository.readAssignment(transitionId, sourceTags, budget);
           }
         };
     var receiver =

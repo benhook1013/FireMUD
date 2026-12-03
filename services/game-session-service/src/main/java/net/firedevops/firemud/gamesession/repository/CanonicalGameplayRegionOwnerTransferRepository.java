@@ -141,12 +141,15 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     var rows =
         tx.fetch(
             "SELECT i.transfer_id,i.target_ordinal,i.execution_digest,e.status,e.capacity_rearm_fence,"
-                + "e.status IN ('INSTALL_DISPATCHED','AUTHORIZED') AS unresolved FROM "
+                + "e.status IN ('INSTALL_DISPATCHED','AUTHORIZED') AS unresolved,"
+                + "(c.status='COMMITTED' AND c.original_new_final_session_sha256 IS NOT NULL"
+                + " AND c.original_new_capacity_execution_digest=e.execution_digest) AS exact_commit FROM "
                 + ITEM
                 + " i JOIN "
                 + TRANSFER
                 + " t ON t.transfer_id=i.transfer_id"
                 + " JOIN game_session_original_new_capacity_execution e ON e.execution_digest=i.execution_digest"
+                + " JOIN game_session_canonical_binding_transition c ON c.transition_id=e.transition_id"
                 + " WHERE e.transition_id=? AND t.state='FROZEN'"
                 + " ORDER BY unresolved DESC,(e.status='COMMITTED') DESC,"
                 + "e.capacity_rearm_fence DESC,i.execution_digest LIMIT 2",
@@ -228,12 +231,18 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   private static Record requireUniqueFrozenExecution(
       List<Record> orderedRows, boolean terminalLookup) {
     var first = orderedRows.getFirst();
-    // An unresolved execution owns the next fence ahead of earlier immutable closure evidence.
+    boolean exactCommit =
+        !terminalLookup && Boolean.TRUE.equals(first.get("exact_commit", Boolean.class));
+    if (!terminalLookup && "COMMITTED".equals(first.get("status", String.class)) && !exactCommit) {
+      throw unavailable();
+    }
+    // An unresolved execution or an exact commit takes precedence over earlier closure evidence.
     // With only retained closures after an abort, the latest rearm supplies the original topology.
     if (orderedRows.size() > 1) {
       var next = orderedRows.get(1);
       boolean eligible =
           Boolean.TRUE.equals(first.get("unresolved", Boolean.class))
+              || exactCommit
               || (terminalLookup && "CLOSED".equals(first.get("status", String.class)));
       if (!eligible
           || !"CLOSED".equals(next.get("status", String.class))
@@ -1074,22 +1083,6 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         item.assignment().allocationVersion(),
         transfer.get("state", String.class),
         completionDigest(transfer));
-  }
-
-  @Override
-  public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-      UUID transitionId, CanonicalGameplayTenantGameplayTagRepository sourceTags) {
-    return readAssignment(transitionId, sourceTags, Long.MAX_VALUE);
-  }
-
-  @Override
-  public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-      UUID transitionId, CanonicalGameplayTenantGameplayTagRepository sourceTags, long deadline) {
-    var budget = admitted.get();
-    if (budget == null)
-      return within(deadline, scope -> readAssignment(transitionId, sourceTags, scope));
-    if (deadline < budget.absoluteDeadlineMillis()) throw unavailable();
-    return readAssignment(transitionId, sourceTags, budget);
   }
 
   @Override

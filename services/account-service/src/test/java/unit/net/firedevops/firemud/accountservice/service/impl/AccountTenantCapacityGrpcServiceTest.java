@@ -781,7 +781,8 @@ class AccountTenantCapacityGrpcServiceTest {
 
     if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
       var response = ArgumentCaptor.forClass(CommitTenantCapacityAdmissionResponse.class);
-      var ordered = inOrder(observer);
+      var ordered = inOrder(transactions, observer);
+      ordered.verify(transactions).commit(any());
       ordered.verify(observer).onNext(response.capture());
       var result = TenantCapacityAdmissionGrpcCodec.requireResponse(request, response.getValue());
       assertThat(result.identity()).isEqualTo(request.identity());

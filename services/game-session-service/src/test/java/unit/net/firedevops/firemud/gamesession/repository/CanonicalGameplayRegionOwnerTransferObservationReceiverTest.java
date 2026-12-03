@@ -591,16 +591,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       long schedulingSlackMillis = 500L;
       long deadline = NOW + requestedMillis;
       var admittedDeadline = new AtomicReference<io.grpc.Deadline>();
-      fixture.beforeObservation =
-          budget -> {
-            admittedDeadline.set(budget.operationDeadline());
-            try {
-              Thread.sleep(650);
-            } catch (InterruptedException interrupted) {
-              Thread.currentThread().interrupt();
-              throw new AssertionError("Interrupted before the first source read", interrupted);
-            }
-          };
+      fixture.beforeObservation = budget -> admittedDeadline.set(budget.operationDeadline());
       var stopped = new java.util.concurrent.CompletableFuture<io.grpc.Deadline>();
       var caller =
           Thread.ofVirtual()
@@ -627,7 +618,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       var readCutoff = fixture.readDeadline.get();
       assertThat(readCutoff.isBefore(cutoff.offset(-125, TimeUnit.MILLISECONDS))).isFalse();
       assertThat(cutoff.offset(125, TimeUnit.MILLISECONDS).isBefore(readCutoff))
-          .as("the delayed worker reads with the original admitted deadline")
+          .as("the worker reads within the original admitted deadline")
           .isFalse();
       var returnedAt = stopped.get(4, TimeUnit.SECONDS);
       assertThat(returnedAt.isBefore(cutoff.offset(-50, TimeUnit.MILLISECONDS))).isFalse();

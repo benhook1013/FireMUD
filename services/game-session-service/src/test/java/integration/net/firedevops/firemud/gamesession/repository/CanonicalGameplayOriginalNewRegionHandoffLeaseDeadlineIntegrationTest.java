@@ -158,7 +158,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                             org.mockito.ArgumentMatchers.anyString(),
                             org.mockito.ArgumentMatchers.any(),
                             org.mockito.ArgumentMatchers.isNull(),
-                            org.mockito.ArgumentMatchers.any());
+                            org.mockito.ArgumentMatchers.any(),
+                            org.mockito.ArgumentMatchers.isNull());
                     return action.apply(observed);
                   });
             })
