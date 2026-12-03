@@ -2373,8 +2373,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isNull();
   }
 
-  @Test
-  void terminalUnpaidCutoffRollsBackFreshOwnerCommitAndPreservesExactReplay() {
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"0, false", "5, false", "0, true"})
+  void terminalSourceCutoffRollsBackFreshOwnerCommitAndPreservesExactReplay(
+      int subscriptionReadAdvanceSeconds, boolean deferToDatabaseCommit) {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -2403,7 +2405,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     f.clock()
         .advanceToAtLeast(
             one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
-    var cutoff = f.clock().instant().plusSeconds(15).atOffset(ZoneOffset.UTC);
+    if (subscriptionReadAdvanceSeconds > 0) {
+      f.transport()
+          .duringRead(
+              () -> {
+                f.clock().advance(Duration.ofSeconds(subscriptionReadAdvanceSeconds));
+                f.transport().json = response(f, "canceled");
+              });
+    }
     var initialImage = firstInvoiceImage(c);
     var transactions =
         new DataSourceTransactionManager(c.source()) {
@@ -2417,6 +2426,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
               return;
             TransactionSynchronizationManager.registerSynchronization(
                 new TransactionSynchronization() {
+                  private Instant terminalCutoff;
+
                   @Override
                   public int getOrder() {
                     return Ordered.HIGHEST_PRECEDENCE;
@@ -2431,12 +2442,43 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                                         .from("subscription_lifecycle_receipts")
                                         .where("request_id = ?", cancellationId)))
                         .isTrue();
+                    Record sourceCutoffs =
+                        c.dsl()
+                            .fetchOne(
+                                "SELECT observation.read_started_at + operation.observation_age_millis * INTERVAL '1 millisecond' AS subscription_cutoff, "
+                                    + "unpaid.read_started_at + operation.observation_age_millis * INTERVAL '1 millisecond' AS unpaid_cutoff "
+                                    + "FROM subscription_lifecycle_receipts receipt "
+                                    + "JOIN subscription_lifecycle_operations operation ON operation.request_id = receipt.request_id "
+                                    + "JOIN subscription_lifecycle_observations observation ON observation.request_id = receipt.request_id AND observation.attempt_id = receipt.attempt_id AND observation.evidence_digest = receipt.observation_digest "
+                                    + "JOIN subscription_first_invoice_no_send_cancellations unpaid ON unpaid.cancellation_request_id = receipt.request_id "
+                                    + "WHERE receipt.request_id = ?",
+                                cancellationId);
+                    Instant subscriptionCutoff =
+                        sourceCutoffs.get("subscription_cutoff", OffsetDateTime.class).toInstant();
+                    Instant unpaidCutoff =
+                        sourceCutoffs.get("unpaid_cutoff", OffsetDateTime.class).toInstant();
+                    assertThat(subscriptionCutoff).isBeforeOrEqualTo(unpaidCutoff);
+                    if (subscriptionReadAdvanceSeconds > 0) {
+                      assertThat(subscriptionCutoff).isBefore(unpaidCutoff);
+                    }
                     assertThat(
                             c.dsl()
                                 .fetchSingle("SELECT clock_timestamp()")
-                                .get(0, OffsetDateTime.class))
-                        .isBefore(cutoff);
-                    c.dsl().execute("SELECT pg_sleep_until(?::timestamptz)", cutoff);
+                                .get(0, OffsetDateTime.class)
+                                .toInstant())
+                        .isBefore(subscriptionCutoff);
+                    if (deferToDatabaseCommit) terminalCutoff = unpaidCutoff;
+                    else waitUntil(subscriptionCutoff);
+                  }
+
+                  @Override
+                  public void beforeCompletion() {
+                    if (terminalCutoff != null) waitUntil(terminalCutoff);
+                  }
+
+                  private void waitUntil(Instant cutoff) {
+                    c.dsl().execute(
+                        "SELECT pg_sleep_until(?::timestamptz)", cutoff.atOffset(ZoneOffset.UTC));
                   }
                 });
           }
@@ -2452,17 +2494,29 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 Duration.ofMillis(250),
                 Duration.ofSeconds(1)));
 
-    assertThatThrownBy(() ->
+    var refusal = assertThatThrownBy(() ->
             service.reconcileUnpaidFirstInvoiceCancellation(
-                cancellationId, creationId, version, f.providerId()))
-        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
-        .hasMessage("Terminal unpaid first-invoice observation expired before owner commit");
+                cancellationId, creationId, version, f.providerId()));
+    if (deferToDatabaseCommit) {
+      refusal.rootCause().isInstanceOfSatisfying(
+          org.postgresql.util.PSQLException.class,
+          failure -> {
+            assertThat(failure.getSQLState()).isEqualTo("23514");
+            assertThat(failure).hasMessageContaining(
+                "Claimed first-invoice unpaid observation expired before database commit");
+          });
+    } else {
+      refusal.isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
+          .hasMessage("Terminal unpaid first-invoice observation expired before owner commit");
+    }
     assertThat(firstInvoiceImage(c)).isEqualTo(initialImage);
     assertThat(count(c, "subscription_lifecycle_operations")).isZero();
     assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();
 
-    f.clock().advanceToAtLeast(cutoff.toInstant().plusSeconds(1));
+    f.clock()
+        .advanceToAtLeast(
+            one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
     var committed =
         f.service()
             .reconcileUnpaidFirstInvoiceCancellation(
@@ -3084,6 +3138,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.clock(),
             f.owner(),
             providerSubscriptionCreatedAt);
+    assertThat(checkout.invoice().expiresAt())
+        .isEqualTo(
+            Instant.ofEpochSecond(providerSubscriptionCreatedAt.getEpochSecond())
+                .plus(Duration.ofHours(23)));
     UUID confirmationRequestId;
     long expectedRowVersion;
     if (noSendWitness) {
@@ -3181,10 +3239,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     }
 
     Instant latePaymentBoundary = checkout.invoice().expiresAt().plusSeconds(1);
-    one(
-        c,
-        "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM (?::timestamptz - clock_timestamp()))))",
-        latePaymentBoundary.atOffset(ZoneOffset.UTC));
+    c.tx()
+        .executeWithoutResult(
+            ignored -> {
+              c.dsl().execute("SET LOCAL statement_timeout = '45s'");
+              c.dsl()
+                  .fetchOne(
+                      "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM (?::timestamptz - clock_timestamp()))))",
+                      latePaymentBoundary.atOffset(ZoneOffset.UTC));
+            });
     Instant databaseAfterExpiry =
         one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
     assertThat(databaseAfterExpiry).isAfter(checkout.invoice().expiresAt());

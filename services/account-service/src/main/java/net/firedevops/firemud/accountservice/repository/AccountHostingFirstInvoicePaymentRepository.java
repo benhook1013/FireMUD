@@ -168,9 +168,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (dsl.execute(
             "UPDATE subscription_provisioning_work SET phase = 'AWAITING_PAYMENT', row_version ="
                 + " row_version + 1 WHERE request_id = ? AND phase = 'CLAIMED' AND last_attempt_id"
-                + " = ?",
+                + " = ? AND clock_timestamp() < ?::timestamptz",
             creation.requestId(),
-            claim.attemptId())
+            claim.attemptId(),
+            utc(claim.expiresAt()))
         != 1) throw awaitingPaymentRefused();
     return Objects.requireNonNull(find(invoice.subscriptionId()));
   }
@@ -1141,8 +1142,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (row == null) throw refused();
     var invoice = Objects.requireNonNull(find(subscriptionId));
     requireSignedTuple(verified, invoice);
-    if (verified.eventCreatedAtEpochSeconds() < instant(row, "consented_at").getEpochSecond())
-      throw refused();
+    Instant consentedAt = instant(row, "consented_at");
+    if (verified.eventCreatedAtEpochSeconds() < consentedAt.getEpochSecond()) throw refused();
     if (!"succeeded".equals(observed.status())
         || !invoice.invoiceId().equals(observed.invoiceId())
         || !invoice.paymentIntentId().equals(observed.paymentIntentId())
@@ -1158,11 +1159,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !isFreshObservation(observed, clock.instant())) throw refused();
     var dispatch = dispatch(row, invoice, true, false);
     if (new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
-        .retainIfCanceled(verified, dispatch, observed)) {
+        .retainIfCanceled(verified, dispatch, observed, consentedAt)) {
       return new SignedOutcome(dispatch, true);
     }
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
-    if (intake.receivedAt().isBefore(instant(row, "consented_at"))) throw refused();
+    if (intake.receivedAt().isBefore(consentedAt)
+        || !isFreshObservation(observed, clock.instant())) throw refused();
     dsl.execute(
         "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id,"
             + " provider_event_id, event_payload_digest, tuple_digest, observed_at) VALUES (?, ?,"

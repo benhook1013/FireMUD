@@ -279,7 +279,10 @@ public final class StripeHostingFirstInvoicePaymentClient {
       }
       CommandClaim claim = claimCommand.get();
       outsideSql();
-      if (claim == null || !claim.takePermission(dispatch)) return Handoff.authorizedNotConfirmed();
+      if (claim == null || !claim.takePermission(dispatch)) {
+        if (read.unassigned()) requireUnassignedReplaySubscription(dispatch.invoice());
+        return Handoff.authorizedNotConfirmed();
+      }
       Instant beforePost = clock.instant();
       if (!beforePost.isBefore(dispatch.validUntil())) {
         throw new ExpiredBeforePost(dispatch.requestId(), beforePost);

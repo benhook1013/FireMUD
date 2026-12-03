@@ -319,13 +319,21 @@ public final class AccountCanonicalPublicRealmScopeOwner {
             long queryStartedAt = System.nanoTime();
             return new DatabaseTimeSample(scopes.canonicalIssuanceTime(), queryStartedAt);
           });
-      requireFresh(entitlement);
+      long applicationSampleStartedAt = System.nanoTime();
+      Instant applicationTime = requireFresh(entitlement);
       Duration remaining = Duration.between(databaseTime.observedAt(), expiresAt);
-      if (!now().isBefore(expiresAt) || !databaseTime.observedAt().isBefore(expiresAt)) break;
+      if (!applicationTime.isBefore(expiresAt) || !databaseTime.observedAt().isBefore(expiresAt))
+        break;
       if (databaseTime.observedAt().isBefore(evaluatedAt)) continue;
+      long publicationTime = System.nanoTime();
+      if (Duration.ofNanos(publicationTime - applicationSampleStartedAt)
+              .compareTo(Duration.between(applicationTime, entitlement.validUntil()))
+          >= 0) {
+        throw entitlementUnavailable(null);
+      }
       // Charge the whole query and transaction return. If that bound is inconclusive, a
       // single fresh sample can prove the same retained scope is still current.
-      if (Duration.ofNanos(System.nanoTime() - databaseTime.queryStartedAt()).compareTo(remaining)
+      if (Duration.ofNanos(publicationTime - databaseTime.queryStartedAt()).compareTo(remaining)
           < 0) {
         return List.of(retained);
       }
@@ -611,7 +619,7 @@ public final class AccountCanonicalPublicRealmScopeOwner {
     }
   }
 
-  private void requireFresh(Evaluation evaluation) {
+  private Instant requireFresh(Evaluation evaluation) {
     Instant current = now();
     if (evaluation.evaluatedAt() == null
         || evaluation.validUntil() == null
@@ -619,6 +627,7 @@ public final class AccountCanonicalPublicRealmScopeOwner {
         || !current.isBefore(evaluation.validUntil())) {
       throw entitlementUnavailable(null);
     }
+    return current;
   }
 
   private static void requireSameCaller(Caller original, Caller current) {

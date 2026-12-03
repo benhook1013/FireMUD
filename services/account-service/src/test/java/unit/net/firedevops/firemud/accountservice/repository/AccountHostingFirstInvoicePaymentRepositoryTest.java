@@ -189,8 +189,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
           assertThat(values).hasSize(2);
           boundLookups.add(List.of(values[0], values[1]));
           var firstReceivedAt = receiptTimes.get(values[0]);
-          if (!invoice.paymentIntentId().equals(values[1]) || firstReceivedAt == null) return null;
-          return row(
+          if (!invoice.paymentIntentId().equals(values[1])) return null;
+          var result = new HashMap<String, Object>();
+          result.putAll(
               Map.of(
                   "request_id",
                   requestId,
@@ -206,17 +207,22 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   reauthenticationId,
                   "consented_at",
                   providerSecond.plusNanos(500_000_000),
-                  "first_received_at",
-                  firstReceivedAt,
                   "original_checkout_held",
                   true,
                   "valid_until",
                   OffsetDateTime.parse("2026-11-07T00:02:00Z")));
+          result.put("first_received_at", firstReceivedAt);
+          return row(result);
         });
 
     assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("evt_019", "pi_exact")))
         .isEqualTo(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
+
+    var missingReceipt =
+        repository.classifySignedEvent(signedPaymentIntentEvent("evt_041", "pi_exact"));
+    assertThat(missingReceipt.candidate()).isNull();
+    assertThat(missingReceipt.reconciliationOnly()).isTrue();
 
     var exact = repository.classifySignedEvent(signedPaymentIntentEvent("evt_027", "pi_exact"));
     assertThat(exact.reconciliationOnly()).isFalse();
@@ -233,6 +239,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(boundLookups)
         .containsExactly(
             List.of("evt_019", "pi_exact"),
+            List.of("evt_041", "pi_exact"),
             List.of("evt_027", "pi_exact"),
             List.of("evt_041", "pi_renewal"),
             List.of("evt_052", "pi_unrelated"));

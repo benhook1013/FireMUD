@@ -585,7 +585,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"true, false", "false, false", "false, true"})
+  @CsvSource({"true, false", "true, true", "false, false", "false, true"})
   void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff(
       boolean bearerExpiresAfterAuthorization, boolean provedClaimExpiry) throws Exception {
     UUID account = UUID.randomUUID(),
@@ -676,11 +676,11 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .verify(payments)
         .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget);
     finalAuthorization
-        .verify(payments, times(bearerExpiresAfterAuthorization ? 0 : 1))
-        .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
-    finalAuthorization
         .verify(actors, times(bearerExpiresAfterAuthorization ? 1 : 0))
         .requireCurrentOriginalToken(actor);
+    finalAuthorization
+        .verify(payments)
+        .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }

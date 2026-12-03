@@ -587,7 +587,7 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
   }
 
   private static List<String> guards(DSLContext dsl) {
-    return dsl.fetch(
+    var triggerImages = dsl.fetch(
             "SELECT relation.relname || ':' || t.tgname || ':' || t.tgenabled::text || ':' "
                 + "|| pg_get_triggerdef(t.oid) FROM pg_trigger t "
                 + "JOIN pg_class relation ON relation.oid = t.tgrelid "
@@ -595,6 +595,14 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
                 + "WHERE namespace.nspname = current_schema() AND NOT t.tgisinternal "
                 + "ORDER BY relation.relname, t.tgname")
         .getValues(0, String.class);
+    var functionImages =
+        dsl.fetch(
+                "SELECT p.proname || ':' || pg_get_functiondef(p.oid) "
+                    + "FROM pg_proc p JOIN pg_namespace namespace ON namespace.oid = p.pronamespace "
+                    + "WHERE namespace.nspname = current_schema() "
+                    + "AND p.proname LIKE 'account_tenant_capacity_%' ORDER BY p.proname")
+            .getValues(0, String.class);
+    return java.util.stream.Stream.concat(triggerImages.stream(), functionImages.stream()).toList();
   }
 
   private static Database database() {

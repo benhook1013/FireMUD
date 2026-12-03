@@ -595,7 +595,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     }
     TransitionResult applied = apply(prepared, observed, ApplyMode.UNPAID_CANCELLATION);
     if (applied.outcome() == Outcome.COMMITTED) {
-      requireTerminalUnpaidFreshnessAtCommit(terminalUnpaidCutoff(unpaid));
+      requireTerminalUnpaidFreshnessAtCommit(
+          terminalUnpaidCutoff(unpaid), terminalSubscriptionCutoff(observed));
     }
     return applied;
   }
@@ -607,12 +608,22 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         .plus(policy.maximumObservationAge());
   }
 
-  private void requireTerminalUnpaidFreshnessAtCommit(Instant cutoff) {
+  private Instant terminalSubscriptionCutoff(ObservedSubscription observed) {
+    return observed
+        .readStartedAt()
+        .truncatedTo(ChronoUnit.MICROS)
+        .plus(policy.maximumObservationAge());
+  }
+
+  private void requireTerminalUnpaidFreshnessAtCommit(
+      Instant terminalUnpaidCutoff, Instant terminalSubscriptionCutoff) {
     TransactionSynchronizationManager.registerSynchronization(
         new TransactionSynchronization() {
           @Override
           public void beforeCommit(boolean readOnly) {
-            if (!databaseNow().isBefore(cutoff)) {
+            Instant commitTime = databaseNow();
+            if (!commitTime.isBefore(terminalUnpaidCutoff)
+                || !commitTime.isBefore(terminalSubscriptionCutoff)) {
               throw new FenceRejectedException(
                   "Terminal unpaid first-invoice observation expired before owner commit");
             }

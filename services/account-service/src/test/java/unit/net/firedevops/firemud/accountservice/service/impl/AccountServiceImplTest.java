@@ -595,6 +595,42 @@ class AccountServiceImplTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
+  void billingVerificationPreservesPasswordWhenMatchingOtpBecomesStale(boolean replaceChallenge) {
+    Account account = ordinaryIssuanceAccount();
+    var original = ordinaryIssuanceChallenge(account);
+    original.setCodeHash(hash("password"));
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), "password");
+
+    AccountEmailLoginChallenge current = original;
+    if (replaceChallenge) {
+      current = ordinaryIssuanceChallenge(account);
+      current.setId(4L);
+      current.setCodeHash(hash("replacement-otp"));
+    } else {
+      current.setExpiresAt(java.time.LocalDateTime.now().minusSeconds(1));
+    }
+    when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
+        .thenReturn(true);
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      assertEquals(
+          account.getAccountUuid(),
+          service.applyBillingPrimaryVerification(account, verification).accountId());
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+
+    verify(accountEmailLoginChallengeRepository, never())
+        .delete(org.mockito.ArgumentMatchers.any());
+    verify(accountEmailLoginChallengeRepository, never())
+        .save(org.mockito.ArgumentMatchers.any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
   void billingVerificationStillRequiresCurrentPasswordHashAndMode(boolean changedPassword) {
     Account account = ordinaryIssuanceAccount();
     ordinaryIssuanceChallenge(account);

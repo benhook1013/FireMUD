@@ -17,6 +17,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jooq.DSLContext;
@@ -853,12 +854,14 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
             database
                 .transaction()
                 .executeWithoutResult(status -> {
+                  dsl.execute("SET LOCAL statement_timeout = '15s'");
                   firstPid.set(backendPid(dsl));
                   changeUsage(dsl, capacity, 1, 0);
                   insertReservation(dsl, capacity, 1);
                   firstHoldsUsage.countDown();
                   await(releaseFirst);
                 }));
+    Future<?> second = null;
     try {
       await(firstHoldsUsage);
       Runnable contend =
@@ -866,6 +869,7 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
               database
                   .transaction()
                   .executeWithoutResult(status -> {
+                    dsl.execute("SET LOCAL statement_timeout = '15s'");
                     contenderPid.set(backendPid(dsl));
                     contenderConnected.countDown();
                     if (balanced) {
@@ -874,7 +878,7 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
                     insertReservation(dsl, capacity, contenderAmount);
                     dsl.execute("SET CONSTRAINTS ALL IMMEDIATE");
                   });
-      var second =
+      second =
           workers.submit(() -> {
             if (balanced) {
               contend.run();
@@ -905,6 +909,8 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
       second.get(30, TimeUnit.SECONDS);
     } finally {
       releaseFirst.countDown();
+      if (!first.isDone()) first.cancel(true);
+      if (second != null && !second.isDone()) second.cancel(true);
     }
   }
 

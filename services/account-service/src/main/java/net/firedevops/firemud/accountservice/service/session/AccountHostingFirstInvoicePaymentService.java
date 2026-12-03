@@ -309,6 +309,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                                   dispatch.authorizationRequestId());
                           payments.authorizeClaimedDispatch(
                               dispatch, claim, actor.accountId(), evidence, transportBudget);
+                          actors.requireCurrentOriginalToken(actor);
                         } catch (ClaimTransportBudgetRefused exactRefusal) {
                           throw exactRefusal;
                         } catch (IllegalStateException authorizationRefusal) {
@@ -325,7 +326,6 @@ public final class AccountHostingFirstInvoicePaymentService {
                           }
                           throw authorizationRefusal;
                         }
-                        actors.requireCurrentOriginalToken(actor);
                         return null;
                       }));
       if (handoff.clientSecret() != null) {

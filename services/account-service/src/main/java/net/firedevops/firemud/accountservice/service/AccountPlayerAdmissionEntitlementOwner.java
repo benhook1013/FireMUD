@@ -145,9 +145,15 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     // check uses Account's application clock; the evidence timestamp comparison below uses the
     // same PostgreSQL clock that stamped the retained bundle.
     requireCurrentTimes(prepared.player(), now());
+    record DatabaseTimeSample(Instant observedAt, long queryStartedAt) {}
+    DatabaseTimeSample finalDatabaseTime =
+        inSourceTransaction(() -> {
+          long queryStartedAt = System.nanoTime();
+          return new DatabaseTimeSample(
+              AccountTenantCapacityRepository.databaseNow(dsl), queryStartedAt);
+        });
     try {
-      evidence.requireCurrentAt(
-          inSourceTransaction(() -> AccountTenantCapacityRepository.databaseNow(dsl)));
+      evidence.requireCurrentAt(finalDatabaseTime.observedAt());
     } catch (IllegalArgumentException expired) {
       // This final post-commit check only rejects an expired or future source observation.
       throw unavailable();
@@ -156,6 +162,11 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     requireCurrentTimes(prepared.player(), completedAt);
     if (captured.originalPaidDeadline() != null
         && !completedAt.isBefore(captured.originalPaidDeadline())) {
+      throw unavailable();
+    }
+    if (Duration.ofNanos(System.nanoTime() - finalDatabaseTime.queryStartedAt())
+            .compareTo(Duration.between(finalDatabaseTime.observedAt(), evidence.validUntil()))
+        >= 0) {
       throw unavailable();
     }
     return evidence;

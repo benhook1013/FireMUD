@@ -640,6 +640,29 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
   }
 
   @Test
+  void finalDatabaseSampleCanAgePastDelegationDeadlineBeforePublication() throws Exception {
+    Instant callerDeadline = NOW.plusSeconds(5);
+    Fixture f = new Fixture(false, "SHARED", callerDeadline);
+    f.transactions.afterSecondCommit = () -> f.databaseTime.set(callerDeadline.minusMillis(1));
+    f.transactions.afterThirdCommit = () -> {
+      try {
+        assertThat(new java.util.concurrent.CountDownLatch(1).await(
+            10, java.util.concurrent.TimeUnit.MILLISECONDS)).isFalse();
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new AssertionError("The controlled commit wait was interrupted", interrupted);
+      }
+    };
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
+    assertThat(f.time.get()).isBefore(callerDeadline);
+    assertThat(f.databaseTime.get()).isBefore(callerDeadline);
+    assertThat(f.transactions.events)
+        .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
+  }
+
+  @Test
   void expiredScopeDoesNotReturnCapturedAuthority() throws Exception {
     Fixture f = new Fixture(false);
     when(f.scopes.findCanonicalEvidenceByTokenHash(
