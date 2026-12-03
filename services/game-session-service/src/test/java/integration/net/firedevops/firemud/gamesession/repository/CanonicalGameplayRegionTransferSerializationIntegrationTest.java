@@ -1154,9 +1154,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
     String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
     try (var connection =
         java.sql.DriverManager.getConnection(
-            postgresContainer().getJdbcUrl(),
-            postgresContainer().getUsername(),
-            postgresContainer().getPassword())) {
+            rawWorkerUrl(), postgresContainer().getUsername(), postgresContainer().getPassword())) {
       connection.setSchema(schema);
       connection.setAutoCommit(false);
       DSLContext tx = DSL.using(connection, SQLDialect.POSTGRES);
@@ -1309,7 +1307,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
       try (var terminalLock =
           java.sql.DriverManager.getConnection(
-              postgresContainer().getJdbcUrl(),
+              rawWorkerUrl(),
               postgresContainer().getUsername(),
               postgresContainer().getPassword())) {
         terminalLock.setSchema(schema);
@@ -1858,6 +1856,27 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String items = proof.itemImage(transfer);
 
       var secondItem = captured.getLast();
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer_item"
+                      + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
+                      + " WHERE transfer_id=? AND target_ordinal=? AND execution_digest=?",
+                  UUID.randomUUID(),
+                  incarnation,
+                  transfer,
+                  secondItem.ordinal(),
+                  secondItem.execution().digest()))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(failure.getMessage())
+                    .contains("First fence dispatch requires empty preparation custody");
+              });
+      assertThat(proof.transferImage(transfer)).isEqualTo(pinned);
+      assertThat(proof.itemImage(transfer)).isEqualTo(items);
+
       String differentIncarnation = "sha256:" + "0".repeat(64);
       assertThat(differentIncarnation).isNotEqualTo(incarnation);
       assertThatThrownBy(() ->

@@ -1036,6 +1036,16 @@ class AccountTenantCapacityClientMtlsTest {
       try (var restarted = client(server, tls, new GrpcChannelFactory(), clock)) {
         restarted.init();
         if (readback == DenialReadback.RECOVERED && expiredCaller) {
+          // A later wall cutoff does not reopen an expired live admission without a gRPC parent.
+          assertThatThrownBy(() ->
+                  restarted.readRetainedAdmissionOutcomeWithinCaller(
+                      request, readDeadline, io.grpc.Deadline.after(-1, TimeUnit.NANOSECONDS)))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure ->
+                      assertThat(failure.getStatus().getCode())
+                          .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+          assertThat(reads).hasValue(0);
           // The admission call that timed out has an expired Context; recovery must still read.
           var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
           try (var expired =
@@ -1043,7 +1053,8 @@ class AccountTenantCapacityClientMtlsTest {
             assertThat(expired.isCancelled()).isTrue();
             assertThatThrownBy(() ->
                     expired.call(() ->
-                        restarted.readRetainedAdmissionOutcomeWithinCaller(request, readDeadline)))
+                        restarted.readRetainedAdmissionOutcomeWithinCaller(
+                            request, readDeadline, io.grpc.Deadline.after(5, TimeUnit.SECONDS))))
                 .isInstanceOfSatisfying(
                     StatusRuntimeException.class,
                     failure ->

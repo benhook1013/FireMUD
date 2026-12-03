@@ -175,7 +175,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
           // A positive result is only retained evidence until OPEN and currentness are proved.
           retainedReservation =
               capacityClient.readRetainedAdmissionOutcomeWithinCaller(
-                  capacityRequest, absoluteDeadlineMillis);
+                  capacityRequest, absoluteDeadlineMillis, admissionDeadline);
         } catch (CapacityRefusedException refusal) {
           // Settlement is deadline-bounded and best effort; the authenticated refusal is kept.
           // Only a durable denial can settle the charge; any other refusal is rethrown as is.

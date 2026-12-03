@@ -316,7 +316,12 @@ public final class AccountTenantCapacityClient
     Context recovery = Context.current().fork();
     Context previous = recovery.attach();
     try {
-      return readRetainedAdmissionOutcomeWithinCaller(request, absoluteDeadlineMillis);
+      return readRetainedOutcome(
+          request,
+          invoke(
+              request,
+              absoluteDeadlineMillis,
+              AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome));
     } finally {
       recovery.detach(previous);
     }
@@ -324,12 +329,13 @@ public final class AccountTenantCapacityClient
 
   /** Live admission must respect the incoming cancellation and deadline. */
   public Result readRetainedAdmissionOutcomeWithinCaller(
-      Request request, long absoluteDeadlineMillis) {
+      Request request, long absoluteDeadlineMillis, Deadline admissionDeadline) {
     return readRetainedOutcome(
         request,
         invoke(
             request,
             absoluteDeadlineMillis,
+            Objects.requireNonNull(admissionDeadline),
             AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome));
   }
 
