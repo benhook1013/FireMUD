@@ -547,7 +547,13 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   }
 
   private PreparationSubmission issuePreparation(FenceDispatch dispatch, long claimCutoffNanos) {
-    return sql()
+    var nonceIssued = new java.util.concurrent.atomic.AtomicBoolean();
+    return budget()
+        .sqlWithCommitGuard(
+            dsl,
+            () -> {
+              if (nonceIssued.get()) requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
+            })
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
@@ -569,7 +575,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
                   dispatch.item.transferId(),
                   dispatch.item.ordinal())
               != 1) throw unavailable();
-          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
+          nonceIssued.set(true);
           // Only this acknowledged transaction creator gets the non-reconstructible one-use
           // capability.
           return new PreparationSubmission(dispatch.item, dispatch.id, nonce);

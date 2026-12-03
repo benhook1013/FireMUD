@@ -449,8 +449,45 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void cancellationAfterCallSetupSettlesAnUnsentClaimWithoutCallingAccount() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var finishes = new CopyOnWriteArrayList<Boolean>();
+    try (var client =
+            client(
+                server, pki.clientProperties(directory, pki.identity("client")), channelFactory);
+        var context = Context.current().withCancellation()) {
+      client.init();
+      channelFactory.afterCallStart = () -> context.cancel(null);
+      var request = CapacityAdmissionTestFixture.playerRequest();
+      assertThatThrownBy(() ->
+              context.call(() ->
+                  client.commitWithOwnedSendBoundary(
+                      request,
+                      deadline(),
+                      (wall, monotonic) ->
+                          new AccountTenantCapacityClient.SendClaim(
+                              AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW,
+                              finishes::add))))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityClient.SendClaimNotInvoked.class,
+              proof -> {
+                assertThat(proof.matches(request)).isTrue();
+                assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+              });
+      assertThat(channelFactory.callsCreated).hasValue(1);
+      assertThat(finishes).containsExactly(false);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void deadlineFromInvokedCommitDoesNotSupplyAnUninvokedClaimWitness() throws Exception {
     var calls = new AtomicInteger();
+    var finishes = new CopyOnWriteArrayList<Boolean>();
     Server server =
         startServer(
             "account",
@@ -466,10 +503,13 @@ class AccountTenantCapacityClientMtlsTest {
     try (var client = client(server)) {
       client.init();
       assertThatThrownBy(() ->
-              client.commitWithSendBoundary(
+              client.commitWithOwnedSendBoundary(
                   CapacityAdmissionTestFixture.playerRequest(),
                   deadline(),
-                  ignored -> AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW))
+                  (wall, monotonic) ->
+                      new AccountTenantCapacityClient.SendClaim(
+                          AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW,
+                          finishes::add)))
           .isNotInstanceOf(AccountTenantCapacityClient.SendClaimNotInvoked.class)
           .isInstanceOfSatisfying(
               StatusRuntimeException.class,
@@ -477,6 +517,7 @@ class AccountTenantCapacityClientMtlsTest {
                   assertThat(failure.getStatus().getCode())
                       .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       assertThat(calls).hasValue(1);
+      assertThat(finishes).containsExactly(true);
     } finally {
       stop(server);
     }
@@ -1592,6 +1633,7 @@ class AccountTenantCapacityClientMtlsTest {
   private static final class CallOptionsCapturingChannelFactory extends GrpcChannelFactory {
     private final AtomicReference<Deadline> capturedDeadline = new AtomicReference<>();
     private final AtomicInteger callsCreated = new AtomicInteger();
+    private Runnable afterCallStart;
 
     @Override
     public ManagedChannel buildChannel(
@@ -1629,7 +1671,15 @@ class AccountTenantCapacityClientMtlsTest {
         MethodDescriptor<RequestT, ResponseT> methodDescriptor, CallOptions callOptions) {
       capture.callsCreated.incrementAndGet();
       capture.capturedDeadline.set(callOptions.getDeadline());
-      return delegate.newCall(methodDescriptor, callOptions);
+      var call = delegate.newCall(methodDescriptor, callOptions);
+      if (capture.afterCallStart == null) return call;
+      return new io.grpc.ForwardingClientCall.SimpleForwardingClientCall<>(call) {
+        @Override
+        public void start(Listener<ResponseT> listener, Metadata headers) {
+          super.start(listener, headers);
+          capture.afterCallStart.run();
+        }
+      };
     }
 
     @Override

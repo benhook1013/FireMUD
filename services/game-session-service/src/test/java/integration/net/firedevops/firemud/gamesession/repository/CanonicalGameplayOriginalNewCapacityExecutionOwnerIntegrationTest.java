@@ -232,11 +232,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
 
       PgConnection retiredDriver = executingDriver.get();
       assertThat(retiredDriver).isNotNull().isSameAs(initiallyIdleDriver);
-      var physicallyReleased =
-          (CompletableFuture<?>)
-              java.util.Objects.requireNonNull(
-                  ReflectionTestUtils.getField(capturedBudget.get(), "physicallyReleased"));
-      physicallyReleased.get(5, TimeUnit.SECONDS);
+      physicalRelease(capturedBudget.get()).get(5, TimeUnit.SECONDS);
       assertThat(retiredDriver.isClosed()).isTrue();
       org.awaitility.Awaitility.await()
           .atMost(5, TimeUnit.SECONDS)
@@ -567,7 +563,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 if (claimUpdated.get() && crossedCommit.compareAndSet(false, true)) {
                   commitReached.countDown();
                   try {
-                    allowCommitReturn.await(2, TimeUnit.SECONDS);
+                    if (!allowCommitReturn.await(2, TimeUnit.SECONDS)) {
+                      throw new AssertionError("Controlled commit-return gate was not released");
+                    }
                   } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(
@@ -746,6 +744,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         }
         for (var holder : busy) holder.awaitExit();
       }
+      var slotsField =
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.class.getDeclaredField("OPERATIONS");
+      slotsField.setAccessible(true);
+      var slots = (java.util.concurrent.Semaphore) slotsField.get(null);
+      org.awaitility.Awaitility.await()
+          .atMost(5, TimeUnit.SECONDS)
+          .untilAsserted(() ->
+              assertThat(slots.availablePermits())
+                  .isEqualTo(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget
+                          .MAX_IN_FLIGHT_OPERATIONS));
       assertThat(owner.authorizeAccountSend(source, request, selected, deadline()))
           .isEqualTo(SendDisposition.EXPIRED_UNSENT);
       verify(channel, never()).newCall(any(), any());
@@ -763,6 +772,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   private static SlotHolder startSlotHolder(
       ExecutorService workers, CountDownLatch admitted, CompletableFuture<Void> release) {
     var callbackThread = new CompletableFuture<Thread>();
+    var released = new CompletableFuture<CompletableFuture<?>>();
     var caller =
         workers.submit(() -> {
           try {
@@ -771,6 +781,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 Long.MAX_VALUE,
                 operation -> {
                   callbackThread.complete(Thread.currentThread());
+                  released.complete(physicalRelease(operation));
                   admitted.countDown();
                   release.join();
                   return null;
@@ -780,15 +791,29 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             if (!callbackThread.isDone()) throw expired;
           }
         });
-    return new SlotHolder(caller, callbackThread);
+    return new SlotHolder(caller, callbackThread, released);
   }
 
-  private record SlotHolder(Future<?> caller, CompletableFuture<Thread> callbackThread) {
+  // The callback overload is for background admission, which only allows two slots.
+  private static CompletableFuture<?> physicalRelease(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return (CompletableFuture<?>)
+        java.util.Objects.requireNonNull(
+            ReflectionTestUtils.getField(budget, "physicallyReleased"));
+  }
+
+  private record SlotHolder(
+      Future<?> caller,
+      CompletableFuture<Thread> callbackThread,
+      CompletableFuture<CompletableFuture<?>> physicalRelease) {
     void awaitExit() throws Exception {
       caller.get(2, TimeUnit.SECONDS);
       assertThat(callbackThread.get(2, TimeUnit.SECONDS).join(Duration.ofSeconds(2)))
           .as("physical slot holder exited after release")
           .isTrue();
+      assertThat(physicalRelease.get(2, TimeUnit.SECONDS))
+          .as("physical slot holder returned its operation permit")
+          .succeedsWithin(Duration.ofSeconds(2));
     }
   }
 

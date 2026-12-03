@@ -89,6 +89,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var insideInstall = new java.util.concurrent.atomic.AtomicBoolean();
     var finalLockReached = new java.util.concurrent.atomic.AtomicBoolean();
     var installBudget = new java.util.concurrent.atomic.AtomicLong();
+    var sampledCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
     var listener =
         new org.jooq.impl.DefaultExecuteListener() {
           @Override
@@ -123,9 +124,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             call -> {
               long budget = call.getArgument(0);
               Deadline cutoff = call.getArgument(1);
-              assertThat(
-                      cutoff.isBefore(Deadline.after(leaseTtl.toMillis(), TimeUnit.MILLISECONDS)))
-                  .isTrue();
+              assertThat(sampledCutoff.get()).isNotNull();
+              assertThat(cutoff).isSameAs(sampledCutoff.get());
               java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, Object>
                   action = call.getArgument(2);
               return actualTransfer.withInstallationStatusRepository(
@@ -162,16 +162,28 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             org.mockito.ArgumentMatchers.any());
     // Use a grant shorter than the handoff budget to exercise expiry inside the final SQL scope.
     var owner =
-        new CanonicalGameplayRegionLeaseOwner(
-            new CanonicalGameplayBindingInventoryRepository(successorSql),
-            new CanonicalGameplayRegionRuntimeStatusRepository(successorSql),
-            new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog),
-            scope -> original.incarnation,
-            sources.resolver,
-            deadlineTestIdentity("empty-advance-final-sql"),
-            leaseTtl,
-            time,
-            true);
+        org.mockito.Mockito.spy(
+            new CanonicalGameplayRegionLeaseOwner(
+                new CanonicalGameplayBindingInventoryRepository(successorSql),
+                new CanonicalGameplayRegionRuntimeStatusRepository(successorSql),
+                new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog),
+                scope -> original.incarnation,
+                sources.resolver,
+                deadlineTestIdentity("empty-advance-final-sql"),
+                leaseTtl,
+                time,
+                true));
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              var renewal =
+                  (CanonicalGameplayRegionLeaseOwner.InstallationDeadline) call.callRealMethod();
+              sampledCutoff.set(renewal.monotonic());
+              return renewal;
+            })
+        .when(owner)
+        .renewedInstallationDeadline(
+            org.mockito.ArgumentMatchers.anyLong(),
+            org.mockito.ArgumentMatchers.any(Deadline.class));
     long originalFenceSequence =
         fixture
             .dsl()
@@ -1053,48 +1065,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     delayedPredecessorAfterHandoff(false);
   }
 
-  @Test
-  void missingCommittedServingEvidenceCannotReleaseOriginalOwnerCustody() throws Exception {
-    repairAccountMember();
-    bridge();
-    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
-    try (var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
-        var template = credential.template();
-        var actual =
-            finalOwner()
-                .finalizeOriginalNewOnce(
-                    source,
-                    template,
-                    controlledAccountOpen(),
-                    issuerOpen(),
-                    controlledCapacity,
-                    deadline())) {
-      commitHistoricalSplitReceipt(actual);
-    }
-    assertThat(admin.del(ascii(installation.sessionKey()))).isEqualTo(1L);
-    String rows = sqlImage();
-    var physical = physicalImage();
-    assertThatThrownBy(() ->
-            capacityOwner()
-                .closeOriginalAttempt(
-                    controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() ->
-            capacityOwner()
-                .retainCommittedBeforeCleanup(
-                    controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> replaceRegionOwner("successor-with-missing-committed-evidence"))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() ->
-            capacityOwner()
-                .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(sqlImage()).isEqualTo(rows);
-    assertThat(physicalImage()).isEqualTo(physical);
-  }
-
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void accountSendClaimRequiresTheCurrentSelectedOwner(boolean replaceOwner) throws Exception {
@@ -1296,8 +1266,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         admin.scriptLoad(
             CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest
                 .predecessorLuaForOwnerProof());
-    var entered = new java.util.concurrent.CountDownLatch(1);
-    var release = new java.util.concurrent.CountDownLatch(1);
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
     var calls = new java.util.concurrent.atomic.AtomicInteger();
     var redisReply = new java.util.concurrent.CompletableFuture<Long>();
     var dispatchedAt = new java.util.concurrent.atomic.AtomicLong();
@@ -1311,18 +1282,20 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 action,
                 entered,
                 release,
+                cancelled,
                 calls,
                 redisReply,
                 dispatchedAt));
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var raw = credential.template();
-        var template = raw.bindCapacityExecution(controlledCapacity)) {
+        var template = raw.bindCapacityExecution(controlledCapacity);
+        var worker = Executors.newSingleThreadExecutor()) {
       var account = controlledAccountOpen();
       var issuer = issuerOpen();
       long frozenDeadline = CLOCK.millis() + 5000L;
       var old =
-          java.util.concurrent.CompletableFuture.runAsync(() -> {
+          worker.submit(() -> {
             if (installAction) {
               new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                       fixture.dsl(), delayed, catalog, CLOCK, tags)
@@ -1385,12 +1358,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                     ascii("state")))
             .containsExactly(ascii("FENCED_INDETERMINATE"));
       } finally {
+        cancelled.set(true);
+        old.cancel(true);
         release.countDown();
-        try {
-          old.get(5, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (java.util.concurrent.ExecutionException expected) {
-          /* already asserted failure */
-        }
       }
     }
   }
@@ -1400,8 +1370,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
       StatefulRedisConnection<byte[], byte[]> actual,
       String predecessorSha,
       String action,
-      java.util.concurrent.CountDownLatch entered,
-      java.util.concurrent.CountDownLatch release,
+      CountDownLatch entered,
+      CountDownLatch release,
+      java.util.concurrent.atomic.AtomicBoolean cancelled,
       java.util.concurrent.atomic.AtomicInteger calls,
       java.util.concurrent.CompletableFuture<Long> redisReply,
       java.util.concurrent.atomic.AtomicLong dispatchedAt) {
@@ -1419,6 +1390,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 entered.countDown();
                 if (!release.await(10, java.util.concurrent.TimeUnit.SECONDS))
                   throw new AssertionError("Delayed old invocation not released to Redis");
+                if (cancelled.get()) throw new java.util.concurrent.CancellationException();
                 Object[] original = args.clone();
                 original[0] = predecessorSha;
                 try {

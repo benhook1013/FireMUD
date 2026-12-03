@@ -361,10 +361,21 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         .isEqualTo(recovered.grant.tokenCorrelation());
     assertThat(sqlImage()).isEqualTo(completedSql);
 
+    assertThat(restarted.currentBridgeContext(liveGrantRecovery).status()).isEqualTo(durable);
     byte[] fenceKey = ascii(capacityKey(tags.assignmentForTransition(original.transitionId)));
     byte[] retainedFence = admin.dump(fenceKey);
     assertThat(retainedFence).isNotNull();
     assertThat(admin.pexpire(fenceKey, 0L)).isTrue();
+    assertThatThrownBy(() ->
+            restarted.installForTransition(
+                liveGrantRecovery, original.transitionId, original.worldRequest))
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(
+            "CanonicalGameplayRegionOwnerTransferCoordinator.requireCompletedInventory");
+    assertThatThrownBy(() -> restarted.currentBridgeContext(liveGrantRecovery))
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(
+            "CanonicalGameplayRegionOwnerTransferCoordinator.requireCompletedInventory");
     assertThatThrownBy(() ->
             restarted.installForTransition(
                 null, original.transitionId, original.worldRequest, transfer, deadline()))
@@ -385,14 +396,21 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(
             admin.set(leaseKey, replacementToken, io.lettuce.core.SetArgs.Builder.nx().px(30_000)))
         .isEqualTo("OK");
+    byte[] liveReplacementGrant = admin.get(leaseKey);
+    assertThat(liveReplacementGrant).containsExactly(replacementToken);
     assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, deadline()))
         .isInstanceOf(IllegalStateException.class);
-    assertThat(admin.get(leaseKey)).isEqualTo(replacementToken);
+    assertThat(admin.get(leaseKey))
+        .as("refused recovery preserves the exact live replacement grant")
+        .containsExactly(liveReplacementGrant);
     assertThat(sqlImage()).isEqualTo(completedSql);
     assertThatThrownBy(() ->
             restarted.installForTransition(
                 null, original.transitionId, original.worldRequest, transfer, deadline()))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(admin.get(leaseKey))
+        .as("refused restarted installation preserves the exact live replacement grant")
+        .containsExactly(replacementToken);
     assertThat(sqlImage()).isEqualTo(completedSql);
 
     admin.pexpire(leaseKey, 0);
@@ -663,6 +681,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             ? actualTransferHandoff()
             : recoverEmptyTransfer(original, fault);
 
+    if (fault == EmptyHandoffFault.NONE) {
+      assertThat(fixture.dsl().fetchCount(DSL.table("game_session_region_owner_transfer")))
+          .isZero();
+    }
     assertThat(successor.evidence).isNull();
     assertThat(successor.status.executorFence()).isGreaterThan(original.status.executorFence());
     assertThat(admin.get(ascii(installation.sessionKey()))).containsExactly(session);
@@ -1237,18 +1259,34 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             observedSql, CLOCK, repository, capacityOwner(), receiver);
-    admin.pexpire(ascii(original.grant.key()), 0);
-    assertThatThrownBy(() ->
-            CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-                fixture.dsl(),
-                ownerClient,
-                ownerUri,
-                catalog,
-                original,
-                sources.resolver,
-                transfer,
-                deadline()))
-        .isInstanceOf(RuntimeException.class);
+    var contender =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            scope -> original.incarnation,
+            sources.resolver,
+            new net.firedevops.firemud.common.runtime.RuntimeIdentity(
+                "game-session-service",
+                "final-owner-handoff",
+                "localhost",
+                CLOCK.instant(),
+                "test",
+                "test",
+                "controlled-test-image"),
+            Duration.ofSeconds(30),
+            CLOCK);
+    byte[] leaseKey = ascii(original.grant.key());
+    assertThat(admin.pexpire(leaseKey, 0)).isTrue();
+    var incomplete =
+        org.junit.jupiter.api.Assertions.assertThrows(
+            CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
+            () ->
+                contender.installForTransition(
+                    null, original.transitionId, original.worldRequest, transfer, deadline()));
+    byte[] retainedContenderGrant = admin.get(leaseKey);
+    assertThat(retainedContenderGrant).isNotEmpty();
     assertThat(failed).isTrue();
     var frozen = fixture.dsl().fetchSingle("SELECT * FROM game_session_region_owner_transfer");
     UUID transferId = frozen.get("transfer_id", UUID.class);
@@ -1275,18 +1313,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             .fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
             .get(0, Long.class);
     failRetention.set(false);
-    // Controlled expiry of the failed contender's grant, not a bypass of a live incumbent.
-    admin.pexpire(ascii(original.grant.key()), 0);
-    var successor =
-        CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-            fixture.dsl(),
-            ownerClient,
-            ownerUri,
-            catalog,
-            original,
-            sources.resolver,
-            transfer,
-            deadline());
+    var successor = contender.resumeCompletedTransfer(incomplete, deadline());
+    assertThat(admin.get(leaseKey)).containsExactly(retainedContenderGrant);
     assertThat(successor.status.ownerInstanceId()).isEqualTo("final-owner-handoff");
     var completed = fixture.dsl().fetchSingle("SELECT * FROM game_session_region_owner_transfer");
     assertThat(completed.get("transfer_id", UUID.class)).isEqualTo(transferId);

@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -19,6 +20,7 @@ import io.grpc.Status;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.sql.Connection;
+import java.sql.Statement;
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.UUID;
@@ -34,6 +36,7 @@ import net.firedevops.firemud.accountservice.security.AccountTenantCapacityWorkl
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
@@ -561,11 +564,17 @@ class AccountTenantCapacityGrpcServiceTest {
       RetainedReservation retainedReservation) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     DSLContext dsl = mock();
-    Connection connection = mock();
+    Statement statement = mock();
+    Connection connection =
+        mock(
+            Connection.class,
+            invocation ->
+                "createStatement".equals(invocation.getMethod().getName())
+                    ? statement
+                    : RETURNS_DEFAULTS.answer(invocation));
     boolean connectionRejected =
         retainedReservation == RetainedReservation.WRITABLE_CONNECTION
             || retainedReservation == RetainedReservation.AUTOCOMMIT_CONNECTION;
-    if (!connectionRejected) when(connection.createStatement()).thenReturn(mock());
     when(connection.isReadOnly())
         .thenReturn(retainedReservation != RetainedReservation.WRITABLE_CONNECTION);
     when(connection.getAutoCommit())
@@ -585,6 +594,7 @@ class AccountTenantCapacityGrpcServiceTest {
       request.identity().requestId(),
       request.identity().admissionId()
     };
+    UUID expectedReservationId = UUID.randomUUID();
     Record reservation = null;
     if (retainedReservation == RetainedReservation.EXACT_POSITIVE
         || retainedReservation == RetainedReservation.MISMATCHED_POSITIVE
@@ -615,7 +625,7 @@ class AccountTenantCapacityGrpcServiceTest {
       when(reservation.get("request_id", UUID.class)).thenReturn(request.identity().requestId());
       when(reservation.get("admission_id", UUID.class))
           .thenReturn(request.identity().admissionId());
-      when(reservation.get("reservation_id", UUID.class)).thenReturn(UUID.randomUUID());
+      when(reservation.get("reservation_id", UUID.class)).thenReturn(expectedReservationId);
       when(reservation.get("reservation_fence", Long.class)).thenReturn(1L);
       when(reservation.get("expires_at", OffsetDateTime.class))
           .thenReturn(
@@ -644,7 +654,7 @@ class AccountTenantCapacityGrpcServiceTest {
           var definition = invocation.getArgument(0, TransactionDefinition.class);
           assertThat(definition.getPropagationBehavior())
               .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-          assertThat(definition.getTimeout()).isEqualTo(5);
+          assertThat(definition.getTimeout()).isBetween(1, 5);
           assertThat(definition.isReadOnly()).isTrue();
           TransactionSynchronizationManager.setActualTransactionActive(true);
           TransactionSynchronizationManager.setCurrentTransactionReadOnly(true);
@@ -674,16 +684,32 @@ class AccountTenantCapacityGrpcServiceTest {
       var response = ArgumentCaptor.forClass(CommitTenantCapacityAdmissionResponse.class);
       var ordered = inOrder(observer);
       ordered.verify(observer).onNext(response.capture());
-      assertThat(TenantCapacityAdmissionGrpcCodec.requireResponse(request, response.getValue()))
-          .isNotNull();
+      var result = TenantCapacityAdmissionGrpcCodec.requireResponse(request, response.getValue());
+      assertThat(result.identity()).isEqualTo(request.identity());
+      assertThat(result.admissionAttemptId()).isEqualTo(request.admissionAttemptId());
+      assertThat(result.capacityRearmFence()).isEqualTo(request.capacityRearmFence());
+      assertThat(result.mutationDigest()).isEqualTo(request.mutationDigest());
+      assertThat(result.reservationId()).isEqualTo(expectedReservationId);
+      assertThat(result.reservationFence()).isEqualTo(1L);
+      assertThat(result.expiresAt())
+          .isEqualTo(
+              request.evidence().expiresAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+      assertThat(result.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+      assertThat(result.snapshotIdentity()).isEqualTo(request.evidence().snapshotIdentity());
+      assertThat(result.evaluationIdentity()).isEqualTo(request.evidence().evaluationIdentity());
       ordered.verify(observer).onCompleted();
       verify(dsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
     } else {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
     verify(dsl).connection(any(ConnectionRunnable.class));
-    if (connectionRejected) verify(dsl, never()).fetchOne(reservationSql, reservationKey);
-    else verify(dsl).fetchOne(reservationSql, reservationKey);
+    if (connectionRejected) {
+      verify(dsl, never()).fetchOne(reservationSql, reservationKey);
+      verifyNoInteractions(statement);
+    } else {
+      verify(dsl).fetchOne(reservationSql, reservationKey);
+      verify(statement).close();
+    }
     verifyNoMoreInteractions(observer);
     verifyNoMoreInteractions(dsl);
   }

@@ -137,9 +137,29 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       TenantCapacityAdmission.Result retainedReservation = null;
       if (source.transitionStatus() == CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL
           && capacityRequest.evidence().permitsCreation()) {
-        priorCharge =
-            capacityExecution.findExistingCharge(
-                source, capacityRequest, selectedOwner, absoluteDeadlineMillis);
+        try {
+          priorCharge =
+              capacityExecution.findExistingCharge(
+                  source, capacityRequest, selectedOwner, absoluteDeadlineMillis);
+        } catch (RuntimeException lookupFailure) {
+          // The original can abort between the source read and the exact charge lookup.
+          Refusal denial;
+          try {
+            denial =
+                reconcileAbortedDenial(
+                    originalDecision,
+                    capacityRequest,
+                    privateRegionInstallation,
+                    absoluteDeadlineMillis);
+          } catch (RuntimeException reconciliationFailure) {
+            if (reconciliationFailure != lookupFailure) {
+              lookupFailure.addSuppressed(reconciliationFailure);
+            }
+            throw lookupFailure;
+          }
+          if (denial != null) throw CapacityRefusedException.retainedAdmissionDenial(denial);
+          throw lookupFailure;
+        }
         if (priorCharge != null) {
           requireDenialScope(source, privateRegionInstallation, selectedOwner);
           requireDeadline(absoluteDeadlineMillis);

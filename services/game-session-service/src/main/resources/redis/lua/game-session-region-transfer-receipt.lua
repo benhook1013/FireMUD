@@ -23,6 +23,9 @@ end
 if #KEYS ~= 2 or #ARGV ~= 9 then return {-2,'',''} end
 local action, binding, digest, dispatch, incarnation = ARGV[1],ARGV[2],ARGV[3],ARGV[4],ARGV[5]
 local nonce, mutateUntil = ARGV[6],tonumber(ARGV[7])
+if action~='PREPARE' and action~='READ_PREPARED' and action~='APPLY' and action~='OBSERVE' then
+ return {-2,'',''}
+end
 if type(binding)~='string' or #binding==0 or #binding>1048576
  or not uuid(nonce) or not mutateUntil or mutateUntil~=math.floor(mutateUntil)
  or mutateUntil<=0 or mutateUntil>9007199254740991 then return {-2,'',''} end
@@ -63,14 +66,13 @@ local winner=redis.call('HGET',KEYS[2],'nonce')
 if not uuid(winner) or (state~='PREPARED' and state~='APPLIED') then return {-1,'',''} end
 if action=='PREPARE' then
  if expired() then return {-1,'',''} end
- return {1,winner,state}
+ return {2,winner,state}
 end
 if action=='READ_PREPARED' then
  if state~='PREPARED' then return {-1,'',''} end
- return {1,winner,state}
+ return {2,winner,state}
 end
 if winner~=nonce then return {-1,'',''} end
-if action~='APPLY' and action~='OBSERVE' then return {-2,'',''} end
 local target=redis.call('TYPE',KEYS[1]).ok
 local function exactOutcome()
  if target~='hash' or redis.call('PTTL',KEYS[1])~=-1
@@ -99,7 +101,7 @@ if not redis.acl_check_cmd('HSET',KEYS[2],'state','APPLIED') then return {-1,win
 local prior=exactOutcome()
 if prior==7 or prior==9 then
  redis.call('HSET',KEYS[2],'state','APPLIED')
- return {prior,winner,'APPLIED'}
+ return {prior==7 and 10 or 11,winner,'APPLIED'}
 end
 if expired() then return {-1,winner,state} end
 if target~='none' then
