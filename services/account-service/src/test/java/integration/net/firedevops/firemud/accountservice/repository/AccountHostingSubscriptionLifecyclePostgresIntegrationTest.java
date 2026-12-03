@@ -244,13 +244,12 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           .execute(
               "CREATE TRIGGER zz_first_invoice_completion_fault BEFORE INSERT ON subscription_first_invoice_completions FOR EACH ROW EXECUTE FUNCTION reject_exact_first_invoice_completion()");
       AtomicInteger applied = new AtomicInteger();
-      // V1046.1 rejects a missing completion at the earlier subscription consistency event.
-      // Keep the older frontier to witness the provisioning predicate independently; malformed
-      // completions still reach that exact predicate on both frontiers. Neither guard is disabled.
+      // The deferred receipt guard checks completion existence, receipt digest and transaction.
+      // A tuple-only mismatch passes that guard and reaches the exact provisioning predicate.
       String expectedDiagnostic =
-          migrationTarget.equals("latest") && fault.equals("missing")
-              ? "Current positive hosting subscription requires exact first-invoice completion"
-              : "Provisioning confirmation lacks its exact lifecycle receipt";
+          fault.equals("tuple")
+              ? "Provisioning confirmation lacks its exact lifecycle receipt"
+              : "First authorizing hosting receipt requires same-transaction checkout completion";
       assertSqlState(
           "23514",
           expectedDiagnostic,
