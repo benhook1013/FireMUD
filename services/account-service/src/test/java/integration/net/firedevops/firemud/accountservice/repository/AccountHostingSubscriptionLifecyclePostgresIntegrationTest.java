@@ -214,77 +214,77 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     null))
         .hasMessageContaining("IDEMPOTENCY_CONFLICT");
     assertThat(f.transport().reads).isEqualTo(reads);
-    assertFirstInvoiceCompletionAuditRejectsMissingIdentity(c, f.creation().tenantId(), request);
   }
 
-  private static void assertFirstInvoiceCompletionAuditRejectsMissingIdentity(
-      Context c, UUID tenantId, UUID lifecycleRequestId) {
-    assertThat(
-            one(
-                    c,
-                    """
-                    SELECT count(*) FROM pg_trigger
-                    WHERE tgrelid = 'subscription_first_invoice_completions'::regclass
-                      AND tgname = 'first_invoice_completion_audit_identity'
-                      AND tgfoid = 'account_first_invoice_completion_audit_identity_guard()'::regprocedure
-                      AND tgenabled = 'O'
-                    """)
-                .get(0, Long.class))
-        .isOne();
+  @Test
+  void productionCompletionRefusesAuditWithoutSubscriptionIdentityAndRollsBack() {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var claim = paidClaim(f);
+    var prepared =
+        in(
+            c,
+            () ->
+                f.owner()
+                    .prepare(
+                        claim.lifecycleRequestId(),
+                        f.creation().requestId(),
+                        claim.expectedRowVersion(),
+                        f.providerId(),
+                        null));
+    var observed = f.observer().observe(prepared.binding());
+    var before = firstInvoiceImage(c);
+    c.setup()
+        .execute(
+            """
+            CREATE FUNCTION missing_first_invoice_audit_subscription_fixture()
+            RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE incomplete_id UUID := gen_random_uuid();
+            BEGIN
+                INSERT INTO account_audit_outbox (
+                    audit_event_id, scope, tenant_id, tenant_identity_version, tenant_uuid,
+                    producer_service, event_type, occurred_at, schema_version,
+                    payload_digest_version, payload_digest, payload, delivery_status)
+                SELECT incomplete_id, audit.scope, audit.tenant_id, audit.tenant_identity_version,
+                    audit.tenant_uuid, audit.producer_service, audit.event_type, audit.occurred_at,
+                    audit.schema_version, audit.payload_digest_version,
+                    'sha256:' || encode(sha256(convert_to(incomplete.payload, 'UTF8')), 'hex'),
+                    incomplete.payload, audit.delivery_status
+                FROM account_audit_outbox audit
+                CROSS JOIN LATERAL (
+                    SELECT (audit.payload::jsonb - 'subscriptionId')::text AS payload
+                ) incomplete
+                WHERE audit.audit_event_id = NEW.audit_event_id;
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Fixture expected the actual first-invoice completion audit';
+                END IF;
+                NEW.audit_event_id := incomplete_id;
+                RETURN NEW;
+            END;
+            $$
+            """);
+    // The base completion validator sees the authentic audit. The next production guard must
+    // refuse the well-formed audit envelope without its checkout subscription identity.
+    c.setup()
+        .execute(
+            """
+            CREATE TRIGGER first_invoice_completion_audit_fixture
+                BEFORE INSERT ON subscription_first_invoice_completions
+                FOR EACH ROW EXECUTE FUNCTION missing_first_invoice_audit_subscription_fixture()
+            """);
     assertSqlState(
         "23514",
         "First-invoice completion audit requires exact checkout and provider identifiers",
         "first_invoice_completion_audit_identity",
-        () ->
-            in(
-                c,
-                () -> {
-                  // Exercise the real trigger function against a synthetic input in isolation.
-                  c.dsl()
-                      .execute(
-                          """
-                          CREATE TEMP TABLE audit_identity_fixture (
-                              request_id UUID, subscription_id UUID, audit_event_id UUID
-                          ) ON COMMIT DROP
-                          """);
-                  c.dsl()
-                      .execute(
-                          """
-                          CREATE TRIGGER audit_identity_fixture_guard
-                              BEFORE INSERT ON audit_identity_fixture
-                              FOR EACH ROW
-                              EXECUTE FUNCTION account_first_invoice_completion_audit_identity_guard()
-                          """);
-                  String incompletePayload =
-                      c.dsl()
-                          .fetchSingle(
-                              """
-                              SELECT (audit.payload::JSONB - 'subscriptionId')::TEXT
-                              FROM subscription_first_invoice_completions completion
-                              JOIN account_audit_outbox audit
-                                ON audit.audit_event_id = completion.audit_event_id
-                              WHERE completion.lifecycle_request_id = ?
-                              """,
-                              lifecycleRequestId)
-                          .get(0, String.class);
-                  UUID auditId = UUID.randomUUID();
-                  new AccountAuditOutboxRepository(c.dsl())
-                      .appendCanonicalTenant(
-                          auditId,
-                          tenantId.toString(),
-                          "HOSTING_FIRST_INVOICE_COMPLETED",
-                          incompletePayload);
-                  return c.dsl()
-                      .execute(
-                          """
-                          INSERT INTO audit_identity_fixture
-                          SELECT request_id, subscription_id, ?::UUID
-                          FROM subscription_first_invoice_completions
-                          WHERE lifecycle_request_id = ?
-                          """,
-                          auditId,
-                          lifecycleRequestId);
-                }));
+        () -> in(c, () -> f.owner().apply(prepared, observed)));
+    assertThat(firstInvoiceImage(c)).isEqualTo(before);
+
+    c.setup()
+        .execute(
+            "DROP TRIGGER first_invoice_completion_audit_fixture ON subscription_first_invoice_completions");
+    var observedAgain = f.observer().observe(prepared.binding());
+    var completed = in(c, () -> f.owner().apply(prepared, observedAgain));
+    assertThat(completed.outcome()).isEqualTo(Outcome.COMMITTED);
     assertThat(count(c, "subscription_first_invoice_completions")).isOne();
   }
 
@@ -660,6 +660,49 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                             dispatch.validUntil().plusSeconds(60))))
         .isNotNull();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
+  }
+
+  @Test
+  void shortBearerCannotSpendAnOtherwiseValidUnclaimedDispatch() {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner(),
+            custodyRoot);
+    var dispatch =
+        checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    UUID actor = dispatch.invoice().ownerAccountId();
+    Duration budget = Duration.ofMillis(1_250);
+    var refusal =
+        c.tx()
+            .execute(status -> {
+              Instant databaseNow =
+                  c.dsl()
+                      .fetchSingle("SELECT clock_timestamp()")
+                      .get(0, OffsetDateTime.class)
+                      .toInstant();
+              assertThat(dispatch.validUntil()).isAfter(databaseNow.plusSeconds(30));
+              return checkout
+                  .payments()
+                  .claimCommand(dispatch, actor, budget, databaseNow.plusSeconds(1));
+            });
+    assertThat(refusal).isNull();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+    var claim =
+        in(
+            c,
+            () -> checkout.payments().claimCommand(dispatch, actor, budget, dispatch.validUntil()));
+    assertThat(claim).isNotNull();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isOne();
+    assertThat(checkout.confirmations()).isZero();
   }
 
   @Test

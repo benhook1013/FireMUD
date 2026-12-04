@@ -485,10 +485,31 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
     assertInitialConsentCustodyRejected(missingVersionOne);
   }
 
-  @Test
-  void firstAuthorizationCannotOutliveItsExactOriginalConsent(@TempDir Path custodyRoot) {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void firstAuthorizationMustMatchItsExactOriginalConsent(
+      boolean shiftAuthorizationTimestamp, @TempDir Path custodyRoot) {
     var shortenedConsent = fixture(custodyRoot);
-    shortenOriginalConsentForTest(shortenedConsent);
+    if (shiftAuthorizationTimestamp) {
+      shortenedConsent
+          .jdbc()
+          .execute(
+              """
+              CREATE FUNCTION shift_initial_authorization_consent_for_test()
+              RETURNS TRIGGER LANGUAGE plpgsql AS $$
+              BEGIN
+                  NEW.consented_at := NEW.consented_at + INTERVAL '1 millisecond';
+                  RETURN NEW;
+              END;
+              $$;
+              CREATE TRIGGER a_shift_initial_authorization_consent
+              BEFORE INSERT ON subscription_first_invoice_authorizations
+              FOR EACH ROW WHEN (NEW.authorization_version = 1)
+              EXECUTE FUNCTION shift_initial_authorization_consent_for_test();
+              """);
+    } else {
+      shortenOriginalConsentForTest(shortenedConsent);
+    }
 
     assertThatThrownBy(() ->
             shortenedConsent
@@ -542,6 +563,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                 .queryForObject(
                     """
                     SELECT auth.authorization_version = 1
+                        AND auth.consented_at = consent.consented_at
                         AND auth.valid_until = consent.valid_until
                     FROM subscription_first_invoice_authorizations auth
                     JOIN subscription_first_invoice_confirmations consent

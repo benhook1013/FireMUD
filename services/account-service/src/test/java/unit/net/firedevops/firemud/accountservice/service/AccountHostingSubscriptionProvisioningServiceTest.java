@@ -160,15 +160,17 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @Test
-  void refusedDispatchCannotHideStaleClaimSettlementFailure() {
+  void refusedDispatchWithNoPendingCancellationRemainsTypedWaiting() {
     when(repository.prepareProviderDispatch(any(), any()))
         .thenThrow(new FenceRejectedException("dispatch refused"));
     when(repository.deferUnresolved(claim))
         .thenThrow(new FenceRejectedException("stale retained attempt"));
 
-    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
-        .isInstanceOf(FenceRejectedException.class)
-        .hasMessage("stale retained attempt");
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.WAITING,
+                new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null)));
     assertThat(transactions.commits).isEqualTo(4);
     verify(repository).resumePendingProvisioningCancellation(claim);
     verifyNoInteractions(provider, firstInvoiceProvider);
