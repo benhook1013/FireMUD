@@ -176,10 +176,11 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   @Test
   void committedCheckoutAllowsLaterWalletRefresh(@TempDir Path custodyRoot) {
     var source = newSchema();
-    var fixture = CanonicalHostingSubscriptionTestFixture.create(source, custodyRoot);
+    var fixture = CanonicalHostingSubscriptionTestFixture.create(source);
     var lifecycle = spy(fixture.lifecycleRepository());
     var checkout =
         CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            custodyRoot,
             source,
             fixture.dsl(),
             fixture.transaction(),
@@ -187,8 +188,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             fixture.instrument(),
             fixture.providerId(),
             fixture.clock(),
-            lifecycle,
-            custodyRoot);
+            lifecycle);
     var originalClaim = ArgumentCaptor.forClass(ProvisioningClaim.class);
     verify(lifecycle).prepareProviderDispatch(originalClaim.capture(), any(UUID.class));
     var claim = originalClaim.getValue();
