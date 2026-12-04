@@ -1018,9 +1018,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   "reauthentication_evidence_id",
                   UUID.randomUUID(),
                   "consented_at",
-                  NOW.minusSeconds(115),
+                  OffsetDateTime.ofInstant(NOW.minusSeconds(115), ZoneOffset.UTC),
                   "valid_until",
-                  validUntil,
+                  OffsetDateTime.ofInstant(validUntil, ZoneOffset.UTC),
                   "created_transaction_id",
                   98L)));
       latestVersion = version;

@@ -1525,6 +1525,58 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   @Test
+  void concurrentExactBillingReplaysReturnTheSingleOriginalEvidence() throws Exception {
+    Context c = context();
+    Account account = c.account("PASSWORD");
+    c.tx(() -> {
+      c.dsl.execute(
+          "INSERT INTO account_billing_reauthentication_policy_values"
+              + " (policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds)"
+              + " VALUES ('PLATFORM', 1, 300, 30), ('DEPLOYMENT', 1, 300, 30)");
+      c.dsl.execute(
+          "INSERT INTO account_billing_reauthentication_policy_current"
+              + " (policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
+      return null;
+    });
+    var request =
+        new AccountRecentReauthenticationService.Request(
+            UUID.randomUUID(),
+            account.getAccountUuid(),
+            AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+            UUID.randomUUID(),
+            account.getEmail(),
+            PASSWORD);
+    var original = c.service.reauthenticate(request);
+    Record retained = c.evidenceRow(original.evidenceId());
+    var executor = Executors.newFixedThreadPool(2);
+    var ready = new CountDownLatch(2);
+    var start = new CountDownLatch(1);
+    java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> replay =
+        () -> {
+          ready.countDown();
+          awaitLatch(start);
+          return c.service.reauthenticate(request);
+        };
+    try {
+      var first = executor.submit(replay);
+      var second = executor.submit(replay);
+      awaitLatch(ready);
+      start.countDown();
+      assertThat(first.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
+      assertThat(second.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
+    } finally {
+      start.countDown();
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThat(c.evidenceRow(original.evidenceId())).isEqualTo(retained);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence"))
+        .isEqualTo(1L);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
+        .isZero();
+  }
+
+  @Test
   void billingEvidenceBoundaryRejectsGameCreationPurposeWithoutConsumption() {
     Context c = context();
     Account account = c.account("PASSWORD");
