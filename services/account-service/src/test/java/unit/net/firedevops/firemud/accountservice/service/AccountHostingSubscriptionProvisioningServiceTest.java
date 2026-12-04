@@ -239,8 +239,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void refusedDispatchHoldsAReplacementMappingAndSurfacesUnexplainedDeferralRefusal(
-      boolean replacementRetained) {
+  void refusedDispatchRemainsWaitingAfterLostDeferralFence(boolean replacementRetained) {
     var stale = new FenceRejectedException("stale retained attempt");
     when(repository.prepareProviderDispatch(any(), any()))
         .thenThrow(new FenceRejectedException("dispatch refused"));
@@ -252,17 +251,11 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           .thenThrow(new FenceRejectedException("invoice belongs to a replacement claim"));
     }
 
-    if (replacementRetained) {
-      assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
-          .isEqualTo(
-              new AccountHostingSubscriptionProvisioningService.Pending(
-                  Disposition.WAITING,
-                  new StripeHostingSubscriptionProvisioner.Pending(
-                      "DISPATCH_FENCE_REJECTED", null)));
-    } else {
-      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
-          .isSameAs(stale);
-    }
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.WAITING,
+                new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null)));
     assertThat(transactions.commits).isEqualTo(replacementRetained ? 2 : 4);
     verify(firstInvoices, times(3)).findPayableAwaitingPayment(claim);
     verifyNoMoreInteractions(firstInvoices);

@@ -1815,9 +1815,10 @@ BEGIN
         FROM subscription_first_invoice_confirmations consent
         WHERE consent.request_id = NEW.request_id
             AND consent.subscription_id = NEW.subscription_id
+            AND NEW.consented_at = consent.consented_at
             AND NEW.valid_until <= consent.valid_until
     ) THEN
-        RAISE EXCEPTION 'Initial first-invoice authorization must expire within its exact original consent'
+        RAISE EXCEPTION 'Initial first-invoice authorization requires its exact original consent and validity'
             USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_initial_authorization_deadline';
     END IF;
     RETURN NEW;

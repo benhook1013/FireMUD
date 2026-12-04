@@ -153,6 +153,7 @@ BEGIN
         OR NEW.authorization_version <> latest + 1
         OR (NEW.authorization_version = 1 AND (NEW.authorization_request_id <> NEW.request_id
             OR NEW.reauthentication_evidence_id <> consent.reauthentication_evidence_id
+            OR NEW.consented_at <> consent.consented_at
             OR consent.created_transaction_id <> txid_current()
             OR NEW.valid_until > consent.valid_until))
         OR (NEW.authorization_version > 1 AND NEW.authorization_request_id = NEW.request_id)

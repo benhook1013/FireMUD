@@ -227,6 +227,8 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
           .isEqualTo(
               net.firedevops.firemud.accountservice.repository
                   .AccountHostingSubscriptionLifecycleRepository.Outcome.COMMITTED);
+      paidAuditRows = auditRows();
+      assertThat(paidAuditRows).isNotEmpty();
       hosting.transaction().setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
       var dsl = hosting.dsl();
       var accounts = new AccountRepository(dsl);
@@ -333,8 +335,7 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
                 receipt.allowPublicJoin(),
                 receipt.entitlementVersion() + (wrongPolicy ? 1 : 0));
           });
-      paidAuditRows = auditRows();
-      assertThat(paidAuditRows).isNotEmpty();
+      assertThat(auditRows()).isEqualTo(paidAuditRows);
       assertThat(
               hosting
                   .dsl()

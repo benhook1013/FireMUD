@@ -796,7 +796,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         invoice.subscriptionId(),
         version,
         evidence.evidenceId(),
-        utc(now()),
+        version == 1 ? original.get("consented_at", OffsetDateTime.class) : utc(now()),
         utc(validUntil));
   }
 

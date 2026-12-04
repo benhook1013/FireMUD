@@ -267,7 +267,9 @@ public final class AccountHostingSubscriptionProvisioningService {
       } catch (FenceRejectedException refused) {
         return cancellationFenceRejected();
       }
-      throw fenced;
+      // Cancellation may have committed while this claimant was losing the deferral fence. A
+      // missing pending row is not evidence that the provider operation is safe to repeat.
+      return new Pending(Disposition.WAITING, pendingResult);
     }
   }
 
