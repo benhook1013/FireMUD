@@ -134,15 +134,16 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
         if (!digest("SHA-1", script).equals(sha)) throw unavailable();
         requireNoAmbientTransaction();
         checkBudget(budget);
-        if (projection.claimFirstCreatePermit(prepared)) arguments[10] = createOnce;
-        // The claim commits before EVAL on this same preflighted connection. A lost SQL
-        // commit reply remains uncertain; later attempts retain replay-only behavior.
+        boolean firstCreate = projection.claimFirstCreatePermit(prepared);
+        if (firstCreate) arguments[10] = createOnce;
         requireNoAmbientTransaction();
+        // An acknowledged one-time permit owns this submission on the preflighted connection.
+        // The deadline still bounds the reply and proof. A lost claim reply stays replay-only.
+        if (!firstCreate) checkBudget(budget);
         Long reply =
             await(
-                budget,
-                () ->
-                    commands.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments));
+                commands.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments),
+                budget);
         if (reply == null) throw unavailable();
         result = reply;
       } finally {

@@ -420,8 +420,7 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
                       original.status.executorFence().longValueExact())
                   .get(0, String.class))
           .isEqualTo("FROZEN");
-      assertThatThrownBy(
-              () -> observeGuardedReplacementRefusal("successor-without-positive-serving-proof"))
+      assertThatThrownBy(() -> probeGuardedReplacement("successor-without-positive-serving-proof"))
           .rootCause()
           .isInstanceOfSatisfying(
               org.postgresql.util.PSQLException.class,
@@ -942,8 +941,7 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     assertThat(statusRepository.find(original.source)).contains(original.status);
     assertThatThrownBy(() -> replaceRegionOwner("successor-with-missing-committed-evidence"))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () -> observeGuardedReplacementRefusal("successor-with-missing-committed-evidence"))
+    assertThatThrownBy(() -> probeGuardedReplacement("successor-with-missing-committed-evidence"))
         .rootCause()
         .isInstanceOfSatisfying(
             org.postgresql.util.PSQLException.class,

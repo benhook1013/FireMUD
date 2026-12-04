@@ -708,6 +708,7 @@ class AccountTenantCapacityGrpcServiceTest {
         });
 
     PlatformTransactionManager transactions = mock();
+    var rolledBack = new java.util.concurrent.CountDownLatch(1);
     Runnable endReadTransaction =
         () -> {
           TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
@@ -723,6 +724,7 @@ class AccountTenantCapacityGrpcServiceTest {
     doAnswer(
             invocation -> {
               endReadTransaction.run();
+              rolledBack.countDown();
               return null;
             })
         .when(transactions)
@@ -815,6 +817,7 @@ class AccountTenantCapacityGrpcServiceTest {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
     if (expiredBeforeEvaluation) {
+      assertThat(rolledBack.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
       verify(transactions).rollback(any());
       verify(transactions, never()).commit(any());
       verify(dsl, never()).fetchOne(evaluationSql, request.evidence().evaluationIdentity());

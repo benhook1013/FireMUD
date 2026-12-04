@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
@@ -13,6 +14,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Deadline;
@@ -172,6 +174,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verify(provider).acquire();
     verify(transaction).getAutoCommit();
     verify(provider).release(transaction);
+    verifyNoMoreInteractions(transaction);
     verifyNoInteractions(redis);
   }
 
@@ -485,16 +488,35 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     doReturn(future("hash")).when(commands).type(any(byte[].class));
     doReturn(future(-1L)).when(commands).pttl(any(byte[].class));
     doReturn(future(9L)).when(commands).hlen(any(byte[].class));
-    var redisReadback = future(raw);
+    var redisReadback = mock(RedisFuture.class);
+    var readbackEntered = new CountDownLatch(1);
+    var releaseReadback = new CountDownLatch(1);
+    when(redisReadback.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+        .thenAnswer(ignored -> {
+          readbackEntered.countDown();
+          if (!releaseReadback.await(5, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Controlled Redis readback was not released");
+          }
+          return raw;
+        });
     doReturn(redisReadback).when(commands).hgetall(any(byte[].class));
     RedisScriptCatalog catalog = mock(RedisScriptCatalog.class);
     var owner =
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
             redis, catalog, repository, tenantTags, receiver);
 
-    var proof =
-        owner.initializeOnce(
-            original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId);
+    var proofFuture =
+        CompletableFuture.supplyAsync(() ->
+            owner.initializeOnce(
+                original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId));
+    try {
+      assertThat(readbackEntered.await(2, TimeUnit.SECONDS)).isTrue();
+      verify(receiver, after(100).times(1)).observeForInitialAccountBarrier(requestId);
+      assertThat(proofFuture).isNotDone();
+    } finally {
+      releaseReadback.countDown();
+    }
+    var proof = proofFuture.get(5, TimeUnit.SECONDS);
 
     assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;

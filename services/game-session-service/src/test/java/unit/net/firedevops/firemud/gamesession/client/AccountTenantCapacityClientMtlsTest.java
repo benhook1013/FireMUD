@@ -633,12 +633,18 @@ class AccountTenantCapacityClientMtlsTest {
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
                 calls.incrementAndGet();
                 var reply = TenantCapacityAdmissionGrpcCodec.toResponse(request, retainedResult);
-                elapsedMillis.set(2_000);
                 observer.onNext(reply);
                 observer.onCompleted();
               }
             });
-    try (var client = client(server)) {
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    channelFactory.afterSuccessfulCallClose = () -> elapsedMillis.set(2_000);
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC))) {
       client.init();
       assertThatThrownBy(() -> client.readRetainedReservationOrDenial(request, operation))
           .isInstanceOfSatisfying(
@@ -647,6 +653,8 @@ class AccountTenantCapacityClientMtlsTest {
                   assertThat(failure.getStatus().getCode())
                       .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       assertThat(calls).hasValue(1);
+      assertThat(channelFactory.capturedDeadline.get()).isNotNull();
+      assertThat(elapsedMillis).hasValue(2_000);
     } finally {
       stop(server);
     }
@@ -2244,6 +2252,7 @@ class AccountTenantCapacityClientMtlsTest {
     private Runnable beforeNewCall;
     private Runnable afterCallStart;
     private Runnable beforeSendMessage;
+    private Runnable afterSuccessfulCallClose;
 
     @Override
     public ManagedChannel buildChannel(
@@ -2283,11 +2292,24 @@ class AccountTenantCapacityClientMtlsTest {
       capture.capturedDeadline.set(callOptions.getDeadline());
       if (capture.beforeNewCall != null) capture.beforeNewCall.run();
       var call = delegate.newCall(methodDescriptor, callOptions);
-      if (capture.afterCallStart == null && capture.beforeSendMessage == null) return call;
+      if (capture.afterCallStart == null
+          && capture.beforeSendMessage == null
+          && capture.afterSuccessfulCallClose == null) return call;
       return new io.grpc.ForwardingClientCall.SimpleForwardingClientCall<>(call) {
         @Override
         public void start(Listener<ResponseT> listener, Metadata headers) {
-          super.start(listener, headers);
+          super.start(
+              new io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener<>(
+                  listener) {
+                @Override
+                public void onClose(Status status, Metadata trailers) {
+                  if (status.isOk() && capture.afterSuccessfulCallClose != null) {
+                    capture.afterSuccessfulCallClose.run();
+                  }
+                  super.onClose(status, trailers);
+                }
+              },
+              headers);
           if (capture.afterCallStart != null) capture.afterCallStart.run();
         }
 

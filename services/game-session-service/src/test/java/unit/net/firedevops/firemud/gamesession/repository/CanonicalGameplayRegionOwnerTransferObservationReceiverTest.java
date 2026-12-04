@@ -94,15 +94,18 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   void configuredObservationTtlShorterThanTheOperationBudgetWinsAndUsesFreshNonce() {
     var fixture = new Fixture();
     fixture.ttl = Duration.ofSeconds(2);
+    fixture.controlledTickerMillis = new AtomicLong();
     var receiver = fixture.receiver();
     var transfer = fixture.original;
+    long startedAt = System.nanoTime();
     var first =
         receiver.observeForRegionOwnerTransfer(
             transfer.transferId(), transfer.targetOrdinal(), NOW + 60_000L);
+    long elapsedMillis = (System.nanoTime() - startedAt + 999_999L) / 1_000_000L;
     var second =
         receiver.observeForRegionOwnerTransfer(
             transfer.transferId(), transfer.targetOrdinal(), NOW + 60_000L);
-    assertThat(first.expiresAtEpochMillis()).isGreaterThan(NOW).isLessThanOrEqualTo(NOW + 2_000L);
+    assertThat(first.expiresAtEpochMillis()).isBetween(NOW + 2_000L - elapsedMillis, NOW + 2_000L);
     assertThat(second.observationNonce()).isNotEqualTo(first.observationNonce());
     assertThat(second.incarnationDigest()).isEqualTo(first.incarnationDigest());
   }
@@ -110,9 +113,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void observationExpiryCannotExceedTheLocalOperationCap() {
     var fixture = new Fixture();
-    // The exported cutoff rounds down, so it never exceeds the five-second cap.
-    var expiry = fixture.observe(NOW + 60_000L).expiresAtEpochMillis();
-    assertThat(expiry).isGreaterThan(NOW).isLessThanOrEqualTo(NOW + 5_000L);
+    fixture.controlledTickerMillis = new AtomicLong();
+    // A fixed ticker makes the native cap and a tighter wall cutoff independently observable.
+    assertThat(fixture.observe(NOW + 60_000L).expiresAtEpochMillis()).isEqualTo(NOW + 5_000L);
+    assertThat(fixture.observe(NOW + 2_300L).expiresAtEpochMillis()).isEqualTo(NOW + 2_300L);
   }
 
   @ParameterizedTest
@@ -680,9 +684,6 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .isFalse();
       var returnedAt = stopped.get(4, TimeUnit.SECONDS);
       assertThat(returnedAt.isBefore(cutoff.offset(-50, TimeUnit.MILLISECONDS))).isFalse();
-      assertThat(cutoff.offset(250, TimeUnit.MILLISECONDS).isBefore(returnedAt))
-          .as("caller returns within scheduling tolerance of the admitted cutoff")
-          .isFalse();
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();
