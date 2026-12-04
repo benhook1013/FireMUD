@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -245,8 +246,23 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
       // Record the deadline argument (last ARGV) of each owner EVALSHA.
       var cutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      var ownerTimes = new java.util.concurrent.CopyOnWriteArrayList<Long>();
       io.lettuce.core.event.command.CommandListener cutoffRecorder =
           new io.lettuce.core.event.command.CommandListener() {
+            @Override
+            public void commandSucceeded(
+                io.lettuce.core.event.command.CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.TIME
+                  && event.getCommand().getOutput().get() instanceof List<?> stamp
+                  && stamp.size() == 2
+                  && stamp.get(0) instanceof byte[] seconds
+                  && stamp.get(1) instanceof byte[] micros) {
+                ownerTimes.add(
+                    Long.parseLong(new String(seconds, StandardCharsets.US_ASCII)) * 1_000L
+                        + Long.parseLong(new String(micros, StandardCharsets.US_ASCII)) / 1_000L);
+              }
+            }
+
             @Override
             public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
               if (event.getCommand().getType() != CommandType.EVALSHA) return;
@@ -314,13 +330,12 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(remainingAtSample).isBetween(240L, 250L);
         assertThat(TimeUnit.NANOSECONDS.toMillis(renewalBudget.remainingNanos()))
             .isGreaterThan(remainingAtSample + 1_000);
-        long redisBeforeRenewal = redisTimeMillis(redis.admin());
+        int precedingSamples = ownerTimes.size();
         freshnessOwner.renew(grant, Duration.ofSeconds(75), applicationClock, transferFreshness);
-        long redisAfterRenewal = redisTimeMillis(redis.admin());
-        // The command samples Redis TIME between these reads and can project at most
-        // the freshness that remained before renewal, even if the command is delayed.
+        assertThat(ownerTimes).hasSize(precedingSamples + 1);
+        long sampledRedisTime = ownerTimes.getLast();
         assertThat(cutoffs.getLast())
-            .isBetween(redisBeforeRenewal + 1, redisAfterRenewal + remainingAtSample);
+            .isBetween(sampledRedisTime + 1, sampledRedisTime + remainingAtSample);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);

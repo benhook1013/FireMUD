@@ -474,9 +474,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
-  @Test
-  void actualPostActiveSqlConfirmationLossRecoversThroughFreshProtectedFinalRead()
-      throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void actualPostActiveSqlConfirmationLossRecoversThroughFreshProtectedFinalRead(
+      boolean transferToSuccessor) throws Exception {
     try (Session session = session();
         OriginalNewCredential before = session.issue()) {
       byte[] handle = before.opaqueRebindHandle();
@@ -504,6 +505,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(physical.path("schemaVersion").asInt()).isEqualTo(2);
         assertThat(physical.path("admissionState").asText()).isEqualTo("COMPLETE");
         String gsReceipt = session.gsReceiptImage();
+        int originalCapacityCommits = session.capacityCommitRpcCalls.get();
+        if (transferToSuccessor) {
+          session.gs.handoffOriginalRegion(System.currentTimeMillis() + 5_000L);
+        }
         session.restartAccount();
         var original = session.capacityRequest;
         var otherAttempt =
@@ -535,6 +540,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(session.gsReceiptImage()).isEqualTo(gsReceipt);
         var recovered = session.complete();
         assertConfirmed(recovered, session.genesis());
+        assertThat(session.capacityCommitRpcCalls).hasValue(originalCapacityCommits);
         assertThat(session.gs.finalReadCalls()).isEqualTo(2);
         assertThat(MessageDigest.isEqual(session.gs.physicalSession(), committedSession)).isTrue();
         assertThat(session.gsReceiptImage()).isEqualTo(gsReceipt);

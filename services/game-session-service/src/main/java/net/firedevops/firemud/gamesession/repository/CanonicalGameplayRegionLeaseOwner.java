@@ -123,14 +123,11 @@ final class CanonicalGameplayRegionLeaseOwner {
         && absoluteDeadlineMillis != Long.MAX_VALUE) {
       throw unavailable();
     }
-    if (!deadlineBoundInstallation || transferOwner != null) {
-      boolean reusesTransferredRegion =
-          existingRegionInstallation != null
-              && existingRegionInstallation.completedTransfer != null;
+    boolean reusesTransferredRegion =
+        existingRegionInstallation != null && existingRegionInstallation.completedTransfer != null;
+    if ((!deadlineBoundInstallation && !reusesTransferredRegion) || transferOwner != null) {
       OperationDeadline handoffDeadline =
-          transferOwner != null || reusesTransferredRegion
-              ? OperationDeadline.start(clock, absoluteDeadlineMillis)
-              : null;
+          transferOwner == null ? null : OperationDeadline.start(clock, absoluteDeadlineMillis);
       return installForTransition(
           existingRegionInstallation,
           transitionId,
@@ -253,8 +250,8 @@ final class CanonicalGameplayRegionLeaseOwner {
     CompletedTransfer completedInstallationTransfer = null;
     OperationDeadline transferFreshness = null;
     PendingTransfer pending = null;
-    CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource transferSource =
-        retainedOriginal;
+    CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation
+        transferSource = retainedOriginal;
     CanonicalGameplayOriginalNewCandidate transferCandidate =
         retainedOriginal != null ? retainedOriginal.candidate() : transferTopologyCandidate;
 
@@ -948,7 +945,8 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
       CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant,
       CanonicalGameplayRegionRuntimeStatus installed,
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource transferSource,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation
+          transferSource,
       CanonicalGameplayOriginalNewCandidate transferTopologyCandidate,
       CanonicalGameplayRegionOwnerTransferCoordinator transferOwner,
       CompletedTransfer completedTransfer,
@@ -1188,6 +1186,54 @@ final class CanonicalGameplayRegionLeaseOwner {
         grantDeadline);
   }
 
+  /** Requalifies installed successor topology for the exact terminal original receipt. */
+  void requireCurrentTransferredOriginal(
+      Installation installation,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource original,
+      OperationDeadline operation) {
+    if (!installation.owner.equals(this)
+        || installation.evidence != null
+        || !installation.transitionId.equals(original.candidate().bindingDecisionId())
+        || original.finalReceipt().isEmpty()
+        || installation
+                .status
+                .executorFence()
+                .compareTo(original.regionAcknowledgement().executorFence())
+            <= 0) {
+      throw unavailable();
+    }
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock,
+        operation,
+        budget -> {
+          var inventory = bindingInventory.forBudget(budget);
+          var topology =
+              inventory.readRegionTransferOriginalSource(installation.transitionId, original);
+          verifyInstallation(
+              inventory,
+              statusRepository.forBudget(budget),
+              redisOwner.forInstallation(clock, budget),
+              installation.transitionId,
+              installation.worldRequest,
+              null,
+              installation.source,
+              installation.incarnation,
+              installation.preparation,
+              installation.grant,
+              installation.status,
+              topology,
+              null,
+              null,
+              installation.completedTransfer,
+              true,
+              null,
+              budget.deadline(),
+              budget);
+          budget.checkIncludingWallCutoff();
+          return null;
+        });
+  }
+
   /**
    * Revalidates a retained original-NEW bridge using only this owner's live private grant. The SQL
    * source is historical candidate proof; it supplies no lease or Redis authority.
@@ -1292,8 +1338,9 @@ final class CanonicalGameplayRegionLeaseOwner {
   }
 
   private void requireLiveTransferFreshness(OperationDeadline transferFreshness) {
-    if (transferFreshness != null)
-      CanonicalGameplayRegionOwnerTransferRepository.requireLive(transferFreshness);
+    if (transferFreshness != null && transferFreshness.isExpiredIncludingWallCutoff(clock)) {
+      throw unavailable();
+    }
   }
 
   private OriginalNewFinalBindingCurrentProof readOriginalNewFinalBindingProof(
@@ -1587,14 +1634,20 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRuntimeActorReference reference,
       String preparedWorldSourceDigest) {
     BridgeContext context = currentBridgeContext(installation);
-    var currentWorld = resolveExactBridgeSource(installation.worldRequest, context.evidence());
+    var freshness = context.transferFreshness();
+    requireLiveTransferFreshness(freshness);
+    var currentWorld =
+        resolveExactBridgeSource(
+            installation.worldRequest,
+            context.evidence().candidate().identity(),
+            freshness == null ? null : freshness.toGrpcDeadline(clock));
     requireSameSource(context.source(), currentWorld.source());
     if (!CanonicalGameplayRegionBindingBridgeProofs.worldSourceDigest(
             installation.worldRequest, currentWorld.resolvedRegion())
         .equals(preparedWorldSourceDigest)) {
       throw unavailable();
     }
-    var freshness = context.transferFreshness();
+    requireLiveTransferFreshness(freshness);
     if (freshness == null) {
       applyRegionSessionBinding(redisOwner, installation, reference, context.status(), false);
       return;
@@ -1737,7 +1790,8 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayBindingInventoryRepository bindingInventory,
       CanonicalInitialPlayerLocationRequest request,
       CanonicalGameplayBindingProvisionalCasEvidence original,
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource transferSource,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation
+          transferSource,
       CanonicalGameplayOriginalNewCandidate transferTopologyCandidate,
       CanonicalGameplayRegionOwnerTransferCoordinator transferOwner,
       OperationDeadline handoffDeadline) {
@@ -1755,7 +1809,7 @@ final class CanonicalGameplayRegionLeaseOwner {
   private CanonicalGameplayRegionRuntimeStatusRepository.ProvisionalInstallationSource
       provisionalInstallationSource(
           CanonicalGameplayBindingProvisionalCasEvidence original,
-          CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
+          CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation
               transferSource,
           CanonicalGameplayOriginalNewCandidate transferTopologyCandidate) {
     if (transferSource != null || transferTopologyCandidate != null) return null;
@@ -1768,7 +1822,7 @@ final class CanonicalGameplayRegionLeaseOwner {
           CanonicalInitialPlayerLocationRequest request,
           CanonicalGameplayBindingProvisionalCasEvidence original,
           CanonicalGameplayRegionRuntimeStatusRepository.Source source,
-          CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
+          CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation
               transferSource,
           CanonicalGameplayOriginalNewCandidate transferTopologyCandidate) {
     return budget -> {
@@ -1792,7 +1846,8 @@ final class CanonicalGameplayRegionLeaseOwner {
   private CanonicalGameplayBindingIdentity readCurrentInstallationIdentity(
       CanonicalGameplayBindingInventoryRepository inventory,
       CanonicalGameplayBindingProvisionalCasEvidence original,
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource transferSource,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation
+          transferSource,
       CanonicalGameplayOriginalNewCandidate transferTopologyCandidate) {
     if (transferSource != null) {
       return inventory

@@ -90,7 +90,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
         "WITH candidate AS (SELECT admission_attempt_id FROM game_session_capacity_evidence_charge"
             + " WHERE tenant_id=? AND account_send_state='UNCLAIMED'"
             + " AND account_send_evidence_expires_at <= statement_timestamp()"
-            + " ORDER BY account_send_evidence_expires_at,admission_attempt_id LIMIT 1)"
+            + " ORDER BY account_send_evidence_expires_at,admission_attempt_id"
+            + " LIMIT 1 FOR UPDATE SKIP LOCKED)"
             + " UPDATE game_session_capacity_evidence_charge c SET account_send_state='RELEASED_UNSENT'"
             + " FROM candidate WHERE c.admission_attempt_id=candidate.admission_attempt_id"
             + " AND c.account_send_state='UNCLAIMED'",

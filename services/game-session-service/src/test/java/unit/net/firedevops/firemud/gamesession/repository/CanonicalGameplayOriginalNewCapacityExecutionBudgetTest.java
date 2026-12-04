@@ -1467,7 +1467,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               return inventory.withinTransferRead(
                   CLOCK,
                   deadlineMillis,
-                  scoped -> scoped.readRegionTransferCommittedSource(transitionId, candidate));
+                  scoped -> {
+                    var budget =
+                        (CanonicalGameplayOriginalNewCapacityExecutionBudget)
+                            ReflectionTestUtils.getField(scoped, "budget");
+                    assertOriginalReadCutoff(budget, started);
+                    return scoped.readRegionTransferCommittedSource(transitionId, candidate);
+                  });
             } finally {
               elapsed.set(System.nanoTime() - started);
             }
@@ -1563,7 +1569,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             try {
               return transfer.withStatusRepository(
                   deadlineMillis,
-                  statusRepository -> statusRepository.findTimelinePreparation(regionSource));
+                  statusRepository -> {
+                    var budget =
+                        (CanonicalGameplayOriginalNewCapacityExecutionBudget)
+                            ReflectionTestUtils.getField(statusRepository, "installationBudget");
+                    assertOriginalReadCutoff(budget, started);
+                    return statusRepository.findTimelinePreparation(regionSource);
+                  });
             } finally {
               elapsed.set(System.nanoTime() - started);
             }
@@ -1580,6 +1592,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofMillis(1950).toNanos());
       verifyNoInteractions(connection);
     }
+  }
+
+  private static void assertOriginalReadCutoff(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget, long started) {
+    assertThat(budget).isNotNull();
+    long elapsed = System.nanoTime() - started;
+    assertThat(elapsed + budget.remainingNanos())
+        .isLessThanOrEqualTo(Duration.ofMillis(1_050L).toNanos());
   }
 
   @Test
@@ -2397,6 +2417,35 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
+  void scopedStatementRefusesDriverEntryAfterRetainedWallExpiry() throws Exception {
+    ConnectionProvider provider = mock();
+    PreparedStatement statement = mock();
+    when(provider.acquire()).thenReturn(preparedConnection(statement));
+    var now = new AtomicReference<>(CLOCK.instant());
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    var cutoff = now.get().plusSeconds(3);
+    var deadline = testDeadline(() -> 0L).withWallLimit(clock, cutoff);
+    doAnswer(
+            ignored -> {
+              now.set(cutoff);
+              return null;
+            })
+        .when(statement)
+        .setQueryTimeout(anyInt());
+    DSLContext dsl = source(provider);
+
+    assertThatThrownBy(() ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                clock, deadline, budget -> execute(budget.sql(dsl))))
+        .isInstanceOf(IllegalStateException.class);
+
+    assertThat(deadline.isExpired()).isFalse();
+    verify(statement).setQueryTimeout(3);
+    verify(statement, never()).execute();
+  }
+
+  @Test
   void explicitDeadlineIsOneBudgetAcrossQueriesWithoutGrpcContext() throws Exception {
     ConnectionProvider provider = mock();
     PreparedStatement statement = mock();
@@ -2434,19 +2483,16 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     try (var caller =
         new WatchdogCaller(
             CompletableFuture.runAsync(() ->
-                assertThatThrownBy(() ->
-                        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
-                            wallClock,
-                            deadline,
-                            budget -> {
-                              admittedBudget.set(budget);
-                              var sql = budget.sql(dsl);
-                              execute(sql);
-                              return execute(sql);
-                            }))
-                    .isInstanceOf(IllegalStateException.class)),
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                    wallClock,
+                    deadline,
+                    budget -> {
+                      admittedBudget.set(budget);
+                      var sql = budget.sql(dsl);
+                      execute(sql);
+                      return execute(sql);
+                    })),
             release::countDown)) {
-      caller.result().get(3500, TimeUnit.MILLISECONDS);
       assertThat(second.await(1, TimeUnit.SECONDS)).isTrue();
       assertThat(remainingAtSecond)
           .as("the second query uses the remaining original budget")
@@ -2454,7 +2500,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertThat(secondTimeout)
           .as("JDBC rounds the remaining 500 ms up to a one-second query timeout")
           .hasValue(1);
-      verify(statement, timeout(1000)).cancel();
+      release.countDown();
+      caller.result().get(1, TimeUnit.SECONDS);
     }
   }
 

@@ -1020,12 +1020,10 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         != 1) throw unavailable();
   }
 
-  @Override
   public Context readCurrent(UUID transferId, long targetOrdinal) {
     return readCurrent(transferId, targetOrdinal, Long.MAX_VALUE);
   }
 
-  @Override
   public Context readCurrent(UUID transferId, long targetOrdinal, long deadline) {
     var budget = admitted.get();
     if (budget == null)

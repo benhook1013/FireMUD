@@ -250,16 +250,37 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
             repository,
             source);
 
-    assertThatThrownBy(() -> owner.initializeAndRead(operationId, Clock.systemUTC(), operation))
-        .isInstanceOf(IllegalStateException.class);
+    var openCommands = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    io.lettuce.core.event.command.CommandListener recorder =
+        new io.lettuce.core.event.command.CommandListener() {
+          @Override
+          public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
+            if (event.getCommand().getType() != CommandType.EVALSHA) return;
+            String args = event.getCommand().getArgs().toCommandString();
+            if (args.contains("value<CREATE_ONCE>")) openCommands.add("CREATE_ONCE");
+            if (args.contains("value<REPLAY_ONLY>")) openCommands.add("REPLAY_ONLY");
+          }
+        };
+    ownerClient.addListener(recorder);
+    try {
+      assertThatThrownBy(() -> owner.initializeAndRead(operationId, Clock.systemUTC(), operation))
+          .isInstanceOf(IllegalStateException.class);
 
-    assertThat(initialized).isTrue();
-    assertThat(operation.isExpired()).isTrue();
-    assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
-    assertThat(countReceipt(state, operationId)).isZero();
-    assertThat(administratorCommands.exists(bytes(prepared.key()))).isOne();
-    assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
-    assertThat(countReceipt(state, operationId)).isOne();
+      assertThat(initialized).isTrue();
+      assertThat(operation.isExpired()).isTrue();
+      assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
+      assertThat(countReceipt(state, operationId)).isZero();
+      org.awaitility.Awaitility.await()
+          .atMost(Duration.ofSeconds(2))
+          .untilAsserted(
+              () -> assertThat(administratorCommands.exists(bytes(prepared.key()))).isOne());
+      assertThat(openCommands).containsExactly("CREATE_ONCE");
+      assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
+      assertThat(countReceipt(state, operationId)).isOne();
+      assertThat(openCommands).containsExactly("CREATE_ONCE", "REPLAY_ONLY");
+    } finally {
+      ownerClient.removeListener(recorder);
+    }
   }
 
   @ParameterizedTest

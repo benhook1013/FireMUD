@@ -44,7 +44,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
   }
 
   void requireRetainedCommittedOriginal(
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation source,
       CanonicalGameplayRegionRuntimeStatus prior,
       OperationDeadline deadline) {
     repository.within(

@@ -55,6 +55,16 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
   @Override
   public CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer
       readPreparedInitializer(UUID operationId) {
+    return readInitializer(operationId, false);
+  }
+
+  CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer readConfirmedInitializer(
+      UUID operationId) {
+    return readInitializer(operationId, true);
+  }
+
+  private CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer readInitializer(
+      UUID operationId, boolean confirmedOnly) {
     requireNonNil(operationId, "operationId");
     requireNoAmbientTransaction();
     Record originalOperationInitializer =
@@ -121,6 +131,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
             return new PreparedInitializerSource(frozen, requestAssignment);
           }
 
+          if (confirmedOnly) throw conflict("The exact original OPEN initializer is missing");
           CanonicalGameplayAdmissionBarrierTuple tuple =
               buildOriginalInitializer(
                   transaction,
@@ -143,7 +154,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
     }
     CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer prepared =
         prepared(value, source.requestAssignment(), operationId);
-    requireStillCurrent(prepared);
+    requireStillCurrent(prepared, confirmedOnly);
     return prepared;
   }
 
@@ -264,6 +275,12 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
   @Override
   public void requireStillCurrent(
       CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer prepared) {
+    requireStillCurrent(prepared, false);
+  }
+
+  void requireStillCurrent(
+      CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer prepared,
+      boolean confirmedOnly) {
     Objects.requireNonNull(prepared, "prepared");
     requireNoAmbientTransaction();
     CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState current =
@@ -305,6 +322,10 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
               initializer.operationId(),
               ISSUER);
       readFrozenInitializer(transaction, saved, prepared.assignment(), anchor, control, current);
+      if (confirmedOnly
+          && !"OPEN_CONFIRMED".equals(saved.get("initialization_state", String.class))) {
+        throw conflict("The exact issuer OPEN readback is not retained");
+      }
       return null;
     });
   }

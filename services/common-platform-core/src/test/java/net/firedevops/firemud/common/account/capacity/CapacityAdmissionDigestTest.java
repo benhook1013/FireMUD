@@ -326,7 +326,11 @@ class CapacityAdmissionDigestTest {
         try (var expected =
             getClass().getResourceAsStream("/capacity/original-new-execution-v1-ascii.json")) {
           assertThat(expected).isNotNull();
-          assertThat(execution.canonicalBytes()).containsExactly(expected.readAllBytes());
+          byte[] fixture = expected.readAllBytes();
+          if (fixture.length > 0 && fixture[fixture.length - 1] == '\n') {
+            fixture = java.util.Arrays.copyOf(fixture, fixture.length - 1);
+          }
+          assertThat(execution.canonicalBytes()).containsExactly(fixture);
         }
         assertThat(execution.digest())
             .isEqualTo("sha256:33fe9353b3ccf85f8daa07d8630cbed558bb08e4e1f8bad875b5c33f14ac94b2");

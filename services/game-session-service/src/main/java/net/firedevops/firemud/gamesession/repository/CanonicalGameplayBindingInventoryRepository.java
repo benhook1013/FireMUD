@@ -1030,7 +1030,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
    * it preserves the original member-repair acknowledgement and final receipt while permitting a
    * later Account-wide fence to make that acknowledgement stale for admission.
    */
-  OriginalNewFinalAdmissionSource readOriginalNewRegionTopologyObservation(
+  private OriginalNewRegionTopologyObservation readOriginalNewRegionTopologyObservation(
       UUID transitionId, CanonicalGameplayOriginalNewCandidate expectedOriginal) {
     Objects.requireNonNull(transitionId, "transitionId");
     Objects.requireNonNull(expectedOriginal, "expectedOriginal");
@@ -1052,7 +1052,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
         || current.finalReceipt().isEmpty()) {
       throw conflict("Region topology observation lacks the exact retained committed original");
     }
-    return current;
+    return new OriginalNewRegionTopologyObservation(current);
   }
 
   private OriginalNewFinalAdmissionSource readOriginalNewSource(
@@ -1285,7 +1285,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
   }
 
   record RegionTransferOriginalObservation(
-      OriginalNewFinalAdmissionSource committedSource,
+      OriginalNewRegionTopologyObservation committedSource,
       CanonicalGameplayOriginalNewCandidate abortedCandidate) {}
 
   private record RegionTransferOriginalSelection(
@@ -1345,7 +1345,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
     };
   }
 
-  Optional<OriginalNewFinalAdmissionSource> readRegionTransferCommittedSource(
+  Optional<OriginalNewRegionTopologyObservation> readRegionTransferCommittedSource(
       UUID transitionId, CanonicalGameplayOriginalNewCandidate expectedOriginal) {
     Objects.requireNonNull(expectedOriginal, "pinned original transfer candidate");
     var observed = readRegionTransferOriginal(transitionId, expectedOriginal);
@@ -1451,7 +1451,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
   }
 
   /** Revalidates actual final lifecycle/receipts; never presents COMMITTED as provisional work. */
-  OriginalNewFinalAdmissionSource readRegionTransferOriginalSource(
+  OriginalNewRegionTopologyObservation readRegionTransferOriginalSource(
+      UUID transitionId, OriginalNewRegionTopologyObservation expectedOriginal) {
+    return readRegionTransferOriginalSource(transitionId, expectedOriginal.source);
+  }
+
+  OriginalNewRegionTopologyObservation readRegionTransferOriginalSource(
       UUID transitionId, OriginalNewFinalAdmissionSource expectedOriginal) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(expectedOriginal, "pinned original transfer source");
@@ -1468,8 +1473,9 @@ public final class CanonicalGameplayBindingInventoryRepository {
             && expectedOriginal.finalReceipt().isEmpty())) {
       throw conflict("Region transfer source is not a retained committed original");
     }
-    var current =
+    var topology =
         readOriginalNewRegionTopologyObservation(transitionId, expectedOriginal.candidate());
+    OriginalNewFinalAdmissionSource current = topology.source;
     if (!candidate.equals(current.candidate())
         || !expectedOriginal.candidateDigest().equals(current.candidateDigest())
         || !expectedOriginal
@@ -1484,7 +1490,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
             && !expectedOriginal.finalReceipt().equals(current.finalReceipt()))) {
       throw conflict("Region transfer original or retained final proof changed");
     }
-    return current;
+    return topology;
   }
 
   private static List<?> regionTransferAcknowledgementFields(
@@ -6853,6 +6859,35 @@ public final class CanonicalGameplayBindingInventoryRepository {
       return "OriginalNewFinalAdmissionSource[historicalCandidateReadback, transitionStatus="
           + transitionStatus
           + ", redacted]";
+    }
+  }
+
+  /** Historical topology and terminal receipt. It grants no current admission authority. */
+  static final class OriginalNewRegionTopologyObservation {
+    private final OriginalNewFinalAdmissionSource source;
+
+    private OriginalNewRegionTopologyObservation(OriginalNewFinalAdmissionSource source) {
+      this.source = source;
+    }
+
+    CanonicalGameplayOriginalNewCandidate candidate() {
+      return source.candidate();
+    }
+
+    String candidateDigest() {
+      return source.candidateDigest();
+    }
+
+    CanonicalGameplayBindingTransitionSnapshot.Status transitionStatus() {
+      return source.transitionStatus();
+    }
+
+    Optional<OriginalNewFinalAdmissionReceipt> finalReceipt() {
+      return source.finalReceipt();
+    }
+
+    CanonicalGameplayBindingRegionBridgeObligation regionAcknowledgement() {
+      return source.regionAcknowledgement();
     }
   }
 

@@ -9,7 +9,10 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 /** Current SQL transfer intent/item or sealed completion, never transfer mutation authority. */
 @FunctionalInterface
 interface CanonicalGameplayRegionOwnerTransferObservationSource {
-  Context readCurrent(UUID transferId, long targetOrdinal);
+  Context readCurrent(
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget);
 
   /** The caller waits only to the deadline. The worker keeps admission until observation exits. */
   default <T> T withinObservation(
@@ -18,17 +21,6 @@ interface CanonicalGameplayRegionOwnerTransferObservationSource {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> observation) {
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
         clock, deadline, observation);
-  }
-
-  default Context readCurrent(UUID transferId, long targetOrdinal, long deadline) {
-    return readCurrent(transferId, targetOrdinal);
-  }
-
-  default Context readCurrent(
-      UUID transferId,
-      long targetOrdinal,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return readCurrent(transferId, targetOrdinal, budget.absoluteDeadlineMillis());
   }
 
   /** Independent topology read; SQL implementations retain their operation's admitted budget. */

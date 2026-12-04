@@ -472,7 +472,8 @@ public final class AccountTenantCapacityClient
                 sampledAt,
                 Context.current().getDeadline(),
                 absoluteDeadlineMillis,
-                sampledInstant));
+                sampledInstant))
+        .withWallLimit(clock, absoluteDeadlineMillis);
   }
 
   private <T> T invoke(
@@ -484,12 +485,14 @@ public final class AccountTenantCapacityClient
     if (request.context().owner() != TenantCapacityAdmission.Owner.GAME_SESSION
         || !namespace.equals(request.targetNamespace()))
       throw new IllegalArgumentException("Exact Game Session context required");
-    Deadline deadline = operation.toGrpcDeadline();
     try {
       return withPublishedInitializedStub(
           "Account capacity unavailable",
           stub -> {
-            if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+            Deadline deadline = operation.toGrpcDeadline(clock);
+            if (operation.isExpiredIncludingWallCutoff(clock) || deadline.isExpired()) {
+              throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+            }
             var bounded =
                 stub.withDeadline(deadline)
                     .withMaxOutboundMessageSize(

@@ -752,8 +752,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       }
     }
     try (var prepared = install) {
+      var insertedDispatch = new AtomicBoolean();
       boolean dispatch =
-          sql()
+          budget
+              .sqlWithCommitGuard(
+                  dsl,
+                  () -> {
+                    if (insertedDispatch.get()) requireInstallDispatchReady(prepared, execution);
+                  })
               .transactionResult(configuration -> {
                 var tx = DSL.using(configuration);
                 tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
@@ -809,12 +815,9 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                         execution.selectedOwnerFence(),
                         assignment.tenantGameplayTag());
                 if (inserted != 1) throw unavailable();
-                // The INSERT can wait on the tenant budget lock; roll the marker back if that
-                // wait consumed the dispatch window, so no marker exists without a sendable
-                // INSTALL.
-                prepared.requireReady();
-                if (!clock.instant().isBefore(execution.reservation().expiresAt()))
-                  throw unavailable();
+                // Recheck at JDBC commit admission. The insert and any later transaction
+                // callbacks may consume the remaining dispatch window.
+                insertedDispatch.set(true);
                 return true;
               });
       // A lost SQL commit reply intentionally loses dispatch permission; retries only inspect.
@@ -835,6 +838,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 + TABLE
                 + " SET status = 'AUTHORIZED' WHERE execution_digest = ? AND status = 'INSTALL_DISPATCHED'",
             execution.digest());
+  }
+
+  private void requireInstallDispatchReady(
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.PreparedCapacityInstall prepared,
+      OriginalNewCapacityExecution execution) {
+    prepared.requireReady();
+    if (!clock.instant().isBefore(execution.reservation().expiresAt())) throw unavailable();
   }
 
   /**
@@ -895,8 +905,16 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
             : scopedTags().assignmentForTransition(execution.transitionId());
     if (!assignment.tenantGameplayTag().equals(row.get("tenant_gameplay_tag", String.class)))
       throw unavailable();
-    CanonicalGameplayCapacityEvidenceBudget.requireCharge(
-        sql(), execution, assignment.tenantGameplayTag());
+    sql()
+        .transaction(configuration -> {
+          var tx = DSL.using(configuration);
+          requireSelectedOwner(
+              tx,
+              candidate,
+              new CurrentOwner(execution.selectedOwnerId(), execution.selectedOwnerFence()));
+          CanonicalGameplayCapacityEvidenceBudget.requireCharge(
+              tx, execution, assignment.tenantGameplayTag());
+        });
     long result =
         scopedFinalOwner()
             .closeCapacityExecutionOnce(execution, candidate, assignment, budget.deadline());
@@ -1084,7 +1102,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
   }
 
   void requireRetainedCommittedOriginal(
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation source,
       CanonicalGameplayRegionRuntimeStatus prior) {
     Record transition =
         sql()
@@ -1230,7 +1248,9 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           candidate,
           finalDigest,
           execution,
-          scopedTags().readAssignmentForRetainedCapacityExecution(execution.transitionId()));
+          scopedTags()
+              .readAssignmentForRetainedCapacityExecution(
+                  execution.transitionId(), execution.request().targetNamespace()));
       disposition = "COMMITTED";
       physicalDigest = "sha256:" + finalDigest;
       receiptDigest = receiptDigest(transition, execution);

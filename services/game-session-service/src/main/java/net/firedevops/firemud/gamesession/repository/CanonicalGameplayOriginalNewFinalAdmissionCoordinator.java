@@ -117,6 +117,17 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       try {
         source = inventory.readOriginalNewFinalAdmissionSource(originalDecision, clock, operation);
         requireOriginalSource(source, originalDecision);
+        if (source.finalReceipt().isPresent() && privateRegionInstallation.evidence == null) {
+          return confirmTransferredOriginal(
+              source,
+              originalDecision,
+              originalLoginJwt,
+              originalLeaseBytes,
+              privateRegionInstallation,
+              capacityRequest,
+              canonicalSessionDurationMillis,
+              operation);
+        }
         selectedOwner = capacityExecution.requireRequestBinding(source, capacityRequest, operation);
       } catch (CanonicalGameplayBindingInventoryConflictException
           | IllegalStateException staleSourceOrOwner) {
@@ -479,6 +490,58 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     return accountOpen;
   }
 
+  private FinalAdmissionResult confirmTransferredOriginal(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayAdmissionDecision originalDecision,
+      String originalLoginJwt,
+      byte[] originalLeaseBytes,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      TenantCapacityAdmission.Request request,
+      long sessionDurationMillis,
+      OperationDeadline operation) {
+    var receipt =
+        source
+            .finalReceipt()
+            .orElseThrow(CanonicalGameplayOriginalNewFinalAdmissionCoordinator::unavailable);
+    if (receipt.sessionDurationMillis() != sessionDurationMillis) throw unavailable();
+
+    var committed = capacityExecution.requireCommittedRequest(source, request, operation);
+    var initial = readAccountOpen(source, operation);
+    OperationDeadline before = openDeadline(initial, operation);
+    var issuer = readExistingIssuerOpen(source, before);
+    regionBridge.requireCurrentTransferredOriginal(installation, source, before);
+    requireDeadline(before);
+
+    var confirmation =
+        accountClient.confirmOriginalNewGameplayAdmission(
+            originalLoginJwt,
+            originalLeaseBytes,
+            accountWriteDeadline(before),
+            committed.selector());
+    requireConfirmation(source, confirmation, null, originalDecision);
+    committed.selector().requireExactResult(confirmation.committedCapacityResult());
+
+    var current = readSameSource(source, originalDecision, false, operation);
+    if (!committed.equals(capacityExecution.requireCommittedRequest(current, request, operation))) {
+      throw unavailable();
+    }
+    var afterOpen = readAccountOpen(current, operation);
+    OperationDeadline after = openDeadline(afterOpen, operation);
+    var afterIssuer = readExistingIssuerOpen(current, after);
+    if (!sameAccountOpen(initial, afterOpen)
+        || !Arrays.equals(issuer.exactBytes(), afterIssuer.exactBytes())) {
+      throw unavailable();
+    }
+    regionBridge.requireCurrentTransferredOriginal(installation, current, after);
+    requireDeadline(after);
+    return new FinalAdmissionResult(
+        source.candidate().bindingDecisionId(),
+        receipt.admissionAtMillis(),
+        receipt.continuityExpiresAtMillis(),
+        receipt.sessionDurationMillis(),
+        receipt.finalSessionSha256());
+  }
+
   private Currentness currentness(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation,
@@ -492,29 +555,50 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation,
       CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
       OperationDeadline operation) {
+    var currentOpen = openDeadline(accountOpen, operation);
+    var issuerOpen = readIssuerOpen(source, currentOpen);
+    var regionCurrent =
+        regionBridge.revalidateOriginalNewFinalBinding(
+            privateRegionInstallation, source, currentOpen);
+    return new Currentness(accountOpen, issuerOpen, regionCurrent);
+  }
+
+  private OperationDeadline openDeadline(
+      CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
+      OperationDeadline operation) {
     requireCurrentOpenWindow(accountOpen);
-    OperationDeadline currentOpen =
+    var currentOpen =
         operation
             .withWallLimit(clock, accountOpen.expiresAtEpochMillis())
             .withLimit(accountOpen.observationDeadline());
     requireDeadline(currentOpen);
-    var identity = source.candidate().bindingIdentity();
+    return currentOpen;
+  }
 
+  private CanonicalGameplayIssuerAdmissionBarrierValue readExistingIssuerOpen(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      OperationDeadline deadline) {
+    var acknowledgement = source.issuerAcknowledgement();
+    requireNativeIssuerAcknowledgement(source, acknowledgement);
+    var value = issuerBarrier.readExistingOpen(acknowledgement.operationId(), clock, deadline);
+    requireIssuerOpenTarget(source, value);
+    return value;
+  }
+
+  private CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback readIssuerOpen(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      OperationDeadline currentOpen) {
     CanonicalGameplayIssuerBindingLocalAcknowledgement issuerAcknowledgement =
         source.issuerAcknowledgement();
     requireNativeIssuerAcknowledgement(source, issuerAcknowledgement);
     CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen =
         issuerBarrier.initializeAndRead(issuerAcknowledgement.operationId(), clock, currentOpen);
     CanonicalGameplayIssuerAdmissionBarrierValue issuerValue = issuerOpen.value();
+    requireIssuerOpenTarget(source, issuerValue);
     byte[] expectedPayload = issuerValue.exactBytes();
     byte[] observedPayload = issuerOpen.exactPhysicalPayload();
     try {
-      if (issuerValue.state() != CanonicalGameplayIssuerAdmissionBarrierValue.State.OPEN
-          || issuerValue.initializer() == null
-          || !identity.issuerId().equals(issuerValue.issuerId())
-          || !identity.tenantId().equals(issuerValue.tenantId())
-          || !identity.playableStateNamespaceId().equals(issuerValue.playableStateNamespaceId())
-          || !Arrays.equals(expectedPayload, observedPayload)) {
+      if (!Arrays.equals(expectedPayload, observedPayload)) {
         throw unavailable();
       }
     } finally {
@@ -522,10 +606,20 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       wipe(observedPayload);
     }
 
-    CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness regionCurrent =
-        regionBridge.revalidateOriginalNewFinalBinding(
-            privateRegionInstallation, source, currentOpen);
-    return new Currentness(accountOpen, issuerOpen, regionCurrent);
+    return issuerOpen;
+  }
+
+  private static void requireIssuerOpenTarget(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayIssuerAdmissionBarrierValue value) {
+    var identity = source.candidate().bindingIdentity();
+    if (value.state() != CanonicalGameplayIssuerAdmissionBarrierValue.State.OPEN
+        || value.initializer() == null
+        || !identity.issuerId().equals(value.issuerId())
+        || !identity.tenantId().equals(value.tenantId())
+        || !identity.playableStateNamespaceId().equals(value.playableStateNamespaceId())) {
+      throw unavailable();
+    }
   }
 
   private CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource

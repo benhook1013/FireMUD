@@ -239,8 +239,10 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
 
       var applicationClock =
           java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofSeconds(30));
-      long boundedDeadline = applicationClock.millis() + 10_000L;
+      long remainingHandoffMillis = 4_000L;
+      long boundedDeadline = applicationClock.millis() + remainingHandoffMillis;
       var boundedOwner = owner.forHandoffDeadline(applicationClock, boundedDeadline);
+      long redisAfterHandoffDeadline = redisTimeMillis(redis.admin());
       var appliedCutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
       io.lettuce.core.event.command.CommandListener cutoffRecorder =
           new io.lettuce.core.event.command.CommandListener() {
@@ -276,7 +278,8 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
         assertThat(appliedCutoffs).hasSize(2);
         assertThat(appliedCutoffs.getLast())
             .as("handoff APPLY projects its implicit zero placeholder to a positive Redis cutoff")
-            .isBetween(redisBeforeHandoffApply + 1, redisBeforeHandoffApply + 5_005L);
+            .isBetween(
+                redisBeforeHandoffApply + 1, redisAfterHandoffDeadline + remainingHandoffMillis);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }
