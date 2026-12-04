@@ -20,7 +20,6 @@ import org.gradle.testing.jacoco.tasks.JacocoReport
 buildscript {
     repositories {
         maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
-        mavenCentral()
     }
     dependencies {
         // The Flyway Gradle plugin resolves database support from the buildscript classpath,
