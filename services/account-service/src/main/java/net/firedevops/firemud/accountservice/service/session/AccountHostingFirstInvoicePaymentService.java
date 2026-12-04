@@ -471,7 +471,29 @@ public final class AccountHostingFirstInvoicePaymentService {
         Objects.requireNonNull(transaction.execute(status -> payments.classifySignedEvent(event)));
     var candidate = classification.candidate();
     if (candidate == null) {
-      return new Completion(classification.reconciliationOnly() ? "RECONCILING" : "IGNORED", null);
+      if (!classification.reconciliationOnly()) return new Completion("IGNORED", null);
+      boolean preConsentReplay =
+          Boolean.TRUE.equals(
+              transaction.execute(status -> payments.hasPreConsentLatePaidReplay(event)));
+      if (preConsentReplay) return new Completion("RECONCILING", null);
+      UUID unconsented =
+          transaction.execute(status -> payments.retainUnconsentedSignedSuccess(event));
+      if (unconsented != null) {
+        return new Completion("OPERATOR_RECONCILIATION_REQUIRED", unconsented);
+      }
+      var invoice = transaction.execute(status -> payments.unconsentedCanceledInvoice(event));
+      if (invoice == null) {
+        boolean linked =
+            Boolean.TRUE.equals(
+                transaction.execute(status -> payments.hasSignedFirstInvoiceLinkage(event)));
+        return new Completion(linked ? "RECONCILING" : "IGNORED", null);
+      }
+      var observed = provider.observe(invoice);
+      var outcome = retainOriginalSignedObservation(event, observed);
+      if (!outcome.latePaidConflict()) {
+        throw new IllegalStateException("Exact late-payment operator conflict is required");
+      }
+      return new Completion("OPERATOR_RECONCILIATION_REQUIRED", outcome.conflictRequestId());
     }
     UUID subscriptionId = candidate.invoice().subscriptionId();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
@@ -491,7 +513,7 @@ public final class AccountHostingFirstInvoicePaymentService {
         var observed = provider.observe(candidate.invoice());
         var signed = retainOriginalSignedObservation(event, observed);
         if (signed.latePaidConflict()) {
-          return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
+          return new Completion("OPERATOR_RECONCILIATION_REQUIRED", signed.conflictRequestId());
         }
       }
       var transition =

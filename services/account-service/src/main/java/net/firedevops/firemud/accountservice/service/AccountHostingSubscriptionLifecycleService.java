@@ -94,7 +94,7 @@ public final class AccountHostingSubscriptionLifecycleService {
         transaction.execute(s -> repository.apply(prepared, actualSdkResult)));
   }
 
-  /** Read-only Stripe reconciliation of an externally canceled first invoice. */
+  /** Read-only Stripe reconciliation of an externally canceled or expired unpaid first invoice. */
   public TransitionResult reconcileUnpaidFirstInvoiceCancellation(
       UUID requestId,
       UUID creationRequestId,
@@ -108,12 +108,13 @@ public final class AccountHostingSubscriptionLifecycleService {
                     requestId, creationRequestId, expectedRowVersion, providerSubscriptionId)));
     if (captured.replayResult() != null) return captured.replayResult();
     var observed = observer.observe(captured.binding());
-    var invoice = captured.invoiceRequiringTerminalRead();
+    var invoice = captured.invoice();
     TerminalUnpaidObservation unpaid = null;
     if (invoice != null
         && firstInvoice != null
         && observed instanceof ObservedSubscription subscription
-        && subscription.providerStatusIsCanceled()) {
+        && (subscription.providerStatusIsCanceled()
+            || subscription.providerStatusIsIncompleteExpired())) {
       try {
         unpaid = firstInvoice.observeTerminalUnpaid(invoice, captured.allowsUnassignedIntent());
       } catch (StripeException | IllegalStateException unproven) {

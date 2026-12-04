@@ -221,14 +221,15 @@ public final class AccountGameplayAdmissionLeaseOwner {
           null);
     }
 
+    AccountGameplayAdmissionCurrentSources.Observed observed;
     // Complete the paid observation outside SQL before reading either Game Session authority.
     // The decision or published target can change while the provider read is in flight.
-    AccountGameplayAdmissionCurrentSources.Observed observed;
     try {
       long leaseExpiresAtMillis =
           Long.parseLong((String) retainedBeforeRemoteReads.evidence().carrier().get("expiresAt"));
       observed =
-          prepareCurrentSources(caller, tenantId(lease), startedAtNanos, leaseExpiresAtMillis);
+          prepareCurrentSources(
+              caller, tenantId(lease), startedAtNanos, leaseExpiresAtMillis, false);
       Evidence decision = decisionReadClient.read(request.bindingDecisionId(), lease);
       requireDecisionMatchesLease(decision, request.bindingDecisionId(), lease, caller, peer);
       PublishedRealmEvidence published =
@@ -774,7 +775,7 @@ public final class AccountGameplayAdmissionLeaseOwner {
       CurrentSourceOperation<T> operation) {
     UUID tenantId = target.canonicalTenantId();
     try {
-      var observed = prepareCurrentSources(caller, tenantId, startedAtNanos, null);
+      var observed = prepareCurrentSources(caller, tenantId, startedAtNanos, null, true);
       // A paid provider read can outlive the target snapshot. Read Game Session after that
       // observation and before opening the decisive Account transaction.
       PublishedRealmEvidence published = readPublishedTarget(requestId, expectedCandidate, target);
@@ -784,7 +785,7 @@ public final class AccountGameplayAdmissionLeaseOwner {
             AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace);
         var current =
             currentSources.readCurrentPublicProductionNew(
-                tenantId, caller.identity().tokenJti(), caller.currentCandidate(), observed);
+                tenantId, caller.identity().tokenJti(), caller.currentCandidate(), observed, true);
         return operation.apply(
             new CurrentAccountOperation(
                 dsl, current, new AccountGameplayAdmissionLeaseRepository(dsl)));
@@ -797,7 +798,11 @@ public final class AccountGameplayAdmissionLeaseOwner {
   }
 
   private AccountGameplayAdmissionCurrentSources.Observed prepareCurrentSources(
-      VerifiedCaller caller, UUID tenantId, long startedAtNanos, Long leaseExpiresAtMillis) {
+      VerifiedCaller caller,
+      UUID tenantId,
+      long startedAtNanos,
+      Long leaseExpiresAtMillis,
+      boolean requalifyPaidMembership) {
     if (paidSource == null) {
       requireNoAmbientSql();
       return null;
@@ -810,8 +815,8 @@ public final class AccountGameplayAdmissionLeaseOwner {
                     caller.identity().tokenJti(),
                     caller.currentCandidate(),
                     paidSource,
-                    () ->
-                        paidObservationBudget(dsl, caller, startedAtNanos, leaseExpiresAtMillis)));
+                    () -> paidObservationBudget(dsl, caller, startedAtNanos, leaseExpiresAtMillis),
+                    requalifyPaidMembership));
     requireNoAmbientSql();
     return prepared.observeOutsideSql();
   }

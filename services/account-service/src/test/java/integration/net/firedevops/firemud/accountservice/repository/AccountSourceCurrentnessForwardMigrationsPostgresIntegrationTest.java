@@ -95,8 +95,9 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
             context
                 .dsl()
                 .resultQuery(
-                    "SELECT version FROM flyway_schema_history WHERE success "
-                        + "AND version ~ '^(7[4-9]|8[0-9]|9[0-8])$' ORDER BY installed_rank")
+                    "SELECT version FROM flyway_schema_history "
+                        + "WHERE version IN (SELECT generate_series(74, 98)::text) AND success "
+                        + "ORDER BY installed_rank")
                 .fetch()
                 .getValues(0, String.class))
         .containsExactlyElementsOf(
