@@ -1712,6 +1712,36 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(after.get(1, String.class)).isEqualTo(before.get(1, String.class));
       assertThat(after.get("unclassified", Boolean.class)).isTrue();
       assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE game_session_canonical_binding_transition SET status='ABORTED',"
+                      + " admission_orphan_cleanup_id=?, inventory_revision=inventory_revision+1"
+                      + " WHERE transition_id=?",
+                  UUID.randomUUID(),
+                  admission))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23514");
+                assertThat(failure)
+                    .hasMessageContaining(
+                        "Original capacity abort requires settlement of its capacity charge");
+              });
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT status FROM game_session_canonical_binding_transition WHERE transition_id=?",
+                      admission)
+                  .get(0, String.class))
+          .isEqualTo("PROVISIONAL");
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT xmin::text FROM game_session_capacity_evidence_charge"
+                          + " WHERE admission_attempt_id=?",
+                      attempt)
+                  .get(0, String.class))
+          .isEqualTo(before.get(1, String.class));
+      assertThatThrownBy(() ->
               f.dsl.transaction(configuration ->
                   DSL.using(configuration)
                       .execute(

@@ -12,12 +12,14 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.ExecuteContext;
+import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultExecuteListener;
 import org.jooq.impl.DefaultExecuteListenerProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -483,10 +485,25 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             }
           }
         };
+    var workerDataSource = new DriverManagerDataSource();
+    workerDataSource.setDriverClassName(postgresContainer().getDriverClassName());
+    String jdbcUrl = postgresContainer().getJdbcUrl();
+    workerDataSource.setUrl(
+        jdbcUrl
+            + (jdbcUrl.contains("?") ? "&" : "?")
+            + "currentSchema="
+            + dsl.fetchSingle("SELECT current_schema()").get(0, String.class)
+            + "&connectTimeout=3&socketTimeout=30");
+    workerDataSource.setUsername(postgresContainer().getUsername());
+    workerDataSource.setPassword(postgresContainer().getPassword());
+    var workerDsl = DSL.using(workerDataSource, SQLDialect.POSTGRES);
     var firstRepository =
         new CanonicalGameplayRegionRuntimeStatusRepository(
             DSL.using(
-                dsl.configuration().derive(new DefaultExecuteListenerProvider(firstLockObserver))));
+                workerDsl
+                    .configuration()
+                    .derive(new DefaultExecuteListenerProvider(firstLockObserver))));
+    var secondRepository = new CanonicalGameplayRegionRuntimeStatusRepository(workerDsl);
 
     try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
       var first =
@@ -504,6 +521,7 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
         second =
             executor.submit(() ->
                 installAfterBarrier(
+                    secondRepository,
                     prior,
                     "f".repeat(64),
                     "instance-b",

@@ -1082,22 +1082,33 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       requirePrincipal(await(commands::aclWhoami, budget));
       String loadedSha = await(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
+      OperationDeadline dispatchCutoff;
       if (hasDeadlineArgument) {
         int deadlineIndex = arguments.length - 1;
         long suppliedCutoff =
             Long.parseLong(new String(arguments[deadlineIndex], StandardCharsets.US_ASCII));
         var cutoff = budget.deadline().withLimit(handoffDeadline);
         // The supplied legacy cutoff is a protocol limit, not a new operation budget.
-        if (suppliedCutoff != 0) cutoff = cutoff.withWallLimit(handoffClock, suppliedCutoff);
+        dispatchCutoff =
+            suppliedCutoff == 0 ? cutoff : cutoff.withWallLimit(handoffClock, suppliedCutoff);
         arguments[deadlineIndex] =
             ascii(
                 Long.toString(
-                    cutoff.toRedisCutoff(
+                    dispatchCutoff.toRedisCutoff(
                         handoffClock, () -> redisTimeMillis(await(commands::time, budget)))));
+      } else {
+        dispatchCutoff = null;
       }
       Long result =
           await(
-              () -> commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, arguments), budget);
+              () -> {
+                if (dispatchCutoff != null
+                    && dispatchCutoff.isExpiredIncludingWallCutoff(handoffClock)) {
+                  throw unavailable();
+                }
+                return commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, arguments);
+              },
+              budget);
       if (result == null) throw unavailable();
       return result;
     } catch (RuntimeException failure) {

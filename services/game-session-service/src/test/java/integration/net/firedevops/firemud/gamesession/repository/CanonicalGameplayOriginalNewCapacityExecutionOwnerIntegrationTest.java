@@ -1566,6 +1566,77 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   }
 
   @Test
+  void installCannotCommitDispatchCustodyAfterPreparedOpenExpires() throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    authorizeKnownAccountSend(source);
+    var accountOpen = controlledAccountOpen();
+    var issuerOpen = issuerOpen();
+    var clock = mock(java.time.Clock.class);
+    var stepped = new AtomicBoolean();
+    when(clock.instant())
+        .thenAnswer(ignored ->
+            stepped.get()
+                ? java.time.Instant.ofEpochMilli(accountOpen.expiresAtEpochMillis())
+                : CLOCK.instant());
+    when(clock.millis()).thenAnswer(ignored -> clock.instant().toEpochMilli());
+    var markerInserted = new AtomicBoolean();
+    var afterInsert =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            if (context.sql() != null
+                && context
+                    .sql()
+                    .startsWith("INSERT INTO game_session_original_new_capacity_execution")) {
+              markerInserted.set(true);
+            }
+          }
+        };
+    TransactionListener expireAtCommit =
+        new TransactionListener() {
+          @Override
+          public void commitStart(TransactionContext context) {
+            if (markerInserted.get()) stepped.set(true);
+          }
+        };
+    var observed =
+        DSL.using(
+            fixture
+                .dsl()
+                .configuration()
+                .deriveAppending(afterInsert)
+                .deriveAppending(expireAtCommit));
+    var owner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            observed, ownerClient, catalog, clock, tags);
+    String capacityKey = capacityKey(tags.assignmentForTransition(fixture.transitionId()));
+    var operation = OperationDeadline.start(clock, Long.MAX_VALUE);
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var bound = template.bindCapacityExecution(controlledCapacity)) {
+      assertThatThrownBy(() ->
+              owner.authorize(
+                  source, bound, accountOpen, issuerOpen, controlledCapacity, operation))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasRootCauseMessage("Original NEW final admission Redis readback is unavailable");
+    }
+    assertThat(markerInserted).isTrue();
+    assertThat(stepped).isTrue();
+    assertThat(operation.isExpired()).isFalse();
+    assertThat(
+            fixture
+                .dsl()
+                .fetchOne(
+                    "SELECT 1 FROM game_session_original_new_capacity_execution WHERE execution_digest=?",
+                    controlledCapacity.digest()))
+        .isNull();
+    assertThat(admin.type(ascii(capacityKey))).isEqualTo("none");
+  }
+
+  @Test
   void lostDispatchCommitReplyBeforeRedisSendRetainsIndeterminateOriginal() throws Exception {
     repairAccountMember();
     bridge(false);

@@ -207,6 +207,13 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
     return currentness;
   }
 
+  void requireCurrentTransferredOriginal(
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource original,
+      OperationDeadline operation) {
+    regionLeaseOwner.requireCurrentTransferredOriginal(installation, original, operation);
+  }
+
   private CanonicalGameplayRuntimeActorReference readReference(
       net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest request) {
     return readReference(request, null);

@@ -220,10 +220,10 @@ class AccountTenantCapacityOwnerTest {
       assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(borrowerMarker.get()).isEqualTo("caller");
       if (cancelCaller) {
-        elapsed.set(TimeUnit.SECONDS.toNanos(2));
-        assertThat(caller.getDeadline().isExpired()).isTrue();
+        assertThat(caller.getDeadline().isExpired()).isFalse();
         caller.cancel(null);
         invocation.get(1, TimeUnit.SECONDS);
+        assertThat(caller.getDeadline().isExpired()).isFalse();
       } else {
         // The scheduler never delivers cancellation. The read itself must bound the wait.
         invocation.get(4, TimeUnit.SECONDS);

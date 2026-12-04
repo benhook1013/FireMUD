@@ -777,14 +777,16 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   @Test
   void freezeHoldingRegionRowMakesALateChargeWaitThenRefuse() throws Exception {
     try (var proof = new TransferSqlProof();
+        var workerDataSource = boundedWorkerDataSource(proof);
         var gate = new RegionRowLockGate();
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
       // The original charge is dispatched first, so the freeze may proceed.
       proof.seedUndeliveredDispatch(proof.execution);
       var late = proof.newIndependentControlledOriginExecution();
+      DSLContext workerSql = DSL.using(workerDataSource, SQLDialect.POSTGRES);
       Future<UUID> freeze =
           executor.submit(() ->
-              gate.attach(proof.sql)
+              gate.attach(workerSql)
                   .transactionResult(configuration -> {
                     DSLContext transaction = DSL.using(configuration);
                     transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");

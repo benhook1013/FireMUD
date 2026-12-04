@@ -133,7 +133,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
         String sha = await(budget, () -> commands.scriptLoad(script));
         if (!digest("SHA-1", script).equals(sha)) throw unavailable();
         requireNoAmbientTransaction();
-        checkBudget(budget);
+        if (budget != null) budget.checkIncludingWallCutoff();
         boolean firstCreate = projection.claimFirstCreatePermit(prepared);
         if (firstCreate) arguments[10] = createOnce;
         requireNoAmbientTransaction();
@@ -163,6 +163,25 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
       if (isUnavailable(failure)) throw failure;
       throw unavailable(failure);
     }
+  }
+
+  /** Observes existing confirmed OPEN without claiming, submitting or recording a write. */
+  CanonicalGameplayIssuerAdmissionBarrierValue readExistingOpen(
+      UUID operationId, Clock clock, OperationDeadline operation) {
+    if (!(repository instanceof CanonicalGameplayIssuerAdmissionBarrierRepository stored)) {
+      throw unavailable();
+    }
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock,
+        operation,
+        budget -> {
+          var scoped = stored.forBudget(budget);
+          var prepared = scoped.readConfirmedInitializer(operationId);
+          var observed = readExactPhysicalState(prepared.key(), prepared.value(), budget);
+          if (!Arrays.equals(observed, prepared.value().exactBytes())) throw unavailable();
+          scoped.requireStillCurrent(prepared, true);
+          return prepared.value();
+        });
   }
 
   /** Closes one exact captured cutoff target and independently reads back its CLOSED payload. */

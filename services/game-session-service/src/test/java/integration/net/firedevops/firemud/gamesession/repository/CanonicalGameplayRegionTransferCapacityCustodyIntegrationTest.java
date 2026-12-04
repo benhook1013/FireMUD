@@ -1793,6 +1793,29 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @Test
+  void differentAdmissionsShareTheSameTenantByteCeiling() throws Exception {
+    try (var proof = new TransferSqlProof(128, 1_048_576L, 128)) {
+      var original = proof.execution;
+      assertThat(proof.authorizeAccountSend(original)).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+      var next = proof.newIndependentControlledOriginExecution();
+      assertThat(next.request().identity().admissionId())
+          .isNotEqualTo(original.request().identity().admissionId());
+      assertThat(next.request().identity().tenantId())
+          .isEqualTo(original.request().identity().tenantId());
+
+      assertThatThrownBy(() -> proof.precharge(next))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity evidence budget is unavailable");
+
+      assertThat(
+              proof.sql.fetchCount(
+                  DSL.table("game_session_capacity_evidence_charge"),
+                  DSL.field("tenant_id", UUID.class).eq(original.request().identity().tenantId())))
+          .isOne();
+    }
+  }
+
+  @Test
   void retainedDenialHistoryRemainsBoundedIndependentlyOfActiveSlots() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 2)) {
       proof.settle(proof.execution, UUID.randomUUID());
@@ -2202,6 +2225,11 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.finishVerification(id));
       assertThat(verificationComplete).isTrue();
+      var captured =
+          proof.transfers.within(transferDeadline(), ignored -> proof.transfers.page(id, -1));
+      assertThat(captured).extracting(item -> item.ordinal()).containsExactly(0L, 1L);
+      var survivingExecution = captured.getFirst().execution();
+      var missingExecution = captured.getLast().execution();
 
       var connectionDuringInstall = new AtomicReference<String>();
       var checkedAfterCommit = new AtomicBoolean();
@@ -2220,8 +2248,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                   && lostAfterInstall.compareAndSet(false, true)) {
                 connectionDuringInstall.set(
                     transferReadbackClientId(inspection.sync().clientList()));
-                // Lose one marker after the successor update, before its SQL commit.
-                proof.losePhysicalExecution(secondExecution);
+                // Keep ordinal zero so inspecting only the first marker cannot pass this proof.
+                proof.losePhysicalExecution(missingExecution);
               } else if (connectionDuringInstall.get() != null
                   && sql.contains("t.state='COMPLETED'")
                   && checkedAfterCommit.compareAndSet(false, true)) {
@@ -2249,8 +2277,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(connectionAfterCommit).hasValue(connectionDuringInstall.get());
       assertThat(proof.currentOwner().ownerInstanceId()).isEqualTo("sql-proof-successor");
       assertThat(proof.transfers.readCurrent(id, 0).controlState()).isEqualTo("COMPLETED");
-      assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
-      assertThat(proof.physicalExecutionExists(secondExecution)).isFalse();
+      assertThat(proof.physicalExecutionExists(survivingExecution)).isTrue();
+      assertThat(proof.physicalExecutionExists(missingExecution)).isFalse();
       assertThatThrownBy(() ->
               coordinator.recoverCompleted(
                   id, "sql-proof-successor", "e".repeat(64), transferDeadline()))

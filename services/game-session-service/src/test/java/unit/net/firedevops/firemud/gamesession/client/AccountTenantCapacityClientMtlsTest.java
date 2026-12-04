@@ -822,13 +822,15 @@ class AccountTenantCapacityClientMtlsTest {
     var finishes = new CopyOnWriteArrayList<Boolean>();
     var request = CapacityAdmissionTestFixture.playerRequest();
     var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(3));
-    var pauseAfterSample = new AtomicBoolean();
+    var expireAfterSample = new AtomicBoolean();
+    var elapsedMillis = new AtomicLong();
+    var operation = testDeadline(elapsedMillis);
     var clock = mock(Clock.class);
     when(clock.instant())
         .thenAnswer(ignored -> {
           Instant sampled = now.get();
-          if (pauseAfterSample.getAndSet(false)) {
-            assertThat(new CountDownLatch(1).await(750, TimeUnit.MILLISECONDS)).isFalse();
+          if (expireAfterSample.getAndSet(false)) {
+            elapsedMillis.set(500);
           }
           return sampled;
         });
@@ -842,12 +844,12 @@ class AccountTenantCapacityClientMtlsTest {
             channelFactory,
             clock)) {
       client.init();
-      channelFactory.afterCallStart = () -> pauseAfterSample.set(true);
+      channelFactory.afterCallStart = () -> expireAfterSample.set(true);
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,
-                  request.evidence().expiresAt().plusSeconds(3).toEpochMilli(),
-                  (wall, monotonic) -> {
+                  operation,
+                  deadline -> {
                     now.set(request.evidence().expiresAt().minusMillis(500));
                     return new AccountTenantCapacityClient.SendClaim(
                         AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, finishes::add);
@@ -857,7 +859,8 @@ class AccountTenantCapacityClientMtlsTest {
               proof ->
                   assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       assertThat(channelFactory.callsCreated).hasValue(1);
-      assertThat(pauseAfterSample).isFalse();
+      assertThat(expireAfterSample).isFalse();
+      assertThat(elapsedMillis).hasValue(500L);
       assertThat(finishes).containsExactly(false);
       assertThat(bodies).hasValue(0);
       assertThat(calls).hasValue(0);
@@ -933,6 +936,39 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(finishes).containsExactly(false);
       assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(bodies).hasValue(0);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void directCommitRefusesExpiredWallCutoffWithRemainingMonotonicTime() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(4));
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    long cutoff = now.get().plusSeconds(2L).toEpochMilli();
+    var operation = testDeadline(new AtomicLong()).withWallLimit(clock, cutoff);
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      now.set(Instant.ofEpochMilli(cutoff));
+      assertThat(operation.isExpired()).isFalse();
+      assertThatThrownBy(() -> client.commit(request, operation))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      assertThat(channelFactory.callsCreated).hasValue(0);
       assertThat(calls).hasValue(0);
     } finally {
       stop(server);
