@@ -194,6 +194,74 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
         .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
   }
 
+  @Test
+  void acknowledgedFirstCreateSubmitsOnceWhenTheCallerBudgetExpiresAtCommit() {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    var prepared = state.repository().readPreparedInitializer(operationId);
+    var elapsedNanos = new java.util.concurrent.atomic.AtomicLong();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsedNanos.get();
+          }
+        };
+    var operation =
+        java.util.Objects.requireNonNull(
+            org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
+                OperationDeadline.class, "testing", ticker));
+    var initialized = new AtomicBoolean();
+    var trackClaim =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String sql = context.sql();
+            if (sql != null && sql.contains("SET initialization_state = 'INITIALIZING'")) {
+              initialized.set(true);
+            }
+          }
+        };
+    org.jooq.TransactionListener expireAfterCommit =
+        new org.jooq.TransactionListener() {
+          @Override
+          public void commitEnd(org.jooq.TransactionContext context) {
+            if (initialized.get()) {
+              elapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(OperationDeadline.MAX_MILLIS));
+            }
+          }
+        };
+    var dsl =
+        DSL.using(
+            state.fixture().dsl().configuration().derive(trackClaim).derive(expireAfterCommit));
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource source =
+        budget -> state.currentState().get();
+    var repository =
+        new CanonicalGameplayIssuerAdmissionBarrierRepository(
+            dsl,
+            new CanonicalGameplayTenantGameplayTagRepository(
+                dsl, state.fixture().target().targetNamespace(), 1),
+            source);
+    var owner =
+        CanonicalGameplayIssuerAdmissionBarrierRedisOwnerFactory.create(
+            ownerClient,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
+            repository,
+            source);
+
+    assertThatThrownBy(() -> owner.initializeAndRead(operationId, Clock.systemUTC(), operation))
+        .isInstanceOf(IllegalStateException.class);
+
+    assertThat(initialized).isTrue();
+    assertThat(operation.isExpired()).isTrue();
+    assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
+    assertThat(countReceipt(state, operationId)).isZero();
+    assertThat(administratorCommands.exists(bytes(prepared.key()))).isOne();
+    assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
+    assertThat(countReceipt(state, operationId)).isOne();
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"DESCRIPTOR", "SOURCE", "CURRENTNESS"})
   void localPreflightFailureRetainsPreparedInitializerAndAllowsOneValidCreate(String failure) {

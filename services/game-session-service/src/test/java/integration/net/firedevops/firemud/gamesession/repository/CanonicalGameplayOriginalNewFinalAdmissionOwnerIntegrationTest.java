@@ -1030,8 +1030,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThatThrownBy(() -> replaceRegionOwner("successor-before-reconciliation"))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Canonical Game Session region ownership is unavailable");
-    assertThatThrownBy(
-            () -> observeGuardedReplacementRefusal("sql-custody-successor-before-reconciliation"))
+    assertThatThrownBy(() -> probeGuardedReplacement("sql-custody-successor-before-reconciliation"))
         .rootCause()
         .isInstanceOfSatisfying(
             org.postgresql.util.PSQLException.class,
