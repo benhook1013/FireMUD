@@ -301,8 +301,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
               }
             };
         var transferFreshness =
-            org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
-                    OperationDeadline.class, "testing", freshnessTicker)
+            java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils
+                        .<OperationDeadline>invokeMethod(
+                            OperationDeadline.class, "testing", freshnessTicker))
                 .withElapsedLimit(Duration.ofMillis(freshnessMillis))
                 .withWallLimit(
                     applicationClock, applicationClock.instant().plusMillis(freshnessMillis));

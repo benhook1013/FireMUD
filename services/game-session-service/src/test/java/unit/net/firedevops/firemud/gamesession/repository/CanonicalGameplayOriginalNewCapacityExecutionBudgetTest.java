@@ -732,31 +732,33 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                     "BACKGROUND_OPERATIONS"));
     int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
-    var earliestDeadlineReturn = new AtomicLong();
+    var admittedCutoffNanos = new AtomicLong();
     var callerReturned = new AtomicLong();
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
       // Leave the resource worker ample time to reach the blocked connect before the deadline.
       var caller =
           executor.submit(() -> {
-            earliestDeadlineReturn.set(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_900));
             assertThatThrownBy(() ->
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
                         CLOCK,
                         CLOCK.millis() + 2_000,
-                        budget ->
-                            ReflectionTestUtils.invokeMethod(owner, "openConnection", budget)))
+                        budget -> {
+                          long sampledAtNanos = System.nanoTime();
+                          long remainingNanos =
+                              budget.operationDeadline().timeRemaining(TimeUnit.NANOSECONDS);
+                          admittedCutoffNanos.set(sampledAtNanos + remainingNanos);
+                          return ReflectionTestUtils.invokeMethod(owner, "openConnection", budget);
+                        }))
                 .isInstanceOf(IllegalStateException.class);
             callerReturned.set(System.nanoTime());
           });
       try {
         assertThat(connected.await(4, TimeUnit.SECONDS)).isTrue();
         caller.get(4, TimeUnit.SECONDS);
-        // Both bounds from the caller's own start: the two-second deadline, plus a scheduling
-        // margin well below the four-second waits this test uses elsewhere.
+        // The admitted monotonic deadline itself is the lower bound; allow scheduler slack above.
         assertThat(callerReturned.get())
-            .isGreaterThanOrEqualTo(earliestDeadlineReturn.get())
-            .isLessThanOrEqualTo(
-                earliestDeadlineReturn.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
+            .isGreaterThanOrEqualTo(admittedCutoffNanos.get())
+            .isLessThanOrEqualTo(admittedCutoffNanos.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
         assertThat(handshake.isDone()).isFalse();
         assertPermitRemainsHeld(permits, maximum);
         assertThat(lateCleanupEntered.await(2, TimeUnit.SECONDS)).isTrue();
@@ -2699,31 +2701,22 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
-  void fiveSecondMonotonicDeadlineAlreadyRunsWhileTheInitialWallClockReadWaits() {
+  void redisCutoffUsesMonotonicElapsedTimeWhenWallClockStaysFixed() {
     Clock clock = mock();
     long fixedWallMillis = 1_800_000_000_000L;
     long capMillis = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS;
-    var wallReadCutoff = new AtomicReference<Deadline>();
+    long redisNowMillis = 9_000L;
+    var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenReturn(fixedWallMillis);
-    when(clock.instant())
-        .thenAnswer(ignored -> {
-          wallReadCutoff.set(Deadline.after(capMillis, TimeUnit.MILLISECONDS));
-          Thread.sleep(200);
-          return Instant.ofEpochMilli(fixedWallMillis);
-        });
+    when(clock.instant()).thenReturn(Instant.ofEpochMilli(fixedWallMillis));
+    var deadline =
+        testDeadline(elapsedMillis::get).withWallLimit(clock, fixedWallMillis + capMillis);
+    elapsedMillis.set(200L);
 
-    Deadline actual =
-        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-            clock,
-            fixedWallMillis + capMillis,
-            budget -> {
-              // The 200 ms stall before the wall sample shortens the exported Redis cutoff.
-              assertThat(budget.absoluteDeadlineMillis())
-                  .isBetween(fixedWallMillis + 1, fixedWallMillis + capMillis - 200);
-              return budget.operationDeadline();
-            });
+    long redisCutoff = deadline.toRedisCutoff(clock, () -> redisNowMillis);
 
-    assertThat(actual.isBefore(java.util.Objects.requireNonNull(wallReadCutoff.get()))).isTrue();
+    assertThat(clock.instant()).isEqualTo(Instant.ofEpochMilli(fixedWallMillis));
+    assertThat(redisCutoff).isEqualTo(redisNowMillis + capMillis - 200L);
   }
 
   @Test

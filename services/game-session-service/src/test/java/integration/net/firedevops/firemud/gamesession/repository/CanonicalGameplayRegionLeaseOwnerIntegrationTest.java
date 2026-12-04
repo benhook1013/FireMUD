@@ -1452,9 +1452,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         var bindingInventory = new CanonicalGameplayBindingInventoryRepository(testSchema.dsl());
         var permits =
             (java.util.concurrent.Semaphore)
-                org.springframework.test.util.ReflectionTestUtils.getField(
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
-                    "BACKGROUND_OPERATIONS");
+                java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils.getField(
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                        "BACKGROUND_OPERATIONS"));
         int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
         try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization first =

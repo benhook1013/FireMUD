@@ -486,9 +486,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             tenant);
     assertThat(budget.get(0, Integer.class)).isEqualTo(1);
     assertThat(budget.get(1, Integer.class)).isEqualTo(2);
+    var originalEvidence = controlledCapacity.request().evidence();
     var nextRequest = freshChargeRequest(controlledCapacity.request());
+    assertThat(controlledCapacity.request().evidence()).isSameAs(originalEvidence);
+    assertThat(nextRequest.evidence()).isNotSameAs(originalEvidence);
     nextRequest.requireCommittable();
-    // A fresh attempt with the exact request reaches the full active-record limit.
+    // An independently evidenced attempt with the same capacity mutation reaches the limit.
     assertThatThrownBy(() -> insertChargeForRequest(nextRequest, attempt))
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
@@ -789,6 +792,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 CLOCK)) {
       inventoryLock.setSchema(dsl.fetchSingle("SELECT current_schema()").get(0, String.class));
       inventoryLock.setAutoCommit(false);
+      DSL.using(inventoryLock, SQLDialect.POSTGRES).execute("SET LOCAL lock_timeout = '2s'");
       client.init();
       int otherSlotCount =
           CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1;
@@ -920,7 +924,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThat(counts.get(0, Long.class)).isEqualTo(1L);
       assertThat(counts.get(1, Long.class)).isZero();
 
+      var originalEvidence = request.evidence();
       var nextRequest = freshChargeRequest(request);
+      assertThat(request.evidence()).isSameAs(originalEvidence);
+      assertThat(nextRequest.evidence()).isNotSameAs(originalEvidence);
       insertChargeForRequest(nextRequest, request.admissionAttemptId());
       var retainedStates =
           dsl.fetch(
@@ -1020,7 +1027,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     }
   }
 
-  private static Request freshChargeRequest(Request original) {
+  private Request freshChargeRequest(Request original) {
+    // Model an independently observed Account evidence bundle for the new attempt. Keep the
+    // original request object and its exact evidence untouched for exact-retry assertions.
+    var freshEvidenceRequest =
+        CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacityForOrigin(
+                inventory.readOriginalNewFinalAdmissionSource(decision),
+                CLOCK,
+                original.identity().requestId())
+            .request();
     return new Request(
             original.identity(),
             UUID.randomUUID(),
@@ -1030,7 +1045,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             original.operation(),
             original.priorShape(),
             original.requestedShape(),
-            original.evidence(),
+            freshEvidenceRequest.evidence(),
             original.capacityDelta(),
             null)
         .withDigest();

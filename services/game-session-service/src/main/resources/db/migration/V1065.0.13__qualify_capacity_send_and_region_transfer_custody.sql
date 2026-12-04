@@ -368,22 +368,26 @@ BEGIN
         OR current_owner.paused IS DISTINCT FROM false THEN
         RAISE EXCEPTION 'Region transfer freeze requires the exact current owner' USING ERRCODE='23514';
     END IF;
-    -- The freeze sweep holds the region and tenant budget before updating charge rows.
-    -- Owner send paths also take the transition lock before the budget. A direct UPDATE
-    -- acquires its target row before the trigger, which independently verifies expiry.
+    -- Skip a charge already held by a writer. The independent custody check below still
+    -- refuses freeze while any skipped charge lacks exact terminal evidence.
     PERFORM 1 FROM game_session_capacity_evidence_budget WHERE tenant_id=NEW.tenant_id FOR UPDATE;
+    WITH releasable AS MATERIALIZED (
+        SELECT c.admission_attempt_id
+        FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=NEW.tenant_id AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
+          AND c.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
+          AND c.account_denial_id IS NULL AND c.account_send_skipped_at IS NULL
+          AND c.account_send_expiry_confirmed_at IS NULL
+          AND c.account_send_evidence_expires_at <= statement_timestamp()
+          AND (c.account_unsent_released_at IS NULL
+               OR c.account_unsent_released_at < c.account_send_evidence_expires_at)
+          AND NOT EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
+                          WHERE e.admission_attempt_id=c.admission_attempt_id)
+        FOR UPDATE OF c SKIP LOCKED
+    )
     UPDATE game_session_capacity_evidence_charge c SET account_send_state='RELEASED_UNSENT'
-     FROM game_session_canonical_binding_region_bridge_obligation b
-     WHERE b.transition_id=c.admission_id AND b.tenant_id=NEW.tenant_id
-       AND b.game_instance_id=NEW.game_instance_id AND b.region_id=NEW.region_id
-       AND c.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
-       AND c.account_denial_id IS NULL AND c.account_send_skipped_at IS NULL
-       AND c.account_send_expiry_confirmed_at IS NULL
-       AND c.account_send_evidence_expires_at <= statement_timestamp()
-       AND (c.account_unsent_released_at IS NULL
-           OR c.account_unsent_released_at < c.account_send_evidence_expires_at)
-       AND NOT EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
-                      WHERE e.admission_attempt_id=c.admission_attempt_id);
+    FROM releasable WHERE c.admission_attempt_id=releasable.admission_attempt_id;
     IF gs_region_has_unsettled_capacity_charge(NEW.tenant_id,NEW.game_instance_id,NEW.region_id) THEN
         RAISE EXCEPTION 'Undispatched capacity charge blocks region transfer freeze' USING ERRCODE='23514';
     END IF;

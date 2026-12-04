@@ -165,16 +165,15 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
     Deadline callerDeadline = Deadline.after(30, TimeUnit.SECONDS);
     try (var client =
         client(CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel))) {
+      Deadline deadlineIfCreatedBeforeCall = Deadline.after(20, TimeUnit.SECONDS);
       assertThat(client.read(wireRequest, callerDeadline).runtimeEntityId().value())
           .isEqualTo(7301);
+      Deadline deadlineIfCreatedAfterCall = Deadline.after(20, TimeUnit.SECONDS);
       var options = org.mockito.ArgumentCaptor.forClass(CallOptions.class);
       verify(channel).newCall(org.mockito.ArgumentMatchers.eq(method), options.capture());
-      long serviceBoundRemainingNanos =
-          options.getValue().getDeadline().timeRemaining(TimeUnit.NANOSECONDS);
-      assertThat(serviceBoundRemainingNanos)
-          .isPositive()
-          .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(20))
-          .isGreaterThan(TimeUnit.SECONDS.toNanos(19));
+      var selected = java.util.Objects.requireNonNull(options.getValue().getDeadline());
+      assertThat(selected.isBefore(deadlineIfCreatedBeforeCall)).isFalse();
+      assertThat(deadlineIfCreatedAfterCall.isBefore(selected)).isFalse();
     }
   }
 
