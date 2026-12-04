@@ -1,3 +1,10 @@
+-- The existing evaluation guard makes this column immutable with the canonical evidence.
+-- Earlier evaluations keep NULL and cannot authorize fresh paid capacity mutations.
+ALTER TABLE account_tenant_capacity_evaluations
+    ADD COLUMN original_paid_cutoff TIMESTAMPTZ,
+    ADD CONSTRAINT account_tenant_capacity_original_paid_cutoff_check
+        CHECK (original_paid_cutoff >= expires_at);
+
 -- Add a write-time fence without rewriting retained reservations, evaluations or prior guards.
 -- Expiry never releases a hold. Existing attempt replay and recovery remain valid after expiry.
 -- [jooq ignore start]
@@ -14,9 +21,10 @@ BEGIN
     -- Capture only after the evaluation lock. CURRENT_TIMESTAMP is frozen before lock waits.
     observed_at := clock_timestamp();
     IF NOT FOUND OR evaluation.evaluated_at > observed_at
-        OR evaluation.expires_at <= observed_at OR NEW.expires_at <= observed_at THEN
+        OR evaluation.expires_at <= observed_at OR NEW.expires_at <= observed_at
+        OR NEW.expires_at > evaluation.expires_at THEN
         RAISE EXCEPTION 'Capacity admission attempt is stale at the reservation write boundary'
-            USING ERRCODE = '23514';
+            USING ERRCODE = '23514', CONSTRAINT = 'account_tenant_capacity_attempt_freshness';
     END IF;
     RETURN NEW;
 END;

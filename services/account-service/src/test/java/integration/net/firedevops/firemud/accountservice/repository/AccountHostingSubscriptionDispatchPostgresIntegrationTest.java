@@ -235,85 +235,45 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   @Test
-  void newNoSendMarkerUsesItsActualTransactionIdentityAndUpgradePreservesRetainedMarker() {
-    var source = unpaidCancellationDataSource("1046.7");
-    var f = CanonicalHostingSubscriptionTestFixture.create(source);
-    var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
-    var legacyMarker =
-        checkout.registerLegacyNoSendMarker(
-            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    assertThat(
-            f.dsl()
-                .fetchSingle(
-                    "SELECT created_transaction_id FROM subscription_first_invoice_expired_before_post "
-                        + "WHERE request_id = ?",
-                    legacyMarker.requestId())
-                .get(0, Long.class))
-        .isEqualTo(legacyMarker.markerTransactionId())
-        .isNotEqualTo(legacyMarker.claimTransactionId());
-    String markerImage =
-        f.dsl()
-            .fetchSingle(
-                "SELECT to_jsonb(m)::text || ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
-            .get(0, String.class);
-    migrate(source, Objects.requireNonNull(source.getSchema()), null);
-    assertThat(
-            f.dsl()
-                .fetchSingle(
-                    "SELECT (to_jsonb(m) - 'original_creation_proven' - 'transport_budget_exhausted')::text "
-                        + "|| ':' || xmin::text FROM subscription_first_invoice_expired_before_post m")
-                .get(0, String.class))
-        .isEqualTo(markerImage);
-
-    assertThat(
-            f.dsl()
-                .fetchSingle(
-                    "SELECT original_creation_proven FROM subscription_first_invoice_expired_before_post")
-                .get(0, Boolean.class))
-        .isFalse();
-    assertThat(
-            f.dsl()
-                .fetchSingle(
-                    "SELECT transport_budget_exhausted FROM subscription_first_invoice_expired_before_post")
-                .get(0, Boolean.class))
-        .isFalse();
-
-    var another = CanonicalHostingSubscriptionTestFixture.create(source);
-    var open = another.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
+  void newNoSendMarkerUsesItsActualTransactionIdentity() {
+    var source = unpaidCancellationDataSource("1043");
+    var wallet = CanonicalHostingSubscriptionTestFixture.create(source);
+    var checkout = wallet.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     var dispatch =
-        open.prepareConfirmationNearDatabaseExpiry(
+        checkout.prepareConfirmationNearDatabaseExpiry(
             CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     var claim =
         in(
-            another.transaction(),
+            wallet.transaction(),
             () ->
-                open.payments()
+                checkout
+                    .payments()
                     .claimCommand(
                         dispatch,
-                        open.invoice().ownerAccountId(),
-                        open.provider().confirmationTransportBudget(),
+                        checkout.invoice().ownerAccountId(),
+                        checkout.provider().confirmationTransportBudget(),
                         dispatch.validUntil().plusSeconds(60)));
     assertThat(claim).as("committed command claim before PostgreSQL expiry").isNotNull();
     Long claimTransaction =
-        another
+        wallet
             .dsl()
             .fetchSingle(
                 "SELECT created_transaction_id FROM subscription_first_invoice_command_claims WHERE request_id = ?",
                 dispatch.requestId())
             .get(0, Long.class);
 
-    another
+    wallet
         .dsl()
         .execute(
             "SELECT pg_sleep_until(?::timestamptz)",
             dispatch.validUntil().atOffset(ZoneOffset.UTC));
-    another
+    wallet
         .transaction()
         .executeWithoutResult(status -> {
           Long currentTransaction =
-              another.dsl().fetchSingle("SELECT txid_current()").get(0, Long.class);
+              wallet.dsl().fetchSingle("SELECT txid_current()").get(0, Long.class);
           assertThat(
-                  another
+                  wallet
                       .dsl()
                       .fetchSingle(
                           "INSERT INTO subscription_first_invoice_expired_before_post (request_id, observed_at, created_transaction_id) "

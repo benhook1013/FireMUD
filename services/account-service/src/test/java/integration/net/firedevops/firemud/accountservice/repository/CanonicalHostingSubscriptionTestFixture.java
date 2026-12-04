@@ -462,12 +462,6 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
   }
 
-  public record LegacyNoSendMarker(
-      UUID requestId, Instant observedAt, long claimTransactionId, long markerTransactionId) {}
-
-  /**
-   * Real payment/reauth owners with test-only policy, keys, primary password and signed transport.
-   */
   public static final class FirstInvoiceCheckout {
     private final DSLContext dsl;
     private final TransactionTemplate transaction;
@@ -703,7 +697,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return prepareConfirmationDispatch(password, () -> {});
     }
 
-    /** Produces the actual committed claim and V1046.4 no-send witness without issuing a POST. */
+    /** Produces the actual committed claim and no-send witness without issuing a POST. */
     public StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost claimExpiredBeforePost(
         String password) {
       return claimExpiredBeforePost(password, observation -> {});
@@ -755,57 +749,6 @@ public final class CanonicalHostingSubscriptionTestFixture {
             return true;
           });
       return observation;
-    }
-
-    /**
-     * Registers the pre-1046.9.0.8 no-send evidence shape through its SQL guards. The real owner
-     * prepares the authorization; the historical claim and marker use their original columns in
-     * separate committed transactions so the migration can classify the retained marker.
-     */
-    public LegacyNoSendMarker registerLegacyNoSendMarker(String password) {
-      if (!(clock instanceof MutableClock mutableClock))
-        throw new IllegalStateException("Mutable test clock required");
-      var dispatch = prepareConfirmationNearDatabaseExpiry(password);
-      long claimTransactionId =
-          in(
-              transaction,
-              () -> {
-                dsl.execute(
-                    "INSERT INTO subscription_first_invoice_command_claims "
-                        + "(request_id, subscription_id, authorization_request_id, claimed_at) "
-                        + "VALUES (?, ?, ?, ?::timestamptz)",
-                    dispatch.requestId(),
-                    invoice.subscriptionId(),
-                    dispatch.authorizationRequestId(),
-                    OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC));
-                return dsl.fetchSingle(
-                        "SELECT created_transaction_id FROM subscription_first_invoice_command_claims "
-                            + "WHERE request_id = ?",
-                        dispatch.requestId())
-                    .get(0, Long.class);
-              });
-
-      dsl.execute(
-          "SELECT pg_sleep_until(?::timestamptz)",
-          OffsetDateTime.ofInstant(dispatch.validUntil(), ZoneOffset.UTC));
-      Instant observedAt =
-          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-      mutableClock.advanceToAtLeast(observedAt);
-      long markerTransactionId =
-          in(
-              transaction,
-              () -> {
-                dsl.execute(
-                    "INSERT INTO subscription_first_invoice_expired_before_post "
-                        + "(request_id, observed_at) VALUES (?, ?::timestamptz)",
-                    dispatch.requestId(),
-                    OffsetDateTime.ofInstant(observedAt, ZoneOffset.UTC));
-                return dsl.fetchSingle("SELECT txid_current()").get(0, Long.class);
-              });
-      if (claimTransactionId == markerTransactionId)
-        throw new IllegalStateException("Legacy no-send marker must follow its committed claim");
-      return new LegacyNoSendMarker(
-          dispatch.requestId(), observedAt, claimTransactionId, markerTransactionId);
     }
 
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch
@@ -1215,7 +1158,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + creation.providerCustomerId()
           + "\",\"payment_method\":"
           + (terminalIntentUnassigned ? "null" : "\"" + instrument.providerPaymentMethodId() + "\"")
-          + ",\"livemode\":false,\"confirmation_method\":\"automatic\",\"status\":\""
+          + ",\"latest_charge\":null,\"livemode\":false,\"confirmation_method\":\"automatic\",\"status\":\""
           + terminalIntentStatus
           + "\",\"amount\":2400,\"amount_received\":"
           + amounts.received()
