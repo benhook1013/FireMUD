@@ -49,6 +49,7 @@ import org.postgresql.util.PSQLException;
 import org.springframework.dao.CannotSerializeTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -290,47 +291,37 @@ public final class AccountTenantCapacityOwner {
           lockPlayerAccount(request);
           var evidence = request.evidence();
           capacity.requireRetained(evidence);
+          if (!evidence.permitsCreation()) capacity.requireFresh(evidence);
           var parsed = currentMembership(request);
           requireSupportedShape(request);
-          // PostgreSQL time alone decides the evaluation lifetime, in two checks: once before
-          // live source qualification, and once at the decision point after the last wait.
-          // Deferred validation repeats it at commit for a reservation.
           if (capacity.retainedEvaluationExpired(evidence)) {
-            // An already elapsed original can only commit a denial. It binds the exact
-            // retained evaluation and membership without renewing delegation or scope.
             if (!evidence.permitsCreation())
               throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
             return refuseExpired(request);
           }
-          // An exact delegation or connect scope that elapses during qualification is accepted
-          // only as part of an expiry denial; missing or changed sources stay unavailable. The
-          // scope expiry is judged on the same PostgreSQL sample as the evaluation.
-          boolean delegationElapsed = false;
-          try {
-            currentDelegation(request, clock.instant());
-          } catch (CommittedCandidateExpiredException elapsed) {
-            delegationElapsed = true;
-          }
-          Instant scopeExpiresAt = exactScopeExpiry(request, parsed);
+
+          // An elapsed exact source can accompany an expiry denial. Mismatched or unavailable
+          // sources do not carry that authority.
+          var authority = currentAuthority(request, parsed);
           if (!evidence.permitsCreation()) {
-            var lifetime = capacity.lifetime(evidence, scopeExpiresAt);
-            // Expiry decides first, as on the creating path; an exact source that elapsed with
-            // it does not turn a stale evaluation into a source failure.
-            if (lifetime.evaluationExpired())
-              throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-            if (delegationElapsed || lifetime.scopeElapsed()) throw unavailable();
+            requireCurrentForWrite(evidence, authority);
             throw new CapacityException(Failure.TENANT_BILLING_BLOCKED);
           }
           Record usage = capacity.usage(request);
-          var lifetime = capacity.lifetime(evidence, scopeExpiresAt);
-          boolean expired = lifetime.evaluationExpired();
-          if ((delegationElapsed || lifetime.scopeElapsed()) && !expired) throw unavailable();
-          if (expired) return refuseExpired(request);
+          var lifetime = capacity.lifetime(evidence, authority.scopeExpiry());
+          if (lifetime.evaluationExpired()) return refuseExpired(request);
+          if (lifetime.scopeElapsed()) throw unavailable();
+          authority.requireCurrent(clock.instant());
           var reservation =
               capacity.createWithLockedUsageIfQuotaAvailable(request, usage, evidence.expiresAt());
-          if (reservation.isPresent()) return new CommitDecision(reservation.orElseThrow(), null);
-          return new CommitDecision(
-              null, originDecisions.refuse(request, Failure.CAPACITY_QUOTA_EXCEEDED));
+          if (reservation.isPresent()) {
+            requireFreshAtCommit(request, authority);
+            return new CommitDecision(reservation.orElseThrow(), null);
+          }
+          Refusal denial = originDecisions.refuse(request, Failure.CAPACITY_QUOTA_EXCEEDED);
+          requireCurrentForWrite(evidence, authority);
+          requireFreshAtCommit(request, authority);
+          return new CommitDecision(null, denial);
         });
     // Throw only after the transaction has committed the exact denial.
     if (decision.denial() != null)
@@ -374,29 +365,15 @@ public final class AccountTenantCapacityOwner {
           || !"NOT_EXECUTED_AFTER_AUTHORIZATION".equals(row.get("execution_status", String.class))
           || row.get("owner_readback", byte[].class) == null) throw conflict();
       capacity.requireRetained(next.evidence());
-      // Expired evidence is stale before live sources are read; the deferred guard rechecks
-      // PostgreSQL time at commit.
-      if (capacity.retainedEvaluationExpired(next.evidence()))
-        throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-      var parsed = currentMembership(next);
-      boolean delegationElapsed = false;
-      try {
-        currentDelegation(next, clock.instant());
-      } catch (CommittedCandidateExpiredException elapsed) {
-        delegationElapsed = true;
-      }
-      Instant scopeExpiresAt = exactScopeExpiry(next, parsed);
+      capacity.requireFresh(next.evidence());
+      var authority = currentAuthority(next, currentMembership(next));
       requireSupportedShape(next);
       // Match the fresh reservation/refusal path before arbitrating the attempt UUID.
       capacity.usage(next);
-      // Same decision-point order as commit: expiry first, then an elapsed exact source. The
-      // deferred guard rechecks the evaluation at commit.
-      var lifetime = capacity.lifetime(next.evidence(), scopeExpiresAt);
-      if (lifetime.evaluationExpired())
-        throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-      if (delegationElapsed || lifetime.scopeElapsed()) throw unavailable();
+      requireCurrentForWrite(next.evidence(), authority);
       originDecisions.accept(next);
       requireClaim(row, recoveryOwner, claimFence, clock.instant());
+      requireCurrentForWrite(next.evidence(), authority);
       int history =
           dsl.execute(
               "INSERT INTO account_tenant_capacity_attempt_history "
@@ -433,8 +410,29 @@ public final class AccountTenantCapacityOwner {
               claimFence);
       if (changed != 1) throw conflict();
       // Reservation identity and both usage columns are deliberately untouched.
-      return capacity.exact(next, Objects.requireNonNull(capacity.find(next.identity())));
+      var result = capacity.exact(next, Objects.requireNonNull(capacity.find(next.identity())));
+      requireCurrentForWrite(next.evidence(), authority);
+      requireFreshAtCommit(next, authority);
+      return result;
     });
+  }
+
+  private void requireFreshAtCommit(Request request, AppAuthorityWindow authority) {
+    if (!TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
+    TransactionSynchronizationManager.registerSynchronization(
+        new TransactionSynchronization() {
+          @Override
+          public void beforeCommit(boolean readOnly) {
+            requireCurrentForWrite(request.evidence(), authority);
+          }
+        });
+  }
+
+  private void requireCurrentForWrite(Evidence evidence, AppAuthorityWindow authority) {
+    var lifetime = capacity.lifetime(evidence, authority.scopeExpiry());
+    if (lifetime.evaluationExpired()) throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+    if (lifetime.scopeElapsed()) throw unavailable();
+    authority.requireCurrent(clock.instant());
   }
 
   private RuntimePlayerAdmissionEntitlementEvidence currentMembership(Request request) {
@@ -465,7 +463,26 @@ public final class AccountTenantCapacityOwner {
     return parsed;
   }
 
-  private void currentDelegation(Request request, Instant now) {
+  private AppAuthorityWindow currentAuthority(
+      Request request, RuntimePlayerAdmissionEntitlementEvidence parsed) {
+    Instant paidCutoff = capacity.requireRetainedOriginalPaidCutoff(request.evidence());
+    CommittedCandidateVerificationData issuance;
+    boolean delegationElapsed = false;
+    try {
+      issuance = currentDelegation(request, clock.instant());
+    } catch (CommittedCandidateExpiredException elapsed) {
+      issuance = elapsed.verifiedCandidate();
+      delegationElapsed = true;
+    }
+    return new AppAuthorityWindow(
+        issuance.identity().notBeforeEpochSecond(),
+        issuance.identity().expiresAtEpochSecond(),
+        delegationElapsed,
+        exactScopeExpiry(request, parsed),
+        paidCutoff);
+  }
+
+  private CommittedCandidateVerificationData currentDelegation(Request request, Instant now) {
     var source = sourceReferences(request.evidence());
     var tokenJti = UUID.fromString((String) source.get("callerTokenJti"));
     CommittedCandidateVerificationData issuance;
@@ -480,6 +497,7 @@ public final class AccountTenantCapacityOwner {
     requireExactDelegation(request, source, tokenJti, issuance);
     if (now.getEpochSecond() < issuance.identity().notBeforeEpochSecond()
         || now.getEpochSecond() >= issuance.identity().expiresAtEpochSecond()) throw unavailable();
+    return issuance;
   }
 
   private static void requireExactDelegation(
@@ -523,6 +541,22 @@ public final class AccountTenantCapacityOwner {
       return Instant.parse(scope.connectScopeExpiresAt());
     } catch (java.time.DateTimeException malformed) {
       throw unavailable();
+    }
+  }
+
+  // Scope and evaluation share one PostgreSQL sample. The delegating token and the original
+  // paid receipt retain their application-clock cutoffs.
+  private record AppAuthorityWindow(
+      long notBeforeEpochSecond,
+      long expiresEpochSecond,
+      boolean delegationElapsed,
+      Instant scopeExpiry,
+      Instant paidCutoff) {
+    private void requireCurrent(Instant now) {
+      if (delegationElapsed
+          || now.getEpochSecond() < notBeforeEpochSecond
+          || now.getEpochSecond() >= expiresEpochSecond
+          || (paidCutoff != null && !now.isBefore(paidCutoff))) throw unavailable();
     }
   }
 
