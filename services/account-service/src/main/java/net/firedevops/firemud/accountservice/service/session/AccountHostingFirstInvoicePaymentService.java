@@ -131,6 +131,9 @@ public final class AccountHostingFirstInvoicePaymentService {
       String secret) {
     outsideSql();
     var invoice = readOwner(bearer, subscriptionId);
+    if (!clock.instant().isBefore(invoice.expiresAt())) {
+      throw new IllegalStateException("First invoice expired before billing reauthentication");
+    }
     var evidence =
         reauthentication.reauthenticate(
             new AccountRecentReauthenticationService.Request(

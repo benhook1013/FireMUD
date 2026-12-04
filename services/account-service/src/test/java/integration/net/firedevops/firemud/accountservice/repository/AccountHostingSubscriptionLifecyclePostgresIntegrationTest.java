@@ -2,7 +2,10 @@ package net.firedevops.firemud.accountservice.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import com.stripe.exception.StripeException;
 import com.stripe.model.StripeObject;
@@ -16,6 +19,7 @@ import integration.net.firedevops.firemud.accountservice.repository.CanonicalHos
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture.MutableClock;
 import java.io.InputStream;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -34,7 +38,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
+import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.RecoveryTiming;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.Status;
@@ -46,6 +52,9 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingSubscripti
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.ProducerEvidence;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
+import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
+import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationService;
 import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Codec;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorDigest;
@@ -426,6 +435,59 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       assertThatThrownBy(() -> f.service().readCurrent(f.creation().tenantId()))
           .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
     }
+  }
+
+  @Test
+  void signedIntakeCommitsBeforeCandidateLookupRefuses() throws Exception {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner(),
+            custodyRoot);
+    var delivery = checkout.unconfirmedSignedSuccess();
+    var verified = checkout.verifier().verify(delivery.payload(), delivery.signature());
+    var payments = mock(AccountHostingFirstInvoicePaymentRepository.class);
+    var provider = mock(StripeHostingFirstInvoicePaymentClient.class);
+    var lifecycle = mock(AccountHostingSubscriptionLifecycleService.class);
+    when(payments.candidateForSignedEvent(any()))
+        .thenAnswer(invocation -> {
+          VerifiedEvent candidate = invocation.getArgument(0);
+          assertThat(candidate.providerEventId()).isEqualTo(verified.providerEventId());
+          throw new IllegalStateException("Controlled candidate lookup refusal");
+        });
+    var owner =
+        new AccountHostingFirstInvoicePaymentService(
+            mock(AccountControlUiActorService.class),
+            mock(AccountRecentReauthenticationService.class),
+            payments,
+            new StripeEventInboxRepository(c.dsl()),
+            provider,
+            checkout.verifier(),
+            lifecycle,
+            new DataSourceTransactionManager(c.source()));
+
+    assertThatThrownBy(() -> owner.completeSigned(delivery.payload(), delivery.signature()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Controlled candidate lookup refusal");
+
+    var retained =
+        one(
+            c,
+            "SELECT raw_payload, payload_sha256, processing_status FROM stripe_event_inbox WHERE provider_event_id = ?",
+            verified.providerEventId());
+    assertThat(retained.get("raw_payload", byte[].class))
+        .containsExactly(delivery.payload().getBytes(StandardCharsets.UTF_8));
+    assertThat(retained.get("payload_sha256", String.class)).isEqualTo(verified.payloadSha256());
+    assertThat(retained.get("processing_status", String.class)).isEqualTo("PENDING");
+    verifyNoInteractions(provider, lifecycle);
   }
 
   @Test

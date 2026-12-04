@@ -620,6 +620,10 @@ BEGIN
             RAISE EXCEPTION 'Checkout custody requires claimed provisioning work'
                 USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_checkout_custody';
         END IF;
+        IF OLD.lease_expires_at IS NULL OR OLD.lease_expires_at <= clock_timestamp() THEN
+            RAISE EXCEPTION 'Checkout custody requires a live provisioning claim at commit'
+                USING ERRCODE = '23514', CONSTRAINT = 'provisioning_checkout_claim_live';
+        END IF;
     END IF;
 
     IF NOT EXISTS (

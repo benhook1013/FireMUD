@@ -134,6 +134,57 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   @Test
+  void checkoutRefusesClaimThatExpiresBeforeCommit(@TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE FUNCTION wait_for_checkout_claim_expiry() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                IF OLD.lease_expires_at IS NULL OR OLD.lease_expires_at <= clock_timestamp() THEN
+                    RAISE EXCEPTION 'Fixture did not reach checkout with a live claim';
+                END IF;
+                PERFORM pg_sleep_until(OLD.lease_expires_at);
+                RETURN NULL;
+            END;
+            $$;
+            CREATE TRIGGER wait_for_checkout_claim_expiry AFTER UPDATE ON subscription_provisioning_work
+            FOR EACH ROW WHEN (OLD.phase = 'CLAIMED' AND NEW.phase = 'AWAITING_PAYMENT')
+            EXECUTE FUNCTION wait_for_checkout_claim_expiry();
+            """);
+
+    assertThatThrownBy(fixture::awaitFirstInvoice)
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("provisioning_checkout_claim_live");
+            });
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT phase FROM subscription_provisioning_work WHERE request_id = ?",
+                    String.class,
+                    fixture.creation().requestId()))
+        .isEqualTo("CLAIMED");
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject("SELECT count(*) FROM subscription_first_invoices", Integer.class))
+        .isZero();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_provider_history", Integer.class))
+        .isZero();
+  }
+
+  @Test
   void retainedInvoiceKeepsItsCommercialPolicySnapshotAfterPolicyAdvances(
       @TempDir Path custodyRoot) {
     var fixture = fixture(custodyRoot);
