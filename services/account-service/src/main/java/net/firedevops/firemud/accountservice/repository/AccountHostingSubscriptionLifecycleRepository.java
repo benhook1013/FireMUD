@@ -219,6 +219,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     Request request = prepared.request;
     ResolutionPreparation locked = prepareTerminalResolution(request);
     Instant evaluated = now();
+    boolean paidFirstInvoiceCancellation = false;
     if (locked.replay == null) {
       if (prepared.replay != null
           || !prepared.binding.equals(locked.binding)
@@ -233,6 +234,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       }
       requireObservedBinding(prepared.binding, observed);
       Record failed = operationForUpdate(request.failedRequestId());
+      paidFirstInvoiceCancellation =
+          PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(failed.get("failure_reason", String.class));
       var decision = retainedPolicy(failed).evaluate(observed, evaluated, null);
       if (!decision.resolved() || decision.status() != Status.CANCELED) {
         throw new FenceRejectedException("Terminal cancellation evidence expired or is unresolved");
@@ -346,6 +349,18 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         request.resolutionRequestId(),
         utc(now()),
         request.resolutionRequestId());
+    if (paidFirstInvoiceCancellation
+        && dsl.execute(
+                """
+                UPDATE subscription_provisioning_work SET phase = 'CANCELED', row_version = row_version + 1
+                WHERE request_id = ? AND subscription_id = ? AND phase = 'AWAITING_PAYMENT'
+                """,
+                request.creationRequestId(),
+                request.subscriptionId())
+            != 1) {
+      throw new FenceRejectedException(
+          "Paid first-invoice cancellation lost its exact provisioning work");
+    }
     return committed;
   }
 

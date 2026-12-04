@@ -166,6 +166,51 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   @Test
+  void checkoutRefusesCommercialPolicyAdvanceInTheSameTransaction(@TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    fixture
+        .jdbc()
+        .update(
+            """
+            INSERT INTO account_hosting_billing_policy_values
+                (provider_price_id, policy_version, quantity, amount, currency)
+            VALUES ('price_controlled', 2, 1, 2500, 'usd')
+            """);
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE FUNCTION advance_policy_during_checkout() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE account_hosting_billing_policy_current SET policy_version = 2
+                    WHERE provider_price_id = NEW.provider_price_id;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER advance_policy_during_checkout AFTER INSERT ON subscription_first_invoices
+                FOR EACH ROW EXECUTE FUNCTION advance_policy_during_checkout();
+            """);
+
+    assertThatThrownBy(fixture::awaitFirstInvoice)
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_current_commercial_policy");
+            });
+    assertClaimedWithoutInvoice(fixture);
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT policy_version FROM account_hosting_billing_policy_current WHERE provider_price_id = 'price_controlled'",
+                    Long.class))
+        .isEqualTo(1L);
+  }
+
+  @Test
   void checkoutRefusesWalletRefreshInSameTransaction(@TempDir Path custodyRoot) {
     var fixture = fixture(custodyRoot);
     fixture

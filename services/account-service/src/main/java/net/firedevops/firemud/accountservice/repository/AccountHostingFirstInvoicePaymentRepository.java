@@ -462,13 +462,23 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   /** Reads cancellation following the exact paid failure while the current owner fence is held. */
   public boolean hasCommittedCancellationForPaidFailure(
       AccountHostingFirstInvoicePayment invoice, UUID failedRequestId) {
+    return cancellationResolutionExists(invoice, failedRequestId, true);
+  }
+
+  /** Replays the exact settled provider operation even after its subscription is replaced. */
+  public boolean hasRetainedCancellationForPaidFailure(
+      AccountHostingFirstInvoicePayment invoice, UUID failedRequestId) {
+    return cancellationResolutionExists(invoice, failedRequestId, false);
+  }
+
+  private boolean cancellationResolutionExists(
+      AccountHostingFirstInvoicePayment invoice, UUID failedRequestId, boolean requireCurrent) {
     transaction();
     return dsl.fetchOne(
             """
             SELECT 1 FROM subscription_lifecycle_terminal_resolutions resolution
             JOIN subscription s ON s.subscription_id = resolution.subscription_id
                AND s.creation_request_id = resolution.creation_request_id
-               AND s.current_receipt_request_id = resolution.resolution_request_id
             JOIN subscription_lifecycle_receipts receipt
               ON receipt.request_id = resolution.resolution_request_id
              AND receipt.subscription_id = resolution.subscription_id
@@ -477,14 +487,17 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             WHERE resolution.failed_request_id = ? AND resolution.subscription_id = ?
               AND resolution.creation_request_id = ? AND resolution.tenant_id = ?
               AND resolution.state = 'COMMITTED' AND receipt.status = 'canceled'
-              AND s.account_uuid = ? AND s.superseded_at IS NULL AND s.status = 'canceled'
-              AND s.terminal_resolution_id IS NOT NULL
+              AND s.account_uuid = ?
+              AND (NOT ? OR (s.superseded_at IS NULL AND s.status = 'canceled'
+                  AND s.current_receipt_request_id = resolution.resolution_request_id
+                  AND s.terminal_resolution_id IS NOT NULL))
             """,
             failedRequestId,
             invoice.subscriptionId(),
             invoice.creationRequestId(),
             invoice.tenantId(),
-            invoice.ownerAccountId())
+            invoice.ownerAccountId(),
+            requireCurrent)
         != null;
   }
 

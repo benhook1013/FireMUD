@@ -509,7 +509,7 @@ public final class AccountHostingFirstInvoicePaymentService {
             PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(transition.reason())
                 && Boolean.TRUE.equals(
                     transaction.execute(status ->
-                        payments.hasCommittedCancellationForPaidFailure(
+                        payments.hasRetainedCancellationForPaidFailure(
                             candidate.invoice(), lifecycleRequestId)));
         return new Completion(
             canceled ? "CANCELED" : "OPERATOR_RECONCILIATION_REQUIRED",

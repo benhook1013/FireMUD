@@ -544,6 +544,44 @@ BEGIN
 END;
 $$;
 
+-- The terminal-resolution journal enforces the atomic audited receipt and reservation release.
+-- These deferred guards also bind that resolution to the exact retained paid checkout.
+CREATE FUNCTION account_first_invoice_has_audited_paid_cancellation(
+        paid_subscription_id UUID, checkout_request_id UUID) RETURNS BOOLEAN
+LANGUAGE SQL STABLE STRICT AS $$
+    SELECT EXISTS (
+        SELECT 1
+        FROM subscription_first_invoices invoice
+        JOIN subscription s ON s.subscription_id = invoice.subscription_id
+        JOIN subscription_lifecycle_terminal_resolutions resolution
+            ON resolution.resolution_request_id = s.current_receipt_request_id
+            AND resolution.subscription_id = s.subscription_id
+        JOIN subscription_lifecycle_operations failed ON failed.request_id = resolution.failed_request_id
+        JOIN subscription_first_invoice_confirmations confirmation
+            ON confirmation.lifecycle_request_id = failed.request_id
+            AND confirmation.subscription_id = failed.subscription_id
+            AND confirmation.expected_row_version = failed.expected_row_version
+        JOIN subscription_first_invoice_success_evidence success
+            ON (success.request_id, success.subscription_id, success.tuple_digest) =
+                (confirmation.request_id, confirmation.subscription_id, confirmation.tuple_digest)
+        JOIN subscription_provisioning_work work ON work.subscription_id = s.subscription_id
+            AND work.request_id = invoice.creation_request_id AND work.phase = 'CANCELED'
+        WHERE invoice.subscription_id = paid_subscription_id
+            AND invoice.creation_request_id = checkout_request_id
+            AND s.status = 'canceled'
+            AND resolution.creation_request_id = invoice.creation_request_id
+            AND resolution.tenant_id = invoice.tenant_id
+            AND resolution.state = 'COMMITTED'
+            AND resolution.created_transaction_id = txid_current()
+            AND failed.creation_request_id = invoice.creation_request_id
+            AND failed.provider_subscription_id = invoice.provider_subscription_id
+            AND failed.provisioning_attempt_id IS NULL
+            AND failed.state = 'BILLING_RECONCILIATION_TERMINAL_FAILURE'
+            AND failed.failure_reason = 'PAID_FIRST_INVOICE_PROVIDER_CANCELED'
+            AND confirmation.tuple_digest = invoice.tuple_digest
+    );
+$$;
+
 CREATE OR REPLACE FUNCTION account_subscription_provisioning_consistency() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE
     work subscription_provisioning_work%ROWTYPE;
@@ -573,7 +611,9 @@ BEGIN
     ELSIF EXISTS (SELECT 1 FROM subscription_provisioning_operator_outbox WHERE request_id = work.request_id) THEN
         RAISE EXCEPTION 'Operator resolution work requires terminal reconciliation failure' USING ERRCODE = '23514';
     END IF;
-    IF work.phase = 'CANCELED' AND (
+    IF work.phase = 'CANCELED'
+        AND NOT account_first_invoice_has_audited_paid_cancellation(work.subscription_id, work.request_id)
+        AND (
         work.last_attempt_id IS NULL
         OR current_row.status <> 'canceled'
         OR NOT EXISTS (
@@ -1333,6 +1373,9 @@ BEGIN
         RAISE EXCEPTION 'Unpaid first-invoice cancellation requires READ COMMITTED isolation' USING ERRCODE = '23514';
     END IF;
     IF account_first_invoice_signed_success_retained(invoice.payment_intent_id, invoice.livemode) THEN
+        IF account_first_invoice_has_audited_paid_cancellation(invoice.subscription_id, invoice.creation_request_id) THEN
+            RETURN NULL;
+        END IF;
         RAISE EXCEPTION 'Unpaid first-invoice cancellation conflicts with retained signed success' USING ERRCODE = '23514';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM subscription_provisioning_work

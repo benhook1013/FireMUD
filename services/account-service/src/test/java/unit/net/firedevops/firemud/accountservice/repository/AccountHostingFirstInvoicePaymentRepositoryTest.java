@@ -562,11 +562,11 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
 
   @Test
   void commercialZeroNegativeAmbiguousCurrencyAndNewProviderIdentifiersAreNotAccepted() {
-    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", 0, "usd"))
+    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", 0, "usd", 2400, "usd"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", -1, "usd"))
+    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", -1, "usd", 2400, "usd"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", 2400, "USD"))
+    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", 2400, "USD", 2400, "usd"))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> invoice("in_exact", "cs_newCheckout", 2400, "usd"))
         .isInstanceOf(IllegalArgumentException.class);
@@ -745,7 +745,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             eq(invoice.subscriptionId()),
             eq(invoice.creationRequestId()),
             eq(invoice.tenantId()),
-            eq(invoice.ownerAccountId())))
+            eq(invoice.ownerAccountId()),
+            eq(true)))
         .thenAnswer(call -> {
           assertThat(call.<String>getArgument(0))
               .contains(
@@ -1210,6 +1211,26 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .thenAnswer(call -> values.get(call.getArgument(0)));
     when(row.get(anyString())).thenAnswer(call -> values.get(call.getArgument(0)));
     return row;
+  }
+
+  private static AccountHostingFirstInvoicePayment invoice(
+      String invoice,
+      String intent,
+      long amount,
+      String currency,
+      long policyAmount,
+      String policyCurrency) {
+    var policy =
+        new AccountHostingBillingPolicyRepository.Policy(
+            "price_exact", 1, 1, policyAmount, policyCurrency);
+    return invoice(
+        invoice,
+        intent,
+        amount,
+        currency,
+        UUID.fromString("d4bc0143-4bf9-48ac-86a7-88f422146cfa"),
+        policy.digest(),
+        Instant.parse("2026-11-07T23:00:00Z"));
   }
 
   private static AccountHostingFirstInvoicePayment invoice(

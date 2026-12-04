@@ -498,7 +498,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false);
     when(payments.retainedSuccess(invoice.subscriptionId())).thenReturn(Optional.of(retained));
-    when(payments.hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId))
+    when(payments.hasRetainedCancellationForPaidFailure(invoice, lifecycleRequestId))
         .thenReturn(cancellationCommitted);
     when(lifecycle.reconcile(
             lifecycleRequestId,
@@ -514,8 +514,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .isEqualTo(cancellationCommitted ? "CANCELED" : "OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(completion.requestId()).isEqualTo(candidate.requestId());
     assertThat(completion.reason()).isEqualTo(reason);
-    verify(payments).hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId);
+    verify(payments).hasRetainedCancellationForPaidFailure(invoice, lifecycleRequestId);
     verifyNoInteractions(provider);
+    verify(payments, never()).retainSignedSuccess(any(), any());
   }
 
   @Test

@@ -571,6 +571,13 @@ BEGIN
     IF current_row.provider_subscription_id IS DISTINCT FROM invoice.provider_subscription_id THEN
         RAISE EXCEPTION 'First-invoice linkage requires exact current canonical provider' USING ERRCODE = '23514';
     END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM account_hosting_billing_policy_current
+        WHERE provider_price_id = invoice.provider_price_id AND policy_version = invoice.billing_policy_version
+    ) THEN
+        RAISE EXCEPTION 'First-invoice custody requires the current commercial policy at commit'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_current_commercial_policy';
+    END IF;
     RETURN NULL;
 END;
 $$;
