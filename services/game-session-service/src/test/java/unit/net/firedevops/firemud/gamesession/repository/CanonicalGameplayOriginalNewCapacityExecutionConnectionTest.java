@@ -23,8 +23,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution;
 import org.awaitility.Awaitility;
@@ -394,21 +392,16 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
     CanonicalGameplayTenantGameplayTagRepository tags = mock();
     StatefulRedisConnection<byte[], byte[]> connection = mock();
     Clock clock = mock();
-    var handoffWorker = new AtomicReference<Thread>();
-    var remainingClockReads = new AtomicInteger();
-    when(clock.millis())
-        .thenAnswer(invocation ->
-            Thread.currentThread() == handoffWorker.get()
-                    && remainingClockReads.decrementAndGet() <= 0
-                ? 5_000L
-                : 0L);
+    var scheduler = Executors.newSingleThreadScheduledExecutor();
+    var operationContext = Context.current().withDeadlineAfter(2, TimeUnit.SECONDS, scheduler);
+    var handoffDeadline = operationContext.getDeadline();
     when(redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(connection);
     when(connection.isOpen()).thenReturn(true);
     when(connection.getOptions())
         .thenAnswer(invocation -> {
-          // The connector's last local check passes. The outer worker's next check expires.
-          remainingClockReads.set(2);
-          handoffWorker.set(Thread.currentThread());
+          // The physical connector has handed off the connection before the outer check expires.
+          assertThat(handoffDeadline.isExpired()).isFalse();
+          while (!handoffDeadline.isExpired()) TimeUnit.MILLISECONDS.sleep(1);
           return ClientOptions.builder().autoReconnect(false).build();
         });
     var pendingClose = new CompletableFuture<Void>();
@@ -421,6 +414,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
             java.util.Objects.requireNonNull(
                 ReflectionTestUtils.getField(
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    var previousContext = operationContext.attach();
     try {
       assertThatThrownBy(owner::connectForRead).isInstanceOf(IllegalStateException.class);
       verify(connection, timeout(2000)).closeAsync();
@@ -429,6 +423,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
               CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1);
       verifyNoInteractions(dsl, tags);
     } finally {
+      operationContext.detach(previousContext);
+      operationContext.cancel(null);
+      scheduler.shutdownNow();
       pendingClose.complete(null);
     }
   }

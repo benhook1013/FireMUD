@@ -1503,6 +1503,8 @@ class AccountTenantCapacityClientMtlsTest {
     var channelFactory = new CallOptionsCapturingChannelFactory();
     var beforeEpochProjection = new AtomicReference<Deadline>();
     var claimMonotonicDeadline = new AtomicReference<Deadline>();
+    var ingressDeadline = new AtomicReference<Deadline>();
+    var capAfterIngress = new AtomicReference<Deadline>();
     var afterEpochProjection = new AtomicReference<Deadline>();
     var clock = mock(Clock.class);
     long now = CapacityAdmissionTestFixture.NOW.toEpochMilli();
@@ -1522,38 +1524,45 @@ class AccountTenantCapacityClientMtlsTest {
       client.commit(request, deadline());
       observedNanos.set(0);
       channelFactory.resetCapturedDeadline();
-      var earliest = Deadline.after(expectedMaximumMillis, TimeUnit.MILLISECONDS);
       var sendClaimDeadline = new AtomicLong();
-      try (var context =
-          Context.current().withDeadlineAfter(incomingMillis, TimeUnit.MILLISECONDS, scheduler)) {
+      var incoming = Deadline.after(incomingMillis, TimeUnit.MILLISECONDS);
+      try (var context = Context.current().withDeadline(incoming, scheduler)) {
         var result =
-            context.call(() ->
-                client.commitWithOwnedSendBoundary(
-                    request,
-                    OperationDeadline.start(clock, now + explicitMillis),
-                    deadline -> {
-                      claimMonotonicDeadline.set(deadline.toGrpcDeadline());
-                      beforeEpochProjection.set(Deadline.after(0, TimeUnit.NANOSECONDS));
-                      sendClaimDeadline.set(deadline.toEpochCutoff(clock));
-                      afterEpochProjection.set(Deadline.after(0, TimeUnit.NANOSECONDS));
-                      return new AccountTenantCapacityClient.SendClaim(
-                          AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, ignored -> {});
-                    }));
+            context.call(() -> {
+              var operation = OperationDeadline.start(clock, now + explicitMillis);
+              ingressDeadline.set(operation.toGrpcDeadline());
+              capAfterIngress.set(Deadline.after(expectedMaximumMillis, TimeUnit.MILLISECONDS));
+              return client.commitWithOwnedSendBoundary(
+                  request,
+                  operation,
+                  deadline -> {
+                    claimMonotonicDeadline.set(deadline.toGrpcDeadline());
+                    beforeEpochProjection.set(Deadline.after(0, TimeUnit.NANOSECONDS));
+                    sendClaimDeadline.set(deadline.toEpochCutoff(clock));
+                    afterEpochProjection.set(Deadline.after(0, TimeUnit.NANOSECONDS));
+                    return new AccountTenantCapacityClient.SendClaim(
+                        AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, ignored -> {});
+                  });
+            });
         assertThat(result.identity()).isEqualTo(request.identity());
       }
       assertThat(sendClaimDeadline.get())
           .isGreaterThan(now)
           .isLessThanOrEqualTo(now + expectedMaximumMillis);
       assertThat(calls).hasValue(2);
-      // Delivery can consume any portion of the budget; the controlled ticker asserts selection.
+      // Setup and deadline conversion may consume part of the budget before delivery.
       assertThat(observedNanos.get())
           .isPositive()
           .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(expectedMaximumMillis));
-      var latest = Deadline.after(expectedMaximumMillis, TimeUnit.MILLISECONDS);
       var captured = channelFactory.capturedDeadline.get();
       assertThat(captured).isNotNull().isSameAs(claimMonotonicDeadline.get());
-      assertThat(captured.isBefore(earliest)).isFalse();
-      assertThat(latest.isBefore(captured)).isFalse();
+      assertThat(incoming.isBefore(captured)).as("incoming deadline was not extended").isFalse();
+      assertThat(ingressDeadline.get().isBefore(captured))
+          .as("the Account call did not renew its operation deadline")
+          .isFalse();
+      assertThat(capAfterIngress.get().isBefore(captured))
+          .as("the transport used the applicable explicit or operation cap")
+          .isFalse();
       // Bracket the explicit epoch projection. Later evidence-clock reads are unrelated.
       // The projection can truncate less than one millisecond of the selected RPC budget.
       long claimMillis = sendClaimDeadline.get() - now;

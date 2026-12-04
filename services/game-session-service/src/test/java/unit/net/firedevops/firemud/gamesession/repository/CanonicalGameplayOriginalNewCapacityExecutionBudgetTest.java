@@ -663,7 +663,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
-  void installationFreezesDeadlineAndNeverExtendsExistingBudget() {
+  void installationFreezesDeadlineAndNeverExtendsExistingBudget() throws InterruptedException {
     Clock frozenClock = Clock.fixed(CLOCK.instant(), java.time.ZoneOffset.UTC);
     RedisClient client = mock(RedisClient.class);
     var owner =
@@ -675,15 +675,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     assertThat(installationDeadline).isNotNull();
     assertThat(installationDeadline.toEpochCutoff(frozenClock))
         .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 5000L);
-    var shorter =
-        owner
-            .forHandoffDeadline(frozenClock, frozenClock.millis() + 1000L)
-            .forInstallation(frozenClock);
+    var originalHandoffDeadline =
+        OperationDeadline.start(frozenClock, frozenClock.millis() + 4000L);
+    long originalHandoffRemainingNanos = originalHandoffDeadline.remainingNanos();
+    var shorter = owner.forHandoffDeadline(frozenClock, originalHandoffDeadline);
+    Thread.sleep(250L);
+    shorter = shorter.forInstallation(frozenClock);
     var shorterDeadline =
         (OperationDeadline) ReflectionTestUtils.getField(shorter, "handoffDeadline");
     assertThat(shorterDeadline).isNotNull();
+    assertThat(shorterDeadline.remainingNanos()).isLessThan(originalHandoffRemainingNanos);
     assertThat(shorterDeadline.toEpochCutoff(frozenClock))
-        .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 1000L);
+        .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 4000L);
     try (var context = Context.current().withCancellation()) {
       context.cancel(new IllegalStateException("cancelled before installation"));
       context.run(() ->
@@ -2635,6 +2638,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     AtomicLong now = new AtomicLong(1_800_000_000_000L);
     var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenAnswer(ignored -> now.get());
+    when(clock.instant()).thenAnswer(ignored -> Instant.ofEpochMilli(now.get()));
     long originalDeadline = now.get() + 4000;
     ConnectionProvider provider = mock();
     PreparedStatement statement = mock();
@@ -2693,13 +2697,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     long fixedWallMillis = 1_800_000_000_000L;
     long capMillis = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS;
     var wallReadCutoff = new AtomicReference<Deadline>();
-    when(clock.millis())
+    when(clock.millis()).thenReturn(fixedWallMillis);
+    when(clock.instant())
         .thenAnswer(ignored -> {
           wallReadCutoff.set(Deadline.after(capMillis, TimeUnit.MILLISECONDS));
           Thread.sleep(200);
-          return fixedWallMillis;
-        })
-        .thenReturn(fixedWallMillis);
+          return Instant.ofEpochMilli(fixedWallMillis);
+        });
 
     Deadline actual =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.run(

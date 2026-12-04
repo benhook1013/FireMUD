@@ -3,6 +3,8 @@ package net.firedevops.firemud.gamesession;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
@@ -10,6 +12,7 @@ import java.util.function.LongSupplier;
 /** Immutable monotonic cutoff for one Game Session admission or handoff operation. */
 public final class OperationDeadline {
   public static final long MAX_MILLIS = 5_000L;
+  private static final Duration MAX_DURATION = Duration.ofMillis(MAX_MILLIS);
 
   private final Deadline cutoff;
 
@@ -46,8 +49,11 @@ public final class OperationDeadline {
       return this;
     }
     var sampledAt = now();
-    long remaining = Math.subtractExact(expiresAtMillis, wallClock.millis());
-    return earlier(sampledAt.offset(remaining, TimeUnit.MILLISECONDS));
+    Duration remaining =
+        Duration.between(wallClock.instant(), Instant.ofEpochMilli(expiresAtMillis));
+    if (remaining.isNegative() || remaining.isZero()) return earlier(sampledAt);
+    if (remaining.compareTo(MAX_DURATION) >= 0) return this;
+    return earlier(sampledAt.offset(remaining.toNanos(), TimeUnit.NANOSECONDS));
   }
 
   public boolean isExpired() {

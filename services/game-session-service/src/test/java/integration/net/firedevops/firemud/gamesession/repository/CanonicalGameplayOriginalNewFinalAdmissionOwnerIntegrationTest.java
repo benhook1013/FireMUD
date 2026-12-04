@@ -228,7 +228,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     when(issuerOwner.initializeAndRead(
             eq(fixture.originalOperationId()), any(Clock.class), any(OperationDeadline.class)))
         .thenReturn(issuerOpen);
-    long absoluteDeadline = deadline();
+    long absoluteDeadline = CLOCK.millis() + 1_500L;
     var selectedDeadline = new AtomicReference<OperationDeadline>();
     var capacity = spy(capacityOwner());
     var request = controlledCapacity.request();
@@ -352,7 +352,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                     source,
                     OperationDeadline.start(CLOCK, deadline()));
         assertThat(currentness.proof()).isNotNull();
-        assertThat(currentness.transferFreshness()).isNull();
+        assertThat(currentness.grantDeadline().isExpired()).isFalse();
         assertThat(background.availablePermits()).isZero();
       } finally {
         shared.release(slots);

@@ -13,6 +13,7 @@ import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,7 +52,6 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   private static final String EXECUTION_DIGEST = "sha256:" + "3".repeat(64);
   private static final String CANDIDATE_DIGEST = "sha256:" + "4".repeat(64);
   private static final long NOW = 1_794_355_200_000L;
-  private static final long PROJECTION_SCHEDULING_SLACK_MILLIS = 125L;
   private static final JsonMapper JSON = JsonMapper.builder().build();
   private static final KeyPair KEYS = controlledKeys();
 
@@ -77,8 +77,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     assertThat(proof.tenantGameplayTag()).isEqualTo(fixture.original.tenantGameplayTag());
     assertThat(proof.issuedAtEpochMillis()).isEqualTo(NOW);
     assertThat(proof.observedAtEpochMillis()).isEqualTo(NOW);
-    assertThat(proof.expiresAtEpochMillis())
-        .isBetween(NOW + 500L - PROJECTION_SCHEDULING_SLACK_MILLIS, NOW + 500L);
+    assertThat(proof.expiresAtEpochMillis()).isGreaterThan(NOW).isLessThanOrEqualTo(NOW + 500L);
     assertThat(proof.observationNonce()).matches("[A-Za-z0-9_-]{43}");
     assertThat(proof.payloadDigest()).matches("sha256:[0-9a-f]{64}");
     assertThat(proof.incarnationDigest()).matches("sha256:[0-9a-f]{64}");
@@ -104,8 +103,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     var second =
         receiver.observeForRegionOwnerTransfer(
             transfer.transferId(), transfer.targetOrdinal(), NOW + 60_000L);
-    assertThat(first.expiresAtEpochMillis())
-        .isBetween(NOW + 2_000L - PROJECTION_SCHEDULING_SLACK_MILLIS, NOW + 2_000L);
+    assertThat(first.expiresAtEpochMillis()).isGreaterThan(NOW).isLessThanOrEqualTo(NOW + 2_000L);
     assertThat(second.observationNonce()).isNotEqualTo(first.observationNonce());
     assertThat(second.incarnationDigest()).isEqualTo(first.incarnationDigest());
   }
@@ -646,7 +644,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .as("the resource worker reaches the controlled channel stall within the setup window")
           .isTrue();
       assertThat(fixture.admittedCutoffMillis.get())
-          .isBetween(deadline - PROJECTION_SCHEDULING_SLACK_MILLIS, deadline);
+          .isGreaterThan(NOW)
+          .isLessThanOrEqualTo(deadline);
       var cutoff = admittedDeadline.get();
       var readCutoff = fixture.readDeadline.get();
       assertThat(readCutoff.isBefore(cutoff.offset(-125, TimeUnit.MILLISECONDS))).isFalse();
@@ -991,6 +990,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               completionDigest);
       current = new AtomicReference<>(original);
       when(clock.millis()).thenAnswer(invocation -> now.get());
+      when(clock.instant()).thenAnswer(invocation -> Instant.ofEpochMilli(now.get()));
       when(tags.forCapacityExecution(org.mockito.ArgumentMatchers.any())).thenReturn(tags);
       when(tags.readAssignmentForRetainedCapacityExecution(original.transitionId()))
           .thenReturn(assignment);

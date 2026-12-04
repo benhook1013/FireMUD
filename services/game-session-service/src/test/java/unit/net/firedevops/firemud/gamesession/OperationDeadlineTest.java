@@ -2,6 +2,8 @@ package net.firedevops.firemud.gamesession;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.grpc.Deadline;
 import java.time.Clock;
@@ -78,6 +80,40 @@ class OperationDeadlineTest {
     assertThatThrownBy(operation::toSqlStatementTimeout).isInstanceOf(IllegalStateException.class);
   }
 
+  @Test
+  void wallLimitPreservesFractionalTimeAfterConservativeMonotonicSampling() {
+    var time = new ManualTicker();
+    Clock clock = mock(Clock.class);
+    when(clock.instant())
+        .thenAnswer(ignored -> {
+          time.advanceNanos(20_000);
+          return Instant.ofEpochMilli(WALL_MILLIS).plusNanos(900_000);
+        });
+
+    var deadline = OperationDeadline.testing(time).withWallLimit(clock, WALL_MILLIS + 1);
+
+    assertThat(deadline.remainingNanos()).isEqualTo(80_000);
+    time.advanceNanos(79_999);
+    assertThat(deadline.isExpired()).isFalse();
+    time.advanceNanos(1);
+    assertThat(deadline.isExpired()).isTrue();
+  }
+
+  @Test
+  void extremeWallLimitsExpireOrKeepTheEarlierNativeCap() {
+    var time = new ManualTicker();
+    var operation = OperationDeadline.testing(time);
+    assertThat(operation.withWallLimit(WALL_CLOCK, Long.MIN_VALUE).isExpired()).isTrue();
+    var earlyWall = Clock.fixed(Instant.MIN, ZoneOffset.UTC);
+    assertThat(operation.withWallLimit(earlyWall, Long.MAX_VALUE - 1)).isSameAs(operation);
+    assertThat(operation.withWallLimit(earlyWall, Long.MAX_VALUE)).isSameAs(operation);
+
+    var earlier = operation.withLimit(Deadline.after(300, TimeUnit.MILLISECONDS, time));
+    assertThat(earlier.withWallLimit(earlyWall, Long.MAX_VALUE - 1)).isSameAs(earlier);
+    assertThat(earlier.toSqlStatementTimeout()).isEqualTo(300L);
+    assertThat(operation.toSqlStatementTimeout()).isEqualTo(OperationDeadline.MAX_MILLIS);
+  }
+
   private static final class ManualTicker extends Deadline.Ticker {
     private long elapsedNanos;
 
@@ -87,7 +123,11 @@ class OperationDeadlineTest {
     }
 
     void advance(long millis) {
-      elapsedNanos += TimeUnit.MILLISECONDS.toNanos(millis);
+      advanceNanos(TimeUnit.MILLISECONDS.toNanos(millis));
+    }
+
+    void advanceNanos(long nanos) {
+      elapsedNanos += nanos;
     }
   }
 }
