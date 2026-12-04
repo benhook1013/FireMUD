@@ -1030,7 +1030,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private String terminalIntentStatus = "canceled";
     private String terminalDirectIntentId;
     private volatile boolean terminalIntentUnassigned;
-    private volatile TerminalAmounts terminalAmounts = new TerminalAmounts(0, 0, 0);
+    private volatile TerminalAmounts terminalAmounts = new TerminalAmounts(0, 2400, 0);
     private final List<String> readPaths =
         Collections.synchronizedList(new java.util.ArrayList<>());
     private Runnable duringRead;

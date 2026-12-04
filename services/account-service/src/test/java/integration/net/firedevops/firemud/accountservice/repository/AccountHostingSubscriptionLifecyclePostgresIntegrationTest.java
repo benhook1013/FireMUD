@@ -2981,7 +2981,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.terminalInvoiceTransport().terminalIntentStatus("requires_confirmation");
         case "wrong-intent" ->
             f.terminalInvoiceTransport().terminalIntentId("pi_wrong_controlled_binding");
-        case "received" -> f.terminalInvoiceTransport().terminalAmounts(0, 0, 1);
+        case "received" -> f.terminalInvoiceTransport().terminalAmounts(0, 2400, 1);
         default -> throw new AssertionError("Unexpected terminal evidence case: " + failure);
       }
 
