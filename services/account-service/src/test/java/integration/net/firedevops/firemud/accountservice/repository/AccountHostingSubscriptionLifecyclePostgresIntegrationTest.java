@@ -2421,13 +2421,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   private static FailedResolution failedResolution() {
     Context c = context("1041");
     Fixture f = fixture(c);
-    var claim = claim(f);
+    var claim = committedProviderDispatch(f).claim();
     UUID failed = UUID.randomUUID();
     f.transport().json = response(f, "active").replace("price_controlled", "price_wrong");
     for (int attempt = 1; attempt <= 3; attempt++) {
       assertThat(
               f.service()
-                  .reconcile(failed, f.creation().requestId(), 2, f.providerId(), claim.attemptId())
+                  .reconcile(
+                      failed,
+                      f.creation().requestId(),
+                      claim.subscriptionRowVersion(),
+                      f.providerId(),
+                      claim.attemptId())
                   .outcome())
           .isEqualTo(attempt == 3 ? Outcome.TERMINAL_FAILURE : Outcome.RECONCILING);
       f.clock().advance(Duration.ofSeconds(2));
@@ -2565,12 +2570,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isEqualTo(Outcome.COMMITTED);
   }
 
-  private static TransitionResult commitInitialProviderCancellation(Fixture f) {
+  private static AccountHostingSubscriptionLifecycleRepository.ProviderDispatch
+      committedProviderDispatch(Fixture f) {
     var claim = claim(f);
     var prepared =
         in(f.context(), () -> f.owner().prepareProviderDispatch(claim, UUID.randomUUID()));
     var dispatch = in(f.context(), () -> f.owner().readProviderDispatch(prepared));
     assertThat(dispatch.initialCallAllowed()).isTrue();
+    return dispatch;
+  }
+
+  private static TransitionResult commitInitialProviderCancellation(Fixture f) {
+    var dispatch = committedProviderDispatch(f);
     f.transport().json = response(f, "canceled");
     var result =
         f.service()

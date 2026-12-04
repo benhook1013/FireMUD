@@ -795,6 +795,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   private static final class LocalTransactions extends AbstractPlatformTransactionManager {
+    private static final long serialVersionUID = 1L;
+
     private transient Object currentTransaction;
     private boolean signedSuccessPending;
     private boolean signedSuccessCommitted;
