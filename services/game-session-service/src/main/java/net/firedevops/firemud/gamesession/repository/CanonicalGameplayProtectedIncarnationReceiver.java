@@ -25,6 +25,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -243,11 +244,23 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
    * Reads a separate INITIAL original-attempt context under the same trusted signature verifier.
    */
   VerifiedIncarnation observeForInitialAccountBarrier(UUID originalRequestId) {
+    return observeForInitialAccountBarrier(originalRequestId, null);
+  }
+
+  VerifiedIncarnation observeForInitialAccountBarrier(
+      UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction();
     requireNonNil(originalRequestId, "originalRequestId");
     requireAvailable(OwnerKind.INITIAL_ACCOUNT_BARRIER);
+    if (budget != null) budget.check();
     CurrentContext before = loadInitialCurrentContext(originalRequestId);
-    return observeCurrentContext(before, () -> loadInitialCurrentContext(originalRequestId));
+    return observeCurrentContext(
+        before,
+        () -> {
+          if (budget != null) budget.check();
+          return loadInitialCurrentContext(originalRequestId);
+        },
+        budget);
   }
 
   /**
@@ -303,31 +316,25 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       CurrentContext before,
       java.util.function.Supplier<CurrentContext> reload,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    long absoluteDeadlineMillis = budget == null ? Long.MAX_VALUE : budget.absoluteDeadlineMillis();
-    // Anchor the lifetime before sampling the wall clock. Later wall-clock corrections cannot
-    // add time to the proof's original observation window.
+    OperationDeadline admitted = budget == null ? null : budget.deadline();
+    // Anchor the local observation lifetime before sampling the signed wall timestamp.
     Deadline issuedMonotonic = Deadline.after(0, TimeUnit.NANOSECONDS);
     long issuedAt = clock.millis();
-    if (issuedAt <= 0L || absoluteDeadlineMillis <= issuedAt) {
+    if (issuedAt <= 0L) {
       throw new ObservationUnavailableException("Protected observation clock is unavailable");
     }
     long expiresAt;
-    try {
-      expiresAt =
-          Math.addExact(
-              issuedAt,
-              before.ownerKind() == OwnerKind.REGION_OWNER_TRANSFER
-                  ? Math.min(
-                      trustedConfiguration.observationTtlMillis(),
-                      absoluteDeadlineMillis - issuedAt)
-                  : trustedConfiguration.observationTtlMillis());
-    } catch (ArithmeticException overflow) {
-      throw new ObservationUnavailableException("Protected observation time window is invalid");
-    }
     Deadline observationDeadline =
-        issuedMonotonic.offset(expiresAt - issuedAt, TimeUnit.MILLISECONDS);
-    if (budget != null) {
-      observationDeadline = observationDeadline.minimum(budget.operationDeadline());
+        issuedMonotonic.offset(trustedConfiguration.observationTtlMillis(), TimeUnit.MILLISECONDS);
+    try {
+      expiresAt = Math.addExact(issuedAt, trustedConfiguration.observationTtlMillis());
+      if (admitted != null) {
+        var bounded = admitted.withLimit(observationDeadline);
+        observationDeadline = bounded.toGrpcDeadline();
+        expiresAt = Math.min(expiresAt, bounded.toEpochCutoff(clock));
+      }
+    } catch (ArithmeticException | IllegalStateException invalid) {
+      throw new ObservationUnavailableException("Protected observation time window is invalid");
     }
     byte[] nonceBytes = new byte[32];
     secureRandom.nextBytes(nonceBytes);
@@ -364,9 +371,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     }
     VerifiedPayload payload = verifyObservation(signed, request, before);
     long verifiedAt = clock.millis();
-    if (receivedAt >= absoluteDeadlineMillis || verifiedAt >= absoluteDeadlineMillis) {
-      throw new ObservationUnavailableException("Protected observation deadline expired");
-    }
+    if (budget != null) budget.check();
     if (receivedAt < issuedAt
         || receivedAt >= expiresAt
         || verifiedAt < issuedAt

@@ -34,6 +34,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import javax.sql.DataSource;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import org.jooq.ConnectionProvider;
 import org.jooq.DSLContext;
 import org.jooq.exception.DataAccessException;
@@ -50,7 +51,7 @@ import org.springframework.jdbc.datasource.DelegatingDataSource;
 final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private static final Logger LOG =
       LoggerFactory.getLogger(CanonicalGameplayOriginalNewCapacityExecutionBudget.class);
-  static final long MAX_OPERATION_MILLIS = 5_000L;
+  static final long MAX_OPERATION_MILLIS = OperationDeadline.MAX_MILLIS;
   static final int MAX_IN_FLIGHT_OPERATIONS = 4;
   private static final Semaphore OPERATIONS = new Semaphore(MAX_IN_FLIGHT_OPERATIONS);
   static final int MAX_BACKGROUND_OPERATIONS = 2;
@@ -89,8 +90,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private final AtomicInteger outstandingConnections = new AtomicInteger();
   private final Context caller;
   private final Clock clock;
-  private final Deadline deadline;
-  private final long absoluteDeadlineMillis;
+  private final OperationDeadline deadline;
   private final AtomicBoolean cancelled = new AtomicBoolean();
   private final CompletableFuture<Object> result = new CompletableFuture<>();
   private final CompletableFuture<Void> physicallyReleased = new CompletableFuture<>();
@@ -113,61 +113,25 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   private CanonicalGameplayOriginalNewCapacityExecutionBudget(
       Clock clock,
-      long explicitDeadline,
+      OperationDeadline deadline,
       ThreadFactory cancellationThreads,
-      boolean background,
-      Deadline enclosingDeadline,
-      Deadline entryDeadline) {
+      boolean background) {
     this.background = background;
     this.clock = clock;
+    this.deadline = Objects.requireNonNull(deadline);
     this.cancellationThreads = Objects.requireNonNull(cancellationThreads);
     caller = Context.current();
-    long startedMillis = clock.millis();
-    long nanos = TimeUnit.MILLISECONDS.toNanos(MAX_OPERATION_MILLIS);
-    if (caller.getDeadline() != null)
-      nanos = Math.min(nanos, caller.getDeadline().timeRemaining(TimeUnit.NANOSECONDS));
-    if (enclosingDeadline != null)
-      nanos = Math.min(nanos, enclosingDeadline.timeRemaining(TimeUnit.NANOSECONDS));
-    Deadline local = entryDeadline;
-    if (explicitDeadline != Long.MAX_VALUE) {
-      long remaining;
-      try {
-        remaining = Math.subtractExact(explicitDeadline, startedMillis);
-      } catch (ArithmeticException invalid) {
-        throw unavailable();
-      }
-      long explicitNanos = TimeUnit.MILLISECONDS.toNanos(Math.min(MAX_OPERATION_MILLIS, remaining));
-      nanos = Math.min(nanos, explicitNanos);
-      local = local.minimum(Deadline.after(explicitNanos, TimeUnit.NANOSECONDS));
-    }
-    // Bound the exported Redis cutoff by what remains of the entry budget after the wall sample,
-    // so a stall before the sample cannot push it past the local cap. Round down: rounding up
-    // could let Redis accept a dispatched mutation after the monotonic budget expires.
-    long entryMillis =
-        TimeUnit.NANOSECONDS.toMillis(entryDeadline.timeRemaining(TimeUnit.NANOSECONDS));
-    if (nanos <= 0 || entryMillis <= 0 || caller.isCancelled()) throw unavailable();
-    try {
-      absoluteDeadlineMillis =
-          Math.min(
-              explicitDeadline,
-              Math.addExact(
-                  startedMillis, Math.min(TimeUnit.NANOSECONDS.toMillis(nanos), entryMillis)));
-    } catch (ArithmeticException invalid) {
-      throw unavailable();
-    }
-    if (enclosingDeadline != null) local = local.minimum(enclosingDeadline);
-    deadline = caller.getDeadline() == null ? local : local.minimum(caller.getDeadline());
+  }
+
+  private static ThreadFactory cancellationThreads() {
+    return Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory();
   }
 
   static <T> T run(
       Clock clock,
       long explicitDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
-    return run(
-        clock,
-        explicitDeadline,
-        operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory());
+    return runWithin(clock, OperationDeadline.start(clock, explicitDeadline), operation);
   }
 
   static <T> T run(
@@ -175,7 +139,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       long explicitDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads) {
-    return run(clock, explicitDeadline, operation, cancellationThreads, false, null, null);
+    return run(
+        clock,
+        OperationDeadline.start(clock, explicitDeadline),
+        operation,
+        cancellationThreads,
+        false,
+        null,
+        null,
+        null,
+        false);
   }
 
   static <T> T runWithin(
@@ -183,29 +156,25 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       long explicitDeadline,
       Deadline enclosingDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
-    return run(
+    return runWithin(
         clock,
-        explicitDeadline,
-        operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
-        false,
-        null,
-        null,
-        Objects.requireNonNull(enclosingDeadline));
+        OperationDeadline.start(clock, explicitDeadline).withLimit(enclosingDeadline),
+        operation);
+  }
+
+  static <T> T runWithin(
+      Clock clock,
+      OperationDeadline deadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
+    return run(clock, deadline, operation, cancellationThreads(), false, null, null, null, false);
   }
 
   static <T> T runBackground(
       Clock clock,
       long explicitDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
-    return run(
-        clock,
-        explicitDeadline,
-        operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
-        true,
-        null,
-        null);
+    return runBackgroundWithin(
+        clock, OperationDeadline.start(clock, explicitDeadline), operation, null);
   }
 
   /** Notify only once admission refuses or all admitted physical work has finished. */
@@ -214,14 +183,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       long explicitDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       Runnable onPhysicalRelease) {
-    return run(
-        clock,
-        explicitDeadline,
-        operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
-        true,
-        null,
-        Objects.requireNonNull(onPhysicalRelease));
+    return runBackgroundWithin(
+        clock, OperationDeadline.start(clock, explicitDeadline), operation, onPhysicalRelease);
   }
 
   static <T> T runBackgroundWithin(
@@ -230,15 +193,28 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Deadline enclosingDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       Runnable onPhysicalRelease) {
+    return runBackgroundWithin(
+        clock,
+        OperationDeadline.start(clock, explicitDeadline).withLimit(enclosingDeadline),
+        operation,
+        onPhysicalRelease);
+  }
+
+  static <T> T runBackgroundWithin(
+      Clock clock,
+      OperationDeadline deadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
+      Runnable onPhysicalRelease) {
     return run(
         clock,
-        explicitDeadline,
+        deadline,
         operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        cancellationThreads(),
         true,
         null,
         onPhysicalRelease,
-        Objects.requireNonNull(enclosingDeadline));
+        null,
+        false);
   }
 
   /** A cleanup claim ends when its logical work can no longer issue writes. */
@@ -248,50 +224,72 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       Deadline enclosingDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       Runnable onLogicalFinish) {
+    return runBackgroundCleanup(
+        clock,
+        OperationDeadline.start(clock, explicitDeadline).withLimit(enclosingDeadline),
+        operation,
+        onLogicalFinish);
+  }
+
+  static <T> T runBackgroundCleanup(
+      Clock clock,
+      OperationDeadline deadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
+      Runnable onLogicalFinish) {
     return run(
         clock,
-        explicitDeadline,
+        deadline,
         operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        cancellationThreads(),
         true,
         null,
         null,
-        enclosingDeadline,
-        Objects.requireNonNull(onLogicalFinish));
+        Objects.requireNonNull(onLogicalFinish),
+        false);
   }
 
-  /** A result with private resources transfers ownership only after the caller's deadline check. */
   static <T> T runOwned(
       Clock clock,
       long explicitDeadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       Consumer<T> disposeAbandoned) {
+    return runOwned(
+        clock, OperationDeadline.start(clock, explicitDeadline), operation, disposeAbandoned);
+  }
+
+  /** A result with private resources transfers ownership only after the caller's deadline check. */
+  static <T> T runOwned(
+      Clock clock,
+      OperationDeadline deadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
+      Consumer<T> disposeAbandoned) {
     Objects.requireNonNull(disposeAbandoned);
     return run(
         clock,
-        explicitDeadline,
+        deadline,
         operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        cancellationThreads(),
         false,
         new OwnedResult<>((budget, value) -> disposeAbandoned.accept(value), true),
-        null);
+        null,
+        null,
+        false);
   }
 
   /** A local settlement inherits the abandoned claim's slot after its resources drain. */
   static <T> T runWithAbandonedSettlement(
       Clock clock,
-      long explicitDeadline,
+      OperationDeadline deadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
-      Deadline enclosingDeadline,
       Predicate<T> needsSettlement,
       Supplier<T> acknowledgedResult,
       BiConsumer<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> settleAbandoned,
       Consumer<Consumer<Boolean>> exposePermit) {
     return run(
         clock,
-        explicitDeadline,
+        deadline,
         operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        cancellationThreads(),
         false,
         new OwnedResult<>(
             (budget, value) ->
@@ -304,21 +302,24 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
             acknowledgedResult,
             exposePermit),
         null,
-        enclosingDeadline);
+        null,
+        false);
   }
 
   static <T extends StatefulConnection<?, ?>> T runOwnedRedisConnection(
       Clock clock, Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
     return run(
         clock,
-        Long.MAX_VALUE,
+        OperationDeadline.start(clock, Long.MAX_VALUE),
         operation,
-        Thread.ofVirtual().name("original-new-capacity-sql-cancel").factory(),
+        cancellationThreads(),
         false,
         new OwnedResult<>(
             CanonicalGameplayOriginalNewCapacityExecutionBudget::closeAbandonedRedisConnection,
             false),
-        null);
+        null,
+        null,
+        false);
   }
 
   private record OwnedResult<T>(
@@ -336,89 +337,19 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   private static <T> T run(
       Clock clock,
-      long explicitDeadline,
-      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
-      ThreadFactory cancellationThreads,
-      boolean background,
-      OwnedResult<T> ownedResult,
-      Runnable onPhysicalRelease) {
-    return run(
-        clock,
-        explicitDeadline,
-        operation,
-        cancellationThreads,
-        background,
-        ownedResult,
-        onPhysicalRelease,
-        null);
-  }
-
-  private static <T> T run(
-      Clock clock,
-      long explicitDeadline,
+      OperationDeadline deadline,
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
       ThreadFactory cancellationThreads,
       boolean background,
       OwnedResult<T> ownedResult,
       Runnable onPhysicalRelease,
-      Deadline enclosingDeadline) {
-    return run(
-        clock,
-        explicitDeadline,
-        operation,
-        cancellationThreads,
-        background,
-        ownedResult,
-        onPhysicalRelease,
-        enclosingDeadline,
-        null);
-  }
-
-  private static <T> T run(
-      Clock clock,
-      long explicitDeadline,
-      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
-      ThreadFactory cancellationThreads,
-      boolean background,
-      OwnedResult<T> ownedResult,
-      Runnable onPhysicalRelease,
-      Deadline enclosingDeadline,
-      Runnable onLogicalFinish) {
-    return run(
-        clock,
-        explicitDeadline,
-        operation,
-        cancellationThreads,
-        background,
-        ownedResult,
-        onPhysicalRelease,
-        enclosingDeadline,
-        onLogicalFinish,
-        false);
-  }
-
-  private static <T> T run(
-      Clock clock,
-      long explicitDeadline,
-      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation,
-      ThreadFactory cancellationThreads,
-      boolean background,
-      OwnedResult<T> ownedResult,
-      Runnable onPhysicalRelease,
-      Deadline enclosingDeadline,
       Runnable onLogicalFinish,
       boolean inheritedPermit) {
-    Deadline entryDeadline = Deadline.after(MAX_OPERATION_MILLIS, TimeUnit.MILLISECONDS);
     final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
     try {
       budget =
           new CanonicalGameplayOriginalNewCapacityExecutionBudget(
-              clock,
-              explicitDeadline,
-              cancellationThreads,
-              background,
-              enclosingDeadline,
-              entryDeadline);
+              clock, deadline, cancellationThreads, background);
       budget.check();
       // Background reads and transfer work share the same four-operation ceiling, but cannot
       // consume the two slots reserved for final admission. Neither class waits in a queue.
@@ -585,16 +516,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   long remainingNanos() {
     if (cancelled.get() || caller.isCancelled()) throw unavailable();
-    long remainingMillis;
-    try {
-      remainingMillis = Math.subtractExact(absoluteDeadlineMillis, clock.millis());
-    } catch (ArithmeticException invalid) {
-      throw unavailable();
-    }
-    long nanos =
-        Math.min(
-            deadline.timeRemaining(TimeUnit.NANOSECONDS),
-            TimeUnit.MILLISECONDS.toNanos(remainingMillis));
+    long nanos = deadline.remainingNanos();
     if (nanos <= 0) throw unavailable();
     return nanos;
   }
@@ -607,7 +529,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   void boundReadOnlyTransaction(DSLContext transaction) {
     // Cap the whole read, including later statements that wait on locks even after
     // the JDBC loan has been retired. Preserve stricter server timeouts.
-    long timeoutMillis = remainingMillis();
+    long timeoutMillis = deadline.toSqlStatementTimeout();
     transaction.fetchSingle(
         "SELECT set_config('statement_timeout', LEAST(?::bigint,"
             + " COALESCE(NULLIF(setting::bigint, 0), ?::bigint))::text, true)"
@@ -616,7 +538,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         timeoutMillis);
     // PostgreSQL does not shorten an already active transaction timer just by setting
     // another nonzero duration. Rearm it only if its current deadline is later.
-    timeoutMillis = remainingMillis();
+    timeoutMillis = deadline.toSqlStatementTimeout();
     transaction
         .fetchOptional(
             """
@@ -639,17 +561,17 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 "Bounded Game Session reads require PostgreSQL transaction_timeout"));
   }
 
-  Deadline operationDeadline() {
+  OperationDeadline deadline() {
     check();
-    // Snapshot the wall-clock bound too, so an exported RPC deadline never outlives the budget.
-    // Anchor before sampling, so a pause after the sample cannot extend the exported cap.
-    Deadline sampledAt = Deadline.after(0, TimeUnit.NANOSECONDS);
-    return deadline.minimum(sampledAt.offset(remainingNanos(), TimeUnit.NANOSECONDS));
+    return deadline;
+  }
+
+  Deadline operationDeadline() {
+    return deadline().toGrpcDeadline();
   }
 
   long absoluteDeadlineMillis() {
-    check();
-    return absoluteDeadlineMillis;
+    return deadline().toEpochCutoff(clock);
   }
 
   void check() {
@@ -968,7 +890,15 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private <T> T settleWithInheritedPermit(
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
     return run(
-        clock, Long.MAX_VALUE, operation, cancellationThreads, false, null, null, null, null, true);
+        clock,
+        OperationDeadline.start(clock, Long.MAX_VALUE),
+        operation,
+        cancellationThreads,
+        false,
+        null,
+        null,
+        null,
+        true);
   }
 
   private void recordRetirementFailure(Throwable failure) {
@@ -1005,8 +935,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     }
   }
 
-  private static ConnectionRetirer capturePooledConnection(
-      ConnectionProvider provider, Connection raw) throws SQLException {
+  static ConnectionRetirer capturePooledConnection(ConnectionProvider provider, Connection raw)
+      throws SQLException {
     if (!(provider instanceof DataSourceConnectionProvider dataSourceProvider)) {
       throw new SQLException("Unsupported capacity SQL connection provider");
     }
@@ -1027,7 +957,19 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
           throw new SQLException("PostgreSQL connection remained open after abort");
         }
       }
+      if (pooled.isClosed()) return;
+      try {
+        // Thread-safe PostgreSQL abort has already closed the driver. Surface its closed SQL state
+        // through the proxy so Hikari retires the pool entry and detaches the proxy together.
+        // Evicting the entry first can leave the proxy trying to reset state on a missing driver.
+        pooled.getTypeMap();
+      } catch (SQLException closed) {
+        if (pooled.isClosed()) return;
+        pool.evictConnection(pooled);
+        throw closed;
+      }
       pool.evictConnection(pooled);
+      throw new SQLException("Hikari did not detach the retired PostgreSQL connection");
     };
   }
 

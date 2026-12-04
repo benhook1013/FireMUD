@@ -72,6 +72,7 @@ import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePa
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingInventoryEntry;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingProvisionalCasEvidence;
@@ -289,14 +290,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       org.mockito.Mockito.doAnswer(
               invocation -> {
                 java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
-                    read = invocation.getArgument(3);
+                    read = invocation.getArgument(2);
                 return read.apply(inventory);
               })
           .when(inventory)
           .withinTransferRead(
               org.mockito.ArgumentMatchers.any(Clock.class),
-              org.mockito.ArgumentMatchers.anyLong(),
-              org.mockito.ArgumentMatchers.any(Deadline.class),
+              org.mockito.ArgumentMatchers.any(OperationDeadline.class),
               org.mockito.ArgumentMatchers.any());
       org.mockito.Mockito.doAnswer(
               invocation -> {
@@ -416,14 +416,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       org.mockito.Mockito.doAnswer(
               invocation -> {
                 java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
-                    read = invocation.getArgument(3);
+                    read = invocation.getArgument(2);
                 return read.apply(bindingInventory);
               })
           .when(bindingInventory)
           .withinTransferRead(
               org.mockito.ArgumentMatchers.any(Clock.class),
-              org.mockito.ArgumentMatchers.anyLong(),
-              org.mockito.ArgumentMatchers.any(Deadline.class),
+              org.mockito.ArgumentMatchers.any(OperationDeadline.class),
               org.mockito.ArgumentMatchers.any());
       org.mockito.Mockito.doAnswer(
               invocation -> {
@@ -1291,12 +1290,38 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         var companionInvoked = new AtomicBoolean();
         var operationCutoff = new AtomicReference<Deadline>();
         var returnedAt = new AtomicReference<Deadline>();
-        Thread caller = null;
-        try (var context = io.grpc.Context.current().withCancellation();
+        var retainedCaller = new AtomicReference<Thread>();
+        var permits =
+            (java.util.concurrent.Semaphore)
+                org.springframework.test.util.ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "BACKGROUND_OPERATIONS");
+        int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+        try (AutoCloseable drainPermits =
+                () -> {
+                  assertThat(permits.tryAcquire(slots, 5, TimeUnit.SECONDS))
+                      .as(
+                          "the closed preparation session returned its background permit after disposal")
+                      .isTrue();
+                  permits.release(slots);
+                };
+            AutoCloseable drainCompanion =
+                () -> {
+                  release.countDown();
+                  var caller = retainedCaller.get();
+                  if (caller != null) {
+                    caller.join(5000);
+                    assertThat(caller.isAlive())
+                        .as("retained caller exited before fixture teardown")
+                        .isFalse();
+                  }
+                  if (companionInvoked.get()) lifetime.get(5, TimeUnit.SECONDS);
+                };
+            var context = io.grpc.Context.current().withCancellation();
             var session =
                 deadlineBoundRedisOwner.prepareTimelineInitialization(
                     preparation, Duration.ofSeconds(30), identity)) {
-          caller =
+          var caller =
               Thread.ofVirtual()
                   .start(() ->
                       context.run(() -> {
@@ -1337,6 +1362,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                         returnedAt.set(Deadline.after(0, TimeUnit.NANOSECONDS));
                         outcome.complete(result);
                       }));
+          retainedCaller.set(caller);
           assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
           assertThat(blockedDriver.get().isClosed()).isFalse();
           assertThat(outcome).isNotCompleted();
@@ -1367,26 +1393,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           lifetime.get(5, TimeUnit.SECONDS);
           assertThat(providerReleaseFailure.get()).isNull();
           assertThat(releasedConnection.await(5, TimeUnit.SECONDS)).isTrue();
-        } finally {
-          release.countDown();
-          if (caller != null) {
-            caller.join(5000);
-            assertThat(caller.isAlive())
-                .as("retained caller exited before fixture teardown")
-                .isFalse();
-          }
-          if (companionInvoked.get()) lifetime.get(5, TimeUnit.SECONDS);
         }
-        var permits =
-            (java.util.concurrent.Semaphore)
-                org.springframework.test.util.ReflectionTestUtils.getField(
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
-                    "BACKGROUND_OPERATIONS");
-        int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
-        assertThat(permits.tryAcquire(slots, 5, java.util.concurrent.TimeUnit.SECONDS))
-            .as("the closed preparation session returned its background permit after disposal")
-            .isTrue();
-        permits.release(slots);
       }
     } finally {
       dropSchema(testSchema.schema());

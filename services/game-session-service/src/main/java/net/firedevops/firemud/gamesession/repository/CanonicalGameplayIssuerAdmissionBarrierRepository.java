@@ -42,6 +42,12 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
     this.currentStateSource = Objects.requireNonNull(currentStateSource, "currentStateSource");
   }
 
+  CanonicalGameplayIssuerAdmissionBarrierRepository forBudget(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return new CanonicalGameplayIssuerAdmissionBarrierRepository(
+        budget.sql(dsl), tenantTags.forCapacityExecution(budget), currentStateSource);
+  }
+
   /** Persists the original complete OPEN payload before the Redis owner is allowed to write it. */
   @Override
   public CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer

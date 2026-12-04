@@ -28,6 +28,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountIndexMember;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIssuerIndexObligation;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
@@ -197,7 +198,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
-  void committedSelectorReturningAtWallCutoffCannotStartAccountConfirmation() throws Exception {
+  void committedSelectorReturningAfterOperationDeadlineCannotStartAccountConfirmation()
+      throws Exception {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -216,17 +218,18 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     var accountClient = mock(AccountGameplayAdmissionLeaseClient.class);
     var accountOwner = mock(CanonicalGameplayAccountInitialBarrierRedisOwner.class);
     when(accountOwner.verifyCurrentOpenForTarget(
-            accountOpen.accountId(),
-            accountOpen.tenantId(),
-            accountOpen.playableStateNamespaceId()))
+            eq(accountOpen.accountId()),
+            eq(accountOpen.tenantId()),
+            eq(accountOpen.playableStateNamespaceId()),
+            any(Clock.class),
+            any(OperationDeadline.class)))
         .thenReturn(accountOpen);
     var issuerOwner = mock(CanonicalGameplayIssuerAdmissionBarrierRedisOwner.class);
-    when(issuerOwner.initializeAndRead(fixture.originalOperationId())).thenReturn(issuerOpen);
-    var clock = mock(Clock.class);
-    var now = new AtomicReference<>(CLOCK.instant());
-    when(clock.instant()).thenAnswer(call -> now.get());
-    when(clock.millis()).thenAnswer(call -> now.get().toEpochMilli());
-    long absoluteDeadline = now.get().toEpochMilli() + 5_000L;
+    when(issuerOwner.initializeAndRead(
+            eq(fixture.originalOperationId()), any(Clock.class), any(OperationDeadline.class)))
+        .thenReturn(issuerOpen);
+    long absoluteDeadline = deadline();
+    var selectedDeadline = new AtomicReference<OperationDeadline>();
     var capacity = spy(capacityOwner());
     var request = controlledCapacity.request();
     // This fixture supplies controlled upstream capacity. Keep the real committed selection.
@@ -234,15 +237,18 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
                 controlledCapacity.selectedOwnerId(), controlledCapacity.selectedOwnerFence()))
         .when(capacity)
-        .requireRequestBinding(any(), eq(request), eq(absoluteDeadline));
+        .requireRequestBinding(any(), eq(request), any(OperationDeadline.class));
     doAnswer(
             call -> {
               var selector = call.callRealMethod();
-              now.set(Instant.ofEpochMilli(absoluteDeadline));
+              OperationDeadline operation = call.getArgument(2);
+              selectedDeadline.set(operation);
+              TimeUnit.NANOSECONDS.sleep(Math.max(0, operation.remainingNanos()));
+              assertThat(operation.isExpired()).isTrue();
               return selector;
             })
         .when(capacity)
-        .requireCommittedRequest(any(), eq(request), eq(absoluteDeadline));
+        .requireCommittedRequest(any(), eq(request), any(OperationDeadline.class));
     var coordinator =
         new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
             inventory,
@@ -252,7 +258,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             regionBinding.owner(),
             mock(),
             mock(),
-            clock,
+            CLOCK,
             mock(),
             capacity);
 
@@ -267,9 +273,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         .isInstanceOfSatisfying(
             IllegalStateException.class,
             failure -> {
-              if (!now.get().equals(Instant.ofEpochMilli(absoluteDeadline))) {
+              if (selectedDeadline.get() == null || !selectedDeadline.get().isExpired()) {
                 throw new AssertionError(
-                    "The committed selector did not reach the wall cutoff", failure);
+                    "The committed selector did not reach the original operation cutoff", failure);
               }
             });
     verifyNoInteractions(accountClient);
@@ -307,10 +313,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             regionBinding
                 .owner()
                 .revalidateOriginalNewFinalBinding(
-                    installation,
-                    committed,
-                    deadline(),
-                    io.grpc.Deadline.after(5, TimeUnit.SECONDS)))
+                    installation, committed, OperationDeadline.start(CLOCK, deadline())))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Canonical Game Session region lease is unavailable");
     assertThat(entityReads.get()).isEqualTo(2);
@@ -347,8 +350,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 .revalidateOriginalNewFinalBinding(
                     regionBinding.installation(),
                     source,
-                    deadline(),
-                    io.grpc.Deadline.after(5, TimeUnit.SECONDS));
+                    OperationDeadline.start(CLOCK, deadline()));
         assertThat(currentness.proof()).isNotNull();
         assertThat(currentness.transferFreshness()).isNull();
         assertThat(background.availablePermits()).isZero();
@@ -390,7 +392,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                   regionBinding
                       .owner()
                       .revalidateOriginalNewFinalBinding(
-                          regionBinding.installation(), source, wallCutoff, cutoff);
+                          regionBinding.installation(),
+                          source,
+                          OperationDeadline.start(CLOCK, wallCutoff).withLimit(cutoff));
                 } finally {
                   remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.MILLISECONDS));
                   var worldDeadline = sources.dispatchedWorldReadDeadline;
@@ -464,7 +468,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     try (var blocker =
             java.sql.DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-        var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+        var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        var caller = io.grpc.Context.current().withCancellation()) {
       blocker.setSchema(schema);
       blocker.setAutoCommit(false);
       try (var statement = blocker.createStatement()) {
@@ -480,23 +485,27 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         }
         try {
           var attempt =
-              worker.submit(() ->
-                  coordinator.settlePredecessorDenial(decision, request, CLOCK.millis() + 750L));
+              worker.submit(
+                  caller.wrap(() ->
+                      coordinator.settlePredecessorDenial(
+                          decision, request, CLOCK.millis() + 5_000L)));
           int heldPid = blockerPid;
           org.awaitility.Awaitility.await()
-              .atMost(1, TimeUnit.SECONDS)
+              .atMost(3, TimeUnit.SECONDS)
               .untilAsserted(() ->
                   assertThat(
                           fixture
                               .dsl()
                               .fetchSingle(
                                   "SELECT count(*) FROM pg_stat_activity"
-                                      + " WHERE pid <> ? AND wait_event_type = 'Lock'"
+                                      + " WHERE ? = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock'"
                                       + " AND query ILIKE '%game_session_canonical_binding_inventory_clock%'"
                                       + " AND query ILIKE '%FOR UPDATE%'",
                                   heldPid)
                               .get(0, Long.class))
-                      .isGreaterThanOrEqualTo(1L));
+                      .isEqualTo(1L));
+          caller.cancel(
+              new java.util.concurrent.TimeoutException("Controlled inventory-read cutoff"));
           assertThatThrownBy(() -> attempt.get(3, TimeUnit.SECONDS))
               .hasCauseInstanceOf(
                   CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
@@ -616,7 +625,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(longs = {0L, -3L})
+  @org.junit.jupiter.params.provider.ValueSource(longs = {0L, -4L})
   void redisFinalRejectsExpiredSuppliedFreshnessWithoutMutation(long applicationOffsetSeconds)
       throws Exception {
     repairAccountMember();
@@ -635,10 +644,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template();
         var bound = template.bindCapacityExecution(controlledCapacity)) {
-      long operationDeadline = applicationClock.millis() + 5_000L;
-      var expiredNativeCutoff =
-          new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
-              operationDeadline, io.grpc.Deadline.after(-1, TimeUnit.NANOSECONDS));
+      long wallCutoff = applicationClock.millis() + 5_000L;
+      OperationDeadline operation = OperationDeadline.start(applicationClock, wallCutoff);
+      OperationDeadline expired = operation.withLimit(Deadline.after(-1, TimeUnit.NANOSECONDS));
+      var staleRegion =
+          new CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness(null, expired);
       assertThatThrownBy(() ->
               owner.finalizeOriginalNewOnce(
                   source,
@@ -646,79 +656,99 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                   accountOpen,
                   issuerOpen,
                   controlledCapacity,
-                  operationDeadline,
-                  expiredNativeCutoff))
+                  operation,
+                  staleRegion))
+          .isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              owner.finalizeOriginalNewOnce(
+                  source, bound, accountOpen, issuerOpen, controlledCapacity, expired, null))
           .isInstanceOf(IllegalStateException.class);
       assertThat(sqlImage()).isEqualTo(beforeSql);
       assertThat(physicalImage()).isEqualTo(beforeRedis);
 
-      long retryDeadline = applicationClock.millis() + 2_500L;
-      long nativeLifetimeMillis = 3_000L;
-      var elapsedNanos = new AtomicLong();
-      var ticker =
-          new io.grpc.Deadline.Ticker() {
-            @Override
-            public long nanoTime() {
-              return elapsedNanos.get();
-            }
-          };
-      var observationDeadline =
-          io.grpc.Deadline.after(nativeLifetimeMillis, TimeUnit.MILLISECONDS, ticker);
-      var freshObservation =
-          new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
-              retryDeadline, observationDeadline);
-      long spentBeforeRedisSampleMillis = 1_000L;
       var remainingAtRedisSample = new AtomicLong();
+      var wallRemainingAtRedisSample = new AtomicLong();
       var forwardedFinalCutoff = new AtomicLong();
       var redisTime = new AtomicReference<RedisFuture<List<byte[]>>>();
-      var recordingOwner =
-          new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-              ownerClient,
-              catalog,
-              applicationClock,
-              tags,
-              () ->
-                  recordFinalCutoff(
-                      forwardedFinalCutoff,
-                      redisTime,
-                      () -> {
-                        elapsedNanos.set(
-                            TimeUnit.MILLISECONDS.toNanos(spentBeforeRedisSampleMillis));
-                        remainingAtRedisSample.set(
-                            observationDeadline.timeRemaining(TimeUnit.MILLISECONDS));
-                      }),
-              () -> retryDeadline - applicationClock.millis(),
-              java.util.concurrent.CompletableFuture::join);
-      try (var readback =
-          org.junit.jupiter.api.Assertions.assertDoesNotThrow(
-              () ->
-                  recordingOwner.finalizeOriginalNewOnce(
-                      source,
-                      bound,
-                      accountOpen,
-                      issuerOpen,
-                      controlledCapacity,
-                      retryDeadline,
-                      freshObservation),
-              () ->
-                  "Redis clock sampled: "
-                      + (redisTime.get() != null)
-                      + ", forwarded FINAL cutoff: "
-                      + forwardedFinalCutoff.get())) {
-        assertThat(readback.finalSessionSha256()).isNotBlank();
+      var sampledObservation = new AtomicReference<OperationDeadline>();
+      var sampledWallCutoff = new AtomicLong();
+      // Stage the recording proxy before the timed attempt so its first-use setup is not
+      // charged against the short window being tested. Readback opens a separate connection.
+      var pendingDispatch =
+          new AtomicReference<>(
+              recordFinalCutoff(
+                  forwardedFinalCutoff,
+                  redisTime,
+                  () -> {
+                    remainingAtRedisSample.set(
+                        TimeUnit.NANOSECONDS.toMillis(sampledObservation.get().remainingNanos()));
+                    wallRemainingAtRedisSample.set(
+                        sampledWallCutoff.get() - applicationClock.millis());
+                  }));
+      try (AutoCloseable closeUnusedDispatch =
+          () -> {
+            var unused = pendingDispatch.getAndSet(null);
+            if (unused != null) unused.close();
+          }) {
+        var recordingOwner =
+            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                ownerClient,
+                catalog,
+                applicationClock,
+                tags,
+                () -> {
+                  var dispatch = pendingDispatch.getAndSet(null);
+                  return dispatch != null ? dispatch : ownerClient.connect(ByteArrayCodec.INSTANCE);
+                },
+                () -> OperationDeadline.MAX_MILLIS,
+                java.util.concurrent.CompletableFuture::join);
+        var freshAccountOpen = controlledAccountOpen(applicationClock);
+        // The negative offset puts this application cutoff behind Redis TIME while remaining
+        // within the authenticated postimage's five-second clock-skew allowance.
+        long retryDeadline = applicationClock.millis() + 3_000L;
+        OperationDeadline retry = OperationDeadline.start(applicationClock, retryDeadline);
+        long remainingNativeWindowMillis = 2_000L;
+        var freshObservation =
+            retry.withLimit(Deadline.after(remainingNativeWindowMillis, TimeUnit.MILLISECONDS));
+        sampledObservation.set(freshObservation);
+        sampledWallCutoff.set(retryDeadline);
+        var region =
+            new CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness(
+                null, freshObservation);
+        try (var readback =
+            org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+                () ->
+                    recordingOwner.finalizeOriginalNewOnce(
+                        source,
+                        bound,
+                        freshAccountOpen,
+                        issuerOpen,
+                        controlledCapacity,
+                        retry,
+                        region),
+                () ->
+                    "Redis clock sampled: "
+                        + (redisTime.get() != null)
+                        + ", forwarded FINAL cutoff: "
+                        + forwardedFinalCutoff.get())) {
+          assertThat(readback.finalSessionSha256()).isNotBlank();
+        }
+        var sample = redisTime.get().get();
+        long sampledMillis =
+            Long.parseLong(new String(sample.get(0), StandardCharsets.US_ASCII)) * 1_000
+                + Long.parseLong(new String(sample.get(1), StandardCharsets.US_ASCII)) / 1_000;
+        if (applicationOffsetSeconds < 0) {
+          assertThat(retryDeadline).isLessThan(sampledMillis);
+        }
+        assertThat(remainingAtRedisSample.get())
+            .isPositive()
+            .isLessThanOrEqualTo(remainingNativeWindowMillis);
+        assertThat(wallRemainingAtRedisSample.get())
+            .isGreaterThan(remainingAtRedisSample.get() + 500L);
+        assertThat(forwardedFinalCutoff.get())
+            .isGreaterThan(sampledMillis)
+            .isLessThanOrEqualTo(sampledMillis + remainingAtRedisSample.get() + 1L);
       }
-      var sample = redisTime.get().get();
-      long sampledMillis =
-          Long.parseLong(new String(sample.get(0), StandardCharsets.US_ASCII)) * 1_000
-              + Long.parseLong(new String(sample.get(1), StandardCharsets.US_ASCII)) / 1_000;
-      if (applicationOffsetSeconds < 0) {
-        assertThat(retryDeadline).isLessThan(sampledMillis);
-      }
-      assertThat(remainingAtRedisSample.get())
-          .isEqualTo(nativeLifetimeMillis - spentBeforeRedisSampleMillis);
-      assertThat(forwardedFinalCutoff.get())
-          .isGreaterThan(sampledMillis)
-          .isLessThanOrEqualTo(sampledMillis + remainingAtRedisSample.get() + 1L);
     }
   }
 
@@ -740,23 +770,17 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template();
         var bound = template.bindCapacityExecution(controlledCapacity)) {
-      long operationDeadline = CLOCK.millis() + 5_000L;
-      var freshness =
+      OperationDeadline operation = OperationDeadline.start(CLOCK, deadline());
+      var region =
           translateCutoff
-              ? new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
-                  operationDeadline, Deadline.after(5, TimeUnit.SECONDS))
+              ? new CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness(
+                  null, operation)
               : null;
       assertThat(CLOCK.millis()).isLessThan(accountOpen.expiresAtEpochMillis());
       assertThat(accountOpen.observationDeadline().isExpired()).isTrue();
       assertThatThrownBy(() ->
               owner.finalizeOriginalNewOnce(
-                  source,
-                  bound,
-                  accountOpen,
-                  issuerOpen,
-                  controlledCapacity,
-                  operationDeadline,
-                  freshness))
+                  source, bound, accountOpen, issuerOpen, controlledCapacity, operation, region))
           .isInstanceOf(IllegalStateException.class);
       assertThat(sqlImage()).isEqualTo(beforeSql);
       assertThat(physicalImage()).isEqualTo(beforeRedis);
@@ -1853,6 +1877,62 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
           .isEqualTo(actual.finalSessionSha256());
       assertThat(sqlImage()).isEqualTo(retainedRows);
       assertThat(physicalImage()).isEqualTo(physical);
+    }
+  }
+
+  @Test
+  void expiredAdmissionRefusesLiveFinalWorkButExactReceiptCanStillBeRetained() throws Exception {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var accountOpen = controlledAccountOpen();
+    var issuerOpen = issuerOpen();
+    var expired = Deadline.after(-1, TimeUnit.NANOSECONDS);
+    var owner =
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(ownerClient, catalog, CLOCK, tags);
+
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var bound = template.bindCapacityExecution(controlledCapacity)) {
+      var beforeSql = sqlImage();
+      var beforeRedis = physicalImage();
+      assertThatThrownBy(() ->
+              owner.finalizeOriginalNewOnce(
+                  source,
+                  bound,
+                  accountOpen,
+                  issuerOpen,
+                  controlledCapacity,
+                  OperationDeadline.start(CLOCK, deadline()).withLimit(expired),
+                  null))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(sqlImage()).isEqualTo(beforeSql);
+      assertThat(physicalImage()).isEqualTo(beforeRedis);
+
+      try (var actual =
+          owner.finalizeOriginalNewOnce(
+              source, bound, accountOpen, issuerOpen, controlledCapacity, deadline())) {
+        assertThatThrownBy(() ->
+                inventory.commitOriginalNewFinalAdmission(
+                    actual, CLOCK, OperationDeadline.start(CLOCK, deadline()).withLimit(expired)))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(sqlImage()).isEqualTo(beforeSql);
+        assertThat(inventory.commitOriginalNewFinalAdmission(actual).status())
+            .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
+
+        var committed = inventory.readOriginalNewFinalAdmissionSource(decision);
+        var staleOpen = controlledAccountOpen(CLOCK, expired);
+        var retainedSql = sqlImage();
+        var retainedRedis = physicalImage();
+        assertThat(CLOCK.millis()).isLessThan(staleOpen.expiresAtEpochMillis());
+        assertThatThrownBy(() ->
+                owner.finalizeOriginalNewOnce(
+                    committed, bound, staleOpen, issuerOpen, controlledCapacity, deadline()))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(sqlImage()).isEqualTo(retainedSql);
+        assertThat(physicalImage()).isEqualTo(retainedRedis);
+      }
     }
   }
 

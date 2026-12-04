@@ -70,6 +70,7 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -81,6 +82,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /** Real loopback mTLS with a controlled Account result; not Account sources or final admission. */
 @Timeout(90)
@@ -340,13 +342,12 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void liveRetainedReadsStopAtOriginalWallCutoff(boolean expiresAfterReservation) throws Exception {
+  void liveRetainedReadsStopAtOriginalOperationDeadline(boolean expiresAfterReservation)
+      throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
-    var clock = mock(Clock.class);
-    var now = new AtomicReference<>(CapacityAdmissionTestFixture.NOW);
-    when(clock.instant()).thenAnswer(ignored -> now.get());
-    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
-    Instant cutoff = Instant.ofEpochMilli(deadline());
+    var clock = Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC);
+    var elapsedMillis = new AtomicLong();
+    var operation = testDeadline(elapsedMillis);
     var commits = new AtomicInteger();
     var reservations = new AtomicInteger();
     var outcomes = new AtomicInteger();
@@ -369,7 +370,7 @@ class AccountTenantCapacityClientMtlsTest {
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
                 reservations.incrementAndGet();
                 assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
-                now.set(cutoff);
+                elapsedMillis.set(OperationDeadline.MAX_MILLIS);
                 observer.onError(Status.UNAVAILABLE.asRuntimeException());
               }
 
@@ -391,10 +392,11 @@ class AccountTenantCapacityClientMtlsTest {
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,
-                  cutoff.toEpochMilli(),
-                  (wallDeadline, nativeDeadline) -> {
-                    assertThat(nativeDeadline.isExpired()).isFalse();
-                    if (!expiresAfterReservation) now.set(cutoff);
+                  operation,
+                  claimDeadline -> {
+                    assertThat(claimDeadline).isSameAs(operation);
+                    assertThat(claimDeadline.isExpired()).isFalse();
+                    if (!expiresAfterReservation) elapsedMillis.set(OperationDeadline.MAX_MILLIS);
                     return new AccountTenantCapacityClient.SendClaim(
                         AccountTenantCapacityClient.SendDisposition.READ_RETAINED, ignored -> {});
                   }))
@@ -610,9 +612,9 @@ class AccountTenantCapacityClientMtlsTest {
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,
-                  deadline(),
-                  Deadline.after(0, TimeUnit.NANOSECONDS),
-                  (wall, monotonic) -> {
+                  OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE)
+                      .withLimit(Deadline.after(0, TimeUnit.NANOSECONDS)),
+                  ignored -> {
                     throw new AssertionError("An expired admission cannot claim an Account send");
                   }))
           .isInstanceOfSatisfying(
@@ -805,26 +807,16 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
-  void absoluteAdmissionCutoffStopsCreatingBodyWhileRpcAndEvidenceAreLive() throws Exception {
+  void operationDeadlineStopsCreatingBodyWhileEvidenceIsLive() throws Exception {
     var calls = new AtomicInteger();
     var server = server("account", calls, false);
     var channelFactory = new CallOptionsCapturingChannelFactory();
     var finishes = new CopyOnWriteArrayList<Boolean>();
     var request = CapacityAdmissionTestFixture.playerRequest();
-    var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(4));
-    var claimDeadline = new AtomicReference<Deadline>();
-    var rpcDeadlineLiveAtSendGate = new AtomicBoolean();
-    long cutoff = request.evidence().expiresAt().minusSeconds(1).toEpochMilli();
-    var clock = mock(Clock.class);
-    when(clock.instant())
-        .thenAnswer(ignored -> {
-          Instant sampled = now.get();
-          if (sampled.toEpochMilli() == cutoff) {
-            rpcDeadlineLiveAtSendGate.set(!Objects.requireNonNull(claimDeadline.get()).isExpired());
-          }
-          return sampled;
-        });
-    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
+    var clock = Clock.fixed(request.evidence().expiresAt().minusSeconds(4), ZoneOffset.UTC);
+    var elapsedMillis = new AtomicLong();
+    long cutoff = clock.millis() + 3_000L;
+    var operation = testDeadline(elapsedMillis).withWallLimit(clock, cutoff);
     var bodies = new AtomicInteger();
     channelFactory.beforeSendMessage = bodies::incrementAndGet;
     try (var client =
@@ -834,13 +826,18 @@ class AccountTenantCapacityClientMtlsTest {
             channelFactory,
             clock)) {
       client.init();
-      channelFactory.afterCallStart = () -> now.set(Instant.ofEpochMilli(cutoff));
+      channelFactory.afterCallStart =
+          () -> {
+            assertThat(operation.isExpired()).isFalse();
+            elapsedMillis.set(3_000L);
+          };
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,
-                  cutoff,
-                  (wall, monotonic) -> {
-                    claimDeadline.set(monotonic);
+                  operation,
+                  claimDeadline -> {
+                    assertThat(claimDeadline).isSameAs(operation);
+                    assertThat(claimDeadline.isExpired()).isFalse();
                     return new AccountTenantCapacityClient.SendClaim(
                         AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, finishes::add);
                   }))
@@ -850,8 +847,8 @@ class AccountTenantCapacityClientMtlsTest {
                 assertThat(proof.matches(request)).isTrue();
                 assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
               });
-      assertThat(now.get()).isBefore(request.evidence().expiresAt());
-      assertThat(rpcDeadlineLiveAtSendGate.get()).isTrue();
+      assertThat(clock.instant()).isBefore(request.evidence().expiresAt());
+      assertThat(operation.isExpired()).isTrue();
       assertThat(finishes).containsExactly(false);
       assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(bodies).hasValue(0);
@@ -862,17 +859,15 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
-  void liveOutcomeReadStopsAtWallCutoffBeforeCreatingRpc() throws Exception {
+  void liveOutcomeReadStopsAtOperationDeadlineBeforeCreatingRpc() throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var denial = denialResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID(), true);
     var reads = new AtomicInteger();
     var channelFactory = new CallOptionsCapturingChannelFactory();
-    Instant start = CapacityAdmissionTestFixture.NOW;
-    long cutoff = start.plusSeconds(4).toEpochMilli();
-    var clock = mock(Clock.class);
-    var dispatchTime = new AtomicLong(cutoff);
-    when(clock.instant()).thenReturn(start);
-    when(clock.millis()).thenAnswer(ignored -> dispatchTime.get());
+    var clock = Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC);
+    var elapsedMillis = new AtomicLong();
+    long cutoff = clock.millis() + 4_000L;
+    var operation = testDeadline(elapsedMillis).withWallLimit(clock, cutoff);
     var server =
         startServer(
             "account",
@@ -893,21 +888,20 @@ class AccountTenantCapacityClientMtlsTest {
             channelFactory,
             clock)) {
       client.init();
-      var live = Deadline.after(5, TimeUnit.SECONDS);
-      assertThatThrownBy(
-              () -> client.readRetainedAdmissionOutcomeWithinCaller(request, cutoff, live))
+      elapsedMillis.set(4_000L);
+      assertThatThrownBy(() -> client.readRetainedAdmissionOutcomeWithinCaller(request, operation))
           .isInstanceOfSatisfying(
               StatusRuntimeException.class,
               failure ->
                   assertThat(failure.getStatus().getCode())
                       .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
-      assertThat(live.isExpired()).isFalse();
+      assertThat(clock.millis()).isLessThan(cutoff);
       assertThat(channelFactory.callsCreated).hasValue(0);
       assertThat(reads).hasValue(0);
 
-      dispatchTime.set(cutoff - 1);
+      var freshOperation = testDeadline(elapsedMillis).withWallLimit(clock, cutoff);
       assertThatThrownBy(
-              () -> client.readRetainedAdmissionOutcomeWithinCaller(request, cutoff, live))
+              () -> client.readRetainedAdmissionOutcomeWithinCaller(request, freshOperation))
           .isInstanceOf(AccountTenantCapacityClient.CapacityRefusedException.class);
       assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(reads).hasValue(1);
@@ -1369,9 +1363,10 @@ class AccountTenantCapacityClientMtlsTest {
                         assertThat(failure.getStatus().getCode())
                             .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
             assertThat(reads).hasValue(0);
+            var recoveryDeadline = OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE);
             assertThat(
                     expired.call(
-                        () -> restarted.readRetainedAdmissionDenial(request, readDeadline)))
+                        () -> restarted.readRetainedAdmissionDenial(request, recoveryDeadline)))
                 .isEqualTo(new Refusal(code, denialId));
           } finally {
             scheduler.shutdownNow();
@@ -1506,17 +1501,13 @@ class AccountTenantCapacityClientMtlsTest {
     AtomicInteger calls = new AtomicInteger();
     AtomicLong observedNanos = new AtomicLong();
     var channelFactory = new CallOptionsCapturingChannelFactory();
-    var beforeBudgetSample = new AtomicReference<Deadline>();
+    var beforeEpochProjection = new AtomicReference<Deadline>();
     var claimMonotonicDeadline = new AtomicReference<Deadline>();
-    var atClaimCallback = new AtomicReference<Deadline>();
+    var afterEpochProjection = new AtomicReference<Deadline>();
     var clock = mock(Clock.class);
     long now = CapacityAdmissionTestFixture.NOW.toEpochMilli();
     when(clock.instant()).thenReturn(CapacityAdmissionTestFixture.NOW);
-    when(clock.millis())
-        .thenAnswer(invocation -> {
-          beforeBudgetSample.set(Deadline.after(0, TimeUnit.NANOSECONDS));
-          return now;
-        });
+    when(clock.millis()).thenReturn(now);
     // Warm the channel, then reset the sample before the measured RPC.
     Server server = server("account", calls, false, observedNanos, new AtomicBoolean(true));
     var scheduler = Executors.newSingleThreadScheduledExecutor();
@@ -1539,11 +1530,12 @@ class AccountTenantCapacityClientMtlsTest {
             context.call(() ->
                 client.commitWithOwnedSendBoundary(
                     request,
-                    now + explicitMillis,
-                    (deadline, monotonic) -> {
-                      claimMonotonicDeadline.set(monotonic);
-                      atClaimCallback.set(Deadline.after(0, TimeUnit.NANOSECONDS));
-                      sendClaimDeadline.set(deadline);
+                    OperationDeadline.start(clock, now + explicitMillis),
+                    deadline -> {
+                      claimMonotonicDeadline.set(deadline.toGrpcDeadline());
+                      beforeEpochProjection.set(Deadline.after(0, TimeUnit.NANOSECONDS));
+                      sendClaimDeadline.set(deadline.toEpochCutoff(clock));
+                      afterEpochProjection.set(Deadline.after(0, TimeUnit.NANOSECONDS));
                       return new AccountTenantCapacityClient.SendClaim(
                           AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, ignored -> {});
                     }));
@@ -1562,11 +1554,11 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(captured).isNotNull().isSameAs(claimMonotonicDeadline.get());
       assertThat(captured.isBefore(earliest)).isFalse();
       assertThat(latest.isBefore(captured)).isFalse();
-      // The budget sample lies between the wall-clock read and the callback. Milliseconds
-      // can truncate less than one millisecond of the selected RPC budget.
+      // Bracket the explicit epoch projection. Later evidence-clock reads are unrelated.
+      // The projection can truncate less than one millisecond of the selected RPC budget.
       long claimMillis = sendClaimDeadline.get() - now;
-      var earliestClaim = beforeBudgetSample.get().offset(claimMillis, TimeUnit.MILLISECONDS);
-      var latestClaim = atClaimCallback.get().offset(claimMillis + 1, TimeUnit.MILLISECONDS);
+      var earliestClaim = beforeEpochProjection.get().offset(claimMillis, TimeUnit.MILLISECONDS);
+      var latestClaim = afterEpochProjection.get().offset(claimMillis + 1, TimeUnit.MILLISECONDS);
       assertThat(captured.isBefore(earliestClaim)).isFalse();
       assertThat(latestClaim.isBefore(captured)).isFalse();
     } finally {
@@ -2097,6 +2089,17 @@ class AccountTenantCapacityClientMtlsTest {
         }) {
       close.get(8, TimeUnit.SECONDS);
     }
+  }
+
+  private static OperationDeadline testDeadline(AtomicLong elapsedMillis) {
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return TimeUnit.MILLISECONDS.toNanos(elapsedMillis.get());
+          }
+        };
+    return ReflectionTestUtils.invokeMethod(OperationDeadline.class, "testing", ticker);
   }
 
   private static final class BlockingReloadChannelFactory extends GrpcChannelFactory {

@@ -36,6 +36,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Re
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaim;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
@@ -128,6 +129,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Result result,
       long deadline,
       CurrentOwner expectedOwner) {
+    return bind(source, request, result, OperationDeadline.start(clock, deadline), expectedOwner);
+  }
+
+  OriginalNewCapacityExecution bind(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      Result result,
+      OperationDeadline deadline,
+      CurrentOwner expectedOwner) {
     if (budget == null)
       return within(
           deadline, owner -> owner.bind(source, request, result, deadline, expectedOwner));
@@ -151,6 +161,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       long deadline) {
+    return requireRequestBinding(source, request, OperationDeadline.start(clock, deadline));
+  }
+
+  CurrentOwner requireRequestBinding(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      OperationDeadline deadline) {
     noSql();
     if (budget == null)
       return within(deadline, owner -> owner.requireRequestBinding(source, request, deadline));
@@ -165,6 +182,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     if (selected.fence() != source.regionAcknowledgement().executorFence().longValueExact())
       throw unavailable();
     return selected;
+  }
+
+  CurrentOwner requireRequestBinding(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      long deadline,
+      Deadline admissionDeadline) {
+    return requireRequestBinding(
+        source, request, OperationDeadline.start(clock, deadline).withLimit(admissionDeadline));
   }
 
   private static void requireExactRequest(
@@ -205,6 +231,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Request request,
       CanonicalGameplayRegionLeaseOwner.Installation installation,
       long deadline) {
+    return reconcileAbortedDenial(
+        decision, request, installation, OperationDeadline.start(clock, deadline));
+  }
+
+  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge reconcileAbortedDenial(
+      CanonicalGameplayAdmissionDecision decision,
+      Request request,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      OperationDeadline deadline) {
     OriginalNewCapacityExecution.requireOriginalNewRequest(request);
     var installed = installation.status;
     var identity = decision.candidate();
@@ -269,6 +304,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       long deadline) {
+    return requireCommittedRequest(source, request, OperationDeadline.start(clock, deadline));
+  }
+
+  CommittedCapacitySource requireCommittedRequest(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      OperationDeadline deadline) {
     if (budget == null) {
       return within(deadline, owner -> owner.requireCommittedRequest(source, request, deadline));
     }
@@ -328,6 +370,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Request request,
       CurrentOwner selected,
       long deadline) {
+    return precharge(source, request, selected, OperationDeadline.start(clock, deadline));
+  }
+
+  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge precharge(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      OperationDeadline deadline) {
     if (budget == null)
       return within(deadline, owner -> owner.precharge(source, request, selected, deadline));
     budget.check();
@@ -373,6 +423,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CurrentOwner selected,
       long deadline,
       Deadline rpcDeadline) {
+    return authorizeAccountSendOwned(
+        source, request, selected, OperationDeadline.start(clock, deadline).withLimit(rpcDeadline));
+  }
+
+  SendClaim authorizeAccountSendOwned(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      OperationDeadline deadline) {
     noSql();
     var finish = new AtomicReference<Consumer<Boolean>>(ignored -> {});
     var acknowledged = new AtomicReference<CanonicalGameplayCapacityEvidenceBudget.SendDecision>();
@@ -384,17 +443,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                         dsl, redis, scripts, clock, tags, scoped, null)
                     .retainAccountSendClaim(source, request, selected, acknowledged::set),
-            rpcDeadline,
             result -> result != null && result.disposition() == SendDisposition.AUTHORIZE_NEW,
             acknowledged::get,
             (settlement, abandoned) -> {
               var owner =
                   new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                       dsl, redis, scripts, clock, tags, settlement, null);
-              long settlementDeadline = settlement.absoluteDeadlineMillis();
               while (true) {
                 try {
-                  owner.retainSkippedSend(source, request, selected, settlementDeadline);
+                  owner.retainSkippedSend(source, request, selected, settlement.deadline());
                   break;
                 } catch (DataAccessException | SkippedSendOwnerPaused failure) {
                   // Replay only the exact local CAS within the inherited permit and deadline.
@@ -446,6 +503,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Request request,
       CurrentOwner selected,
       long deadline) {
+    return findExistingCharge(source, request, selected, OperationDeadline.start(clock, deadline));
+  }
+
+  CanonicalGameplayCapacityEvidenceBudget.RetainedCharge findExistingCharge(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      OperationDeadline deadline) {
     return within(
         deadline,
         owner -> {
@@ -471,7 +536,20 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       CurrentOwner selected,
-      long deadline) {
+      long deadline,
+      Deadline admissionDeadline) {
+    requireClaimedDenialSource(
+        source,
+        request,
+        selected,
+        OperationDeadline.start(clock, deadline).withLimit(admissionDeadline));
+  }
+
+  void requireClaimedDenialSource(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      OperationDeadline deadline) {
     withDenialCharge(
         source,
         request,
@@ -487,7 +565,22 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       Request request,
       CurrentOwner selected,
       Refusal denial,
-      long deadline) {
+      long deadline,
+      Deadline admissionDeadline) {
+    settleClaimedDeniedCharge(
+        source,
+        request,
+        selected,
+        denial,
+        OperationDeadline.start(clock, deadline).withLimit(admissionDeadline));
+  }
+
+  void settleClaimedDeniedCharge(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      Refusal denial,
+      OperationDeadline deadline) {
     withDenialCharge(
         source,
         request,
@@ -507,6 +600,15 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CurrentOwner selected,
       Refusal denial,
       long deadline) {
+    settleDeniedCharge(source, request, selected, denial, OperationDeadline.start(clock, deadline));
+  }
+
+  void settleDeniedCharge(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      Request request,
+      CurrentOwner selected,
+      Refusal denial,
+      OperationDeadline deadline) {
     withDenialCharge(
         source,
         request,
@@ -521,7 +623,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       CurrentOwner selected,
-      long deadline,
+      OperationDeadline deadline,
       java.util.function.BiConsumer<DSLContext, String> operation) {
     within(
         deadline,
@@ -549,7 +651,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       Request request,
       CurrentOwner selected,
-      long deadline) {
+      OperationDeadline deadline) {
     within(
         deadline,
         owner -> {
@@ -585,6 +687,22 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen,
       OriginalNewCapacityExecution execution,
       long deadline) {
+    authorize(
+        source,
+        template,
+        accountOpen,
+        issuerOpen,
+        execution,
+        OperationDeadline.start(clock, deadline));
+  }
+
+  void authorize(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayOriginalNewAuthenticatedSession.Template template,
+      CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
+      CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen,
+      OriginalNewCapacityExecution execution,
+      OperationDeadline deadline) {
     noSql();
     if (budget == null) {
       if (template == null) throw unavailable();
@@ -625,7 +743,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                     accountOpen,
                     issuerOpen,
                     execution,
-                    Math.min(deadline, budget.absoluteDeadlineMillis()));
+                    budget.deadline().withLimit(deadline));
       } catch (RuntimeException preparationFailure) {
         // Only an exact concurrent dispatcher can turn a preflight failure into read-only recovery.
         Record concurrentlyRetained = find(sql(), execution);
@@ -758,7 +876,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     exact(row, execution);
     Record transition = transition(execution);
     if ("COMMITTED".equals(transition.get("status", String.class))) {
-      retainCommittedBeforeCleanup(request, reservation, budget.absoluteDeadlineMillis());
+      retainCommittedBeforeCleanup(request, reservation, budget.deadline());
       // Successful positive reconciliation never authorizes the requested negative closure.
       throw unavailable();
     }
@@ -781,10 +899,9 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         sql(), execution, assignment.tenantGameplayTag());
     long result =
         scopedFinalOwner()
-            .closeCapacityExecutionOnce(
-                execution, candidate, assignment, budget.absoluteDeadlineMillis());
+            .closeCapacityExecutionOnce(execution, candidate, assignment, budget.deadline());
     if (result == CAPACITY_EXECUTION_COMMITTED_OBSERVED) {
-      retainCommittedBeforeCleanup(request, reservation, budget.absoluteDeadlineMillis());
+      retainCommittedBeforeCleanup(request, reservation, budget.deadline());
       throw unavailable();
     }
     if (result != CAPACITY_EXECUTION_CLOSED && result != CAPACITY_EXECUTION_CLOSED_OBSERVED)
@@ -835,11 +952,17 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
   }
 
   public Snapshot retainCommittedBeforeCleanup(Request request, Result reservation, long deadline) {
+    return retainCommittedBeforeCleanup(
+        request, reservation, OperationDeadline.start(clock, deadline));
+  }
+
+  public Snapshot retainCommittedBeforeCleanup(
+      Request request, Result reservation, OperationDeadline deadline) {
     noSql();
     if (budget == null)
       return within(
           deadline, owner -> owner.retainCommittedBeforeCleanup(request, reservation, deadline));
-    budget.check();
+    if (budget.deadline().withLimit(deadline).isExpired()) throw unavailable();
     Record row =
         sql()
             .fetchOne(
@@ -900,6 +1023,12 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
 
   void retainCommitted(
       CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.Readback actual, long deadline) {
+    retainCommitted(actual, OperationDeadline.start(clock, deadline));
+  }
+
+  void retainCommitted(
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.Readback actual,
+      OperationDeadline deadline) {
     noSql();
     if (budget == null) {
       within(
@@ -1226,10 +1355,26 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       long deadline,
       Runnable beforeApply) {
+    return fenceForTransfer(item, dispatch, OperationDeadline.start(clock, deadline), beforeApply);
+  }
+
+  TransferFence fenceForTransfer(
+      CanonicalGameplayRegionOwnerTransferRepository.Item item,
+      CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
+      OperationDeadline deadline) {
+    return fenceForTransfer(item, dispatch, deadline, null);
+  }
+
+  TransferFence fenceForTransfer(
+      CanonicalGameplayRegionOwnerTransferRepository.Item item,
+      CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
+      OperationDeadline deadline,
+      Runnable beforeApply) {
     if (budget == null)
       return within(
           deadline, owner -> owner.fenceForTransfer(item, dispatch, deadline, beforeApply));
-    budget.check();
+    var operation = budget.deadline().withLimit(deadline);
+    if (operation.isExpired()) throw unavailable();
     if (dispatch.hasReceipt(item)) {
       var execution = item.execution();
       Record retained = find(sql(), execution);
@@ -1241,19 +1386,19 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       if (!dispatch.sealed()) {
         var prepared =
             finalOwner.prepareTransferReceipt(
-                execution, item.candidate(), item.assignment(), dispatch, deadline);
+                execution, item.candidate(), item.assignment(), dispatch, operation);
         dispatch.seal(prepared);
       }
       long result =
           finalOwner.applyTransferReceipt(
-              execution, item.candidate(), item.assignment(), dispatch, deadline, beforeApply);
+              execution, item.candidate(), item.assignment(), dispatch, operation, beforeApply);
       if (result == CAPACITY_EXECUTION_COMMITTED_OBSERVED) {
-        retainCommittedBeforeCleanup(execution.request(), execution.reservation(), deadline);
+        retainCommittedBeforeCleanup(execution.request(), execution.reservation(), operation);
       } else if (result == CAPACITY_EXECUTION_CLOSED_OBSERVED) {
         retainObservedClosedForTransfer(item);
       } else if (result != CAPACITY_EXECUTION_FENCED_INDETERMINATE
           && result != CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED) throw unavailable();
-      return readTransferFence(item, deadline);
+      return readTransferFence(item, operation);
     }
     UUID dispatchId = dispatch.takeSubmission(item);
     if (dispatchId == null) {
@@ -1265,11 +1410,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       String state = text(physical.get("state"));
       if ("COMMITTED".equals(state)) {
         exactPhysicalBinding(physical, execution, state);
-        retainCommittedBeforeCleanup(execution.request(), execution.reservation(), deadline);
+        retainCommittedBeforeCleanup(execution.request(), execution.reservation(), operation);
       } else if ("CLOSED".equals(state)) {
         retainObservedClosedForTransfer(item);
       }
-      return readTransferFence(item, deadline);
+      return readTransferFence(item, operation);
     }
     var execution = item.execution();
     Record row = find(sql(), execution);
@@ -1277,23 +1422,18 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     exact(row, execution);
     CanonicalGameplayCapacityEvidenceBudget.requireCharge(
         sql(), execution, item.assignment().tenantGameplayTag());
-    if (beforeApply != null) beforeApply.run();
     long result =
         scopedFinalOwner()
             .fenceCapacityExecutionOnce(
-                execution,
-                item.candidate(),
-                item.assignment(),
-                dispatchId,
-                budget.absoluteDeadlineMillis());
+                execution, item.candidate(), item.assignment(), dispatchId, operation, beforeApply);
     if (result == CAPACITY_EXECUTION_COMMITTED_OBSERVED) {
       // Merely seeing a COMMITTED hash must not release old-generation custody.
-      retainCommittedBeforeCleanup(execution.request(), execution.reservation(), deadline);
+      retainCommittedBeforeCleanup(execution.request(), execution.reservation(), operation);
     } else if (result == CAPACITY_EXECUTION_CLOSED_OBSERVED) {
       retainObservedClosedForTransfer(item);
     } else if (result != CAPACITY_EXECUTION_FENCED_INDETERMINATE
         && result != CAPACITY_EXECUTION_FENCED_INDETERMINATE_OBSERVED) throw unavailable();
-    return readTransferFence(item, deadline);
+    return readTransferFence(item, operation);
   }
 
   private void retainObservedClosedForTransfer(
@@ -1325,8 +1465,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
   /** Read only. In particular, a lost/reset denying hash is never recreated by verification. */
   TransferFence readTransferFence(
       CanonicalGameplayRegionOwnerTransferRepository.Item item, long deadline) {
+    return readTransferFence(item, OperationDeadline.start(clock, deadline));
+  }
+
+  TransferFence readTransferFence(
+      CanonicalGameplayRegionOwnerTransferRepository.Item item, OperationDeadline deadline) {
     if (budget == null) return within(deadline, owner -> owner.readTransferFence(item, deadline));
-    budget.check();
+    var operation = budget.deadline().withLimit(deadline);
+    if (operation.isExpired()) throw unavailable();
     var execution = item.execution();
     Map<String, byte[]> physical = readExecution(execution, item.assignment().tenantGameplayTag());
     String state = text(physical.get("state"));
@@ -1391,7 +1537,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                   item.assignment(),
                   receipt,
                   committedMetadata,
-                  deadline,
+                  operation,
                   transferReceiptReader);
       long expected =
           switch (state) {
@@ -1735,18 +1881,25 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       long deadline,
       java.util.function.Function<CanonicalGameplayOriginalNewCapacityExecutionOwner, T>
           operation) {
+    return within(OperationDeadline.start(clock, deadline), operation);
+  }
+
+  private <T> T within(
+      OperationDeadline deadline,
+      java.util.function.Function<CanonicalGameplayOriginalNewCapacityExecutionOwner, T>
+          operation) {
     noSql();
     if (budget != null) {
       budget.check();
       return operation.apply(this);
     }
-    return CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-        clock,
-        deadline,
+    java.util.function.Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> scopedWork =
         scoped ->
             operation.apply(
                 new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-                    dsl, redis, scripts, clock, tags, scoped, null)));
+                    dsl, redis, scripts, clock, tags, scoped, null));
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock, deadline, scopedWork);
   }
 
   private static void exactPhysicalBinding(
