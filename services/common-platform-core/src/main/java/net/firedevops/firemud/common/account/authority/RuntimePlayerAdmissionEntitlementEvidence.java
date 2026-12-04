@@ -104,6 +104,7 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
           "worldLifecycleDigest",
           "worldCaptureId",
           "worldRowVersion");
+  private static final String PAID_DATABASE_DEADLINE = "paidReceiptDatabaseValidUntil";
   private final Snapshot membership;
   private final byte[] canonicalBytes;
 
@@ -150,7 +151,12 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
       throw invalid("Verified connect scope token hash required");
     exact(target, TARGET_FIELDS);
     exact(facts, FACT_FIELDS);
-    exact(source, SOURCE_FIELDS);
+    if (source.containsKey(PAID_DATABASE_DEADLINE)) {
+      if (source.size() != SOURCE_FIELDS.size() + 1 || !source.keySet().containsAll(SOURCE_FIELDS))
+        throw invalid("Exact player source fields required");
+    } else {
+      exact(source, SOURCE_FIELDS);
+    }
     if (!"PUBLIC_PRODUCTION".equals(target.get("targetClass"))
         || !"PRESEEDED_ONLY".equals(target.get("characterCreationPolicy"))
         || !peer.namespace().equals(target.get("targetNamespace"))
@@ -200,8 +206,14 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
     if (scopeExpiry.isBefore(validUntil)) validUntil = scopeExpiry;
     if ("PAID_HOSTING".equals(facts.get("sourceKind"))) {
       Instant providerDeadline = instant(source.get("paidReceiptValidUntil"));
+      if (source.containsKey(PAID_DATABASE_DEADLINE)) {
+        Instant databaseDeadline = instant(source.get(PAID_DATABASE_DEADLINE));
+        if (!evaluatedAt.isBefore(databaseDeadline) || databaseDeadline.isAfter(providerDeadline))
+          throw invalid("Paid database deadline must bound the original receipt");
+      }
       if (providerDeadline.isBefore(validUntil)) validUntil = providerDeadline;
-    } else if (source.get("paidReceiptValidUntil") != null) {
+    } else if (source.get("paidReceiptValidUntil") != null
+        || source.containsKey(PAID_DATABASE_DEADLINE)) {
       throw invalid("Demo evidence cannot assert a paid receipt deadline");
     }
     if (!evaluatedAt.isBefore(validUntil)) throw invalid("Player source validity expired");

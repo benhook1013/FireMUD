@@ -3,6 +3,11 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.zaxxer.hikari.HikariDataSource;
+import io.lettuce.core.KillArgs;
+import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisURI;
+import io.lettuce.core.codec.ByteArrayCodec;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -10,14 +15,18 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
+import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteContext;
@@ -226,15 +235,13 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       assertThat(proof.fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
       CanonicalGameplayBindingInventoryRepository.requireSettledCapacityCharges(
           proof.sql, original.transitionId());
-      // Once ABORTED commits, the locked PROVISIONAL check refuses any new charge for it.
+      // A previously aborted original refuses assignment before charge preparation. The
+      // concurrent-abort case below exercises the later locked PROVISIONAL gate separately.
       var afterAbort = proof.newControlledExecution();
-      // The locked PROVISIONAL check refuses before the budget's retained-origin rule is reached.
       assertThatThrownBy(() -> proof.precharge(afterAbort))
-          .isInstanceOf(RuntimeException.class)
-          .satisfies(refusal ->
-              assertThat(refusal.getStackTrace())
-                  .noneMatch(frame ->
-                      frame.getClassName().endsWith("CanonicalGameplayCapacityEvidenceBudget")));
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessageContaining(
+              "The persisted transition and candidate inventory do not form one exact target");
       assertThat(
               proof.sql.fetchCount(
                   org.jooq.impl.DSL.table("game_session_capacity_evidence_charge"),
@@ -464,7 +471,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               failure -> {
                 assertThat(failure.getSQLState()).isEqualTo("23514");
                 assertThat(failure.getMessage())
-                    .contains("Capacity evidence source or predecessor coverage is unavailable");
+                    .contains("Capacity evidence source is unavailable");
               });
 
       assertThat(
@@ -613,7 +620,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   @Test
   void settlementWaitsForUncommittedDispatchAndPreservesItsActiveCharge() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3);
+        var workerDataSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      DSLContext workerSql = DSL.using(workerDataSource, SQLDialect.POSTGRES);
       var original = proof.execution;
       proof.authorizeAccountSend(original);
       var denial = new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, UUID.randomUUID());
@@ -626,7 +635,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var blockerPid = new AtomicInteger();
       Future<?> dispatch =
           executor.submit(() ->
-              proof.sql.transaction(configuration -> {
+              workerSql.transaction(configuration -> {
                 DSLContext transaction = DSL.using(configuration);
                 transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
                 proof.insertExecution(transaction, original, "INSTALL_DISPATCHED", null);
@@ -646,7 +655,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         Future<?> settlement =
             executor.submit(() ->
                 assertThatThrownBy(() ->
-                        proof.sql.transaction(configuration -> {
+                        workerSql.transaction(configuration -> {
                           var transaction = DSL.using(configuration);
                           transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
                           CanonicalGameplayCapacityEvidenceBudget.settleDenied(
@@ -670,10 +679,13 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                 proof
                     .sql
                     .fetchSingle(
-                        "SELECT account_denial_id FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                        "SELECT account_send_state, account_denial_id, account_unsent_released_at"
+                            + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
                         original.request().admissionAttemptId())
-                    .get(0))
-            .isNull();
+                    .intoMap())
+            .containsEntry("account_send_state", "MAY_HAVE_SENT")
+            .containsEntry("account_denial_id", null)
+            .containsEntry("account_unsent_released_at", null);
       } finally {
         release.countDown();
       }
@@ -690,7 +702,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         var raw = credential.template();
         var template = raw.bindCapacityExecution(proof.execution);
         var gate = new RegionRowLockGate();
-        ExecutorService executor = Executors.newFixedThreadPool(2)) {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        var repeatableReadSource = new HikariDataSource()) {
       var account = proof.controlledAccountOpen();
       var issuer = proof.issuerOpen();
       proof.authorizeAccountSend(proof.execution);
@@ -707,22 +720,15 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                       transferDeadline()));
       gate.awaitLock();
 
-      var repeatableReadSource =
-          new DriverManagerDataSource() {
-            @Override
-            public java.sql.Connection getConnection() throws java.sql.SQLException {
-              java.sql.Connection connection = super.getConnection();
-              connection.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ);
-              return connection;
-            }
-          };
       repeatableReadSource.setDriverClassName(postgresContainer().getDriverClassName());
       String url = postgresContainer().getJdbcUrl();
       String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
-      repeatableReadSource.setUrl(
+      repeatableReadSource.setJdbcUrl(
           url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema);
       repeatableReadSource.setUsername(postgresContainer().getUsername());
       repeatableReadSource.setPassword(postgresContainer().getPassword());
+      repeatableReadSource.setTransactionIsolation("TRANSACTION_REPEATABLE_READ");
+      repeatableReadSource.setMaximumPoolSize(2);
       var repeatableReadTransfers =
           new CanonicalGameplayRegionOwnerTransferRepository(
               DSL.using(repeatableReadSource, SQLDialect.POSTGRES), proof.clock, proof.tags);
@@ -1150,9 +1156,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
     String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
     try (var connection =
         java.sql.DriverManager.getConnection(
-            postgresContainer().getJdbcUrl(),
-            postgresContainer().getUsername(),
-            postgresContainer().getPassword())) {
+            rawWorkerUrl(), postgresContainer().getUsername(), postgresContainer().getPassword())) {
       connection.setSchema(schema);
       connection.setAutoCommit(false);
       DSLContext tx = DSL.using(connection, SQLDialect.POSTGRES);
@@ -1282,7 +1286,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   @Test
   void lateTransferVerificationWaitsOnAlreadyCompletedLockedParentThenIsRefused() throws Exception {
     try (var proof = new TransferSqlProof();
+        var workerDataSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newSingleThreadExecutor()) {
+      DSLContext workerSql = DSL.using(workerDataSource, SQLDialect.POSTGRES);
       proof.seedUndeliveredDispatch(proof.execution);
       UUID transferId = proof.begin();
       proof.captureAndFence(transferId);
@@ -1305,7 +1311,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
       try (var terminalLock =
           java.sql.DriverManager.getConnection(
-              postgresContainer().getJdbcUrl(),
+              rawWorkerUrl(),
               postgresContainer().getUsername(),
               postgresContainer().getPassword())) {
         terminalLock.setSchema(schema);
@@ -1331,7 +1337,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         Future<String> lateVerification =
             executor.submit(() -> {
               try {
-                proof.sql.execute(
+                workerSql.execute(
                     "UPDATE game_session_region_owner_transfer_item SET verified_round=?"
                         + " WHERE transfer_id=? AND target_ordinal=0",
                     lateRound,
@@ -1373,7 +1379,26 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
 
   @Test
   void acknowledgedBridgeRetryWaitsBeforeTransitionWhileAuthorizationOwnsRegion() throws Exception {
-    try (var proof = new TransferSqlProof();
+    var recordingReplayLocks = new AtomicBoolean();
+    var replayLocks = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    org.jooq.impl.DefaultExecuteListener replayLockObserver =
+        new org.jooq.impl.DefaultExecuteListener() {
+          @Override
+          public void executeStart(ExecuteContext context) {
+            String query = context.sql();
+            if (!recordingReplayLocks.get() || query == null) {
+              return;
+            }
+            if (query.contains("game_session_region_runtime_status")
+                && (query.endsWith("FOR SHARE") || query.endsWith("FOR UPDATE"))) {
+              replayLocks.add("region");
+            } else if (query.contains("game_session_canonical_binding_transition")
+                && query.endsWith("FOR UPDATE")) {
+              replayLocks.add("transition");
+            }
+          }
+        };
+    try (var proof = new TransferSqlProof(replayLockObserver);
         var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(
                 proof.admission.candidate(), Clock.systemUTC());
@@ -1396,11 +1421,16 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                       proof.execution,
                       transferDeadline()));
       gate.awaitLock();
+      recordingReplayLocks.set(true);
       Future<?> replay = executor.submit(proof::replayBridge);
       try {
         assertDatabaseWaitsFor(proof.sql, gate.backendPid());
         assertThat(replay.isDone()).isFalse();
+        assertThat(replayLocks)
+            .as("bridge replay requests the region lock before the transition lock")
+            .containsExactly("region");
       } finally {
+        recordingReplayLocks.set(false);
         gate.release();
       }
       authorization.get(10, TimeUnit.SECONDS);
@@ -1505,6 +1535,163 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @SuppressWarnings("unchecked")
+  void retainedTransferReadbackDisconnectBeforeCommitKeepsPredecessor(boolean duringFinalChecks)
+      throws Exception {
+    try (var proof = new TransferSqlProof();
+        var administrator =
+            RedisClient.create(RedisURI.create(REDIS.getHost(), REDIS.getMappedPort(6379)));
+        var redis = administrator.connect(ByteArrayCodec.INSTANCE)) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID transfer = proof.begin();
+      assertThat(proof.captureAndFence(transfer)).hasSize(1);
+      proof.verifyPage(transfer);
+      boolean verified =
+          proof.transfers.within(
+              transferDeadline(), ignored -> proof.transfers.finishVerification(transfer));
+      assertThat(verified).isTrue();
+
+      var killedClients = new java.util.concurrent.atomic.AtomicReference<Long>();
+      var checkedDisconnectedReader = new AtomicBoolean();
+      Runnable disconnect =
+          () ->
+              killedClients.set(
+                  redis.sync().clientKill(KillArgs.Builder.user("gamesession_coord_app")));
+      var disconnectAfterOwnerWrite =
+          ExecuteListener.onExecuteEnd(context -> {
+            String statement = context.sql();
+            if (!duringFinalChecks
+                && statement != null
+                && statement.startsWith("UPDATE game_session_region_runtime_status")
+                && killedClients.get() == null) {
+              disconnect.run();
+            }
+          });
+      var installationSql =
+          DSL.using(
+              proof
+                  .sql
+                  .configuration()
+                  .derive(new DefaultExecuteListenerProvider(disconnectAfterOwnerWrite)));
+      var observedRedis = org.mockito.Mockito.mock(RedisClient.class);
+      org.mockito.Mockito.when(observedRedis.connect(ByteArrayCodec.INSTANCE))
+          .thenAnswer(ignored -> {
+            var actual = proof.redis.connect(ByteArrayCodec.INSTANCE);
+            return (io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>)
+                java.lang.reflect.Proxy.newProxyInstance(
+                    actual.getClass().getClassLoader(),
+                    new Class<?>[] {io.lettuce.core.api.StatefulRedisConnection.class},
+                    (proxy, method, arguments) -> {
+                      if (killedClients.get() != null && method.getName().equals("isOpen")) {
+                        checkedDisconnectedReader.set(true);
+                      }
+                      try {
+                        return method.invoke(actual, arguments);
+                      } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                      }
+                    });
+          });
+      var coordinator =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              installationSql,
+              proof.clock,
+              proof.transfers,
+              new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                  proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags),
+              proof.receiver);
+      var preparation =
+          new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql)
+              .findTimelinePreparation(proof.scope)
+              .orElseThrow();
+      assertThatThrownBy(() ->
+              coordinator.install(
+                  transfer,
+                  proof.scope,
+                  proof.prior,
+                  "e".repeat(64),
+                  "game-session-service",
+                  "sql-proof-successor",
+                  transferDeadline(),
+                  null,
+                  preparation,
+                  null,
+                  budget -> budget::check,
+                  budget -> {
+                    budget.check();
+                    if (duringFinalChecks) disconnect.run();
+                  }))
+          .isInstanceOf(IllegalStateException.class);
+
+      assertThat(killedClients).hasValue(1L);
+      assertThat(checkedDisconnectedReader).isTrue();
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+      assertThat(proof.transfers.readCurrent(transfer, 0).controlState()).isEqualTo("FROZEN");
+      var installed = proof.install(transfer);
+      assertThat(installed.ownerInstanceId()).isEqualTo("sql-proof-successor");
+      assertThat(installed.leaseTokenCorrelation()).isEqualTo("e".repeat(64));
+      assertThat(installed.executorFence()).isGreaterThan(proof.prior.executorFence());
+      assertThat(proof.transfers.readCurrent(transfer, 0).controlState()).isEqualTo("COMPLETED");
+      assertThat(installed).isEqualTo(proof.currentOwner());
+    }
+  }
+
+  @Test
+  void successorGrantLossAfterFreezeInsertRollsBackBeforeCommit() throws Exception {
+    try (var proof = new TransferSqlProof();
+        var gate = new TransferInsertGate();
+        var administrator =
+            RedisClient.create(RedisURI.create(REDIS.getHost(), REDIS.getMappedPort(6379)));
+        var redis = administrator.connect(ByteArrayCodec.INSTANCE);
+        ExecutorService worker = Executors.newSingleThreadExecutor()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      var original = proof.region.installation();
+      byte[] leaseKey = ascii(original.grant.key());
+      assertThat(redis.sync().pexpire(leaseKey, 0)).isTrue();
+      var guardedTransfers = proof.transfers(gate.attach(proof.sql));
+      var receiver =
+          new CanonicalGameplayControlledRegionTransferObservationFixture(proof.clock)
+              .receiver(guardedTransfers, proof.tags);
+      var coordinator =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql, proof.clock, guardedTransfers, proof.capacity(proof.sql), receiver);
+
+      var handoff =
+          worker.submit(() ->
+              CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
+                  proof.sql,
+                  proof.redis,
+                  proof.coordinationUri,
+                  RedisScriptCatalog.fromContributions(
+                      List.of(new CanonicalGameplayRegionLeaseRedisScriptContribution())),
+                  original,
+                  proof.upstream.resolver,
+                  coordinator,
+                  transferDeadline()));
+      try {
+        gate.awaitInsert();
+        assertThat(redis.sync().get(leaseKey)).isNotEmpty();
+        assertThat(redis.sync().pexpire(leaseKey, 0)).isTrue();
+      } finally {
+        gate.release();
+      }
+
+      assertThatThrownBy(() -> handoff.get(10, TimeUnit.SECONDS))
+          .isInstanceOf(ExecutionException.class)
+          .hasCauseInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
+          .hasRootCauseMessage("Canonical Game Session region lease is unavailable");
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle("SELECT count(*) FROM game_session_region_owner_transfer")
+                  .get(0, Long.class))
+          .isZero();
+    }
+  }
+
   @Test
   void lostCreateReplyKeepsOneOriginalIntent() throws Exception {
     try (var proof = new TransferSqlProof()) {
@@ -1547,7 +1734,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   @Test
   void postgresSerializesTheLastTransferParentAcrossRegionsOfTheSameTenant() throws Exception {
     try (var proof = withTransferHistoryBudget(1, 2);
+        var workerDataSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      DSLContext workerSql = DSL.using(workerDataSource, SQLDialect.POSTGRES);
       proof.seedUndeliveredDispatch(proof.execution);
       var otherScope =
           new CanonicalGameplayRegionRuntimeStatusRepository.Source(
@@ -1599,7 +1788,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var second =
           executor.submit(() ->
               assertTransferHistoryGuard(
-                  () -> proof.insertRawFrozenTransfer(proof.sql, otherScope, otherPrior),
+                  () -> proof.insertRawFrozenTransfer(workerSql, otherScope, otherPrior),
                   "Transfer history is exhausted"));
       try {
         assertDatabaseWaitsFor(proof.sql, blockerPid.get());
@@ -1635,6 +1824,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String frozen = proof.transferImage(transfer);
       String successor = "sql-proof-successor";
       String lease = "e".repeat(64);
+      var reachedCommit = new java.util.concurrent.atomic.AtomicBoolean();
       assertThatThrownBy(() ->
               proof.sql.transaction(configuration -> {
                 DSLContext transaction = DSL.using(configuration);
@@ -1670,6 +1860,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                               proof.prior.regionEpoch()))
                       .isEqualTo(1);
                 }
+                reachedCommit.set(true);
               }))
           .rootCause()
           .isInstanceOfSatisfying(
@@ -1680,6 +1871,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                 assertThat(failure.getServerErrorMessage().getMessage())
                     .isEqualTo("Region transfer completion lacks its exact installed successor");
               });
+      assertThat(reachedCommit).as("transaction callback reached the commit boundary").isTrue();
       assertThat(proof.transferImage(transfer)).isEqualTo(frozen);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
 
@@ -1737,6 +1929,27 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       String items = proof.itemImage(transfer);
 
       var secondItem = captured.getLast();
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer_item"
+                      + " SET fence_dispatch_id=?,fence_dispatch_incarnation=?"
+                      + " WHERE transfer_id=? AND target_ordinal=? AND execution_digest=?",
+                  UUID.randomUUID(),
+                  incarnation,
+                  transfer,
+                  secondItem.ordinal(),
+                  secondItem.execution().digest()))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(failure.getMessage())
+                    .contains("First fence dispatch requires empty preparation custody");
+              });
+      assertThat(proof.transferImage(transfer)).isEqualTo(pinned);
+      assertThat(proof.itemImage(transfer)).isEqualTo(items);
+
       String differentIncarnation = "sha256:" + "0".repeat(64);
       assertThat(differentIncarnation).isNotEqualTo(incarnation);
       assertThatThrownBy(() ->
@@ -1879,6 +2092,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           "UPDATE game_session_region_owner_transfer SET incarnation_digest=? WHERE transfer_id=?",
           digest,
           second);
+      String boundItem = proof.itemImage(second);
+      assertThatThrownBy(() -> proof.sql.execute(receiptSql, other, digest, digest, digest, second))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("requires a recorded dispatch or an earlier exact receipt");
+      assertThat(proof.itemImage(second)).isEqualTo(boundItem);
       assertThat(proof.sql.execute(receiptSql, readback, digest, digest, digest, second))
           .isEqualTo(1);
     }
@@ -1888,5 +2106,16 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   private String rawWorkerUrl() {
     String url = postgresContainer().getJdbcUrl();
     return url + (url.contains("?") ? "&" : "?") + "connectTimeout=3&socketTimeout=30";
+  }
+
+  private HikariDataSource boundedWorkerDataSource(TransferSqlProof proof) {
+    var dataSource = new HikariDataSource();
+    dataSource.setDriverClassName(postgresContainer().getDriverClassName());
+    dataSource.setJdbcUrl(rawWorkerUrl());
+    dataSource.setUsername(postgresContainer().getUsername());
+    dataSource.setPassword(postgresContainer().getPassword());
+    dataSource.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
+    dataSource.setMaximumPoolSize(2);
+    return dataSource;
   }
 }

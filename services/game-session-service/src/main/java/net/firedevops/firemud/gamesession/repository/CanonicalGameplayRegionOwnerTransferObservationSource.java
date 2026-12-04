@@ -33,16 +33,6 @@ interface CanonicalGameplayRegionOwnerTransferObservationSource {
 
   /** Independent topology read; SQL implementations retain their operation's admitted budget. */
   default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-      UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags) {
-    return tags.readAssignmentForRetainedCapacityExecution(transitionId);
-  }
-
-  default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-      UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags, long deadline) {
-    return readAssignment(transitionId, tags);
-  }
-
-  default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
       UUID transitionId,
       CanonicalGameplayTenantGameplayTagRepository tags,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {

@@ -3,15 +3,20 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import com.stripe.exception.ApiConnectionException;
 import com.stripe.exception.StripeException;
 import com.stripe.model.StripeObject;
 import com.stripe.net.ApiMode;
 import com.stripe.net.ApiResource.RequestMethod;
 import com.stripe.net.BaseAddress;
+import com.stripe.net.HttpHeaders;
 import com.stripe.net.RequestOptions;
+import com.stripe.net.StripeResponse;
 import com.stripe.net.StripeResponseGetter;
 import de.mkammerer.argon2.Argon2Factory;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -27,19 +32,24 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.sql.DataSource;
+import net.firedevops.firemud.accountservice.client.StripeFirstInvoiceHttpClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
@@ -308,7 +318,14 @@ public final class CanonicalHostingSubscriptionTestFixture {
             lifecycleRepository,
             observer,
             new AccountGameplayAdmissionPaidSource(
-                catalog, clock, Duration.ofSeconds(1), limits, policy, observer, namespace, false),
+                catalog,
+                clock,
+                Duration.ofSeconds(1),
+                limits,
+                policy,
+                transport.boundedObserver(clock),
+                namespace,
+                false),
             source);
     fixture.providerStatus("active");
     return fixture;
@@ -387,7 +404,32 @@ public final class CanonicalHostingSubscriptionTestFixture {
       String providerId,
       MutableClock clock,
       AccountHostingSubscriptionLifecycleRepository lifecycle) {
+    return prepareFirstInvoice(
+        checkoutDirectory,
+        source,
+        dsl,
+        transaction,
+        creation,
+        instrument,
+        providerId,
+        clock,
+        lifecycle,
+        creation.createdAt());
+  }
+
+  public static FirstInvoiceCheckout prepareFirstInvoice(
+      Path checkoutDirectory,
+      DataSource source,
+      DSLContext dsl,
+      TransactionTemplate transaction,
+      AccountSubscriptionCreationRecord creation,
+      AccountPaymentInstrumentRecord instrument,
+      String providerId,
+      MutableClock clock,
+      AccountHostingSubscriptionLifecycleRepository lifecycle,
+      Instant providerSubscriptionCreatedAt) {
     Objects.requireNonNull(checkoutDirectory, "test-owned checkout directory required");
+    AccountControlUiKeyring keyring = createCheckoutKeyring(checkoutDirectory);
     in(
         transaction,
         () -> {
@@ -405,11 +447,13 @@ public final class CanonicalHostingSubscriptionTestFixture {
         });
     var claim =
         in(transaction, () -> lifecycle.claim(creation.requestId(), 1, UUID.randomUUID()).claim());
-    clock.advanceToAtLeast(claim.claimedAt());
+    clock.alignToClaim(claim.claimedAt());
     var prepared =
         in(transaction, () -> lifecycle.prepareProviderDispatch(claim, UUID.randomUUID()));
     var dispatch = in(transaction, () -> lifecycle.readProviderDispatch(prepared));
-    var transport = new ControlledFirstInvoiceTransport(creation, instrument, providerId);
+    var transport =
+        new ControlledFirstInvoiceTransport(
+            creation, instrument, providerId, false, clock, providerSubscriptionCreatedAt);
     var provider =
         new StripeHostingFirstInvoicePaymentClient(
             new com.stripe.StripeClient(transport),
@@ -426,19 +470,35 @@ public final class CanonicalHostingSubscriptionTestFixture {
       var invoice =
           in(transaction, () -> payments.retainAwaitingPayment(dispatch, providerId, observed));
       return new FirstInvoiceCheckout(
-          checkoutDirectory,
-          source,
-          dsl,
-          transaction,
-          clock,
-          payments,
-          provider,
-          transport,
-          invoice);
+          source, dsl, transaction, clock, payments, provider, transport, invoice, keyring);
     } catch (StripeException failure) {
       throw new IllegalStateException("Controlled existing-invoice capture failed", failure);
     }
   }
+
+  private static AccountControlUiKeyring createCheckoutKeyring(Path custodyRoot) {
+    try {
+      Path custody =
+          Files.createTempDirectory(custodyRoot, "hosting-first-invoice-test-only-custody-");
+      for (String purpose : List.of("encryption", "request-mac")) {
+        byte[] bytes = new byte[32];
+        Arrays.fill(bytes, (byte) (purpose.equals("encryption") ? 11 : 29));
+        Files.createDirectories(custody.resolve(purpose));
+        Files.writeString(
+            custody.resolve(purpose).resolve("keyring"),
+            "firemud-account-response-envelope-keyring-v1\nactive test1 "
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+                + "\n");
+      }
+      return new AccountControlUiKeyring(custody);
+    } catch (IOException failure) {
+      // JUnit owns any files created before the test keyrings were ready.
+      throw new IllegalStateException("Test-only custody setup failed", failure);
+    }
+  }
+
+  public record LegacyNoSendMarker(
+      UUID requestId, Instant observedAt, long claimTransactionId, long markerTransactionId) {}
 
   /**
    * Real payment/reauth owners with test-only policy, keys, primary password and signed transport.
@@ -454,10 +514,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final StripeHostingWebhookVerifier verifier;
     private final AccountRecentReauthenticationService reauthentication;
     private final AccountRepository accounts;
-    private String signedSuccessPayload;
 
     private FirstInvoiceCheckout(
-        Path checkoutDirectory,
         DataSource source,
         DSLContext dsl,
         TransactionTemplate transaction,
@@ -465,7 +523,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
         AccountHostingFirstInvoicePaymentRepository payments,
         StripeHostingFirstInvoicePaymentClient provider,
         ControlledFirstInvoiceTransport transport,
-        AccountHostingFirstInvoicePayment invoice) {
+        AccountHostingFirstInvoicePayment invoice,
+        AccountControlUiKeyring keyring) {
       this.dsl = dsl;
       this.transaction = transaction;
       this.clock = clock;
@@ -510,33 +569,16 @@ public final class CanonicalHostingSubscriptionTestFixture {
               null,
               null,
               manager);
-      try {
-        Path custody = Files.createTempDirectory(checkoutDirectory, "hosting-first-invoice-");
-        for (String purpose : List.of("encryption", "request-mac")) {
-          byte[] bytes = new byte[32];
-          Arrays.fill(bytes, (byte) (purpose.equals("encryption") ? 11 : 29));
-          Files.createDirectories(custody.resolve(purpose));
-          Files.writeString(
-              custody.resolve(purpose).resolve("keyring"),
-              "firemud-account-response-envelope-keyring-v1\nactive test1 "
-                  + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-                  + "\n");
-        }
-        reauthentication =
-            new AccountRecentReauthenticationService(
-                primary,
-                accounts,
-                generations,
-                new AccountRecentReauthenticationRepository(dsl),
-                new AccountRecentReauthenticationPolicyRepository(dsl),
-                manager,
-                clock,
-                new AccountControlUiResponseCryptography(
-                    new AccountControlUiKeyring(custody), clock));
-      } catch (IOException failure) {
-        // JUnit owns the containing directory even when checkout construction does not finish.
-        throw new IllegalStateException("Test-only custody setup failed", failure);
-      }
+      reauthentication =
+          new AccountRecentReauthenticationService(
+              primary,
+              accounts,
+              generations,
+              new AccountRecentReauthenticationRepository(dsl),
+              new AccountRecentReauthenticationPolicyRepository(dsl),
+              manager,
+              clock,
+              new AccountControlUiResponseCryptography(keyring, clock));
     }
 
     public AccountHostingFirstInvoicePayment invoice() {
@@ -551,16 +593,31 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return provider;
     }
 
+    public StripeHostingFirstInvoicePaymentClient providerForReadback(Clock observationClock) {
+      return new StripeHostingFirstInvoicePaymentClient(
+          new com.stripe.StripeClient(transport),
+          observationClock,
+          Duration.ofMillis(250),
+          Duration.ofSeconds(1));
+    }
+
     public StripeHostingWebhookVerifier verifier() {
       return verifier;
     }
 
+    public StripeHostingWebhookVerifier verifierForReadback(Clock observationClock) {
+      return new StripeHostingWebhookVerifier(WEBHOOK_SECRET, observationClock);
+    }
+
     public void status(String status) {
       transport.status = status;
+      if ("succeeded".equals(status)) {
+        transport.retainProviderSuccess(transport.intent(status));
+      }
     }
 
     public int confirmations() {
-      return transport.confirmations;
+      return transport.confirmations();
     }
 
     public int providerReads() {
@@ -581,6 +638,62 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return retainSignedSuccess();
     }
 
+    public void renewConsent(
+        AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
+        String password) {
+      UUID renewalId = UUID.randomUUID();
+      UUID evidenceId =
+          issueBillingEvidence(
+              password,
+              dispatch.requestId(),
+              renewalId,
+              dispatch.expectedRowVersion(),
+              dispatch.authorizationVersion(),
+              AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.FOLLOWUP_RENEWAL);
+      in(
+          transaction,
+          () -> {
+            var evidence =
+                reauthentication.requireCurrentBillingEvidenceLocked(
+                    evidenceId, invoice.ownerAccountId(), renewalId);
+            reauthentication.validateAndConsumeLocked(
+                evidence,
+                invoice.ownerAccountId(),
+                AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                renewalId);
+            return payments.renewAuthorization(
+                invoice.ownerAccountId(),
+                dispatch.requestId(),
+                renewalId,
+                invoice.subscriptionId(),
+                dispatch.expectedRowVersion(),
+                dispatch.authorizationVersion(),
+                invoice.digest(),
+                evidence);
+          });
+    }
+
+    public Instant authorizeProviderDispatch(
+        AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
+        AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {
+      Instant bearerExpiresAt = dispatch.validUntil().plusSeconds(60);
+      transaction.executeWithoutResult(ignored -> {
+        var evidence =
+            reauthentication.requireCurrentBillingEvidenceLocked(
+                dispatch.reauthenticationEvidenceId(),
+                invoice.ownerAccountId(),
+                dispatch.authorizationRequestId());
+        payments.authorizeClaimedDispatch(
+            dispatch,
+            claim,
+            invoice.ownerAccountId(),
+            evidence,
+            provider.confirmationTransportBudget(),
+            bearerExpiresAt);
+      });
+      return bearerExpiresAt;
+    }
+
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch authorize(
         String password) {
       var dispatch = prepareConfirmationDispatch(password);
@@ -592,15 +705,28 @@ public final class CanonicalHostingSubscriptionTestFixture {
                         () ->
                             in(
                                 transaction,
-                                () -> payments.claimCommand(dispatch, invoice.ownerAccountId())))
+                                () ->
+                                    payments.claimCommand(
+                                        dispatch,
+                                        invoice.ownerAccountId(),
+                                        provider.confirmationTransportBudget(),
+                                        dispatch.validUntil().plusSeconds(60))),
+                        claim -> authorizeProviderDispatch(dispatch, claim))
                     .status())
             .isEqualTo("succeeded");
-        assertThat(transport.confirmations).isOne();
+        assertThat(transport.confirmations()).isOne();
         assertThat(transport.lastConfirmationIdempotencyKey)
             .isEqualTo(dispatch.providerIdempotencyId().toString());
-        // Fix the event's provider creation time at the successful command response. Later
-        // delivery can sign these same event bytes with a fresh webhook timestamp.
-        signedSuccess();
+        UUID retainedProviderKey =
+            dsl.fetchSingle(
+                    "SELECT provider_idempotency_id FROM subscription_first_invoice_confirmations"
+                        + " WHERE request_id = ? AND subscription_id = ?",
+                    dispatch.requestId(),
+                    invoice.subscriptionId())
+                .get(0, UUID.class);
+        assertThat(transport.confirmationIdempotencyKey).isEqualTo(retainedProviderKey.toString());
+        assertThat(transport.lastConfirmationIdempotencyKey)
+            .isEqualTo(retainedProviderKey.toString());
         return dispatch;
       } catch (StripeException failure) {
         throw new IllegalStateException("Controlled confirmation failed", failure);
@@ -624,22 +750,26 @@ public final class CanonicalHostingSubscriptionTestFixture {
       if (!(clock instanceof MutableClock mutableClock))
         throw new IllegalStateException("Mutable test clock required");
       Instant originalClock = clock.instant();
-      // The fixture's 300-second age less 30 seconds of skew leaves five real seconds to claim.
-      Instant databaseNow =
-          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
-      mutableClock.advance(Duration.between(originalClock, databaseNow.minusSeconds(265)));
-      var dispatch = prepareConfirmationDispatch(password);
+      var dispatch = prepareConfirmationNearDatabaseExpiry(password);
       StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost observation;
       try {
         provider.confirm(
             dispatch,
             () -> {
               var claim =
-                  in(transaction, () -> payments.claimCommand(dispatch, invoice.ownerAccountId()));
+                  in(
+                      transaction,
+                      () ->
+                          payments.claimCommand(
+                              dispatch,
+                              invoice.ownerAccountId(),
+                              provider.confirmationTransportBudget(),
+                              dispatch.validUntil().plusSeconds(60)));
               if (claim == null) throw new IllegalStateException("Exact command claim required");
               mutableClock.advanceToAtLeast(dispatch.validUntil());
               return claim;
-            });
+            },
+            claim -> authorizeProviderDispatch(dispatch, claim));
         throw new IllegalStateException("The controlled confirm unexpectedly reached Stripe");
       } catch (StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost noSend) {
         observation = noSend;
@@ -656,60 +786,92 @@ public final class CanonicalHostingSubscriptionTestFixture {
       in(
           transaction,
           () -> {
-            payments.retainExpiredBeforePost(observation);
+            payments.retainNoSendBeforePost(observation);
             return true;
           });
       return observation;
     }
 
+    /**
+     * Registers the pre-1046.9.0.8 no-send evidence shape through its SQL guards. The real owner
+     * prepares the authorization; the historical claim and marker use their original columns in
+     * separate committed transactions so the migration can classify the retained marker.
+     */
+    public LegacyNoSendMarker registerLegacyNoSendMarker(String password) {
+      if (!(clock instanceof MutableClock mutableClock))
+        throw new IllegalStateException("Mutable test clock required");
+      var dispatch = prepareConfirmationNearDatabaseExpiry(password);
+      long claimTransactionId =
+          in(
+              transaction,
+              () -> {
+                dsl.execute(
+                    "INSERT INTO subscription_first_invoice_command_claims "
+                        + "(request_id, subscription_id, authorization_request_id, claimed_at) "
+                        + "VALUES (?, ?, ?, ?::timestamptz)",
+                    dispatch.requestId(),
+                    invoice.subscriptionId(),
+                    dispatch.authorizationRequestId(),
+                    OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC));
+                return dsl.fetchSingle(
+                        "SELECT created_transaction_id FROM subscription_first_invoice_command_claims "
+                            + "WHERE request_id = ?",
+                        dispatch.requestId())
+                    .get(0, Long.class);
+              });
+
+      dsl.execute(
+          "SELECT pg_sleep_until(?::timestamptz)",
+          OffsetDateTime.ofInstant(dispatch.validUntil(), ZoneOffset.UTC));
+      Instant observedAt =
+          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+      mutableClock.advanceToAtLeast(observedAt);
+      long markerTransactionId =
+          in(
+              transaction,
+              () -> {
+                dsl.execute(
+                    "INSERT INTO subscription_first_invoice_expired_before_post "
+                        + "(request_id, observed_at) VALUES (?, ?::timestamptz)",
+                    dispatch.requestId(),
+                    OffsetDateTime.ofInstant(observedAt, ZoneOffset.UTC));
+                return dsl.fetchSingle("SELECT txid_current()").get(0, Long.class);
+              });
+      if (claimTransactionId == markerTransactionId)
+        throw new IllegalStateException("Legacy no-send marker must follow its committed claim");
+      return new LegacyNoSendMarker(
+          dispatch.requestId(), observedAt, claimTransactionId, markerTransactionId);
+    }
+
+    public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch
+        prepareConfirmationNearDatabaseExpiry(String password) {
+      if (!(clock instanceof MutableClock mutableClock)) {
+        throw new IllegalStateException("Mutable test clock required");
+      }
+      Instant databaseNow =
+          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+      // The fixture's 300-second billing age less 30 seconds of skew leaves 18 seconds
+      // for real consent, transport-budget validation and command-claim commit.
+      mutableClock.advance(Duration.between(mutableClock.instant(), databaseNow.minusSeconds(252)));
+      return prepareConfirmationDispatch(password);
+    }
+
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch
         prepareConfirmationDispatch(String password, Runnable beforeConsent) {
       UUID requestId = UUID.randomUUID();
-      Account account =
-          in(
-              transaction,
-              () -> accounts.findByAccountUuidForUpdate(invoice.ownerAccountId()).orElseThrow());
       long expectedRowVersion =
           in(
               transaction,
               () -> payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()));
-      String controlledBearer = "controlled-first-invoice-owner";
-      var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
-      when(actor.accountId()).thenReturn(invoice.ownerAccountId());
-      var actors = mock(AccountControlUiActorService.class);
-      when(actors.withCurrentAccount(eq(controlledBearer), any()))
-          .thenAnswer(call -> {
-            java.util.function.Function<AccountControlUiActorService.AccountAuthenticatedActor, ?>
-                action = call.getArgument(1);
-            return in(transaction, () -> action.apply(actor));
-          });
-      // Only the checkout's real owner entry issues and binds a fresh billing proof. The
-      // unrelated lifecycle collaborator is unused; consent/dispatch remain controlled below.
-      var owner =
-          new AccountHostingFirstInvoicePaymentService(
-              actors,
-              reauthentication,
-              payments,
-              new StripeEventInboxRepository(dsl),
-              provider,
-              verifier,
-              mock(AccountHostingSubscriptionLifecycleService.class),
-              Objects.requireNonNull(transaction.getTransactionManager()));
       UUID evidenceId =
-          owner.reauthenticate(
-              controlledBearer,
-              invoice.subscriptionId(),
-              UUID.randomUUID(),
+          issueBillingEvidence(
+              password,
               requestId,
               requestId,
               expectedRowVersion,
               0L,
-              invoice.digest(),
-              invoice.expiresAt(),
               AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
-                  .INITIAL_CONFIRMATION,
-              account.getEmail(),
-              password);
+                  .INITIAL_CONFIRMATION);
       beforeConsent.run();
       var prepared =
           in(
@@ -734,6 +896,54 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return in(transaction, () -> payments.readDispatch(prepared, invoice.ownerAccountId()));
     }
 
+    private UUID issueBillingEvidence(
+        String password,
+        UUID originalRequestId,
+        UUID authorizationRequestId,
+        long expectedRowVersion,
+        long expectedAuthorizationVersion,
+        AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose authorizationPurpose) {
+      Account account =
+          in(
+              transaction,
+              () -> accounts.findByAccountUuidForUpdate(invoice.ownerAccountId()).orElseThrow());
+      String controlledBearer = "controlled-first-invoice-owner";
+      var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+      when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+      var actors = mock(AccountControlUiActorService.class);
+      when(actors.withCurrentAccount(eq(controlledBearer), any()))
+          .thenAnswer(call -> {
+            java.util.function.Function<AccountControlUiActorService.AccountAuthenticatedActor, ?>
+                action = call.getArgument(1);
+            return in(transaction, () -> action.apply(actor));
+          });
+      // Only the checkout's real owner entry issues and binds a fresh billing proof. The
+      // unrelated lifecycle collaborator is unused; consent/dispatch remain controlled below.
+      var owner =
+          new AccountHostingFirstInvoicePaymentService(
+              actors,
+              reauthentication,
+              payments,
+              new StripeEventInboxRepository(dsl),
+              provider,
+              verifier,
+              mock(AccountHostingSubscriptionLifecycleService.class),
+              Objects.requireNonNull(transaction.getTransactionManager()));
+      return owner.reauthenticate(
+          controlledBearer,
+          invoice.subscriptionId(),
+          UUID.randomUUID(),
+          authorizationRequestId,
+          originalRequestId,
+          expectedRowVersion,
+          expectedAuthorizationVersion,
+          invoice.digest(),
+          invoice.expiresAt(),
+          authorizationPurpose,
+          account.getEmail(),
+          password);
+    }
+
     /**
      * Signed success and independent paid readback may arrive after consumed authorization expires.
      */
@@ -749,29 +959,46 @@ public final class CanonicalHostingSubscriptionTestFixture {
       }
     }
 
-    public synchronized SignedSuccess signedSuccess() {
-      if (signedSuccessPayload == null) {
-        signedSuccessPayload = payloadAt(clock.instant());
+    public SignedSuccess signedSuccess() {
+      return signedSuccess(clock);
+    }
+
+    public SignedSuccess signedSuccess(Clock deliveryClock) {
+      String payload = transport.confirmedSuccessPayload.get();
+      if (payload == null) {
+        throw new IllegalStateException(
+            "A retained provider-success payload is required for signed success");
       }
-      return signWebhookPayload(signedSuccessPayload);
+      long deliveryTime = deliveryClock.instant().getEpochSecond();
+      return signWebhookPayload(payload, deliveryTime);
     }
 
-    public SignedSuccess signedSuccessAt(Instant createdAt) {
-      return signWebhookPayload(payloadAt(createdAt));
+    public SignedSuccess syntheticSignedSuccess() {
+      long deliveryTime = clock.instant().getEpochSecond();
+      return signWebhookPayload(transport.syntheticSuccessEvent(deliveryTime), deliveryTime);
     }
 
-    private String payloadAt(Instant createdAt) {
-      return "{\"id\":\"evt_"
-          + invoice.paymentIntentId().substring(3)
-          + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
-          + createdAt.getEpochSecond()
-          + ",\"livemode\":false,\"data\":{\"object\":"
-          + transport.intent("succeeded")
-          + "}}";
+    public SignedSuccess syntheticSignedSuccessAt(Instant createdAt) {
+      return signWebhookPayload(transport.syntheticSuccessEvent(createdAt.getEpochSecond()));
     }
 
     public SignedSuccess signWebhookPayload(String payload) {
-      String timestamp = Long.toString(clock.instant().getEpochSecond());
+      return signWebhookPayload(payload, clock.instant().getEpochSecond());
+    }
+
+    public SignedSuccess unconfirmedSignedSuccess() {
+      if (transport.confirmedSuccessPayload.get() != null) {
+        throw new IllegalStateException("Provisional success requires an unconfirmed invoice");
+      }
+      long deliveryTime = clock.instant().getEpochSecond();
+      String payload =
+          transport.successEvent(
+              "evt_provisional_" + deliveryTime + "_", deliveryTime, transport.intent("succeeded"));
+      return signWebhookPayload(payload, deliveryTime);
+    }
+
+    private SignedSuccess signWebhookPayload(String payload, long deliveryTime) {
+      String timestamp = Long.toString(deliveryTime);
       try {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(WEBHOOK_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
@@ -796,38 +1023,54 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final AccountPaymentInstrumentRecord instrument;
     private final String providerId, invoiceId, intentId;
     private final boolean terminalReadOnly;
+    private final Clock clock;
+    private final Instant providerSubscriptionCreatedAt;
     private String status = "requires_confirmation";
     private String terminalInvoiceStatus = "void";
     private String terminalIntentStatus = "canceled";
     private String terminalDirectIntentId;
-    private boolean terminalIntentUnassigned;
-    private long terminalAmountPaid;
-    private long terminalAmountRemaining;
-    private long terminalAmountReceived;
-    private int reads;
-    private final List<String> readPaths = new java.util.ArrayList<>();
+    private volatile boolean terminalIntentUnassigned;
+    private volatile TerminalAmounts terminalAmounts = new TerminalAmounts(0, 0, 0);
+    private final List<String> readPaths =
+        Collections.synchronizedList(new java.util.ArrayList<>());
     private Runnable duringRead;
-    private int confirmations;
+    private final AtomicInteger confirmations = new AtomicInteger();
+    private String confirmationIdempotencyKey;
     private String confirmationStatus = "succeeded";
     private boolean loseNextConfirmationResponse;
     private String lastConfirmationIdempotencyKey;
-
-    private ControlledFirstInvoiceTransport(
-        AccountSubscriptionCreationRecord creation,
-        AccountPaymentInstrumentRecord instrument,
-        String providerId) {
-      this(creation, instrument, providerId, false);
-    }
+    private final AtomicReference<String> confirmedSuccessPayload = new AtomicReference<>();
 
     public ControlledFirstInvoiceTransport(
         AccountSubscriptionCreationRecord creation,
         AccountPaymentInstrumentRecord instrument,
         String providerId,
         boolean terminalReadOnly) {
+      this(creation, instrument, providerId, terminalReadOnly, Clock.systemUTC());
+    }
+
+    private ControlledFirstInvoiceTransport(
+        AccountSubscriptionCreationRecord creation,
+        AccountPaymentInstrumentRecord instrument,
+        String providerId,
+        boolean terminalReadOnly,
+        Clock clock) {
+      this(creation, instrument, providerId, terminalReadOnly, clock, creation.createdAt());
+    }
+
+    private ControlledFirstInvoiceTransport(
+        AccountSubscriptionCreationRecord creation,
+        AccountPaymentInstrumentRecord instrument,
+        String providerId,
+        boolean terminalReadOnly,
+        Clock clock,
+        Instant providerSubscriptionCreatedAt) {
       this.creation = creation;
       this.instrument = instrument;
       this.providerId = providerId;
       this.terminalReadOnly = terminalReadOnly;
+      this.clock = clock;
+      this.providerSubscriptionCreatedAt = Objects.requireNonNull(providerSubscriptionCreatedAt);
       String suffix = creation.subscriptionId().toString().replace("-", "");
       invoiceId = "in_" + suffix;
       intentId = "pi_" + suffix;
@@ -835,11 +1078,11 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public int reads() {
-      return reads;
+      return readPaths.size();
     }
 
     public int confirmations() {
-      return confirmations;
+      return confirmations.get();
     }
 
     public List<String> readPaths() {
@@ -863,9 +1106,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public void terminalAmounts(long paid, long remaining, long received) {
-      terminalAmountPaid = paid;
-      terminalAmountRemaining = remaining;
-      terminalAmountReceived = received;
+      terminalAmounts = new TerminalAmounts(paid, remaining, received);
     }
 
     public void duringRead(Runnable action) {
@@ -887,7 +1128,6 @@ public final class CanonicalHostingSubscriptionTestFixture {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       String json;
       if (method == RequestMethod.GET) {
-        reads++;
         readPaths.add(path);
       }
       if (terminalReadOnly) {
@@ -913,10 +1153,12 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + "\",\"default_payment_method\":\""
                 + instrument.providerPaymentMethodId()
                 + "\",\"livemode\":false,\"status\":\"incomplete\",\"created\":"
-                + creation.createdAt().getEpochSecond()
+                + providerSubscriptionCreatedAt.getEpochSecond()
                 + ",\"latest_invoice\":\""
                 + invoiceId
-                + "\",\"metadata\":{\"firemud_operation_id\":\""
+                + "\",\"metadata\":{\"firemud_metadata_schema_version\":\"1\","
+                + "\"firemud_operation_type\":\"subscription_provisioning\","
+                + "\"firemud_operation_id\":\""
                 + creation.subscriptionProvisioningRequestId()
                 + "\",\"firemud_subscription_id\":\""
                 + creation.subscriptionId()
@@ -951,17 +1193,23 @@ public final class CanonicalHostingSubscriptionTestFixture {
         assertThat(method).isEqualTo(RequestMethod.POST);
         assertThat(options.getIdempotencyKey()).isNotBlank();
         lastConfirmationIdempotencyKey = options.getIdempotencyKey();
+        confirmationIdempotencyKey = options.getIdempotencyKey();
+        assertThat(confirmationIdempotencyKey).isNotBlank();
+        assertThat(confirmationIdempotencyKey).isEqualTo(lastConfirmationIdempotencyKey);
         assertThat(params)
             .containsEntry("payment_method", instrument.providerPaymentMethodId())
             .containsEntry("use_stripe_sdk", true);
-        assertThat(++confirmations).isOne();
+        assertThat(confirmations.incrementAndGet()).isOne();
         status = confirmationStatus;
+        json = intent(status);
+        if ("succeeded".equals(status)) {
+          retainProviderSuccess(json);
+        }
         if (loseNextConfirmationResponse) {
           loseNextConfirmationResponse = false;
           throw new com.stripe.exception.ApiConnectionException(
               "Controlled accepted confirmation response was lost");
         }
-        json = intent(status);
       } else {
         throw new AssertionError("Unexpected controlled Stripe call: " + path);
       }
@@ -969,6 +1217,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     private String terminalInvoice() {
+      var amounts = terminalAmounts;
       return "{\"id\":\""
           + invoiceId
           + "\",\"object\":\"invoice\",\"customer\":\""
@@ -976,9 +1225,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + "\",\"livemode\":false,\"billing_reason\":\"subscription_create\",\"status\":\""
           + terminalInvoiceStatus
           + "\",\"amount_due\":2400,\"total\":2400,\"starting_balance\":0,\"amount_paid\":"
-          + terminalAmountPaid
+          + amounts.paid()
           + ",\"amount_remaining\":"
-          + terminalAmountRemaining
+          + amounts.remaining()
           + ",\"currency\":\"usd\",\"parent\":{\"subscription_details\":{\"subscription\":\""
           + providerId
           + "\"}},\"lines\":{\"has_more\":false,\"data\":[{\"object\":\"line_item\",\"amount\":2400,\"currency\":\"usd\",\"quantity\":"
@@ -986,11 +1235,15 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + ",\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\""
           + creation.planQuote().providerPriceId()
           + "\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
-          + terminalIntent(intentId)
+          + terminalIntent(intentId, amounts)
           + "}}]}}";
     }
 
     private String terminalIntent(String id) {
+      return terminalIntent(id, terminalAmounts);
+    }
+
+    private String terminalIntent(String id, TerminalAmounts amounts) {
       return "{\"id\":\""
           + id
           + "\",\"object\":\"payment_intent\",\"customer\":\""
@@ -1000,8 +1253,31 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + ",\"livemode\":false,\"confirmation_method\":\"automatic\",\"status\":\""
           + terminalIntentStatus
           + "\",\"amount\":2400,\"amount_received\":"
-          + terminalAmountReceived
+          + amounts.received()
           + ",\"currency\":\"usd\"}";
+    }
+
+    private record TerminalAmounts(long paid, long remaining, long received) {}
+
+    private synchronized void retainProviderSuccess(String paymentIntentJson) {
+      // An accepted confirmation can produce an event even if its response is lost.
+      confirmedSuccessPayload.compareAndSet(
+          null, successEvent("evt_", clock.instant().getEpochSecond(), paymentIntentJson));
+    }
+
+    private String syntheticSuccessEvent(long createdAt) {
+      return successEvent("evt_synthetic_" + createdAt + "_", createdAt, intent("succeeded"));
+    }
+
+    private String successEvent(String idPrefix, long createdAt, String paymentIntentJson) {
+      return "{\"id\":\""
+          + idPrefix
+          + intentId.substring(3)
+          + "\",\"object\":\"event\",\"type\":\"payment_intent.succeeded\",\"created\":"
+          + createdAt
+          + ",\"livemode\":false,\"data\":{\"object\":"
+          + paymentIntentJson
+          + "}}";
     }
 
     private String intent(String state) {
@@ -1255,6 +1531,14 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return awaitFirstInvoice().signedSuccess();
     }
 
+    public SignedSuccess syntheticSignedSuccess() {
+      return awaitFirstInvoice().syntheticSignedSuccess();
+    }
+
+    public SignedSuccess syntheticSignedSuccessAt(Instant createdAt) {
+      return awaitFirstInvoice().syntheticSignedSuccessAt(createdAt);
+    }
+
     /** Genuine password reauthentication and signed completion over controlled provider inputs. */
     public AccountHostingSubscriptionLifecycleRepository.TransitionResult completeFirstInvoice() {
       return completeFirstInvoice(BILLING_PASSWORD);
@@ -1306,6 +1590,11 @@ public final class CanonicalHostingSubscriptionTestFixture {
       if (instant.isAfter(current)) current = instant;
     }
 
+    private void alignToClaim(Instant claimedAt) {
+      Instant postgresTime = current.truncatedTo(ChronoUnit.MICROS);
+      current = postgresTime.isBefore(claimedAt) ? claimedAt : postgresTime;
+    }
+
     @Override
     public ZoneId getZone() {
       return ZoneOffset.UTC;
@@ -1337,6 +1626,31 @@ public final class CanonicalHostingSubscriptionTestFixture {
       duringRead = Objects.requireNonNull(action);
     }
 
+    private StripeHostingSubscriptionObserver boundedObserver(Clock clock) {
+      var http =
+          spy(new StripeFirstInvoiceHttpClient(Duration.ofMillis(250), Duration.ofSeconds(1)));
+      try {
+        doAnswer(
+                invocation -> {
+                  com.stripe.net.StripeRequest request = invocation.getArgument(0);
+                  return new StripeResponse(
+                      200,
+                      HttpHeaders.of(Map.of()),
+                      subscriptionResponse(request.method(), request.url().getPath()));
+                })
+            .when(http)
+            .request(any());
+      } catch (ApiConnectionException failure) {
+        throw new AssertionError("Controlled Stripe response setup failed", failure);
+      }
+      return new StripeHostingSubscriptionObserver(
+          com.stripe.StripeClient.builder().setApiKey("sk_test_controlled"),
+          http,
+          clock,
+          Duration.ofMillis(250),
+          Duration.ofSeconds(1));
+    }
+
     @Override
     @SuppressWarnings("unchecked")
     public <T extends StripeObject> T request(
@@ -1348,6 +1662,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
         RequestOptions options,
         ApiMode mode)
         throws StripeException {
+      return (T) com.stripe.net.ApiResource.GSON.fromJson(subscriptionResponse(method, path), type);
+    }
+
+    private String subscriptionResponse(RequestMethod method, String path) {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       assertThat(method).isEqualTo(RequestMethod.GET);
       assertThat(path).startsWith("/v1/subscriptions/");
@@ -1355,7 +1673,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       Runnable action = duringRead;
       duringRead = null;
       if (action != null) action.run();
-      return (T) com.stripe.net.ApiResource.GSON.fromJson(json, type);
+      return json;
     }
 
     @Override

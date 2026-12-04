@@ -93,7 +93,148 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
-  void exactOwnerRetryReplacesFenceWithoutResettingRegionTimeline() {
+  void pausedPredecessorRefusesReplacementWithoutConsumingFenceAndAllowsExactReplay() {
+    Instant now = Instant.parse("2026-10-26T00:00:01Z");
+    var initial =
+        repository.installOwner(
+            source, 1L, null, FIRST_LEASE_CORRELATION, "game-session-service", "instance-a", now);
+    dsl.execute(
+        "UPDATE game_session_region_runtime_status SET paused = true"
+            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+        TENANT_ID,
+        source.gameInstanceId(),
+        OPERATIONAL_REGION_ID);
+    var paused = repository.find(source).orElseThrow();
+    assertThat(paused.paused()).isTrue();
+    long fenceBefore = fenceSequenceValue();
+
+    for (var prior : java.util.List.of(initial, paused)) {
+      assertThatThrownBy(() ->
+              repository.installOwner(
+                  source,
+                  1L,
+                  prior,
+                  SECOND_LEASE_CORRELATION,
+                  "game-session-service",
+                  "instance-b",
+                  now))
+          .hasMessage("Canonical Game Session region ownership is unavailable")
+          .hasRootCauseInstanceOf(
+              CanonicalGameplayRegionRuntimeStatusRepository.ExistingOwnerReplacementRefused.class);
+    }
+    assertThat(
+            repository.installOwner(
+                source,
+                1L,
+                paused,
+                FIRST_LEASE_CORRELATION,
+                "game-session-service",
+                "instance-a",
+                now))
+        .isEqualTo(paused);
+    assertThat(repository.find(source)).contains(paused);
+    assertThat(fenceSequenceValue()).isEqualTo(fenceBefore);
+  }
+
+  @Test
+  void pausedPredecessorHoldsNewFenceCustodyAndAllowsRetainedObservation() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID transfer = proof.begin();
+      var item =
+          proof
+              .transfers
+              .within(transferDeadline(), ignored -> proof.transfers.capture(transfer))
+              .getFirst();
+      String captured = proof.itemImage(transfer);
+      String frozen = proof.transferImage(transfer);
+      setTransferPredecessorPaused(proof, true);
+      proof.transfers.within(
+          transferDeadline(),
+          budget -> {
+            var before =
+                proof.receiver.observeForRegionOwnerTransfer(transfer, item.ordinal(), budget);
+            assertThatThrownBy(() -> proof.transfers.fenceDispatch(item, before))
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("requireUnpausedPredecessor");
+            return null;
+          });
+      assertThat(proof.itemImage(transfer)).isEqualTo(captured);
+      assertThat(proof.transferImage(transfer)).isEqualTo(frozen);
+      assertThat(proof.physicalExecutionExists(proof.execution)).isFalse();
+
+      setTransferPredecessorPaused(proof, false);
+      proof.transfers.within(
+          transferDeadline(),
+          budget -> {
+            var before =
+                proof.receiver.observeForRegionOwnerTransfer(transfer, item.ordinal(), budget);
+            var dispatch = proof.transfers.fenceDispatch(item, before);
+            var owner = proof.capacity(proof.sql).forTransferBudget(budget);
+            String dispatched = proof.itemImage(transfer);
+            setTransferPredecessorPaused(proof, true);
+            assertThatThrownBy(
+                    () -> owner.fenceForTransfer(item, dispatch, budget.absoluteDeadlineMillis()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("requireUnpausedPredecessor");
+            assertThat(proof.itemImage(transfer)).isEqualTo(dispatched);
+            setTransferPredecessorPaused(proof, false);
+            assertThatThrownBy(() ->
+                    owner.fenceForTransfer(
+                        item,
+                        dispatch,
+                        budget.absoluteDeadlineMillis(),
+                        () -> setTransferPredecessorPaused(proof, true)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("requireUnpausedPredecessor");
+            assertThat(dispatch.sealedNonce()).isNotNull();
+            return null;
+          });
+      String prepared = proof.itemImage(transfer);
+      assertThat(prepared).contains("\"fence_apply_issued\": false");
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  "UPDATE game_session_region_owner_transfer_item SET fence_apply_issued=true"
+                      + " WHERE transfer_id=? AND target_ordinal=?",
+                  transfer,
+                  item.ordinal()))
+          .isInstanceOfSatisfying(
+              DataAccessException.class,
+              refusal -> {
+                assertThat(refusal.sqlState()).isEqualTo("23514");
+                assertThat(refusal)
+                    .hasMessageContaining(
+                        "Region fence custody requires the exact unpaused predecessor");
+              });
+      assertThat(proof.itemImage(transfer)).isEqualTo(prepared);
+      assertThat(proof.physicalExecutionExists(proof.execution)).isFalse();
+
+      setTransferPredecessorPaused(proof, false);
+      proof.fence(item);
+      assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
+      String applied = proof.itemImage(transfer);
+      setTransferPredecessorPaused(proof, true);
+      assertThat(proof.capacity(proof.sql).readTransferFence(item, transferDeadline())).isNotNull();
+      assertThat(proof.itemImage(transfer)).isEqualTo(applied);
+      assertThat(proof.currentOwner().executorFence()).isEqualTo(proof.prior.executorFence());
+    }
+  }
+
+  private static void setTransferPredecessorPaused(TransferSqlProof proof, boolean paused) {
+    assertThat(
+            proof.sql.execute(
+                "UPDATE game_session_region_runtime_status SET paused=?"
+                    + " WHERE tenant_id=? AND game_instance_id=? AND region_id=? AND executor_fence=?",
+                paused,
+                proof.scope.tenantId(),
+                proof.scope.gameInstanceId(),
+                proof.scope.regionId(),
+                proof.prior.executorFence().longValueExact()))
+        .isEqualTo(1);
+  }
+
+  @Test
+  void replacementGrantPreservesRegionTimelineAndRefusesStaleOwner() {
     var initial =
         repository.installOwner(
             source,
@@ -146,7 +287,7 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             repository.installOwner(
                 source,
                 1L,
-                initial,
+                current,
                 FIRST_LEASE_CORRELATION,
                 "game-session-service",
                 "instance-a",
@@ -222,6 +363,17 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
                 laterRequest, laterRequest.readRequestId(), "different-control-plane-request"));
     assertThatThrownBy(() -> repository.find(changedTargetSelector))
         .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() ->
+            repository.installOwner(
+                changedTargetSelector,
+                later.regionEpoch(),
+                later,
+                "c".repeat(64),
+                "game-session-service",
+                "instance-c",
+                Instant.parse("2026-10-26T00:00:03Z")))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(repository.find(laterSource)).contains(later);
   }
 
   @Test
@@ -307,29 +459,71 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             "instance-prior",
             Instant.parse("2026-10-26T00:00:01Z"));
     long sequenceBefore = fenceSequenceValue();
-    CountDownLatch ready = new CountDownLatch(2);
-    CountDownLatch start = new CountDownLatch(1);
+    var firstLocked = new java.util.concurrent.CompletableFuture<Integer>();
+    var releaseFirst = new CountDownLatch(1);
+    var firstLockObserver =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String sql = context.sql();
+            if (sql == null
+                || !sql.contains("FROM game_session_region_runtime_status")
+                || !sql.endsWith("FOR UPDATE")) return;
+            try {
+              int pid =
+                  context.connection().unwrap(org.postgresql.PGConnection.class).getBackendPID();
+              firstLocked.complete(pid);
+              assertThat(releaseFirst.await(8, TimeUnit.SECONDS)).isTrue();
+            } catch (java.sql.SQLException failed) {
+              throw new AssertionError("Could not identify first replacement backend", failed);
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(
+                  "First replacement interrupted at its SQL lock", interrupted);
+            }
+          }
+        };
+    var firstRepository =
+        new CanonicalGameplayRegionRuntimeStatusRepository(
+            DSL.using(
+                dsl.configuration().derive(new DefaultExecuteListenerProvider(firstLockObserver))));
 
     try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-      Future<net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus> first =
-          executor.submit(
-              () -> installAfterBarrier(prior, "e".repeat(64), "instance-a", ready, start));
-      Future<net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus>
-          second =
-              executor.submit(
-                  () -> installAfterBarrier(prior, "f".repeat(64), "instance-b", ready, start));
-
-      assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
-      start.countDown();
+      var first =
+          executor.submit(() ->
+              installAfterBarrier(
+                  firstRepository,
+                  prior,
+                  "e".repeat(64),
+                  "instance-a",
+                  new CountDownLatch(1),
+                  new CountDownLatch(0)));
+      Future<net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus> second;
+      try {
+        int firstPid = firstLocked.get(5, TimeUnit.SECONDS);
+        second =
+            executor.submit(() ->
+                installAfterBarrier(
+                    prior,
+                    "f".repeat(64),
+                    "instance-b",
+                    new CountDownLatch(1),
+                    new CountDownLatch(0)));
+        assertDatabaseWaitsFor(dsl, firstPid);
+        assertThat(second.isDone()).isFalse();
+      } finally {
+        releaseFirst.countDown();
+      }
       var firstResult = first.get(10, TimeUnit.SECONDS);
       var secondResult = second.get(10, TimeUnit.SECONDS);
-      assertThat((firstResult == null) ^ (secondResult == null)).isTrue();
+      assertThat(firstResult).isNotNull();
+      assertThat(secondResult).isNull();
 
       var committed = repository.find(source).orElseThrow();
       assertThat(committed.executorFence()).isGreaterThan(prior.executorFence());
       assertThat(committed.regionEpoch()).isEqualTo(prior.regionEpoch());
       assertThat(fenceSequenceValue()).isEqualTo(sequenceBefore + 1L);
-      assertThat(committed).isEqualTo(firstResult == null ? secondResult : firstResult);
+      assertThat(committed).isEqualTo(firstResult);
       assertThat(committed.lastCommittedTickId()).isEqualTo(prior.lastCommittedTickId());
       assertThat(committed.lastCommittedTickBatchId()).isEqualTo(prior.lastCommittedTickBatchId());
 

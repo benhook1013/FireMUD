@@ -6,7 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 
 import com.stripe.exception.ApiConnectionException;
 import com.stripe.exception.RateLimitException;
@@ -17,6 +20,7 @@ import com.stripe.net.ApiResource;
 import com.stripe.net.ApiResource.RequestMethod;
 import com.stripe.net.BaseAddress;
 import com.stripe.net.HttpClient;
+import com.stripe.net.HttpHeaders;
 import com.stripe.net.RequestOptions;
 import com.stripe.net.StripeRequest;
 import com.stripe.net.StripeResponse;
@@ -121,6 +125,35 @@ class StripeHostingSubscriptionObserverTest {
     assertEquals(1, calls.size());
     assertEquals(250, calls.getFirst().options().getConnectTimeout());
     assertEquals(1000, calls.getFirst().options().getReadTimeout());
+    assertEquals(0, calls.getFirst().options().getMaxNetworkRetries());
+  }
+
+  @Test
+  void expiredSharedDeadlineRefusesTheNextProviderRead() throws ApiConnectionException {
+    var calls = new java.util.ArrayList<StripeRequest>();
+    var transport =
+        spy(new StripeFirstInvoiceHttpClient(Duration.ofMillis(250), Duration.ofSeconds(5)));
+    doAnswer(
+            invocation -> {
+              calls.add(invocation.getArgument(0));
+              return new StripeResponse(200, HttpHeaders.of(Map.of()), VALID_RESPONSE);
+            })
+        .when(transport)
+        .request(any());
+    var observer =
+        new StripeHostingSubscriptionObserver(
+            com.stripe.StripeClient.builder().setApiKey("sk_test_observation_fixture"),
+            transport,
+            Clock.fixed(READ_STARTED_AT, ZoneOffset.UTC),
+            Duration.ofMillis(250),
+            Duration.ofSeconds(5));
+
+    assertInstanceOf(
+        StripeHostingSubscriptionObserver.ObservedSubscription.class,
+        observer.observe(expected(), System.nanoTime() + Duration.ofSeconds(2).toNanos()));
+    assertThrows(
+        IllegalStateException.class, () -> observer.observe(expected(), System.nanoTime() - 1));
+    assertEquals(1, calls.size());
     assertEquals(0, calls.getFirst().options().getMaxNetworkRetries());
   }
 

@@ -2,6 +2,7 @@ package unit.net.firedevops.firemud.accountservice.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -29,6 +30,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient.ClientUnavailableException;
 import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
@@ -334,6 +336,30 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     assertThat(f.retained.get()).isEqualTo(result.scope());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void scopePublicationResamplesDatabaseTimeBeforeItsRetainedEvaluation(boolean clockRecovers) {
+    Fixture f = new Fixture(300000L);
+    Instant evaluatedAt =
+        Instant.now().minusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    Instant regressed = evaluatedAt.minusSeconds(1);
+    doReturn(evaluatedAt, regressed, clockRecovers ? evaluatedAt : regressed)
+        .when(f.scopes)
+        .canonicalIssuanceTime();
+
+    if (clockRecovers) {
+      var scope = f.owner.listRealmScopes(f.token, "tenant", "world").getFirst().scope();
+      assertThat(scope).isEqualTo(f.retained.get());
+      assertThat(scope.evaluatedAt()).isEqualTo(evaluatedAt.toString());
+    } else {
+      assertCode("AUTH_UNAVAILABLE", () -> f.owner.listRealmScopes(f.token, "tenant", "world"));
+    }
+
+    assertThat(f.retained.get()).isNotNull();
+    verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, f.retained.get(), f.provenance());
+    verify(f.scopes, org.mockito.Mockito.times(3)).canonicalIssuanceTime();
+  }
+
   @Test
   void scopeExpiresAtDatabasePublicationSampleEvenWhenApplicationClockIsEarlier() {
     Fixture f = new Fixture(300000L);
@@ -348,6 +374,32 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
         .isInstanceOf(AuthenticationException.class)
         .hasMessageContaining("Canonical scope expired before publication");
     assertThat(f.retained.get()).isNotNull();
+    verify(f.scopes, org.mockito.Mockito.times(2)).canonicalIssuanceTime();
+  }
+
+  @Test
+  void scopeExpiresDuringApplicationClockSamplingWhileTheDatabaseStillAllowsPublication() {
+    Fixture f = new Fixture(8000L);
+    Instant databaseTime = f.clock.instant().minusSeconds(1);
+    doReturn(databaseTime)
+        .doAnswer(invocation -> {
+          Instant sampledApplicationTime =
+              Instant.parse(f.retained.get().connectScopeExpiresAt()).minusMillis(1);
+          assertThat(sampledApplicationTime).isBefore(f.evaluation.validUntil());
+          f.clock.nextSample.set(() -> {
+            assertDoesNotThrow(() -> Thread.sleep(Duration.ofMillis(20)));
+            return sampledApplicationTime;
+          });
+          return databaseTime;
+        })
+        .when(f.scopes)
+        .canonicalIssuanceTime();
+
+    assertThatThrownBy(() -> f.owner.listRealmScopes(f.token, "tenant", "world"))
+        .isInstanceOf(AuthenticationException.class)
+        .hasMessageContaining("Canonical scope expired before publication");
+    assertThat(f.retained.get()).isNotNull();
+    verify(f.scopes, org.mockito.Mockito.times(2)).canonicalIssuanceTime();
   }
 
   @Test
@@ -701,8 +753,15 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     assertCode(
         "CONNECT_CONTEXT_INVALID", () -> f.owner.listRealmScopes(f.token, "tenant", "world"));
 
-    if (!duringCommit) verifyNoInteractions(f.scopes);
-    else assertThat(f.transactions.commits).isEqualTo(2);
+    if (!duringCommit) {
+      verifyNoInteractions(f.scopes);
+    } else {
+      // The final transaction only samples publication time. Registry loss still withholds
+      // the scope after the one successful insert.
+      assertThat(f.transactions.commits).isEqualTo(3);
+      verify(f.scopes, org.mockito.Mockito.times(2)).canonicalIssuanceTime();
+      verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, f.retained.get(), f.provenance());
+    }
   }
 
   @ParameterizedTest
@@ -1188,6 +1247,7 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
 
   private static final class OffsetClock extends Clock {
     private final AtomicReference<Duration> offset = new AtomicReference<>(Duration.ZERO);
+    private final AtomicReference<Supplier<Instant>> nextSample = new AtomicReference<>();
 
     @Override
     public ZoneId getZone() {
@@ -1201,6 +1261,8 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
 
     @Override
     public Instant instant() {
+      Supplier<Instant> sample = nextSample.getAndSet(null);
+      if (sample != null) return sample.get();
       return Instant.now().plus(offset.get());
     }
   }

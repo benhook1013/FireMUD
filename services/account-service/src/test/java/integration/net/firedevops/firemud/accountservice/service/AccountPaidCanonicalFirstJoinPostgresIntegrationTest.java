@@ -488,6 +488,14 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
           });
       paidAuditRows = auditRows();
       assertThat(paidAuditRows).isNotEmpty();
+      assertThat(
+              hosting
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT COUNT(*) FROM account_audit_outbox "
+                          + "WHERE event_type = 'ACCOUNT_JOINED_PUBLIC_PRODUCTION'")
+                  .get(0, Long.class))
+          .isZero();
     }
 
     private AccountJoinOperationRepository.CanonicalJoinTerminalProof commit(

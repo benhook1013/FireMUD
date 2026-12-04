@@ -1,6 +1,8 @@
 package net.firedevops.firemud.gamesession.client;
 
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.UUID;
@@ -75,16 +77,34 @@ public final class CanonicalPlayerCreatedRuntimeReferenceClient
 
   /** Reads an existing Entity projection without allocating, repairing, or renewing it. */
   public RuntimeActorReference read(PlayerCreatedActorRuntimeReferenceRequest request) {
+    return read(request, null);
+  }
+
+  /** Reads exact Entity evidence within the receiving operation's remaining deadline. */
+  public RuntimeActorReference read(
+      PlayerCreatedActorRuntimeReferenceRequest request, Deadline operationDeadline) {
     requireNoAmbientSql("PLAYER_CREATED runtime reference RPC requires no ambient SQL");
     requireRequest(request, namespace);
     var response =
-        requireInitializedStub("Entity PLAYER_CREATED runtime reference client is unavailable")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .withMaxInboundMessageSize(
-                CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_RESPONSE_BYTES)
-            .withMaxOutboundMessageSize(
-                CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_REQUEST_BYTES)
-            .readPlayerCreatedActorRuntimeReference(request);
+        withPublishedInitializedStub(
+            "Entity PLAYER_CREATED runtime reference client is unavailable",
+            stub -> {
+              if (operationDeadline != null && operationDeadline.isExpired()) {
+                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+              }
+              var bounded =
+                  operationDeadline == null
+                      ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                      : stub.withDeadline(
+                          operationDeadline.minimum(
+                              Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
+              return bounded
+                  .withMaxInboundMessageSize(
+                      CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_RESPONSE_BYTES)
+                  .withMaxOutboundMessageSize(
+                      CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_REQUEST_BYTES)
+                  .readPlayerCreatedActorRuntimeReference(request);
+            });
     try {
       CanonicalPlayerCreatedRuntimeReferenceEvidence.requireResponse(request, response);
     } catch (IllegalArgumentException malformed) {

@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.repository;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Objects;
@@ -34,6 +35,27 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     this.dsl = Objects.requireNonNull(dsl, "DSLContext is required");
   }
 
+  boolean hasOwnerConflict(AccountHostingFirstInvoicePayment invoice, UUID confirmationRequestId) {
+    requireTransaction();
+    return dsl.fetchExists(
+        dsl.selectOne()
+            .from(TABLE + " conflict")
+            .join("subscription s")
+            .on(
+                "s.subscription_id = conflict.subscription_id "
+                    + "AND s.current_receipt_request_id = conflict.cancellation_request_id")
+            .where(
+                """
+                s.subscription_id = ? AND s.account_uuid = ? AND s.status = 'canceled'
+                  AND s.superseded_at IS NULL AND conflict.request_id = ?
+                  AND conflict.tuple_digest = ?
+                """,
+                invoice.subscriptionId(),
+                invoice.ownerAccountId(),
+                confirmationRequestId,
+                invoice.digest()));
+  }
+
   /**
    * Returns the retained operator request for an exact event replay or an event linked to that
    * conflict. The cancellation record remains addressable after its subscription row is superseded.
@@ -58,21 +80,25 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
             "SELECT COALESCE(conflict.request_id, conflict.cancellation_request_id) AS request_id, "
                 + "conflict.event_payload_digest, inbox.raw_payload, "
                 + "inbox.payload_sha256, inbox.event_type, inbox.provider_created_at_epoch_seconds, "
-                + "inbox.provider_api_version, inbox.livemode "
-                + "FROM "
+                + "inbox.provider_api_version, inbox.livemode, inbox.received_at, "
+                + "confirmation.consented_at FROM "
                 + TABLE
                 + " conflict JOIN stripe_event_inbox inbox USING (provider_event_id) "
+                + "LEFT JOIN subscription_first_invoice_confirmations confirmation "
+                + "ON (confirmation.request_id, confirmation.subscription_id) = "
+                + "(conflict.request_id, conflict.subscription_id) "
                 + "WHERE conflict.provider_event_id = ?",
             verified.providerEventId());
     if (row != null) {
       requireExactEvent(verified, row);
-      return row.get("request_id", UUID.class);
+      return predatesConsent(verified, row) ? null : row.get("request_id", UUID.class);
     }
     Record related =
         dsl.fetchOne(
             "SELECT COALESCE(conflict.request_id, conflict.cancellation_request_id) AS request_id, "
                 + "related.event_payload_digest, inbox.raw_payload, inbox.payload_sha256, inbox.event_type, "
                 + "inbox.provider_created_at_epoch_seconds, inbox.provider_api_version, inbox.livemode, "
+                + "inbox.received_at, confirmation.consented_at, "
                 + "original_inbox.raw_payload AS original_raw_payload "
                 + "FROM subscription_first_invoice_late_paid_conflict_events related "
                 + "JOIN "
@@ -80,6 +106,9 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
                 + " conflict ON conflict.provider_event_id = related.conflict_provider_event_id "
                 + "JOIN stripe_event_inbox inbox ON inbox.provider_event_id = related.provider_event_id "
                 + "JOIN stripe_event_inbox original_inbox ON original_inbox.provider_event_id = conflict.provider_event_id "
+                + "LEFT JOIN subscription_first_invoice_confirmations confirmation "
+                + "ON (confirmation.request_id, confirmation.subscription_id) = "
+                + "(conflict.request_id, conflict.subscription_id) "
                 + "WHERE related.provider_event_id = ?",
             verified.providerEventId());
     if (related != null) {
@@ -87,14 +116,12 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
       if (!samePaidIntentTuple(
           decodeUtf8(related.get("original_raw_payload", byte[].class)), verified.rawPayload()))
         throw refused();
-      return related.get("request_id", UUID.class);
+      return predatesConsent(verified, related) ? null : related.get("request_id", UUID.class);
     }
     Record linkedReplay = linkedReplay(verified);
     if (linkedReplay == null) return null;
     requireExactEvent(verified, linkedReplay);
-    OffsetDateTime consent = linkedReplay.get("consented_at", OffsetDateTime.class);
-    if (consent != null
-        && verified.eventCreatedAtEpochSeconds() < consent.toInstant().getEpochSecond()) {
+    if (predatesConsent(verified, linkedReplay)) {
       // A replay link is not a substitute for consent; leave historical pre-consent events
       // pending for read-only reconciliation.
       return null;
@@ -117,9 +144,14 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
         verified.rawPayload())) {
       throw refused();
     }
-    OffsetDateTime consent = linkedReplay.get("consented_at", OffsetDateTime.class);
+    return predatesConsent(verified, linkedReplay);
+  }
+
+  private static boolean predatesConsent(VerifiedEvent verified, Record retained) {
+    OffsetDateTime consent = retained.get("consented_at", OffsetDateTime.class);
     return consent != null
-        && verified.eventCreatedAtEpochSeconds() < consent.toInstant().getEpochSecond();
+        && (verified.eventCreatedAtEpochSeconds() < consent.toEpochSecond()
+            || retained.get("received_at", OffsetDateTime.class).isBefore(consent));
   }
 
   private Record linkedReplay(VerifiedEvent verified) {
@@ -127,7 +159,7 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
         "SELECT COALESCE(conflict.request_id, conflict.cancellation_request_id) AS request_id, "
             + "replay.event_payload_digest, inbox.raw_payload, inbox.payload_sha256, "
             + "inbox.event_type, inbox.provider_created_at_epoch_seconds, "
-            + "inbox.provider_api_version, inbox.livemode, confirmation.consented_at, "
+            + "inbox.provider_api_version, inbox.livemode, inbox.received_at, confirmation.consented_at, "
             + "original_inbox.raw_payload AS original_raw_payload "
             + "FROM subscription_first_invoice_late_paid_event_replays replay "
             + "JOIN "
@@ -152,7 +184,8 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
       VerifiedEvent verified,
       AccountHostingFirstInvoicePayment invoice,
       ConfirmationDispatch candidate,
-      Observation observed) {
+      Observation observed,
+      Instant consentedAt) {
     requireWritableTransaction();
     Objects.requireNonNull(verified, "verified Stripe event is required");
     Objects.requireNonNull(invoice, "retained first invoice is required");
@@ -188,6 +221,7 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     // cannot be rebound to the first immutable inbox receipt.
     StripeEventInboxRecord intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
     if (!intake.payloadSha256().equals(StripeEventInboxRecord.sha256(intake.rawPayload()))
+        || (consentedAt != null && intake.receivedAt().isBefore(consentedAt))
         || !sameSignedSuccessTuple(intake.rawPayload(), verified.rawPayload())) throw refused();
 
     String originalConflictEventId = existingConflictEventId(invoice.subscriptionId());

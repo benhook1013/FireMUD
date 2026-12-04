@@ -2,7 +2,11 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
+import io.lettuce.core.RedisClient;
 import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
@@ -56,16 +60,36 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
             "sha256:" + "0".repeat(64),
             controlledCapacity.selectedOwnerId(),
             controlledCapacity.selectedOwnerFence());
+    assertThat(changed.transitionId()).isEqualTo(source.candidate().bindingDecisionId());
+    assertThat(changed.request().identity().tenantId())
+        .isEqualTo(source.candidate().bindingIdentity().tenantId());
+    assertThat(changed.candidateDigest())
+        .isNotEqualTo(
+            CanonicalGameplayIssuerMemberV2Codec.sha256(source.candidate().canonicalBytes()));
     String retained = sqlImage();
     Map<String, String> physical = physicalImage();
 
-    var noRedis = org.mockito.Mockito.mock(io.lettuce.core.RedisClient.class);
+    var noRedis = mock(RedisClient.class);
+    var redisOwner =
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(noRedis, catalog, CLOCK, tags);
+    var preparedDispatch = mock(CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch.class);
+    var sealedDispatch = mock(CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch.class);
+    when(sealedDispatch.sealed()).thenReturn(true);
+
+    String bindingCheck =
+        CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.class.getName()
+            + ".requireExecutionBinding(";
     assertThatThrownBy(() ->
-            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(noRedis, catalog, CLOCK, tags)
-                .fenceCapacityExecutionOnce(
-                    changed, source.candidate(), assignment, UUID.randomUUID(), deadline()))
-        .isInstanceOf(IllegalStateException.class);
-    org.mockito.Mockito.verifyNoInteractions(noRedis);
+            redisOwner.prepareTransferReceipt(
+                changed, source.candidate(), assignment, preparedDispatch, deadline()))
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(bindingCheck);
+    assertThatThrownBy(() ->
+            redisOwner.applyTransferReceipt(
+                changed, source.candidate(), assignment, sealedDispatch, deadline()))
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(bindingCheck);
+    verifyNoInteractions(noRedis);
     assertThat(admin.type(ascii(capacityKey(assignment)))).isEqualTo("none");
     assertThat(sqlImage()).isEqualTo(retained);
     assertThat(physicalImage()).isEqualTo(physical);
@@ -377,8 +401,9 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     assertThat(admin.pexpire(servingSessionKey, 0)).isTrue();
     try {
       assertThatThrownBy(this::actualTransferHandoff)
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Original NEW final admission Redis readback is unavailable");
+          .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
+          .hasCauseInstanceOf(IllegalStateException.class)
+          .hasStackTraceContaining("Original NEW final admission Redis readback is unavailable");
       assertThat(
               fixture
                   .dsl()
@@ -885,7 +910,22 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
                     controlledCapacity,
                     deadline())) {
       commitHistoricalSplitReceipt(actual);
+      var retained = inventory.readRegionTransferOriginalSource(fixture.transitionId(), source);
+      assertThat(retained.finalReceipt())
+          .hasValueSatisfying(receipt ->
+              assertThat(receipt.finalSessionSha256()).isEqualTo(actual.finalSessionSha256()));
     }
+    var original = regionBinding.installation();
+    var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
+    admin.pexpire(ascii(original.grant.key()), 0L);
+    assertThat(admin.get(ascii(original.grant.key()))).isNull();
+    assertThat(admin.get(ascii(installation.sessionKey()))).isNotNull();
+    assertThatThrownBy(this::actualTransferHandoff)
+        .as("an existing serving session cannot substitute for missing SQL retention")
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage("Original NEW capacity execution is indeterminate")
+        .hasStackTraceContaining(
+            "CanonicalGameplayOriginalNewCapacityExecutionOwner.requireRetainedCommittedOriginal");
     assertThat(admin.del(ascii(installation.sessionKey()))).isEqualTo(1L);
     String rows = sqlImage();
     var physical = physicalImage();
@@ -899,6 +939,7 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
                 .retainCommittedBeforeCleanup(
                     controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(statusRepository.find(original.source)).contains(original.status);
     assertThatThrownBy(() -> replaceRegionOwner("successor-with-missing-committed-evidence"))
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(

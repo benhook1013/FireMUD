@@ -39,6 +39,7 @@ import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorit
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator.Snapshot;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Codec;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Evidence;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence;
@@ -141,21 +142,41 @@ public final class AccountPlayerAdmissionEntitlementOwner {
           case NON_PAID_DEMO -> new Captured(captureDemoSources(request, caller, prepared), null);
         };
     RuntimePlayerAdmissionEntitlementEvidence evidence = captured.evidence();
+    Evidence capacityEvidence = Evidence.player(evidence);
+    Instant capacityDeadline = capacityEvidence.expiresAt().truncatedTo(ChronoUnit.MICROS);
     // Preserve the live caller-scope deadline after the final source transaction commits. This
     // check uses Account's application clock; the evidence timestamp comparison below uses the
     // same PostgreSQL clock that stamped the retained bundle.
     requireCurrentTimes(prepared.player(), now());
-    try {
-      evidence.requireCurrentAt(
-          inSourceTransaction(() -> AccountTenantCapacityRepository.databaseNow(dsl)));
-    } catch (IllegalArgumentException expired) {
-      // This final post-commit check only rejects an expired or future source observation.
+    record DatabaseTimeSample(Instant observedAt, long queryStartedAt) {}
+    DatabaseTimeSample finalDatabaseTime =
+        inSourceTransaction(() -> {
+          long queryStartedAt = System.nanoTime();
+          return new DatabaseTimeSample(
+              AccountTenantCapacityRepository.databaseNow(dsl), queryStartedAt);
+        });
+    if (finalDatabaseTime.observedAt().isBefore(capacityEvidence.evaluatedAt()))
       throw unavailable();
-    }
+    long applicationSampleStartedAt = System.nanoTime();
     Instant completedAt = now();
-    requireCurrentTimes(prepared.player(), completedAt);
+    var player = prepared.player();
+    requireCurrentTimes(player, completedAt);
+    Instant scopeDeadline = Instant.parse(player.scope().connectScopeExpiresAt());
+    Instant delegationDeadline =
+        Instant.ofEpochSecond(player.issuance().identity().expiresAtEpochSecond());
+    Instant applicationDeadline =
+        scopeDeadline.isBefore(delegationDeadline) ? scopeDeadline : delegationDeadline;
     if (captured.originalPaidDeadline() != null
-        && !completedAt.isBefore(captured.originalPaidDeadline())) {
+        && captured.originalPaidDeadline().isBefore(applicationDeadline)) {
+      applicationDeadline = captured.originalPaidDeadline();
+    }
+    long completedNanos = System.nanoTime();
+    if (Duration.ofNanos(completedNanos - finalDatabaseTime.queryStartedAt())
+                .compareTo(Duration.between(finalDatabaseTime.observedAt(), capacityDeadline))
+            >= 0
+        || Duration.ofNanos(completedNanos - applicationSampleStartedAt)
+                .compareTo(Duration.between(completedAt, applicationDeadline))
+            >= 0) {
       throw unavailable();
     }
     return evidence;
@@ -164,6 +185,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
   private Captured capturePaidSources(Request request, VerifiedCaller caller, Prepared prepared) {
     var fence =
         inSourceTransaction(() -> {
+          AccountGameplayAdmissionCurrentSources.lockRequiredAccountsBeforeTenantSources(
+              dsl, request.tenantId(), caller.identity().accountId());
           try {
             return hosting.prepareCurrentRead(request.tenantId());
           } catch (FenceRejectedException rejected) {
@@ -428,12 +451,21 @@ public final class AccountPlayerAdmissionEntitlementOwner {
   }
 
   private static void requireCurrentTimes(CurrentPlayer player, Instant evaluatedAt) {
-    CanonicalConnectScopeEvidence scope = player.scope();
+    requireCurrentScopeTime(player.scope(), evaluatedAt);
+    requireCurrentDelegationTime(player, evaluatedAt);
+  }
+
+  private static void requireCurrentScopeTime(CanonicalConnectScopeEvidence scope, Instant now) {
+    if (now.isBefore(Instant.parse(scope.evaluatedAt()))
+        || !now.isBefore(Instant.parse(scope.connectScopeExpiresAt()))) {
+      throw unavailable();
+    }
+  }
+
+  private static void requireCurrentDelegationTime(CurrentPlayer player, Instant now) {
     var identity = player.issuance().identity();
-    if (evaluatedAt.isBefore(Instant.parse(scope.evaluatedAt()))
-        || !evaluatedAt.isBefore(Instant.parse(scope.connectScopeExpiresAt()))
-        || evaluatedAt.getEpochSecond() < identity.notBeforeEpochSecond()
-        || evaluatedAt.getEpochSecond() >= identity.expiresAtEpochSecond()) {
+    if (now.getEpochSecond() < identity.notBeforeEpochSecond()
+        || now.getEpochSecond() >= identity.expiresAtEpochSecond()) {
       throw unavailable();
     }
   }
@@ -612,9 +644,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     var world = target.worldLifecycleEvidence();
     Map<String, Object> sources = new LinkedHashMap<>();
     sources.put("callerTokenJti", caller.identity().tokenJti().toString());
-    sources.put(
-        "callerTokenExpiresAt",
-        Instant.ofEpochSecond(caller.identity().expiresAtEpochSecond()).toString());
+    Instant callerTokenExpiresAt = Instant.ofEpochSecond(caller.identity().expiresAtEpochSecond());
+    sources.put("callerTokenExpiresAt", callerTokenExpiresAt.toString());
     sources.put("callerTokenSha256", caller.tokenSha256());
     sources.put("callerRegistryRecordSha256", caller.canonicalRegistryRecordSha256());
     sources.put("callerCommitProofSha256", caller.commitProofSha256());
@@ -636,14 +667,23 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     sources.put("worldCaptureId", world.captureId().toString());
     sources.put("worldRowVersion", Long.toString(world.rowVersion()));
     Instant capacityEvaluatedAt = AccountTenantCapacityRepository.databaseNow(dsl);
-    requireCurrentTimes(player, capacityEvaluatedAt);
+    Instant applicationTime = now();
+    requireCurrentScopeTime(scope, capacityEvaluatedAt);
+    requireCurrentDelegationTime(player, applicationTime);
+    // The bundle must retain the exact expiry from the signed delegation. The database
+    // may already have reached that same cutoff even while the application accepts it.
+    if (!capacityEvaluatedAt.isBefore(callerTokenExpiresAt)) throw unavailable();
     Instant retainedPaidDeadline =
         paidReceiptValidUntil == null
             ? null
-            : conservativePaidReceiptDeadline(paidReceiptValidUntil, capacityEvaluatedAt, now());
+            : conservativePaidReceiptDeadline(
+                paidReceiptValidUntil, capacityEvaluatedAt, applicationTime);
     sources.put(
         "paidReceiptValidUntil",
-        retainedPaidDeadline == null ? null : retainedPaidDeadline.toString());
+        paidReceiptValidUntil == null ? null : paidReceiptValidUntil.toString());
+    if (retainedPaidDeadline != null) {
+      sources.put("paidReceiptDatabaseValidUntil", retainedPaidDeadline.toString());
+    }
     var evidence =
         RuntimePlayerAdmissionEntitlementEvidence.fromOwnerEvaluation(
             request.requestId(),

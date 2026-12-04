@@ -175,14 +175,29 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       var fenceCallbacks = new ArrayList<UUID>();
       var original =
           c.service.reauthenticateAndBindBilling(
-              request, actors, "controlled-bearer", e -> fenceCallbacks.add(e.evidenceId()));
+              request,
+              actors,
+              "controlled-bearer",
+              policy -> {},
+              e -> fenceCallbacks.add(e.evidenceId()));
       Record row = c.evidenceRow(original.evidenceId());
       var replay =
           c.service.reauthenticateAndBindBilling(
-              request, actors, "controlled-bearer", e -> fenceCallbacks.add(e.evidenceId()));
+              request,
+              actors,
+              "controlled-bearer",
+              policy -> {},
+              e -> fenceCallbacks.add(e.evidenceId()));
       assertThat(fenceCallbacks).containsExactly(original.evidenceId(), original.evidenceId());
 
       assertThat(original.billingContext()).isEqualTo(binding);
+      assertThat(row.get("account_uuid", UUID.class)).isEqualTo(binding.accountId());
+      assertThat(row.get("billing_context_subscription_id", UUID.class))
+          .isEqualTo(binding.subscriptionId());
+      assertThat(row.get("billing_context_original_request_id", UUID.class))
+          .isEqualTo(binding.originalRequestId());
+      assertThat(row.get("billing_context_authorization_request_id", UUID.class))
+          .isEqualTo(binding.authorizationRequestId());
       assertThat(
               row.get("billing_context_invoice_expires_at", java.time.OffsetDateTime.class)
                   .toInstant())
@@ -1272,6 +1287,14 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         c.dsl.fetchSingle(credentialRead, evidenceId).get("image", String.class);
     assertThat(replayCredential).isNotNull();
     c.migrateToLatest();
+    assertThat(
+            c.dsl
+                .fetchSingle(
+                    "SELECT convalidated FROM pg_constraint WHERE conrelid = "
+                        + "'account_recent_reauthentication_evidence'::regclass AND conname = ?",
+                    "account_recent_reauthentication_billing_context_non_nil_ids")
+                .get("convalidated", Boolean.class))
+        .isFalse();
     assertThat(c.dsl.fetchSingle(credentialRead, evidenceId).get("image", String.class))
         .isEqualTo(replayCredential);
     assertHistoricalEvidence(c, evidenceId, original);
@@ -1306,6 +1329,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
                 changed,
                 actors,
                 "controlled-bearer",
+                policy -> {},
                 ignored -> {
                   throw new AssertionError("Changed legacy binding must not reach invoice fence");
                 }))
@@ -1662,6 +1686,28 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
         .isZero();
     assertThat(c.evidenceRow(evidence.evidenceId())).isEqualTo(original);
+  }
+
+  @Test
+  void billingEvidenceBoundaryRejectsGameCreationPurposeWithoutConsumption() {
+    Context c = context();
+    Account account = c.account("PASSWORD");
+    UUID operationId = UUID.randomUUID();
+    var gameCreationEvidence =
+        c.service.reauthenticate(c.request(account, UUID.randomUUID(), operationId, PASSWORD));
+    Record original = c.evidenceRow(gameCreationEvidence.evidenceId());
+
+    assertThat(gameCreationEvidence.purpose())
+        .isEqualTo(AccountRecentReauthenticationPolicy.PURPOSE);
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.service.requireCurrentBillingEvidenceLocked(
+                    gameCreationEvidence.evidenceId(), account.getAccountUuid(), operationId)))
+        .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
+
+    assertThat(c.evidenceRow(gameCreationEvidence.evidenceId())).isEqualTo(original);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
+        .isZero();
   }
 
   @Test

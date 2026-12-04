@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -12,8 +13,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
@@ -30,6 +34,7 @@ import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -54,30 +59,75 @@ class AccountRecentReauthenticationReplayTest {
         AccountRecentReauthenticationPolicy.resolve(
             new AccountRecentReauthenticationPolicy.PlatformValue(1L, 300L, 30L),
             new AccountRecentReauthenticationPolicy.DeploymentValue(1L, 300L, 30L));
-    when(f.policies.resolveCurrentForGameCreation()).thenReturn(policy);
+    when(f.policies.resolveCurrentForPurpose(AccountRecentReauthenticationPolicy.PURPOSE))
+        .thenReturn(policy);
     var scope = AuthorityScope.account(f.account);
-    var authority = mock(ScopeState.class);
-    when(authority.scope()).thenReturn(scope);
-    when(authority.generation()).thenReturn(1L);
-    when(authority.sourceVersion()).thenReturn(1L);
-    when(authority.issuanceFence()).thenReturn(new IssuanceFence(f.account, 1L, 1L));
+    var authority = new ScopeState(scope, 2L, 3L, new IssuanceFence(f.account, 5L, 7L));
     when(f.generations.read(scope)).thenReturn(authority);
+    var payload =
+        AccountRecentReauthenticationRepository.requestPayload(
+            f.requestId, f.account, f.purpose, f.operation);
+    var credentialFrame = credentialFrame(payload);
+    var expectedMac =
+        AccountRecentReauthenticationRepository.digest(credentialFrame)
+            .substring("sha256:".length());
+    var retained = new AtomicReference<AccountRecentReauthenticationEvidence>();
+    var retainedProof = new AtomicReference<AccountRecentReauthenticationRepository.ReplayProof>();
+    doAnswer(
+            call -> {
+              retained.set(call.getArgument(0));
+              retainedProof.set(call.getArgument(2));
+              assertThat(call.<byte[]>getArgument(1)).containsExactly(payload);
+              assertThat(retained.get().requestDigest())
+                  .isEqualTo(AccountRecentReauthenticationRepository.digest(payload));
+              assertThat(retainedProof.get().keyId()).isEqualTo("prior-key");
+              assertThat(retainedProof.get().mac().equals(expectedMac)).isTrue();
+              return null;
+            })
+        .when(f.repository)
+        .insert(any(), any(), any());
     when(f.repository.findByRequest(f.requestId))
-        .thenReturn(Optional.empty())
-        .thenReturn(Optional.of(f.evidence));
-    when(f.repository.countReplayFailures(f.evidence)).thenReturn(5);
+        .thenAnswer(ignored -> Optional.ofNullable(retained.get()));
+    when(f.repository.readExactOriginal(any()))
+        .thenAnswer(call -> {
+          assertThat(call.<AccountRecentReauthenticationEvidence>getArgument(0))
+              .isSameAs(retained.get());
+          return retained.get();
+        });
+    when(f.repository.findReplayProof(any()))
+        .thenAnswer(call -> {
+          assertThat(call.<AccountRecentReauthenticationEvidence>getArgument(0))
+              .isSameAs(retained.get());
+          return Optional.ofNullable(retainedProof.get());
+        });
     when(f.crypto.currentKeyId()).thenReturn("prior-key");
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
-        .thenReturn("a".repeat(64));
+        .thenAnswer(call -> {
+          assertThat(java.util.Arrays.equals(call.<byte[]>getArgument(1), credentialFrame))
+              .as("fresh and readback MAC inputs bind the requested credentials and identity")
+              .isTrue();
+          return expectedMac;
+        });
 
-    assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(f.evidence);
+    assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(retained.get());
 
     var order = inOrder(f.accounts, f.repository);
     order.verify(f.accounts).findByAccountUuidForUpdate(f.account);
     order.verify(f.repository).lockRequest(f.requestId);
     order.verify(f.repository).lockCreationOperation(f.operation);
-    order.verify(f.repository).insert(any(), any(), any());
-    verify(f.repository).readExactOriginal(f.evidence);
+    var inserted = ArgumentCaptor.forClass(AccountRecentReauthenticationEvidence.class);
+    order.verify(f.repository).insert(inserted.capture(), any(), any());
+    var evidence = inserted.getValue();
+    assertThat(evidence.requestId()).isEqualTo(f.requestId);
+    assertThat(evidence.accountId()).isEqualTo(f.account);
+    assertThat(evidence.creationOperationId()).isEqualTo(f.operation);
+    assertThat(evidence.identityProvenance()).isEqualTo(account.getAccountUuidProvenance());
+    assertThat(evidence.identitySourceNumericId()).isEqualTo(account.getId());
+    assertThat(evidence.accountAuthorityGeneration()).isEqualTo(2L);
+    assertThat(evidence.accountAuthoritySourceVersion()).isEqualTo(3L);
+    assertThat(evidence.issuanceFence()).isEqualTo(5L);
+    assertThat(evidence.issuanceFenceSourceVersion()).isEqualTo(7L);
+    verify(f.repository).readExactOriginal(retained.get());
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.repository, never()).countReplayFailures(any());
     verify(f.repository, never()).recordReplayFailure(any());
@@ -86,20 +136,67 @@ class AccountRecentReauthenticationReplayTest {
   @Test
   void exactReplayUsesRetainedKeyWithoutPrimaryAuthenticationAndClearsTransientBytes() {
     var f = new Fixture();
-    AtomicReference<byte[]> transientRequest = new AtomicReference<>();
+    var transientRequests = new ArrayList<byte[]>();
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenAnswer(invocation -> {
-          transientRequest.set(invocation.getArgument(1));
+          transientRequests.add(invocation.getArgument(1));
           return "a".repeat(64);
         });
-    assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(f.evidence);
+    AccountRecentReauthenticationEvidence replayed =
+        f.service.reauthenticate(f.request(f.operation));
+    assertThat(replayed).isSameAs(f.evidence);
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.crypto, never()).currentKeyId();
     verify(f.repository).readExactOriginal(f.evidence);
     verify(f.repository).countReplayFailures(f.evidence);
     verifyNoInteractions(f.primary, f.generations, f.policies);
-    assertThat(transientRequest.get()).containsOnly((byte) 0);
+    assertThat(transientRequests)
+        .hasSize(2)
+        .allSatisfy(requestBytes -> assertThat(requestBytes).containsOnly((byte) 0));
     assertThat(f.proof.toString()).doesNotContain("prior-key", "a".repeat(64));
+  }
+
+  @Test
+  void billingPolicyValidatorRefusesFreshEvidenceBeforePrimaryAuthentication() {
+    var f = new Fixture(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+    when(f.repository.findByRequest(f.requestId)).thenReturn(Optional.empty());
+    var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
+    when(f.policies.resolveCurrentForPurpose(f.purpose)).thenReturn(policy);
+    var request =
+        new AccountRecentReauthenticationService.Request(
+            f.requestId,
+            f.account,
+            f.purpose,
+            f.operation,
+            billingContext(f, Instant.parse("2026-11-02T01:02:03Z")),
+            "person@example.test",
+            "test-only-secret");
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(f.account);
+    var actors = mock(AccountControlUiActorService.class);
+    when(actors.withCurrentAccount(eq("controlled-bearer"), any()))
+        .thenAnswer(call -> {
+          Function<AccountControlUiActorService.AccountAuthenticatedActor, ?> action =
+              call.getArgument(1);
+          return action.apply(actor);
+        });
+
+    assertThatThrownBy(() ->
+            f.service.reauthenticateAndBindBilling(
+                request,
+                actors,
+                "controlled-bearer",
+                effective -> {
+                  assertThat(effective).isSameAs(policy);
+                  throw new IllegalStateException("Insufficient effective billing window");
+                },
+                evidence -> {
+                  throw new AssertionError("Checkout binding must stay untouched");
+                }))
+        .hasMessage("Insufficient effective billing window");
+    verify(f.primary)
+        .preverifyBillingPrimaryCredential(f.account, "person@example.test", "test-only-secret");
+    verify(f.primary, never()).applyBillingPrimaryVerification(any(), any());
   }
 
   @Test
@@ -264,6 +361,7 @@ class AccountRecentReauthenticationReplayTest {
                 unbound.request(unbound.operation),
                 unboundActors,
                 "controlled-bearer",
+                policy -> {},
                 unboundBind))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     verifyNoInteractions(
@@ -279,13 +377,20 @@ class AccountRecentReauthenticationReplayTest {
     Instant expiry = Instant.parse("2026-11-02T01:02:03.123400Z");
     var context = billingContext(bound, expiry);
     when(bound.evidence.billingContext()).thenReturn(context);
+    var payload =
+        AccountRecentReauthenticationRepository.requestPayload(
+            bound.requestId, bound.account, bound.purpose, bound.operation, context);
+    var credentialFrame = credentialFrame(payload);
+    var transientRequests = new ArrayList<byte[]>();
     when(bound.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
-        .thenReturn("a".repeat(64));
+        .thenAnswer(call -> {
+          byte[] requestBytes = call.getArgument(1);
+          assertThat(requestBytes).containsExactly(credentialFrame);
+          transientRequests.add(requestBytes);
+          return "a".repeat(64);
+        });
     when(bound.evidence.requestDigest())
-        .thenReturn(
-            AccountRecentReauthenticationRepository.digest(
-                AccountRecentReauthenticationRepository.requestPayload(
-                    bound.requestId, bound.account, bound.purpose, bound.operation, context)));
+        .thenReturn(AccountRecentReauthenticationRepository.digest(payload));
     var exactRequest =
         new AccountRecentReauthenticationService.Request(
             bound.requestId,
@@ -333,23 +438,32 @@ class AccountRecentReauthenticationReplayTest {
     when(bound.evidence.accountAuthoritySourceVersion()).thenReturn(1L);
     when(bound.evidence.issuanceFence()).thenReturn(1L);
     when(bound.evidence.issuanceFenceSourceVersion()).thenReturn(1L);
-    when(bound.evidence.evidenceId()).thenReturn(bound.requestId);
+    UUID evidenceId = UUID.randomUUID();
+    assertThat(evidenceId).isNotEqualTo(bound.requestId);
+    when(bound.evidence.evidenceId()).thenReturn(evidenceId);
     when(bound.evidence.effectivePolicyVersion()).thenReturn("controlled-policy");
     when(bound.evidence.issuedAt()).thenReturn(expiry);
     var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(policy.effectivePolicyVersion()).thenReturn("controlled-policy");
     when(policy.isRecent(eq(expiry), any())).thenReturn(true);
     when(bound.policies.resolveCurrentForPurpose(bound.purpose)).thenReturn(policy);
-    when(bound.repository.findByEvidenceId(bound.requestId))
-        .thenReturn(Optional.of(bound.evidence));
+    when(bound.repository.findByEvidenceId(evidenceId)).thenReturn(Optional.of(bound.evidence));
     when(bound.repository.lockExact(bound.evidence)).thenReturn(bound.evidence);
     @SuppressWarnings("unchecked")
     Consumer<AccountRecentReauthenticationEvidence> bind = mock(Consumer.class);
     assertThat(
             bound.service.reauthenticateAndBindBilling(
-                exactRequest, actors, "controlled-bearer", bind))
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isSameAs(bound.evidence);
     verify(bind).accept(bound.evidence);
+    verify(bound.repository).findByEvidenceId(evidenceId);
+    verify(bound.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
+    verify(bound.crypto, never()).currentKeyId();
+    verify(bound.repository).readExactOriginal(bound.evidence);
+    verify(bound.repository).countReplayFailures(bound.evidence);
+    assertThat(transientRequests)
+        .hasSize(2)
+        .allSatisfy(requestBytes -> assertThat(requestBytes).containsOnly((byte) 0));
 
     var changedContext =
         new AccountRecentReauthenticationEvidence.BillingContext(
@@ -373,10 +487,23 @@ class AccountRecentReauthenticationReplayTest {
             "test-only-secret");
     assertThatThrownBy(() ->
             bound.service.reauthenticateAndBindBilling(
-                changedRequest, actors, "controlled-bearer", bind))
+                changedRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     verify(bind, times(1)).accept(any());
     verifyNoInteractions(bound.primary);
+  }
+
+  private static byte[] credentialFrame(byte[] payload) {
+    var email = "person@example.test".getBytes(StandardCharsets.UTF_8);
+    var secret = "test-only-secret".getBytes(StandardCharsets.UTF_8);
+    return ByteBuffer.allocate(3 * Integer.BYTES + payload.length + email.length + secret.length)
+        .putInt(payload.length)
+        .put(payload)
+        .putInt(email.length)
+        .put(email)
+        .putInt(secret.length)
+        .put(secret)
+        .array();
   }
 
   private static AccountRecentReauthenticationEvidence.BillingContext billingContext(

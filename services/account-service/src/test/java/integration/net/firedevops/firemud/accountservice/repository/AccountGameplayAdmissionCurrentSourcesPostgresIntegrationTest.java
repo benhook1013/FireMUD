@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -424,6 +425,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   void paidCurrentReadAndOriginalPhysicalCommitUseTheGenuineOwnerWithoutChangingSources()
       throws Exception {
     PaidFixture paid = newPaidFixture(null);
+    paid.alignClockToDatabase();
     Fixture caller = paid.caller();
     var before = caller.sourceAndIssuanceImage();
     int reads = paid.hosting().transport().reads();
@@ -465,6 +467,70 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
                     caller.committedCandidate,
                     paid.prepare().observeOutsideSql()))
         .isInstanceOf(IllegalStateException.class);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void paidLeaseExpiryAtOriginalCommitWithholdsAcknowledgement(boolean afterPhysicalCommit)
+      throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    Fixture caller = paid.caller();
+    var clock = paid.hosting().clock();
+    paid.alignClockToDatabase();
+    var observed = paid.prepare().observeOutsideSql();
+    var lease = caller.beginPendingAdmissionLease(paid.read(observed));
+    Instant expiry =
+        Instant.ofEpochMilli(Long.parseLong((String) lease.carrier().get("expiresAt")));
+    UUID requestId = UUID.fromString((String) lease.carrier().get("requestId"));
+    AtomicBoolean committed = new AtomicBoolean();
+
+    try (Connection physical = caller.dataSource.getConnection()) {
+      var delegate = delegatesTo(physical);
+      Connection connection =
+          mock(
+              Connection.class,
+              invocation -> {
+                if (!afterPhysicalCommit
+                    && invocation.getMethod().getName().equals("prepareStatement")
+                    && invocation.getArguments().length == 1
+                    && invocation.getArgument(0) instanceof String sql
+                    && sql.startsWith("SELECT finalization_xid, ")) {
+                  clock.advanceToAtLeast(expiry);
+                }
+                return delegate.answer(invocation);
+              });
+      doAnswer(
+              invocation -> {
+                physical.commit();
+                committed.set(true);
+                if (afterPhysicalCommit) clock.advanceToAtLeast(expiry);
+                return null;
+              })
+          .when(connection)
+          .commit();
+      DataSource source = mock(DataSource.class);
+      when(source.getConnection()).thenReturn(connection);
+
+      assertThatThrownBy(() ->
+              new AccountGameplayAdmissionOriginalCommitExecutor(source)
+                  .executeWithCurrentSources(
+                      lease,
+                      UUID.randomUUID(),
+                      TEST_NAMESPACE,
+                      caller.committedCandidate,
+                      observed))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original paid NEW commit deadline has elapsed");
+    }
+
+    assertThat(clock.instant()).isEqualTo(expiry);
+    assertThat(committed.get()).isEqualTo(afterPhysicalCommit);
+    assertThat(caller.readLeaseOperation(lease).state())
+        .isEqualTo(
+            afterPhysicalCommit
+                ? AccountGameplayAdmissionLeaseOperation.State.COMMITTED
+                : AccountGameplayAdmissionLeaseOperation.State.PENDING);
+    assertThat(caller.originalAckReceiptImage(requestId)).isEmpty();
   }
 
   @Test
@@ -689,6 +755,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   void paidObservationExpiryAndContradictoryProviderFactsCannotFinalizeTheOriginalLease()
       throws Exception {
     PaidFixture paid = newPaidFixture(null);
+    paid.alignClockToDatabase();
     var current = paid.read(paid.prepare().observeOutsideSql());
     var lease = paid.caller().beginPendingAdmissionLease(current);
     paid.hosting().providerStatus("past_due");
@@ -716,6 +783,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   void paidHeadChangeDuringTheActualProviderReadRefusesThePreparedSourceAndOriginalLease()
       throws Exception {
     PaidFixture paid = newPaidFixture(null);
+    paid.alignClockToDatabase();
     var current = paid.read(paid.prepare().observeOutsideSql());
     var lease = paid.caller().beginPendingAdmissionLease(current);
     var prepared = paid.prepare();
@@ -1073,9 +1141,27 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               requestId, jwt, candidate, target, BigInteger.ONE);
       var response = new AtomicReference<AccountGameplayAdmissionLeaseResponse>();
       var before = caller.sourceAndIssuanceImageForAuthenticatedCommit();
-      long acquisitionDatabaseMillis =
-          caller.inSerializableTransaction(caller::currentDatabaseMillisOnEnlistedConnection);
-      paid.hosting().clock().advanceToAtLeast(Instant.ofEpochMilli(acquisitionDatabaseMillis));
+      var publishedTarget = controlledPublishedTarget(candidate, target, requestId);
+      var targetWithdrawn = new AtomicBoolean();
+      when(decisions.readPublishedRealmAdmissionOwner(any()))
+          .thenAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            if (targetWithdrawn.get()) throw Status.UNAVAILABLE.asRuntimeException();
+            return publishedTarget;
+          });
+      paid.alignClockToDatabase();
+      paid.hosting().transport().duringRead(() -> targetWithdrawn.set(true));
+      assertThatThrownBy(() -> withPeer(peer, () -> owner.acquire(acquire)))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      assertThat(targetWithdrawn.get()).isTrue();
+      assertThat(caller.leaseOperationCount()).isZero();
+      assertThat(caller.sourceAndIssuanceImageForAuthenticatedCommit()).isEqualTo(before);
+
+      targetWithdrawn.set(false);
+      paid.alignClockToDatabase();
       withPeer(peer, () -> response.set(owner.acquire(acquire)));
       var lease =
           AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireResponse(
@@ -1108,13 +1194,6 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
 
       paid.hosting().providerStatus("active");
-      var publishedTarget = controlledPublishedTarget(candidate, target, requestId);
-      var targetWithdrawn = new AtomicBoolean();
-      when(decisions.readPublishedRealmAdmissionOwner(any()))
-          .thenAnswer(invocation -> {
-            if (targetWithdrawn.get()) throw Status.UNAVAILABLE.asRuntimeException();
-            return publishedTarget;
-          });
       paid.hosting().transport().duringRead(() -> targetWithdrawn.set(true));
       assertThatThrownBy(() -> withPeer(peer, () -> owner.finalizeLease(finalize)))
           .isInstanceOfSatisfying(
@@ -1156,6 +1235,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   void paidLifecycleWriterWaitsForCurrentSourceLocksThroughOriginalPhysicalCommit()
       throws Exception {
     PaidFixture paid = newPaidFixture(null);
+    paid.alignClockToDatabase();
     Fixture caller = paid.caller();
     var current = paid.read(paid.prepare().observeOutsideSql());
     var lease = caller.beginPendingAdmissionLease(current);
@@ -2425,6 +2505,15 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   }
 
   record PaidFixture(Fixture caller, CanonicalHostingSubscriptionTestFixture.Fixture hosting) {
+    void alignClockToDatabase() {
+      hosting
+          .clock()
+          .advanceToAtLeast(
+              Instant.ofEpochMilli(
+                  caller.inSerializableTransaction(
+                      caller::currentDatabaseMillisOnEnlistedConnection)));
+    }
+
     AccountGameplayAdmissionCurrentSources.Prepared prepare() {
       return prepare(false);
     }
@@ -2440,6 +2529,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               caller.committedCandidate.identity().tokenJti(),
               caller.committedCandidate,
               hosting.admissionPaidSource(),
+              () -> null,
               requalify));
     }
 

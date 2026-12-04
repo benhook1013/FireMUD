@@ -7,6 +7,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.zaxxer.hikari.HikariDataSource;
+import io.grpc.Deadline;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.TlsServerCredentials;
@@ -42,7 +43,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import javax.sql.DataSource;
@@ -149,53 +152,245 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   @Test
   void transferInstallationIncarnationReadReturnsByFrozenDeadlineWhenSourceStalls()
       throws Exception {
+    // The resource budget uses a real monotonic deadline. Leave time for worker startup while
+    // keeping the source unreleased until after the original caller has timed out.
+    long suppliedMillis = 2_500L;
     WorldFixture world = WorldFixture.open();
     var operationClock = Clock.fixed(NOW, ZoneOffset.UTC);
     var blockedSource = new BlockingStableIncarnationSource();
     var owner =
-        new CanonicalGameplayRegionLeaseOwner(
-            mock(CanonicalGameplayBindingInventoryRepository.class),
-            mock(CanonicalGameplayRegionRuntimeStatusRepository.class),
-            mock(CanonicalGameplayRegionLeaseRedisOwner.class),
-            blockedSource,
-            world.resolver(),
-            new RuntimeIdentity(
-                "game-session-service",
-                "stalled-incarnation",
-                "localhost",
-                Instant.now(),
-                "controlled-test",
-                "controlled-sha",
-                "controlled-image"),
-            Duration.ofSeconds(30),
-            operationClock);
+        org.mockito.Mockito.spy(
+            new CanonicalGameplayRegionLeaseOwner(
+                mock(CanonicalGameplayBindingInventoryRepository.class),
+                mock(CanonicalGameplayRegionRuntimeStatusRepository.class),
+                mock(CanonicalGameplayRegionLeaseRedisOwner.class),
+                blockedSource,
+                world.resolver(),
+                runtimeIdentity("stalled-incarnation"),
+                Duration.ofSeconds(30),
+                operationClock));
     var source = source(world.originalEvidence());
-    long deadline = operationClock.millis() + 300L;
+    long deadline = operationClock.millis() + suppliedMillis;
     var transferOwner = mock(CanonicalGameplayRegionOwnerTransferCoordinator.class);
-    record ReadOutcome(Throwable failure, long elapsedNanos) {}
-    var read =
-        CompletableFuture.supplyAsync(() -> {
-          long startedAt = System.nanoTime();
-          Throwable failure =
-              catchThrowable(
-                  () -> owner.readInstallationIncarnation(transferOwner, deadline, source));
-          return new ReadOutcome(failure, System.nanoTime() - startedAt);
-        });
-
-    try {
+    var effectiveCutoff = new AtomicReference<Deadline>();
+    var physicalRelease = new AtomicReference<CompletableFuture<?>>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget =
+                  invocation.getArgument(0);
+              effectiveCutoff.set(budget.operationDeadline());
+              physicalRelease.set(
+                  (CompletableFuture<?>)
+                      org.springframework.test.util.ReflectionTestUtils.getField(
+                          budget, "physicallyReleased"));
+              return invocation.callRealMethod();
+            })
+        .when(owner)
+        .readInstallationIncarnation(
+            org.mockito.ArgumentMatchers.any(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
+            org.mockito.ArgumentMatchers.same(source));
+    record ReadOutcome(Throwable failure, Deadline latestCutoff, Deadline returnedAt) {}
+    var read = new CompletableFuture<ReadOutcome>();
+    var caller =
+        Thread.ofVirtual()
+            .start(() -> {
+              Deadline latestCutoff = Deadline.after(suppliedMillis + 100L, TimeUnit.MILLISECONDS);
+              Throwable failure =
+                  catchThrowable(
+                      () -> owner.readInstallationIncarnation(transferOwner, deadline, source));
+              read.complete(
+                  new ReadOutcome(failure, latestCutoff, Deadline.after(0, TimeUnit.NANOSECONDS)));
+            });
+    var permits =
+        (java.util.concurrent.Semaphore)
+            org.springframework.test.util.ReflectionTestUtils.getField(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "BACKGROUND_OPERATIONS");
+    int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+    try (AutoCloseable drain =
+        () -> {
+          blockedSource.release.countDown();
+          assertThat(caller.join(Duration.ofSeconds(5))).as("stalled read caller exited").isTrue();
+          // The caller may time out before its budget worker reaches the observed read.
+          assertThat(permits.tryAcquire(slots, 5, TimeUnit.SECONDS))
+              .as("all background permits returned after the caller exited")
+              .isTrue();
+          permits.release(slots);
+          if (blockedSource.entered.getCount() == 0L) {
+            assertThat(blockedSource.exited.await(2, TimeUnit.SECONDS)).isTrue();
+            physicalRelease.get().get(5, TimeUnit.SECONDS);
+          }
+        }) {
       assertThat(blockedSource.entered.await(2, TimeUnit.SECONDS)).isTrue();
-      // The latch keeps the source unavailable; this longer wait is only a test watchdog.
-      var outcome = read.get(2, TimeUnit.SECONDS);
-      assertThat(blockedSource.release.getCount()).isEqualTo(1L);
+      // The source ignores interruption, so this longer wait is only a test watchdog.
+      var outcome = read.get(4, TimeUnit.SECONDS);
+      assertThat(blockedSource.exited.getCount()).isEqualTo(1L);
+      assertThat(physicalRelease.get()).isNotNull().isNotDone();
+      assertThat(permits.availablePermits()).isEqualTo(slots - 1);
       assertThat(outcome.failure())
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity execution budget is unavailable");
-      assertThat(TimeUnit.NANOSECONDS.toMillis(outcome.elapsedNanos()))
-          .as("elapsed caller time for the 300 ms budget, including scheduling allowance")
-          .isBetween(250L, 600L);
-    } finally {
-      blockedSource.release.countDown();
+      Deadline cutoff = effectiveCutoff.get();
+      assertThat(cutoff).isNotNull().isLessThanOrEqualTo(outcome.latestCutoff());
+      assertThat(outcome.returnedAt())
+          .as("caller returns by the effective cutoff plus JVM scheduling allowance")
+          .isLessThanOrEqualTo(cutoff.offset(250, TimeUnit.MILLISECONDS));
     }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest(name = "provisional source changed: {0}")
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void transferAwareFirstOwnerRequiresCurrentSourceAndCommitsWithTimeline(boolean sourceChanged)
+      throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema schema = newTestSchema();
+    try (RedisFixture redis = RedisFixture.open()) {
+      var independent = schema.dsl();
+      var observedTimelineWrite = new AtomicBoolean();
+      var timelineWriteObserver =
+          new org.jooq.impl.DefaultExecuteListener() {
+            @Override
+            public void executeStart(org.jooq.ExecuteContext context) {
+              String sql = context.sql();
+              var query = context.query();
+              if (sql == null
+                  || !sql.startsWith("UPDATE game_session_region_timeline_preparation SET phase =")
+                  || query == null
+                  || !"INSTALLED".equals(query.getBindValues().getFirst())) {
+                return;
+              }
+              var snapshot =
+                  independent.fetchSingle(
+                      "SELECT EXISTS (SELECT 1 FROM game_session_region_runtime_status)"
+                          + " AS owner_visible, phase FROM game_session_region_timeline_preparation"
+                          + " WHERE transition_id = ?",
+                      TRANSITION_ID);
+              assertThat(snapshot.get("owner_visible", Boolean.class)).isFalse();
+              assertThat(snapshot.get("phase", String.class)).isEqualTo("REDIS_INITIALIZED");
+              observedTimelineWrite.set(true);
+            }
+          };
+      var dsl =
+          DSL.using(
+              independent
+                  .configuration()
+                  .derive(new org.jooq.impl.DefaultExecuteListenerProvider(timelineWriteObserver)));
+      var status = new CanonicalGameplayRegionRuntimeStatusRepository(dsl);
+      var world = WorldFixture.open();
+      var source = source(world.originalEvidence());
+      var evidence = provisionalEvidence(world.request());
+      var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+      when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
+      when(inventory.readRegionTransferOriginal(TRANSITION_ID, null))
+          .thenReturn(
+              new CanonicalGameplayBindingInventoryRepository.RegionTransferOriginalObservation(
+                  null, null));
+      var installationSourceChecks = new java.util.concurrent.atomic.AtomicInteger();
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
+                    read = invocation.getArgument(3);
+                return read.apply(inventory);
+              })
+          .when(inventory)
+          .withinTransferRead(
+              org.mockito.ArgumentMatchers.any(Clock.class),
+              org.mockito.ArgumentMatchers.anyLong(),
+              org.mockito.ArgumentMatchers.any(Deadline.class),
+              org.mockito.ArgumentMatchers.any());
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
+                    read = invocation.getArgument(1);
+                return read.apply(inventory);
+              })
+          .when(inventory)
+          .withinTransferRead(
+              org.mockito.ArgumentMatchers.any(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
+              org.mockito.ArgumentMatchers.any());
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                // The claim succeeds. The owner transaction must independently check that the
+                // provisional source retained by that claim still qualifies.
+                if (installationSourceChecks.incrementAndGet() == 2 && sourceChanged) {
+                  throw new IllegalStateException("Provisional source changed before owner write");
+                }
+                return null;
+              })
+          .when(inventory)
+          .requireCurrentInitialTimelineBinding(
+              org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.same(evidence));
+      var clock = Clock.systemUTC();
+      var tags = new CanonicalGameplayTenantGameplayTagRepository(dsl, "test", 1);
+      var transfer =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              dsl,
+              clock,
+              new CanonicalGameplayRegionOwnerTransferRepository(dsl, clock, tags),
+              new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                  dsl, redis.ownerClient(), redis.catalog(), clock, tags),
+              mock(CanonicalGameplayProtectedIncarnationReceiver.class));
+      var owner =
+          ownerWithLiveClock(
+              inventory,
+              status,
+              redis.owner(),
+              world,
+              "transfer-aware-first-owner",
+              new ControlledStableIncarnationSource());
+      if (sourceChanged) {
+        assertThatThrownBy(() ->
+                owner.installForTransition(
+                    null, TRANSITION_ID, world.request(), transfer, clock.millis() + 5_000L))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(status.find(source)).isEmpty();
+        assertThat(status.findTimelinePreparation(source).orElseThrow().phase())
+            .isEqualTo(
+                CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
+                    .REDIS_INITIALIZED);
+      } else {
+        owner.installForTransition(
+            null, TRANSITION_ID, world.request(), transfer, clock.millis() + 5_000L);
+        assertThat(observedTimelineWrite).isTrue();
+        var committedOwner = status.find(source).orElseThrow();
+        var committedTimeline = status.findTimelinePreparation(source).orElseThrow();
+        assertThat(committedTimeline.phase())
+            .isEqualTo(
+                CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
+        assertThat(status.hasExactInstalledTimeline(committedTimeline, committedOwner)).isTrue();
+      }
+      assertThat(installationSourceChecks).hasValue(2);
+    } finally {
+      dropSchema(schema.schema());
+    }
+  }
+
+  @Test
+  void finiteInstallationDeadlineRequiresAnAdmittedOwner() throws Exception {
+    WorldFixture worldFixture = WorldFixture.open();
+    var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+    var status = mock(CanonicalGameplayRegionRuntimeStatusRepository.class);
+    var redis = mock(CanonicalGameplayRegionLeaseRedisOwner.class);
+    var incarnation = mock(CanonicalGameplayRegionIncarnationSource.class);
+    var world = mock(CanonicalInitialPlayerLocationRegionResolver.class);
+    var owner =
+        new CanonicalGameplayRegionLeaseOwner(
+            inventory,
+            status,
+            redis,
+            incarnation,
+            world,
+            runtimeIdentity("finite-cutoff-without-owner"),
+            Duration.ofSeconds(30),
+            Clock.fixed(NOW, ZoneOffset.UTC));
+    assertThatThrownBy(() ->
+            owner.installForTransition(
+                null, TRANSITION_ID, worldFixture.request(), null, NOW.toEpochMilli() + 1000))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            "Canonical Game Session region owner requires current exact assignment and lease evidence");
+    org.mockito.Mockito.verifyNoInteractions(inventory, status, redis, incarnation, world);
   }
 
   @org.junit.jupiter.params.ParameterizedTest(
@@ -221,16 +416,36 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       org.mockito.Mockito.doAnswer(
               invocation -> {
                 java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
-                    read = invocation.getArgument(2);
+                    read = invocation.getArgument(3);
                 return read.apply(bindingInventory);
               })
           .when(bindingInventory)
           .withinTransferRead(
               org.mockito.ArgumentMatchers.any(Clock.class),
               org.mockito.ArgumentMatchers.anyLong(),
+              org.mockito.ArgumentMatchers.any(Deadline.class),
               org.mockito.ArgumentMatchers.any());
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
+                    read = invocation.getArgument(1);
+                return read.apply(bindingInventory);
+              })
+          .when(bindingInventory)
+          .withinTransferRead(
+              org.mockito.ArgumentMatchers.any(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
+              org.mockito.ArgumentMatchers.any());
+      var transferCandidate = mock(CanonicalGameplayOriginalNewCandidate.class);
       when(bindingInventory.readRegionTransferOriginalCandidate(TRANSITION_ID, bindingEvidence))
-          .thenReturn(mock(CanonicalGameplayOriginalNewCandidate.class));
+          .thenReturn(transferCandidate);
+      var provisional =
+          new CanonicalGameplayBindingInventoryRepository.RegionTransferOriginalObservation(
+              null, null);
+      when(bindingInventory.readRegionTransferOriginal(TRANSITION_ID, null))
+          .thenReturn(provisional);
+      when(bindingInventory.readRegionTransferOriginal(TRANSITION_ID, transferCandidate))
+          .thenReturn(provisional);
       var transferClock = Clock.systemUTC();
       var transferTags = new CanonicalGameplayTenantGameplayTagRepository(dsl, "test", 1);
       var transfers =
@@ -627,7 +842,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
       assertThat(redis.admin().pexpire(redisKey, 0L)).isTrue();
       world.resetReads();
-      // Explicit transfer adds a pre-freeze source read; inject after SQL installation.
+      // Refuse changed World state at the final successor commit check.
       world.replaceOnRead(4, changed);
       var fifthOwner =
           ownerWithLiveClock(
@@ -641,12 +856,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               fifthOwner.installForTransition(
                   null, TRANSITION_ID, world.request(), transfer, transferClock.millis() + 5_000L))
           .isInstanceOf(IllegalStateException.class);
-      var installedBeforeChangedSourceGate = statusRepository.find(qualifiedSource).orElseThrow();
-      assertThat(installedBeforeChangedSourceGate.executorFence())
-          .isGreaterThan(thirdStatus.executorFence());
-      assertThat(installedBeforeChangedSourceGate.lastCommittedTickId()).isEqualTo(8L);
-      assertThat(installedBeforeChangedSourceGate.ownerInstanceId()).isEqualTo("instance-e");
-      assertThat(redis.admin().pexpire(redisKey, 0L)).isTrue();
+      assertThat(statusRepository.find(qualifiedSource)).contains(thirdStatus);
+      redis.admin().pexpire(redisKey, 0L);
 
       world.resetReads();
       var ownerStatusBeforeSqlOutage = statusRepository.find(qualifiedSource).orElseThrow();
@@ -921,12 +1132,12 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  void ordinaryCompanionInventoryConnectionOutlivesCancelledOuterWorker() throws Exception {
+  void ordinaryCompanionInventoryConnectionStaysOwnedDuringCancellation() throws Exception {
     assertOrdinaryCompanionOwnsConnections(true);
   }
 
   @Test
-  void ordinaryCompanionStatusConnectionOutlivesCancelledOuterWorker() throws Exception {
+  void ordinaryCompanionStatusConnectionStaysOwnedDuringCancellation() throws Exception {
     assertOrdinaryCompanionOwnsConnections(false);
   }
 
@@ -971,7 +1182,16 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         var release = new java.util.concurrent.CountDownLatch(1);
         var releasedConnection = new java.util.concurrent.CountDownLatch(1);
         var providerReleaseFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        var blockedConnection = new java.util.concurrent.atomic.AtomicReference<Connection>();
+        var blockedDriver =
+            new java.util.concurrent.atomic.AtomicReference<org.postgresql.jdbc.PgConnection>();
+        var retiredBlockedConnection = new java.util.concurrent.CountDownLatch(1);
         var block = new java.util.concurrent.atomic.AtomicBoolean(true);
+        String targetSelect =
+            inventoryRead
+                ? "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
+                : "SELECT * FROM game_session_region_runtime_status"
+                    + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?";
         var originalProvider = testSchema.dsl().configuration().connectionProvider();
         var originals =
             java.util.Collections.synchronizedMap(
@@ -990,13 +1210,20 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                         (ignored, method, arguments) -> {
                           try {
                             Object value = method.invoke(raw, arguments);
-                            if (value instanceof java.sql.PreparedStatement statement) {
+                            if (value instanceof java.sql.PreparedStatement statement
+                                && arguments != null
+                                && arguments.length > 0
+                                && arguments[0] instanceof String sql
+                                && sql.startsWith(targetSelect)) {
                               return java.lang.reflect.Proxy.newProxyInstance(
                                   java.sql.PreparedStatement.class.getClassLoader(),
                                   new Class<?>[] {java.sql.PreparedStatement.class},
                                   (unused, statementMethod, statementArguments) -> {
                                     if (statementMethod.getName().startsWith("execute")
                                         && block.compareAndSet(true, false)) {
+                                      blockedConnection.set(raw);
+                                      blockedDriver.set(
+                                          raw.unwrap(org.postgresql.jdbc.PgConnection.class));
                                       entered.countDown();
                                       boolean done = false;
                                       long stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -1029,18 +1256,21 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
           @Override
           public void release(Connection connection) {
+            Connection raw = originals.remove(connection);
             try {
-              originalProvider.release(originals.remove(connection));
+              originalProvider.release(raw);
             } catch (RuntimeException | Error failure) {
               providerReleaseFailure.compareAndSet(null, failure);
               throw failure;
             }
-            releasedConnection.countDown();
+            if (raw == blockedConnection.get()) releasedConnection.countDown();
           }
 
           @Override
           public void retire(Connection connection) throws java.sql.SQLException {
-            retireControlledPostgresConnection(originals.get(connection));
+            Connection raw = originals.get(connection);
+            retireControlledPostgresConnection(raw);
+            if (raw == blockedConnection.get()) retiredBlockedConnection.countDown();
           }
         }
         var instrumentedProvider = new InstrumentedConnectionProvider();
@@ -1056,21 +1286,11 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 world,
                 "ordinary-companion-connection",
                 incarnationSource);
-        var method =
-            CanonicalGameplayRegionLeaseOwner.class.getDeclaredMethod(
-                inventoryRead ? "readInstallationInventory" : "withTransferStatusRepository",
-                inventoryRead
-                    ? CanonicalGameplayBindingInventoryRepository.class
-                    : CanonicalGameplayRegionRuntimeStatusRepository.class,
-                CanonicalGameplayRegionOwnerTransferCoordinator.class,
-                long.class,
-                CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
-                java.util.function.Function.class);
-        method.setAccessible(true);
         var lifetime = new java.util.concurrent.CompletableFuture<Void>();
         var outcome = new java.util.concurrent.CompletableFuture<Throwable>();
-        var callerStartedAt = new java.util.concurrent.atomic.AtomicLong();
-        var callerReturnedAt = new java.util.concurrent.atomic.AtomicLong();
+        var companionInvoked = new AtomicBoolean();
+        var operationCutoff = new AtomicReference<Deadline>();
+        var returnedAt = new AtomicReference<Deadline>();
         Thread caller = null;
         try (var context = io.grpc.Context.current().withCancellation();
             var session =
@@ -1080,57 +1300,69 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               Thread.ofVirtual()
                   .start(() ->
                       context.run(() -> {
-                        callerStartedAt.set(System.nanoTime());
+                        Throwable result;
                         try {
                           CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
                               Clock.systemUTC(),
                               deadline,
-                              outer ->
-                                  session.runWithinRetainedPermit(
-                                      retainedBudget -> {
-                                        java.util.function.Function<?, ?> read =
-                                            inventoryRead
-                                                ? (java.util.function.Function<
-                                                        CanonicalGameplayBindingInventoryRepository,
-                                                        Object>)
-                                                    repository -> repository.readSnapshot()
-                                                : (java.util.function.Function<
-                                                        CanonicalGameplayRegionRuntimeStatusRepository,
-                                                        Object>)
-                                                    repository -> repository.find(source);
-                                        try {
-                                          return method.invoke(
-                                              owner,
-                                              inventoryRead
-                                                  ? inventory.forBudget(outer)
-                                                  : status.forBudget(outer),
+                              outer -> {
+                                companionInvoked.set(true);
+                                return session.runWithinRetainedPermit(
+                                    retainedBudget -> {
+                                      operationCutoff.set(
+                                          outer
+                                              .operationDeadline()
+                                              .minimum(retainedBudget.operationDeadline()));
+                                      return inventoryRead
+                                          ? owner.readInstallationInventory(
+                                              inventory.forBudget(outer),
                                               null,
                                               deadline,
                                               retainedBudget,
-                                              read);
-                                        } catch (ReflectiveOperationException failure) {
-                                          throw new IllegalStateException(failure);
-                                        }
-                                      },
-                                      lifetime));
-                          callerReturnedAt.set(System.nanoTime());
-                          outcome.complete(new AssertionError("cancelled outer worker completed"));
+                                              CanonicalGameplayBindingInventoryRepository
+                                                  ::readSnapshot)
+                                          : owner.withTransferStatusRepository(
+                                              status.forBudget(outer),
+                                              null,
+                                              deadline,
+                                              retainedBudget,
+                                              repository -> repository.find(source));
+                                    },
+                                    lifetime);
+                              });
+                          result = new AssertionError("cancelled outer worker completed");
                         } catch (Throwable failure) {
-                          callerReturnedAt.set(System.nanoTime());
-                          outcome.complete(failure);
+                          result = failure;
                         }
+                        returnedAt.set(Deadline.after(0, TimeUnit.NANOSECONDS));
+                        outcome.complete(result);
                       }));
           assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+          assertThat(blockedDriver.get().isClosed()).isFalse();
+          assertThat(outcome).isNotCompleted();
+          var cancellationStartedAt = Deadline.after(0, TimeUnit.NANOSECONDS);
           context.cancel(new IllegalStateException("cancel outer installation"));
           assertThat(outcome.get(5, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class);
-          assertThat(callerReturnedAt.get() - callerStartedAt.get())
-              .as("caller cancellation returns before the five-second operation cutoff")
-              .isGreaterThan(0L)
-              .isLessThan(TimeUnit.SECONDS.toNanos(4));
+          assertThat(returnedAt.get()).isNotNull();
+          assertThat(returnedAt.get().compareTo(cancellationStartedAt))
+              .as("caller returns promptly after cancellation")
+              .isGreaterThan(0);
+          assertThat(returnedAt.get().compareTo(cancellationStartedAt.offset(4, TimeUnit.SECONDS)))
+              .as("caller returns promptly after cancellation")
+              .isLessThan(0);
+          assertThat(returnedAt.get().compareTo(operationCutoff.get()))
+              .as("cancellation returns while the original operation budget is still live")
+              .isLessThan(0);
           caller.join(5000);
           assertThat(caller.isAlive()).isFalse();
+          assertThat(retiredBlockedConnection.await(5, TimeUnit.SECONDS))
+              .as("cancellation retires the exact loan while its statement worker is blocked")
+              .isTrue();
+          assertThat(blockedDriver.get().isClosed()).isTrue();
           assertThat(lifetime.isDone()).isFalse();
-          assertThat(releasedConnection.await(300, TimeUnit.MILLISECONDS)).isFalse();
+          assertThat(releasedConnection.getCount())
+              .as("physical retirement does not return the loan while the worker is blocked")
+              .isEqualTo(1);
           release.countDown();
           lifetime.get(5, TimeUnit.SECONDS);
           assertThat(providerReleaseFailure.get()).isNull();
@@ -1143,10 +1375,18 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 .as("retained caller exited before fixture teardown")
                 .isFalse();
           }
-          if (entered.getCount() == 0L) {
-            lifetime.get(5, TimeUnit.SECONDS);
-          }
+          if (companionInvoked.get()) lifetime.get(5, TimeUnit.SECONDS);
         }
+        var permits =
+            (java.util.concurrent.Semaphore)
+                org.springframework.test.util.ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "BACKGROUND_OPERATIONS");
+        int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+        assertThat(permits.tryAcquire(slots, 5, java.util.concurrent.TimeUnit.SECONDS))
+            .as("the closed preparation session returned its background permit after disposal")
+            .isTrue();
+        permits.release(slots);
       }
     } finally {
       dropSchema(testSchema.schema());
@@ -1337,46 +1577,28 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               true);
       assertThat(CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS)
           .isEqualTo(2);
-      var holding = new CountDownLatch(1);
-      var release = new CountDownLatch(1);
-      var holder =
-          new java.util.concurrent.FutureTask<>(() ->
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                  Clock.systemUTC(),
-                  Long.MAX_VALUE,
-                  budget -> {
-                    holding.countDown();
-                    try {
-                      if (!release.await(8, TimeUnit.SECONDS)) {
-                        throw new AssertionError("fixture did not release other background slot");
-                      }
-                    } catch (InterruptedException failure) {
-                      Thread.currentThread().interrupt();
-                      throw new AssertionError(failure);
-                    }
-                    return true;
-                  }));
-      Thread holderThread = Thread.ofVirtual().start(holder);
-      try (AutoCloseable drain =
-          () -> {
-            release.countDown();
-            try {
-              assertThat(holder.get(5, TimeUnit.SECONDS)).isTrue();
-            } finally {
-              holder.cancel(true);
-              holderThread.join(1000);
-              assertThat(holderThread.isAlive()).isFalse();
-            }
-          }) {
-        assertThat(holding.await(2, TimeUnit.SECONDS)).isTrue();
+      var retainedWork = new CompletableFuture<Void>();
+      var slotReleased = new CountDownLatch(1);
+      try {
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+            Clock.systemUTC(),
+            Long.MAX_VALUE,
+            budget -> {
+              budget.retainUntilCompletion(retainedWork);
+              return null;
+            },
+            slotReleased::countDown);
         var installed = owner.installForTransition(TRANSITION_ID, world.request());
-        assertThat(holder.isDone()).isFalse();
+        assertThat(slotReleased.getCount()).as("other background slot is still held").isOne();
         var source = source(world.originalEvidence());
         assertThat(status.find(source)).contains(installed.status);
         assertThat(status.findTimelinePreparation(source).orElseThrow().phase())
             .isEqualTo(
                 CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
         assertThat(world.observedDeadlines).isNotEmpty();
+      } finally {
+        retainedWork.complete(null);
+        assertThat(slotReleased.await(2, TimeUnit.SECONDS)).isTrue();
       }
     } finally {
       dropSchema(schema.schema());
@@ -1490,14 +1712,34 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
   }
 
-  @Test
-  void installationRefusesTheClaimOnceTheFrozenRedisCutoffHasPassed() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest(name = "expire after claim UPDATE: {0}")
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void installationRefusesTheClaimOnceTheFrozenRedisCutoffHasPassed(boolean afterUpdate)
+      throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
     try (RedisFixture redis = RedisFixture.open();
         var pool = newCompositionPool(testSchema)) {
+      var expireAfterUpdate = new AtomicReference<Runnable>();
+      var claimListener =
+          new org.jooq.impl.DefaultExecuteListener() {
+            @Override
+            public void executeEnd(org.jooq.ExecuteContext context) {
+              String statement = context.sql();
+              if (afterUpdate
+                  && statement != null
+                  && statement.contains("SET phase = 'INITIALIZING'")
+                  && context.rows() == 1) {
+                java.util.Objects.requireNonNull(expireAfterUpdate.get()).run();
+              }
+            }
+          };
+      var configuration = DSL.using(pool, SQLDialect.POSTGRES).configuration();
       var statusRepository =
-          new CanonicalGameplayRegionRuntimeStatusRepository(DSL.using(pool, SQLDialect.POSTGRES));
+          new CanonicalGameplayRegionRuntimeStatusRepository(
+              DSL.using(
+                  configuration.derive(
+                      new org.jooq.impl.DefaultExecuteListenerProvider(claimListener))));
       var redisOwner = redis.owner();
       WorldFixture world = WorldFixture.open();
       var incarnationSource = new ControlledStableIncarnationSource();
@@ -1523,16 +1765,16 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var preparation =
           prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
       var deadlineObservation = new PreparedTimelineDeadlineObservation(redis.ownerClient(), true);
-      world.resetReads();
-      // The second source read occurs after Redis preflight, before the irreversible SQL claim.
-      // Record on the test thread that the cutoff was really crossed before the claim.
-      var observedAfterCutoff = new java.util.concurrent.atomic.AtomicLong();
-      world.setAfterRead(
-          2,
+      var observedAfterCutoff = new AtomicLong();
+      Runnable expire =
           () -> {
             awaitRedisTimelineCutoff(redis.admin(), deadlineObservation.probeCutoff());
             observedAfterCutoff.set(redisTimeMillis(redis.admin()));
-          });
+          };
+      if (afterUpdate) expireAfterUpdate.set(expire);
+      world.resetReads();
+      // The second World read runs after PROBE but before the sole permission can be claimed.
+      if (!afterUpdate) world.setAfterRead(2, expire);
       var owner =
           new CanonicalGameplayRegionLeaseOwner(
               inventory,
@@ -1588,11 +1830,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       try (deadlineObservation) {
         var failedInstall =
             catchThrowable(() -> owner.installForTransition(TRANSITION_ID, world.request()));
-        assertThat(failedInstall).isInstanceOf(IllegalStateException.class);
-        // The frozen Redis cutoff passed before the SQL claim, so the single-use permission is
-        // never taken and no INITIALIZE is sent.
+        if (afterUpdate) {
+          assertThat(failedInstall).isInstanceOf(org.jooq.exception.DataAccessException.class);
+        } else {
+          assertThat(failedInstall).isInstanceOf(IllegalStateException.class);
+        }
+        // The cutoff prevents a committed permission and no INITIALIZE is sent.
         assertThat(initialize.get())
-            .as("no INITIALIZE after a pre-claim Redis cutoff; install refusal: %s", failedInstall)
+            .as("no INITIALIZE after Redis cutoff; install refusal: %s", failedInstall)
             .isNull();
         assertThat(completed).isNotDone();
         // PROBE succeeded, Redis time had passed the cutoff, and the SQL gate refused.
@@ -2420,8 +2665,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             .isEqualTo(proof.acknowledgedBridge().executorFence());
         assertThat(proof.takeoverRefused()).isTrue();
         assertThat(proof.refusalMessage())
-            .isEqualTo(
-                "Canonical Game Session region owner requires current exact assignment and lease evidence");
+            .isEqualTo(CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED);
         assertThat(proof.acknowledgementRowPreserved()).isTrue();
         assertThat(proof.inventoryStatePreserved()).isTrue();
         assertThat(proof.physicalBridgeStatePreserved()).isTrue();
@@ -2789,8 +3033,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   void laterPlacementWithoutPrivateGrantRefusesCompatibilityTakeover() {
     assertThatThrownBy(() -> bridgeLaterPlacement(false, true))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessage(
-            "Canonical Game Session region owner requires current exact assignment and lease evidence");
+        .hasMessage(CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED);
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -3108,18 +3351,27 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       implements CanonicalGameplayRegionIncarnationSource {
     private final CountDownLatch entered = new CountDownLatch(1);
     private final CountDownLatch release = new CountDownLatch(1);
+    private final CountDownLatch exited = new CountDownLatch(1);
 
     @Override
     public CanonicalGameplayRegionIncarnationSource.StableEvidence readCurrent(
         CanonicalGameplayRegionIncarnationSource.RegionScope scope) {
       entered.countDown();
+      boolean interrupted = false;
       try {
-        release.await();
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        throw new IllegalStateException("Controlled incarnation read was interrupted", interrupted);
+        while (true) {
+          try {
+            release.await();
+            break;
+          } catch (InterruptedException ignored) {
+            interrupted = true;
+          }
+        }
+        return stableIncarnation(scope, "storage-generation-1");
+      } finally {
+        if (interrupted) Thread.currentThread().interrupt();
+        exited.countDown();
       }
-      return stableIncarnation(scope, "storage-generation-1");
     }
   }
 

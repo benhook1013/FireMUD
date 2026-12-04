@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RestoreArgs;
 import io.lettuce.core.ScriptOutputType;
@@ -16,9 +18,18 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -78,6 +89,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var insideInstall = new java.util.concurrent.atomic.AtomicBoolean();
     var finalLockReached = new java.util.concurrent.atomic.AtomicBoolean();
     var installBudget = new java.util.concurrent.atomic.AtomicLong();
+    var sampledCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
+    var remainingAtRenewal = new java.util.concurrent.atomic.AtomicLong();
     var listener =
         new org.jooq.impl.DefaultExecuteListener() {
           @Override
@@ -111,10 +124,18 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     org.mockito.Mockito.doAnswer(
             call -> {
               long budget = call.getArgument(0);
+              Deadline cutoff = call.getArgument(1);
+              assertThat(sampledCutoff.get()).isNotNull();
+              assertThat(cutoff).isSameAs(sampledCutoff.get());
+              assertThat(cutoff.timeRemaining(TimeUnit.NANOSECONDS))
+                  .isLessThanOrEqualTo(remainingAtRenewal.get());
               java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, Object>
-                  action = call.getArgument(1);
-              return actualTransfer.withStatusRepository(
+                  action = call.getArgument(4);
+              return actualTransfer.withInstallationStatusRepository(
                   budget,
+                  cutoff,
+                  call.getArgument(2),
+                  call.getArgument(3),
                   real -> {
                     var observed = org.mockito.Mockito.spy(real);
                     org.mockito.Mockito.doAnswer(
@@ -135,25 +156,45 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                             org.mockito.ArgumentMatchers.anyString(),
                             org.mockito.ArgumentMatchers.anyString(),
                             org.mockito.ArgumentMatchers.anyString(),
-                            org.mockito.ArgumentMatchers.any());
+                            org.mockito.ArgumentMatchers.any(),
+                            org.mockito.ArgumentMatchers.isNull(),
+                            org.mockito.ArgumentMatchers.any(),
+                            org.mockito.ArgumentMatchers.isNull());
                     return action.apply(observed);
                   });
             })
         .when(transfer)
-        .withStatusRepository(
-            org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any());
+        .withInstallationStatusRepository(
+            org.mockito.ArgumentMatchers.anyLong(),
+            org.mockito.ArgumentMatchers.any(Deadline.class),
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any());
     // Use a grant shorter than the handoff budget to exercise expiry inside the final SQL scope.
     var owner =
-        new CanonicalGameplayRegionLeaseOwner(
-            new CanonicalGameplayBindingInventoryRepository(successorSql),
-            new CanonicalGameplayRegionRuntimeStatusRepository(successorSql),
-            new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog),
-            scope -> original.incarnation,
-            sources.resolver,
-            deadlineTestIdentity("empty-advance-final-sql"),
-            leaseTtl,
-            time,
-            true);
+        org.mockito.Mockito.spy(
+            new CanonicalGameplayRegionLeaseOwner(
+                new CanonicalGameplayBindingInventoryRepository(successorSql),
+                new CanonicalGameplayRegionRuntimeStatusRepository(successorSql),
+                new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog),
+                scope -> original.incarnation,
+                sources.resolver,
+                deadlineTestIdentity("empty-advance-final-sql"),
+                leaseTtl,
+                time,
+                true));
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              var renewal =
+                  (CanonicalGameplayRegionLeaseOwner.InstallationDeadline) call.callRealMethod();
+              sampledCutoff.set(renewal.monotonic());
+              remainingAtRenewal.set(renewal.monotonic().timeRemaining(TimeUnit.NANOSECONDS));
+              return renewal;
+            })
+        .when(owner)
+        .renewedInstallationDeadline(
+            org.mockito.ArgumentMatchers.anyLong(),
+            org.mockito.ArgumentMatchers.any(Deadline.class));
     long originalFenceSequence =
         fixture
             .dsl()
@@ -183,6 +224,28 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .isZero();
   }
 
+  @Test
+  void installationBudgetKeepsSampledMonotonicCutoffWhenWallClockMovesBack() {
+    long renewalStartedAt = CLOCK.millis();
+    long wallDeadline = renewalStartedAt + 5_000L;
+    Deadline renewalCutoff = Deadline.after(3, TimeUnit.SECONDS);
+    java.time.Clock rewound =
+        java.time.Clock.fixed(
+            java.time.Instant.ofEpochMilli(renewalStartedAt - 60_000L), java.time.ZoneOffset.UTC);
+    var repository =
+        new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), rewound, tags);
+
+    Deadline admitted =
+        repository.within(
+            wallDeadline,
+            renewalCutoff,
+            CanonicalGameplayOriginalNewCapacityExecutionBudget::operationDeadline);
+
+    assertThat(admitted)
+        .as("the wall step neither shortens nor extends the frozen renewal cutoff")
+        .isBetween(renewalCutoff.offset(-10, TimeUnit.MILLISECONDS), renewalCutoff);
+  }
+
   private static net.firedevops.firemud.common.runtime.RuntimeIdentity deadlineTestIdentity(
       String instance) {
     return new net.firedevops.firemud.common.runtime.RuntimeIdentity(
@@ -203,7 +266,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     DriverManagerDataSource raw = new DriverManagerDataSource();
     raw.setDriverClassName("org.postgresql.Driver");
     String jdbcUrl = POSTGRES.getJdbcUrl();
-    raw.setUrl(jdbcUrl + (jdbcUrl.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+    raw.setUrl(
+        jdbcUrl
+            + (jdbcUrl.contains("?") ? "&" : "?")
+            + "currentSchema="
+            + schema
+            + "&connectTimeout=2&socketTimeout=2");
     raw.setUsername(POSTGRES.getUsername());
     raw.setPassword(POSTGRES.getPassword());
     var stoppedAfterCommit = new java.util.concurrent.atomic.AtomicBoolean();
@@ -215,7 +283,26 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 super.getConnection(), raw, controlledCapacity.digest(), stoppedAfterCommit);
           }
         };
-    var stoppingDsl = org.jooq.impl.DSL.using(stoppingDataSource, org.jooq.SQLDialect.POSTGRES);
+    class RetireableStoppingProvider extends org.jooq.impl.DataSourceConnectionProvider
+        implements CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer {
+      RetireableStoppingProvider() {
+        super(stoppingDataSource);
+      }
+
+      @Override
+      public void retire(java.sql.Connection connection) throws java.sql.SQLException {
+        var driver = connection.unwrap(org.postgresql.jdbc.PgConnection.class);
+        driver.abort(Runnable::run);
+        if (!driver.isClosed()) {
+          throw new java.sql.SQLException("Lost-reply PostgreSQL loan remained open after abort");
+        }
+      }
+    }
+    var stoppingDsl =
+        org.jooq.impl.DSL.using(
+            new org.jooq.impl.DefaultConfiguration()
+                .set(org.jooq.SQLDialect.POSTGRES)
+                .set(new RetireableStoppingProvider()));
     var stoppingOwner =
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
             stoppingDsl, ownerClient, catalog, CLOCK, tags);
@@ -451,75 +538,64 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     repairAccountMember();
     bridge();
     var original = regionBinding.installation();
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
+    var receiver =
+        new CanonicalGameplayControlledRegionTransferObservationFixture()
+            .receiver(repository, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
+    var successor =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            CanonicalGameplayRegionOwnerCompositionFixture::controlledStableIncarnation,
+            sources.resolver,
+            deadlineTestIdentity("final-owner-handoff"),
+            Duration.ofSeconds(30),
+            CLOCK);
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
-    record HandoffResult(boolean failedClosed, long elapsedNanos) {}
-    java.util.concurrent.CompletableFuture<HandoffResult> handoff = null;
-    try (var lock =
-        java.sql.DriverManager.getConnection(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+    var workers = Executors.newVirtualThreadPerTaskExecutor();
+    try (var context = Context.ROOT.withCancellation();
+        var lock =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
       lock.setSchema(schema);
       lock.setAutoCommit(false);
-      int blockerPid;
-      try (var statement = lock.createStatement()) {
-        statement.execute("LOCK TABLE game_session_region_runtime_status IN ACCESS EXCLUSIVE MODE");
-        try (var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
-          rows.next();
-          blockerPid = rows.getInt(1);
-        }
-      }
-
-      handoff =
-          java.util.concurrent.CompletableFuture.supplyAsync(() -> {
-            long started = System.nanoTime();
-            try {
-              actualTransferHandoff();
-              return new HandoffResult(false, System.nanoTime() - started);
-            } catch (IllegalStateException unavailable) {
-              return new HandoffResult(true, System.nanoTime() - started);
-            } catch (Exception failure) {
-              throw new IllegalStateException(failure);
-            }
-          });
-      long blockedDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
-      boolean statusReadBlocked = false;
-      var probes = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
       try {
-        while (System.nanoTime() < blockedDeadline && !statusReadBlocked && !handoff.isDone()) {
-          var probe =
-              probes.submit(() ->
-                  fixture
-                          .dsl()
-                          .fetchOne(
-                              "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
-                                  + " AND ? = ANY(pg_blocking_pids(pid))"
-                                  + " AND query LIKE '%game_session_region_runtime_status%' LIMIT 1",
-                              blockerPid)
-                      != null);
-          try {
-            statusReadBlocked =
-                probe.get(
-                    Math.max(1, blockedDeadline - System.nanoTime()),
-                    java.util.concurrent.TimeUnit.NANOSECONDS);
-          } catch (java.util.concurrent.TimeoutException expired) {
-            probe.cancel(true);
-            break;
-          }
-          if (!statusReadBlocked) Thread.sleep(10);
-        }
+        lockTable(lock, "game_session_region_runtime_status");
+        var verificationCutoff = new java.util.concurrent.CompletableFuture<Deadline>();
+        var handoff =
+            workers.submit(
+                context.wrap(() -> {
+                  Deadline started = Deadline.after(0L, TimeUnit.NANOSECONDS);
+                  long handoffDeadline = deadline();
+                  verificationCutoff.complete(started.offset(5_750, TimeUnit.MILLISECONDS));
+                  assertThatThrownBy(() ->
+                          successor.installForTransition(
+                              null,
+                              original.transitionId,
+                              original.worldRequest,
+                              transfer,
+                              handoffDeadline))
+                      .isInstanceOf(IllegalStateException.class);
+                  return Deadline.after(0L, TimeUnit.NANOSECONDS);
+                }));
+        String table = "game_session_region_runtime_status";
+        int blockedPid = awaitBlockedQuery(backendPid(lock), table, handoff, 2_000);
+        assertThat(blockedPid).as("handoff reached the blocked region status read").isPositive();
+        Deadline cutoff = verificationCutoff.get(1, TimeUnit.SECONDS);
+        awaitBackendReadStopped(blockedPid, table, cutoff);
+        assertThat(handoff.get(7, TimeUnit.SECONDS))
+            .as("five-second handoff cap plus 750 ms scheduling allowance")
+            .isLessThanOrEqualTo(cutoff);
       } finally {
-        // A stalled connection acquisition must not prevent release of the table lock.
-        probes.shutdownNow();
+        releaseLockAndDrainHandoff(lock, context, workers);
       }
-      assertThat(statusReadBlocked).as("handoff reached the blocked region status read").isTrue();
-      var result = handoff.get(7, java.util.concurrent.TimeUnit.SECONDS);
-      assertThat(result.failedClosed()).as("bounded status read fails closed").isTrue();
-      assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(result.elapsedNanos()))
-          .as("five-second handoff cap plus 750 ms scheduling allowance")
-          .isLessThanOrEqualTo(5750);
     } finally {
-      if (handoff != null && !handoff.isDone()) {
-        assertThat(handoff.get(7, java.util.concurrent.TimeUnit.SECONDS).failedClosed()).isTrue();
-      }
+      workers.shutdownNow();
     }
 
     var current =
@@ -531,6 +607,72 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(
             fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
         .isZero();
+  }
+
+  @Test
+  void resumedTransferRefusesNewApplyWhenSuccessorGrantExpiresBeforeClaim() throws Exception {
+    repairAccountMember();
+    bridge();
+    var original = regionBinding.installation();
+    var leaseKey = ascii(original.grant.key());
+    var grantExpired = new java.util.concurrent.atomic.AtomicBoolean();
+    var scopedSql =
+        org.jooq.impl.DSL.using(
+            fixture
+                .dsl()
+                .configuration()
+                .derive(
+                    new org.jooq.impl.DefaultExecuteListener() {
+                      @Override
+                      public void executeEnd(org.jooq.ExecuteContext context) {
+                        String sql = context.sql();
+                        if (sql != null && sql.contains(" SET fence_prepare_seal=")) {
+                          grantExpired.set(Boolean.TRUE.equals(admin.pexpire(leaseKey, 0L)));
+                        }
+                      }
+                    }));
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(scopedSql, CLOCK, tags);
+    var receiver =
+        new CanonicalGameplayControlledRegionTransferObservationFixture()
+            .receiver(repository, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            scopedSql, CLOCK, repository, capacityOwner(), receiver);
+    var transferId =
+        repository.within(
+            deadline(), ignored -> repository.begin(original.source, original.status));
+    assertThat(transferId).isNotNull();
+    assertThat(admin.pexpire(leaseKey, 0L)).isTrue();
+    var capacityKey = ascii(capacityKey(tags.assignmentForTransition(fixture.transitionId())));
+    byte[] before = admin.dump(capacityKey);
+
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
+                fixture.dsl(),
+                ownerClient,
+                ownerUri,
+                catalog,
+                original,
+                sources.resolver,
+                transfer,
+                deadline()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining("CanonicalGameplayRegionLeaseRedisOwner.requireCurrent");
+
+    assertThat(grantExpired).isTrue();
+    var retained =
+        fixture
+            .dsl()
+            .fetchSingle(
+                "SELECT fence_prepare_seal, fence_apply_issued"
+                    + " FROM game_session_region_owner_transfer_item WHERE transfer_id=?",
+                transferId);
+    assertThat(retained.get("fence_prepare_seal", UUID.class)).isNotNull();
+    assertThat(retained.get("fence_apply_issued", Boolean.class)).isFalse();
+    assertThat(admin.dump(capacityKey)).containsExactly(before);
+    assertThat(
+            new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
+        .contains(original.status);
   }
 
   @Test
@@ -604,6 +746,16 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             fixture.dsl(), CLOCK, repository, capacityOwner(), attestor.receiver(repository, tags));
     originalTransfer.advance(original.source, original.status, deadline());
     String retained = sqlImage();
+    var assignment = tags.assignmentForTransition(fixture.transitionId());
+    byte[] fenceKey = ascii(capacityKey(assignment));
+    byte[] receiptKey =
+        ascii(
+            CanonicalGameplaySessionRedisKeys.capacityTransferReceipt(
+                assignment.tenantGameplayTag(), controlledCapacity.request().admissionAttemptId()));
+    byte[] fenceBefore =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, fenceKey);
+    byte[] receiptBefore =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, receiptKey);
     var changed =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(),
@@ -624,6 +776,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 deadline()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(sqlImage()).isEqualTo(retained);
+    assertThat(
+            CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, fenceKey))
+        .containsExactly(fenceBefore);
+    assertThat(
+            CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, receiptKey))
+        .containsExactly(receiptBefore);
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl())
                 .find(original.source)
@@ -702,28 +860,57 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     Map<String, String> beforeRedis = physicalImage();
     sources.withholdWorldRead = stalledRead;
     Duration handoffBudget = Duration.ofMillis(1500);
+    var handoffStarted = Deadline.after(0, TimeUnit.NANOSECONDS);
     long handoffDeadline = CLOCK.millis() + handoffBudget.toMillis();
-    long started = System.nanoTime();
-    var originalCutoff =
-        io.grpc.Deadline.after(handoffBudget.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
+    var originalCutoff = handoffStarted.offset(handoffBudget.toNanos(), TimeUnit.NANOSECONDS);
+    var watchdog = Deadline.after(3500, TimeUnit.MILLISECONDS);
     // Spend part of the original budget before dispatch to distinguish a reset from propagation.
     Thread.sleep(Duration.ofMillis(150));
-    assertThatThrownBy(() ->
-            CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-                fixture.dsl(),
-                ownerClient,
-                ownerUri,
-                catalog,
-                original,
-                sources.resolver,
-                transfer,
-                handoffDeadline))
-        .isInstanceOfSatisfying(
-            io.grpc.StatusRuntimeException.class,
-            failure ->
-                assertThat(failure.getStatus().getCode())
-                    .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
+    var workers = Executors.newVirtualThreadPerTaskExecutor();
+    var callerReturned = new java.util.concurrent.atomic.AtomicReference<Deadline>();
+    try (var context = Context.ROOT.withCancellation()) {
+      var handoff =
+          workers.submit(
+              context.wrap(() -> {
+                try {
+                  return CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
+                      fixture.dsl(),
+                      ownerClient,
+                      ownerUri,
+                      catalog,
+                      original,
+                      sources.resolver,
+                      transfer,
+                      handoffDeadline);
+                } finally {
+                  callerReturned.set(Deadline.after(0, TimeUnit.NANOSECONDS));
+                }
+              }));
+      try {
+        assertThatThrownBy(() ->
+                handoff.get(watchdog.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS))
+            .as("handoff reports the World RPC deadline before the independent watchdog expires")
+            .isInstanceOf(ExecutionException.class)
+            .cause()
+            .isInstanceOfSatisfying(
+                io.grpc.StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode())
+                        .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
+      } finally {
+        context.cancel(null);
+        handoff.cancel(true);
+        workers.shutdownNow();
+        assertThat(workers.awaitTermination(5, TimeUnit.SECONDS))
+            .as("handoff caller exits before fixture teardown")
+            .isTrue();
+      }
+    }
     assertThat(sources.withheldReadEntered.getCount()).isZero();
+    assertThat(callerReturned.get())
+        .as("handoff caller returns by the original cutoff plus scheduling allowance")
+        .isNotNull()
+        .isLessThanOrEqualTo(originalCutoff.offset(250, TimeUnit.MILLISECONDS));
     var dispatched = sources.dispatchedWorldReadDeadline;
     assertThat(dispatched).isNotNull();
     assertThat(
@@ -731,15 +918,25 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 originalCutoff.offset(25, java.util.concurrent.TimeUnit.MILLISECONDS)))
         .as("outgoing World RPC deadline honors the original handoff cutoff")
         .isLessThanOrEqualTo(0);
-    // Watchdog only; the deadline assertion above is the bound.
-    assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
-        .isLessThan(3500);
     assertThat(sqlImage()).isEqualTo(beforeSql);
     assertThat(physicalImage()).isEqualTo(beforeRedis);
     assertThat(admin.get(regionLeaseKey)).isNull();
     assertThat(
             fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
         .isZero();
+  }
+
+  @Test
+  void transferInventoryReadDoesNotStartAfterTheEnclosingMonotonicDeadline() {
+    var operations = new AtomicInteger();
+    assertThatThrownBy(() ->
+            inventory.withinTransferRead(
+                CLOCK,
+                deadline(),
+                Deadline.after(0, TimeUnit.NANOSECONDS),
+                unused -> operations.incrementAndGet()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(operations).hasValue(0);
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -773,24 +970,33 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, transferRepository, capacityOwner(), receiver);
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
-    var blocked = new java.util.concurrent.atomic.AtomicBoolean();
-    var completed = new java.util.concurrent.CountDownLatch(1);
-    var reads = new java.util.concurrent.atomic.AtomicInteger();
-    try (var lock =
-        java.sql.DriverManager.getConnection(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+    var selected = new CountDownLatch(1);
+    var locked = new CountDownLatch(1);
+    var completed = new CountDownLatch(1);
+    var reads = new AtomicInteger();
+    var originalWallCutoff = new java.util.concurrent.atomic.AtomicLong();
+    var originalMonotonicCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
+    var inventoryWallCutoff = new java.util.concurrent.atomic.AtomicLong();
+    var inventoryMonotonicCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
+    var workers = Executors.newVirtualThreadPerTaskExecutor();
+    try (var context = Context.ROOT.withCancellation();
+        var lock =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
       lock.setSchema(schema);
       lock.setAutoCommit(false);
       var observer =
           new org.jooq.impl.DefaultExecuteListener() {
+            private org.jooq.ExecuteContext blockedStatement;
+
             @Override
             public void executeStart(org.jooq.ExecuteContext context) {
               String sql = context.sql();
               if (sql == null
                   || !sql.contains("game_session_canonical_binding_inventory_clock")
-                  || !sql.contains("FOR UPDATE")) return;
-              // This derived observer belongs only to the successor inventory/status context.
-              // The independently composed transfer has already retained the positive winner.
+                  || sql.contains("FOR UPDATE")) return;
+              // This provider is only for successor inventory/status reads. Wait until the
+              // independently composed transfer has retained the positive winner.
               String status =
                   fixture
                       .dsl()
@@ -800,25 +1006,26 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                           controlledCapacity.digest())
                       .get(0, String.class);
               if (!"COMMITTED".equals(status) || reads.incrementAndGet() != blockedRead) return;
-              try (var statement = lock.createStatement()) {
-                statement.setQueryTimeout(2);
-                statement.execute(
-                    "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
-                        + " WHERE singleton_id=1 FOR UPDATE");
-                blocked.set(true);
-              } catch (java.sql.SQLException failure) {
-                throw new IllegalStateException(failure);
+              blockedStatement = context;
+              selected.countDown();
+              try {
+                if (!locked.await(2, TimeUnit.SECONDS)) {
+                  throw new IllegalStateException("Timed out setting up the fixture table lock");
+                }
+              } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
               }
             }
 
             @Override
             public void exception(org.jooq.ExecuteContext context) {
-              if (blocked.get()) completed.countDown();
+              if (blockedStatement == context) completed.countDown();
             }
 
             @Override
             public void executeEnd(org.jooq.ExecuteContext context) {
-              if (blocked.get()) completed.countDown();
+              if (blockedStatement == context) completed.countDown();
             }
           };
       var successorSql =
@@ -827,28 +1034,89 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                   .dsl()
                   .configuration()
                   .derive(new org.jooq.impl.DefaultExecuteListenerProvider(observer)));
+      var successorInventory =
+          org.mockito.Mockito.spy(new CanonicalGameplayBindingInventoryRepository(successorSql));
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                inventoryWallCutoff.set(invocation.getArgument(1, Long.class));
+                inventoryMonotonicCutoff.set(invocation.getArgument(2, Deadline.class));
+                return invocation.callRealMethod();
+              })
+          .when(successorInventory)
+          .withinTransferRead(
+              org.mockito.ArgumentMatchers.any(java.time.Clock.class),
+              org.mockito.ArgumentMatchers.anyLong(),
+              org.mockito.ArgumentMatchers.any(Deadline.class),
+              org.mockito.ArgumentMatchers.any());
+      var successor =
+          new CanonicalGameplayRegionLeaseOwner(
+              successorInventory,
+              new CanonicalGameplayRegionRuntimeStatusRepository(successorSql),
+              new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog),
+              CanonicalGameplayRegionOwnerCompositionFixture::controlledStableIncarnation,
+              sources.resolver,
+              deadlineTestIdentity("final-owner-handoff"),
+              Duration.ofSeconds(30),
+              CLOCK,
+              true);
       admin.pexpire(ascii(original.grant.key()), 0);
-      long started = System.nanoTime();
-      long handoffDeadline = CLOCK.millis() + 4000;
       try {
-        assertThatThrownBy(() ->
-                CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-                    successorSql,
-                    ownerClient,
-                    ownerUri,
-                    catalog,
-                    original,
-                    sources.resolver,
-                    transfer,
-                    handoffDeadline))
-            .isInstanceOf(IllegalStateException.class);
-        assertThat(blocked).as("exact committed inventory read reached").isTrue();
-        assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
-            .isLessThan(6500);
-        assertThat(completed.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        var handoff =
+            workers.submit(
+                context.wrap(() -> {
+                  long started = System.nanoTime();
+                  long handoffDeadline = CLOCK.millis() + 4000;
+                  originalWallCutoff.set(handoffDeadline);
+                  originalMonotonicCutoff.set(Deadline.after(4_000, TimeUnit.MILLISECONDS));
+                  assertThatThrownBy(() ->
+                          successor.installForTransition(
+                              null,
+                              original.transitionId,
+                              original.worldRequest,
+                              transfer,
+                              handoffDeadline))
+                      .isInstanceOf(IllegalStateException.class);
+                  return System.nanoTime() - started;
+                }));
+        assertThat(selected.await(4, TimeUnit.SECONDS))
+            .as("handoff reached the selected committed inventory statement")
+            .isTrue();
+        // A table lock can stall a non-locking snapshot read.
+        lockTable(lock, "game_session_canonical_binding_inventory_clock");
+        int blockerPid = backendPid(lock);
+        locked.countDown();
+        int blockedBackendPid =
+            awaitBlockedQuery(
+                blockerPid, "game_session_canonical_binding_inventory_clock", handoff, 2_000);
+        assertThat(blockedBackendPid)
+            .as("PostgreSQL returned the PID of the selected blocked inventory read")
+            .isPositive();
+        assertThat(inventoryWallCutoff).hasValue(originalWallCutoff.get());
+        assertThat(inventoryMonotonicCutoff.get())
+            .isNotNull()
+            .isLessThanOrEqualTo(originalMonotonicCutoff.get().offset(25, TimeUnit.MILLISECONDS));
+        assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(6, TimeUnit.SECONDS)))
+            .as("four-second handoff cutoff plus 650 ms scheduling allowance")
+            .isLessThanOrEqualTo(4650);
+        awaitBackendReadStopped(
+            blockedBackendPid, "game_session_canonical_binding_inventory_clock");
+        assertThat(completed.await(2, TimeUnit.SECONDS))
+            .as("the JDBC statement exits while the table remains locked")
+            .isTrue();
       } finally {
-        lock.rollback();
+        locked.countDown();
+        try {
+          releaseLockAndDrainHandoff(lock, context, workers);
+        } finally {
+          if (selected.getCount() == 0) {
+            assertThat(completed.await(2, TimeUnit.SECONDS))
+                .as("blocked inventory statement exits before fixture teardown")
+                .isTrue();
+          }
+        }
       }
+    } finally {
+      workers.shutdownNow();
     }
     assertThat(
             fixture
@@ -862,6 +1130,103 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 .fetchSingle("SELECT state FROM game_session_region_owner_transfer")
                 .get(0, String.class))
         .isEqualTo("FROZEN");
+  }
+
+  private static void lockTable(java.sql.Connection lock, String table)
+      throws java.sql.SQLException {
+    try (var statement = lock.createStatement()) {
+      statement.setQueryTimeout(2);
+      statement.execute("LOCK TABLE " + table + " IN ACCESS EXCLUSIVE MODE");
+    }
+  }
+
+  private static int backendPid(java.sql.Connection connection) throws java.sql.SQLException {
+    try (var statement = connection.createStatement()) {
+      statement.setQueryTimeout(2);
+      try (var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+        rows.next();
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static int awaitBlockedQuery(
+      int blockerPid, String table, Future<?> handoff, long waitMillis) throws Exception {
+    long stopAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis);
+    try (var connection =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var probe =
+            connection.prepareStatement(
+                "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
+                    + " AND ? = ANY(pg_blocking_pids(pid))"
+                    + " AND position(? in query) > 0 LIMIT 1")) {
+      probe.setQueryTimeout(1);
+      probe.setInt(1, blockerPid);
+      probe.setString(2, table);
+      while (System.nanoTime() < stopAt && !handoff.isDone()) {
+        try (var rows = probe.executeQuery()) {
+          if (rows.next()) return rows.getInt(1);
+        }
+        Thread.sleep(10);
+      }
+      return -1;
+    }
+  }
+
+  private static void awaitBackendReadStopped(int pid, String table) {
+    // This bound is a polling watchdog. PostgreSQL may already have retired the connection.
+    org.awaitility.Awaitility.await()
+        .alias("PostgreSQL stopped the exact blocked read before lock release")
+        .atMost(3, TimeUnit.SECONDS)
+        .until(() -> !isReadActive(pid, table));
+  }
+
+  private static void awaitBackendReadStopped(int pid, String table, Deadline cutoff) {
+    long remaining = cutoff.timeRemaining(TimeUnit.NANOSECONDS);
+    assertThat(remaining)
+        .as("remaining time to prove PostgreSQL stopped the blocked read")
+        .isPositive();
+    org.awaitility.Awaitility.await()
+        .alias("PostgreSQL stopped the exact blocked read by the shared handoff cutoff")
+        .pollDelay(Duration.ZERO)
+        .pollInterval(Duration.ofMillis(10))
+        .atMost(Duration.ofNanos(remaining))
+        .until(() -> !cutoff.isExpired() && !isReadActive(pid, table) && !cutoff.isExpired());
+  }
+
+  private static boolean isReadActive(int pid, String table) throws Exception {
+    try (var connection =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var probe =
+            connection.prepareStatement(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=? AND state='active'"
+                    + " AND position(? in query) > 0)")) {
+      probe.setQueryTimeout(1);
+      probe.setInt(1, pid);
+      probe.setString(2, table);
+      try (var rows = probe.executeQuery()) {
+        rows.next();
+        return rows.getBoolean(1);
+      }
+    }
+  }
+
+  private static void releaseLockAndDrainHandoff(
+      java.sql.Connection lock,
+      Context.CancellableContext context,
+      java.util.concurrent.ExecutorService workers)
+      throws Exception {
+    try {
+      lock.rollback();
+    } finally {
+      context.cancel(null);
+      workers.shutdownNow();
+      assertThat(workers.awaitTermination(5, TimeUnit.SECONDS))
+          .as("handoff caller exits before fixture teardown")
+          .isTrue();
+    }
   }
 
   @Test
@@ -925,69 +1290,41 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     delayedPredecessorAfterHandoff(false);
   }
 
-  @Test
-  void missingCommittedServingEvidenceCannotReleaseOriginalOwnerCustody() throws Exception {
-    repairAccountMember();
-    bridge();
-    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
-    try (var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
-        var template = credential.template();
-        var actual =
-            finalOwner()
-                .finalizeOriginalNewOnce(
-                    source,
-                    template,
-                    controlledAccountOpen(),
-                    issuerOpen(),
-                    controlledCapacity,
-                    deadline())) {
-      commitHistoricalSplitReceipt(actual);
-    }
-    assertThat(admin.del(ascii(installation.sessionKey()))).isEqualTo(1L);
-    String rows = sqlImage();
-    var physical = physicalImage();
-    assertThatThrownBy(() ->
-            capacityOwner()
-                .closeOriginalAttempt(
-                    controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() ->
-            capacityOwner()
-                .retainCommittedBeforeCleanup(
-                    controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> replaceRegionOwner("successor-with-missing-committed-evidence"))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() ->
-            capacityOwner()
-                .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(sqlImage()).isEqualTo(rows);
-    assertThat(physicalImage()).isEqualTo(physical);
-  }
-
-  @Test
-  void ownerMovementBeforeCapacityAuthorizationRefusesOriginalDispatchWithoutMutation()
-      throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void accountSendClaimRequiresTheCurrentSelectedOwner(boolean replaceOwner) throws Exception {
     repairAccountMember();
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
-    replaceRegionOwner("successor-before-capacity-dispatch");
-    var account = controlledAccountOpen();
-    var issuer = issuerOpen();
+    var request = controlledCapacity.request();
+    var selected =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+            controlledCapacity.selectedOwnerId(), controlledCapacity.selectedOwnerFence());
+    String readState =
+        "SELECT account_send_state FROM game_session_capacity_evidence_charge"
+            + " WHERE admission_attempt_id=?";
+    assertThat(
+            fixture.dsl().fetchSingle(readState, request.admissionAttemptId()).get(0, String.class))
+        .isEqualTo("UNCLAIMED");
+    if (replaceOwner) {
+      replaceRegionOwner("successor-before-capacity-dispatch");
+    }
+
     String rows = sqlImage();
     var physical = physicalImage();
-    try (var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
-        var raw = credential.template();
-        var bound = raw.bindCapacityExecution(controlledCapacity)) {
-      assertThatThrownBy(() ->
-              capacityOwner()
-                  .authorize(source, bound, account, issuer, controlledCapacity, deadline()))
-          .isInstanceOf(IllegalStateException.class);
+    if (replaceOwner) {
+      assertThatThrownBy(
+              () -> capacityOwner().authorizeAccountSend(source, request, selected, deadline()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate");
+      assertThat(sqlImage()).isEqualTo(rows);
+    } else {
+      assertThat(capacityOwner().authorizeAccountSend(source, request, selected, deadline()))
+          .isEqualTo(SendDisposition.AUTHORIZE_NEW);
     }
-    assertThat(sqlImage()).isEqualTo(rows);
+    assertThat(
+            fixture.dsl().fetchSingle(readState, request.admissionAttemptId()).get(0, String.class))
+        .isEqualTo(replaceOwner ? "UNCLAIMED" : "MAY_HAVE_SENT");
     assertThat(physicalImage()).isEqualTo(physical);
   }
 
@@ -1079,7 +1416,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 sources.resolver,
                 transfer,
                 deadline()))
-        .isInstanceOf(IllegalStateException.class);
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(
+            "CanonicalGameplayOriginalNewCapacityExecutionOwner.readTransferFence");
     assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
         .containsExactly(physical);
     assertThat(sqlImage()).isEqualTo(retained);
@@ -1089,53 +1428,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 .orElseThrow()
                 .executorFence())
         .isEqualTo(original.status.executorFence());
-  }
-
-  private static java.sql.Connection failDispatchCommitReplyAfterMarker(
-      java.sql.Connection actual,
-      javax.sql.DataSource independentDataSource,
-      String executionDigest,
-      java.util.concurrent.atomic.AtomicBoolean stopped)
-      throws java.sql.SQLException {
-    try {
-      return (java.sql.Connection)
-          java.lang.reflect.Proxy.newProxyInstance(
-              java.sql.Connection.class.getClassLoader(),
-              new Class<?>[] {java.sql.Connection.class},
-              (proxy, method, values) -> {
-                Object result;
-                try {
-                  result = method.invoke(actual, values);
-                } catch (java.lang.reflect.InvocationTargetException failure) {
-                  throw failure.getCause();
-                }
-                if (method.getName().equals("commit") && !stopped.get()) {
-                  try (var independent = independentDataSource.getConnection();
-                      var check =
-                          independent.prepareStatement(
-                              "SELECT status FROM game_session_original_new_capacity_execution"
-                                  + " WHERE execution_digest=?")) {
-                    check.setString(1, executionDigest);
-                    try (var rows = check.executeQuery()) {
-                      if (rows.next()
-                          && "INSTALL_DISPATCHED".equals(rows.getString(1))
-                          && stopped.compareAndSet(false, true)) {
-                        throw new java.sql.SQLException(
-                            "Controlled lost INSTALL_DISPATCHED commit reply");
-                      }
-                    }
-                  }
-                }
-                return result;
-              });
-    } catch (RuntimeException | Error failure) {
-      try {
-        actual.close();
-      } catch (java.sql.SQLException closeFailure) {
-        failure.addSuppressed(closeFailure);
-      }
-      throw failure;
-    }
   }
 
   private void delayedPredecessorAfterHandoff(boolean installAction) throws Exception {
@@ -1154,8 +1446,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         admin.scriptLoad(
             CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest
                 .predecessorLuaForOwnerProof());
-    var entered = new java.util.concurrent.CountDownLatch(1);
-    var release = new java.util.concurrent.CountDownLatch(1);
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
     var calls = new java.util.concurrent.atomic.AtomicInteger();
     var redisReply = new java.util.concurrent.CompletableFuture<Long>();
     var dispatchedAt = new java.util.concurrent.atomic.AtomicLong();
@@ -1169,18 +1462,20 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 action,
                 entered,
                 release,
+                cancelled,
                 calls,
                 redisReply,
                 dispatchedAt));
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var raw = credential.template();
-        var template = raw.bindCapacityExecution(controlledCapacity)) {
+        var template = raw.bindCapacityExecution(controlledCapacity);
+        var worker = Executors.newSingleThreadExecutor()) {
       var account = controlledAccountOpen();
       var issuer = issuerOpen();
       long frozenDeadline = CLOCK.millis() + 5000L;
       var old =
-          java.util.concurrent.CompletableFuture.runAsync(() -> {
+          worker.submit(() -> {
             if (installAction) {
               new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                       fixture.dsl(), delayed, catalog, CLOCK, tags)
@@ -1243,12 +1538,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                     ascii("state")))
             .containsExactly(ascii("FENCED_INDETERMINATE"));
       } finally {
+        cancelled.set(true);
+        old.cancel(true);
         release.countDown();
-        try {
-          old.get(5, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (java.util.concurrent.ExecutionException expected) {
-          /* already asserted failure */
-        }
       }
     }
   }
@@ -1258,8 +1550,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
       StatefulRedisConnection<byte[], byte[]> actual,
       String predecessorSha,
       String action,
-      java.util.concurrent.CountDownLatch entered,
-      java.util.concurrent.CountDownLatch release,
+      CountDownLatch entered,
+      CountDownLatch release,
+      java.util.concurrent.atomic.AtomicBoolean cancelled,
       java.util.concurrent.atomic.AtomicInteger calls,
       java.util.concurrent.CompletableFuture<Long> redisReply,
       java.util.concurrent.atomic.AtomicLong dispatchedAt) {
@@ -1277,6 +1570,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 entered.countDown();
                 if (!release.await(10, java.util.concurrent.TimeUnit.SECONDS))
                   throw new AssertionError("Delayed old invocation not released to Redis");
+                if (cancelled.get()) throw new java.util.concurrent.CancellationException();
                 Object[] original = args.clone();
                 original[0] = predecessorSha;
                 try {

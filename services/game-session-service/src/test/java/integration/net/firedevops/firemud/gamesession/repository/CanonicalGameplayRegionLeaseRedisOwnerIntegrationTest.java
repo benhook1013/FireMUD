@@ -224,7 +224,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
   @ParameterizedTest
   @ValueSource(ints = {-30, 30})
-  void boundedAcquireAndRepeatedRenewalUseRedisTime(int applicationOffsetSeconds) {
+  void boundedAcquireAndRepeatedRenewalUseRedisTime(int applicationOffsetSeconds)
+      throws InterruptedException {
     try (RedisFixture redis = RedisFixture.open()) {
       var owner =
           new CanonicalGameplayRegionLeaseRedisOwner(
@@ -281,6 +282,22 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(cutoffs.subList(beforeRenewals, cutoffs.size()))
             .hasSize(2)
             .allSatisfy(cutoff -> assertThat(cutoff).isBetween(redisBefore + 1, acquireCutoff + 5));
+
+        long freshnessMillis = 900;
+        var transferFreshness =
+            new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
+                applicationClock.millis() + freshnessMillis,
+                io.grpc.Deadline.after(freshnessMillis, TimeUnit.MILLISECONDS));
+        long redisAtFreshness = redisTimeMillis(redis.admin());
+        long remainingAtSample = transferFreshness.deadline().timeRemaining(TimeUnit.MILLISECONDS);
+        // Consume part of the original window so restarting it at renewal fails the check.
+        Thread.sleep(150);
+        long redisBeforeRenewal = redisTimeMillis(redis.admin());
+        boundedOwner.renew(grant, Duration.ofSeconds(75), applicationClock, transferFreshness);
+        assertThat(cutoffs.getLast())
+            .isBetween(redisBeforeRenewal + 1, redisAtFreshness + remainingAtSample + 10);
+        assertThat(cutoffs.getLast()).isLessThanOrEqualTo(acquireCutoff + 5);
+        assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }

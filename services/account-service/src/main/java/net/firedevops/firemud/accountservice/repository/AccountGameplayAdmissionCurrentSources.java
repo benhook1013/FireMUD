@@ -9,7 +9,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementEventV1Codec;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.CommitDeadline;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository.SourceKind;
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository.SourceSelection;
@@ -147,7 +149,7 @@ public final class AccountGameplayAdmissionCurrentSources {
       CommittedCandidateVerificationData candidate,
       AccountGameplayAdmissionPaidSource paidSource) {
     return prepareCurrentPublicProductionNew(
-        tenantId, originalTokenJti, candidate, paidSource, false);
+        tenantId, originalTokenJti, candidate, paidSource, () -> null);
   }
 
   Prepared prepareCurrentPublicProductionNew(
@@ -155,6 +157,17 @@ public final class AccountGameplayAdmissionCurrentSources {
       UUID originalTokenJti,
       CommittedCandidateVerificationData candidate,
       AccountGameplayAdmissionPaidSource paidSource,
+      Supplier<AccountGameplayAdmissionPaidSource.ObservationBudget> budget) {
+    return prepareCurrentPublicProductionNew(
+        tenantId, originalTokenJti, candidate, paidSource, budget, false);
+  }
+
+  Prepared prepareCurrentPublicProductionNew(
+      UUID tenantId,
+      UUID originalTokenJti,
+      CommittedCandidateVerificationData candidate,
+      AccountGameplayAdmissionPaidSource paidSource,
+      Supplier<AccountGameplayAdmissionPaidSource.ObservationBudget> budget,
       boolean requalifyPaidMembership) {
     UUID accountId = verifiedCallerAccountId(tenantId, originalTokenJti, candidate);
     requireWritableSerializableAccountTransaction();
@@ -171,7 +184,9 @@ public final class AccountGameplayAdmissionCurrentSources {
       lockExactAccountFirst(accountId);
     }
     var paidPreparation =
-        hasPaidCandidate ? paidSource.prepare(dsl, workloadNamespace, tenantId) : null;
+        hasPaidCandidate
+            ? paidSource.prepare(dsl, workloadNamespace, tenantId, budget.get())
+            : null;
     CallerSources caller = null;
     SourceSelection selected;
     if (!hasPaidCandidate || !requalifyPaidMembership) {
@@ -259,7 +274,7 @@ public final class AccountGameplayAdmissionCurrentSources {
     if (observed != null
         && (selected.kind() != observed.selected.kind()
             || !observed.selected.matches(selected.checkpoint()))) throw unavailable();
-    Long sourceValidUntilMs = null;
+    CommitDeadline paidCommitDeadline = null;
     DemoTenantEntitlementEventV1Codec.Event typedTenantEvent = null;
     if (selected.kind() == SourceKind.PAID_HOSTING) {
       if (paidReceipt == null) throw unavailable();
@@ -281,7 +296,7 @@ public final class AccountGameplayAdmissionCurrentSources {
               : Objects.requireNonNull(snapshot);
       requireSupportedPublicTenantTuple(
           snapshot, targetTenantId, event, receipt.tenantBillingSequence());
-      sourceValidUntilMs = observed.paidSource.requireReceiptStillCurrent(receipt).toEpochMilli();
+      paidCommitDeadline = observed.paidSource.requireReceiptStillCurrent(receipt);
     } else {
       if (paidReceipt != null) throw unavailable();
       if (snapshot == null) snapshot = membershipSnapshots.readCurrent(accountId, targetTenantId);
@@ -289,7 +304,7 @@ public final class AccountGameplayAdmissionCurrentSources {
     }
     requireCurrentActiveMembership(snapshot, accountId, targetTenantId);
     requireCandidateAuthorityMatchesSnapshot(candidate, snapshot, accountId);
-    return new Current(snapshot, typedTenantEvent, candidate, sourceValidUntilMs);
+    return new Current(snapshot, typedTenantEvent, candidate, paidCommitDeadline);
   }
 
   private DemoTenantEntitlementEventV1Codec.Event requireCurrentDemo(
@@ -678,13 +693,18 @@ public final class AccountGameplayAdmissionCurrentSources {
       Snapshot snapshot,
       DemoTenantEntitlementEventV1Codec.Event typedTenantEvent,
       CommittedCandidateVerificationData currentCommittedCandidate,
-      Long sourceValidUntilMs) {
+      CommitDeadline paidCommitDeadline) {
     Current {
       Objects.requireNonNull(snapshot);
       Objects.requireNonNull(currentCommittedCandidate);
       // DEMO retains its typed event; PAID_HOSTING retains its observed source-expiry fence.
-      if ((typedTenantEvent == null) == (sourceValidUntilMs == null)) throw unavailable();
-      if (sourceValidUntilMs != null && sourceValidUntilMs <= 0L) throw unavailable();
+      if ((typedTenantEvent == null) == (paidCommitDeadline == null)) throw unavailable();
+      if (paidCommitDeadline != null && paidCommitDeadline.toEpochMilli() <= 0L)
+        throw unavailable();
+    }
+
+    Long sourceValidUntilMs() {
+      return paidCommitDeadline == null ? null : paidCommitDeadline.toEpochMilli();
     }
 
     /** Returns exactly the five immutable, current-source subtrees used by lease capture. */
@@ -699,9 +719,9 @@ public final class AccountGameplayAdmissionCurrentSources {
               != AccountGameplayAdmissionLeaseEvidence.LeaseKind.NEW_BINDING) {
         throw unavailable();
       }
-      if (sourceValidUntilMs != null
-          && Long.parseLong((String) originalLease.carrier().get("expiresAt")) > sourceValidUntilMs)
-        throw unavailable();
+      if (paidCommitDeadline != null
+          && Long.parseLong((String) originalLease.carrier().get("expiresAt"))
+              > paidCommitDeadline.toEpochMilli()) throw unavailable();
       Map<String, Object> carrier = originalLease.carrier();
       Object scopeValue = carrier.get("bindingScope");
       if (!(scopeValue instanceof Map<?, ?> bindingScope)

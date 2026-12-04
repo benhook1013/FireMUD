@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -322,6 +323,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.sourceControlEpoch()).isEqualTo(BigInteger.valueOf(8));
     assertThat(current.exactFields()).isEqualTo(expected.fields());
+    assertThat(current.observationDeadline()).isSameAs(observation.observationDeadline());
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     verify(repository).beginOrRead(eq(original), any(), eq(tenantId), eq(namespaceId));
     verify(repository, org.mockito.Mockito.times(3)).requireNoAmbientTransaction();
@@ -415,6 +417,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
+    assertThat(current.observationDeadline()).isSameAs(observation.observationDeadline());
     verify(repository).readInstalledOpenForTarget(accountId, tenantId, namespaceId);
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     verify(tenantTags).assignmentForInitialBarrierTarget(requestId);
@@ -606,6 +609,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
+    assertThat(current.observationDeadline()).isSameAs(observation.observationDeadline());
     verify(repository).acceptOpenReadback(eq(requestId), any());
     verify(repository).readCurrent(requestId);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);
@@ -676,6 +680,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(observation.issuedAtEpochMillis()).thenReturn(1_000L);
     when(observation.observedAtEpochMillis()).thenReturn(1_100L);
     when(observation.expiresAtEpochMillis()).thenReturn(31_000L);
+    when(observation.observationDeadline()).thenReturn(Deadline.after(30, TimeUnit.SECONDS));
     return observation;
   }
 

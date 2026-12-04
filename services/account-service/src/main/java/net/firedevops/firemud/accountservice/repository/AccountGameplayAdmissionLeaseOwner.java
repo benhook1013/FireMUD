@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.math.BigInteger;
@@ -8,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.AbortGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.AbortNeverAdmittedGameplayAdmissionLeaseRequest;
@@ -22,6 +24,7 @@ import net.firedevops.firemud.accountservice.dto.AccountGameplayAdmissionLeaseOp
 import net.firedevops.firemud.accountservice.dto.AccountGameplayAdmissionOriginalAckReceipt;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseRepository.Allocation;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionOriginalCommitExecutor.OriginalCommitAcknowledgement;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.ObservationBudget;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier.VerifiedCaller;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
@@ -102,6 +105,7 @@ public final class AccountGameplayAdmissionLeaseOwner {
   /** Verifies current caller and published target before allocating or returning an operation. */
   public AccountGameplayAdmissionLeaseResponse acquire(
       AcquireGameplayAdmissionLeaseRequest wireRequest) {
+    long startedAtNanos = System.nanoTime();
     GrpcPeerIdentity peer = requireGameSessionCaller();
     requireNoAmbientSql();
     final AcquireRequest request;
@@ -118,15 +122,13 @@ public final class AccountGameplayAdmissionLeaseOwner {
     requireCandidateMatchesTarget(expectedCandidate, expectedTarget);
     requireTargetNamespace(expectedTarget);
 
-    // The independent Game Session read is deliberately complete before opening Account SQL.
-    PublishedRealmEvidence published =
-        readPublishedTarget(request.requestId(), expectedCandidate, expectedTarget);
-    if (!published.currentTarget().equals(expectedTarget)) throw unavailable();
-
     AccountGameplayAdmissionLeaseOperation operation =
         withCurrentSources(
             caller,
-            expectedTarget.canonicalTenantId(),
+            expectedTarget,
+            request.requestId(),
+            expectedCandidate,
+            startedAtNanos,
             current -> {
               current.requireCandidate(expectedCandidate, caller, peer);
               AccountGameplayAdmissionLeaseRepository repository = current.repository();
@@ -178,6 +180,7 @@ public final class AccountGameplayAdmissionLeaseOwner {
   /** Revalidates the exact original PROVISIONAL decision and current published target. */
   public AccountGameplayAdmissionLeaseResponse finalizeLease(
       FinalizeGameplayAdmissionLeaseRequest wireRequest) {
+    long startedAtNanos = System.nanoTime();
     GrpcPeerIdentity peer = requireGameSessionCaller();
     requireNoAmbientSql();
     final AccountGameplayAdmissionLeaseGrpcCodec.OriginalLeaseRequest request;
@@ -218,10 +221,15 @@ public final class AccountGameplayAdmissionLeaseOwner {
           null);
     }
 
+    AccountGameplayAdmissionCurrentSources.Observed observed;
     // Complete the paid observation outside SQL before reading either Game Session authority.
     // The decision or published target can change while the provider read is in flight.
     try {
-      prepareCurrentSources(caller, tenantId(lease));
+      long leaseExpiresAtMillis =
+          Long.parseLong((String) retainedBeforeRemoteReads.evidence().carrier().get("expiresAt"));
+      observed =
+          prepareCurrentSources(
+              caller, tenantId(lease), startedAtNanos, leaseExpiresAtMillis, false);
       Evidence decision = decisionReadClient.read(request.bindingDecisionId(), lease);
       requireDecisionMatchesLease(decision, request.bindingDecisionId(), lease, caller, peer);
       PublishedRealmEvidence published =
@@ -259,14 +267,13 @@ public final class AccountGameplayAdmissionLeaseOwner {
     // through this executor to reconstruct a late acknowledgement.
     OriginalCommitAcknowledgement acknowledgement;
     try {
-      var commitSources = prepareCurrentSources(caller, tenantId(lease), false);
       acknowledgement =
           originalCommitExecutor.executeWithCurrentSources(
               lease,
               request.bindingDecisionId(),
               workloadNamespace,
               caller.currentCandidate(),
-              commitSources);
+              observed);
     } catch (RuntimeException unavailable) {
       throw unavailable();
     }
@@ -712,11 +719,7 @@ public final class AccountGameplayAdmissionLeaseOwner {
       Map<String, Object> currentSourceFields,
       long tokenExpiryEpochSecond,
       Long sourceValidUntilMs) {
-    Long databaseNow =
-        dsl.fetchSingle("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
-            .get(0, Long.class);
-    if (databaseNow == null || databaseNow <= 0L) throw unavailable();
-    long now = databaseNow;
+    long now = databaseNowMillis(dsl);
     long originalExpiry;
     try {
       originalExpiry =
@@ -764,11 +767,19 @@ public final class AccountGameplayAdmissionLeaseOwner {
   }
 
   private <T> T withCurrentSources(
-      VerifiedCaller caller, UUID tenantId, CurrentSourceOperation<T> operation) {
-    Objects.requireNonNull(caller);
-    Objects.requireNonNull(tenantId);
+      VerifiedCaller caller,
+      Target target,
+      UUID requestId,
+      Candidate expectedCandidate,
+      long startedAtNanos,
+      CurrentSourceOperation<T> operation) {
+    UUID tenantId = target.canonicalTenantId();
     try {
-      var observed = prepareCurrentSources(caller, tenantId, true);
+      var observed = prepareCurrentSources(caller, tenantId, startedAtNanos, null, true);
+      // A paid provider read can outlive the target snapshot. Read Game Session after that
+      // observation and before opening the decisive Account transaction.
+      PublishedRealmEvidence published = readPublishedTarget(requestId, expectedCandidate, target);
+      if (!published.currentTarget().equals(target)) throw unavailable();
       return inWritableSerializableTransaction(dsl -> {
         AccountGameplayAdmissionCurrentSources currentSources =
             AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace);
@@ -787,12 +798,11 @@ public final class AccountGameplayAdmissionLeaseOwner {
   }
 
   private AccountGameplayAdmissionCurrentSources.Observed prepareCurrentSources(
-      VerifiedCaller caller, UUID tenantId) {
-    return prepareCurrentSources(caller, tenantId, false);
-  }
-
-  private AccountGameplayAdmissionCurrentSources.Observed prepareCurrentSources(
-      VerifiedCaller caller, UUID tenantId, boolean requalifyPaidMembership) {
+      VerifiedCaller caller,
+      UUID tenantId,
+      long startedAtNanos,
+      Long leaseExpiresAtMillis,
+      boolean requalifyPaidMembership) {
     if (paidSource == null) {
       requireNoAmbientSql();
       return null;
@@ -805,9 +815,31 @@ public final class AccountGameplayAdmissionLeaseOwner {
                     caller.identity().tokenJti(),
                     caller.currentCandidate(),
                     paidSource,
+                    () -> paidObservationBudget(dsl, caller, startedAtNanos, leaseExpiresAtMillis),
                     requalifyPaidMembership));
     requireNoAmbientSql();
     return prepared.observeOutsideSql();
+  }
+
+  private static ObservationBudget paidObservationBudget(
+      DSLContext dsl, VerifiedCaller caller, long startedAtNanos, Long leaseExpiresAtMillis) {
+    var inbound = Context.current().getDeadline();
+    if (leaseExpiresAtMillis == null && inbound == null) return null;
+    long sampledAtNanos = System.nanoTime();
+    // In the SQL lease clock domain, leave a millisecond for the sample's truncation.
+    long expiryMillis = Math.multiplyExact(caller.identity().expiresAtEpochSecond(), 1000L);
+    if (leaseExpiresAtMillis != null) expiryMillis = Math.min(expiryMillis, leaseExpiresAtMillis);
+    long remainingMillis = expiryMillis - databaseNowMillis(dsl) - 1L;
+    return ObservationBudget.fromCutoffs(
+        startedAtNanos, sampledAtNanos, inbound, TimeUnit.MILLISECONDS.toNanos(remainingMillis));
+  }
+
+  private static long databaseNowMillis(DSLContext dsl) {
+    Long now =
+        dsl.fetchSingle("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+            .get(0, Long.class);
+    if (now == null || now <= 0L) throw unavailable();
+    return now;
   }
 
   /** Exact non-admitting read after fresh current caller/global Account/token SQL proof. */

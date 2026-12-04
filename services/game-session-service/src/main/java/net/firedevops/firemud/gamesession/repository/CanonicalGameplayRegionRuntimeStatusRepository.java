@@ -22,6 +22,7 @@ import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocation
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -30,6 +31,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
   private static final String TABLE = "game_session_region_runtime_status";
   private static final String PREPARATION_TABLE = "game_session_region_timeline_preparation";
   private static final String FENCE_SEQUENCE = "game_session_region_executor_fence_seq";
+  private final DSLContext sourceDsl;
   private final DSLContext dsl;
 
   private final CanonicalGameplayOriginalNewCapacityExecutionBudget installationBudget;
@@ -40,20 +42,21 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
 
   private CanonicalGameplayRegionRuntimeStatusRepository(
       DSLContext dsl, CanonicalGameplayOriginalNewCapacityExecutionBudget installationBudget) {
-    this.dsl = Objects.requireNonNull(dsl, "dsl");
+    this.sourceDsl = Objects.requireNonNull(dsl, "dsl");
     this.installationBudget = installationBudget;
+    this.dsl = installationBudget == null ? dsl : installationBudget.sql(dsl);
   }
 
   CanonicalGameplayRegionRuntimeStatusRepository forBudget(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return new CanonicalGameplayRegionRuntimeStatusRepository(budget.sql(dsl), budget);
+    return new CanonicalGameplayRegionRuntimeStatusRepository(sourceDsl, budget);
   }
 
   Optional<CanonicalGameplayRegionRuntimeStatus> find(Source source) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(source, "source");
     Record row =
-        dsl.fetchOne(
+        fetchStatus(
             "SELECT * FROM "
                 + TABLE
                 + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
@@ -69,6 +72,45 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       throw unavailable();
     }
     return Optional.of(status);
+  }
+
+  /** Finds the exact completed transfer for a current installed owner generation. */
+  Optional<UUID> findCompletedTransfer(CanonicalGameplayRegionRuntimeStatus installed) {
+    requireNoAmbientTransaction();
+    Record row =
+        fetchStatus(
+            "SELECT transfer_id,new_owner_id,new_lease_correlation"
+                + " FROM game_session_region_owner_transfer"
+                + " WHERE tenant_id=? AND game_instance_id=? AND region_id=? AND region_epoch=?"
+                + " AND state='COMPLETED' AND new_owner_fence=?",
+            installed.tenantId(),
+            installed.gameInstanceId(),
+            installed.regionId(),
+            installed.regionEpoch(),
+            installed.executorFence().longValueExact());
+    if (row == null) return Optional.empty();
+    if (!installed.ownerInstanceId().equals(row.get("new_owner_id", String.class))
+        || !installed
+            .leaseTokenCorrelation()
+            .equals(row.get("new_lease_correlation", String.class))) throw unavailable();
+    return Optional.of(row.get("transfer_id", UUID.class));
+  }
+
+  private Record fetchStatus(String query, Object... parameters) {
+    if (installationBudget == null) return dsl.fetchOne(query, parameters);
+    try {
+      return dsl.transactionResult(configuration -> {
+        DSLContext transaction = DSL.using(configuration);
+        transaction.execute("SET TRANSACTION READ ONLY");
+        installationBudget.boundReadOnlyTransaction(transaction);
+        return transaction.fetchOne(query, parameters);
+      });
+    } catch (DataAccessException failure) {
+      if ("57014".equals(failure.sqlState()) || "25P04".equals(failure.sqlState())) {
+        throw CanonicalGameplayOriginalNewCapacityExecutionBudget.unavailable();
+      }
+      throw failure;
+    }
   }
 
   /** Persists the original nonadmitting first-timeline operation before any Redis mutation. */
@@ -197,7 +239,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
         CanonicalGameplayRegionRedisKeys.tenantRegionTag(
             source.tenantId(), source.gameInstanceId(), source.regionId());
     Record row =
-        dsl.fetchOne(
+        fetchStatus(
             "SELECT * FROM "
                 + PREPARATION_TABLE
                 + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
@@ -313,8 +355,12 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     requireNoAmbientTransaction();
     Objects.requireNonNull(preparation, "preparation");
     Objects.requireNonNull(now, "now");
-    // A failed or ambiguous claim never returns its permit; the INITIALIZING row stays held.
-    return dsl.transactionResult(configuration -> {
+    DSLContext claimSql =
+        installationBudget == null
+            ? dsl
+            : installationBudget.sqlWithCommitGuard(sourceDsl, beforeClaim);
+    // A failed or ambiguous commit never returns its permit.
+    return claimSql.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       // Match bridge authorization: inventory and instance runtime before region, then binding.
       if (bindingInventory != null) {
@@ -404,6 +450,24 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
         now);
   }
 
+  boolean hasExactInstalledTimeline(
+      TimelinePreparation preparation, CanonicalGameplayRegionRuntimeStatus status) {
+    String expectedMetaDigest =
+        CanonicalGameplayRegionBindingBridgeProofs.initialMetaDigest(
+            preparation.tenantRegionTag, preparation.operationId, preparation.sourceDigest());
+    return findTimelinePreparation(preparation.source)
+        .filter(current ->
+            samePreparation(preparation, current)
+                && current.phase == TimelinePreparationPhase.INSTALLED
+                && Objects.equals(
+                    current.initializationClaimGeneration,
+                    preparation.initializationClaimGeneration)
+                && status.leaseTokenCorrelation().equals(current.leaseTokenCorrelation)
+                && status.executorFence().equals(current.executorFence)
+                && expectedMetaDigest.equals(current.redisMetaDigest))
+        .isPresent();
+  }
+
   private TimelinePreparation updatePreparationAfterRedis(
       TimelinePreparation preparation,
       String leaseTokenCorrelation,
@@ -414,87 +478,104 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     try {
       return dsl.transactionResult(configuration -> {
         DSLContext transaction = DSL.using(configuration);
-        lockRegionScope(transaction, preparation.tenantRegionTag);
-        Record currentStatus =
-            transaction.fetchOne(
-                "SELECT * FROM "
-                    + TABLE
-                    + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ? FOR UPDATE",
-                preparation.source.tenantId(),
-                preparation.source.gameInstanceId(),
-                preparation.source.regionId());
-        Record row =
-            transaction.fetchOne(
-                "SELECT * FROM "
-                    + PREPARATION_TABLE
-                    + " WHERE initialization_operation_id = ? FOR UPDATE",
-                preparation.operationId);
-        if (row == null) throw unavailable();
-        TimelinePreparation current = toTimelinePreparation(row);
-        if (!samePreparation(preparation, current)) throw unavailable();
-        String expectedMetaDigest =
-            CanonicalGameplayRegionBindingBridgeProofs.initialMetaDigest(
-                current.tenantRegionTag, current.operationId, current.sourceDigest());
-        if (!expectedMetaDigest.equals(redisMetaDigest)
-            || current.redisMetaDigest != null
-                && !current.redisMetaDigest.equals(redisMetaDigest)) {
-          throw unavailable();
-        }
-        String nextPhase;
-        if (executorFence == null) {
-          if (currentStatus != null
-              || (current.phase != TimelinePreparationPhase.INITIALIZING
-                  && current.phase != TimelinePreparationPhase.REDIS_INITIALIZED)) {
-            throw unavailable();
-          }
-          nextPhase = "REDIS_INITIALIZED";
-        } else {
-          if (currentStatus == null
-              || !Objects.equals(
-                  preparation.initializationClaimGeneration, current.initializationClaimGeneration)
-              || (current.phase != TimelinePreparationPhase.REDIS_INITIALIZED
-                  && current.phase != TimelinePreparationPhase.INSTALLED)) {
-            throw unavailable();
-          }
-          CanonicalGameplayRegionRuntimeStatus status = toStatus(currentStatus);
-          if (!status.equals(expectedInstalled)
-              || !matchesSource(status, preparation.source)
-              || status.executorFence().longValueExact() != executorFence
-              || !status.leaseTokenCorrelation().equals(leaseTokenCorrelation)) {
-            throw unavailable();
-          }
-          if (current.phase == TimelinePreparationPhase.INSTALLED
-              && status.executorFence().equals(current.executorFence)
-              && leaseTokenCorrelation.equals(current.leaseTokenCorrelation)
-              && redisMetaDigest.equals(current.redisMetaDigest)) {
-            return current;
-          }
-          nextPhase = "INSTALLED";
-        }
-        int updated =
-            transaction.execute(
-                "UPDATE "
-                    + PREPARATION_TABLE
-                    + " SET phase = ?, lease_token_correlation = ?, executor_fence = ?,"
-                    + " redis_meta_digest = ?, updated_at = ?"
-                    + " WHERE initialization_operation_id = ?",
-                nextPhase,
-                leaseTokenCorrelation,
-                executorFence,
-                redisMetaDigest,
-                java.sql.Timestamp.from(now),
-                current.operationId);
-        if (updated != 1) throw unavailable();
-        return toTimelinePreparation(
-            Objects.requireNonNull(
-                transaction.fetchOne(
-                    "SELECT * FROM " + PREPARATION_TABLE + " WHERE initialization_operation_id = ?",
-                    current.operationId),
-                "region timeline preparation must survive phase readback"));
+        return updatePreparationAfterRedis(
+            transaction,
+            preparation,
+            leaseTokenCorrelation,
+            redisMetaDigest,
+            executorFence,
+            expectedInstalled,
+            now);
       });
     } catch (RuntimeException failure) {
       throw unavailable(failure);
     }
+  }
+
+  private TimelinePreparation updatePreparationAfterRedis(
+      DSLContext transaction,
+      TimelinePreparation preparation,
+      String leaseTokenCorrelation,
+      String redisMetaDigest,
+      Long executorFence,
+      CanonicalGameplayRegionRuntimeStatus expectedInstalled,
+      Instant now) {
+    lockRegionScope(transaction, preparation.tenantRegionTag);
+    Record currentStatus =
+        transaction.fetchOne(
+            "SELECT * FROM "
+                + TABLE
+                + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ? FOR UPDATE",
+            preparation.source.tenantId(),
+            preparation.source.gameInstanceId(),
+            preparation.source.regionId());
+    Record row =
+        transaction.fetchOne(
+            "SELECT * FROM "
+                + PREPARATION_TABLE
+                + " WHERE initialization_operation_id = ? FOR UPDATE",
+            preparation.operationId);
+    if (row == null) throw unavailable();
+    TimelinePreparation current = toTimelinePreparation(row);
+    if (!samePreparation(preparation, current)) throw unavailable();
+    String expectedMetaDigest =
+        CanonicalGameplayRegionBindingBridgeProofs.initialMetaDigest(
+            current.tenantRegionTag, current.operationId, current.sourceDigest());
+    if (!expectedMetaDigest.equals(redisMetaDigest)
+        || current.redisMetaDigest != null && !current.redisMetaDigest.equals(redisMetaDigest)) {
+      throw unavailable();
+    }
+    String nextPhase;
+    if (executorFence == null) {
+      if (currentStatus != null
+          || (current.phase != TimelinePreparationPhase.INITIALIZING
+              && current.phase != TimelinePreparationPhase.REDIS_INITIALIZED)) {
+        throw unavailable();
+      }
+      nextPhase = "REDIS_INITIALIZED";
+    } else {
+      if (currentStatus == null
+          || !Objects.equals(
+              preparation.initializationClaimGeneration, current.initializationClaimGeneration)
+          || (current.phase != TimelinePreparationPhase.REDIS_INITIALIZED
+              && current.phase != TimelinePreparationPhase.INSTALLED)) {
+        throw unavailable();
+      }
+      CanonicalGameplayRegionRuntimeStatus status = toStatus(currentStatus);
+      if (!status.equals(expectedInstalled)
+          || !matchesSource(status, preparation.source)
+          || status.executorFence().longValueExact() != executorFence
+          || !status.leaseTokenCorrelation().equals(leaseTokenCorrelation)) {
+        throw unavailable();
+      }
+      if (current.phase == TimelinePreparationPhase.INSTALLED
+          && status.executorFence().equals(current.executorFence)
+          && leaseTokenCorrelation.equals(current.leaseTokenCorrelation)
+          && redisMetaDigest.equals(current.redisMetaDigest)) {
+        return current;
+      }
+      nextPhase = "INSTALLED";
+    }
+    int updated =
+        transaction.execute(
+            "UPDATE "
+                + PREPARATION_TABLE
+                + " SET phase = ?, lease_token_correlation = ?, executor_fence = ?,"
+                + " redis_meta_digest = ?, updated_at = ?"
+                + " WHERE initialization_operation_id = ?",
+            nextPhase,
+            leaseTokenCorrelation,
+            executorFence,
+            redisMetaDigest,
+            java.sql.Timestamp.from(now),
+            current.operationId);
+    if (updated != 1) throw unavailable();
+    return toTimelinePreparation(
+        Objects.requireNonNull(
+            transaction.fetchOne(
+                "SELECT * FROM " + PREPARATION_TABLE + " WHERE initialization_operation_id = ?",
+                current.operationId),
+            "region timeline preparation must survive phase readback"));
   }
 
   private static InitialTimelineInputs requireInitialTimelineInputs(
@@ -750,7 +831,60 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       String ownerInstanceId,
       Instant now,
       CanonicalGameplayRegionOwnerTransferRepository.Completion transferProof) {
+    return installOwner(
+        source,
+        expectedRegionEpoch,
+        prior,
+        leaseTokenCorrelation,
+        ownerService,
+        ownerInstanceId,
+        now,
+        transferProof,
+        null);
+  }
+
+  CanonicalGameplayRegionRuntimeStatus installOwner(
+      Source source,
+      long expectedRegionEpoch,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      String leaseTokenCorrelation,
+      String ownerService,
+      String ownerInstanceId,
+      Instant now,
+      CanonicalGameplayRegionOwnerTransferRepository.Completion transferProof,
+      TimelinePreparation handoffPreparation) {
+    return installOwner(
+        source,
+        expectedRegionEpoch,
+        prior,
+        leaseTokenCorrelation,
+        ownerService,
+        ownerInstanceId,
+        now,
+        transferProof,
+        handoffPreparation,
+        null);
+  }
+
+  record ProvisionalInstallationSource(
+      CanonicalGameplayBindingInventoryRepository inventory,
+      CanonicalGameplayBindingProvisionalCasEvidence evidence) {}
+
+  CanonicalGameplayRegionRuntimeStatus installOwner(
+      Source source,
+      long expectedRegionEpoch,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      String leaseTokenCorrelation,
+      String ownerService,
+      String ownerInstanceId,
+      Instant now,
+      CanonicalGameplayRegionOwnerTransferRepository.Completion transferProof,
+      TimelinePreparation handoffPreparation,
+      ProvisionalInstallationSource provisionalSource) {
     requireNoAmbientTransaction();
+    if (handoffPreparation != null && !sameRegionSource(source, handoffPreparation.source)) {
+      throw unavailable();
+    }
     Objects.requireNonNull(source, "source");
     requireDigest(leaseTokenCorrelation);
     requireText(ownerService);
@@ -771,6 +905,11 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       return dsl.transactionResult(configuration -> {
         DSLContext transaction = DSL.using(configuration);
         transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        if (provisionalSource != null) {
+          provisionalSource
+              .inventory()
+              .lockInitialTimelineBindingScope(transaction, provisionalSource.evidence());
+        }
         lockRegionScope(transaction, expectedTag);
         Record currentRow =
             transaction.fetchOne(
@@ -780,6 +919,11 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
                 source.tenantId(),
                 source.gameInstanceId(),
                 source.regionId());
+        if (provisionalSource != null) {
+          provisionalSource
+              .inventory()
+              .requireCurrentInitialTimelineBinding(transaction, provisionalSource.evidence());
+        }
         CanonicalGameplayRegionRuntimeStatus current =
             currentRow == null ? null : toStatus(currentRow);
         if (current != null) {
@@ -797,7 +941,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
             }
             throw unavailable();
           }
-          if (prior == null || !current.equals(prior)) {
+          if (prior == null || current.paused() || !current.equals(prior)) {
             throw new ExistingOwnerReplacementRefused();
           }
           // The caller must hold the fresh Redis grant for this exact region generation.
@@ -928,6 +1072,16 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
             || !result.leaseTokenCorrelation().equals(leaseTokenCorrelation)
             || !result.tenantRegionTag().equals(expectedTag)) {
           throw unavailable();
+        }
+        if (handoffPreparation != null) {
+          updatePreparationAfterRedis(
+              transaction,
+              handoffPreparation,
+              leaseTokenCorrelation,
+              handoffPreparation.redisMetaDigest,
+              fence,
+              result,
+              now);
         }
         if (transferProof != null) transferProof.requireFresh();
         return result;
