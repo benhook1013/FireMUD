@@ -32,6 +32,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePay
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.OperationType;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
+import net.firedevops.firemud.accountservice.client.StripeVerifiedPaymentIntent;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
@@ -157,7 +158,10 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var event = mock(VerifiedEvent.class);
     when(event.eventType()).thenReturn("payment_intent.succeeded");
-    when(event.rawPayload()).thenReturn("{\"data\":{\"object\":{\"id\":\"" + intentId + "\"}}}");
+    when(event.successfulPaymentIntent())
+        .thenReturn(
+            new StripeVerifiedPaymentIntent(
+                intentId, null, null, null, null, null, null, null, null));
 
     var classification = payments.classifySignedEvent(event);
     assertThat(classification.candidate()).isNull();
@@ -266,13 +270,18 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var event = mock(VerifiedEvent.class);
     when(event.providerEventId()).thenReturn(eventId);
     when(event.eventType()).thenReturn("payment_intent.succeeded");
-    when(event.rawPayload())
+    when(event.successfulPaymentIntent())
         .thenReturn(
-            "{\"data\":{\"object\":{\"object\":\"payment_intent\",\"id\":\""
-                + intentId
-                + "\",\"status\":\"succeeded\",\"customer\":\"cus_exact\","
-                + "\"payment_method\":\"pm_exact\",\"amount\":2400,\"amount_received\":2400,"
-                + "\"currency\":\"usd\",\"livemode\":false}}}");
+            new StripeVerifiedPaymentIntent(
+                intentId,
+                "payment_intent",
+                "succeeded",
+                false,
+                "cus_exact",
+                "pm_exact",
+                2400L,
+                2400L,
+                "usd"));
     when(event.livemode()).thenReturn(false);
     when(event.eventCreatedAtEpochSeconds())
         .thenReturn(Instant.parse("2026-11-07T00:01:00Z").getEpochSecond());

@@ -1,3 +1,52 @@
+-- New Stripe inbox writes keep the original signed digest and only selected payment facts.
+-- Previously retained rows remain append-only, byte-for-byte, for their existing obligations.
+ALTER TABLE stripe_event_inbox ADD COLUMN verified_payment_intent JSON;
+
+-- [jooq ignore start]
+ALTER TABLE stripe_event_inbox ALTER COLUMN raw_payload DROP NOT NULL;
+ALTER TABLE stripe_event_inbox ADD CONSTRAINT stripe_event_inbox_projected_payment_fields CHECK (
+        verified_payment_intent IS NULL OR (
+            raw_payload IS NULL AND event_type = 'payment_intent.succeeded'
+            AND json_typeof(verified_payment_intent) = 'object'
+            AND verified_payment_intent::jsonb - ARRAY['id','object','status','livemode','customer',
+                'payment_method','amount','amount_received','currency'] = '{}'::jsonb
+            AND COALESCE(json_typeof(verified_payment_intent->'id'), 'null') IN ('string','null')
+            AND COALESCE(json_typeof(verified_payment_intent->'object'), 'null') IN ('string','null')
+            AND COALESCE(json_typeof(verified_payment_intent->'status'), 'null') IN ('string','null')
+            AND COALESCE(json_typeof(verified_payment_intent->'livemode'), 'null') IN ('boolean','null')
+            AND COALESCE(json_typeof(verified_payment_intent->'customer'), 'null') IN ('string','null')
+            AND COALESCE(json_typeof(verified_payment_intent->'payment_method'), 'null') IN ('string','null')
+            AND COALESCE(json_typeof(verified_payment_intent->'currency'), 'null') IN ('string','null')
+            AND COALESCE(json_typeof(verified_payment_intent->'amount'), 'null') IN ('number','null')
+            AND COALESCE(json_typeof(verified_payment_intent->'amount_received'), 'null') IN ('number','null')
+        )
+    );
+
+CREATE FUNCTION account_stripe_event_no_new_raw_payload() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.raw_payload IS NOT NULL THEN
+        RAISE EXCEPTION 'New Stripe event receipts require minimized evidence' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER stripe_event_inbox_no_new_raw_payload
+    BEFORE INSERT ON stripe_event_inbox
+    FOR EACH ROW EXECUTE FUNCTION account_stripe_event_no_new_raw_payload();
+
+-- Expose the original evidence semantics to existing positive, negative, and replay checks.
+-- JSON preserves numeric token form when a retained original still requires recovery.
+CREATE FUNCTION account_stripe_event_evidence(intake stripe_event_inbox) RETURNS JSON
+LANGUAGE SQL STABLE STRICT AS $$
+    SELECT CASE WHEN intake.raw_payload IS NOT NULL THEN convert_from(intake.raw_payload, 'UTF8')::json
+        ELSE json_build_object('id', intake.provider_event_id, 'type', intake.event_type,
+            'created', intake.provider_created_at_epoch_seconds, 'api_version', intake.provider_api_version,
+            'livemode', intake.livemode, 'data', json_build_object('object', intake.verified_payment_intent))
+        END;
+$$;
+-- [jooq ignore stop]
+
 -- Account retains a durable original checkout operation before returning its first usable proof.
 -- New first consent and explicit pre-row recovery compete for this exact fence; neither the
 -- nullable status projection nor unbound historical reauthentication evidence grants authority.
@@ -707,7 +756,7 @@ BEGIN
             WHERE request_id = NEW.request_id AND subscription_id = NEW.subscription_id;
         SELECT * INTO STRICT inbox FROM stripe_event_inbox WHERE provider_event_id = NEW.provider_event_id;
 
-        paid_payload := convert_from(inbox.raw_payload, 'UTF8')::jsonb;
+        paid_payload := account_stripe_event_evidence(inbox)::jsonb;
         IF current_row.status <> 'canceled'
             OR current_row.current_receipt_request_id IS NULL
             OR current_row.lifecycle_inflight_request_id IS NOT NULL
@@ -991,7 +1040,7 @@ BEGIN
     -- released the lock. A STABLE function would keep the caller's pre-wait snapshot.
     WITH candidates AS MATERIALIZED (
         SELECT inbox.provider_event_id, inbox.event_type, inbox.provider_created_at_epoch_seconds,
-            convert_from(inbox.raw_payload, 'UTF8')::jsonb AS event
+            account_stripe_event_evidence(inbox)::jsonb AS event
         FROM stripe_first_invoice_success_lookup lookup
         JOIN stripe_event_inbox inbox ON inbox.provider_event_id = lookup.provider_event_id
         WHERE lookup.payment_intent_id = intent_id
@@ -1032,7 +1081,7 @@ $$;
 CREATE FUNCTION account_first_invoice_success_intake_lock() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE intent_id TEXT;
 BEGIN
-    intent_id := account_first_invoice_success_lookup_intent(NEW.raw_payload);
+    intent_id := account_first_invoice_success_lookup_intent(NEW);
     IF intent_id ~ '^pi_[A-Za-z0-9]+$' AND char_length(intent_id) <= 255 THEN
         PERFORM account_lock_first_invoice_intent(intent_id, NEW.livemode);
     END IF;
@@ -1338,7 +1387,7 @@ BEGIN
     SELECT * INTO STRICT conflict FROM subscription_first_invoice_late_paid_conflicts
         WHERE subscription_id = NEW.subscription_id;
     SELECT * INTO STRICT inbox FROM stripe_event_inbox WHERE provider_event_id = NEW.provider_event_id;
-    envelope := convert_from(inbox.raw_payload, 'UTF8')::jsonb;
+    envelope := account_stripe_event_evidence(inbox)::jsonb;
     payment := envelope->'data'->'object';
 
     IF EXISTS (
@@ -1442,7 +1491,7 @@ DECLARE
 BEGIN
     SELECT * INTO STRICT intake FROM stripe_event_inbox WHERE provider_event_id = NEW.provider_event_id;
     SELECT * INTO STRICT invoice FROM subscription_first_invoices WHERE subscription_id = NEW.subscription_id;
-    envelope := convert_from(intake.raw_payload, 'UTF8')::JSONB;
+    envelope := account_stripe_event_evidence(intake)::jsonb;
     payload := envelope #> '{data,object}';
     IF intake.event_type <> 'payment_intent.succeeded' OR intake.payload_sha256 <> NEW.event_payload_digest
         OR intake.livemode <> invoice.livemode OR NEW.tuple_digest <> invoice.tuple_digest
@@ -1484,16 +1533,16 @@ CREATE INDEX idx_stripe_first_invoice_success_lookup_intent
     ON stripe_first_invoice_success_lookup (livemode, payment_intent_id);
 
 -- [jooq ignore start]
-CREATE FUNCTION account_first_invoice_success_lookup_intent(raw_payload BYTEA)
+CREATE FUNCTION account_first_invoice_success_lookup_intent(intake stripe_event_inbox)
 RETURNS TEXT LANGUAGE SQL STABLE STRICT AS $$
-    SELECT convert_from(raw_payload, 'UTF8')::jsonb #>> '{data,object,id}';
+    SELECT account_stripe_event_evidence(intake) #>> '{data,object,id}';
 $$;
 
 CREATE FUNCTION account_first_invoice_success_lookup_insert()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE intent_id TEXT;
 BEGIN
-    intent_id := account_first_invoice_success_lookup_intent(NEW.raw_payload);
+    intent_id := account_first_invoice_success_lookup_intent(NEW);
     IF intent_id ~ '^pi_[A-Za-z0-9]+$' AND char_length(intent_id) <= 255 THEN
         INSERT INTO stripe_first_invoice_success_lookup (provider_event_id, livemode, payment_intent_id)
         VALUES (NEW.provider_event_id, NEW.livemode, intent_id);
@@ -1507,8 +1556,8 @@ $$;
 LOCK TABLE stripe_event_inbox IN SHARE ROW EXCLUSIVE MODE;
 
 WITH retained AS MATERIALIZED (
-    SELECT provider_event_id, livemode, account_first_invoice_success_lookup_intent(raw_payload) AS intent_id
-    FROM stripe_event_inbox
+    SELECT provider_event_id, livemode, account_first_invoice_success_lookup_intent(intake) AS intent_id
+    FROM stripe_event_inbox intake
     WHERE event_type = 'payment_intent.succeeded'
 )
 INSERT INTO stripe_first_invoice_success_lookup (provider_event_id, livemode, payment_intent_id)
@@ -1933,8 +1982,8 @@ BEGIN
         RAISE EXCEPTION 'Late first-invoice payment observation is outside its insertion window'
             USING ERRCODE = '23514';
     END IF;
-    SELECT convert_from(raw_payload, 'UTF8')::jsonb #> '{data,object}' INTO STRICT paid_intent
-        FROM stripe_event_inbox WHERE provider_event_id = NEW.provider_event_id;
+    SELECT account_stripe_event_evidence(intake)::jsonb #> '{data,object}' INTO STRICT paid_intent
+        FROM stripe_event_inbox intake WHERE provider_event_id = NEW.provider_event_id;
     IF jsonb_typeof(paid_intent->'amount') IS DISTINCT FROM 'number'
         OR jsonb_typeof(paid_intent->'amount_received') IS DISTINCT FROM 'number' THEN
         RAISE EXCEPTION 'Late first-invoice payment requires numeric signed amounts'
@@ -1959,8 +2008,8 @@ RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE
     paid_intent JSON;
 BEGIN
-    SELECT convert_from(raw_payload, 'UTF8')::json #> '{data,object}' INTO STRICT paid_intent
-        FROM stripe_event_inbox WHERE provider_event_id = NEW.provider_event_id;
+    SELECT account_stripe_event_evidence(intake) #> '{data,object}' INTO STRICT paid_intent
+        FROM stripe_event_inbox intake WHERE provider_event_id = NEW.provider_event_id;
     IF (btrim((paid_intent->'amount')::TEXT, E' \t\r\n') ~ '^-?(0|[1-9][0-9]*)$') IS NOT TRUE
         OR (btrim((paid_intent->'amount_received')::TEXT, E' \t\r\n') ~ '^-?(0|[1-9][0-9]*)$') IS NOT TRUE THEN
         RAISE EXCEPTION 'Late first-invoice payment requires integral signed amount tokens'

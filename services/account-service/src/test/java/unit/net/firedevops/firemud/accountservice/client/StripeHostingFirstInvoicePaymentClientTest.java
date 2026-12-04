@@ -979,6 +979,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
         List.of(
             invoice("succeeded").replace("\"amount_received\":2400", "\"amount_received\":2300"),
             amountMismatch,
+            invoice("requires_confirmation").replace("\"is_default\":true", "\"is_default\":false"),
             invoice("requires_confirmation")
                 .replace("\"lines\":{\"has_more\":false", "\"lines\":{\"has_more\":true"),
             invoice("requires_confirmation")
@@ -1148,6 +1149,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
         List.of(
             terminalInvoice().replace("\"status\":\"void\"", "\"status\":\"paid\""),
             terminalInvoice().replace("\"amount_paid\":0", "\"amount_paid\":1"),
+            terminalInvoice().replace("\"is_default\":true,", ""),
             terminalInvoice().replace("\"amount_remaining\":2400", "\"amount_remaining\":1"),
             terminalInvoice()
                 .replace("\"lines\":{\"has_more\":false", "\"lines\":{\"has_more\":true"),
@@ -1393,7 +1395,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
         + (paid ? 0 : 2400)
         + ",\"currency\":\"usd\",\"status\":\""
         + (paid ? "paid" : "open")
-        + "\",\"lines\":{\"has_more\":false,\"data\":[{\"object\":\"line_item\",\"amount\":2400,\"currency\":\"usd\",\"quantity\":1,\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\"price_exact\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"id\":\"inpay_exact\","
+        + "\",\"lines\":{\"has_more\":false,\"data\":[{\"object\":\"line_item\",\"amount\":2400,\"currency\":\"usd\",\"quantity\":1,\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\"price_exact\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"id\":\"inpay_exact\",\"is_default\":true,"
         + "\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
         + intent(status)
         + "}}]}}";

@@ -1091,7 +1091,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + creation.planQuote().providerQuantity()
                 + ",\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\""
                 + creation.planQuote().providerPriceId()
-                + "\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
+                + "\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"is_default\":true,\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
                 + intent(status)
                 + "}}]}}";
       } else if (path.equals("/v1/payment_intents/" + intentId)) {
@@ -1142,7 +1142,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
           + creation.planQuote().providerQuantity()
           + ",\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\""
           + creation.planQuote().providerPriceId()
-          + "\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
+          + "\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"is_default\":true,\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
           + terminalIntent(intentId, amounts)
           + "}}]}}";
     }

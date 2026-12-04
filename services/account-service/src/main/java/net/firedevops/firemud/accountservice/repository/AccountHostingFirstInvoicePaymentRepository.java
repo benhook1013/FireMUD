@@ -1115,8 +1115,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     // Other verified events can enter the inbox without identifying a first-invoice success.
     if (!"payment_intent.succeeded".equals(verified.eventType()))
       return new SignedClassification(null, false);
-    String intent =
-        JSON.readTree(verified.rawPayload()).path("data").path("object").path("id").asText();
+    var payment = verified.successfulPaymentIntent();
+    if (payment == null || payment.id() == null) return new SignedClassification(null, false);
     Record row =
         dsl.fetchOne(
             "SELECT c.*, i.subscription_id AS original_subscription_id, intake.received_at AS first_received_at, "
@@ -1129,7 +1129,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                 + "LEFT JOIN stripe_event_inbox intake ON intake.provider_event_id = ? "
                 + "WHERE i.payment_intent_id = ?",
             verified.providerEventId(),
-            intent);
+            payment.id());
     if (row == null) return new SignedClassification(null, false);
     var invoice = Objects.requireNonNull(find(row.get("original_subscription_id", UUID.class)));
     var consent = row.get("consented_at", OffsetDateTime.class);
@@ -1208,12 +1208,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   public SignedOutcome retainSignedOutcome(VerifiedEvent verified, Observation observed) {
     transaction();
     if (!"payment_intent.succeeded".equals(verified.eventType())) throw refused();
-    JsonNode object = JSON.readTree(verified.rawPayload()).path("data").path("object");
+    var payment = verified.successfulPaymentIntent();
+    if (payment == null || payment.id() == null) throw refused();
     Record subscription =
         dsl.fetchOne(
             "SELECT s.subscription_id FROM subscription s JOIN subscription_first_invoices i USING (subscription_id) "
                 + "WHERE i.payment_intent_id = ? FOR UPDATE OF s",
-            object.path("id").asText());
+            payment.id());
     if (subscription == null) throw refused();
     UUID subscriptionId = subscription.get("subscription_id", UUID.class);
     Record row =
@@ -1269,22 +1270,18 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
   private static void requireSignedTuple(
       VerifiedEvent verified, AccountHostingFirstInvoicePayment invoice) {
-    JsonNode object = JSON.readTree(verified.rawPayload()).path("data").path("object");
+    var payment = verified.successfulPaymentIntent();
     if (!"payment_intent.succeeded".equals(verified.eventType())
-        || !"payment_intent".equals(object.path("object").asText())
-        || !"succeeded".equals(object.path("status").asText())
-        || !invoice.paymentIntentId().equals(object.path("id").asText())
-        || !invoice.providerCustomerId().equals(object.path("customer").asText())
-        || !invoice.providerPaymentMethodId().equals(object.path("payment_method").asText())
-        || !object.path("amount").isIntegralNumber()
-        || !object.path("amount_received").isIntegralNumber()
-        || !object.path("amount").canConvertToLong()
-        || !object.path("amount_received").canConvertToLong()
-        || invoice.amount() != object.path("amount").asLong()
-        || invoice.amount() != object.path("amount_received").asLong()
-        || !invoice.currency().equals(object.path("currency").asText())
-        || !object.path("livemode").isBoolean()
-        || invoice.livemode() != object.path("livemode").asBoolean()
+        || payment == null
+        || !"payment_intent".equals(payment.object())
+        || !"succeeded".equals(payment.status())
+        || !invoice.paymentIntentId().equals(payment.id())
+        || !invoice.providerCustomerId().equals(payment.customer())
+        || !invoice.providerPaymentMethodId().equals(payment.paymentMethod())
+        || !Objects.equals(invoice.amount(), payment.amount())
+        || !Objects.equals(invoice.amount(), payment.amountReceived())
+        || !invoice.currency().equals(payment.currency())
+        || !Objects.equals(invoice.livemode(), payment.livemode())
         || invoice.livemode() != verified.livemode()) throw refused();
   }
 

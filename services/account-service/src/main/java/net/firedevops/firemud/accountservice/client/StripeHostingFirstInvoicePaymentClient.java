@@ -210,7 +210,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
     var payment = invoice.getPayments().getData().getFirst();
     if (payment == null) throw refused();
     require(
-        payment.getPayment() != null
+        Boolean.TRUE.equals(payment.getIsDefault())
+            && payment.getPayment() != null
             && "payment_intent".equals(payment.getPayment().getType())
             && expected.paymentIntentId().equals(payment.getPayment().getPaymentIntent()));
     PaymentIntent expandedIntent = payment.getPayment().getPaymentIntentObject();
@@ -409,7 +410,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
     var payment = invoice.getPayments().getData().getFirst();
     if (payment == null) throw refused();
     require(
-        payment.getPayment() != null && "payment_intent".equals(payment.getPayment().getType()));
+        Boolean.TRUE.equals(payment.getIsDefault())
+            && payment.getPayment() != null
+            && "payment_intent".equals(payment.getPayment().getType()));
     PaymentIntent intent = payment.getPayment().getPaymentIntentObject();
     validateIntent(
         intent, customerId, methodId, livemode, purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED);

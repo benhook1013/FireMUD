@@ -1188,7 +1188,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var inbox = new StripeEventInboxRepository(c.dsl());
     in(c, () -> inbox.retainOrReplay(verified));
     String retainedRows =
-        "SELECT provider_event_id, encode(raw_payload, 'hex'), payload_sha256, xmin::text "
+        "SELECT provider_event_id, encode(raw_payload, 'hex'), verified_payment_intent::text, "
+            + "payload_sha256, xmin::text "
             + "FROM stripe_event_inbox ORDER BY provider_event_id";
     var before = c.setup().fetch(retainedRows);
 
@@ -1206,8 +1207,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     checkout.invoice().paymentIntentId())
                 .get(0, Boolean.class))
         .isEqualTo(!quotedAmount);
-    assertThat(in(c, () -> inbox.retainOrReplay(verified)).rawPayload())
-        .isEqualTo(signed.payload());
+    assertThat(in(c, () -> inbox.retainOrReplay(verified)).payloadSha256())
+        .isEqualTo(verified.payloadSha256());
     assertThat(count(c, "stripe_first_invoice_success_lookup")).isOne();
     assertThat(c.setup().fetch(retainedRows)).isEqualTo(before);
   }
@@ -1662,7 +1663,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       retained = receipt.get(5, TimeUnit.SECONDS);
     }
     assertThat(retained.providerEventId()).isEqualTo(verified.providerEventId());
-    assertThat(retained.rawPayload()).isEqualTo(signed.payload());
+    assertThat(retained.payloadSha256()).isEqualTo(verified.payloadSha256());
+    assertThat(retained.successfulPaymentIntent().amount())
+        .isInstanceOf(java.math.BigDecimal.class);
     assertThat(in(c, () -> inbox.retainOrReplay(verified))).isEqualTo(retained);
     assertThat(count(c, "stripe_event_inbox")).isOne();
   }

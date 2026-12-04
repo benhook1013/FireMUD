@@ -1,15 +1,11 @@
 package net.firedevops.firemud.accountservice.repository;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
+import net.firedevops.firemud.accountservice.client.StripeVerifiedPaymentIntent;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.slf4j.Logger;
@@ -34,17 +30,17 @@ public final class StripeEventInboxRepository {
   public StripeEventInboxRecord retainOrReplay(VerifiedEvent event) {
     requireWritableTransaction();
     Objects.requireNonNull(event, "verified Stripe event is required");
-    byte[] rawPayload = event.rawPayload().getBytes(StandardCharsets.UTF_8);
+    var payment = event.successfulPaymentIntent();
     int inserted =
         dsl.execute(
             "INSERT INTO "
                 + TABLE
-                + " (provider_event_id, raw_payload, payload_sha256, event_type, "
+                + " (provider_event_id, verified_payment_intent, payload_sha256, event_type, "
                 + "provider_created_at_epoch_seconds, provider_api_version, livemode, received_at, "
-                + "processing_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?::timestamptz, 'PENDING') "
+                + "processing_status) VALUES (?, ?::json, ?, ?, ?, ?, ?, ?::timestamptz, 'PENDING') "
                 + "ON CONFLICT (provider_event_id) DO NOTHING",
             event.providerEventId(),
-            rawPayload,
+            payment == null ? null : payment.toJson(),
             event.payloadSha256(),
             event.eventType(),
             event.eventCreatedAtEpochSeconds(),
@@ -65,13 +61,14 @@ public final class StripeEventInboxRepository {
       throw new StripeEventInboxConflictException(event.providerEventId());
     }
     if (inserted == 1) {
-      if (!sameInitialReceiptPayload(original, event, rawPayload)) {
+      if (!original.payloadSha256().equals(event.payloadSha256())
+          || !Objects.equals(original.successfulPaymentIntent(), payment)) {
         throw new IllegalStateException("Stripe event inbox first receipt changed on readback");
       }
       if (!original.receivedAt().equals(event.receivedAt())) {
         throw new IllegalStateException("Stripe event inbox receipt timestamp changed on readback");
       }
-    } else if (!sameRawPayload(original, rawPayload)) {
+    } else if (!original.payloadSha256().equals(event.payloadSha256())) {
       logger.debug(
           "Verified duplicate Stripe event had different delivery serialization; "
               + "preserving first receipt: eventId={}",
@@ -83,35 +80,29 @@ public final class StripeEventInboxRepository {
   private Optional<StripeEventInboxRecord> findByProviderEventId(String providerEventId) {
     Record row =
         dsl.fetchOne(
-            "SELECT provider_event_id, raw_payload, payload_sha256, event_type, "
+            "SELECT provider_event_id, payload_sha256, event_type, "
+                + "CASE WHEN event_type = 'payment_intent.succeeded' THEN "
+                + "(account_stripe_event_evidence(inbox) #> '{data,object}')::text "
+                + "END AS payment_intent_evidence, "
                 + "provider_created_at_epoch_seconds, provider_api_version, livemode, received_at, "
                 + "processing_status FROM "
                 + TABLE
-                + " WHERE provider_event_id = ?",
+                + " inbox WHERE provider_event_id = ?",
             providerEventId);
     return row == null ? Optional.empty() : Optional.of(decode(row));
   }
 
   private static StripeEventInboxRecord decode(Record row) {
-    byte[] rawPayload = required(row.get("raw_payload", byte[].class), "raw payload");
-    String exactPayload;
-    try {
-      exactPayload =
-          StandardCharsets.UTF_8
-              .newDecoder()
-              .onMalformedInput(CodingErrorAction.REPORT)
-              .onUnmappableCharacter(CodingErrorAction.REPORT)
-              .decode(ByteBuffer.wrap(rawPayload))
-              .toString();
-    } catch (CharacterCodingException malformedPayload) {
-      throw new IllegalStateException(
-          "Stored Stripe event payload is not exact UTF-8", malformedPayload);
-    }
+    String paymentJson = row.get("payment_intent_evidence", String.class);
+    var payment =
+        paymentJson == null || "null".equals(paymentJson)
+            ? null
+            : StripeVerifiedPaymentIntent.fromJson(paymentJson);
     OffsetDateTime receivedAt =
         required(row.get("received_at", OffsetDateTime.class), "received timestamp");
     return new StripeEventInboxRecord(
         required(row.get("provider_event_id", String.class), "provider event ID"),
-        exactPayload,
+        payment,
         required(row.get("payload_sha256", String.class), "payload digest"),
         required(row.get("event_type", String.class), "event type"),
         required(row.get("provider_created_at_epoch_seconds", Long.class), "provider event time"),
@@ -129,16 +120,6 @@ public final class StripeEventInboxRepository {
         && Objects.equals(retained.providerApiVersion(), event.providerApiVersion())
         && retained.livemode() == event.livemode()
         && StripeEventInboxRecord.PENDING.equals(retained.processingStatus());
-  }
-
-  private static boolean sameInitialReceiptPayload(
-      StripeEventInboxRecord retained, VerifiedEvent event, byte[] incomingPayload) {
-    return sameRawPayload(retained, incomingPayload)
-        && retained.payloadSha256().equals(event.payloadSha256());
-  }
-
-  private static boolean sameRawPayload(StripeEventInboxRecord retained, byte[] incomingPayload) {
-    return Arrays.equals(retained.rawPayload().getBytes(StandardCharsets.UTF_8), incomingPayload);
   }
 
   private static void requireWritableTransaction() {

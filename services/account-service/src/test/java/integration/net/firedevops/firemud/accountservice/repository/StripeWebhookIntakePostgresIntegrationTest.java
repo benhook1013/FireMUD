@@ -66,7 +66,8 @@ class StripeWebhookIntakePostgresIntegrationTest {
         service.accept(payload, signatureHeader(SECRET, payload, NOW.getEpochSecond()));
 
     assertThat(receipt.providerEventId()).isEqualTo("evt_unmapped_local");
-    assertThat(receipt.rawPayload()).isEqualTo(payload);
+    assertThat(receipt.successfulPaymentIntent()).isNull();
+    assertThat(retainedRow(context, receipt.providerEventId()).get("raw_payload")).isNull();
     assertThat(receipt.payloadSha256()).isEqualTo(sha256(payload));
     assertThat(receipt.eventType()).isEqualTo("future.unknown_event");
     assertThat(receipt.eventCreatedAtEpochSeconds()).isEqualTo(NOW.getEpochSecond());
@@ -85,6 +86,75 @@ class StripeWebhookIntakePostgresIntegrationTest {
                     "Expected primary-key metadata query row")
                 .get(0, Boolean.class))
         .isTrue();
+  }
+
+  @Test
+  void signedSuccessRetainsOnlySelectedFieldsAndOriginalDigest() throws Exception {
+    Context context = context();
+    var service = service(context, new MutableClock(NOW), context.transactionManager());
+    String marker = "synthetic-unretained-checkout-value";
+    String payload =
+        eventPayload("evt_projected_local", "payment_intent.succeeded", "pi_exact")
+            .replace(
+                "\"id\":\"pi_exact\"",
+                "\"id\":\"pi_exact\","
+                    + "\"object\":\"payment_intent\",\"status\":\"succeeded\",\"livemode\":false,"
+                    + "\"customer\":\"cus_exact\",\"payment_method\":\"pm_exact\",\"amount\":2400,"
+                    + "\"amount_received\":2400,\"currency\":\"usd\",\"client_secret\":\""
+                    + marker
+                    + "\"");
+    assertThat(payload).contains(marker);
+
+    var receipt = service.accept(payload, signatureHeader(SECRET, payload, NOW.getEpochSecond()));
+
+    assertThat(receipt.payloadSha256()).isEqualTo(sha256(payload));
+    assertThat(receipt.successfulPaymentIntent().id()).isEqualTo("pi_exact");
+    assertThat(receipt.successfulPaymentIntent().amountReceived()).isEqualTo(2400L);
+    Record retained = retainedRow(context, receipt.providerEventId());
+    assertThat(retained.get("raw_payload", byte[].class)).isNull();
+    assertThat(retained.get("payment_evidence", String.class))
+        .doesNotContain("client_secret", marker);
+    assertThat(retained.get("payload_sha256", String.class)).isEqualTo(receipt.payloadSha256());
+  }
+
+  @Test
+  void migrationKeepsTheRetainedOriginalAndReconstructsItsExactIntentLookup() throws Exception {
+    Context context = context("1026");
+    String eventId = "evt_retained_local";
+    String payload = eventPayload(eventId, "payment_intent.succeeded", "pi_retained");
+    String digest = sha256(payload);
+    context
+        .setupDsl()
+        .execute(
+            """
+            INSERT INTO stripe_event_inbox (provider_event_id, raw_payload, payload_sha256, event_type,
+                provider_created_at_epoch_seconds, provider_api_version, livemode, received_at)
+            VALUES (?, ?, ?, 'payment_intent.succeeded', ?, '2025-02-24.acacia', false, ?::timestamptz)
+            """,
+            eventId,
+            payload.getBytes(StandardCharsets.UTF_8),
+            digest,
+            NOW.getEpochSecond(),
+            java.time.OffsetDateTime.ofInstant(NOW, ZoneOffset.UTC));
+    String schema = context.setupDsl().fetchSingle("SELECT current_schema()").get(0, String.class);
+
+    migrate(context.dataSource(), schema, "1043");
+
+    var service = service(context, new MutableClock(NOW), context.transactionManager());
+    var replay = service.accept(payload, signatureHeader(SECRET, payload, NOW.getEpochSecond()));
+    assertThat(replay.payloadSha256()).isEqualTo(digest);
+    assertThat(replay.successfulPaymentIntent().id()).isEqualTo("pi_retained");
+    assertThat(retainedRow(context, eventId).get("raw_payload", byte[].class))
+        .containsExactly(payload.getBytes(StandardCharsets.UTF_8));
+    assertThat(
+            context
+                .setupDsl()
+                .fetchSingle(
+                    "SELECT payment_intent_id FROM stripe_first_invoice_success_lookup WHERE provider_event_id = ?",
+                    eventId)
+                .get(0, String.class))
+        .isEqualTo("pi_retained");
+    assertThat(countRows(context)).isOne();
   }
 
   @Test
@@ -124,7 +194,6 @@ class StripeWebhookIntakePostgresIntegrationTest {
             signatureHeader(SECRET, retryPayload, NOW.plusSeconds(17).getEpochSecond()));
 
     assertThat(retry).isEqualTo(original);
-    assertThat(retry.rawPayload()).isEqualTo(originalPayload);
     assertThat(retry.payloadSha256()).isEqualTo(sha256(originalPayload));
     assertThat(retry.receivedAt()).isEqualTo(NOW);
     assertThat(retry.processingStatus()).isEqualTo(StripeEventInboxRecord.PENDING);
@@ -152,7 +221,6 @@ class StripeWebhookIntakePostgresIntegrationTest {
 
     assertThat(reformattedPayload).isNotEqualTo(originalPayload);
     assertThat(retry).isEqualTo(original);
-    assertThat(retry.rawPayload()).isEqualTo(originalPayload);
     assertThat(retry.payloadSha256()).isEqualTo(sha256(originalPayload));
     assertThat(countRows(context)).isOne();
   }
@@ -178,8 +246,7 @@ class StripeWebhookIntakePostgresIntegrationTest {
     assertThat(conflict.providerEventId()).isEqualTo("evt_reused_local");
 
     Record retained = retainedRow(context, "evt_reused_local");
-    assertThat(retained.get("raw_payload", byte[].class))
-        .containsExactly(originalPayload.getBytes(StandardCharsets.UTF_8));
+    assertThat(retained.get("raw_payload", byte[].class)).isNull();
     assertThat(retained.get("payload_sha256", String.class)).isEqualTo(original.payloadSha256());
     assertThat(retained.get("event_type", String.class)).isEqualTo(original.eventType());
     assertThat(retained.get("received_at", java.time.OffsetDateTime.class).toInstant())
@@ -217,8 +284,7 @@ class StripeWebhookIntakePostgresIntegrationTest {
 
     assertThat(conflict.providerEventId()).isEqualTo("evt_api_version_conflict_local");
     Record retained = retainedRow(context, "evt_api_version_conflict_local");
-    assertThat(retained.get("raw_payload", byte[].class))
-        .containsExactly(originalPayload.getBytes(StandardCharsets.UTF_8));
+    assertThat(retained.get("raw_payload", byte[].class)).isNull();
     assertThat(retained.get("payload_sha256", String.class)).isEqualTo(original.payloadSha256());
     assertThat(retained.get("received_at", java.time.OffsetDateTime.class).toInstant())
         .isEqualTo(original.receivedAt());
@@ -281,13 +347,11 @@ class StripeWebhookIntakePostgresIntegrationTest {
       StripeEventInboxRecord leftReceipt = result(left);
       StripeEventInboxRecord rightReceipt = result(right);
       assertThat(rightReceipt).isEqualTo(leftReceipt);
-      assertThat(leftReceipt.rawPayload()).isIn(firstPayload, secondPayload);
-      assertThat(leftReceipt.payloadSha256()).isEqualTo(sha256(leftReceipt.rawPayload()));
+      assertThat(leftReceipt.payloadSha256()).isIn(sha256(firstPayload), sha256(secondPayload));
       assertThat(leftReceipt.receivedAt()).isEqualTo(NOW);
       assertThat(leftReceipt.processingStatus()).isEqualTo(StripeEventInboxRecord.PENDING);
       Record retained = retainedRow(context, "evt_concurrent_variant_local");
-      assertThat(retained.get("raw_payload", byte[].class))
-          .containsExactly(leftReceipt.rawPayload().getBytes(StandardCharsets.UTF_8));
+      assertThat(retained.get("raw_payload", byte[].class)).isNull();
       assertThat(retained.get("payload_sha256", String.class))
           .isEqualTo(leftReceipt.payloadSha256());
       assertThat(countRows(context)).isOne();
@@ -353,7 +417,7 @@ class StripeWebhookIntakePostgresIntegrationTest {
         new StripeWebhookIntakeService(verifier, repository, context.transactionManager());
     StripeEventInboxRecord committed =
         service.accept(payload, signatureHeader(SECRET, payload, NOW.getEpochSecond()));
-    assertThat(committed.rawPayload()).isEqualTo(payload);
+    assertThat(committed.payloadSha256()).isEqualTo(sha256(payload));
     assertThat(committed.processingStatus()).isEqualTo(StripeEventInboxRecord.PENDING);
 
     assertAppendOnlyRejected(() ->
@@ -369,7 +433,8 @@ class StripeWebhookIntakePostgresIntegrationTest {
             .execute(
                 "DELETE FROM stripe_event_inbox WHERE provider_event_id = ?",
                 committed.providerEventId()));
-    assertAppendOnlyRejected(() -> context.setupDsl().execute("TRUNCATE stripe_event_inbox"));
+    assertAppendOnlyRejected(
+        () -> context.setupDsl().execute("TRUNCATE stripe_event_inbox CASCADE"));
 
     assertThat(service.accept(payload, signatureHeader(SECRET, payload, NOW.getEpochSecond())))
         .isEqualTo(committed);
@@ -421,7 +486,8 @@ class StripeWebhookIntakePostgresIntegrationTest {
         context
             .setupDsl()
             .fetchOne(
-                "SELECT raw_payload, payload_sha256, event_type, received_at "
+                "SELECT raw_payload, verified_payment_intent::text AS payment_evidence, "
+                    + "payload_sha256, event_type, received_at "
                     + "FROM stripe_event_inbox WHERE provider_event_id = ?",
                 providerEventId);
     if (row == null) {
@@ -463,26 +529,34 @@ class StripeWebhookIntakePostgresIntegrationTest {
   }
 
   private static Context context() {
+    return context("1043");
+  }
+
+  private static Context context(String target) {
     String schema = "stripe_inbox_" + UUID.randomUUID().toString().replace("-", "");
     DriverManagerDataSource source =
         new DriverManagerDataSource(
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
     source.setSchema(schema);
-    Flyway.configure()
-        .dataSource(source)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .target("1026")
-        .load()
-        .migrate();
+    migrate(source, schema, target);
     DSLContext setupDsl = DSL.using(source, SQLDialect.POSTGRES);
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     PlatformTransactionManager transactions = new DataSourceTransactionManager(source);
     TransactionTemplate transaction = new TransactionTemplate(transactions);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     return new Context(source, setupDsl, dsl, transactions, transaction);
+  }
+
+  private static void migrate(DriverManagerDataSource source, String schema, String target) {
+    Flyway.configure()
+        .dataSource(source)
+        .schemas(schema)
+        .defaultSchema(schema)
+        .placeholders(Map.of("serviceSchema", schema))
+        .locations("classpath:db/migration")
+        .target(target)
+        .load()
+        .migrate();
   }
 
   private static String eventPayload(String id, String type, String providerObjectId) {

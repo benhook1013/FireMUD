@@ -1,0 +1,111 @@
+package net.firedevops.firemud.accountservice.client;
+
+import java.math.BigDecimal;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.cfg.JsonNodeFeature;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
+
+/** Allowlisted PaymentIntent facts from a signed Stripe event. Checkout checks required facts. */
+public record StripeVerifiedPaymentIntent(
+    String id,
+    String object,
+    String status,
+    Boolean livemode,
+    String customer,
+    String paymentMethod,
+    Number amount,
+    Number amountReceived,
+    String currency) {
+  private static final JsonMapper JSON =
+      JsonMapper.builder()
+          .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+          .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+          .disable(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES)
+          .build();
+
+  /** Called after the verifier authenticates the original payload. */
+  static StripeVerifiedPaymentIntent fromVerifiedPayload(String payload) {
+    JsonNode event = readJson(payload);
+    JsonNode created = event.path("created");
+    JsonNode apiVersion = event.path("api_version");
+    if (!event.path("id").isTextual()
+        || !event.path("type").isTextual()
+        || !created.isIntegralNumber()
+        || !created.canConvertToLong()
+        || !event.path("livemode").isBoolean()
+        || !(apiVersion.isMissingNode() || apiVersion.isNull() || apiVersion.isTextual())) {
+      throw new IllegalArgumentException("Invalid Stripe signed-success event identity");
+    }
+    JsonNode node = event.path("data").path("object");
+    return node.isObject() ? parseIntent(node) : null;
+  }
+
+  /** Reads a retained projection. Parsing does not authenticate the original delivery. */
+  public static StripeVerifiedPaymentIntent fromJson(String json) {
+    JsonNode node = readJson(json);
+    if (!node.isObject()) {
+      throw new IllegalArgumentException("Stripe PaymentIntent evidence must be an object");
+    }
+    return parseIntent(node);
+  }
+
+  public String toJson() {
+    ObjectNode node = JSON.createObjectNode();
+    node.put("id", id);
+    node.put("object", object);
+    node.put("status", status);
+    node.put("livemode", livemode);
+    node.put("customer", customer);
+    node.put("payment_method", paymentMethod);
+    node.set("amount", JSON.valueToTree(amount));
+    node.set("amount_received", JSON.valueToTree(amountReceived));
+    node.put("currency", currency);
+    return JSON.writeValueAsString(node);
+  }
+
+  private static JsonNode readJson(String json) {
+    try {
+      return JSON.readTree(json);
+    } catch (JacksonException malformed) {
+      // The parser error can include input text from the signed event.
+      throw new IllegalArgumentException("Invalid Stripe PaymentIntent evidence JSON");
+    }
+  }
+
+  private static StripeVerifiedPaymentIntent parseIntent(JsonNode node) {
+    return new StripeVerifiedPaymentIntent(
+        text(node, "id"),
+        text(node, "object"),
+        text(node, "status"),
+        mode(node),
+        text(node, "customer"),
+        text(node, "payment_method"),
+        minorUnits(node, "amount"),
+        minorUnits(node, "amount_received"),
+        text(node, "currency"));
+  }
+
+  private static String text(JsonNode node, String field) {
+    JsonNode value = node.path(field);
+    return value.isTextual() ? value.textValue() : null;
+  }
+
+  private static Boolean mode(JsonNode node) {
+    JsonNode value = node.path("livemode");
+    return value.isBoolean() ? value.booleanValue() : null;
+  }
+
+  private static Number minorUnits(JsonNode node, String field) {
+    JsonNode value = node.path(field);
+    if (value.isIntegralNumber()) return value.canConvertToLong() ? value.asLong() : null;
+    if (!value.isFloatingPointNumber()) return null;
+    BigDecimal decimal = value.decimalValue();
+    // A decimal may veto cancellation when its value matches, but cannot establish fulfillment.
+    return decimal.scale() == 0 ? decimal.setScale(1) : decimal;
+  }
+}

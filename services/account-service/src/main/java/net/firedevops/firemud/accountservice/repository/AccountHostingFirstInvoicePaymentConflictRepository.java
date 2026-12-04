@@ -1,8 +1,5 @@
 package net.firedevops.firemud.accountservice.repository;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -66,7 +63,8 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     Record row =
         dsl.fetchOne(
             "SELECT conflict.request_id, COALESCE(replay.event_payload_digest,"
-                + " conflict.event_payload_digest) AS event_payload_digest, inbox.raw_payload,"
+                + " conflict.event_payload_digest) AS event_payload_digest,"
+                + " account_stripe_event_evidence(inbox)::text AS signed_evidence,"
                 + " inbox.payload_sha256, inbox.event_type,"
                 + " inbox.provider_created_at_epoch_seconds, inbox.provider_api_version,"
                 + " inbox.livemode,"
@@ -133,9 +131,9 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     // here as well keeps this owner safe when called directly, while an altered duplicate payload
     // cannot be rebound to the first immutable inbox receipt.
     StripeEventInboxRecord intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
-    if (!intake.payloadSha256().equals(StripeEventInboxRecord.sha256(intake.rawPayload()))
-        || intake.receivedAt().isBefore(consentedAt)
-        || !sameSignedSuccessTuple(intake.rawPayload(), verified.rawPayload())) throw refused();
+    if (intake.receivedAt().isBefore(consentedAt)
+        || !Objects.equals(intake.successfulPaymentIntent(), verified.successfulPaymentIntent()))
+      throw refused();
 
     int inserted =
         dsl.execute(
@@ -201,7 +199,8 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
                 + "conflict.tuple_digest, conflict.cancellation_request_id, "
                 + "conflict.cancellation_receipt_digest, conflict.cancellation_row_version, "
                 + "conflict.cancellation_committed_transaction_id, conflict.event_payload_digest, "
-                + "inbox.raw_payload, inbox.payload_sha256 FROM "
+                + "account_stripe_event_evidence(inbox)::text AS signed_evidence, "
+                + "inbox.payload_sha256 FROM "
                 + TABLE
                 + " conflict JOIN stripe_event_inbox inbox USING (provider_event_id) "
                 + "WHERE conflict.subscription_id = ?",
@@ -223,14 +222,13 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
         || !Objects.equals(
             cancellation.get("cancellation_committed_transaction_id", Long.class),
             winner.get("cancellation_committed_transaction_id", Long.class))) throw refused();
-    byte[] retainedPayload = winner.get("raw_payload", byte[].class);
+    String retainedEvidence = winner.get("signed_evidence", String.class);
     String digest = winner.get("payload_sha256", String.class);
-    if (retainedPayload == null
-        || !sha256(retainedPayload).equals(digest)
+    if (retainedEvidence == null
         || !digest.equals(winner.get("event_payload_digest", String.class))
-        || !signedSuccessTuple(decodeUtf8(retainedPayload))
+        || !signedSuccessTuple(retainedEvidence)
             .payment()
-            .equals(signedSuccessTuple(verified.rawPayload()).payment())) throw refused();
+            .equals(signedSuccessTuple(verified).payment())) throw refused();
   }
 
   private Record exactCommittedCancellation(AccountHostingFirstInvoicePayment invoice) {
@@ -260,23 +258,51 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
   }
 
   private static void requireExactEvent(VerifiedEvent verified, Record row) {
-    byte[] retainedPayload = row.get("raw_payload", byte[].class);
+    String retainedEvidence = row.get("signed_evidence", String.class);
     if (!"payment_intent.succeeded".equals(verified.eventType())
         || !row.get("payload_sha256", String.class)
             .equals(row.get("event_payload_digest", String.class))
-        || !sha256(retainedPayload).equals(row.get("payload_sha256", String.class))
         || !verified.eventType().equals(row.get("event_type", String.class))
         || verified.eventCreatedAtEpochSeconds()
             != row.get("provider_created_at_epoch_seconds", Long.class)
         || !Objects.equals(
             verified.providerApiVersion(), row.get("provider_api_version", String.class))
         || verified.livemode() != row.get("livemode", Boolean.class)
-        || !sameSignedSuccessTuple(decodeUtf8(retainedPayload), verified.rawPayload()))
+        || retainedEvidence == null
+        || !signedSuccessTuple(retainedEvidence).equals(signedSuccessTuple(verified)))
       throw refused();
   }
 
-  private static boolean sameSignedSuccessTuple(String retainedPayload, String incomingPayload) {
-    return signedSuccessTuple(retainedPayload).equals(signedSuccessTuple(incomingPayload));
+  private static SignedSuccessTuple signedSuccessTuple(VerifiedEvent verified) {
+    var payment = verified.successfulPaymentIntent();
+    if (!"payment_intent.succeeded".equals(verified.eventType())
+        || payment == null
+        || !"payment_intent".equals(payment.object())
+        || !"succeeded".equals(payment.status())
+        || !nonblank(payment.id())
+        || !nonblank(payment.customer())
+        || !nonblank(payment.paymentMethod())
+        || !(payment.amount() instanceof Long amount)
+        || !(payment.amountReceived() instanceof Long amountReceived)
+        || !nonblank(payment.currency())
+        || payment.livemode() == null) throw refused();
+    return new SignedSuccessTuple(
+        verified.providerEventId(),
+        verified.eventCreatedAtEpochSeconds(),
+        verified.providerApiVersion(),
+        new SignedPaymentTuple(
+            verified.livemode(),
+            payment.id(),
+            payment.customer(),
+            payment.paymentMethod(),
+            amount,
+            amountReceived,
+            payment.currency(),
+            payment.livemode()));
+  }
+
+  private static boolean nonblank(String value) {
+    return value != null && !value.isBlank();
   }
 
   private static SignedSuccessTuple signedSuccessTuple(String payload) {
@@ -337,29 +363,6 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
 
   private static boolean text(JsonNode value) {
     return value.isTextual() && !value.asText().isBlank();
-  }
-
-  private static String decodeUtf8(byte[] payload) {
-    try {
-      return StandardCharsets.UTF_8
-          .newDecoder()
-          .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-          .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-          .decode(java.nio.ByteBuffer.wrap(payload))
-          .toString();
-    } catch (java.nio.charset.CharacterCodingException malformed) {
-      throw refused();
-    }
-  }
-
-  private static String sha256(byte[] payload) {
-    try {
-      return "sha256:"
-          + java.util.HexFormat.of()
-              .formatHex(MessageDigest.getInstance("SHA-256").digest(payload));
-    } catch (NoSuchAlgorithmException impossible) {
-      throw new IllegalStateException("SHA-256 is unavailable", impossible);
-    }
   }
 
   private record SignedSuccessTuple(

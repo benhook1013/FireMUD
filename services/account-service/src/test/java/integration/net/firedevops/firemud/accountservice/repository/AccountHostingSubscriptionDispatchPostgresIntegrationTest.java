@@ -15,7 +15,6 @@ import com.stripe.net.StripeResponseGetter;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import java.io.InputStream;
 import java.lang.reflect.Type;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -127,7 +126,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(f.dsl().fetchCount(DSL.table("stripe_event_inbox"))).isOne();
     assertThat(
             f.dsl().fetchSingle("SELECT raw_payload FROM stripe_event_inbox").get(0, byte[].class))
-        .isEqualTo(signed.payload().getBytes(StandardCharsets.UTF_8));
+        .isNull();
+    assertThat(
+            f.dsl()
+                .fetchSingle("SELECT payload_sha256 FROM stripe_event_inbox")
+                .get(0, String.class))
+        .isEqualTo(retained.payloadSha256());
   }
 
   @Test
@@ -2214,7 +2218,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                 + creation.planQuote().providerQuantity()
                 + ",\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\""
                 + creation.planQuote().providerPriceId()
-                + "\"}}}]},\"payments\":{\"has_more\":false,\"data\":[{\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":{"
+                + "\"}}}]},\"payments\":{\"has_more\":false,\"data\":[{\"is_default\":true,\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":{"
                 + "\"object\":\"payment_intent\",\"id\":\"pi_exact\",\"customer\":\""
                 + creation.providerCustomerId()
                 + "\",\"payment_method\":\""
