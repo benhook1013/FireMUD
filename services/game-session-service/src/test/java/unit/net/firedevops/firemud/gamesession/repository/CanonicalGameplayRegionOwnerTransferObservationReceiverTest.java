@@ -680,6 +680,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .isFalse();
       var returnedAt = stopped.get(4, TimeUnit.SECONDS);
       assertThat(returnedAt.isBefore(cutoff.offset(-50, TimeUnit.MILLISECONDS))).isFalse();
+      assertThat(cutoff.offset(250, TimeUnit.MILLISECONDS).isBefore(returnedAt))
+          .as("caller returns within scheduling tolerance of the admitted cutoff")
+          .isFalse();
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();
@@ -1058,11 +1061,12 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                       }
                     };
                 var controlledDeadline =
-                    ReflectionTestUtils
-                        .<net.firedevops.firemud.gamesession.OperationDeadline>invokeMethod(
-                            net.firedevops.firemud.gamesession.OperationDeadline.class,
-                            "testing",
-                            ticker);
+                    java.util.Objects.requireNonNull(
+                        ReflectionTestUtils
+                            .<net.firedevops.firemud.gamesession.OperationDeadline>invokeMethod(
+                                net.firedevops.firemud.gamesession.OperationDeadline.class,
+                                "testing",
+                                ticker));
                 controlledDeadline = controlledDeadline.withWallLimit(clock, deadline);
                 return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
                     clock, controlledDeadline, bounded, null);

@@ -868,12 +868,22 @@ class AccountTenantCapacityClientMtlsTest {
     var finishes = new CopyOnWriteArrayList<Boolean>();
     var request = CapacityAdmissionTestFixture.playerRequest();
     var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(4));
+    var elapsedMillis = new AtomicLong();
+    var advanceTickerAtSendWallSample = new AtomicBoolean();
     var clock = mock(Clock.class);
     when(clock.instant()).thenAnswer(ignored -> now.get());
     when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
-    var elapsedMillis = new AtomicLong();
-    long cutoff = clock.millis() + 3_000L;
+    long cutoff = now.get().toEpochMilli() + 3_000L;
     var operation = testDeadline(elapsedMillis).withWallLimit(clock, cutoff);
+    when(clock.instant())
+        .thenAnswer(ignored -> {
+          if (advanceTickerAtSendWallSample.compareAndSet(true, false)) {
+            assertThat(operation.isExpired()).isFalse();
+            elapsedMillis.set(3_000L);
+            assertThat(now.get()).isBefore(request.evidence().expiresAt());
+          }
+          return now.get();
+        });
     var bodies = new AtomicInteger();
     channelFactory.beforeSendMessage = bodies::incrementAndGet;
     try (var client =
@@ -886,8 +896,11 @@ class AccountTenantCapacityClientMtlsTest {
       channelFactory.afterCallStart =
           () -> {
             assertThat(operation.isExpired()).isFalse();
-            if (wallClockStep) now.set(Instant.ofEpochMilli(cutoff));
-            else elapsedMillis.set(3_000L);
+            if (wallClockStep) {
+              now.set(Instant.ofEpochMilli(cutoff));
+            } else {
+              advanceTickerAtSendWallSample.set(true);
+            }
           };
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
@@ -905,7 +918,8 @@ class AccountTenantCapacityClientMtlsTest {
                 assertThat(proof.matches(request)).isTrue();
                 assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
               });
-      assertThat(clock.instant()).isBefore(request.evidence().expiresAt());
+      assertThat(now.get()).isBefore(request.evidence().expiresAt());
+      assertThat(elapsedMillis).hasValue(wallClockStep ? 0L : 3_000L);
       assertThat(operation.isExpired()).isEqualTo(!wallClockStep);
       assertThat(operation.isExpiredIncludingWallCutoff(clock)).isTrue();
       assertThat(finishes).containsExactly(false);

@@ -39,6 +39,25 @@ class OperationDeadlineTest {
     assertThat(operation.toSqlStatementTimeout()).isEqualTo(4_800L);
   }
 
+  @Test
+  void preservesTheEarlierDeadlineOnTheSameTickerAndTranslatesAnotherTicker() {
+    var time = new ManualTicker();
+    var operation = OperationDeadline.testing(time);
+    var exact = Deadline.after(600, TimeUnit.MILLISECONDS, time);
+    time.advance(400);
+    var bounded = operation.withLimit(exact);
+    assertThat(bounded.toGrpcDeadline()).isSameAs(exact);
+    assertThat(bounded.toSqlStatementTimeout()).isEqualTo(200L);
+
+    var otherTime = new ManualTicker();
+    var other = Deadline.after(100, TimeUnit.MILLISECONDS, otherTime);
+    var translated = bounded.withLimit(other);
+    assertThat(translated.toSqlStatementTimeout()).isEqualTo(100L);
+    time.advance(100);
+    assertThat(translated.isExpired()).isTrue();
+    assertThat(bounded.isExpired()).isFalse();
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void earliestEvidenceLimitWinsInEitherOrderAfterAWallClockStep(boolean shorterFirst) {

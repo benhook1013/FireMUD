@@ -432,8 +432,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
                       CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
                           redis, budget)))
           .isInstanceOf(IllegalStateException.class);
-      verify(connection, times(2)).getOptions();
       verify(connection, timeout(2000)).closeAsync();
+      // Wait for the timed cleanup signal before inspecting the pair of option reads; the
+      // second read can race with the worker that retires a connection after expiry.
+      verify(connection, times(2)).getOptions();
       assertThat(permits.availablePermits())
           .isEqualTo(
               CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1);

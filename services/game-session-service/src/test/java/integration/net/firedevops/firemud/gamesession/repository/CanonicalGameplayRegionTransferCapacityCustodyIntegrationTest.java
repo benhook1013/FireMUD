@@ -1612,6 +1612,25 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .as("elapsed wall time alone does not qualify completion")
           .isTrue();
 
+      try (var lock =
+          java.sql.DriverManager.getConnection(
+              postgresContainer().getJdbcUrl(),
+              postgresContainer().getUsername(),
+              postgresContainer().getPassword())) {
+        lock.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
+        lock.setAutoCommit(false);
+        var lockingSql = DSL.using(lock, proof.sql.dialect());
+        lockingSql.execute("SET LOCAL lock_timeout = '2s'");
+        lockingSql.fetchSingle(
+            "SELECT admission_attempt_id FROM game_session_capacity_evidence_charge"
+                + " WHERE admission_attempt_id=? FOR UPDATE",
+            attemptId);
+        assertThatThrownBy(proof::begin)
+            .hasMessageContaining("Undispatched capacity charge blocks region transfer freeze");
+        assertThat(proof.sql.fetchSingle(chargeQuery, attemptId)).isEqualTo(before);
+        lock.rollback();
+      }
+
       UUID transferId = proof.begin();
       var after = proof.sql.fetchSingle(chargeQuery, attemptId);
       var released = after.get("account_unsent_released_at", java.time.OffsetDateTime.class);
