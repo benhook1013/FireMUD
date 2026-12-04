@@ -21,9 +21,7 @@ class CanonicalGameplayRegionLeaseInstallDeadlineTest {
 
     var installation = leaseOwner.renewedInstallationDeadline(handoff);
 
-    assertThat(installation.remainingNanos())
-        .isPositive()
-        .isLessThanOrEqualTo(Duration.ofMillis(100).toNanos());
+    assertThat(installation.remainingNanos()).isEqualTo(Duration.ofMillis(100).toNanos());
   }
 
   @Test
@@ -34,9 +32,8 @@ class CanonicalGameplayRegionLeaseInstallDeadlineTest {
 
     var installation = leaseOwner.renewedInstallationDeadline(handoff);
 
-    assertThat(installation.remainingNanos())
-        .isPositive()
-        .isLessThanOrEqualTo(handoffRemainingNanos);
+    assertThat(handoffRemainingNanos).isEqualTo(Duration.ofSeconds(1).toNanos());
+    assertThat(installation.remainingNanos()).isEqualTo(handoffRemainingNanos);
   }
 
   @Test

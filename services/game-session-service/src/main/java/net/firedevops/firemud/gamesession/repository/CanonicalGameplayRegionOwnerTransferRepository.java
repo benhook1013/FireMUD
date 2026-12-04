@@ -374,7 +374,8 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             String namespace = retained.get("entity_workload_namespace", String.class);
             if (!execution.request().targetNamespace().equals(namespace)) throw unavailable();
             int allocation =
-                tags.requireRetainedAllocation(tx, execution.request().identity().tenantId(), tag);
+                tags.requireRetainedAllocation(
+                    tx, execution.request().identity().tenantId(), tag, namespace);
             tx.execute(
                 "INSERT INTO "
                     + ITEM

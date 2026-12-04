@@ -292,16 +292,33 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             OperationDeadline.start(applicationClock, applicationClock.millis() + handoffMillis);
         var freshnessOwner = owner.forHandoffDeadline(applicationClock, renewalBudget);
         long freshnessMillis = 500;
+        var freshnessElapsedNanos = new java.util.concurrent.atomic.AtomicLong();
+        io.grpc.Deadline.Ticker freshnessTicker =
+            new io.grpc.Deadline.Ticker() {
+              @Override
+              public long nanoTime() {
+                return freshnessElapsedNanos.get();
+              }
+            };
         var transferFreshness =
-            OperationDeadline.start(applicationClock, applicationClock.millis() + freshnessMillis);
+            org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
+                    OperationDeadline.class, "testing", freshnessTicker)
+                .withElapsedLimit(Duration.ofMillis(freshnessMillis))
+                .withWallLimit(
+                    applicationClock, applicationClock.instant().plusMillis(freshnessMillis));
+        // Materially spend half of the original 500 ms freshness window without sleeping.
+        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(250));
         long remainingAtSample = TimeUnit.NANOSECONDS.toMillis(transferFreshness.remainingNanos());
-        long redisAtFreshness = redisTimeMillis(redis.admin());
+        assertThat(remainingAtSample).isBetween(240L, 250L);
         assertThat(TimeUnit.NANOSECONDS.toMillis(renewalBudget.remainingNanos()))
             .isGreaterThan(remainingAtSample + 1_000);
         long redisBeforeRenewal = redisTimeMillis(redis.admin());
         freshnessOwner.renew(grant, Duration.ofSeconds(75), applicationClock, transferFreshness);
+        long redisAfterRenewal = redisTimeMillis(redis.admin());
+        // The command samples Redis TIME between these reads and can project at most
+        // the freshness that remained before renewal, even if the command is delayed.
         assertThat(cutoffs.getLast())
-            .isBetween(redisBeforeRenewal + 1, redisAtFreshness + remainingAtSample + 10);
+            .isBetween(redisBeforeRenewal + 1, redisAfterRenewal + remainingAtSample);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);

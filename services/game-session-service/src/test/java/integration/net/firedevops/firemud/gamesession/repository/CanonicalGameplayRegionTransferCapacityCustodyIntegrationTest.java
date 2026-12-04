@@ -2095,7 +2095,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(
               proof
                   .sql
-                  .fetch("SELECT status FROM game_session_original_new_capacity_execution")
+                  .fetch(
+                      "SELECT status FROM game_session_original_new_capacity_execution"
+                          + " WHERE tenant_id = ?",
+                      proof.execution.request().identity().tenantId())
                   .getValues("status", String.class))
           .containsOnly("INSTALL_DISPATCHED");
     }

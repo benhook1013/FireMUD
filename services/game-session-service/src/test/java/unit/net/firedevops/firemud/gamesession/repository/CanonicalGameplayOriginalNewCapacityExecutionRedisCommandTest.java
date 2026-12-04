@@ -339,6 +339,30 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
   }
 
   @Test
+  void timeTimeoutDisposesConnectionWithoutSubmittingMutation() throws Exception {
+    var fixture = new Fixture();
+    fixture.completeWhoami(() -> {});
+    fixture.completeScriptLoad(() -> {});
+    var close = new CompletableFuture<Void>();
+    var trackedClose = new AtomicReference<CompletableFuture<Void>>();
+    when(fixture.connection.closeAsync()).thenReturn(close);
+    when(fixture.time.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenThrow(new TimeoutException());
+
+    assertThatThrownBy(() ->
+            fixture
+                .scoped(() -> 500L, trackedClose::set)
+                .closeCapacityExecutionOnce(
+                    fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
+        .isInstanceOf(IllegalStateException.class);
+
+    assertThat(fixture.timeSubmissions).hasValue(1);
+    assertThat(fixture.evaluationSubmissions).hasValue(0);
+    verify(fixture.connection).closeAsync();
+    verify(fixture.connection, never()).close();
+    assertThat(trackedClose.get()).isSameAs(close);
+  }
+
+  @Test
   void expiryAfterPrincipalCheckPreventsScriptSubmission() throws Exception {
     var fixture = new Fixture();
     AtomicLong remaining = new AtomicLong(500);

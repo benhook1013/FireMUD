@@ -69,16 +69,56 @@ class OperationDeadlineTest {
 
     assertThat(operation.toEpochCutoff(steppedClock)).isEqualTo(1_900L);
     assertThat(
-            operation.toRedisCutoff(() -> {
-              time.advance(300);
-              return 75_000L;
-            }))
+            operation.toRedisCutoff(
+                steppedClock,
+                () -> {
+                  time.advance(300);
+                  return 75_000L;
+                }))
         .isEqualTo(76_500L);
     assertThat(operation.toSqlStatementTimeout()).isEqualTo(1_500L);
 
     time.advance(1_500);
     assertThat(operation.isExpired()).isTrue();
     assertThatThrownBy(operation::toSqlStatementTimeout).isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void redisProjectionUsesTheEarlierWallLimitAfterSampling() {
+    var time = new ManualTicker();
+    Clock clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(WALL_CLOCK.instant());
+    var operation = OperationDeadline.testing(time).withWallLimit(clock, WALL_MILLIS + 2_000);
+
+    long cutoff =
+        operation.toRedisCutoff(
+            clock,
+            () -> {
+              when(clock.instant()).thenReturn(WALL_CLOCK.instant().plusMillis(1_750));
+              time.advance(100);
+              return 75_000L;
+            });
+
+    assertThat(cutoff).isEqualTo(75_250L);
+    assertThat(operation.remainingNanos()).isEqualTo(TimeUnit.MILLISECONDS.toNanos(1_900));
+  }
+
+  @Test
+  void redisProjectionRefusesExpiredEvidenceWithMonotonicTimeRemaining() {
+    var time = new ManualTicker();
+    Clock clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(WALL_CLOCK.instant());
+    var operation = OperationDeadline.testing(time).withWallLimit(clock, WALL_MILLIS + 2_000);
+
+    assertThatThrownBy(() ->
+            operation.toRedisCutoff(
+                clock,
+                () -> {
+                  when(clock.instant()).thenReturn(WALL_CLOCK.instant().plusMillis(2_000));
+                  return 75_000L;
+                }))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(operation.isExpired()).isFalse();
   }
 
   @Test

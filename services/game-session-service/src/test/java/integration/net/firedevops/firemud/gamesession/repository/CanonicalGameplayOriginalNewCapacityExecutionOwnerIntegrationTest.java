@@ -1051,13 +1051,16 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 + " account_send_state, account_send_evidence_expires_at)"
                 + " SELECT ?, tenant_id, ?, admission_id, ?, ?, candidate_digest, selected_owner_id,"
                 + " selected_owner_fence, reserved_binding_bytes,"
-                + " 'UNCLAIMED', clock_timestamp() + INTERVAL '5 seconds'"
+                + " 'UNCLAIMED', CAST(? AS timestamptz)"
                 + " FROM game_session_capacity_evidence_charge"
                 + " WHERE admission_attempt_id = ?",
             request.admissionAttemptId(),
             rowRequestId,
             request.capacityRearmFence(),
             request.mutationDigest(),
+            java.time.OffsetDateTime.ofInstant(
+                request.evidence().expiresAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS),
+                java.time.ZoneOffset.UTC),
             sourceAttempt);
   }
 
@@ -1585,6 +1588,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   source, template, accountOpen, issuerOpen, controlledCapacity, deadline()))
           .isInstanceOf(RuntimeException.class);
       assertThat(stoppedAfterCommit).isTrue();
+      String retainedAfterCommitLoss = sqlImage();
       String originalKey = capacityKey(tags.assignmentForTransition(fixture.transitionId()));
       assertThat(admin.type(ascii(originalKey))).isEqualTo("none");
       assertThat(
@@ -1603,6 +1607,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           .isNotInstanceOf(
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class)
           .hasMessage("Original NEW capacity execution is indeterminate");
+      assertThat(sqlImage()).isEqualTo(retainedAfterCommitLoss);
       assertThat(admin.type(ascii(originalKey))).isEqualTo("none");
       assertThat(
               fixture
@@ -1618,6 +1623,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             capacityOwner()
                 .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
+    assertThat(sqlImage()).isEqualTo(retained);
     assertThatThrownBy(() ->
             capacityOwner()
                 .closeOriginalAttempt(

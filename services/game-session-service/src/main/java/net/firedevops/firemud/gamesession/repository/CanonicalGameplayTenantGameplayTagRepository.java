@@ -142,8 +142,10 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
     return loadBindingTarget(transaction, transitionId, null, aborted, lock);
   }
 
-  /** Reads the immutable allocation without changing the transfer's region-lock order. */
-  int requireRetainedAllocation(DSLContext transaction, UUID tenantId, String expectedTag) {
+  /** Reads the exact claim and immutable allocation without changing the region-lock order. */
+  int requireRetainedAllocation(
+      DSLContext transaction, UUID tenantId, String expectedTag, String retainedNamespace) {
+    requireTenantClaim(transaction, tenantId, retainedNamespace);
     Record mapping =
         transaction.fetchOne(
             "SELECT allocation_version, tenant_gameplay_tag FROM "

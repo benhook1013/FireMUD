@@ -339,7 +339,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
-  void finalRegionProofUsesForegroundCapacityWhileBackgroundQuotaIsFull() {
+  void finalRegionProofUsesForegroundCapacityWhileBackgroundQuotaIsFull()
+      throws InterruptedException {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -356,9 +357,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
     int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
     // Model both live background admissions holding their dedicated and shared permits.
-    assertThat(background.tryAcquire(slots)).isTrue();
+    assertThat(background.tryAcquire(slots, 2, TimeUnit.SECONDS)).isTrue();
     try {
-      assertThat(shared.tryAcquire(slots)).isTrue();
+      assertThat(shared.tryAcquire(slots, 2, TimeUnit.SECONDS)).isTrue();
       try {
         var currentness =
             regionBinding
@@ -694,10 +695,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(sqlImage()).isEqualTo(beforeSql);
       assertThat(physicalImage()).isEqualTo(beforeRedis);
 
-      var remainingAtRedisSample = new AtomicLong();
+      var remainingAtRedisSampleNanos = new AtomicLong();
       var wallRemainingAtRedisSample = new AtomicLong();
       var forwardedFinalCutoff = new AtomicLong();
       var redisTime = new AtomicReference<RedisFuture<List<byte[]>>>();
+      var redisTimeRequestNanos = new AtomicLong();
+      var redisTimeResponseNanos = new AtomicLong();
       var sampledObservation = new AtomicReference<OperationDeadline>();
       var sampledWallCutoff = new AtomicLong();
       // Stage the recording proxy before the timed attempt so its first-use setup is not
@@ -708,11 +711,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                   forwardedFinalCutoff,
                   redisTime,
                   () -> {
-                    remainingAtRedisSample.set(
-                        TimeUnit.NANOSECONDS.toMillis(sampledObservation.get().remainingNanos()));
+                    redisTimeRequestNanos.set(System.nanoTime());
+                    remainingAtRedisSampleNanos.set(sampledObservation.get().remainingNanos());
                     wallRemainingAtRedisSample.set(
                         sampledWallCutoff.get() - applicationClock.millis());
-                  }));
+                  },
+                  redisTimeResponseNanos));
       try (AutoCloseable closeUnusedDispatch =
           () -> {
             var unused = pendingDispatch.getAndSet(null);
@@ -768,14 +772,24 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         if (applicationOffsetSeconds < 0) {
           assertThat(retryDeadline).isLessThan(sampledMillis);
         }
-        assertThat(remainingAtRedisSample.get())
+        long remainingAtRedisSampleMillis =
+            TimeUnit.NANOSECONDS.toMillis(remainingAtRedisSampleNanos.get());
+        // Full request-to-response latency conservatively bounds the interval before Redis TIME.
+        long sampleRoundTripNanos = redisTimeResponseNanos.get() - redisTimeRequestNanos.get();
+        long conservativeSampleLatencyMillis =
+            TimeUnit.NANOSECONDS.toMillis(Math.addExact(sampleRoundTripNanos, 999_999L));
+        assertThat(remainingAtRedisSampleNanos.get())
             .isPositive()
-            .isLessThanOrEqualTo(remainingNativeWindowMillis);
+            .isLessThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(remainingNativeWindowMillis));
+        assertThat(sampleRoundTripNanos).isPositive();
+        assertThat(remainingAtRedisSampleMillis)
+            .isGreaterThan(conservativeSampleLatencyMillis + 1L);
         assertThat(wallRemainingAtRedisSample.get())
-            .isGreaterThan(remainingAtRedisSample.get() + 500L);
+            .isGreaterThan(remainingAtRedisSampleMillis + 500L);
         assertThat(forwardedFinalCutoff.get())
-            .isGreaterThan(sampledMillis)
-            .isLessThanOrEqualTo(sampledMillis + remainingAtRedisSample.get() + 1L);
+            .isGreaterThanOrEqualTo(
+                sampledMillis + remainingAtRedisSampleMillis - conservativeSampleLatencyMillis - 1L)
+            .isLessThanOrEqualTo(sampledMillis + remainingAtRedisSampleMillis + 1L);
       }
     }
   }
@@ -819,7 +833,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   private StatefulRedisConnection<byte[], byte[]> recordFinalCutoff(
       AtomicLong forwardedFinalCutoff,
       AtomicReference<RedisFuture<List<byte[]>>> redisTime,
-      Runnable beforeRedisTime) {
+      Runnable beforeRedisTime,
+      AtomicLong redisTimeResponseNanos) {
     var connection = ownerClient.connect(ByteArrayCodec.INSTANCE);
     var commands = AdditionalAnswers.delegatesTo(connection.async());
     var recordingCommands =
@@ -838,6 +853,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                     beforeRedisTime.run();
                     var result = (RedisFuture<List<byte[]>>) commands.answer(invocation);
                     redisTime.set(result);
+                    result.whenComplete(
+                        (ignored, failure) -> redisTimeResponseNanos.set(System.nanoTime()));
                     return result;
                   }
                   return commands.answer(invocation);

@@ -779,7 +779,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     long redisNow = redisTimeMillis(awaitCommand(commands::time));
     long redisCutoff;
     try {
-      redisCutoff = mutationDeadline.toRedisCutoff(() -> redisNow);
+      redisCutoff = mutationDeadline.toRedisCutoff(clock, () -> redisNow);
     } catch (IllegalStateException elapsed) {
       // TIME was read successfully, but no whole mutation millisecond remains.
       return 0L;
@@ -789,9 +789,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     // Reserve the truncated fraction from Redis TIME when qualifying the durable claim.
     long claimCutoffNanos = beforeSample + TimeUnit.MILLISECONDS.toNanos(windowMillis - 1L);
     if (beforeApply != null) beforeApply.run();
-    if (mutationDeadline.isExpired()
+    if (mutationDeadline.isExpiredIncludingWallCutoff(clock)
         || !dispatch.claimApply(claimCutoffNanos)
-        || mutationDeadline.isExpired()) return 0L;
+        || mutationDeadline.isExpiredIncludingWallCutoff(clock)) return 0L;
     return redisCutoff;
   }
 
@@ -1004,7 +1004,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       OperationDeadline mutationDeadline = openMutationDeadline(accountOpen, null);
       var sampleStarted = Deadline.after(0, TimeUnit.NANOSECONDS);
       long redisNow = redisTimeMillis(awaitCommand(commands::time));
-      long wireDeadline = mutationDeadline.toRedisCutoff(() -> redisNow);
+      long wireDeadline = mutationDeadline.toRedisCutoff(clock, () -> redisNow);
       // Redis sampled TIME after this local anchor. Account for the wire cutoff's millisecond
       // rounding as well, so SQL cannot commit custody after the projected dispatch window.
       var readinessDeadline =
@@ -1450,9 +1450,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       requireNonReconnecting(connection);
       OperationDeadline cutoff = mutationDeadline.get();
       long wireDeadlineMillis =
-          cutoff.toRedisCutoff(() -> redisTimeMillis(awaitCommand(commands::time)));
+          cutoff.toRedisCutoff(clock, () -> redisTimeMillis(awaitCommand(commands::time)));
       if (beforeMutation != null) beforeMutation.run();
-      if (cutoff.isExpired()) throw unavailable();
+      if (cutoff.isExpiredIncludingWallCutoff(clock)) throw unavailable();
       return executeLoaded(
           commands,
           sha,

@@ -2392,9 +2392,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(provider.acquire()).thenReturn(connection);
     AtomicInteger executions = new AtomicInteger(), queryTimeout = new AtomicInteger();
     AtomicInteger secondTimeout = new AtomicInteger();
+    var admittedBudget = new AtomicReference<CanonicalGameplayOriginalNewCapacityExecutionBudget>();
+    var remainingAtSecond = new AtomicLong();
     var elapsedMillis = new AtomicLong();
-    long cutoff = CLOCK.millis() + 2_000L;
-    var deadline = testDeadline(elapsedMillis::get).withWallLimit(CLOCK, cutoff);
+    var wallClock = Clock.fixed(Instant.ofEpochMilli(CLOCK.millis()), CLOCK.getZone());
+    long cutoff = wallClock.millis() + 2_000L;
+    var deadline = testDeadline(elapsedMillis::get).withWallLimit(wallClock, cutoff);
     CountDownLatch second = new CountDownLatch(1), release = new CountDownLatch(1);
     doAnswer(
             invocation -> {
@@ -2409,6 +2412,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             elapsedMillis.addAndGet(1500L);
           } else {
             secondTimeout.set(queryTimeout.get());
+            remainingAtSecond.set(admittedBudget.get().remainingNanos());
             second.countDown();
             awaitUninterruptibly(release);
           }
@@ -2420,9 +2424,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             CompletableFuture.runAsync(() ->
                 assertThatThrownBy(() ->
                         CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
-                            CLOCK,
+                            wallClock,
                             deadline,
                             budget -> {
+                              admittedBudget.set(budget);
                               var sql = budget.sql(dsl);
                               execute(sql);
                               return execute(sql);
@@ -2431,8 +2436,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             release::countDown)) {
       caller.result().get(3500, TimeUnit.MILLISECONDS);
       assertThat(second.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(remainingAtSecond)
+          .as("the second query uses the remaining original budget")
+          .hasValue(TimeUnit.MILLISECONDS.toNanos(500));
       assertThat(secondTimeout)
-          .as("second query receives at most the remaining 500 ms")
+          .as("JDBC rounds the remaining 500 ms up to a one-second query timeout")
           .hasValue(1);
       verify(statement, timeout(1000)).cancel();
     }

@@ -1450,6 +1450,12 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 "controlled-sha",
                 "controlled-image");
         var bindingInventory = new CanonicalGameplayBindingInventoryRepository(testSchema.dsl());
+        var permits =
+            (java.util.concurrent.Semaphore)
+                org.springframework.test.util.ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "BACKGROUND_OPERATIONS");
+        int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
         try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization first =
                 deadlineBoundRedisOwner.prepareTimelineInitialization(
@@ -1457,36 +1463,48 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization second =
                 deadlineBoundRedisOwner.prepareTimelineInitialization(
                     preparation, Duration.ofSeconds(30), identity)) {
+          var companionPermitReleased = new java.util.concurrent.CompletableFuture<Void>();
           var claim =
-              first.runWithinRetainedPermit(retainedBudget -> {
-                assertThatThrownBy(() ->
-                        CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                            Clock.systemUTC(), deadline, ignored -> true))
-                    .isInstanceOf(IllegalStateException.class);
-                assertThatThrownBy(() -> first.runWithinRetainedPermit(ignored -> null))
-                    .isInstanceOf(IllegalStateException.class);
-                assertThat(
-                        bindingInventory.withinTransferRead(
-                            retainedBudget,
-                            CanonicalGameplayBindingInventoryRepository::readSnapshot))
-                    .isNotNull();
-                assertThat(
-                        ownerWithLiveClock(
-                                bindingInventory,
-                                statusRepository,
-                                redisOwner,
-                                world,
-                                "retained-permit-incarnation",
-                                incarnationSource)
-                            .readInstallationIncarnation(retainedBudget, source))
-                    .isEqualTo(incarnation);
-                return new CanonicalGameplayRegionRuntimeStatusRepository(
-                        retainedBudget.sql(testSchema.dsl()))
-                    .beginInitialTimeline(preparation, NOW);
-              });
+              first.runWithinRetainedPermit(
+                  retainedBudget -> {
+                    assertThatThrownBy(() ->
+                            CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                                Clock.systemUTC(), deadline, ignored -> true))
+                        .isInstanceOf(IllegalStateException.class);
+                    assertThatThrownBy(() -> first.runWithinRetainedPermit(ignored -> null))
+                        .isInstanceOf(IllegalStateException.class);
+                    assertThat(
+                            bindingInventory.withinTransferRead(
+                                retainedBudget,
+                                CanonicalGameplayBindingInventoryRepository::readSnapshot))
+                        .isNotNull();
+                    assertThat(
+                            ownerWithLiveClock(
+                                    bindingInventory,
+                                    statusRepository,
+                                    redisOwner,
+                                    world,
+                                    "retained-permit-incarnation",
+                                    incarnationSource)
+                                .readInstallationIncarnation(retainedBudget, source))
+                        .isEqualTo(incarnation);
+                    return new CanonicalGameplayRegionRuntimeStatusRepository(
+                            retainedBudget.sql(testSchema.dsl()))
+                        .beginInitialTimeline(preparation, NOW);
+                  },
+                  companionPermitReleased);
           assertThat(claim)
               .hasValueSatisfying(
                   permit -> assertThat(permit.operationId()).isEqualTo(preparation.operationId()));
+          companionPermitReleased.get(5, TimeUnit.SECONDS);
+        }
+        boolean allBackgroundPermitsReturned = permits.tryAcquire(slots, 5, TimeUnit.SECONDS);
+        try {
+          assertThat(allBackgroundPermitsReturned)
+              .as("both prepared and companion background permits are released before fixture exit")
+              .isTrue();
+        } finally {
+          if (allBackgroundPermitsReturned) permits.release(slots);
         }
       }
     } finally {

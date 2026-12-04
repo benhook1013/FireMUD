@@ -151,7 +151,8 @@ public final class AccountTenantCapacityClient
         request,
         operation,
         (stub, wire) -> {
-          if (operation.remainingNanos() < TimeUnit.MILLISECONDS.toNanos(1)) {
+          if (operation.isExpiredIncludingWallCutoff(clock)
+              || operation.remainingNanos() < TimeUnit.MILLISECONDS.toNanos(1)) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
           Context caller = Context.current();
@@ -183,8 +184,10 @@ public final class AccountTenantCapacityClient
         });
   }
 
-  private static Status localStop(OperationDeadline deadline, Context caller) {
-    return deadline.isExpired() ? Status.DEADLINE_EXCEEDED : Contexts.statusFromCancelled(caller);
+  private Status localStop(OperationDeadline deadline, Context caller) {
+    return deadline.isExpiredIncludingWallCutoff(clock)
+        ? Status.DEADLINE_EXCEEDED
+        : Contexts.statusFromCancelled(caller);
   }
 
   /** Per-call interceptor on the synchronous creating unary RPC. */
@@ -193,7 +196,6 @@ public final class AccountTenantCapacityClient
     private final SendClaim claim;
     private final OperationDeadline sendDeadline;
     private final Context caller;
-    private final Instant wallCutoff;
     private boolean bodyDelegateEntered;
     private boolean finished;
 
@@ -203,8 +205,9 @@ public final class AccountTenantCapacityClient
       this.claim = claim;
       this.caller = caller;
       // The evidence has its own physical expiry at the precision of the retained SQL charge.
-      wallCutoff = request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS);
-      sendDeadline = deadline.withWallLimit(clock, wallCutoff);
+      sendDeadline =
+          deadline.withWallLimit(
+              clock, request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS));
     }
 
     @Override
@@ -247,10 +250,7 @@ public final class AccountTenantCapacityClient
     }
 
     private void requireOpen() {
-      Status stopped =
-          clock.instant().isBefore(wallCutoff)
-              ? localStop(sendDeadline, caller)
-              : Status.DEADLINE_EXCEEDED;
+      Status stopped = localStop(sendDeadline, caller);
       if (stopped != null) {
         finish(false);
         throw new SendClaimNotInvoked(request, stopped);
@@ -310,8 +310,11 @@ public final class AccountTenantCapacityClient
       requireRetainedReadOpen(deadline, caller);
       // Account may have committed after the reservation read. The outcome read
       // corroborates the exact reservation or proves a denial under the same deadline.
-      return readRetainedOutcome(request, stub.readTenantCapacityAdmissionOutcome(wire));
+      var response = stub.readTenantCapacityAdmissionOutcome(wire);
+      requireRetainedReadOpen(deadline, caller);
+      return readRetainedOutcome(request, response);
     }
+    requireRetainedReadOpen(deadline, caller);
     try {
       return TenantCapacityAdmissionGrpcCodec.requireResponse(request, reservation);
     } catch (IllegalArgumentException inexactResponse) {
@@ -321,7 +324,7 @@ public final class AccountTenantCapacityClient
     }
   }
 
-  private static void requireRetainedReadOpen(OperationDeadline deadline, Context caller) {
+  private void requireRetainedReadOpen(OperationDeadline deadline, Context caller) {
     Status stopped = localStop(deadline, caller);
     if (stopped != null) throw stopped.asRuntimeException();
   }
@@ -392,7 +395,9 @@ public final class AccountTenantCapacityClient
             operation,
             (stub, wire) -> {
               requireRetainedReadOpen(operation, Context.current());
-              return stub.readTenantCapacityAdmissionOutcome(wire);
+              var response = stub.readTenantCapacityAdmissionOutcome(wire);
+              requireRetainedReadOpen(operation, Context.current());
+              return response;
             }));
   }
 

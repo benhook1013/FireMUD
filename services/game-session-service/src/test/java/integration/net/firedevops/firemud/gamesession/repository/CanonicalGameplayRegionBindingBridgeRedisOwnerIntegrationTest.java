@@ -270,6 +270,13 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
         assertThat(appliedCutoffs).hasSize(1);
         assertThat(appliedCutoffs.getFirst())
             .isBetween(redisBeforeDeadline + 1, redisAfterDeadline + applyWindowMillis);
+        long redisBeforeHandoffApply = redisTimeMillis(redis.admin());
+        boundedOwner.applySessionBindingWithinHandoff(
+            grant, status, entity, SESSION_ID.toString(), generation);
+        assertThat(appliedCutoffs).hasSize(2);
+        assertThat(appliedCutoffs.getLast())
+            .as("handoff APPLY projects its implicit zero placeholder to a positive Redis cutoff")
+            .isBetween(redisBeforeHandoffApply + 1, redisBeforeHandoffApply + 5_005L);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }

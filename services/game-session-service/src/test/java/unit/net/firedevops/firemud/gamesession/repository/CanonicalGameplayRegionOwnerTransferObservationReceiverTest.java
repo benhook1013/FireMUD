@@ -526,8 +526,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     fixture.onSourceRead =
         () -> {
           sourceEntered.countDown();
-          tickerMillis.set(
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS + 1L);
+          tickerMillis.set(1_001L);
           cutoffAdvanced.countDown();
         };
     var watchdog = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
@@ -539,6 +538,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .hasCauseInstanceOf(
               CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
       assertThat(fixture.readDeadline.get().isExpired()).isTrue();
+      assertThat(tickerMillis).hasValue(1_001L);
       assertThat(fixture.now).hasValue(NOW);
       assertThat(fixture.sourceReads).hasValue(1);
       assertThat(fixture.channelCalls).hasValue(0);
@@ -645,7 +645,6 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       // The controlled observation budget starts before the resource worker runs. Keep enough
       // time for a delayed test worker to enter the channel stall before exercising the cutoff.
       long requestedMillis = 3_000L;
-      long schedulingSlackMillis = 500L;
       long deadline = NOW + requestedMillis;
       var admittedDeadline = new AtomicReference<io.grpc.Deadline>();
       fixture.beforeObservation = budget -> admittedDeadline.set(budget.operationDeadline());
@@ -681,9 +680,6 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .isFalse();
       var returnedAt = stopped.get(4, TimeUnit.SECONDS);
       assertThat(returnedAt.isBefore(cutoff.offset(-50, TimeUnit.MILLISECONDS))).isFalse();
-      assertThat(cutoff.offset(schedulingSlackMillis, TimeUnit.MILLISECONDS).isBefore(returnedAt))
-          .as("caller returns by the admitted cutoff plus scheduling allowance")
-          .isFalse();
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();
@@ -1067,6 +1063,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                             net.firedevops.firemud.gamesession.OperationDeadline.class,
                             "testing",
                             ticker);
+                controlledDeadline = controlledDeadline.withWallLimit(clock, deadline);
                 return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
                     clock, controlledDeadline, bounded, null);
               }

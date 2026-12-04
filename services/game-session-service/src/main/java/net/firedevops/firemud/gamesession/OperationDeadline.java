@@ -82,7 +82,7 @@ public final class OperationDeadline {
 
   /** Evidence with a retained absolute expiry must also be current on its owning clock. */
   public boolean isExpiredIncludingWallCutoff(Clock wallClock) {
-    return isExpired() || (wallCutoff != null && !wallClock.instant().isBefore(wallCutoff));
+    return (wallCutoff != null && !wallClock.instant().isBefore(wallCutoff)) || isExpired();
   }
 
   public long remainingNanos() {
@@ -93,14 +93,23 @@ public final class OperationDeadline {
     return cutoff;
   }
 
+  /** Narrows a transmitted deadline when absolute evidence has less time left. */
+  public Deadline toGrpcDeadline(Clock wallClock) {
+    return remainingAt(wallClock).toGrpcDeadline();
+  }
+
   public long toSqlStatementTimeout() {
     return wholeRemainingMillis();
   }
 
-  /** Sample Redis TIME on the mutation connection, then convert only what still remains. */
-  public long toRedisCutoff(LongSupplier redisTimeMillis) {
+  /** Sample Redis TIME, then project the remaining operation and evidence lifetime. */
+  public long toRedisCutoff(Clock wallClock, LongSupplier redisTimeMillis) {
     long redisNow = Objects.requireNonNull(redisTimeMillis).getAsLong();
-    return Math.addExact(redisNow, wholeRemainingMillis());
+    return Math.addExact(redisNow, remainingAt(wallClock).wholeRemainingMillis());
+  }
+
+  private OperationDeadline remainingAt(Clock wallClock) {
+    return wallCutoff == null ? this : withWallLimit(wallClock, wallCutoff);
   }
 
   /** Converts a retained operation cutoff for an epoch-based protocol field. */

@@ -187,7 +187,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
     assertThat(countReceipt(state, operationId)).isEqualTo(1L);
     assertThat(sqlSourceDeadlines)
-        .hasSizeGreaterThanOrEqualTo(5)
+        .hasSize(8)
         .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
     assertThat(redisSourceDeadlines)
         .hasSize(2)
