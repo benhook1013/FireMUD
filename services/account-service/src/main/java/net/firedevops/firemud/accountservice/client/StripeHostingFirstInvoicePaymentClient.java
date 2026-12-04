@@ -80,7 +80,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
                 binding.expectedQuantity(),
                 started,
                 expiry,
-                true)
+                InvoiceReadPurpose.ALLOW_UNASSIGNED)
             .observation();
     require(!"succeeded".equals(result.status()));
     return result;
@@ -109,11 +109,22 @@ public final class StripeHostingFirstInvoicePaymentClient {
 
   public Observation observe(AccountHostingFirstInvoicePayment expected) throws StripeException {
     outsideSql();
-    return observeOriginal(expected, false).observation();
+    return observeOriginal(expected, InvoiceReadPurpose.STRICT).observation();
+  }
+
+  /** Re-reads the original invoice when the caller already classified an exact signed success. */
+  public SignedPaymentRead observeSignedPayment(AccountHostingFirstInvoicePayment expected)
+      throws StripeException {
+    outsideSql();
+    var read = observeOriginal(expected, InvoiceReadPurpose.SIGNED_SUCCESS);
+    return read.unpaidOpen()
+        ? SignedPaymentRead.Pending.OPEN_INVOICE
+        : new SignedPaymentRead.Paid(read.observation());
   }
 
   private InvoiceRead observeOriginal(
-      AccountHostingFirstInvoicePayment expected, boolean allowUnassigned) throws StripeException {
+      AccountHostingFirstInvoicePayment expected, InvoiceReadPurpose purpose)
+      throws StripeException {
     var read =
         readInvoice(
             expected.invoiceId(),
@@ -125,7 +136,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
             expected.providerQuantity(),
             clock.instant(),
             expected.expiresAt(),
-            allowUnassigned);
+            purpose);
     var result = read.observation();
     require(
         expected.paymentIntentId().equals(result.paymentIntentId())
@@ -256,7 +267,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (!dispatch.independentlyRead() || !clock.instant().isBefore(dispatch.validUntil())) {
       throw new IllegalStateException("Committed current billing-owner consent required");
     }
-    var read = observeOriginal(dispatch.invoice(), true);
+    var read = observeOriginal(dispatch.invoice(), InvoiceReadPurpose.ALLOW_UNASSIGNED);
     PaymentIntent intent =
         stripe.paymentIntents().retrieve(read.observation().paymentIntentId(), options);
     validateIntent(
@@ -350,7 +361,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
       long quantity,
       Instant started,
       Instant expiry,
-      boolean allowUnassigned)
+      InvoiceReadPurpose purpose)
       throws StripeException {
     Invoice invoice =
         stripe
@@ -400,7 +411,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
     require(
         payment.getPayment() != null && "payment_intent".equals(payment.getPayment().getType()));
     PaymentIntent intent = payment.getPayment().getPaymentIntentObject();
-    validateIntent(intent, customerId, methodId, livemode, allowUnassigned);
+    validateIntent(
+        intent, customerId, methodId, livemode, purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED);
     require(intent.getId().equals(payment.getPayment().getPaymentIntent()));
     require(
         invoice.getAmountDue() != null
@@ -409,17 +421,23 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && Long.valueOf(0).equals(invoice.getStartingBalance())
             && invoice.getAmountDue().equals(intent.getAmount())
             && invoice.getCurrency().equals(intent.getCurrency()));
+    boolean unpaidOpen =
+        "open".equals(invoice.getStatus())
+            && Long.valueOf(0).equals(invoice.getAmountPaid())
+            && invoice.getAmountDue().equals(invoice.getAmountRemaining());
     if ("succeeded".equals(intent.getStatus())) {
-      require(
+      boolean paid =
           "paid".equals(invoice.getStatus())
               && invoice.getAmountDue().equals(invoice.getAmountPaid())
-              && Long.valueOf(0).equals(invoice.getAmountRemaining())
-              && invoice.getAmountDue().equals(intent.getAmountReceived()));
-    } else {
+              && Long.valueOf(0).equals(invoice.getAmountRemaining());
       require(
-          "open".equals(invoice.getStatus())
-              && Long.valueOf(0).equals(invoice.getAmountPaid())
-              && invoice.getAmountDue().equals(invoice.getAmountRemaining()));
+          invoice.getAmountDue().equals(intent.getAmountReceived())
+              && (paid || (purpose == InvoiceReadPurpose.SIGNED_SUCCESS && unpaidOpen)));
+    } else {
+      require(unpaidOpen);
+      if (purpose == InvoiceReadPurpose.SIGNED_SUCCESS) {
+        require(Long.valueOf(0).equals(intent.getAmountReceived()));
+      }
     }
     Instant observed = clock.instant();
     require(
@@ -441,7 +459,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
             started,
             observed,
             expiry),
-        intent.getPaymentMethod() == null);
+        intent.getPaymentMethod() == null,
+        unpaidOpen);
   }
 
   private void requireUnassignedReplaySubscription(ConfirmationDispatch dispatch)
@@ -468,7 +487,21 @@ public final class StripeHostingFirstInvoicePaymentClient {
     return "requires_confirmation".equals(status) || "requires_payment_method".equals(status);
   }
 
-  private record InvoiceRead(Observation observation, boolean unassigned) {}
+  private enum InvoiceReadPurpose {
+    STRICT,
+    ALLOW_UNASSIGNED,
+    SIGNED_SUCCESS
+  }
+
+  private record InvoiceRead(Observation observation, boolean unassigned, boolean unpaidOpen) {}
+
+  public sealed interface SignedPaymentRead {
+    record Paid(Observation observation) implements SignedPaymentRead {}
+
+    enum Pending implements SignedPaymentRead {
+      OPEN_INVOICE
+    }
+  }
 
   private static void validateIntent(
       PaymentIntent intent, String customer, String method, boolean live, boolean allowUnassigned) {

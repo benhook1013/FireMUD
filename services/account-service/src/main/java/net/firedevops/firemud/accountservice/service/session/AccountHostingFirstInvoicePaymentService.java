@@ -487,8 +487,12 @@ public final class AccountHostingFirstInvoicePaymentService {
                       .filter(success -> success.lifecycleRequestId().equals(lifecycleRequestId))
                       .isPresent()));
       if (!retained) {
-        var observed = provider.observe(candidate.invoice());
-        var signed = retainOriginalSignedObservation(event, observed);
+        var read = provider.observeSignedPayment(candidate.invoice());
+        if (read == StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Pending.OPEN_INVOICE) {
+          return new Completion("RECONCILING", candidate.requestId(), "FIRST_INVOICE_STILL_OPEN");
+        }
+        var paid = (StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Paid) read;
+        var signed = retainOriginalSignedObservation(event, paid.observation());
         if (signed.latePaidConflict()) {
           return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
         }

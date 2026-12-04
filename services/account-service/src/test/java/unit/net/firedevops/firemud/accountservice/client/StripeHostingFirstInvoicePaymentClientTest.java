@@ -430,6 +430,44 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
+  void signedSuccessReadKeepsExactOpenInvoicePendingThenReturnsPaidEvidence() throws Exception {
+    String paid = invoice("succeeded");
+    String openWithSucceededIntent =
+        paid.replace("\"status\":\"paid\"", "\"status\":\"open\"")
+            .replace("\"amount_paid\":2400", "\"amount_paid\":0")
+            .replace("\"amount_remaining\":0", "\"amount_remaining\":2400");
+    var transport = new Transport(openWithSucceededIntent, invoice("processing"), paid);
+    var reader = client(transport);
+    assertThat(reader.observeSignedPayment(INVOICE))
+        .isEqualTo(StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Pending.OPEN_INVOICE);
+    assertThat(reader.observeSignedPayment(INVOICE))
+        .isEqualTo(StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Pending.OPEN_INVOICE);
+    assertThat(reader.observeSignedPayment(INVOICE))
+        .isInstanceOfSatisfying(
+            StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Paid.class,
+            result -> {
+              assertThat(result.observation().invoiceId()).isEqualTo(INVOICE.invoiceId());
+              assertThat(result.observation().paymentIntentId())
+                  .isEqualTo(INVOICE.paymentIntentId());
+              assertThat(result.observation().status()).isEqualTo("succeeded");
+            });
+    assertThat(transport.paths)
+        .containsExactly("/v1/invoices/in_exact", "/v1/invoices/in_exact", "/v1/invoices/in_exact");
+    assertThat(transport.methods).containsOnly(RequestMethod.GET);
+
+    assertThatThrownBy(() -> client(new Transport(openWithSucceededIntent)).observe(INVOICE))
+        .isInstanceOf(IllegalStateException.class);
+    for (String mismatch :
+        List.of(
+            openWithSucceededIntent.replace("pi_exact", "pi_unrelated"),
+            openWithSucceededIntent.replace("\"amount_received\":2400", "\"amount_received\":1"),
+            invoice("processing").replace("\"amount_received\":0", "\"amount_received\":1"))) {
+      assertThatThrownBy(() -> client(new Transport(mismatch)).observeSignedPayment(INVOICE))
+          .isInstanceOf(IllegalStateException.class);
+    }
+  }
+
+  @Test
   void invoiceLookupSelectsOnlyItsExactFirstInvoiceIntent() throws Exception {
     var transport = new Transport(invoice("requires_confirmation"));
 
