@@ -40,10 +40,15 @@ public final class OperationDeadline {
     if (other == null || other == cutoff) {
       return this;
     }
-    // Anchor before sampling the other clock. Time spent sampling can only shorten this child.
-    var sampledAt = now();
-    return earlier(
-        sampledAt.offset(other.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS));
+    try {
+      return earlier(other);
+    } catch (AssertionError differentTickers) {
+      // gRPC refuses to compare deadlines from distinct tickers. Anchor before sampling
+      // the other clock so time spent sampling can only shorten the translated child.
+      var sampledAt = now();
+      return earlier(
+          sampledAt.offset(other.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS));
+    }
   }
 
   public OperationDeadline withWallLimit(Clock wallClock, long expiresAtMillis) {

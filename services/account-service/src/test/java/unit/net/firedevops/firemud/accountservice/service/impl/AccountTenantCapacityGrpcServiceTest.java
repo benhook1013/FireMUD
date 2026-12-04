@@ -510,24 +510,36 @@ class AccountTenantCapacityGrpcServiceTest {
       verify(dsl, never()).fetchOne(sql, key);
       verifyNoInteractions(statement);
     } else {
-      verify(statement, org.mockito.Mockito.times(statementBudgets))
+      var orderedSql = inOrder(statement, dsl);
+      orderedSql
+          .verify(statement)
           .execute(
               org.mockito.ArgumentMatchers.matches("SET LOCAL statement_timeout = [1-9][0-9]*"));
-      verify(dsl).fetchOne(sql, key);
+      orderedSql.verify(dsl).fetchOne(sql, key);
       if (readsReservation) {
-        verify(dsl)
+        orderedSql
+            .verify(statement)
+            .execute(
+                org.mockito.ArgumentMatchers.matches("SET LOCAL statement_timeout = [1-9][0-9]*"));
+        orderedSql
+            .verify(dsl)
             .fetchOne(
                 "SELECT * FROM account_tenant_capacity_reservations WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
                 request.identity().tenantId(),
                 request.identity().requestId(),
                 request.identity().admissionId());
       }
-    }
-    if (evidence == RetainedEvidence.MATCHING_RESERVATION) {
-      verify(dsl)
-          .fetchOne(
-              "SELECT snapshot_identity FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
-              evaluationIdentity);
+      if (evidence == RetainedEvidence.MATCHING_RESERVATION) {
+        orderedSql
+            .verify(statement)
+            .execute(
+                org.mockito.ArgumentMatchers.matches("SET LOCAL statement_timeout = [1-9][0-9]*"));
+        orderedSql
+            .verify(dsl)
+            .fetchOne(
+                "SELECT snapshot_identity FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
+                evaluationIdentity);
+      }
     }
     verifyNoMoreInteractions(dsl);
     verifyNoInteractions(accounts, memberships, issuances, scopes, clock);
