@@ -167,7 +167,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
                 .equals(invoice.getParent().getSubscriptionDetails().getSubscription())
             && "void".equals(invoice.getStatus())
             && Long.valueOf(0).equals(invoice.getAmountPaid())
-            && Long.valueOf(0).equals(invoice.getAmountRemaining())
+            // Stripe retains amount_due minus amount_paid when it voids an unpaid invoice.
+            && Long.valueOf(expected.amount()).equals(invoice.getAmountRemaining())
             && Long.valueOf(0).equals(invoice.getStartingBalance())
             && Long.valueOf(expected.amount()).equals(invoice.getAmountDue())
             && Long.valueOf(expected.amount()).equals(invoice.getTotal())
