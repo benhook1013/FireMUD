@@ -124,12 +124,19 @@ final class CanonicalGameplayRegionLeaseOwner {
       throw unavailable();
     }
     if (!deadlineBoundInstallation || transferOwner != null) {
+      boolean reusesTransferredRegion =
+          existingRegionInstallation != null
+              && existingRegionInstallation.completedTransfer != null;
+      OperationDeadline handoffDeadline =
+          transferOwner != null || reusesTransferredRegion
+              ? OperationDeadline.start(clock, absoluteDeadlineMillis)
+              : null;
       return installForTransition(
           existingRegionInstallation,
           transitionId,
           worldRequest,
           transferOwner,
-          transferOwner == null ? null : OperationDeadline.start(clock, absoluteDeadlineMillis),
+          handoffDeadline,
           bindingInventory,
           statusRepository,
           redisOwner,
@@ -579,8 +586,7 @@ final class CanonicalGameplayRegionLeaseOwner {
           incarnation, readInstallationIncarnation(transferOwner, handoffDeadline, source));
       handoffRedisOwner.verifyInitializedTimeline(grant, preparation);
 
-      if ((transferOwner != null || deadlineBoundInstallation) && handoffDeadline.isExpired())
-        throw unavailable();
+      if (handoffDeadline != null && handoffDeadline.isExpired()) throw unavailable();
       var prepareCurrentSourceCheck =
           prepareInstallationSourceCheck(
               worldRequest, evidence, source, transferSource, transferTopologyCandidate);
@@ -1013,7 +1019,7 @@ final class CanonicalGameplayRegionLeaseOwner {
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
     if (!installed.equals(finalStatus)
         || finalStatus.paused()
-        || transferOwner != null && handoffDeadline.isExpired()) throw unavailable();
+        || handoffDeadline != null && handoffDeadline.isExpired()) throw unavailable();
     if (completedTransfer != null) {
       // The earlier readback qualified its own observation. Recheck the protected inventory after
       // the final World, incarnation and status reads, within the original handoff budget.
@@ -1202,8 +1208,9 @@ final class CanonicalGameplayRegionLeaseOwner {
       var proof =
           readOriginalNewFinalBindingProof(installation, finalAdmissionSource, reference, null);
       var transferFreshness = requireCurrentCompletedTransfer(installation);
-      renewQualifiedFinalTransfer(installation, transferFreshness, redisOwner);
-      return new OriginalNewFinalBindingCurrentness(proof, transferFreshness);
+      var grantDeadline =
+          renewQualifiedFinalGrant(installation, proof, transferFreshness, redisOwner);
+      return new OriginalNewFinalBindingCurrentness(proof, grantDeadline);
     }
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
@@ -1213,20 +1220,30 @@ final class CanonicalGameplayRegionLeaseOwner {
               readOriginalNewFinalBindingProof(
                   installation, finalAdmissionSource, reference, budget);
           var transferFreshness = requireCurrentFinalTransfer(installation, budget);
-          renewQualifiedFinalTransfer(
-              installation, transferFreshness, redisOwner.forInstallation(clock, budget));
-          return new OriginalNewFinalBindingCurrentness(proof, transferFreshness);
+          var grantDeadline =
+              renewQualifiedFinalGrant(
+                  installation,
+                  proof,
+                  transferFreshness,
+                  redisOwner.forInstallation(clock, budget));
+          return new OriginalNewFinalBindingCurrentness(proof, grantDeadline);
         });
   }
 
-  private void renewQualifiedFinalTransfer(
+  private OperationDeadline renewQualifiedFinalGrant(
       Installation installation,
-      OperationDeadline freshness,
+      OriginalNewFinalBindingCurrentProof proof,
+      OperationDeadline transferFreshness,
       CanonicalGameplayRegionLeaseRedisOwner renewalOwner) {
-    if (freshness == null) return;
-    renewalOwner.renew(installation.grant, leaseTtl, clock, freshness);
+    if (transferFreshness == null) {
+      CanonicalGameplayRegionOwnerTransferRepository.requireLive(proof.ordinaryGrantDeadline);
+      return proof.ordinaryGrantDeadline;
+    }
+    var grantDeadline = renewedInstallationDeadline(transferFreshness);
+    renewalOwner.renew(installation.grant, leaseTtl, clock, grantDeadline);
     renewalOwner.requireCurrent(installation.grant);
-    CanonicalGameplayRegionOwnerTransferRepository.requireLive(freshness);
+    CanonicalGameplayRegionOwnerTransferRepository.requireLive(grantDeadline);
+    return grantDeadline;
   }
 
   void requireCurrentFinalBindingGrant(
@@ -1308,8 +1325,13 @@ final class CanonicalGameplayRegionLeaseOwner {
         null,
         budget == null ? null : budget.deadline(),
         scopedRedisOwner);
-    if (installation.completedTransfer == null)
+    OperationDeadline ordinaryGrantDeadline = null;
+    if (installation.completedTransfer == null) {
+      var enclosingDeadline =
+          budget == null ? OperationDeadline.start(clock, Long.MAX_VALUE) : budget.deadline();
+      ordinaryGrantDeadline = renewedInstallationDeadline(enclosingDeadline);
       scopedRedisOwner.renew(installation.grant, leaseTtl);
+    }
     scopedRedisOwner.requireCurrent(installation.grant);
 
     String worldSourceDigest =
@@ -1374,7 +1396,8 @@ final class CanonicalGameplayRegionLeaseOwner {
         afterReadbackIncarnation,
         worldSourceDigest,
         entityReferenceDigest,
-        readback);
+        readback,
+        ordinaryGrantDeadline);
   }
 
   private static void requireOriginalNewFinalSourceMatchesInstallation(
@@ -2145,7 +2168,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRegionLeaseRedisOwner.BindingPreimage redisPreimage) {}
 
   record OriginalNewFinalBindingCurrentness(
-      OriginalNewFinalBindingCurrentProof proof, OperationDeadline transferFreshness) {}
+      OriginalNewFinalBindingCurrentProof proof, OperationDeadline grantDeadline) {}
 
   /**
    * Read-only proof that this private owner, World source, Entity reference, and Redis binding
@@ -2161,6 +2184,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     private final String worldSourceDigest;
     private final String entityReferenceDigest;
     private final CanonicalGameplayRegionLeaseRedisOwner.BindingReadback readback;
+    private final OperationDeadline ordinaryGrantDeadline;
 
     private OriginalNewFinalBindingCurrentProof(
         CanonicalGameplayOriginalNewCandidate candidate,
@@ -2171,7 +2195,8 @@ final class CanonicalGameplayRegionLeaseOwner {
         CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation,
         String worldSourceDigest,
         String entityReferenceDigest,
-        CanonicalGameplayRegionLeaseRedisOwner.BindingReadback readback) {
+        CanonicalGameplayRegionLeaseRedisOwner.BindingReadback readback,
+        OperationDeadline ordinaryGrantDeadline) {
       this.candidate = candidate;
       this.candidateDigest = candidateDigest;
       this.acknowledgement = acknowledgement;
@@ -2181,6 +2206,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       this.worldSourceDigest = worldSourceDigest;
       this.entityReferenceDigest = entityReferenceDigest;
       this.readback = readback;
+      this.ordinaryGrantDeadline = ordinaryGrantDeadline;
     }
 
     boolean matchesCurrentEntityReference(CanonicalGameplayRuntimeActorReference reference) {

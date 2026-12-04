@@ -592,27 +592,43 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var selected =
           new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
               original.selectedOwnerId(), original.selectedOwnerFence());
-      java.util.function.Function<OriginalNewCapacityExecution, Refusal> precharge =
-          execution ->
-              proof.sql.transactionResult(configuration ->
-                  CanonicalGameplayCapacityEvidenceBudget.precharge(
+      java.util.function.BiFunction<
+              OriginalNewCapacityExecution,
+              Clock,
+              CanonicalGameplayCapacityEvidenceBudget.RetainedCharge>
+          precharge =
+              (execution, clock) ->
+                  proof.sql.transactionResult(configuration ->
+                      CanonicalGameplayCapacityEvidenceBudget.precharge(
                           DSL.using(configuration),
                           execution.request(),
                           execution.candidateDigest(),
                           selected,
                           tag,
-                          Clock.fixed(
-                              execution.request().evidence().expiresAt(), java.time.ZoneOffset.UTC))
-                      .accountDenial());
-      assertThatThrownBy(() -> precharge.apply(fresh))
+                          clock));
+      var expiresAt = fresh.request().evidence().expiresAt();
+      String chargeLookup =
+          "SELECT 1 FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      assertThatThrownBy(
+              () -> precharge.apply(fresh, Clock.fixed(expiresAt, java.time.ZoneOffset.UTC)))
           .isExactlyInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity evidence budget is unavailable");
+      assertThat(proof.sql.fetchOne(chargeLookup, fresh.request().admissionAttemptId())).isNull();
+
       assertThat(
-              proof.sql.fetchOne(
-                  "SELECT 1 FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
-                  fresh.request().admissionAttemptId()))
+              precharge.apply(
+                  fresh, Clock.fixed(expiresAt.minusMillis(1), java.time.ZoneOffset.UTC)))
           .isNull();
-      assertThat(precharge.apply(original))
+      assertThat(proof.sql.fetchOne(chargeLookup, fresh.request().admissionAttemptId()))
+          .isNotNull();
+
+      assertThat(
+              precharge
+                  .apply(
+                      original,
+                      Clock.fixed(
+                          original.request().evidence().expiresAt(), java.time.ZoneOffset.UTC))
+                  .accountDenial())
           .isEqualTo(new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, denial));
     }
   }

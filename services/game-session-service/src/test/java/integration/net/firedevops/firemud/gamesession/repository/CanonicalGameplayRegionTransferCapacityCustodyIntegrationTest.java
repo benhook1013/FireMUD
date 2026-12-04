@@ -83,6 +83,43 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @Test
+  void transferEnrollmentUsesRetainedBridgeNamespaceWhenReaderConfigurationDiffers()
+      throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+
+      // The current reader is configured for another workload namespace. The retained bridge
+      // obligation remains authoritative for this original and must select its own namespace.
+      var readerTags = new CanonicalGameplayTenantGameplayTagRepository(proof.sql, "reader", 1);
+      var transfers =
+          new CanonicalGameplayRegionOwnerTransferRepository(proof.sql, proof.clock, readerTags);
+      var receiver =
+          new CanonicalGameplayControlledRegionTransferObservationFixture(proof.clock)
+              .receiver(transfers, readerTags);
+      proof.transfers = transfers;
+      proof.receiver = receiver;
+      proof.coordinator =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql, proof.clock, transfers, proof.capacity(proof.sql), receiver);
+
+      UUID transferId = proof.begin();
+      var captured = transfers.within(transferDeadline(), ignored -> transfers.capture(transferId));
+
+      assertThat(captured).hasSize(1);
+      assertThat(captured.getFirst().assignment().workloadNamespace()).isEqualTo("test");
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT workload_namespace FROM game_session_region_owner_transfer_item"
+                          + " WHERE transfer_id=?",
+                      transferId)
+                  .get(0, String.class))
+          .isEqualTo("test");
+    }
+  }
+
+  @Test
   void successorKeepsPossibleAcceptedEffectUnderExecutionCustody() throws Exception {
     try (var proof = new TransferSqlProof(true)) {
       var original = proof.execution;

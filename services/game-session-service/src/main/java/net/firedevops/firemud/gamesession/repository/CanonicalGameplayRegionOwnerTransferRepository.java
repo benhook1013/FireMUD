@@ -363,15 +363,18 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             // The actual retained execution and original candidate, never a caller selector.
             Record retained =
                 tx.fetchSingle(
-                    "SELECT canonical_execution,tenant_gameplay_tag FROM game_session_original_new_capacity_execution WHERE execution_digest=?",
+                    "SELECT e.canonical_execution,e.tenant_gameplay_tag,b.entity_workload_namespace"
+                        + " FROM game_session_original_new_capacity_execution e"
+                        + " JOIN game_session_canonical_binding_region_bridge_obligation b"
+                        + " ON b.transition_id=e.transition_id WHERE e.execution_digest=?",
                     executionDigest);
             var execution = decode(retained.get("canonical_execution", byte[].class));
             ordinal = Math.incrementExact(ordinal);
             String tag = retained.get("tenant_gameplay_tag", String.class);
-            String namespace = execution.request().targetNamespace();
+            String namespace = retained.get("entity_workload_namespace", String.class);
+            if (!execution.request().targetNamespace().equals(namespace)) throw unavailable();
             int allocation =
-                tags.requireRetainedAllocation(
-                    tx, execution.request().identity().tenantId(), tag, namespace);
+                tags.requireRetainedAllocation(tx, execution.request().identity().tenantId(), tag);
             tx.execute(
                 "INSERT INTO "
                     + ITEM
@@ -1137,7 +1140,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     UUID transferId = transfer.get("transfer_id", UUID.class);
     Record row =
         tx.fetchOne(
-            "SELECT e.*,t.original_new_candidate_bytes FROM game_session_original_new_capacity_execution e JOIN game_session_canonical_binding_transition t ON t.transition_id=e.transition_id WHERE e.execution_digest=?",
+            "SELECT e.*,t.original_new_candidate_bytes,b.entity_workload_namespace"
+                + " FROM game_session_original_new_capacity_execution e"
+                + " JOIN game_session_canonical_binding_transition t ON t.transition_id=e.transition_id"
+                + " JOIN game_session_canonical_binding_region_bridge_obligation b"
+                + " ON b.transition_id=e.transition_id WHERE e.execution_digest=?",
             executionDigest);
     if (row == null) throw unavailable();
     var candidate =
@@ -1154,7 +1161,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             .request()
             .admissionAttemptId()
             .equals(row.get("admission_attempt_id", UUID.class))) throw unavailable();
-    var assignment = tags.readAssignmentForRetainedCapacityExecution(tx, execution.transitionId());
+    String retainedNamespace = row.get("entity_workload_namespace", String.class);
+    if (!execution.request().targetNamespace().equals(retainedNamespace)) throw unavailable();
+    var assignment =
+        tags.readAssignmentForRetainedCapacityExecution(
+            tx, execution.transitionId(), retainedNamespace);
     if (!assignment.tenantGameplayTag().equals(row.get("tenant_gameplay_tag", String.class)))
       throw unavailable();
     var binding = candidate.bindingIdentity();

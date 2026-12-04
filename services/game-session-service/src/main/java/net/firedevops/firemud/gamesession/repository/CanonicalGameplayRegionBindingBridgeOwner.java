@@ -195,7 +195,7 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
     var currentness =
         regionLeaseOwner.revalidateOriginalNewFinalBinding(
             installation, finalAdmissionSource, before, operation);
-    var freshness = currentness.transferFreshness();
+    var freshness = currentness.grantDeadline();
     OperationDeadline readback = freshness == null ? operation : operation.withLimit(freshness);
     CanonicalGameplayRuntimeActorReference after =
         readReference(installation.worldRequest, readback.toGrpcDeadline());

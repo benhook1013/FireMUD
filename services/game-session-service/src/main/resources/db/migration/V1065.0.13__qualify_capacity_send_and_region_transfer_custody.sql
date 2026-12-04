@@ -364,8 +364,9 @@ BEGIN
         OR current_owner.paused IS DISTINCT FROM false THEN
         RAISE EXCEPTION 'Region transfer freeze requires the exact current owner' USING ERRCODE='23514';
     END IF;
-    -- Use the same region -> tenant budget -> charge order as initial send authorization.
-    -- The CAS trigger verifies the same statement's expiry and records terminal release.
+    -- The freeze sweep holds the region and tenant budget before updating charge rows.
+    -- Owner send paths also take the transition lock before the budget. A direct UPDATE
+    -- acquires its target row before the trigger, which independently verifies expiry.
     PERFORM 1 FROM game_session_capacity_evidence_budget WHERE tenant_id=NEW.tenant_id FOR UPDATE;
     UPDATE game_session_capacity_evidence_charge c SET account_send_state='RELEASED_UNSENT'
      FROM game_session_canonical_binding_region_bridge_obligation b

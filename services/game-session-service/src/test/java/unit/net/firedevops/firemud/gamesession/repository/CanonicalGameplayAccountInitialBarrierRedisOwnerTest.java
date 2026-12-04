@@ -330,6 +330,10 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     verify(repository).beginOrRead(eq(original), any(), eq(tenantId), eq(namespaceId));
     verify(repository, org.mockito.Mockito.times(3)).requireNoAmbientTransaction();
+    var observationOrder = org.mockito.Mockito.inOrder(receiver, commands);
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
+    observationOrder.verify(commands).hgetall(any(byte[].class));
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);
     verifyNoInteractions(catalog);
     verify(commands).hgetall(any(byte[].class));
@@ -427,6 +431,10 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verify(repository).readInstalledOpenForTarget(accountId, tenantId, namespaceId);
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     verify(tenantTags).assignmentForInitialBarrierTarget(requestId);
+    var observationOrder = org.mockito.Mockito.inOrder(receiver, commands);
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
+    observationOrder.verify(commands).hgetall(any(byte[].class));
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);
     verifyNoInteractions(catalog);
     verify(commands).hgetall(any(byte[].class));
@@ -621,6 +629,10 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(current.observationDeadline()).isSameAs(afterReadback.observationDeadline());
     verify(repository).acceptOpenReadback(eq(requestId), any());
     verify(repository).readCurrent(requestId);
+    var observationOrder = org.mockito.Mockito.inOrder(receiver, commands);
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
+    observationOrder.verify(commands).hgetall(any(byte[].class));
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);
     verifyNoInteractions(catalog);
     verify(commands).hgetall(any(byte[].class));

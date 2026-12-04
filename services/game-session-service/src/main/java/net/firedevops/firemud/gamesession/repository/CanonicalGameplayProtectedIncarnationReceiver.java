@@ -253,12 +253,12 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     requireNonNil(originalRequestId, "originalRequestId");
     requireAvailable(OwnerKind.INITIAL_ACCOUNT_BARRIER);
     if (budget != null) budget.check();
-    CurrentContext before = loadInitialCurrentContext(originalRequestId);
+    CurrentContext before = loadInitialCurrentContext(originalRequestId, budget);
     return observeCurrentContext(
         before,
         () -> {
           if (budget != null) budget.check();
-          return loadInitialCurrentContext(originalRequestId);
+          return loadInitialCurrentContext(originalRequestId, budget);
         },
         budget);
   }
@@ -481,12 +481,17 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         null);
   }
 
-  private CurrentContext loadInitialCurrentContext(UUID originalRequestId) {
+  private CurrentContext loadInitialCurrentContext(
+      UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction();
+    if (budget != null) budget.check();
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitialObservationContext context =
-        initialRepository.readCurrentObservationContext(originalRequestId);
+        (budget == null ? initialRepository : initialRepository.forBudget(budget))
+            .readCurrentObservationContext(originalRequestId);
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-        tenantTagRepository.assignmentForInitialBarrierTarget(originalRequestId);
+        (budget == null ? tenantTagRepository : tenantTagRepository.forCapacityExecution(budget))
+            .assignmentForInitialBarrierTarget(originalRequestId);
+    if (budget != null) budget.check();
     CanonicalGameplayAccountInitialBarrierKey.forTarget(
         assignment, context.initializerId(), context.originalRequestId());
     if (!assignment.isInitialBarrierTarget()
