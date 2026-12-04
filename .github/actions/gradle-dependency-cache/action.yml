@@ -1,0 +1,42 @@
+name: Gradle dependency cache
+description: Locate or restore the complete Gradle dependency seed from trusted develop CI.
+inputs:
+  lookup-only:
+    description: Check for an existing seed without downloading it to the writing job.
+    default: 'false'
+outputs:
+  hit:
+    description: Whether the exact dependency inputs already have a cache.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  key:
+    description: Exact immutable cache key for the dependency seed.
+    value: ${{ steps.key.outputs.value }}
+runs:
+  using: composite
+  steps:
+    - name: Identify Gradle dependency inputs
+      id: key
+      shell: bash
+      env:
+        BUILD_INPUTS: ${{ hashFiles('**/*.gradle', '**/*.gradle.kts', '**/gradle.properties', '**/gradle.lockfile', '**/gradle/dependency-locks/**', 'gradle/**', 'gradlew', 'buildSrc/src/**') }}
+      run: |
+        test -n "$BUILD_INPUTS"
+        prefix="firemud-gradle-artifacts-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "value=${prefix}${BUILD_INPUTS}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore trusted dependency seed
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ runner.temp }}/firemud-gradle-dependencies/modules-2
+        key: ${{ steps.key.outputs.value }}
+        restore-keys: ${{ inputs.lookup-only != 'true' && steps.key.outputs.prefix || '' }}
+        lookup-only: ${{ inputs.lookup-only }}
+
+    - name: Use read-only Gradle dependency seed
+      if: ${{ inputs.lookup-only != 'true' && steps.restore.outputs.cache-matched-key != '' }}
+      shell: bash
+      run: |
+        test -d "$RUNNER_TEMP/firemud-gradle-dependencies/modules-2/files-2.1"
+        echo "GRADLE_RO_DEP_CACHE=$RUNNER_TEMP/firemud-gradle-dependencies" >> "$GITHUB_ENV"

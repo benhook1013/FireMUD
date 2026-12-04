@@ -512,6 +512,19 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               net.firedevops.firemud.gamesession.binding
                   .CanonicalGameplayBindingAccountIndexProjectionReceipt.State
                   .PRESENT_AWAITING_COVERAGE);
+      var persistedObservation =
+          testSchema
+              .dsl()
+              .fetchSingle(
+                  "SELECT projection_state, projection_member, projection_inventory_revision"
+                      + " FROM game_session_canonical_binding_account_index_obligation"
+                      + " WHERE transition_id = ? AND obligation_ordinal = 0",
+                  TRANSITION_ID);
+      assertThat(persistedObservation.get("projection_state", String.class))
+          .isEqualTo("PRESENT_AWAITING_COVERAGE");
+      assertThat(persistedObservation.get("projection_member", String.class)).isEqualTo(member);
+      assertThat(persistedObservation.get("projection_inventory_revision").toString())
+          .isEqualTo(historicalObservation.projectionInventoryRevision().toString());
       var beforeRepair = fixture.repository().readSnapshot();
       assertThat(beforeRepair.accountIndexObligations().getFirst().status())
           .isEqualTo(

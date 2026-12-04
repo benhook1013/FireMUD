@@ -1112,6 +1112,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
    */
   public SignedClassification classifySignedEvent(VerifiedEvent verified) {
     transaction();
+    // Other verified events can enter the inbox without identifying a first-invoice success.
     if (!"payment_intent.succeeded".equals(verified.eventType()))
       return new SignedClassification(null, false);
     String intent =

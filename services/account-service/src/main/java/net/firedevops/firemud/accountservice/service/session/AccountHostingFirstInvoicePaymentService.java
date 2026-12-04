@@ -504,9 +504,18 @@ public final class AccountHostingFirstInvoicePaymentService {
               candidate.expectedRowVersion(),
               candidate.invoice().providerSubscriptionId(),
               null);
-      if (transition.outcome() == Outcome.TERMINAL_FAILURE)
+      if (transition.outcome() == Outcome.TERMINAL_FAILURE) {
+        boolean canceled =
+            PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(transition.reason())
+                && Boolean.TRUE.equals(
+                    transaction.execute(status ->
+                        payments.hasCommittedCancellationForPaidFailure(
+                            candidate.invoice(), lifecycleRequestId)));
         return new Completion(
-            "OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId(), transition.reason());
+            canceled ? "CANCELED" : "OPERATOR_RECONCILIATION_REQUIRED",
+            candidate.requestId(),
+            transition.reason());
+      }
       if (transition.outcome() != Outcome.COMMITTED)
         return new Completion("RECONCILING", candidate.requestId(), transition.reason());
     }

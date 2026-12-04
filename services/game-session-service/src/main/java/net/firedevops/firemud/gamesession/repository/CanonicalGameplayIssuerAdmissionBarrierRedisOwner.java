@@ -24,6 +24,8 @@ import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.gamesession.OperationDeadline;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -52,15 +54,13 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
   private final io.lettuce.core.RedisClient redisClient;
   private final RedisScriptCatalog catalog;
   private final ProjectionRepository repository;
-  private final CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
-      currentStateSource;
+  private final CurrentIssuerStateSource currentStateSource;
 
   CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
       io.lettuce.core.RedisClient redisClient,
       RedisScriptCatalog catalog,
       ProjectionRepository repository,
-      CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
-          currentStateSource) {
+      CurrentIssuerStateSource currentStateSource) {
     this.redisClient = Objects.requireNonNull(redisClient, "Configured Redis client is required");
     this.catalog = Objects.requireNonNull(catalog, "Manual Redis script catalog is required");
     this.repository =
@@ -83,17 +83,21 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
   private Readback initializeAndRead(
       UUID operationId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     Objects.requireNonNull(operationId, "operationId");
-    ProjectionRepository projection =
-        budget != null
-                && repository instanceof CanonicalGameplayIssuerAdmissionBarrierRepository stored
-            ? stored.forBudget(budget)
-            : repository;
+    ProjectionRepository projection = repository;
+    CurrentIssuerStateSource source = currentStateSource;
+    if (budget != null) {
+      source = bindSourceToBudget(source, budget);
+      if (!(repository instanceof CanonicalGameplayIssuerAdmissionBarrierRepository stored)) {
+        throw new IllegalStateException("Budgeted issuer OPEN requires the scoped SQL owner");
+      }
+      projection = stored.forBudget(budget);
+    }
     try {
       requireNoAmbientTransaction();
       checkBudget(budget);
       PreparedInitializer prepared = projection.readPreparedInitializer(operationId);
       checkBudget(budget);
-      requireCurrentState(prepared.value().initializer());
+      requireCurrentState(prepared.value().initializer(), source);
       checkBudget(budget);
       projection.requireStillCurrent(prepared);
       RedisScriptDescriptor descriptor =
@@ -147,7 +151,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
       if (result < 1 || result > 2) throw unavailable();
       byte[] observed = readExactPhysicalState(prepared.key(), value, budget);
       checkBudget(budget);
-      requireCurrentState(value.initializer());
+      requireCurrentState(value.initializer(), source);
       checkBudget(budget);
       projection.requireStillCurrent(prepared);
       Readback readback = new Readback(value, result, observed);
@@ -211,16 +215,45 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
     }
   }
 
-  private void requireCurrentState(
-      CanonicalGameplayIssuerAdmissionBarrierValue.Initializer initializer) {
+  private static void requireCurrentState(
+      CanonicalGameplayIssuerAdmissionBarrierValue.Initializer initializer,
+      CurrentIssuerStateSource source) {
     requireNoAmbientTransaction();
-    CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState current;
+    CurrentIssuerState current;
     try {
-      current = currentStateSource.readFreshCurrentState();
+      current = source.readFreshCurrentState();
     } catch (RuntimeException failure) {
       throw unavailable(failure);
     }
     if (current == null || !initializer.matchesCurrentIssuerState(current)) throw unavailable();
+  }
+
+  static CurrentIssuerStateSource bindSourceToBudget(
+      CurrentIssuerStateSource source, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (!(source instanceof BudgetedCurrentIssuerStateSource bounded)) {
+      throw new IllegalStateException("Budgeted issuer OPEN requires a budget-aware source");
+    }
+    return () -> {
+      budget.check();
+      CurrentIssuerState current = bounded.readFreshCurrentState(budget);
+      budget.check();
+      return current;
+    };
+  }
+
+  @FunctionalInterface
+  interface BudgetedCurrentIssuerStateSource extends CurrentIssuerStateSource {
+    /**
+     * For bounded OPEN, source I/O uses the supplied RPC deadline or scoped SQL provider.
+     * Explicitly unbudgeted issuer owners pass null.
+     */
+    CurrentIssuerState readFreshCurrentState(
+        CanonicalGameplayOriginalNewCapacityExecutionBudget budget);
+
+    @Override
+    default CurrentIssuerState readFreshCurrentState() {
+      return readFreshCurrentState(null);
+    }
   }
 
   private byte[] readExactPhysicalState(

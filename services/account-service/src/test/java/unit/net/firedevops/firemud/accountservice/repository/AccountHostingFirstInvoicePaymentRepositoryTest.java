@@ -168,6 +168,20 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void verifiedNonSuccessEventHasNoFirstInvoiceCandidateAndCannotRetainSuccess() {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var event = mock(VerifiedEvent.class);
+    when(event.eventType()).thenReturn("invoice.paid");
+
+    assertThat(payments.classifySignedEvent(event))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, false));
+    assertThatThrownBy(() -> payments.retainSignedSuccess(event, null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+  }
+
+  @Test
   void signedSuccessLookupSelectsTheExactRetainedEventAndFirstInvoiceIntent() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
@@ -1171,9 +1185,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   "reauthentication_evidence_id",
                   UUID.randomUUID(),
                   "consented_at",
-                  NOW.minusSeconds(115),
+                  OffsetDateTime.ofInstant(NOW.minusSeconds(115), ZoneOffset.UTC),
                   "valid_until",
-                  validUntil,
+                  OffsetDateTime.ofInstant(validUntil, ZoneOffset.UTC),
                   "created_transaction_id",
                   98L)));
       latestVersion = version;

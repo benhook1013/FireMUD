@@ -1092,7 +1092,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         arguments[deadlineIndex] =
             ascii(
                 Long.toString(
-                    cutoff.toRedisCutoff(() -> redisTimeMillis(await(commands::time, budget)))));
+                    cutoff.toRedisCutoff(
+                        handoffClock, () -> redisTimeMillis(await(commands::time, budget)))));
       }
       Long result =
           await(

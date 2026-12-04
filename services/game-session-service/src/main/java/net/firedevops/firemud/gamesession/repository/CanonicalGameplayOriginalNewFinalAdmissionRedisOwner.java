@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -245,11 +246,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness regionCurrent) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(deadline, "FINAL operation deadline");
-    OperationDeadline transferFreshness =
-        regionCurrent == null ? null : regionCurrent.transferFreshness();
+    OperationDeadline grantDeadline = regionCurrent == null ? null : regionCurrent.grantDeadline();
     if (scopedConnection != null) {
       return boundedTo(deadline)
-          .finalizeScoped(source, template, accountOpen, issuerOpen, execution, transferFreshness);
+          .finalizeScoped(source, template, accountOpen, issuerOpen, execution, grantDeadline);
     }
     var privateTemplate =
         Objects.requireNonNull(template, "Authenticated session template is required")
@@ -274,12 +274,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                       budget::awaitAsyncClose,
                       budget.deadline())
                   .finalizeScoped(
-                      source,
-                      privateTemplate,
-                      accountOpen,
-                      issuerOpen,
-                      execution,
-                      transferFreshness);
+                      source, privateTemplate, accountOpen, issuerOpen, execution, grantDeadline);
             }
           },
           Readback::close);
@@ -294,7 +289,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
       CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen,
       OriginalNewCapacityExecution execution,
-      OperationDeadline transferFreshness) {
+      OperationDeadline grantDeadline) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(execution, "Exact Account capacity execution is required");
     Objects.requireNonNull(source, "Durable original NEW final-admission source is required");
@@ -378,12 +373,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                 issuerPayload,
                 execution,
                 "FINAL",
-                () -> openMutationDeadline(accountOpen, transferFreshness),
+                () -> openMutationDeadline(accountOpen, grantDeadline),
                 null);
         if (result != 1L && result != 2L) throw unavailable();
-        finalBytes =
-            readExactPostimages(
-                keys, candidate, accountOpen, issuerValue, characterBytes, execution);
+        // FINAL already verified the two OPEN records in the atomic effect. Their later closure
+        // must still allow exact positive-effect retention, before the coordinator checks serving.
+        finalBytes = readExactPostimages(keys, candidate, null, null, characterBytes, execution);
       }
       try {
         if (operationDeadline.isExpired()) throw unavailable();
@@ -784,7 +779,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     long redisNow = redisTimeMillis(awaitCommand(commands::time));
     long redisCutoff;
     try {
-      redisCutoff = mutationDeadline.toRedisCutoff(() -> redisNow);
+      redisCutoff = mutationDeadline.toRedisCutoff(clock, () -> redisNow);
     } catch (IllegalStateException elapsed) {
       // TIME was read successfully, but no whole mutation millisecond remains.
       return 0L;
@@ -794,9 +789,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     // Reserve the truncated fraction from Redis TIME when qualifying the durable claim.
     long claimCutoffNanos = beforeSample + TimeUnit.MILLISECONDS.toNanos(windowMillis - 1L);
     if (beforeApply != null) beforeApply.run();
-    if (mutationDeadline.isExpired()
+    if (mutationDeadline.isExpiredIncludingWallCutoff(clock)
         || !dispatch.claimApply(claimCutoffNanos)
-        || mutationDeadline.isExpired()) return 0L;
+        || mutationDeadline.isExpiredIncludingWallCutoff(clock)) return 0L;
     return redisCutoff;
   }
 
@@ -1007,14 +1002,20 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       String sha = loadScript(commands, script);
       requireNonReconnecting(connection);
       OperationDeadline mutationDeadline = openMutationDeadline(accountOpen, null);
-      long wireDeadline =
-          mutationDeadline.toRedisCutoff(() -> redisTimeMillis(awaitCommand(commands::time)));
+      var sampleStarted = Deadline.after(0, TimeUnit.NANOSECONDS);
+      long redisNow = redisTimeMillis(awaitCommand(commands::time));
+      long wireDeadline = mutationDeadline.toRedisCutoff(clock, () -> redisNow);
+      // Redis sampled TIME after this local anchor. Account for the wire cutoff's millisecond
+      // rounding as well, so SQL cannot commit custody after the projected dispatch window.
+      var readinessDeadline =
+          mutationDeadline.withLimit(
+              sampleStarted.offset(wireDeadline - redisNow - 1L, TimeUnit.MILLISECONDS));
       byte[] retainedTemplateBytes = templateBytes;
       var install =
           new PreparedCapacityInstall(
               connection,
               retainedTemplateBytes,
-              mutationDeadline,
+              readinessDeadline,
               () ->
                   executeLoaded(
                       commands,
@@ -1261,14 +1262,14 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
 
   private OperationDeadline openMutationDeadline(
       CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
-      OperationDeadline transferFreshness) {
+      OperationDeadline grantDeadline) {
     long nowMillis = clock.millis();
     requireCurrentOpenWindow(accountOpen, nowMillis);
     var deadline =
         operationDeadline
             .withWallLimit(clock, accountOpen.expiresAtEpochMillis())
             .withLimit(accountOpen.observationDeadline());
-    return transferFreshness == null ? deadline : deadline.withLimit(transferFreshness);
+    return grantDeadline == null ? deadline : deadline.withLimit(grantDeadline);
   }
 
   private static CanonicalGameplayIssuerAdmissionBarrierValue requireIssuerOpen(
@@ -1449,9 +1450,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       requireNonReconnecting(connection);
       OperationDeadline cutoff = mutationDeadline.get();
       long wireDeadlineMillis =
-          cutoff.toRedisCutoff(() -> redisTimeMillis(awaitCommand(commands::time)));
+          cutoff.toRedisCutoff(clock, () -> redisTimeMillis(awaitCommand(commands::time)));
       if (beforeMutation != null) beforeMutation.run();
-      if (cutoff.isExpired()) throw unavailable();
+      if (cutoff.isExpiredIncludingWallCutoff(clock)) throw unavailable();
       return executeLoaded(
           commands,
           sha,

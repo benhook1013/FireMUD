@@ -592,27 +592,43 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var selected =
           new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
               original.selectedOwnerId(), original.selectedOwnerFence());
-      java.util.function.Function<OriginalNewCapacityExecution, Refusal> precharge =
-          execution ->
-              proof.sql.transactionResult(configuration ->
-                  CanonicalGameplayCapacityEvidenceBudget.precharge(
+      java.util.function.BiFunction<
+              OriginalNewCapacityExecution,
+              Clock,
+              CanonicalGameplayCapacityEvidenceBudget.RetainedCharge>
+          precharge =
+              (execution, clock) ->
+                  proof.sql.transactionResult(configuration ->
+                      CanonicalGameplayCapacityEvidenceBudget.precharge(
                           DSL.using(configuration),
                           execution.request(),
                           execution.candidateDigest(),
                           selected,
                           tag,
-                          Clock.fixed(
-                              execution.request().evidence().expiresAt(), java.time.ZoneOffset.UTC))
-                      .accountDenial());
-      assertThatThrownBy(() -> precharge.apply(fresh))
+                          clock));
+      var expiresAt = fresh.request().evidence().expiresAt();
+      String chargeLookup =
+          "SELECT 1 FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      assertThatThrownBy(
+              () -> precharge.apply(fresh, Clock.fixed(expiresAt, java.time.ZoneOffset.UTC)))
           .isExactlyInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity evidence budget is unavailable");
+      assertThat(proof.sql.fetchOne(chargeLookup, fresh.request().admissionAttemptId())).isNull();
+
       assertThat(
-              proof.sql.fetchOne(
-                  "SELECT 1 FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
-                  fresh.request().admissionAttemptId()))
+              precharge.apply(
+                  fresh, Clock.fixed(expiresAt.minusMillis(1), java.time.ZoneOffset.UTC)))
           .isNull();
-      assertThat(precharge.apply(original))
+      assertThat(proof.sql.fetchOne(chargeLookup, fresh.request().admissionAttemptId()))
+          .isNotNull();
+
+      assertThat(
+              precharge
+                  .apply(
+                      original,
+                      Clock.fixed(
+                          original.request().evidence().expiresAt(), java.time.ZoneOffset.UTC))
+                  .accountDenial())
           .isEqualTo(new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, denial));
     }
   }
@@ -703,7 +719,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         var template = raw.bindCapacityExecution(proof.execution);
         var gate = new RegionRowLockGate();
         ExecutorService executor = Executors.newFixedThreadPool(2);
-        var repeatableReadSource = new HikariDataSource()) {
+        var repeatableReadSource = boundedWorkerDataSource(proof)) {
       var account = proof.controlledAccountOpen();
       var issuer = proof.issuerOpen();
       proof.authorizeAccountSend(proof.execution);
@@ -720,15 +736,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                       transferDeadline()));
       gate.awaitLock();
 
-      repeatableReadSource.setDriverClassName(postgresContainer().getDriverClassName());
-      String url = postgresContainer().getJdbcUrl();
-      String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
-      repeatableReadSource.setJdbcUrl(
-          url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema);
-      repeatableReadSource.setUsername(postgresContainer().getUsername());
-      repeatableReadSource.setPassword(postgresContainer().getPassword());
       repeatableReadSource.setTransactionIsolation("TRANSACTION_REPEATABLE_READ");
-      repeatableReadSource.setMaximumPoolSize(2);
       var repeatableReadTransfers =
           new CanonicalGameplayRegionOwnerTransferRepository(
               DSL.using(repeatableReadSource, SQLDialect.POSTGRES), proof.clock, proof.tags);
@@ -864,7 +872,12 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       assertThat(
               proof
                   .sql
-                  .fetchSingle("SELECT count(*) FROM game_session_region_owner_transfer")
+                  .fetchSingle(
+                      "SELECT count(*) FROM game_session_region_owner_transfer"
+                          + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                      proof.scope.tenantId(),
+                      proof.scope.gameInstanceId(),
+                      proof.scope.regionId())
                   .get(0, Long.class))
           .isZero();
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
@@ -1536,7 +1549,12 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       assertThat(
               proof
                   .sql
-                  .fetchSingle("SELECT count(*) FROM game_session_region_owner_transfer")
+                  .fetchSingle(
+                      "SELECT count(*) FROM game_session_region_owner_transfer"
+                          + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                      proof.scope.tenantId(),
+                      proof.scope.gameInstanceId(),
+                      proof.scope.regionId())
                   .get(0, Long.class))
           .isEqualTo(1L);
     }
@@ -1916,11 +1934,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var firstDispatch =
           proof.transfers.within(
               firstDeadline,
-              ignored ->
+              budget ->
                   proof.transfers.fenceDispatch(
                       firstItem,
                       proof.receiver.observeForRegionOwnerTransfer(
-                          transfer, firstItem.ordinal(), firstDeadline)));
+                          transfer, firstItem.ordinal(), budget)));
       assertThat(firstDispatch.receiptId()).isNotNull();
       String incarnation = firstDispatch.incarnationDigest();
       assertThat(incarnation).isNotBlank();
@@ -1986,11 +2004,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var secondDispatch =
           proof.transfers.within(
               secondDeadline,
-              ignored ->
+              budget ->
                   proof.transfers.fenceDispatch(
                       secondItem,
                       proof.receiver.observeForRegionOwnerTransfer(
-                          transfer, secondItem.ordinal(), secondDeadline)));
+                          transfer, secondItem.ordinal(), budget)));
       assertThat(secondDispatch.receiptId()).isNotNull().isNotEqualTo(firstDispatch.receiptId());
       assertThat(secondDispatch.incarnationDigest()).isEqualTo(incarnation);
       assertThat(

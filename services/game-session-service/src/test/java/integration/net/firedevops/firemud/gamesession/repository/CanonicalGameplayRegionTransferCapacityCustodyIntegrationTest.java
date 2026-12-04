@@ -83,6 +83,81 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @Test
+  void transferUsesRetainedBridgeNamespaceWhenReaderConfigurationDiffers() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+
+      // The current reader is configured for another workload namespace. The retained bridge
+      // obligation remains authoritative for this original and must select its own namespace.
+      assertThat(
+              proof.sql.fetchCount(
+                  DSL.table("game_session_tenant_canonical_claim"),
+                  DSL.field("target_namespace", String.class).eq("reader")))
+          .isZero();
+      var readerTags = new CanonicalGameplayTenantGameplayTagRepository(proof.sql, "reader", 1);
+      var transfers =
+          new CanonicalGameplayRegionOwnerTransferRepository(proof.sql, proof.clock, readerTags);
+      var receiver =
+          new CanonicalGameplayControlledRegionTransferObservationFixture(proof.clock)
+              .receiver(transfers, readerTags);
+      proof.transfers = transfers;
+      proof.receiver = receiver;
+      proof.coordinator =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql, proof.clock, transfers, proof.capacity(proof.sql), receiver);
+
+      UUID transferId = proof.begin();
+      var captured = transfers.within(transferDeadline(), ignored -> transfers.capture(transferId));
+
+      assertThat(captured).hasSize(1);
+      assertThat(captured.getFirst().assignment().workloadNamespace()).isEqualTo("test");
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT workload_namespace FROM game_session_region_owner_transfer_item"
+                          + " WHERE transfer_id=?",
+                      transferId)
+                  .get(0, String.class))
+          .isEqualTo("test");
+      proof.fence(captured.getFirst());
+      proof.verifyPage(transferId);
+      boolean verified =
+          transfers.within(transferDeadline(), ignored -> transfers.finishVerification(transferId));
+      assertThat(verified).isTrue();
+      var installed = proof.install(transferId);
+      assertThat(installed.executorFence()).isGreaterThan(proof.prior.executorFence());
+      assertThat(proof.currentOwner()).isEqualTo(installed);
+    }
+  }
+
+  @Test
+  void capacitySendOwnerClassifiesMissingBridgeScopeAsCheckViolation() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      var original = proof.execution;
+      var before = readCharge(proof, original);
+      String checkOwner = "SELECT require_gs_capacity_send_owner(?, ?, ?, ?)";
+      proof.sql.fetch(
+          checkOwner,
+          original.request().identity().tenantId(),
+          original.transitionId(),
+          original.selectedOwnerId(),
+          original.selectedOwnerFence());
+      assertThatThrownBy(() ->
+              proof.sql.fetch(
+                  checkOwner,
+                  original.request().identity().tenantId(),
+                  UUID.randomUUID(),
+                  original.selectedOwnerId(),
+                  original.selectedOwnerFence()))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("23514"));
+      assertThat(readCharge(proof, original)).isEqualTo(before);
+    }
+  }
+
+  @Test
   void successorKeepsPossibleAcceptedEffectUnderExecutionCustody() throws Exception {
     try (var proof = new TransferSqlProof(true)) {
       var original = proof.execution;
@@ -134,7 +209,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       TransferSqlProof proof, UUID transferId) throws Exception {
     var original = proof.region.installation();
     try (var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
-      assertThat(connection.sync().pexpire(ascii(original.grant.key()), 0)).isTrue();
+      connection.sync().pexpire(ascii(original.grant.key()), 0);
+      assertThat(connection.sync().get(ascii(original.grant.key()))).isNull();
     }
     proof.recreateTransferOwners();
     var installed =
@@ -202,7 +278,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.transfers.within(
           deadline,
           budget -> {
-            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
             originalCapacity.forTransferBudget(budget).fenceForTransfer(item, dispatch, deadline);
             return null;
@@ -263,7 +339,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.transfers.within(
           deadline,
           budget -> {
-            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
             String beforeExpiredClaim = proof.itemImage(id);
             assertThatThrownBy(() -> dispatch.issuePreparation(System.nanoTime()))
@@ -632,7 +708,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.transfers.within(
           deadline,
           budget -> {
-            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
             if (appliedThenLost) {
               proof
@@ -713,7 +789,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.transfers.within(
           deadline,
           budget -> {
-            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
             proof
                 .capacity(proof.sql)
@@ -745,15 +821,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.transfers.within(
           recoveryDeadline,
           budget -> {
-            var before =
-                proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), recoveryDeadline);
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
             var actual =
                 recovered
                     .forTransferBudget(budget)
                     .fenceForTransfer(item, dispatch, recoveryDeadline);
-            var after =
-                proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), recoveryDeadline);
+            var after = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             proof.transfers.retainFence(item, actual, before, after);
             return null;
           });
@@ -812,7 +886,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.transfers.within(
           deadline,
           budget -> {
-            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
             proof
                 .capacity(proof.sql)
@@ -2021,7 +2095,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(
               proof
                   .sql
-                  .fetch("SELECT status FROM game_session_original_new_capacity_execution")
+                  .fetch(
+                      "SELECT status FROM game_session_original_new_capacity_execution"
+                          + " WHERE tenant_id = ?",
+                      proof.execution.request().identity().tenantId())
                   .getValues("status", String.class))
           .containsOnly("INSTALL_DISPATCHED");
     }
@@ -2368,7 +2445,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       String originalExecution = proof.originalImage();
       var original = proof.region.installation();
       try (var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
-        assertThat(connection.sync().pexpire(ascii(original.grant.key()), 0)).isTrue();
+        connection.sync().pexpire(ascii(original.grant.key()), 0);
+        assertThat(connection.sync().get(ascii(original.grant.key()))).isNull();
       }
       proof.recreateTransferOwners();
 
@@ -2471,7 +2549,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           deadline,
           budget -> {
             var item = transfers.capture(id).getFirst();
-            var before = observations.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            var before = observations.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             expires.set(before.expiresAtEpochMillis());
             dispatchObservationDeadline.set(before.observationDeadline());
             if (expireAfterDispatchUpdate || expireAfterDispatchObservationDeadline) {
@@ -3359,9 +3437,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var dispatch =
           proof.transfers.within(
               deadline,
-              ignored ->
+              budget ->
                   proof.transfers.fenceDispatch(
-                      item, proof.receiver.observeForRegionOwnerTransfer(id, 0, deadline)));
+                      item, proof.receiver.observeForRegionOwnerTransfer(id, 0, budget)));
       assertThat(dispatch.receiptId()).isNotNull();
       String incarnation = dispatch.incarnationDigest();
       assertThat(incarnation).isNotBlank();
@@ -3377,10 +3455,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var retained =
           proof.transfers.within(
               reloadDeadline,
-              ignored ->
+              budget ->
                   proof.transfers.fenceDispatch(
-                      reloaded,
-                      proof.receiver.observeForRegionOwnerTransfer(id, 0, reloadDeadline)));
+                      reloaded, proof.receiver.observeForRegionOwnerTransfer(id, 0, budget)));
       assertThat(retained.receiptId()).isEqualTo(dispatch.receiptId());
       assertThat(retained.incarnationDigest()).isEqualTo(incarnation);
       String changed = "sha256:" + "0".repeat(64);
@@ -3583,7 +3660,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       proof.transfers.within(
           deadline,
           budget -> {
-            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+            var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
             var competing = proof.transfers.fenceDispatch(item, before);
             assertThat(competing.hasReceipt(item)).isTrue();
@@ -3722,8 +3799,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         proof.transfers.within(
             deadline,
             budget -> {
-              var before =
-                  proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), deadline);
+              var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
               var dispatch = proof.transfers.fenceDispatch(item, before);
               var scoped =
                   new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
@@ -3784,17 +3860,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         proof.transfers.within(
             recoveryDeadline,
             budget -> {
-              var before =
-                  proof.receiver.observeForRegionOwnerTransfer(
-                      id, item.ordinal(), recoveryDeadline);
+              var before = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
               var dispatch = proof.transfers.fenceDispatch(item, before);
               var actual =
                   recovered
                       .forTransferBudget(budget)
                       .fenceForTransfer(item, dispatch, recoveryDeadline);
-              var after =
-                  proof.receiver.observeForRegionOwnerTransfer(
-                      id, item.ordinal(), recoveryDeadline);
+              var after = proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
               proof.transfers.retainFence(item, actual, before, after);
               return null;
             });

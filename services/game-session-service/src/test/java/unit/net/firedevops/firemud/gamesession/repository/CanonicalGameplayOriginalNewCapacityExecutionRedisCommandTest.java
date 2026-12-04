@@ -20,6 +20,7 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
@@ -52,6 +53,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     var clock = mock(Clock.class);
     var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenReturn(fixture.deadline - 100);
+    when(clock.instant()).thenReturn(Instant.ofEpochMilli(fixture.deadline - 100));
     when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
     fixture.completeWhoami(() -> elapsedMillis.addAndGet(30));
     fixture.completeScriptLoad(() -> elapsedMillis.addAndGet(50));
@@ -86,6 +88,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
       long start = fixture.deadline - 5_000L;
       var elapsedMillis = new AtomicLong();
       when(clock.millis()).thenReturn(start);
+      when(clock.instant()).thenReturn(Instant.ofEpochMilli(start));
       when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
       fixture.completeWhoami(() -> elapsedMillis.addAndGet(30));
       fixture.completeScriptLoad(() -> elapsedMillis.addAndGet(50));
@@ -136,6 +139,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     var clock = mock(Clock.class);
     var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenReturn(fixture.deadline - 2_000);
+    when(clock.instant()).thenReturn(Instant.ofEpochMilli(fixture.deadline - 2_000));
     when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
     fixture.completeWhoami(() -> elapsedMillis.addAndGet(600));
     fixture.completeScriptLoad(() -> elapsedMillis.addAndGet(1_000));
@@ -335,6 +339,30 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
   }
 
   @Test
+  void timeTimeoutDisposesConnectionWithoutSubmittingMutation() throws Exception {
+    var fixture = new Fixture();
+    fixture.completeWhoami(() -> {});
+    fixture.completeScriptLoad(() -> {});
+    var close = new CompletableFuture<Void>();
+    var trackedClose = new AtomicReference<CompletableFuture<Void>>();
+    when(fixture.connection.closeAsync()).thenReturn(close);
+    when(fixture.time.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenThrow(new TimeoutException());
+
+    assertThatThrownBy(() ->
+            fixture
+                .scoped(() -> 500L, trackedClose::set)
+                .closeCapacityExecutionOnce(
+                    fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
+        .isInstanceOf(IllegalStateException.class);
+
+    assertThat(fixture.timeSubmissions).hasValue(1);
+    assertThat(fixture.evaluationSubmissions).hasValue(0);
+    verify(fixture.connection).closeAsync();
+    verify(fixture.connection, never()).close();
+    assertThat(trackedClose.get()).isSameAs(close);
+  }
+
+  @Test
   void expiryAfterPrincipalCheckPreventsScriptSubmission() throws Exception {
     var fixture = new Fixture();
     AtomicLong remaining = new AtomicLong(500);
@@ -348,6 +376,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
         .isInstanceOf(IllegalStateException.class);
 
     verifyNoInteractions(fixture.scriptLoad, fixture.time, fixture.evaluation);
+    assertThat(fixture.timeSubmissions).hasValue(0);
     assertThat(fixture.scriptSubmissions).hasValue(0);
     assertThat(fixture.evaluationSubmissions).hasValue(0);
     verify(fixture.connection).closeAsync();
@@ -371,6 +400,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     assertThat(fixture.scriptSubmissions).hasValue(1);
     assertThat(fixture.evaluationSubmissions).hasValue(0);
     verifyNoInteractions(fixture.time, fixture.evaluation, fixture.redis);
+    assertThat(fixture.timeSubmissions).hasValue(0);
     verify(fixture.connection).closeAsync();
   }
 
@@ -464,6 +494,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     final RedisFuture<String> scriptLoad = mock();
     final RedisFuture<List<byte[]>> time = mock();
     final RedisFuture<Long> evaluation = mock();
+    final AtomicLong timeSubmissions = new AtomicLong();
     final AtomicLong scriptSubmissions = new AtomicLong();
     final AtomicLong evaluationSubmissions = new AtomicLong();
     final AtomicLong evaluationDeadlineMillis = new AtomicLong();
@@ -540,7 +571,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
               invocation -> {
                 return switch (invocation.getMethod().getName()) {
                   case "aclWhoami" -> whoami;
-                  case "time" -> time;
+                  case "time" -> {
+                    timeSubmissions.incrementAndGet();
+                    yield time;
+                  }
                   case "scriptLoad" -> {
                     scriptSubmissions.incrementAndGet();
                     loadedSha =

@@ -134,6 +134,38 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   @Test
+  void retainedInvoiceKeepsItsCommercialPolicySnapshotAfterPolicyAdvances(
+      @TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    var invoice = fixture.awaitFirstInvoice().invoice();
+    assertThat(invoice.billingPolicyVersion()).isEqualTo(1);
+
+    fixture
+        .jdbc()
+        .update(
+            "INSERT INTO account_hosting_billing_policy_values"
+                + " (provider_price_id, policy_version, quantity, amount, currency)"
+                + " VALUES ('price_controlled', 2, 1, 2500, 'usd')");
+    fixture
+        .jdbc()
+        .update(
+            "UPDATE account_hosting_billing_policy_current SET policy_version = 2"
+                + " WHERE provider_price_id = 'price_controlled'");
+
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForMap(
+                    "SELECT billing_policy_version, billing_policy_digest, amount, currency"
+                        + " FROM subscription_first_invoices WHERE subscription_id = ?",
+                    invoice.subscriptionId()))
+        .containsEntry("billing_policy_version", 1L)
+        .containsEntry("billing_policy_digest", invoice.billingPolicyDigest())
+        .containsEntry("amount", 2400L)
+        .containsEntry("currency", "usd");
+  }
+
+  @Test
   void checkoutRefusesWalletRefreshInSameTransaction(@TempDir Path custodyRoot) {
     var fixture = fixture(custodyRoot);
     fixture
@@ -809,6 +841,19 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                 .jdbc()
                 .queryForObject(
                     "SELECT count(*) FROM subscription_first_invoice_authorizations",
+                    Integer.class))
+        .isZero();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM account_recent_reauthentication_evidence", Integer.class))
+        .isEqualTo(1);
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM account_recent_reauthentication_consumptions",
                     Integer.class))
         .isZero();
     assertThat(fixture.awaitFirstInvoice().confirmations()).isZero();

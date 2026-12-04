@@ -62,8 +62,8 @@ import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -160,8 +160,9 @@ class AccountTenantCapacityOwnerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void retainedReadDeadlineIncludesBlockedConnectionBorrow(boolean readOutcome) throws Exception {
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  void retainedReadDeadlineIncludesBlockedConnectionBorrow(
+      boolean readOutcome, boolean cancelCaller) throws Exception {
     var f = new Fixture(false);
     var dataSource = mock(DataSource.class);
     var connection = mock(Connection.class);
@@ -196,9 +197,10 @@ class AccountTenantCapacityOwnerTest {
             f.clock,
             "prod");
     String peer = f.request.evidence().callerWorkload();
-    var invocation =
-        new FutureTask<>(() -> {
-          try (var caller = controlledDeadline(new AtomicLong())) {
+    var elapsed = new AtomicLong();
+    try (var caller = controlledDeadline(elapsed)) {
+      var invocation =
+          new FutureTask<>(() -> {
             caller
                 .withValue(marker, "caller")
                 .run(() ->
@@ -212,15 +214,21 @@ class AccountTenantCapacityOwnerTest {
                             failure ->
                                 assertThat(failure.code())
                                     .isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE)));
-          }
-          return null;
-        });
-    Thread.ofPlatform().daemon(true).start(invocation);
-    try {
+            return null;
+          });
+      Thread.ofPlatform().daemon(true).start(invocation);
       assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(borrowerMarker.get()).isEqualTo("caller");
-      // Distinguish the 1.9 second caller deadline from the five second local transaction cap.
-      invocation.get(3, TimeUnit.SECONDS);
+      if (cancelCaller) {
+        elapsed.set(TimeUnit.SECONDS.toNanos(2));
+        assertThat(caller.getDeadline().isExpired()).isTrue();
+        caller.cancel(null);
+        invocation.get(1, TimeUnit.SECONDS);
+      } else {
+        // The scheduler never delivers cancellation. The read itself must bound the wait.
+        invocation.get(4, TimeUnit.SECONDS);
+        assertThat(caller.isCancelled()).isFalse();
+      }
       assertThat(closed.getCount()).isEqualTo(1);
     } finally {
       allowBorrow.release();

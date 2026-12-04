@@ -51,10 +51,14 @@ CREATE FUNCTION require_gs_capacity_send_owner(
 ) RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE scope RECORD; current_owner RECORD;
 BEGIN
-    SELECT DISTINCT b.tenant_id,b.game_instance_id,b.region_id,b.region_epoch
-        INTO STRICT scope
-        FROM game_session_canonical_binding_region_bridge_obligation b
-        WHERE b.transition_id=p_admission;
+    BEGIN
+        SELECT DISTINCT b.tenant_id,b.game_instance_id,b.region_id,b.region_epoch
+            INTO STRICT scope
+            FROM game_session_canonical_binding_region_bridge_obligation b
+            WHERE b.transition_id=p_admission;
+    EXCEPTION WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN
+        RAISE EXCEPTION 'Capacity send boundary requires the exact current selected owner' USING ERRCODE='23514';
+    END;
     SELECT r.owner_instance_id,r.executor_fence,r.owner_service,r.paused
         INTO current_owner FROM game_session_region_runtime_status r
         WHERE r.tenant_id=scope.tenant_id AND r.game_instance_id=scope.game_instance_id
@@ -364,8 +368,9 @@ BEGIN
         OR current_owner.paused IS DISTINCT FROM false THEN
         RAISE EXCEPTION 'Region transfer freeze requires the exact current owner' USING ERRCODE='23514';
     END IF;
-    -- Use the same region -> tenant budget -> charge order as initial send authorization.
-    -- The CAS trigger verifies the same statement's expiry and records terminal release.
+    -- The freeze sweep holds the region and tenant budget before updating charge rows.
+    -- Owner send paths also take the transition lock before the budget. A direct UPDATE
+    -- acquires its target row before the trigger, which independently verifies expiry.
     PERFORM 1 FROM game_session_capacity_evidence_budget WHERE tenant_id=NEW.tenant_id FOR UPDATE;
     UPDATE game_session_capacity_evidence_charge c SET account_send_state='RELEASED_UNSENT'
      FROM game_session_canonical_binding_region_bridge_obligation b

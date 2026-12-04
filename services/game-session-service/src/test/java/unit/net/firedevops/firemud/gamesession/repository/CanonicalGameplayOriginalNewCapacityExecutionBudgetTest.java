@@ -675,15 +675,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     assertThat(installationDeadline).isNotNull();
     assertThat(installationDeadline.toEpochCutoff(frozenClock))
         .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 5000L);
-    var shorter =
-        owner
-            .forHandoffDeadline(frozenClock, frozenClock.millis() + 1000L)
-            .forInstallation(frozenClock);
+    var originalHandoffDeadline =
+        OperationDeadline.start(frozenClock, frozenClock.millis() + 4000L);
+    var shorter = owner.forHandoffDeadline(frozenClock, originalHandoffDeadline);
+    shorter = shorter.forInstallation(frozenClock);
     var shorterDeadline =
         (OperationDeadline) ReflectionTestUtils.getField(shorter, "handoffDeadline");
     assertThat(shorterDeadline).isNotNull();
+    assertThat(originalHandoffDeadline.toGrpcDeadline().isBefore(shorterDeadline.toGrpcDeadline()))
+        .isFalse();
     assertThat(shorterDeadline.toEpochCutoff(frozenClock))
-        .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 1000L);
+        .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 4000L);
     try (var context = Context.current().withCancellation()) {
       context.cancel(new IllegalStateException("cancelled before installation"));
       context.run(() ->
@@ -2390,9 +2392,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(provider.acquire()).thenReturn(connection);
     AtomicInteger executions = new AtomicInteger(), queryTimeout = new AtomicInteger();
     AtomicInteger secondTimeout = new AtomicInteger();
+    var admittedBudget = new AtomicReference<CanonicalGameplayOriginalNewCapacityExecutionBudget>();
+    var remainingAtSecond = new AtomicLong();
     var elapsedMillis = new AtomicLong();
-    long cutoff = CLOCK.millis() + 2_000L;
-    var deadline = testDeadline(elapsedMillis::get).withWallLimit(CLOCK, cutoff);
+    var wallClock = Clock.fixed(Instant.ofEpochMilli(CLOCK.millis()), CLOCK.getZone());
+    long cutoff = wallClock.millis() + 2_000L;
+    var deadline = testDeadline(elapsedMillis::get).withWallLimit(wallClock, cutoff);
     CountDownLatch second = new CountDownLatch(1), release = new CountDownLatch(1);
     doAnswer(
             invocation -> {
@@ -2407,6 +2412,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             elapsedMillis.addAndGet(1500L);
           } else {
             secondTimeout.set(queryTimeout.get());
+            remainingAtSecond.set(admittedBudget.get().remainingNanos());
             second.countDown();
             awaitUninterruptibly(release);
           }
@@ -2418,9 +2424,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             CompletableFuture.runAsync(() ->
                 assertThatThrownBy(() ->
                         CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
-                            CLOCK,
+                            wallClock,
                             deadline,
                             budget -> {
+                              admittedBudget.set(budget);
                               var sql = budget.sql(dsl);
                               execute(sql);
                               return execute(sql);
@@ -2429,8 +2436,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             release::countDown)) {
       caller.result().get(3500, TimeUnit.MILLISECONDS);
       assertThat(second.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(remainingAtSecond)
+          .as("the second query uses the remaining original budget")
+          .hasValue(TimeUnit.MILLISECONDS.toNanos(500));
       assertThat(secondTimeout)
-          .as("second query receives at most the remaining 500 ms")
+          .as("JDBC rounds the remaining 500 ms up to a one-second query timeout")
           .hasValue(1);
       verify(statement, timeout(1000)).cancel();
     }
@@ -2635,6 +2645,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     AtomicLong now = new AtomicLong(1_800_000_000_000L);
     var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenAnswer(ignored -> now.get());
+    when(clock.instant()).thenAnswer(ignored -> Instant.ofEpochMilli(now.get()));
     long originalDeadline = now.get() + 4000;
     ConnectionProvider provider = mock();
     PreparedStatement statement = mock();
@@ -2693,13 +2704,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     long fixedWallMillis = 1_800_000_000_000L;
     long capMillis = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS;
     var wallReadCutoff = new AtomicReference<Deadline>();
-    when(clock.millis())
+    when(clock.millis()).thenReturn(fixedWallMillis);
+    when(clock.instant())
         .thenAnswer(ignored -> {
           wallReadCutoff.set(Deadline.after(capMillis, TimeUnit.MILLISECONDS));
           Thread.sleep(200);
-          return fixedWallMillis;
-        })
-        .thenReturn(fixedWallMillis);
+          return Instant.ofEpochMilli(fixedWallMillis);
+        });
 
     Deadline actual =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
