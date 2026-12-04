@@ -2460,7 +2460,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               original,
               proof.upstream.resolver,
               proof.coordinator,
-              transferDeadline());
+              proof.clock.millis() + Duration.ofSeconds(15).toMillis());
 
       assertThat(installed.status.executorFence()).isGreaterThan(proof.prior.executorFence());
       assertThat(installed.status).isEqualTo(proof.currentOwner());
