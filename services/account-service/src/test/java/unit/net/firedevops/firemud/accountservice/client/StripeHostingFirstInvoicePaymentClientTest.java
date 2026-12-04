@@ -1107,7 +1107,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
         List.of(
             terminalInvoice().replace("\"status\":\"void\"", "\"status\":\"paid\""),
             terminalInvoice().replace("\"amount_paid\":0", "\"amount_paid\":1"),
-            terminalInvoice().replace("\"amount_remaining\":0", "\"amount_remaining\":1"),
+            terminalInvoice().replace("\"amount_remaining\":2400", "\"amount_remaining\":1"),
             terminalInvoice()
                 .replace("\"lines\":{\"has_more\":false", "\"lines\":{\"has_more\":true"),
             terminalInvoice()
@@ -1359,9 +1359,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   private static String terminalInvoice() {
-    return invoice("canceled")
-        .replace("\"amount_remaining\":2400", "\"amount_remaining\":0")
-        .replace("\"status\":\"open\"", "\"status\":\"void\"");
+    return invoice("canceled").replace("\"status\":\"open\"", "\"status\":\"void\"");
   }
 
   private static final class Transport implements StripeResponseGetter {
