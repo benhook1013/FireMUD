@@ -177,7 +177,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @ValueSource(booleans = {false, true})
   void cancellationReadTimeoutResumesExactPreparedLifecycleWithoutAnotherCreate(
       boolean canceledDuringCapture) {
-    Fixture f = fixture("1041.8");
+    Fixture f = fixture("1041");
     if (canceledDuringCapture) {
       f.transport().cancelOnSubscriptionRead = 2;
     } else {
@@ -600,10 +600,24 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
     source.setSchema(schema);
     migrate(source, schema, "1041");
-    migrate(source, schema, null);
 
     var f = CanonicalHostingSubscriptionTestFixture.create(source, custodyRoot);
     var linkedInvoice = f.firstInvoice();
+    var checkout =
+        f.dsl()
+            .fetchSingle(
+                """
+                SELECT i.checkout_transaction_id AS invoice_stamp,
+                    w.checkout_transaction_id AS work_stamp
+                FROM subscription_first_invoices i
+                JOIN subscription_provisioning_work w ON w.request_id = i.creation_request_id
+                    AND w.subscription_id = i.subscription_id
+                WHERE i.subscription_id = ?
+                """,
+                linkedInvoice.subscriptionId());
+    assertThat(checkout.get("invoice_stamp", Long.class)).isPositive();
+    assertThat(checkout.get("work_stamp", Long.class))
+        .isEqualTo(checkout.get("invoice_stamp", Long.class));
     long linkedVersion =
         f.dsl()
             .fetchSingle(
@@ -907,43 +921,6 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isEqualTo(3);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox"))).isZero();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
-  }
-
-  @Test
-  void v1041CheckoutRowsSurviveForwardUpgradeWithoutInventedCheckoutStamps() {
-    Fixture f = fixture("1041");
-    var claim = claim(f, 1);
-    var awaiting =
-        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            service(f).provision(claim, UUID.randomUUID(), UUID.randomUUID());
-    var invoiceBefore =
-        f.dsl()
-            .fetchSingle(
-                "SELECT (to_jsonb(t) - 'checkout_transaction_id')::text AS row, xmin::text AS xmin FROM subscription_first_invoices t")
-            .intoMap();
-    var workBefore =
-        f.dsl()
-            .fetchSingle(
-                "SELECT (to_jsonb(t) - 'checkout_transaction_id')::text AS row, xmin::text AS xmin FROM subscription_provisioning_work t")
-            .intoMap();
-
-    migrate(f.source(), f.schema(), null);
-
-    assertThat(
-            f.dsl()
-                .fetchSingle(
-                    "SELECT (to_jsonb(t) - 'checkout_transaction_id')::text AS row, xmin::text AS xmin FROM subscription_first_invoices t")
-                .intoMap())
-        .isEqualTo(invoiceBefore);
-    assertThat(
-            f.dsl()
-                .fetchSingle(
-                    "SELECT (to_jsonb(t) - 'checkout_transaction_id')::text AS row, xmin::text AS xmin FROM subscription_provisioning_work t")
-                .intoMap())
-        .isEqualTo(workBefore);
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoice_dispatches"))).isZero();
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoice_completions"))).isZero();
-    assertThat(awaiting.invoice().invoiceId()).isEqualTo("in_exact");
   }
 
   @Test

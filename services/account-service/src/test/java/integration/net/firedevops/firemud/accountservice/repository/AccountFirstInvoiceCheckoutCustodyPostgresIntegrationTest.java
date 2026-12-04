@@ -2,6 +2,9 @@ package integration.net.firedevops.firemud.accountservice.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.nio.file.Path;
 import java.time.Duration;
@@ -9,6 +12,8 @@ import java.util.Map;
 import java.util.UUID;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
+import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
+import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -17,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.postgresql.util.PSQLException;
 
 class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
@@ -169,8 +175,28 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
 
   @Test
   void committedCheckoutAllowsLaterWalletRefresh(@TempDir Path custodyRoot) {
-    var fixture = fixture(custodyRoot);
-    var invoice = fixture.awaitFirstInvoice().invoice();
+    var source = newSchema();
+    var fixture = CanonicalHostingSubscriptionTestFixture.create(source, custodyRoot);
+    var lifecycle = spy(fixture.lifecycleRepository());
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            source,
+            fixture.dsl(),
+            fixture.transaction(),
+            fixture.creation(),
+            fixture.instrument(),
+            fixture.providerId(),
+            fixture.clock(),
+            lifecycle,
+            custodyRoot);
+    var originalClaim = ArgumentCaptor.forClass(ProvisioningClaim.class);
+    verify(lifecycle).prepareProviderDispatch(originalClaim.capture(), any(UUID.class));
+    var claim = originalClaim.getValue();
+    var invoice = checkout.invoice();
+    var payments = checkout.payments();
+    var payableBeforeRefresh =
+        fixture.transaction().execute(status -> payments.findPayableAwaitingPayment(claim));
+    assertThat(payableBeforeRefresh).isEqualTo(invoice);
     assertThat(
             fixture
                 .jdbc()
@@ -191,6 +217,12 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                     Long.class,
                     invoice.subscriptionId()))
         .isEqualTo(invoice.instrumentVersion());
+    var retained = fixture.transaction().execute(status -> payments.findAwaitingPayment(claim));
+    assertThat(retained).isEqualTo(invoice);
+    assertThatThrownBy(() ->
+            fixture.transaction().execute(status -> payments.findPayableAwaitingPayment(claim)))
+        .isExactlyInstanceOf(FenceRejectedException.class)
+        .hasMessage("Exact retained awaiting-payment claim refused");
   }
 
   @Test

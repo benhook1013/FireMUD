@@ -13,9 +13,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -37,10 +37,10 @@ class AccountRecentReauthenticationReplayTest {
   void exactReplayUsesRetainedKeyWithoutPrimaryAuthenticationAndClearsTransientBytes(
       String purpose) {
     var f = new Fixture(purpose);
-    AtomicReference<byte[]> transientRequest = new AtomicReference<>();
+    var transientRequests = new ArrayList<byte[]>();
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenAnswer(invocation -> {
-          transientRequest.set(invocation.getArgument(1));
+          transientRequests.add(invocation.getArgument(1));
           return "a".repeat(64);
         });
     AccountRecentReauthenticationEvidence replayed =
@@ -50,7 +50,9 @@ class AccountRecentReauthenticationReplayTest {
     verify(f.crypto, never()).currentKeyId();
     verify(f.repository).readExactOriginal(f.evidence);
     verifyNoInteractions(f.primary, f.accounts, f.generations, f.policies);
-    assertThat(transientRequest.get()).containsOnly((byte) 0);
+    assertThat(transientRequests)
+        .hasSize(2)
+        .allSatisfy(request -> assertThat(request).containsOnly((byte) 0));
     assertThat(f.proof.toString()).doesNotContain("prior-key", "a".repeat(64));
   }
 

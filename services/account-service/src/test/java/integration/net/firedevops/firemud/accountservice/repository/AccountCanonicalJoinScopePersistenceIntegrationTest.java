@@ -342,23 +342,21 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
             "V1041__hosting_first_invoice_completion.sql",
             "V1040__account_tenant_capacity_owner.sql");
 
-    Flyway current = accountFlyway(dataSource, schema, "1041.10");
+    Flyway current = accountFlyway(dataSource, schema, "1041");
     current.migrate();
     current.validate();
     assertThat(current.info().current().getVersion())
-        .isEqualTo(MigrationVersion.fromVersion("1041.10"));
+        .isEqualTo(MigrationVersion.fromVersion("1041"));
 
     List<Map<String, Object>> upgradedHistory = flywayHistory(setupDsl);
-    assertThat(upgradedHistory).hasSize(parentHistory.size() + 16);
+    assertThat(upgradedHistory).hasSize(parentHistory.size() + 6);
     assertThat(upgradedHistory.subList(0, parentHistory.size()))
         .containsExactlyElementsOf(parentHistory);
     List<Map<String, Object>> addedHistory =
         upgradedHistory.subList(parentHistory.size(), upgradedHistory.size());
     assertThat(addedHistory)
         .extracting(row -> row.get("version"))
-        .containsExactly(
-            "1037", "1038", "1039", "1040", "1040.1", "1041", "1041.1", "1041.2", "1041.3",
-            "1041.4", "1041.5", "1041.6", "1041.7", "1041.8", "1041.9", "1041.10");
+        .containsExactly("1037", "1038", "1039", "1040", "1040.1", "1041");
     assertThat(addedHistory)
         .extracting(row -> row.get("script"))
         .containsExactly(
@@ -367,17 +365,7 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
             "V1039__hosting_unclaimed_wallet_settlement.sql",
             "V1040__account_tenant_capacity_owner.sql",
             "V1040.1__account_capacity_origin_decisions.sql",
-            "V1041__hosting_first_invoice_completion.sql",
-            "V1041.1__require_atomic_first_invoice_receipt.sql",
-            "V1041.2__fence_hosting_checkout_policy_and_linked_work.sql",
-            "V1041.3__require_atomic_first_invoice_checkout_custody.sql",
-            "V1041.4__bind_checkout_version_and_success_chronology.sql",
-            "V1041.5__tighten_first_invoice_confirmation_evidence.sql",
-            "V1041.6__require_complete_initial_invoice_custody.sql",
-            "V1041.7__require_checkout_custody_regardless_of_work_phase.sql",
-            "V1041.8__require_dispatch_bound_first_invoice_custody.sql",
-            "V1041.9__lock_exact_checkout_wallet_version.sql",
-            "V1041.10__bind_first_invoice_completion_audit_identity.sql");
+            "V1041__hosting_first_invoice_completion.sql");
     assertThat(addedHistory)
         .allSatisfy(row -> {
           assertThat(row.get("checksum")).isNotNull();

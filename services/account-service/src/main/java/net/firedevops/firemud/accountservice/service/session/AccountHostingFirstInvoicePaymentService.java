@@ -113,9 +113,8 @@ public final class AccountHostingFirstInvoicePaymentService {
         .retainedSuccess(subscriptionId)
         .map(success -> {
           if (!success.terminalFailure()) return "RECONCILING";
-          if (PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(success.failureReason())
-              && payments.hasCommittedCancellationForPaidFailure(
-                  invoice, success.lifecycleRequestId())) {
+          if (payments.hasCommittedCancellationForPaidFailure(
+              invoice, success.lifecycleRequestId())) {
             return "CANCELED";
           }
           return terminalState(success.failureReason());
