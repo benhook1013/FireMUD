@@ -680,7 +680,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var dispatch =
         checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     UUID actor = dispatch.invoice().ownerAccountId();
-    Duration budget = Duration.ofMillis(1_250);
+    Duration budget = Duration.ofSeconds(31);
     var refusal =
         c.tx()
             .execute(status -> {
@@ -689,10 +689,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                       .fetchSingle("SELECT clock_timestamp()")
                       .get(0, OffsetDateTime.class)
                       .toInstant();
-              assertThat(dispatch.validUntil()).isAfter(databaseNow.plusSeconds(30));
-              return checkout
-                  .payments()
-                  .claimCommand(dispatch, actor, budget, databaseNow.plusSeconds(1));
+              Instant shortBearerExpiry = databaseNow.plusSeconds(30);
+              assertThat(dispatch.validUntil()).isAfter(databaseNow.plusSeconds(60));
+              assertThat(databaseNow).isBefore(shortBearerExpiry);
+              var refused =
+                  checkout.payments().claimCommand(dispatch, actor, budget, shortBearerExpiry);
+              Instant afterRefusal =
+                  c.dsl()
+                      .fetchSingle("SELECT clock_timestamp()")
+                      .get(0, OffsetDateTime.class)
+                      .toInstant();
+              assertThat(afterRefusal).isBefore(shortBearerExpiry);
+              return refused;
             });
     assertThat(refusal).isNull();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
