@@ -1549,23 +1549,39 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     var original = c.service.reauthenticate(request);
     Record retained = c.evidenceRow(original.evidenceId());
     var executor = Executors.newFixedThreadPool(2);
-    var ready = new CountDownLatch(2);
-    var start = new CountDownLatch(1);
-    java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> replay =
-        () -> {
-          ready.countDown();
-          awaitLatch(start);
-          return c.service.reauthenticate(request);
-        };
     try {
-      var first = executor.submit(replay);
-      var second = executor.submit(replay);
-      awaitLatch(ready);
-      start.countDown();
-      assertThat(first.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
-      assertThat(second.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
+      var replays =
+          c.tx(() -> {
+            // The public method must start its own transaction. Hold its real request lock in a
+            // separate fixture transaction until both callers are waiting on that exact lock.
+            c.evidenceRepository.lockRequest(original.requestId());
+            var first = executor.submit(() -> c.service.reauthenticate(request));
+            var second = executor.submit(() -> c.service.reauthenticate(request));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            long waiting = 0;
+            while (waiting < 2 && System.nanoTime() < deadline) {
+              waiting =
+                  c.dsl
+                      .fetchSingle(
+                          """
+                          SELECT count(*)
+                          FROM pg_locks held
+                          JOIN pg_locks waiter USING (locktype, database, classid, objid, objsubid)
+                          WHERE held.pid = pg_backend_pid() AND held.locktype = 'advisory'
+                            AND held.granted AND NOT waiter.granted
+                          """)
+                      .get(0, Long.class);
+              if (waiting < 2) {
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+              }
+            }
+            assertThat(waiting).as("replays waiting on the original request lock").isEqualTo(2L);
+            return List.of(first, second);
+          });
+      for (var replay : replays) {
+        assertThat(replay.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
+      }
     } finally {
-      start.countDown();
       executor.shutdownNow();
       assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
     }

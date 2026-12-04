@@ -462,11 +462,11 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
 
   @Test
   void commercialZeroNegativeAmbiguousCurrencyAndNewProviderIdentifiersAreNotAccepted() {
-    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", 0, "usd"))
+    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", 0, "usd", 2400, "usd"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", -1, "usd"))
+    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", -1, "usd", 2400, "usd"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", 2400, "USD"))
+    assertThatThrownBy(() -> invoice("in_exact", "pi_exact", 2400, "USD", 2400, "usd"))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> invoice("in_exact", "cs_newCheckout", 2400, "usd"))
         .isInstanceOf(IllegalArgumentException.class);
@@ -620,7 +620,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             eq(invoice.subscriptionId()),
             eq(invoice.creationRequestId()),
             eq(invoice.tenantId()),
-            eq(invoice.ownerAccountId())))
+            eq(invoice.ownerAccountId()),
+            eq(true)))
         .thenAnswer(call -> {
           assertThat(call.<String>getArgument(0))
               .contains(
@@ -1047,12 +1048,53 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       String intent,
       long amount,
       String currency,
+      long policyAmount,
+      String policyCurrency) {
+    return invoice(
+        invoice,
+        intent,
+        amount,
+        currency,
+        "pm_exact",
+        1,
+        Instant.parse("2026-11-07T23:00:00Z"),
+        policyAmount,
+        policyCurrency);
+  }
+
+  private static AccountHostingFirstInvoicePayment invoice(
+      String invoice,
+      String intent,
+      long amount,
+      String currency,
       String paymentMethod,
       long billingPolicyVersion,
       Instant expiresAt) {
+    return invoice(
+        invoice,
+        intent,
+        amount,
+        currency,
+        paymentMethod,
+        billingPolicyVersion,
+        expiresAt,
+        amount,
+        currency);
+  }
+
+  private static AccountHostingFirstInvoicePayment invoice(
+      String invoice,
+      String intent,
+      long amount,
+      String currency,
+      String paymentMethod,
+      long billingPolicyVersion,
+      Instant expiresAt,
+      long policyAmount,
+      String policyCurrency) {
     var policy =
         new AccountHostingBillingPolicyRepository.Policy(
-            "price_exact", billingPolicyVersion, 1, amount, currency);
+            "price_exact", billingPolicyVersion, 1, policyAmount, policyCurrency);
     return new AccountHostingFirstInvoicePayment(
         UUID.fromString("d4bc0143-4bf9-48ac-86a7-88f422146cfa"),
         UUID.fromString("8ea707d6-b84d-4b7b-81eb-cfcbf3d76a65"),

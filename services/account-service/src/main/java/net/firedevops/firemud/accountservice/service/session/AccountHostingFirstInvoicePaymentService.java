@@ -348,10 +348,8 @@ public final class AccountHostingFirstInvoicePaymentService {
         if (PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(transition.reason())
             && Boolean.TRUE.equals(
                 transaction.execute(status ->
-                    payments.hasCommittedCancellationForPaidFailure(
+                    payments.hasRetainedCancellationForPaidFailure(
                         candidate.invoice(), lifecycleRequestId)))) {
-          // Match the owner view only when the exact audited cancellation and current receipt
-          // have committed for this paid-failure lifecycle operation.
           state = "CANCELED";
         }
         return new Completion(state, candidate.requestId(), transition.reason());

@@ -330,16 +330,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
     String reason = PAID_FIRST_INVOICE_PROVIDER_CANCELED;
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
-    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     var retained = new RetainedSuccess(candidate.requestId(), lifecycleRequestId, true, reason);
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.candidateForSignedEvent(event)).thenReturn(Optional.of(candidate));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId)).thenReturn(false);
-    when(payments.retainedSuccess(invoice.subscriptionId()))
-        .thenReturn(Optional.empty(), Optional.of(retained));
-    when(payments.hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId))
+    when(payments.retainedSuccess(invoice.subscriptionId())).thenReturn(Optional.of(retained));
+    when(payments.hasRetainedCancellationForPaidFailure(invoice, lifecycleRequestId))
         .thenReturn(cancellationCommitted);
-    when(provider.observe(invoice)).thenReturn(observed);
     when(lifecycle.reconcile(
             lifecycleRequestId,
             invoice.creationRequestId(),
@@ -354,8 +351,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .isEqualTo(cancellationCommitted ? "CANCELED" : "OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(completion.requestId()).isEqualTo(candidate.requestId());
     assertThat(completion.reason()).isEqualTo(reason);
-    verify(payments).hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId);
-    verify(provider, never()).confirm(any(), any(), any());
+    verify(payments).hasRetainedCancellationForPaidFailure(invoice, lifecycleRequestId);
+    verifyNoInteractions(provider);
+    verify(payments, never()).retainSignedSuccess(any(), any());
   }
 
   @Test

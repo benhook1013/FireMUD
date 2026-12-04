@@ -819,6 +819,51 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(checkout.confirmations()).isZero();
   }
 
+  @Test
+  void linkedCheckoutWithoutSignedSuccessCannotStartLifecycleReconciliation() throws Exception {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner(),
+            custodyRoot);
+    var confirmation = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    assertThat(count(c, "subscription_first_invoice_confirmations")).isOne();
+    assertThat(count(c, "subscription_first_invoice_success_evidence")).isZero();
+    var before = firstInvoiceImage(c);
+    var reads = f.transport().reads;
+
+    assertThatThrownBy(() ->
+            f.service()
+                .reconcile(
+                    confirmation.lifecycleRequestId(),
+                    f.creation().requestId(),
+                    confirmation.expectedRowVersion(),
+                    f.providerId(),
+                    null))
+        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
+        .hasMessageContaining("signed first");
+
+    assertThat(f.transport().reads).isEqualTo(reads);
+    assertThat(firstInvoiceImage(c)).isEqualTo(before);
+    assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
+    assertThat(count(c, "account_authority_outbox_events")).isZero();
+    assertThat(
+            one(
+                    c,
+                    "SELECT released_at FROM subscription_instrument_reservations WHERE request_id = ?",
+                    f.creation().requestId())
+                .get(0))
+        .isNull();
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void paidFirstInvoiceWithCanceledProviderKeepsCustodyAndRecordsOperatorWork(
@@ -904,6 +949,71 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();
     assertThat(count(c, "subscription_first_invoice_success_evidence")).isOne();
+
+    long failedVersion =
+        one(
+                c,
+                "SELECT row_version FROM subscription_lifecycle_operations WHERE request_id = ?",
+                paid.lifecycleRequestId())
+            .get(0, Long.class);
+    long currentVersion =
+        c.intents().findCurrentByTenant(f.creation().tenantId()).orElseThrow().rowVersion();
+    var request =
+        new Request(
+            UUID.randomUUID(),
+            paid.lifecycleRequestId(),
+            f.creation().requestId(),
+            paid.invoice().subscriptionId(),
+            f.creation().tenantId(),
+            failedVersion,
+            currentVersion,
+            f.creation().owner().accountUuid(),
+            UUID.randomUUID(),
+            "a".repeat(64),
+            UUID.randomUUID(),
+            "Audited synthetic paid cancellation");
+    var prepared = in(c, () -> f.owner().prepareTerminalResolution(request));
+    var canceledObservation = f.observer().observe(prepared.binding());
+    var resolved =
+        in(
+            c,
+            () ->
+                f.owner()
+                    .applyTerminalResolution(
+                        prepared,
+                        canceledObservation,
+                        target ->
+                            new AuthorizedActor(
+                                request.actorAccountId(),
+                                request.controlUiIssuanceOperationId(),
+                                request.controlUiTokenHash(),
+                                f.clock().instant())));
+    assertThat(resolved.outcome()).isEqualTo(Outcome.COMMITTED);
+    assertThat(
+            one(
+                    c,
+                    "SELECT released_at FROM subscription_instrument_reservations WHERE request_id = ?",
+                    f.creation().requestId())
+                .get(0))
+        .isNotNull();
+    assertThat(
+            one(
+                    c,
+                    "SELECT status FROM subscription_lifecycle_receipts WHERE request_id = ?",
+                    request.resolutionRequestId())
+                .get(0, String.class))
+        .isEqualTo("canceled");
+    assertThat(count(c, "subscription_first_invoice_completions")).isZero();
+
+    var stableReplay = owner.completeSigned(redelivery.payload(), redelivery.signature());
+    assertThat(stableReplay.state()).isEqualTo("CANCELED");
+    assertThat(stableReplay.requestId()).isEqualTo(paid.requestId());
+    var successor = replaceCanceledSubscription(f, request);
+    assertThat(successor.subscriptionId()).isNotEqualTo(paid.invoice().subscriptionId());
+    assertThat(owner.completeSigned(redelivery.payload(), redelivery.signature()))
+        .isEqualTo(stableReplay);
+    assertThat(count(c, "subscription_first_invoice_success_evidence")).isOne();
+    assertThat(checkout.confirmations()).isOne();
   }
 
   @Test
@@ -2056,24 +2166,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var sdk = f.fixture.observer().observe(prepared.binding());
     var committed =
         in(c, () -> owner.applyTerminalResolution(prepared, sdk, target -> authorized(f)));
-    var predecessor = c.intents().findCurrentByTenant(f.request.tenantId()).orElseThrow();
-    var successor =
-        in(
-            c,
-            () ->
-                c.intents()
-                    .retainPending(
-                        new AccountSubscriptionCreateRequest(
-                            UUID.randomUUID(),
-                            f.request.tenantId(),
-                            f.fixture.creation().owner(),
-                            f.fixture.creation().planCode(),
-                            f.fixture.instrument().instrumentUuid(),
-                            1,
-                            new ProducerEvidence(
-                                f.request.actorAccountId(), UUID.randomUUID(), DIGEST),
-                            new AccountSubscriptionCreateRequest.ReplacementFence(
-                                f.request.subscriptionId(), predecessor.rowVersion()))));
+    var successor = replaceCanceledSubscription(f.fixture(), f.request());
     List<String> retained = resolutionImage(c);
     var replay = in(c, () -> owner.prepareTerminalResolution(f.request));
     assertThat(replay.replayResult()).isEqualTo(committed);
@@ -2461,6 +2554,27 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             "Controlled canceled provider recovery");
     return new FailedResolution(
         f, request, failedImage(c, failed), count(c, "account_audit_outbox"));
+  }
+
+  private static AccountSubscriptionCreationRecord replaceCanceledSubscription(
+      Fixture f, Request request) {
+    Context c = f.context();
+    var predecessor = c.intents().findCurrentByTenant(request.tenantId()).orElseThrow();
+    return in(
+        c,
+        () ->
+            c.intents()
+                .retainPending(
+                    new AccountSubscriptionCreateRequest(
+                        UUID.randomUUID(),
+                        request.tenantId(),
+                        f.creation().owner(),
+                        f.creation().planCode(),
+                        f.instrument().instrumentUuid(),
+                        1,
+                        new ProducerEvidence(request.actorAccountId(), UUID.randomUUID(), DIGEST),
+                        new AccountSubscriptionCreateRequest.ReplacementFence(
+                            request.subscriptionId(), predecessor.rowVersion()))));
   }
 
   private static AuthorizedActor authorized(FailedResolution f) {
