@@ -344,8 +344,17 @@ public final class AccountHostingFirstInvoicePaymentService {
               candidate.invoice().providerSubscriptionId(),
               null);
       if (transition.outcome() == Outcome.TERMINAL_FAILURE) {
-        return new Completion(
-            terminalState(transition.reason()), candidate.requestId(), transition.reason());
+        String state = terminalState(transition.reason());
+        if (PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(transition.reason())
+            && Boolean.TRUE.equals(
+                transaction.execute(status ->
+                    payments.hasCommittedCancellationForPaidFailure(
+                        candidate.invoice(), lifecycleRequestId)))) {
+          // Match the owner view only when the exact audited cancellation and current receipt
+          // have committed for this paid-failure lifecycle operation.
+          state = "CANCELED";
+        }
+        return new Completion(state, candidate.requestId(), transition.reason());
       }
       if (transition.outcome() != Outcome.COMMITTED) {
         return new Completion("RECONCILING", candidate.requestId(), transition.reason());

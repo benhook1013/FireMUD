@@ -126,6 +126,18 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void verifiedNonSuccessEventHasNoFirstInvoiceCandidateAndCannotRetainSuccess() {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var event = mock(VerifiedEvent.class);
+    when(event.eventType()).thenReturn("invoice.paid");
+
+    assertThat(payments.candidateForSignedEvent(event)).isEmpty();
+    assertThatThrownBy(() -> payments.retainSignedSuccess(event, null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+  }
+
+  @Test
   void signedSuccessLookupSelectsOnlyTheExactRetainedFirstInvoiceIntent() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");

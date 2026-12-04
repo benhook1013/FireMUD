@@ -358,7 +358,17 @@ BEGIN
         RAISE EXCEPTION 'First invoice requires the exact current reserved instrument version'
             USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_current_wallet_version';
     END IF;
-    SELECT * INTO STRICT commercial FROM account_hosting_billing_policy_values WHERE provider_price_id = NEW.provider_price_id AND policy_version = NEW.billing_policy_version;
+    SELECT values_row.* INTO commercial
+        FROM account_hosting_billing_policy_current AS pointer
+        JOIN account_hosting_billing_policy_values AS values_row
+            USING (provider_price_id, policy_version)
+        WHERE pointer.provider_price_id = NEW.provider_price_id
+          AND pointer.policy_version = NEW.billing_policy_version
+        FOR SHARE OF pointer;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'First invoice requires the current commercial policy'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_current_commercial_policy';
+    END IF;
     IF current_row.status <> 'provisioning' OR current_row.superseded_at IS NOT NULL OR current_row.current_receipt_request_id IS NOT NULL
         OR (NEW.provider_price_id, NEW.provider_quantity) IS DISTINCT FROM (creation.provider_price_id, creation.provider_quantity)
         OR (NEW.provider_quantity, NEW.amount, NEW.currency) IS DISTINCT FROM (commercial.quantity, commercial.amount, commercial.currency)

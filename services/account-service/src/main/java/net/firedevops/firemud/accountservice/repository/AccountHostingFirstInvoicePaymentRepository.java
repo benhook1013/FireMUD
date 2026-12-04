@@ -764,7 +764,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
   public Optional<ConfirmationDispatch> candidateForSignedEvent(VerifiedEvent verified) {
     transaction();
-    if (!"payment_intent.succeeded".equals(verified.eventType())) throw refused();
+    // Other verified Stripe event types are valid inbox intake, but cannot identify a
+    // first-invoice success candidate. Keep the success evidence writer strict below.
+    if (!"payment_intent.succeeded".equals(verified.eventType())) return Optional.empty();
     String intent =
         JSON.readTree(verified.rawPayload()).path("data").path("object").path("id").asText();
     Record row =
