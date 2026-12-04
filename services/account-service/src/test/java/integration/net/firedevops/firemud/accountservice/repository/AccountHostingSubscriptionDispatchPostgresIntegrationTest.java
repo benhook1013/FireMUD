@@ -431,7 +431,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @ValueSource(booleans = {false, true})
   void cancellationReadTimeoutResumesExactPreparedLifecycleWithoutAnotherCreate(
       boolean canceledDuringCapture) {
-    Fixture f = fixture("1041.8");
+    Fixture f = fixture("1041");
     if (canceledDuringCapture) {
       f.transport().cancelOnSubscriptionRead = 2;
     } else {
@@ -884,12 +884,26 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         new DriverManagerDataSource(
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
     source.setSchema(schema);
-    migrate(source, schema, "1041");
     migrate(source, schema, null);
 
     var f =
         CanonicalHostingSubscriptionTestFixture.create(source).withCheckoutDirectory(custodyRoot);
     var linkedInvoice = f.firstInvoice();
+    var checkout =
+        f.dsl()
+            .fetchSingle(
+                """
+                SELECT i.checkout_transaction_id AS invoice_stamp,
+                    w.checkout_transaction_id AS work_stamp
+                FROM subscription_first_invoices i
+                JOIN subscription_provisioning_work w ON w.request_id = i.creation_request_id
+                    AND w.subscription_id = i.subscription_id
+                WHERE i.subscription_id = ?
+                """,
+                linkedInvoice.subscriptionId());
+    assertThat(checkout.get("invoice_stamp", Long.class)).isPositive();
+    assertThat(checkout.get("work_stamp", Long.class))
+        .isEqualTo(checkout.get("invoice_stamp", Long.class));
     long linkedVersion =
         f.dsl()
             .fetchSingle(
@@ -1293,63 +1307,6 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isEqualTo(3);
     assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_operator_outbox"))).isZero();
     assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
-  }
-
-  @Test
-  void retainedCheckoutSurvivesV1041_3Upgrade() {
-    Fixture f = fixture("1041.2");
-    seedBillingPolicy(f.dsl(), f.creation().planQuote());
-    var provisioning = migratedService(f);
-    var claim = claim(f, 1);
-    var awaiting =
-        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            provisioning.provision(claim, UUID.randomUUID(), UUID.randomUUID());
-    assertThat(awaiting.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
-
-    String workBefore =
-        f.dsl()
-            .fetchSingle(
-                "SELECT (to_jsonb(work) - 'checkout_transaction_id')::text || ':' "
-                    + "|| xmin::text "
-                    + "FROM subscription_provisioning_work work")
-            .get(0, String.class);
-    String invoiceBefore =
-        f.dsl()
-            .fetchSingle(
-                "SELECT (to_jsonb(invoice) - 'checkout_transaction_id')::text || ':' || xmin::text "
-                    + "FROM subscription_first_invoices invoice")
-            .get(0, String.class);
-
-    assertThat(migrate(f.source(), f.schema(), "1041.3").migrationsExecuted).isEqualTo(1);
-
-    assertThat(
-            f.dsl()
-                .fetchSingle(
-                    "SELECT (to_jsonb(work) - 'checkout_transaction_id')::text || ':' "
-                        + "|| xmin::text "
-                        + "FROM subscription_provisioning_work work")
-                .get(0, String.class))
-        .isEqualTo(workBefore);
-    assertThat(
-            f.dsl()
-                .fetchSingle(
-                    "SELECT (to_jsonb(invoice) - 'checkout_transaction_id')::text || ':' "
-                        + "|| xmin::text "
-                        + "FROM subscription_first_invoices invoice")
-                .get(0, String.class))
-        .isEqualTo(invoiceBefore);
-    var retained =
-        f.dsl()
-            .fetchSingle(
-                "SELECT work.phase, work.checkout_transaction_id AS work_transaction_id, "
-                    + "invoice.checkout_transaction_id AS invoice_transaction_id "
-                    + "FROM subscription_provisioning_work work "
-                    + "JOIN subscription_first_invoices invoice USING (subscription_id)");
-    assertThat(retained.get("phase", String.class)).isEqualTo("AWAITING_PAYMENT");
-    assertThat(retained.get("work_transaction_id")).isNull();
-    assertThat(retained.get("invoice_transaction_id")).isNull();
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoice_dispatches"))).isZero();
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_first_invoice_completions"))).isZero();
   }
 
   @Test

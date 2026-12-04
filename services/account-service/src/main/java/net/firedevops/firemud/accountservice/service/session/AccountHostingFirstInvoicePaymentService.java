@@ -128,16 +128,15 @@ public final class AccountHostingFirstInvoicePaymentService {
     return payments
         .retainedSuccess(invoice.subscriptionId())
         .map(success -> {
-          if (success.terminalFailure()
-              && PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(success.failureReason())) {
-            return canceled
-                    && payments.hasCommittedCancellationForPaidFailure(
-                        invoice, success.lifecycleRequestId())
-                ? "CANCELED"
-                : "OPERATOR_RECONCILIATION_REQUIRED";
+          if (!success.terminalFailure()) return "RECONCILING";
+          if (canceled
+              && payments.hasCommittedCancellationForPaidFailure(
+                  invoice, success.lifecycleRequestId())) {
+            return "CANCELED";
           }
-          if (canceled) return "CANCELED";
-          return success.terminalFailure() ? "OPERATOR_RECONCILIATION_REQUIRED" : "RECONCILING";
+          return canceled || PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(success.failureReason())
+              ? "OPERATOR_RECONCILIATION_REQUIRED"
+              : "TERMINAL_FAILURE";
         })
         .orElse(canceled ? "CANCELED" : "AWAITING_PAYMENT");
   }

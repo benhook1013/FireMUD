@@ -480,7 +480,10 @@ class StripeHostingFirstInvoicePaymentClientTest {
             client(transport)
                 .confirm(
                     dispatch(),
-                    StripeHostingFirstInvoicePaymentClientTest::claim,
+                    () -> {
+                      throw new AssertionError(
+                          "Mismatched provider evidence must not claim the command");
+                    },
                     claim -> BEARER_EXPIRES_AT))
         .isInstanceOf(IllegalStateException.class);
     assertThat(transport.methods).containsExactly(RequestMethod.GET);

@@ -60,16 +60,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   private final StripeHostingWebhookVerifier verifier = mock(StripeHostingWebhookVerifier.class);
   private final AccountHostingSubscriptionLifecycleService lifecycle =
       mock(AccountHostingSubscriptionLifecycleService.class);
+  private final LocalTransactions transactions = new LocalTransactions();
   private final AccountHostingFirstInvoicePaymentService service =
       new AccountHostingFirstInvoicePaymentService(
-          actors,
-          reauthentication,
-          payments,
-          inbox,
-          provider,
-          verifier,
-          lifecycle,
-          new LocalTransactions());
+          actors, reauthentication, payments, inbox, provider, verifier, lifecycle, transactions);
 
   @AfterEach
   void clearAmbient() {
@@ -143,8 +137,19 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.classifySignedEvent(event))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
+    var initialReceiptTransaction = new AtomicReference<Object>();
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
-        .thenReturn(false, receiptReadable);
+        .thenAnswer(call -> {
+          assertThat(transactions.currentTransaction).isNotNull();
+          initialReceiptTransaction.set(transactions.currentTransaction);
+          return false;
+        })
+        .thenAnswer(call -> {
+          assertThat(transactions.currentTransaction)
+              .isNotNull()
+              .isNotSameAs(initialReceiptTransaction.get());
+          return receiptReadable;
+        });
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(provider.observe(invoice)).thenReturn(observed);
     when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
@@ -158,7 +163,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             expectedVersion,
             invoice.providerSubscriptionId(),
             null))
-        .thenReturn(committed);
+        .thenAnswer(call -> {
+          assertThat(transactions.currentTransaction).isNull();
+          return committed;
+        });
     UUID subscriptionId = invoice.subscriptionId();
 
     if (receiptReadable) {
@@ -311,8 +319,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verifyNoInteractions(reauthentication, provider, lifecycle);
   }
 
-  @Test
-  void ownerReadsPaidCancellationAndItsCommittedResolutionWithoutProviderWork() {
+  @ParameterizedTest
+  @CsvSource({
+    PAID_FIRST_INVOICE_PROVIDER_CANCELED + ", OPERATOR_RECONCILIATION_REQUIRED",
+    "ATTEMPT_OR_STALL_BUDGET, TERMINAL_FAILURE"
+  })
+  void ownerReadsPaidCancellationAndItsCommittedResolutionWithoutProviderWork(
+      String failureReason, String unresolvedState) {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     UUID subscriptionId = invoice.subscriptionId();
@@ -334,11 +347,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             Optional.empty(),
             Optional.of(new RetainedSuccess(confirmationId, lifecycleRequestId, false, null)),
             Optional.of(
-                new RetainedSuccess(
-                    confirmationId,
-                    lifecycleRequestId,
-                    true,
-                    PAID_FIRST_INVOICE_PROVIDER_CANCELED)));
+                new RetainedSuccess(confirmationId, lifecycleRequestId, true, failureReason)));
     when(payments.hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId))
         .thenReturn(false, true);
 
@@ -346,7 +355,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .isEqualTo("AWAITING_PAYMENT");
     assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("RECONCILING");
     var held = service.describeOwner("bearer", subscriptionId);
-    assertThat(held.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
+    assertThat(held.state()).isEqualTo(unresolvedState);
     assertThat(held.confirmationRequestId()).isEqualTo(confirmationId);
     verify(payments, never()).hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId);
 
@@ -1072,6 +1081,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   private static final class LocalTransactions extends AbstractPlatformTransactionManager {
+    private transient Object currentTransaction;
     private boolean signedSuccessPending;
     private boolean signedSuccessCommitted;
 
@@ -1081,7 +1091,14 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     }
 
     @Override
-    protected void doBegin(Object transaction, TransactionDefinition definition) {}
+    protected void doBegin(Object transaction, TransactionDefinition definition) {
+      currentTransaction = transaction;
+    }
+
+    @Override
+    protected void doCleanupAfterCompletion(Object transaction) {
+      currentTransaction = null;
+    }
 
     @Override
     protected void doCommit(DefaultTransactionStatus status) {

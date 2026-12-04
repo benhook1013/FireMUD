@@ -119,7 +119,9 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
     byte[] retainedDemoEvent = retainedDemoEventRow.get(0, byte[].class);
 
     f.awaitFirstInvoice();
-    assertThat(oldSelection.matches(c.select().checkpoint())).isTrue();
+    SourceSelection awaiting = c.select();
+    assertThat(awaiting.kind()).isEqualTo(SourceKind.NON_PAID_DEMO);
+    assertThat(oldSelection.matches(awaiting.checkpoint())).isTrue();
 
     UUID paidRequest = c.activatePaid();
     int providerReads = f.transport().reads();

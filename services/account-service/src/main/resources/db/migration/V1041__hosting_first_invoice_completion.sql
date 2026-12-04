@@ -54,6 +54,7 @@ CREATE TABLE subscription_first_invoices (
     captured_at TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL CHECK (expires_at > captured_at),
     tuple_digest VARCHAR(71) NOT NULL CHECK (tuple_digest ~ '^sha256:[0-9a-f]{64}$'),
+    checkout_transaction_id BIGINT,
     UNIQUE (subscription_id, tuple_digest),
     FOREIGN KEY (provider_price_id, billing_policy_version) REFERENCES account_hosting_billing_policy_values(provider_price_id, policy_version) ON DELETE RESTRICT,
     FOREIGN KEY (provider_subscription_id, subscription_id) REFERENCES subscription_provider_history(provider_subscription_id, subscription_id) ON DELETE RESTRICT
@@ -129,8 +130,13 @@ CREATE TABLE subscription_first_invoice_completions (
     committed_transaction_id BIGINT NOT NULL DEFAULT txid_current(),
     FOREIGN KEY (request_id, subscription_id) REFERENCES subscription_first_invoice_success_evidence(request_id, subscription_id) ON DELETE RESTRICT
 );
+ALTER TABLE subscription_provisioning_work ADD COLUMN checkout_transaction_id BIGINT;
+
+CREATE INDEX idx_first_invoice_wallet_checkout_transaction
+    ON subscription_first_invoices (checkout_transaction_id, payment_instrument_id);
+
 -- [jooq ignore start]
-CREATE FUNCTION account_first_invoice_authorization_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION account_first_invoice_authorization_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE consent subscription_first_invoice_confirmations%ROWTYPE; auth account_recent_reauthentication_evidence%ROWTYPE; invoice subscription_first_invoices%ROWTYPE; current_row RECORD; latest BIGINT;
 BEGIN
     SELECT * INTO STRICT invoice FROM subscription_first_invoices WHERE subscription_id = NEW.subscription_id;
@@ -145,7 +151,10 @@ BEGIN
         OR current_row.row_version <> consent.expected_row_version
         OR current_row.provider_subscription_id IS DISTINCT FROM invoice.provider_subscription_id
         OR NEW.authorization_version <> latest + 1
-        OR (NEW.authorization_version = 1 AND (NEW.authorization_request_id <> NEW.request_id OR NEW.reauthentication_evidence_id <> consent.reauthentication_evidence_id OR consent.created_transaction_id <> txid_current()))
+        OR (NEW.authorization_version = 1 AND (NEW.authorization_request_id <> NEW.request_id
+            OR NEW.reauthentication_evidence_id <> consent.reauthentication_evidence_id
+            OR consent.created_transaction_id <> txid_current()
+            OR NEW.valid_until > consent.valid_until))
         OR (NEW.authorization_version > 1 AND NEW.authorization_request_id = NEW.request_id)
         OR auth.account_uuid <> consent.account_uuid OR auth.purpose <> 'HOSTING_FIRST_INVOICE_PAYMENT'
         OR auth.creation_operation_id <> NEW.authorization_request_id
@@ -253,13 +262,13 @@ BEGIN
       FROM account_billing_reauthentication_policy_current current
       JOIN account_billing_reauthentication_policy_values value
         ON value.policy_scope = current.policy_scope AND value.policy_version = current.policy_version
-      WHERE current.policy_scope = 'PLATFORM';
+      WHERE current.policy_scope = 'PLATFORM' FOR SHARE OF current;
     SELECT value.policy_version, value.recent_age_seconds, value.max_clock_skew_seconds
       INTO deployment_row
       FROM account_billing_reauthentication_policy_current current
       JOIN account_billing_reauthentication_policy_values value
         ON value.policy_scope = current.policy_scope AND value.policy_version = current.policy_version
-      WHERE current.policy_scope = 'DEPLOYMENT';
+      WHERE current.policy_scope = 'DEPLOYMENT' FOR SHARE OF current;
     ELSE
     SELECT value.policy_version, value.recent_age_seconds, value.max_clock_skew_seconds
       INTO platform_row
@@ -337,12 +346,17 @@ END;
 $$;
 CREATE TRIGGER hosting_billing_current_monotonic BEFORE UPDATE ON account_hosting_billing_policy_current
     FOR EACH ROW EXECUTE FUNCTION account_hosting_billing_policy_current_guard();
-CREATE FUNCTION account_first_invoice_source_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION account_first_invoice_source_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE current_row subscription%ROWTYPE; creation subscription_create_operations%ROWTYPE; wallet payment_instrument%ROWTYPE; commercial account_hosting_billing_policy_values%ROWTYPE;
 BEGIN
     SELECT * INTO STRICT current_row FROM subscription WHERE subscription_id = NEW.subscription_id FOR UPDATE;
     SELECT * INTO STRICT creation FROM subscription_create_operations WHERE request_id = current_row.creation_request_id;
-    SELECT * INTO STRICT wallet FROM payment_instrument WHERE instrument_uuid = current_row.payment_instrument_id;
+    SELECT * INTO STRICT wallet FROM payment_instrument
+        WHERE instrument_uuid = current_row.payment_instrument_id FOR SHARE;
+    IF wallet.row_version IS DISTINCT FROM creation.reserved_instrument_version THEN
+        RAISE EXCEPTION 'First invoice requires the exact current reserved instrument version'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_current_wallet_version';
+    END IF;
     SELECT * INTO STRICT commercial FROM account_hosting_billing_policy_values WHERE provider_price_id = NEW.provider_price_id AND policy_version = NEW.billing_policy_version;
     IF current_row.status <> 'provisioning' OR current_row.superseded_at IS NOT NULL OR current_row.current_receipt_request_id IS NOT NULL
         OR (NEW.provider_price_id, NEW.provider_quantity) IS DISTINCT FROM (creation.provider_price_id, creation.provider_quantity)
@@ -357,6 +371,25 @@ BEGIN
 END;
 $$;
 CREATE TRIGGER first_invoice_source BEFORE INSERT ON subscription_first_invoices FOR EACH ROW EXECUTE FUNCTION account_first_invoice_source_guard();
+
+-- A wallet mutation in the custody-writing transaction can bypass its own row lock.
+-- Check the transaction stamp directly so later observations may still advance the wallet.
+CREATE FUNCTION account_first_invoice_wallet_update_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM subscription_first_invoices
+        WHERE payment_instrument_id = OLD.instrument_uuid
+          AND checkout_transaction_id = txid_current()
+    ) THEN
+        RAISE EXCEPTION 'Reserved instrument version cannot advance in the first-invoice custody transaction'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_current_wallet_version';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER first_invoice_wallet_update BEFORE UPDATE OF row_version ON payment_instrument
+    FOR EACH ROW WHEN (OLD.row_version IS DISTINCT FROM NEW.row_version)
+    EXECUTE FUNCTION account_first_invoice_wallet_update_guard();
 CREATE FUNCTION account_first_invoice_consent_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE auth account_recent_reauthentication_evidence%ROWTYPE; invoice subscription_first_invoices%ROWTYPE; current_row RECORD;
 BEGIN
@@ -403,6 +436,41 @@ BEGIN
 END;
 $$;
 CREATE TRIGGER first_invoice_completion BEFORE INSERT ON subscription_first_invoice_completions FOR EACH ROW EXECUTE FUNCTION account_first_invoice_completion_guard();
+
+CREATE FUNCTION account_first_invoice_completion_audit_identity_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    audit_identity JSONB;
+    expected_identity JSONB;
+BEGIN
+    SELECT jsonb_build_object(
+               'checkoutRequestId', payload.value->'checkoutRequestId',
+               'subscriptionId', payload.value->'subscriptionId',
+               'invoiceId', payload.value->'invoiceId',
+               'paymentIntentId', payload.value->'paymentIntentId'),
+           jsonb_build_object(
+               'checkoutRequestId', consent.request_id::TEXT,
+               'subscriptionId', consent.subscription_id::TEXT,
+               'invoiceId', invoice.invoice_id,
+               'paymentIntentId', invoice.payment_intent_id)
+      INTO audit_identity, expected_identity
+      FROM subscription_first_invoice_confirmations consent
+      JOIN subscription_first_invoices invoice
+        ON (invoice.subscription_id, invoice.tuple_digest) = (consent.subscription_id, consent.tuple_digest)
+      JOIN account_audit_outbox audit ON audit.audit_event_id = NEW.audit_event_id
+      CROSS JOIN LATERAL (SELECT audit.payload::JSONB AS value) payload
+     WHERE consent.request_id = NEW.request_id
+       AND consent.subscription_id = NEW.subscription_id;
+    IF NOT FOUND OR audit_identity IS DISTINCT FROM expected_identity THEN
+        RAISE EXCEPTION 'First-invoice completion audit requires exact checkout and provider identifiers'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_completion_audit_identity';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER first_invoice_completion_audit_identity
+    BEFORE INSERT ON subscription_first_invoice_completions
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_completion_audit_identity_guard();
 -- The original provisioning claim and a later signed first-invoice fulfillment are distinct
 -- operations. Neither a provider read nor a NULL provisioning attempt is completion evidence.
 CREATE OR REPLACE FUNCTION account_subscription_provisioning_confirmed_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -413,7 +481,10 @@ BEGIN
         SELECT 1 FROM subscription_lifecycle_operations operation
         JOIN subscription_lifecycle_receipts receipt USING (request_id, subscription_id)
         WHERE operation.creation_request_id = work.request_id AND operation.subscription_id = work.subscription_id
-            AND operation.provisioning_attempt_id = work.last_attempt_id AND operation.state = 'COMMITTED')
+            AND operation.provisioning_attempt_id = work.last_attempt_id AND operation.state = 'COMMITTED'
+            AND NOT EXISTS (
+                SELECT 1 FROM subscription_first_invoices invoice
+                WHERE invoice.creation_request_id = work.request_id AND invoice.subscription_id = work.subscription_id))
         AND NOT EXISTS (
             SELECT 1 FROM subscription_first_invoices invoice
             JOIN subscription_first_invoice_confirmations consent
@@ -458,7 +529,8 @@ BEGIN
             RAISE EXCEPTION 'Provisioning work must start unclaimed' USING ERRCODE = '23514';
         END IF;
     ELSE
-        IF OLD.phase IN ('CONFIRMED','BILLING_RECONCILIATION_TERMINAL_FAILURE') OR (OLD.phase = 'AWAITING_PAYMENT' AND NEW.phase NOT IN ('CONFIRMED','BILLING_RECONCILIATION_TERMINAL_FAILURE'))
+        IF OLD.phase IN ('CONFIRMED','BILLING_RECONCILIATION_TERMINAL_FAILURE')
+            OR (OLD.phase = 'AWAITING_PAYMENT' AND NEW.phase <> 'CONFIRMED')
             OR (NEW.request_id, NEW.subscription_id, NEW.max_attempts, NEW.max_stalled_attempts,
                 NEW.lease_millis, NEW.backoff_millis, NEW.deadline_at)
                 IS DISTINCT FROM (OLD.request_id, OLD.subscription_id, OLD.max_attempts, OLD.max_stalled_attempts,
@@ -493,6 +565,266 @@ END;
 $$;
 CREATE CONSTRAINT TRIGGER first_invoice_link AFTER INSERT ON subscription_first_invoices
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION account_first_invoice_link_consistency();
+
+CREATE FUNCTION account_first_invoice_checkout_stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_TABLE_NAME = 'subscription_first_invoices' THEN
+        NEW.checkout_transaction_id := txid_current();
+    ELSIF TG_OP = 'INSERT' THEN
+        NEW.checkout_transaction_id := NULL;
+    ELSIF OLD.phase <> 'AWAITING_PAYMENT' AND NEW.phase = 'AWAITING_PAYMENT' THEN
+        NEW.checkout_transaction_id := txid_current();
+    ELSE
+        NEW.checkout_transaction_id := OLD.checkout_transaction_id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER first_invoice_checkout_stamp
+    BEFORE INSERT ON subscription_first_invoices
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_checkout_stamp();
+
+CREATE TRIGGER provisioning_checkout_stamp
+    BEFORE INSERT OR UPDATE ON subscription_provisioning_work
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_checkout_stamp();
+
+-- The invoice source trigger already checks the full reserved creation and billing tuple.
+-- Validate its exact work and provider binding when both writes are visible.
+CREATE FUNCTION account_first_invoice_checkout_custody() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE checkout_request_id UUID;
+BEGIN
+    IF TG_TABLE_NAME = 'subscription_first_invoices' THEN
+        checkout_request_id := NEW.creation_request_id;
+    ELSE
+        checkout_request_id := NEW.request_id;
+        IF OLD.phase <> 'CLAIMED' THEN
+            RAISE EXCEPTION 'Checkout custody requires claimed provisioning work'
+                USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_checkout_custody';
+        END IF;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM subscription_first_invoices invoice
+        JOIN subscription_provisioning_work work
+            ON (work.request_id, work.subscription_id) = (invoice.creation_request_id, invoice.subscription_id)
+        JOIN subscription current_subscription
+            ON (current_subscription.subscription_id, current_subscription.creation_request_id,
+                current_subscription.provider_subscription_id)
+                = (invoice.subscription_id, invoice.creation_request_id, invoice.provider_subscription_id)
+        JOIN subscription_provider_history provider
+            ON (provider.provider_subscription_id, provider.subscription_id, provider.request_id)
+                = (invoice.provider_subscription_id, invoice.subscription_id, invoice.creation_request_id)
+        WHERE invoice.subscription_id = NEW.subscription_id
+            AND invoice.creation_request_id = checkout_request_id
+            AND invoice.checkout_transaction_id = txid_current()
+            AND work.checkout_transaction_id = txid_current()
+            AND work.phase = 'AWAITING_PAYMENT'
+            AND work.last_attempt_id IS NOT NULL
+            AND current_subscription.status = 'provisioning'
+            AND current_subscription.superseded_at IS NULL
+            AND current_subscription.current_receipt_request_id IS NULL
+            AND provider.role = 'canonical'
+            AND provider.evidence_digest = invoice.tuple_digest
+    ) THEN
+        RAISE EXCEPTION 'First invoice and exact awaiting-payment custody must commit together'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_checkout_custody';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER first_invoice_checkout_custody
+    AFTER INSERT ON subscription_first_invoices
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_checkout_custody();
+
+CREATE CONSTRAINT TRIGGER provisioning_checkout_custody
+    AFTER UPDATE ON subscription_provisioning_work
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (OLD.phase <> 'AWAITING_PAYMENT' AND NEW.phase = 'AWAITING_PAYMENT')
+    EXECUTE FUNCTION account_first_invoice_checkout_custody();
+
+CREATE FUNCTION account_first_invoice_checkout_version() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM subscription current_subscription
+        WHERE current_subscription.subscription_id = NEW.subscription_id
+            AND current_subscription.creation_request_id = NEW.request_id
+            AND current_subscription.row_version - 1 = NEW.subscription_row_version
+    ) THEN
+        RAISE EXCEPTION 'First invoice checkout requires the exact claim successor version'
+            USING ERRCODE = '23514', CONSTRAINT = 'provisioning_checkout_exact_version';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER provisioning_checkout_exact_version
+    AFTER UPDATE ON subscription_provisioning_work
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (OLD.phase <> 'AWAITING_PAYMENT' AND NEW.phase = 'AWAITING_PAYMENT')
+    EXECUTE FUNCTION account_first_invoice_checkout_version();
+
+-- A provider mapping and invoice both require the exact retained original dispatch.
+CREATE OR REPLACE FUNCTION account_subscription_provider_history_source_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    current_row subscription%ROWTYPE;
+BEGIN
+    SELECT * INTO STRICT current_row FROM subscription WHERE subscription_id = NEW.subscription_id FOR UPDATE;
+    IF current_row.status = 'canceled' OR current_row.superseded_at IS NOT NULL
+        OR EXISTS (SELECT 1 FROM subscription_provider_terminal_resolutions WHERE subscription_id = NEW.subscription_id) THEN
+        RAISE EXCEPTION 'Terminal subscription cannot acquire a new provider mapping' USING ERRCODE = '23514';
+    END IF;
+
+    IF NEW.operation_kind = 'SUBSCRIPTION_PROVISIONING' AND NEW.role = 'canonical' THEN
+        IF current_row.status <> 'provisioning' OR NOT EXISTS (
+                SELECT 1
+                FROM subscription_provider_dispatch_claim dispatch
+                WHERE dispatch.creation_request_id = NEW.request_id
+                    AND dispatch.subscription_id = NEW.subscription_id
+                    AND dispatch.provider_operation_id = NEW.provider_operation_id
+                    AND dispatch.first_attempt_id IS NOT NULL
+            ) THEN
+            RAISE EXCEPTION 'Canonical provisioning provider mapping requires the exact live dispatch claim'
+                USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_provider_link_custody';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- V1032 binds the dispatch to the exact creation, provider operation and first attempt.
+-- Existing checkout constraint triggers retain their independent same-transaction custody checks.
+CREATE FUNCTION account_first_invoice_dispatch_checkout_custody() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM subscription_provider_dispatch_claim dispatch
+        WHERE dispatch.creation_request_id = NEW.creation_request_id
+            AND dispatch.subscription_id = NEW.subscription_id
+            AND dispatch.first_attempt_id IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'First invoice custody requires the exact original provider dispatch claim'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_provider_link_custody';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER first_invoice_dispatch_checkout_custody
+    BEFORE INSERT ON subscription_first_invoices
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_dispatch_checkout_custody();
+
+-- Require exact checkout custody when writing a canonical provider link in provisioning.
+CREATE FUNCTION account_first_invoice_provider_link_custody() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    target_request_id UUID;
+    target_subscription_id UUID;
+    target_provider_subscription_id TEXT;
+    current_row subscription%ROWTYPE;
+BEGIN
+    IF TG_TABLE_NAME = 'subscription_provider_history' THEN
+        IF NEW.operation_kind <> 'SUBSCRIPTION_PROVISIONING' OR NEW.role <> 'canonical' THEN
+            RETURN NULL;
+        END IF;
+        target_request_id := NEW.request_id;
+        target_subscription_id := NEW.subscription_id;
+        target_provider_subscription_id := NEW.provider_subscription_id;
+    ELSE
+        IF NEW.provider_subscription_id IS NULL
+            OR OLD.provider_subscription_id IS NOT DISTINCT FROM NEW.provider_subscription_id THEN
+            RETURN NULL;
+        END IF;
+        target_request_id := NEW.creation_request_id;
+        target_subscription_id := NEW.subscription_id;
+        target_provider_subscription_id := NEW.provider_subscription_id;
+    END IF;
+
+    SELECT * INTO STRICT current_row
+        FROM subscription WHERE subscription_id = target_subscription_id;
+    IF current_row.status <> 'provisioning' THEN
+        RETURN NULL;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM subscription_first_invoices invoice
+        JOIN subscription_provisioning_work work
+            ON (work.request_id, work.subscription_id)
+                = (invoice.creation_request_id, invoice.subscription_id)
+        JOIN subscription_provisioning_attempts attempt
+            ON (attempt.attempt_id, attempt.request_id, attempt.subscription_id,
+                attempt.claimed_row_version)
+                = (work.last_attempt_id, work.request_id, work.subscription_id,
+                    work.subscription_row_version)
+        JOIN subscription_provider_history provider
+            ON (provider.provider_subscription_id, provider.subscription_id, provider.request_id)
+                = (invoice.provider_subscription_id, invoice.subscription_id, invoice.creation_request_id)
+        JOIN subscription current_subscription
+            ON (current_subscription.subscription_id, current_subscription.creation_request_id,
+                current_subscription.provider_subscription_id)
+                = (invoice.subscription_id, invoice.creation_request_id, invoice.provider_subscription_id)
+        WHERE invoice.creation_request_id = target_request_id
+            AND invoice.subscription_id = target_subscription_id
+            AND invoice.provider_subscription_id = target_provider_subscription_id
+            AND provider.operation_kind = 'SUBSCRIPTION_PROVISIONING'
+            AND provider.role = 'canonical'
+            AND provider.evidence_digest = invoice.tuple_digest
+            AND work.phase = 'AWAITING_PAYMENT'
+            AND work.last_attempt_id IS NOT NULL
+            AND work.checkout_transaction_id = txid_current()
+            AND invoice.checkout_transaction_id = txid_current()
+            AND current_subscription.status = 'provisioning'
+            AND current_subscription.superseded_at IS NULL
+    ) THEN
+        RAISE EXCEPTION 'Canonical provisioning provider linkage must commit with exact first-invoice checkout'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_provider_link_custody';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER first_invoice_provider_history_custody
+    AFTER INSERT ON subscription_provider_history
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (NEW.operation_kind = 'SUBSCRIPTION_PROVISIONING' AND NEW.role = 'canonical')
+    EXECUTE FUNCTION account_first_invoice_provider_link_custody();
+
+CREATE CONSTRAINT TRIGGER first_invoice_subscription_link_custody
+    AFTER UPDATE ON subscription
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (OLD.provider_subscription_id IS DISTINCT FROM NEW.provider_subscription_id
+        AND NEW.provider_subscription_id IS NOT NULL)
+    EXECUTE FUNCTION account_first_invoice_provider_link_custody();
+
+CREATE FUNCTION account_first_invoice_initial_consent_custody() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM subscription_first_invoice_confirmations consent
+        JOIN subscription_first_invoice_dispatches dispatch
+            ON (dispatch.request_id, dispatch.subscription_id)
+                = (consent.request_id, consent.subscription_id)
+        JOIN subscription_first_invoice_authorizations auth
+            ON (auth.authorization_request_id, auth.request_id, auth.subscription_id)
+                = (consent.request_id, consent.request_id, consent.subscription_id)
+        WHERE consent.request_id = NEW.request_id
+            AND consent.subscription_id = NEW.subscription_id
+            AND consent.created_transaction_id = txid_current()
+            AND dispatch.created_transaction_id = txid_current()
+            AND auth.authorization_version = 1
+            AND auth.reauthentication_evidence_id = consent.reauthentication_evidence_id
+            AND auth.created_transaction_id = txid_current()
+    ) THEN
+        RAISE EXCEPTION 'Initial first-invoice consent must commit with its exact dispatch and authorization version 1'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_initial_consent_custody';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER first_invoice_initial_consent_custody
+    AFTER INSERT ON subscription_first_invoice_confirmations
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_initial_consent_custody();
 CREATE FUNCTION account_first_invoice_dispatch_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE consent subscription_first_invoice_confirmations%ROWTYPE;
 BEGIN
@@ -532,6 +864,28 @@ END;
 $$;
 CREATE TRIGGER first_invoice_success BEFORE INSERT ON subscription_first_invoice_success_evidence
     FOR EACH ROW EXECUTE FUNCTION account_first_invoice_success_guard();
+
+CREATE FUNCTION account_first_invoice_success_chronology() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    -- Stripe's signed creation time has second precision, as does the owner comparison.
+    IF NOT EXISTS (
+        SELECT 1 FROM stripe_event_inbox intake
+        JOIN subscription_first_invoice_confirmations consent
+            ON (consent.request_id, consent.subscription_id, consent.tuple_digest)
+                = (NEW.request_id, NEW.subscription_id, NEW.tuple_digest)
+        WHERE intake.provider_event_id = NEW.provider_event_id
+            AND intake.provider_created_at_epoch_seconds >= floor(extract(epoch FROM consent.consented_at))
+    ) THEN
+        RAISE EXCEPTION 'First invoice success requires signed payment at or after exact checkout consent'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_success_chronology';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER first_invoice_success_chronology
+    BEFORE INSERT ON subscription_first_invoice_success_evidence
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_success_chronology();
 CREATE FUNCTION account_first_invoice_active_receipt_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.status IN ('trialing','active','past_due','grace') AND NOT EXISTS (SELECT 1 FROM subscription_first_invoice_completions WHERE subscription_id = NEW.subscription_id)
@@ -545,5 +899,31 @@ END;
 $$;
 CREATE TRIGGER first_invoice_active_receipt BEFORE INSERT ON subscription_lifecycle_receipts
     FOR EACH ROW EXECUTE FUNCTION account_first_invoice_active_receipt_guard();
+
+CREATE FUNCTION account_first_invoice_receipt_completion_consistency() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.status IN ('trialing', 'active', 'past_due', 'grace') AND EXISTS (
+        SELECT 1 FROM subscription_first_invoice_confirmations c
+        WHERE c.subscription_id = NEW.subscription_id AND c.lifecycle_request_id = NEW.request_id
+    ) AND NOT EXISTS (
+        SELECT 1 FROM subscription_first_invoice_completions c
+        JOIN subscription_first_invoices i USING (subscription_id)
+        JOIN subscription_provisioning_work w
+            ON w.request_id = i.creation_request_id AND w.subscription_id = i.subscription_id
+        WHERE c.subscription_id = NEW.subscription_id AND c.lifecycle_request_id = NEW.request_id
+            AND c.receipt_digest = NEW.receipt_digest
+            AND c.committed_transaction_id = NEW.committed_transaction_id
+            AND w.phase = 'CONFIRMED'
+    ) THEN
+        RAISE EXCEPTION 'First authorizing hosting receipt requires same-transaction checkout completion'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_receipt_completion_consistency';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE CONSTRAINT TRIGGER first_invoice_receipt_completion_consistency
+    AFTER INSERT ON subscription_lifecycle_receipts
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_receipt_completion_consistency();
 -- [jooq ignore stop]
 COMMENT ON TABLE subscription_first_invoices IS 'Immutable provider-linked awaiting-payment evidence only; does not authorize hosting. Retention/deletion/backup registration gates remain held.';
