@@ -196,9 +196,10 @@ class AccountTenantCapacityOwnerTest {
             f.clock,
             "prod");
     String peer = f.request.evidence().callerWorkload();
-    var invocation =
-        new FutureTask<>(() -> {
-          try (var caller = controlledDeadline(new AtomicLong())) {
+    var elapsed = new AtomicLong();
+    try (var caller = controlledDeadline(elapsed)) {
+      var invocation =
+          new FutureTask<>(() -> {
             caller
                 .withValue(marker, "caller")
                 .run(() ->
@@ -212,15 +213,16 @@ class AccountTenantCapacityOwnerTest {
                             failure ->
                                 assertThat(failure.code())
                                     .isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE)));
-          }
-          return null;
-        });
-    Thread.ofPlatform().daemon(true).start(invocation);
-    try {
+            return null;
+          });
+      Thread.ofPlatform().daemon(true).start(invocation);
       assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(borrowerMarker.get()).isEqualTo("caller");
-      // Distinguish the 1.9 second caller deadline from the five second local transaction cap.
-      invocation.get(3, TimeUnit.SECONDS);
+      elapsed.set(TimeUnit.SECONDS.toNanos(2));
+      assertThat(caller.getDeadline().isExpired()).isTrue();
+      // Deliver the caller's deadline cancellation while the connection borrow is still blocked.
+      caller.cancel(null);
+      invocation.get(1, TimeUnit.SECONDS);
       assertThat(closed.getCount()).isEqualTo(1);
     } finally {
       allowBorrow.release();

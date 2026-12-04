@@ -24,7 +24,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -520,29 +519,57 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void sourceReadCannotRenewAnOperationThatExpiredBeforeChannelDispatch() throws Exception {
     var fixture = new Fixture();
-    var sourceFinished = new CountDownLatch(1);
+    var sourceEntered = new CountDownLatch(1);
+    var cutoffAdvanced = new CountDownLatch(1);
+    var tickerMillis = new AtomicLong();
+    fixture.controlledTickerMillis = tickerMillis;
     fixture.onSourceRead =
         () -> {
-          try {
-            // Consume the actual admitted budget during the source read with the wall clock fixed.
-            var cutoff = fixture.readDeadline.get();
-            long remaining;
-            while ((remaining = cutoff.timeRemaining(TimeUnit.NANOSECONDS)) > 0L
-                && !Thread.currentThread().isInterrupted()) {
-              LockSupport.parkNanos(remaining);
-            }
-          } finally {
-            sourceFinished.countDown();
-          }
+          sourceEntered.countDown();
+          tickerMillis.set(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS + 1L);
+          cutoffAdvanced.countDown();
         };
+    var watchdog = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    try {
+      var observation = watchdog.submit(() -> fixture.observe(NOW + 1_000L));
+      assertThat(sourceEntered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(cutoffAdvanced.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> observation.get(2, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(
+              CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
+      assertThat(fixture.readDeadline.get().isExpired()).isTrue();
+      assertThat(fixture.now).hasValue(NOW);
+      assertThat(fixture.sourceReads).hasValue(1);
+      assertThat(fixture.channelCalls).hasValue(0);
+    } finally {
+      watchdog.shutdownNow();
+      assertThat(watchdog.awaitTermination(2, TimeUnit.SECONDS))
+          .as("observation watchdog exits after controlled expiry")
+          .isTrue();
+    }
+  }
+
+  @Test
+  void wallClockStepBackDuringExpiryProjectionRefusesBeforeAttestorDispatch() {
+    var fixture = new Fixture();
+    var projectionSamples = new AtomicInteger();
+    var stepBackArmed = new java.util.concurrent.atomic.AtomicBoolean();
+    when(fixture.clock.millis())
+        .thenAnswer(ignored -> {
+          if (!stepBackArmed.get()) return NOW;
+          return projectionSamples.getAndIncrement() == 0 ? NOW + 1_000L : NOW - 1_000L;
+        });
+    fixture.onSourceRead = () -> stepBackArmed.set(true);
+
     assertThatThrownBy(() -> fixture.observe(NOW + 1_000L))
         .isInstanceOf(
-            CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
-    assertThat(sourceFinished.await(2, TimeUnit.SECONDS)).isTrue();
-    assertThat(fixture.readDeadline.get().isExpired()).isTrue();
-    assertThat(fixture.now).hasValue(NOW);
+            CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class)
+        .hasMessage("Protected observation time window is invalid");
+    assertThat(projectionSamples).hasValue(2);
     assertThat(fixture.sourceReads).hasValue(1);
     assertThat(fixture.channelCalls).hasValue(0);
+    assertThat(fixture.signedBytes).hasValue(0);
   }
 
   @Test
@@ -939,6 +966,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private final AtomicInteger sourceReads = new AtomicInteger();
     private final AtomicLong admittedCutoffMillis = new AtomicLong();
     private final AtomicReference<io.grpc.Deadline> readDeadline = new AtomicReference<>();
+    private AtomicLong controlledTickerMillis;
     private Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> beforeObservation =
         ignored -> {};
     private final AtomicInteger channelCalls = new AtomicInteger();
@@ -992,7 +1020,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       when(clock.millis()).thenAnswer(invocation -> now.get());
       when(clock.instant()).thenAnswer(invocation -> Instant.ofEpochMilli(now.get()));
       when(tags.forCapacityExecution(org.mockito.ArgumentMatchers.any())).thenReturn(tags);
-      when(tags.readAssignmentForRetainedCapacityExecution(original.transitionId()))
+      when(tags.readAssignmentForRetainedCapacityExecution(
+              original.transitionId(), original.workloadNamespace()))
           .thenReturn(assignment);
       when(assignment.isBindingTransition()).thenReturn(true);
       when(assignment.transitionId()).thenReturn(original.transitionId());
@@ -1019,13 +1048,30 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                 Clock clock,
                 long deadline,
                 Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> observation) {
-              return CanonicalGameplayRegionOwnerTransferObservationSource.super.withinObservation(
-                  clock,
-                  deadline,
+              Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> bounded =
                   budget -> {
                     beforeObservation.accept(budget);
                     return observation.apply(budget);
-                  });
+                  };
+              if (controlledTickerMillis != null) {
+                io.grpc.Deadline.Ticker ticker =
+                    new io.grpc.Deadline.Ticker() {
+                      @Override
+                      public long nanoTime() {
+                        return TimeUnit.MILLISECONDS.toNanos(controlledTickerMillis.get());
+                      }
+                    };
+                var controlledDeadline =
+                    ReflectionTestUtils
+                        .<net.firedevops.firemud.gamesession.OperationDeadline>invokeMethod(
+                            net.firedevops.firemud.gamesession.OperationDeadline.class,
+                            "testing",
+                            ticker);
+                return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+                    clock, controlledDeadline, bounded, null);
+              }
+              return CanonicalGameplayRegionOwnerTransferObservationSource.super.withinObservation(
+                  clock, deadline, bounded);
             }
 
             @Override

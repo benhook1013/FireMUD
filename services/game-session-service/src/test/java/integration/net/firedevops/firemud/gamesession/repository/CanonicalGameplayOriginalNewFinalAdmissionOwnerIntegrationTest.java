@@ -230,6 +230,16 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         .thenReturn(issuerOpen);
     long absoluteDeadline = CLOCK.millis() + 1_500L;
     var selectedDeadline = new AtomicReference<OperationDeadline>();
+    var firstDependencyCutoff = new AtomicReference<io.grpc.Deadline>();
+    var observedInventory = spy(inventory);
+    doAnswer(
+            call -> {
+              OperationDeadline operation = call.getArgument(2);
+              firstDependencyCutoff.set(operation.toGrpcDeadline());
+              return call.callRealMethod();
+            })
+        .when(observedInventory)
+        .readOriginalNewFinalAdmissionSource(eq(decision), eq(CLOCK), any(OperationDeadline.class));
     var capacity = spy(capacityOwner());
     var request = controlledCapacity.request();
     // This fixture supplies controlled upstream capacity. Keep the real committed selection.
@@ -243,6 +253,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               var selector = call.callRealMethod();
               OperationDeadline operation = call.getArgument(2);
               selectedDeadline.set(operation);
+              assertThat(firstDependencyCutoff.get())
+                  .as("first deadline-aware dependency captured the original operation cutoff")
+                  .isNotNull();
+              assertThat(operation.toGrpcDeadline().compareTo(firstDependencyCutoff.get()))
+                  .as("the committed selector preserves the earliest observed operation cutoff")
+                  .isEqualTo(0);
               TimeUnit.NANOSECONDS.sleep(Math.max(0, operation.remainingNanos()));
               assertThat(operation.isExpired()).isTrue();
               return selector;
@@ -251,7 +267,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         .requireCommittedRequest(any(), eq(request), any(OperationDeadline.class));
     var coordinator =
         new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
-            inventory,
+            observedInventory,
             accountClient,
             accountOwner,
             issuerOwner,
@@ -465,10 +481,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             capacity);
     var request = controlledCapacity.request();
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
+    var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    Throwable primaryFailure = null;
     try (var blocker =
             java.sql.DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-        var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
         var caller = io.grpc.Context.current().withCancellation()) {
       blocker.setSchema(schema);
       blocker.setAutoCommit(false);
@@ -513,6 +530,17 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         } finally {
           blocker.rollback();
         }
+      }
+    } catch (Exception | Error failure) {
+      primaryFailure = failure;
+      throw failure;
+    } finally {
+      worker.shutdownNow();
+      if (!worker.awaitTermination(5, TimeUnit.SECONDS)) {
+        var teardownFailure =
+            new AssertionError("predecessor denial worker did not exit before fixture teardown");
+        if (primaryFailure != null) primaryFailure.addSuppressed(teardownFailure);
+        else throw teardownFailure;
       }
     }
   }
@@ -824,9 +852,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                     : connectionDelegate.answer(invocation));
   }
 
-  @Test
-  void retainsVerifiedFinalPostimageWhenOpenExpiresAfterReadbackWithoutNewAdmission()
-      throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void retainsVerifiedFinalPostimageWhenOpenClosesWithoutNewAdmission(
+      boolean issuerClosesAfterFinal) throws Exception {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -872,7 +901,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               () -> 5_000L,
               close -> {
                 close.join();
-                if (closedConnections.incrementAndGet() == 2) {
+                int completedReads = closedConnections.incrementAndGet();
+                if (issuerClosesAfterFinal && completedReads == 1) {
+                  admin.hset(ascii(issuerKey(issuerOpen)), ascii("state"), ascii("CLOSED"));
+                }
+                if (completedReads == 2) {
                   ownerClock.expireAfterVerifiedReadback();
                 }
               });
@@ -899,19 +932,33 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         assertThat(receipt.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
         assertThat(receipt.admissionAtMillis()).isEqualTo(actual.admissionAtMillis());
 
-        // Control: the same committed replay succeeds with a current OPEN proof, so the refusal
-        // below is caused by the expired OPEN alone.
-        try (var replay =
+        var replayOwner =
             new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                    ownerClient, catalog, CLOCK, tags)
-                .finalizeOriginalNewOnce(
-                    committed,
-                    boundTemplate,
-                    originalOpen,
-                    issuerOpen,
-                    controlledCapacity,
-                    CLOCK.millis() + 5_000L)) {
-          assertThat(replay.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+                ownerClient, catalog, CLOCK, tags);
+        if (issuerClosesAfterFinal) {
+          assertThat(admin.hget(ascii(issuerKey(issuerOpen)), ascii("state")))
+              .containsExactly(ascii("CLOSED"));
+          assertThatThrownBy(() ->
+                  replayOwner.finalizeOriginalNewOnce(
+                      committed,
+                      boundTemplate,
+                      originalOpen,
+                      issuerOpen,
+                      controlledCapacity,
+                      CLOCK.millis() + 5_000L))
+              .isInstanceOf(IllegalStateException.class);
+        } else {
+          // With both barriers current, the exact committed replay remains available.
+          try (var replay =
+              replayOwner.finalizeOriginalNewOnce(
+                  committed,
+                  boundTemplate,
+                  originalOpen,
+                  issuerOpen,
+                  controlledCapacity,
+                  CLOCK.millis() + 5_000L)) {
+            assertThat(replay.finalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+          }
         }
         assertThatThrownBy(() ->
                 owner.finalizeOriginalNewOnce(

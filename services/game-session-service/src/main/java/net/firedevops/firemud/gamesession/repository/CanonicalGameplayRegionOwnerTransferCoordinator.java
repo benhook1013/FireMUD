@@ -368,7 +368,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                     requireCompletedInventory(
                         transferId, completed, completedFirst, budget, reader));
               });
-          CanonicalGameplayRegionOwnerTransferRepository.requireLive(verified.freshness());
+          repository.requireLiveObservation(verified.freshness());
           return verified;
         });
   }
@@ -423,7 +423,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             .forTransferBudget(budget)
             .withTransferReadback(reader ->
                 requireCompletedInventory(transferId, completed, firstPage, budget, reader));
-    CanonicalGameplayRegionOwnerTransferRepository.requireLive(freshness);
+    repository.requireLiveObservation(freshness);
     return new VerifiedSuccessor(completed.status(), freshness);
   }
 
@@ -450,7 +450,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                 transferId,
                 completed.status().ownerInstanceId(),
                 completed.status().leaseTokenCorrelation()))
-        || inventory.freshness().isExpired()) {
+        || inventory.freshness().isExpiredIncludingWallCutoff(clock)) {
       throw held();
     }
     return inventory.freshness();
@@ -507,7 +507,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
               repository.limitToObservation(freshness, anchor.before()), after);
       if (primaryNamespace.equals(entry.getKey())) primaryAfter = after;
     }
-    if (freshness.isExpired()) throw held();
+    if (freshness.isExpiredIncludingWallCutoff(clock)) throw held();
     return new ProtectedInventory(Objects.requireNonNull(primaryAfter), freshness);
   }
 

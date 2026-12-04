@@ -90,11 +90,17 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
 
   /** Reads retained topology in a single snapshot without locking inventory or allocating a tag. */
   Assignment readAssignmentForRetainedCapacityExecution(UUID transitionId) {
+    return readAssignmentForRetainedCapacityExecution(transitionId, workloadNamespace);
+  }
+
+  Assignment readAssignmentForRetainedCapacityExecution(
+      UUID transitionId, String retainedBridgeNamespace) {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      return readAssignmentForRetainedCapacityExecution(transaction, transitionId);
+      return readAssignmentForRetainedCapacityExecution(
+          transaction, transitionId, retainedBridgeNamespace);
     });
   }
 

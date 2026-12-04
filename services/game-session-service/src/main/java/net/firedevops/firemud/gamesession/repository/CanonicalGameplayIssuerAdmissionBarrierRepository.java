@@ -45,7 +45,10 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
   CanonicalGameplayIssuerAdmissionBarrierRepository forBudget(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     return new CanonicalGameplayIssuerAdmissionBarrierRepository(
-        budget.sql(dsl), tenantTags.forCapacityExecution(budget), currentStateSource);
+        budget.sql(dsl),
+        tenantTags.forCapacityExecution(budget),
+        CanonicalGameplayIssuerAdmissionBarrierRedisOwner.bindSourceToBudget(
+            currentStateSource, budget));
   }
 
   /** Persists the original complete OPEN payload before the Redis owner is allowed to write it. */

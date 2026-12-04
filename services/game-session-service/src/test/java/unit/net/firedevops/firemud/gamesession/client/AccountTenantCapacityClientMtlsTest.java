@@ -351,6 +351,7 @@ class AccountTenantCapacityClientMtlsTest {
     var commits = new AtomicInteger();
     var reservations = new AtomicInteger();
     var outcomes = new AtomicInteger();
+    var channelFactory = new CallOptionsCapturingChannelFactory();
 
     Server server =
         startServer(
@@ -386,9 +387,10 @@ class AccountTenantCapacityClientMtlsTest {
         client(
             server,
             pki.clientProperties(directory, pki.identity("client")),
-            new GrpcChannelFactory(),
+            channelFactory,
             clock)) {
       client.init();
+      int priorCalls = channelFactory.callsCreated.get();
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,
@@ -408,6 +410,8 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(commits).hasValue(0);
       assertThat(reservations).hasValue(expiresAfterReservation ? 1 : 0);
       assertThat(outcomes).hasValue(0);
+      assertThat(channelFactory.callsCreated.get() - priorCalls)
+          .isEqualTo(expiresAfterReservation ? 1 : 0);
     } finally {
       stop(server);
     }
@@ -1562,6 +1566,14 @@ class AccountTenantCapacityClientMtlsTest {
           .isFalse();
       assertThat(capAfterIngress.get().isBefore(captured))
           .as("the transport used the applicable explicit or operation cap")
+          .isFalse();
+      var lowerBound =
+          incoming
+              .minimum(ingressDeadline.get())
+              .minimum(capAfterIngress.get())
+              .offset(-50, TimeUnit.MILLISECONDS);
+      assertThat(captured.isBefore(lowerBound))
+          .as("the transport kept the selected budget within deadline-conversion tolerance")
           .isFalse();
       // Bracket the explicit epoch projection. Later evidence-clock reads are unrelated.
       // The projection can truncate less than one millisecond of the selected RPC budget.

@@ -364,11 +364,15 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     });
   }
 
-  void requireNoAmbientTransaction() {
+  void requireNoAmbientSpringTransaction() {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw conflict("INITIAL account barrier phases require no ambient SQL transaction");
     }
+  }
+
+  void requireNoAmbientTransaction() {
+    requireNoAmbientSpringTransaction();
     try {
       dsl.connectionResult(connection -> {
         if (!connection.getAutoCommit()) {

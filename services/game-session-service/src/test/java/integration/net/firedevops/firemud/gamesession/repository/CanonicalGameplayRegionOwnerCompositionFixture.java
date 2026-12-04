@@ -720,7 +720,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         entityReferenceClient,
         null,
         capture);
-    return Objects.requireNonNull(capture.get(), "changed-grant bridge proof");
+    return Objects.requireNonNull(capture.get(), "compatibility takeover proof");
   }
 
   /**
@@ -1366,7 +1366,14 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                 stableSource,
                 secondBinding.worldRegionResolver(),
                 secondBinding.entityReferenceClient(),
-                runtimeIdentity,
+                new RuntimeIdentity(
+                    "game-session-service",
+                    "region-owner-composition-replacement",
+                    "localhost",
+                    Instant.now(),
+                    "test",
+                    "test",
+                    "controlled-test-image"),
                 Duration.ofSeconds(30),
                 Clock.systemUTC());
         var beforeFenceSequence = regionFenceSequence(dsl);
@@ -1395,6 +1402,10 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                       secondTransitionId, secondBinding.worldRequest()));
           throw new AssertionError("Compatibility takeover unexpectedly succeeded");
         } catch (IllegalStateException expected) {
+          if (!CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED.equals(expected.getMessage())) {
+            throw new AssertionError(
+                "Compatibility takeover must be refused by the retained region lease", expected);
+          }
           if (!redisBeforeTakeover.equals(snapshotRegionRedisState(redis, redisKey, initialMetaKey))
               || !"none".equals(redis.admin().type(secondBindingKey))
               || !Arrays.equals(firstBindingBeforeTakeover, redis.admin().dump(firstBindingKey))
@@ -2570,7 +2581,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
 
   public record CompatibilityTakeoverProof(
       Proof acknowledgedBridge,
-      BigInteger replacementExecutorFence,
+      BigInteger retainedExecutorFence,
       boolean replacementGrantInstalled,
       boolean takeoverRefused,
       String refusalMessage,

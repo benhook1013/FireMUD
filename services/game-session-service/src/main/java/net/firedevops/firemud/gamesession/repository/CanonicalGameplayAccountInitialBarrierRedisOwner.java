@@ -163,7 +163,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     }
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot;
     try {
-      requireNoAmbientTransaction();
+      if (budget == null) requireNoAmbientTransaction();
       checkBudget(budget);
       snapshot = initializer(budget).readCurrent(originalRequestId);
     } catch (RuntimeException unavailable) {
@@ -263,7 +263,9 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       UUID playableStateNamespaceId,
       Clock clock,
       OperationDeadline operation) {
-    requireNoAmbientTransaction();
+    // Spring binds ambient transactions to the caller thread. The scoped initializer checks
+    // JDBC auto-commit in the worker before it runs any SQL.
+    repository.requireNoAmbientSpringTransaction();
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
         operation,
@@ -281,7 +283,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     }
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot;
     try {
-      requireNoAmbientTransaction();
+      if (budget == null) requireNoAmbientTransaction();
       checkBudget(budget);
       snapshot =
           initializer(budget)
@@ -417,7 +419,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       String key,
       CanonicalGameplayAccountInitialBarrierValue expected,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    requireNoAmbientTransaction();
+    if (budget == null) requireNoAmbientTransaction();
+    else repository.requireNoAmbientSpringTransaction();
     byte[] keyBytes = ascii(key);
     var connection = connect(budget);
     try {

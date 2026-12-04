@@ -1002,15 +1002,20 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var identity = source.candidate().bindingIdentity();
     return new OwnerMovementFault(
         result,
-        () ->
-            binding
-                .dsl()
-                .execute(
-                    "UPDATE game_session_region_runtime_status SET executor_fence = executor_fence + 1"
-                        + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
-                    identity.tenantId(),
-                    identity.gameInstanceId(),
-                    identity.regionId()));
+        () -> {
+          int updated =
+              binding
+                  .dsl()
+                  .execute(
+                      "UPDATE game_session_region_runtime_status SET executor_fence = executor_fence + 1"
+                          + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                      identity.tenantId(),
+                      identity.gameInstanceId(),
+                      identity.regionId());
+          if (updated != 1) {
+            throw new AssertionError("Expected the owner replacement to update exactly one row");
+          }
+        });
   }
 
   public record OwnerMovementFault(

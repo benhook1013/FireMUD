@@ -376,9 +376,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                 () -> openMutationDeadline(accountOpen, grantDeadline),
                 null);
         if (result != 1L && result != 2L) throw unavailable();
-        finalBytes =
-            readExactPostimages(
-                keys, candidate, accountOpen, issuerValue, characterBytes, execution);
+        // FINAL already verified the two OPEN records in the atomic effect. Their later closure
+        // must still allow exact positive-effect retention, before the coordinator checks serving.
+        finalBytes = readExactPostimages(keys, candidate, null, null, characterBytes, execution);
       }
       try {
         if (operationDeadline.isExpired()) throw unavailable();

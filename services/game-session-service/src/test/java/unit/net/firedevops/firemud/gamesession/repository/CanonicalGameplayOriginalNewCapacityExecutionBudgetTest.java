@@ -663,7 +663,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
-  void installationFreezesDeadlineAndNeverExtendsExistingBudget() throws InterruptedException {
+  void installationFreezesDeadlineAndNeverExtendsExistingBudget() {
     Clock frozenClock = Clock.fixed(CLOCK.instant(), java.time.ZoneOffset.UTC);
     RedisClient client = mock(RedisClient.class);
     var owner =
@@ -677,14 +677,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 5000L);
     var originalHandoffDeadline =
         OperationDeadline.start(frozenClock, frozenClock.millis() + 4000L);
-    long originalHandoffRemainingNanos = originalHandoffDeadline.remainingNanos();
     var shorter = owner.forHandoffDeadline(frozenClock, originalHandoffDeadline);
-    Thread.sleep(250L);
     shorter = shorter.forInstallation(frozenClock);
     var shorterDeadline =
         (OperationDeadline) ReflectionTestUtils.getField(shorter, "handoffDeadline");
     assertThat(shorterDeadline).isNotNull();
-    assertThat(shorterDeadline.remainingNanos()).isLessThan(originalHandoffRemainingNanos);
+    assertThat(originalHandoffDeadline.toGrpcDeadline().isBefore(shorterDeadline.toGrpcDeadline()))
+        .isFalse();
     assertThat(shorterDeadline.toEpochCutoff(frozenClock))
         .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 4000L);
     try (var context = Context.current().withCancellation()) {

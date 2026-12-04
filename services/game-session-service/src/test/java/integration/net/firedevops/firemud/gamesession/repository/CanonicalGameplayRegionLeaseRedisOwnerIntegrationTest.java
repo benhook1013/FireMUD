@@ -279,23 +279,29 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         boundedOwner.renew(grant, Duration.ofSeconds(60));
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(30_000);
         assertThat(redis.admin().get(leaseKey)).containsExactly(token);
-        // Each bounded renewal sends a positive cutoff derived from Redis time, never 0.
+        // Each projection stays inside the original operation window. Sampling latency
+        // can make an individual projection shorter than a later one on the same budget.
         assertThat(cutoffs.subList(beforeRenewals, cutoffs.size()))
             .hasSize(2)
-            .allSatisfy(cutoff -> assertThat(cutoff).isBetween(redisBefore + 1, acquireCutoff + 5));
+            .allSatisfy(cutoff ->
+                assertThat(cutoff).isBetween(redisBefore + 1, redisBefore + handoffMillis + 5));
 
-        long freshnessMillis = 900;
+        // A separate renewal gets a fresh enclosing budget. The captured command cutoff then
+        // distinguishes its much shorter freshness limit independently of the previous reads.
+        var renewalBudget =
+            OperationDeadline.start(applicationClock, applicationClock.millis() + handoffMillis);
+        var freshnessOwner = owner.forHandoffDeadline(applicationClock, renewalBudget);
+        long freshnessMillis = 500;
         var transferFreshness =
             OperationDeadline.start(applicationClock, applicationClock.millis() + freshnessMillis);
         long remainingAtSample = TimeUnit.NANOSECONDS.toMillis(transferFreshness.remainingNanos());
         long redisAtFreshness = redisTimeMillis(redis.admin());
-        // Consume part of the original window so restarting it at renewal fails the check.
-        Thread.sleep(150);
+        assertThat(TimeUnit.NANOSECONDS.toMillis(renewalBudget.remainingNanos()))
+            .isGreaterThan(remainingAtSample + 1_000);
         long redisBeforeRenewal = redisTimeMillis(redis.admin());
-        boundedOwner.renew(grant, Duration.ofSeconds(75), applicationClock, transferFreshness);
+        freshnessOwner.renew(grant, Duration.ofSeconds(75), applicationClock, transferFreshness);
         assertThat(cutoffs.getLast())
             .isBetween(redisBeforeRenewal + 1, redisAtFreshness + remainingAtSample + 10);
-        assertThat(cutoffs.getLast()).isLessThanOrEqualTo(acquireCutoff + 5);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);

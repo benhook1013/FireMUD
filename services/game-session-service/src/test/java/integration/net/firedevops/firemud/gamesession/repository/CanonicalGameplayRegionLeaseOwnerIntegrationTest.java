@@ -3,10 +3,18 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.zaxxer.hikari.HikariDataSource;
+import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
@@ -15,9 +23,11 @@ import io.grpc.stub.StreamObserver;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.event.command.CommandListener;
@@ -42,6 +52,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1613,6 +1624,76 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
+  void incompatibleInitialLeaseWindowLeavesThePreparedClaimAvailable() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema schema = newTestSchema();
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(schema)) {
+      var status =
+          new CanonicalGameplayRegionRuntimeStatusRepository(DSL.using(pool, SQLDialect.POSTGRES));
+      var redisOwner = redis.owner();
+      var world = WorldFixture.open();
+      var incarnationSource = new ControlledStableIncarnationSource();
+      var evidence = provisionalEvidence(world.request());
+      var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+      when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
+      when(inventory.forBudget(org.mockito.ArgumentMatchers.any())).thenReturn(inventory);
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object>
+                    read = invocation.getArgument(1);
+                return read.apply(inventory);
+              })
+          .when(inventory)
+          .withinTransferRead(
+              org.mockito.ArgumentMatchers.any(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.class),
+              org.mockito.ArgumentMatchers.any());
+      var source = source(world.originalEvidence());
+      var incarnation =
+          incarnationSource.readCurrent(
+              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
+      var preparation = prepareTimeline(status, redisOwner, world, evidence, source, incarnation);
+      var identity = runtimeIdentity("initial-lease-window");
+      var clock = Clock.systemUTC();
+      java.util.function.Function<Duration, CanonicalGameplayRegionLeaseOwner> ownerForTtl =
+          ttl ->
+              new CanonicalGameplayRegionLeaseOwner(
+                  inventory,
+                  status,
+                  redisOwner,
+                  incarnationSource,
+                  world.resolver(),
+                  identity,
+                  ttl,
+                  clock,
+                  true);
+
+      var shortLeaseOwner = ownerForTtl.apply(Duration.ofSeconds(1));
+      assertThatThrownBy(() ->
+              shortLeaseOwner.installForTransition(
+                  null, TRANSITION_ID, world.request(), null, clock.millis() + 5_000L))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(status.find(source)).isEmpty();
+      assertPreparedTimelineUnchanged(schema.dsl(), status, redis, source, preparation);
+
+      var compatibleOwner = ownerForTtl.apply(Duration.ofSeconds(30));
+      var installed =
+          compatibleOwner.installForTransition(
+              null, TRANSITION_ID, world.request(), null, clock.millis() + 5_000L);
+      var committedPreparation = status.findTimelinePreparation(source).orElseThrow();
+      assertThat(committedPreparation.operationId()).isEqualTo(preparation.operationId());
+      assertThat(committedPreparation.sourceDigest()).isEqualTo(preparation.sourceDigest());
+      assertThat(initializationClaim(schema.dsl(), preparation.operationId())).isNotNull();
+      assertThat(status.find(source)).contains(installed.status);
+      assertThat(status.hasExactInstalledTimeline(committedPreparation, installed.status)).isTrue();
+      assertThat(redis.admin().type(ascii(installed.grant.key()))).isEqualTo("string");
+    } finally {
+      dropSchema(schema.schema());
+    }
+  }
+
+  @Test
   void installationDeadlineDuringSourceRecheckLeavesPreparedPermission() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema testSchema = newTestSchema();
@@ -1659,27 +1740,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
           prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
-      var now = new AtomicReference<>(Instant.now());
-      Clock clock =
-          new Clock() {
-            @Override
-            public java.time.ZoneId getZone() {
-              return ZoneOffset.UTC;
-            }
-
-            @Override
-            public Clock withZone(java.time.ZoneId zone) {
-              return this;
-            }
-
-            @Override
-            public Instant instant() {
-              return now.get();
-            }
-          };
-      world.resetReads();
-      // The second source read occurs after Redis preflight, before the irreversible SQL claim.
-      world.setAfterRead(2, () -> now.updateAndGet(value -> value.plusSeconds(10)));
       var owner =
           new CanonicalGameplayRegionLeaseOwner(
               inventory,
@@ -1689,7 +1749,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               world.resolver(),
               runtimeIdentity("expired-before-claim"),
               Duration.ofSeconds(30),
-              clock,
+              Clock.systemUTC(),
               true);
       var evaluations = new java.util.concurrent.atomic.AtomicInteger();
       var redisObserver =
@@ -1701,9 +1761,30 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             }
           };
       redis.ownerClient().addListener(redisObserver);
-      try {
-        assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
+      try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+          var caller = Context.current().withDeadlineAfter(4L, TimeUnit.SECONDS, scheduler)) {
+        var recheckReached = new CountDownLatch(1);
+        var callerExpired = new CountDownLatch(1);
+        caller.addListener(ignored -> callerExpired.countDown(), Runnable::run);
+        // Hold the second source read, after PROBE, until the real incoming deadline expires.
+        world.setAfterRead(
+            2,
+            () -> {
+              recheckReached.countDown();
+              try {
+                assertThat(callerExpired.await(5, TimeUnit.SECONDS)).isTrue();
+              } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+              }
+            });
+        assertThatThrownBy(
+                () -> caller.call(() -> owner.installForTransition(TRANSITION_ID, world.request())))
             .isInstanceOf(IllegalStateException.class);
+        assertThat(recheckReached.await(0, TimeUnit.SECONDS)).isTrue();
+        assertThat(callerExpired.await(1, TimeUnit.SECONDS)).isTrue();
+        var callerDeadline = java.util.Objects.requireNonNull(caller.getDeadline());
+        assertThat(callerDeadline.isExpired()).isTrue();
         assertThat(claims).hasValue(0);
         assertThat(evaluations).as("PROBE only, no INITIALIZE").hasValue(1);
       } finally {
@@ -1728,16 +1809,15 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     try (RedisFixture redis = RedisFixture.open();
         var pool = newCompositionPool(testSchema)) {
       var expireAfterUpdate = new AtomicReference<Runnable>();
+      var claimUpdates = new AtomicInteger();
       var claimListener =
           new org.jooq.impl.DefaultExecuteListener() {
             @Override
             public void executeEnd(org.jooq.ExecuteContext context) {
               String statement = context.sql();
-              if (afterUpdate
-                  && statement != null
-                  && statement.contains("SET phase = 'INITIALIZING'")
-                  && context.rows() == 1) {
-                java.util.Objects.requireNonNull(expireAfterUpdate.get()).run();
+              if (statement != null && statement.contains("SET phase = 'INITIALIZING'")) {
+                claimUpdates.incrementAndGet();
+                if (afterUpdate) java.util.Objects.requireNonNull(expireAfterUpdate.get()).run();
               }
             }
           };
@@ -1771,12 +1851,16 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
       var preparation =
           prepareTimeline(statusRepository, redisOwner, world, evidence, source, incarnation);
-      var deadlineObservation = new PreparedTimelineDeadlineObservation(redis.ownerClient(), true);
+      var probeCutoff = new AtomicLong();
       var observedAfterCutoff = new AtomicLong();
       Runnable expire =
           () -> {
-            awaitRedisTimelineCutoff(redis.admin(), deadlineObservation.probeCutoff());
+            // Leave room for Redis TIME quantization and thread scheduling at the boundary.
+            awaitRedisTimelineCutoff(redis.admin(), Math.addExact(probeCutoff.get(), 100L));
             observedAfterCutoff.set(redisTimeMillis(redis.admin()));
+            assertThat(world.observedDeadlines.getFirst().isExpired())
+                .as("outer native deadline remains live at the frozen Redis cutoff")
+                .isFalse();
           };
       if (afterUpdate) expireAfterUpdate.set(expire);
       world.resetReads();
@@ -1786,12 +1870,15 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           new CanonicalGameplayRegionLeaseOwner(
               inventory,
               statusRepository,
-              redisOwner,
+              new CanonicalGameplayRegionLeaseRedisOwner(
+                  delayFirstRedisTimeReply(redis.ownerClient()),
+                  RedisFixture.clientUri(PRINCIPAL, PASSWORD),
+                  redis.catalog()),
               incarnationSource,
               world.resolver(),
               runtimeIdentity("definitive-expiry-after-claim"),
               Duration.ofSeconds(30),
-              deadlineObservation.clock(Clock.systemUTC()),
+              Clock.systemUTC(),
               true);
       // A separate autocommit data source read at actual command dispatch proves the SQL
       // claim was visible outside its transaction. The earlier Redis PROBE sees PREPARED.
@@ -1820,6 +1907,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 assertThat(initialize.compareAndSet(null, command)).isTrue();
               } else {
                 assertThat(phase).isEqualTo("PREPARED");
+                assertThat(probeCutoff.compareAndSet(0L, timelineCommandCutoff(command))).isTrue();
               }
             }
 
@@ -1834,14 +1922,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             }
           };
       redis.ownerClient().addListener(observedOwnerCommand);
-      try (deadlineObservation) {
+      try {
         var failedInstall =
             catchThrowable(() -> owner.installForTransition(TRANSITION_ID, world.request()));
-        if (afterUpdate) {
-          assertThat(failedInstall).isInstanceOf(org.jooq.exception.DataAccessException.class);
-        } else {
-          assertThat(failedInstall).isInstanceOf(IllegalStateException.class);
-        }
+        assertThat(claimUpdates).hasValue(afterUpdate ? 1 : 0);
+        assertThat(failedInstall)
+            .isInstanceOf(RuntimeException.class)
+            .hasStackTraceContaining("requireBeforeRedisCutoff");
         // The cutoff prevents a committed permission and no INITIALIZE is sent.
         assertThat(initialize.get())
             .as("no INITIALIZE after Redis cutoff; install refusal: %s", failedInstall)
@@ -1849,9 +1936,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         assertThat(completed).isNotDone();
         // PROBE succeeded, Redis time had passed the cutoff, and the SQL gate refused.
         assertThat(probeResults).containsExactly(1L);
-        assertThat(observedAfterCutoff.get())
-            .isGreaterThanOrEqualTo(deadlineObservation.probeCutoff());
-        assertThat(failedInstall).hasStackTraceContaining("requireBeforeRedisCutoff");
+        assertThat(observedAfterCutoff.get()).isGreaterThanOrEqualTo(probeCutoff.get());
       } finally {
         redis.ownerClient().removeListener(observedOwnerCommand);
       }
@@ -1994,70 +2079,60 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     return Long.parseLong(lastArgument.substring("value<".length(), lastArgument.length() - 1));
   }
 
-  private static final class PreparedTimelineDeadlineObservation
-      implements CommandListener, AutoCloseable {
-    private final RedisClient client;
-    private final boolean shortenRedisBudget;
-    private final ThreadLocal<Boolean> timeSubmitted = new ThreadLocal<>();
-    private final AtomicReference<Instant> localBudgetStart = new AtomicReference<>();
-    private final java.util.concurrent.atomic.AtomicLong probeCutoff =
-        new java.util.concurrent.atomic.AtomicLong();
-
-    private PreparedTimelineDeadlineObservation(RedisClient client, boolean shortenRedisBudget) {
-      this.client = client;
-      this.shortenRedisBudget = shortenRedisBudget;
-      client.addListener(this);
-    }
-
-    @Override
-    public void commandStarted(CommandStartedEvent event) {
-      var command = event.getCommand();
-      if (shortenRedisBudget && command.getType() == CommandType.TIME && probeCutoff() == 0) {
-        timeSubmitted.set(true);
-      } else if (command.getType() == CommandType.EVALSHA
-          && command.getArgs().toCommandString().contains("value<PROBE>")) {
-        timeSubmitted.remove();
-        probeCutoff.compareAndSet(0, timelineCommandCutoff(command));
-      }
-    }
-
-    long probeCutoff() {
-      return probeCutoff.get();
-    }
-
-    Clock clock(Clock delegate) {
-      return new Clock() {
-        @Override
-        public java.time.ZoneId getZone() {
-          return delegate.getZone();
-        }
-
-        @Override
-        public Clock withZone(java.time.ZoneId zone) {
-          return PreparedTimelineDeadlineObservation.this.clock(delegate.withZone(zone));
-        }
-
-        @Override
-        public Instant instant() {
-          Instant now = delegate.instant();
-          localBudgetStart.compareAndSet(null, now);
-          // During conversion only, model a tighter local wall-clock budget. The unchanged
-          // monotonic deadline leaves time to claim, wait for Redis, and observe a real -3.
-          if (Boolean.TRUE.equals(timeSubmitted.get())) {
-            long elapsed =
-                CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS - 1_500L;
-            Instant later = localBudgetStart.get().plusMillis(elapsed);
-            if (later.isAfter(now)) return later;
-          }
-          return now;
-        }
-      };
-    }
-
-    @Override
-    public void close() {
-      client.removeListener(this);
-    }
+  @SuppressWarnings("unchecked")
+  private static RedisClient delayFirstRedisTimeReply(RedisClient client) {
+    var delayedClient = mock(RedisClient.class, delegatesTo(client));
+    var firstTime = new AtomicBoolean(true);
+    doAnswer(
+            invocation -> {
+              RedisURI uri = invocation.getArgument(1);
+              return client
+                  .connectAsync(ByteArrayCodec.INSTANCE, uri)
+                  .thenApply(connection -> {
+                    var commands = connection.async();
+                    var delayedCommands =
+                        (RedisAsyncCommands<byte[], byte[]>)
+                            mock(RedisAsyncCommands.class, delegatesTo(commands));
+                    doAnswer(
+                            ignored -> {
+                              var sample = commands.time();
+                              if (!firstTime.compareAndSet(true, false)) return sample;
+                              // Deliver the unmodified Redis TIME sample only after transport
+                              // delay.
+                              // The owner then projects the shorter remaining native budget onto
+                              // it.
+                              var delayed =
+                                  sample.thenApplyAsync(
+                                      reply -> reply,
+                                      CompletableFuture.delayedExecutor(
+                                          1_500, TimeUnit.MILLISECONDS));
+                              var result = (RedisFuture<List<byte[]>>) mock(RedisFuture.class);
+                              when(result.get(anyLong(), any(TimeUnit.class)))
+                                  .thenAnswer(wait ->
+                                      delayed
+                                          .toCompletableFuture()
+                                          .get(
+                                              wait.getArgument(0, Long.class),
+                                              wait.getArgument(1, TimeUnit.class)));
+                              when(result.cancel(anyBoolean()))
+                                  .thenAnswer(cancel ->
+                                      delayed
+                                          .toCompletableFuture()
+                                          .cancel(cancel.getArgument(0, Boolean.class)));
+                              return result;
+                            })
+                        .when(delayedCommands)
+                        .time();
+                    var delayedConnection =
+                        (StatefulRedisConnection<byte[], byte[]>)
+                            mock(StatefulRedisConnection.class, delegatesTo(connection));
+                    doReturn(delayedCommands).when(delayedConnection).async();
+                    return delayedConnection;
+                  });
+            })
+        .when(delayedClient)
+        .connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class));
+    return delayedClient;
   }
 
   private static void awaitRedisTimelineCutoff(
@@ -2668,7 +2743,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
         assertThat(proof.acknowledgedBridge().exactLostReplyRetry()).isTrue();
         assertThat(proof.replacementGrantInstalled()).isFalse();
-        assertThat(proof.replacementExecutorFence())
+        assertThat(proof.retainedExecutorFence())
             .isEqualTo(proof.acknowledgedBridge().executorFence());
         assertThat(proof.takeoverRefused()).isTrue();
         assertThat(proof.refusalMessage())

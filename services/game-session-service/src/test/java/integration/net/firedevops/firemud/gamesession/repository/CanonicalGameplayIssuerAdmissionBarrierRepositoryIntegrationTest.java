@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
@@ -21,7 +22,9 @@ import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +41,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
@@ -140,6 +144,54 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     assertThat(state.repository().claimFirstCreatePermit(second)).isFalse();
     assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
     assertThat(countReceipt(state, operationId)).isEqualTo(1L);
+  }
+
+  @Test
+  void boundedOpenPassesTheExactNativeDeadlineToEveryIssuerCurrentnessSource() {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    var sqlSourceDeadlines = new ArrayList<Deadline>();
+    var redisSourceDeadlines = new ArrayList<Deadline>();
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource sqlSource =
+        budget -> {
+          sqlSourceDeadlines.add(budget.operationDeadline());
+          return state.currentState().get();
+        };
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource redisSource =
+        budget -> {
+          redisSourceDeadlines.add(budget.operationDeadline());
+          return state.currentState().get();
+        };
+    DSLContext dsl = state.fixture().dsl();
+    var repository =
+        new CanonicalGameplayIssuerAdmissionBarrierRepository(
+            dsl,
+            new CanonicalGameplayTenantGameplayTagRepository(
+                dsl, state.fixture().target().targetNamespace(), 1),
+            sqlSource);
+    var owner =
+        CanonicalGameplayIssuerAdmissionBarrierRedisOwnerFactory.create(
+            ownerClient,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
+            repository,
+            redisSource);
+    Clock clock = Clock.systemUTC();
+    OperationDeadline operation =
+        OperationDeadline.start(clock, Long.MAX_VALUE)
+            .withLimit(Deadline.after(4, TimeUnit.SECONDS));
+
+    var opened = owner.initializeAndRead(operationId, clock, operation);
+
+    assertThat(opened.scriptOutcome()).isEqualTo(1L);
+    assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
+    assertThat(countReceipt(state, operationId)).isEqualTo(1L);
+    assertThat(sqlSourceDeadlines)
+        .hasSizeGreaterThanOrEqualTo(5)
+        .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
+    assertThat(redisSourceDeadlines)
+        .hasSize(2)
+        .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
   }
 
   @ParameterizedTest

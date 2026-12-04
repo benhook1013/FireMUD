@@ -51,10 +51,14 @@ CREATE FUNCTION require_gs_capacity_send_owner(
 ) RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE scope RECORD; current_owner RECORD;
 BEGIN
-    SELECT DISTINCT b.tenant_id,b.game_instance_id,b.region_id,b.region_epoch
-        INTO STRICT scope
-        FROM game_session_canonical_binding_region_bridge_obligation b
-        WHERE b.transition_id=p_admission;
+    BEGIN
+        SELECT DISTINCT b.tenant_id,b.game_instance_id,b.region_id,b.region_epoch
+            INTO STRICT scope
+            FROM game_session_canonical_binding_region_bridge_obligation b
+            WHERE b.transition_id=p_admission;
+    EXCEPTION WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN
+        RAISE EXCEPTION 'Capacity send boundary requires the exact current selected owner' USING ERRCODE='23514';
+    END;
     SELECT r.owner_instance_id,r.executor_fence,r.owner_service,r.paused
         INTO current_owner FROM game_session_region_runtime_status r
         WHERE r.tenant_id=scope.tenant_id AND r.game_instance_id=scope.game_instance_id

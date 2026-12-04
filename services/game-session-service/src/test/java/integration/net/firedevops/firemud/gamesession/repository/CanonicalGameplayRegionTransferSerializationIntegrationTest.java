@@ -1932,11 +1932,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var firstDispatch =
           proof.transfers.within(
               firstDeadline,
-              ignored ->
+              budget ->
                   proof.transfers.fenceDispatch(
                       firstItem,
                       proof.receiver.observeForRegionOwnerTransfer(
-                          transfer, firstItem.ordinal(), firstDeadline)));
+                          transfer, firstItem.ordinal(), budget)));
       assertThat(firstDispatch.receiptId()).isNotNull();
       String incarnation = firstDispatch.incarnationDigest();
       assertThat(incarnation).isNotBlank();
@@ -2002,11 +2002,11 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       var secondDispatch =
           proof.transfers.within(
               secondDeadline,
-              ignored ->
+              budget ->
                   proof.transfers.fenceDispatch(
                       secondItem,
                       proof.receiver.observeForRegionOwnerTransfer(
-                          transfer, secondItem.ordinal(), secondDeadline)));
+                          transfer, secondItem.ordinal(), budget)));
       assertThat(secondDispatch.receiptId()).isNotNull().isNotEqualTo(firstDispatch.receiptId());
       assertThat(secondDispatch.incarnationDigest()).isEqualTo(incarnation);
       assertThat(

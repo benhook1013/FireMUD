@@ -104,7 +104,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
   private final AtomicReference<
           CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState>
       issuerState;
-  private final CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
+  private final CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource
       issuerSource;
   private final CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState
       initialIssuerState;
@@ -319,7 +319,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
           new CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState(
               bootstrapIntent.sourceCheckpoint(), stableIncarnation());
       issuerState = new AtomicReference<>(initialIssuerState);
-      issuerSource = issuerState::get;
+      // The controlled source reads only local memory in either composition.
+      issuerSource = ignored -> issuerState.get();
       issuerCatalog =
           RedisScriptCatalog.fromContributions(
               List.of(

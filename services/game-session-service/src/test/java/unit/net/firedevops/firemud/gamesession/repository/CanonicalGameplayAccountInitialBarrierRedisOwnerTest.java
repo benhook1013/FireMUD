@@ -1,11 +1,14 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -18,20 +21,167 @@ import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Clock;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
+import org.jooq.ConnectionProvider;
+import org.jooq.impl.DSL;
+import org.jooq.impl.DefaultConfiguration;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
   private static final String DIGEST = "sha256:" + "a".repeat(64);
+
+  @Test
+  void budgetedTargetReadReturnsAtDeadlineAndRetiresLateJdbcBorrow() throws Exception {
+    var provider = mock(ConnectionProvider.class);
+    var retirer = mock(CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer.class);
+    Connection late = mock(Connection.class);
+    var borrowEntered = new CountDownLatch(1);
+    var allowBorrow = new CountDownLatch(1);
+    when(provider.acquire())
+        .thenAnswer(ignored -> {
+          borrowEntered.countDown();
+          if (!allowBorrow.await(5, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Controlled JDBC borrow was not released");
+          }
+          return late;
+        });
+    RedisClient redis = mock(RedisClient.class);
+    var owner =
+        ownerWithConnectionProvider(new RetiringConnectionProvider(provider, retirer), redis);
+    Clock clock = Clock.systemUTC();
+    Semaphore permits =
+        (Semaphore)
+            Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS;
+    var result =
+        CompletableFuture.supplyAsync(() ->
+            owner.verifyCurrentOpenForTarget(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                clock,
+                OperationDeadline.start(clock, Long.MAX_VALUE)
+                    .withLimit(Deadline.after(1, TimeUnit.SECONDS))));
+    try {
+      assertThat(borrowEntered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> result.get(2, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      assertThat(permits.availablePermits()).isEqualTo(maximum - 1);
+      verifyNoInteractions(late, redis);
+    } finally {
+      allowBorrow.countDown();
+    }
+    verify(provider, timeout(2_000)).release(late);
+    var order = inOrder(provider, retirer);
+    order.verify(provider).acquire();
+    order.verify(retirer).retire(late);
+    order.verify(provider).release(late);
+    verifyNoInteractions(late, redis);
+    assertThat(permits.tryAcquire(maximum, 2, TimeUnit.SECONDS)).isTrue();
+    permits.release(maximum);
+  }
+
+  @Test
+  void budgetedTargetReadRefusesSpringTransactionBeforeBorrowingJdbc() {
+    var provider = mock(ConnectionProvider.class);
+    RedisClient redis = mock(RedisClient.class);
+    var owner = ownerWithConnectionProvider(provider, redis);
+    Clock clock = Clock.systemUTC();
+    TransactionSynchronizationManager.initSynchronization();
+    try {
+      assertThatThrownBy(() ->
+              owner.verifyCurrentOpenForTarget(
+                  UUID.randomUUID(),
+                  UUID.randomUUID(),
+                  UUID.randomUUID(),
+                  clock,
+                  OperationDeadline.start(clock, Long.MAX_VALUE)))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+    }
+    verifyNoInteractions(provider, redis);
+  }
+
+  @Test
+  void budgetedTargetReadChecksPhysicalAutoCommitBeforeReadingSource() throws Exception {
+    var provider = mock(ConnectionProvider.class);
+    Connection transaction = mock(Connection.class);
+    when(provider.acquire()).thenReturn(transaction);
+    when(transaction.getAutoCommit()).thenReturn(false);
+    RedisClient redis = mock(RedisClient.class);
+    var owner = ownerWithConnectionProvider(provider, redis);
+    Clock clock = Clock.systemUTC();
+
+    assertThat(
+            owner.verifyCurrentOpenForTarget(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                clock,
+                OperationDeadline.start(clock, Long.MAX_VALUE)))
+        .isEqualTo(
+            new CanonicalGameplayAccountInitialOpenProof.Refused(
+                CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE));
+    verify(provider).acquire();
+    verify(transaction).getAutoCommit();
+    verify(provider).release(transaction);
+    verifyNoInteractions(redis);
+  }
+
+  private static CanonicalGameplayAccountInitialBarrierRedisOwner ownerWithConnectionProvider(
+      ConnectionProvider provider, RedisClient redis) {
+    return new CanonicalGameplayAccountInitialBarrierRedisOwner(
+        redis,
+        mock(RedisScriptCatalog.class),
+        new CanonicalGameplayAccountInitialBarrierInitializerRepository(
+            DSL.using(new DefaultConfiguration().set(provider))),
+        mock(CanonicalGameplayTenantGameplayTagRepository.class),
+        mock(CanonicalGameplayProtectedIncarnationReceiver.class));
+  }
+
+  private record RetiringConnectionProvider(
+      ConnectionProvider connections,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer retirer)
+      implements ConnectionProvider,
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer {
+    @Override
+    public Connection acquire() {
+      return connections.acquire();
+    }
+
+    @Override
+    public void release(Connection connection) {
+      connections.release(connection);
+    }
+
+    @Override
+    public void retire(Connection connection) throws SQLException {
+      retirer.retire(connection);
+    }
+  }
 
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})

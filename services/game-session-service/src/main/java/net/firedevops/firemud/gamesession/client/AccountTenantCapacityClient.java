@@ -204,7 +204,7 @@ public final class AccountTenantCapacityClient
       this.caller = caller;
       // The evidence has its own physical expiry at the precision of the retained SQL charge.
       wallCutoff = request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS);
-      sendDeadline = deadline.withWallLimit(clock, wallCutoff.toEpochMilli());
+      sendDeadline = deadline.withWallLimit(clock, wallCutoff);
     }
 
     @Override
