@@ -430,7 +430,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
         CLOCK.instant());
   }
 
-  void observeGuardedReplacementRefusal(String successor) {
+  void probeGuardedReplacement(String successor) {
     var source = regionBinding.installation().source;
     fixture
         .dsl()

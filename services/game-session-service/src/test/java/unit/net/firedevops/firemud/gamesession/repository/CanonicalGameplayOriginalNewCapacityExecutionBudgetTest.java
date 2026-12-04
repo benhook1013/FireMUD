@@ -1183,7 +1183,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             throw new java.util.concurrent.TimeoutException("close still pending");
           }
         };
-    when(connection.closeAsync()).thenReturn(close);
+    var readCallbackSucceeded = new AtomicBoolean();
+    var closeObservedSuccessfulReadback = new AtomicBoolean();
+    when(connection.closeAsync())
+        .thenAnswer(ignored -> {
+          closeObservedSuccessfulReadback.set(readCallbackSucceeded.get());
+          return close;
+        });
     DSLContext dsl = source(mock());
     var owner =
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
@@ -1207,6 +1213,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                           .forTransferBudget(budget)
                           .withTransferReadback(ignored -> {
                             if (readFails) throw primary;
+                            readCallbackSucceeded.set(true);
                             return true;
                           })))
           .satisfies(failure -> {
@@ -1222,6 +1229,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                       CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
             }
           });
+      assertThat(readCallbackSucceeded.get()).isEqualTo(!readFails);
+      assertThat(closeObservedSuccessfulReadback.get()).isEqualTo(!readFails);
+      verify(connection).closeAsync();
       assertThat(close).isNotDone();
       assertThat(permits.availablePermits()).isEqualTo(availableBefore - 1);
     } finally {

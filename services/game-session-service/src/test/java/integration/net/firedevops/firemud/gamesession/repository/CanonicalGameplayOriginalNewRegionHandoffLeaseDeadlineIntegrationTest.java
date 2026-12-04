@@ -1377,7 +1377,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> replaceRegionOwner("successor-before-closure"))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> observeGuardedReplacementRefusal("sql-custody-before-closure"))
+    assertThatThrownBy(() -> probeGuardedReplacement("sql-custody-before-closure"))
         .rootCause()
         .isInstanceOfSatisfying(
             org.postgresql.util.PSQLException.class,
@@ -1397,7 +1397,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     capacityOwner()
         .closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
     var original = regionBinding.installation();
-    observeGuardedReplacementRefusal("sql-custody-after-closure");
+    probeGuardedReplacement("sql-custody-after-closure");
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
         .contains(original.status);

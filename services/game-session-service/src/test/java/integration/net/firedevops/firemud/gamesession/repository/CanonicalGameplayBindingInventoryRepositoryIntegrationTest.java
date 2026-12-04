@@ -564,26 +564,14 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               observeAfterFreeze
                   ? completed.inventoryRevision()
                   : historicalObservation.projectionInventoryRevision());
-      var immutableRepairBefore =
-          testSchema
-              .dsl()
-              .fetchSingle(
-                  "SELECT to_jsonb(repair)::text AS evidence FROM"
-                      + " game_session_canonical_account_member_repair_operation repair"
-                      + " WHERE transition_id = ?",
-                  TRANSITION_ID)
-              .get("evidence", String.class);
+      String repairImageSql =
+          "SELECT to_jsonb(repair)::text AS evidence, repair.xmin::text AS row_version FROM"
+              + " game_session_canonical_account_member_repair_operation repair"
+              + " WHERE transition_id = ?";
+      var immutableRepairBefore = testSchema.dsl().fetchSingle(repairImageSql, TRANSITION_ID);
       assertThat(fixture.repository().acknowledgeAccountMemberRepair(operation, readback))
           .isEqualTo(acknowledgement);
-      assertThat(
-              testSchema
-                  .dsl()
-                  .fetchSingle(
-                      "SELECT to_jsonb(repair)::text AS evidence FROM"
-                          + " game_session_canonical_account_member_repair_operation repair"
-                          + " WHERE transition_id = ?",
-                      TRANSITION_ID)
-                  .get("evidence", String.class))
+      assertThat(testSchema.dsl().fetchSingle(repairImageSql, TRANSITION_ID))
           .isEqualTo(immutableRepairBefore);
       assertThat(fixture.repository().readSnapshot()).isEqualTo(completed);
       assertThat(fixture.repository().readSnapshot().accountIndexObligations())
