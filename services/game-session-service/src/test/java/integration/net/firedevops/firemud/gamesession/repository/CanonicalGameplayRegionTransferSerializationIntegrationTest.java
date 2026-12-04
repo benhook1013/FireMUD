@@ -1086,7 +1086,14 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
           proof.coordinator.frozenOriginal(proof.execution.transitionId(), transferDeadline());
       assertThat(frozen).isNotNull();
       assertThat(frozen.transferId()).isEqualTo(transferId);
-      assertThat(proof.coordinator.resume(frozen, proof.scope, proof.prior, transferDeadline()))
+      assertThat(
+              proof.coordinator.resumeWithSuccessorGrant(
+                  frozen,
+                  proof.scope,
+                  proof.prior,
+                  transferDeadline(),
+                  null,
+                  budget -> budget.check()))
           .isEqualTo(transferId);
       var installed = proof.install(transferId);
       assertThat(installed.ownerInstanceId()).isEqualTo("sql-proof-successor");

@@ -150,44 +150,34 @@ final class CanonicalGameplayCapacityEvidenceBudget {
         || charge.get("account_send_expiry_confirmed_at") != null)
       return new SendDecision(SendDisposition.EXPIRED_UNSENT);
 
-    if ("UNCLAIMED".equals(state)) {
-      // Use the same statement-time expiry witness as the release trigger.
-      Record claimed =
-          tx.fetchOne(
-              "UPDATE game_session_capacity_evidence_charge SET account_send_state = CASE"
-                  + " WHEN account_send_evidence_expires_at <= statement_timestamp()"
-                  + " THEN 'RELEASED_UNSENT' ELSE 'MAY_HAVE_SENT' END"
-                  + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'"
-                  + " RETURNING account_send_state",
-              request.admissionAttemptId());
-      if (claimed == null) throw unavailable();
-      return new SendDecision(
-          "RELEASED_UNSENT".equals(claimed.get("account_send_state", String.class))
-              ? SendDisposition.EXPIRED_UNSENT
-              : SendDisposition.AUTHORIZE_NEW);
+    if ("RELEASED_UNSENT".equals(state)) {
+      var expiry = charge.get("account_send_evidence_expires_at", OffsetDateTime.class);
+      var released = charge.get("account_unsent_released_at", OffsetDateTime.class);
+      if (expiry == null || released == null) throw unavailable();
+      // A release made at or after expiry stays final even if the database clock steps back.
+      if (!released.isBefore(expiry)) return new SendDecision(SendDisposition.EXPIRED_UNSENT);
     }
-    var expiry = charge.get("account_send_evidence_expires_at", OffsetDateTime.class);
-    var sqlNow = tx.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
-    var released = charge.get("account_unsent_released_at", OffsetDateTime.class);
-    if (expiry == null || released == null) throw unavailable();
-    // A release made at or after expiry stays final even if the database clock steps back.
-    if (!released.isBefore(expiry) || !expiry.isAfter(sqlNow))
-      return new SendDecision(SendDisposition.EXPIRED_UNSENT);
-    transitionSendState(tx, request.admissionAttemptId(), state, "MAY_HAVE_SENT");
-    return new SendDecision(SendDisposition.AUTHORIZE_NEW);
-  }
 
-  private static void transitionSendState(
-      DSLContext tx, UUID attemptId, String before, String after) {
-    if (tx.execute(
-            "UPDATE game_session_capacity_evidence_charge SET account_send_state=?"
-                + " WHERE admission_attempt_id=? AND account_send_state=?",
-            after,
-            attemptId,
-            before)
-        != 1) {
-      throw unavailable();
+    // Select the transition with the trigger's statement timestamp so that observing expiry
+    // and recording its terminal witness cannot be separated by a backward clock step.
+    Record claimed =
+        tx.fetchOne(
+            "UPDATE game_session_capacity_evidence_charge SET account_send_state = CASE"
+                + " WHEN account_send_evidence_expires_at <= statement_timestamp()"
+                + " THEN 'RELEASED_UNSENT' ELSE 'MAY_HAVE_SENT' END"
+                + " WHERE admission_attempt_id=? AND account_send_state=?"
+                + " RETURNING account_send_state,account_send_expiry_confirmed_at",
+            request.admissionAttemptId(),
+            state);
+    if (claimed == null) throw unavailable();
+    String claimedState = claimed.get("account_send_state", String.class);
+    if ("MAY_HAVE_SENT".equals(claimedState))
+      return new SendDecision(SendDisposition.AUTHORIZE_NEW);
+    if ("RELEASED_UNSENT".equals(claimedState)
+        && ("UNCLAIMED".equals(state) || claimed.get("account_send_expiry_confirmed_at") != null)) {
+      return new SendDecision(SendDisposition.EXPIRED_UNSENT);
     }
+    throw unavailable();
   }
 
   static RetainedCharge findExistingCharge(

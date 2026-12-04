@@ -97,7 +97,12 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
     byte[] candidate = admin.get(ascii(installation.sessionKey()));
     UUID resumed =
-        transfer.advance(original.source, original.status, transferClock.millis() + 5000L);
+        transfer.advanceWithSuccessorGrant(
+            original.source,
+            original.status,
+            transferClock.millis() + 5000L,
+            null,
+            budget -> budget.check());
     if (transferId != null) assertThat(resumed).isEqualTo(transferId);
     String intent =
         fixture
@@ -152,7 +157,12 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         .isInstanceOf(IllegalStateException.class);
     String terminalRows = sqlImage();
     assertThatThrownBy(() ->
-            transfer.advance(original.source, original.status, transferClock.millis() + 5000L))
+            transfer.advanceWithSuccessorGrant(
+                original.source,
+                original.status,
+                transferClock.millis() + 5000L,
+                null,
+                budget -> budget.check()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(sqlImage()).isEqualTo(terminalRows);
   }
@@ -173,7 +183,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
-    UUID id = transfer.advance(original.source, original.status, deadline());
+    UUID id =
+        transfer.advanceWithSuccessorGrant(
+            original.source, original.status, deadline(), null, budget -> budget.check());
     byte[] key = ascii(capacityKey(assignment));
     if (fault.equals("missing")) admin.del(java.util.List.of(key).toArray(byte[][]::new));
     else if (fault.equals("binding")) admin.hset(key, ascii("binding"), ascii("changed"));
@@ -217,7 +229,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
-    UUID transferId = transfer.advance(original.source, original.status, deadline());
+    UUID transferId =
+        transfer.advanceWithSuccessorGrant(
+            original.source, original.status, deadline(), null, budget -> budget.check());
     assertThatThrownBy(() -> replaceRegionOwner("unproved-successor"))
         .isInstanceOf(IllegalStateException.class);
     admin.pexpire(ascii(original.grant.key()), 0);
@@ -1109,7 +1123,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
 
-    UUID firstTransferId = transfer.advance(original.source, original.status, deadline());
+    UUID firstTransferId =
+        transfer.advanceWithSuccessorGrant(
+            original.source, original.status, deadline(), null, budget -> budget.check());
     assertThat(firstTransferId).isNotNull();
     admin.pexpire(ascii(original.grant.key()), 0);
     var firstSuccessor =
@@ -1186,8 +1202,13 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), changedStorage);
     assertThatThrownBy(() ->
-            changedTransfer.resume(
-                frozenOriginal, firstSuccessor.source, firstSuccessor.status, deadline()))
+            changedTransfer.resumeWithSuccessorGrant(
+                frozenOriginal,
+                firstSuccessor.source,
+                firstSuccessor.status,
+                deadline(),
+                null,
+                budget -> budget.check()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("Normal region owner transfer is held")
         .hasStackTraceContaining("CanonicalGameplayRegionOwnerTransferRepository.fenceDispatch");
@@ -1497,7 +1518,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             admin,
             ascii(
                 capacityKey(tags.assignmentForRetainedCapacityExecution(fixture.transitionId()))));
-    assertThat(transfer.advance(original.source, original.status, deadline())).isEqualTo(id);
+    assertThat(
+            transfer.advanceWithSuccessorGrant(
+                original.source, original.status, deadline(), null, budget -> budget.check()))
+        .isEqualTo(id);
     admin.pexpire(ascii(original.grant.key()), 0);
     var installed = installAbortedTransferSuccessor(transfer, original, id, CLOCK);
     assertThat(installed.executorFence()).isGreaterThan(original.status.executorFence());

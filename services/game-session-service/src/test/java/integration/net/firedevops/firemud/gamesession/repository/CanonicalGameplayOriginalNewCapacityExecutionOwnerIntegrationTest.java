@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
@@ -549,6 +550,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var allowCommitReturn = new CountDownLatch(1);
     var settlementRetryEntered = new CountDownLatch(1);
     var allowSettlementRetry = new CountDownLatch(1);
+    var settlementUpdated = new CountDownLatch(1);
+    var allowSettlementCommit = new CountDownLatch(1);
     var pausedOwnerRead = new CountDownLatch(1);
     int otherSlots =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1;
@@ -564,6 +567,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           () -> {
             allowCommitReturn.countDown();
             allowSettlementRetry.countDown();
+            allowSettlementCommit.countDown();
             releaseSlotHolders(releaseOtherSlots, busy);
           }) {
         for (int slot = 0; slot < otherSlots; slot++) {
@@ -606,9 +610,21 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
               @Override
               public void executeEnd(ExecuteContext context) {
                 String sql = context.sql();
+                if (sql != null && sql.contains("account_send_skipped_at=clock_timestamp()")) {
+                  assertThat(context.rows()).isEqualTo(1);
+                  settlementUpdated.countDown();
+                  try {
+                    if (!allowSettlementCommit.await(4, TimeUnit.SECONDS))
+                      throw new AssertionError("Exact settlement commit gate was not released");
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(
+                        "Controlled settlement commit was interrupted", interrupted);
+                  }
+                }
                 if (sql != null
                     && sql.contains(
-                        "WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'")
+                        "UPDATE game_session_capacity_evidence_charge SET account_send_state = CASE")
                     && sql.contains("RETURNING account_send_state")) {
                   claimUpdated.set(true);
                 }
@@ -695,6 +711,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             .isInstanceOf(
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
         allowSettlementRetry.countDown();
+        assertThat(settlementUpdated.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(
+                raw.fetchSingle(
+                        "SELECT account_send_state FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                        request.admissionAttemptId())
+                    .get(0, String.class))
+            .isEqualTo("MAY_HAVE_SENT");
+        assertThatThrownBy(() ->
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                    CLOCK, Long.MAX_VALUE, operation -> null))
+            .isInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+        allowSettlementCommit.countDown();
         org.awaitility.Awaitility.await()
             .atMost(5, TimeUnit.SECONDS)
             .untilAsserted(() ->
@@ -781,10 +810,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   context.call(() ->
                       client.commitWithOwnedSendBoundary(
                           request,
-                          deadline(),
-                          (wall, monotonic) -> {
+                          OperationDeadline.start(CLOCK, deadline()),
+                          deadline -> {
                             var claim =
-                                owner.claimAccountSend(source, request, selected, wall, monotonic);
+                                owner.authorizeAccountSendOwned(
+                                    source, request, selected, deadline);
                             try {
                               CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
                                   CLOCK, Long.MAX_VALUE, operation -> null);
@@ -855,12 +885,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           .as("the original capacity evidence is still live before the retry")
           .isLessThan(evidenceCutoff);
       var releasedRetry =
-          owner.claimAccountSend(
-              source,
-              request,
-              selected,
-              evidenceCutoff,
-              io.grpc.Deadline.after(5, TimeUnit.SECONDS));
+          owner.authorizeAccountSendOwned(
+              source, request, selected, OperationDeadline.start(CLOCK, evidenceCutoff));
       assertThat(releasedRetry.disposition()).isEqualTo(SendDisposition.EXPIRED_UNSENT);
       assertThat(CLOCK.millis())
           .as("the retry remained inside the original capacity evidence window")
@@ -877,9 +903,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,
-                  deadline(),
-                  (wall, monotonic) ->
-                      owner.claimAccountSend(source, request, selected, wall, monotonic)))
+                  OperationDeadline.start(CLOCK, deadline()),
+                  deadline -> owner.authorizeAccountSendOwned(source, request, selected, deadline)))
           .isInstanceOfSatisfying(
               io.grpc.StatusRuntimeException.class,
               refusal ->

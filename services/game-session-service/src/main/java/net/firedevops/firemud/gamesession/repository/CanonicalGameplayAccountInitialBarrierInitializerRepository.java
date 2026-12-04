@@ -47,6 +47,11 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     this.clock = Objects.requireNonNull(clock, "clock");
   }
 
+  CanonicalGameplayAccountInitialBarrierInitializerRepository forBudget(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return new CanonicalGameplayAccountInitialBarrierInitializerRepository(budget.sql(dsl), clock);
+  }
+
   /**
    * Captures one exact initial target under the same inventory-clock then account-control order
    * used by account-wide acquisition. The Account account id is taken from the authenticated

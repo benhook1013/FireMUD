@@ -1,11 +1,13 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import io.grpc.Deadline;
+import java.time.Clock;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingRegionBridgeObligation;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayRuntimeActorReference;
@@ -175,7 +177,9 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
               finalAdmissionSource) {
     return revalidateOriginalNewFinalBinding(
-        installation, finalAdmissionSource, Long.MAX_VALUE, null);
+        installation,
+        finalAdmissionSource,
+        OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE));
   }
 
   CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness
@@ -183,23 +187,23 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
           CanonicalGameplayRegionLeaseOwner.Installation installation,
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
               finalAdmissionSource,
-          long deadline,
-          Deadline operationDeadline) {
+          OperationDeadline operation) {
     Objects.requireNonNull(installation, "installation");
     Objects.requireNonNull(finalAdmissionSource, "finalAdmissionSource");
     CanonicalGameplayRuntimeActorReference before =
-        readReference(installation.worldRequest, operationDeadline);
+        readReference(installation.worldRequest, operation.toGrpcDeadline());
     var currentness =
         regionLeaseOwner.revalidateOriginalNewFinalBinding(
-            installation, finalAdmissionSource, before, deadline, operationDeadline);
+            installation, finalAdmissionSource, before, operation);
+    var freshness = currentness.transferFreshness();
+    OperationDeadline readback = freshness == null ? operation : operation.withLimit(freshness);
     CanonicalGameplayRuntimeActorReference after =
-        readReference(installation.worldRequest, operationDeadline);
+        readReference(installation.worldRequest, readback.toGrpcDeadline());
     if (!sameReference(before, after)
         || !currentness.proof().matchesCurrentEntityReference(after)) {
       throw unavailable();
     }
-    regionLeaseOwner.requireCurrentFinalBindingGrant(
-        installation, currentness.transferFreshness(), deadline, operationDeadline);
+    regionLeaseOwner.requireCurrentFinalBindingGrant(installation, freshness, operation);
     return currentness;
   }
 

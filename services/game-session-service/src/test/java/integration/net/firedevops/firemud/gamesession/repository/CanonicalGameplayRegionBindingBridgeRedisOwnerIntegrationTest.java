@@ -237,7 +237,8 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
           .isInstanceOf(IllegalStateException.class);
       assertThat(redis.admin().type(key)).isEqualTo("none");
 
-      var applicationClock = java.time.Clock.systemUTC();
+      var applicationClock =
+          java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofSeconds(30));
       long boundedDeadline = applicationClock.millis() + 10_000L;
       var boundedOwner = owner.forHandoffDeadline(applicationClock, boundedDeadline);
       var appliedCutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
@@ -257,15 +258,18 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
           };
       redis.ownerClient().addListener(cutoffRecorder);
       try {
-        long redisBeforeApply = redisTimeMillis(redis.admin());
+        long redisBeforeDeadline = redisTimeMillis(redis.admin());
         long applyWindowMillis = 2_000L;
         long applyDeadline = applicationClock.millis() + applyWindowMillis;
+        long redisAfterDeadline = redisTimeMillis(redis.admin());
+        assertThat(applyDeadline).isGreaterThan(redisAfterDeadline + applyWindowMillis + 20_000L);
+        // Spend part of the original window before the owner can translate the deadline.
+        Thread.sleep(250);
         boundedOwner.applySessionBinding(
             grant, status, entity, SESSION_ID.toString(), generation, applyDeadline);
-        long redisAfterApply = redisTimeMillis(redis.admin());
         assertThat(appliedCutoffs).hasSize(1);
         assertThat(appliedCutoffs.getFirst())
-            .isBetween(redisBeforeApply + 1, redisAfterApply + applyWindowMillis);
+            .isBetween(redisBeforeDeadline + 1, redisAfterDeadline + applyWindowMillis);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }
