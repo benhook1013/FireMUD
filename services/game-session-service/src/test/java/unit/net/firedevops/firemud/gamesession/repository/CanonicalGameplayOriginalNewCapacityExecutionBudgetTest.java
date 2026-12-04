@@ -61,6 +61,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import org.awaitility.Awaitility;
@@ -143,6 +144,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         .when(pooled)
         .rollback();
     when(driver.isClosed()).thenReturn(false, true);
+    when(pooled.isClosed()).thenReturn(false, true);
+    when(pooled.getTypeMap()).thenThrow(new SQLException("closed PostgreSQL loan", "08003"));
     DSLContext source =
         DSL.using(new DataSourceConnectionProvider(dataSource), SQLDialect.POSTGRES);
 
@@ -167,7 +170,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     retirement.verify(pooled).rollback();
     retirement.verify(driver).abort(any());
     retirement.verify(driver).isClosed();
-    retirement.verify(dataSource).evictConnection(pooled);
+    retirement.verify(pooled).getTypeMap();
+    retirement.verify(pooled).isClosed();
     retirement.verify(pooled).close();
   }
 
@@ -241,7 +245,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     assertThatThrownBy(() ->
             CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithAbandonedSettlement(
                 CLOCK,
-                Long.MAX_VALUE,
+                OperationDeadline.start(CLOCK, Long.MAX_VALUE),
                 budget -> {
                   var sql =
                       budget.sqlWithCommitAcknowledgement(
@@ -259,7 +263,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                     scoped.release(borrowed);
                   }
                 },
-                null,
                 Boolean.TRUE::equals,
                 acknowledged::get,
                 (settlement, exactClaim) -> {
@@ -283,15 +286,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     ConnectionProvider provider = mock();
     Connection raw = mock();
     when(provider.acquire()).thenReturn(raw);
-    long startedMillis = 10_000L;
-    long deadlineMillis = startedMillis + 5_000L;
     var expiredWorker = new AtomicReference<Thread>();
-    Clock clock = mock();
-    // Expire only the resource worker's clock read. The caller keeps waiting for the guard
-    // refusal and its rollback without racing to cancel the loan itself.
-    when(clock.millis())
-        .thenAnswer(ignored ->
-            Thread.currentThread() == expiredWorker.get() ? deadlineMillis : startedMillis);
+    // Expire at the guard's return on the resource worker while the caller awaits its refusal.
+    var deadline =
+        testDeadline(() ->
+            Thread.currentThread() == expiredWorker.get() ? OperationDeadline.MAX_MILLIS : 0L);
     DSLContext source = source(provider);
     var guardEntered = new CompletableFuture<Thread>();
     var expireGuard = new CountDownLatch(1);
@@ -304,9 +303,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             .start(() ->
                 callerFailure.complete(
                     catchThrowable(() ->
-                        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                            clock,
-                            deadlineMillis,
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                            CLOCK,
+                            deadline,
                             budget -> {
                               ConnectionProvider scoped =
                                   budget
@@ -671,14 +670,20 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         new CanonicalGameplayRegionLeaseRedisOwner(
             client, RedisURI.create("redis://localhost:6379"), mock(RedisScriptCatalog.class));
     var bounded = owner.forInstallation(frozenClock);
-    assertThat(ReflectionTestUtils.getField(bounded, "handoffDeadlineMillis"))
-        .isEqualTo(frozenClock.millis() + 5000L);
+    var installationDeadline =
+        (OperationDeadline) ReflectionTestUtils.getField(bounded, "handoffDeadline");
+    assertThat(installationDeadline).isNotNull();
+    assertThat(installationDeadline.toEpochCutoff(frozenClock))
+        .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 5000L);
     var shorter =
         owner
             .forHandoffDeadline(frozenClock, frozenClock.millis() + 1000L)
             .forInstallation(frozenClock);
-    assertThat(ReflectionTestUtils.getField(shorter, "handoffDeadlineMillis"))
-        .isEqualTo(frozenClock.millis() + 1000L);
+    var shorterDeadline =
+        (OperationDeadline) ReflectionTestUtils.getField(shorter, "handoffDeadline");
+    assertThat(shorterDeadline).isNotNull();
+    assertThat(shorterDeadline.toEpochCutoff(frozenClock))
+        .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 1000L);
     try (var context = Context.current().withCancellation()) {
       context.cancel(new IllegalStateException("cancelled before installation"));
       context.run(() ->
@@ -989,6 +994,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     String loadedSha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(script));
     when(scriptLoad.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(loadedSha);
     var localMillis = new AtomicLong(CLOCK.millis());
+    var elapsedMillis = new AtomicLong();
     var sampledTime = new java.util.concurrent.atomic.AtomicBoolean();
     Clock delayedSampleClock = mock();
     when(delayedSampleClock.millis()).thenAnswer(ignored -> localMillis.get());
@@ -1000,6 +1006,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(redisTime.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
         .thenAnswer(ignored -> {
           localMillis.addAndGet(samplingDelayMillis);
+          elapsedMillis.addAndGet(samplingDelayMillis);
           sampledTime.set(true);
           return List.of(
               "1700000000".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
@@ -1046,6 +1053,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     CompletableFuture<?> initialization = null;
     long handoffBudgetMillis = 4_000L;
     long handoffDeadline = delayedSampleClock.millis() + handoffBudgetMillis;
+    var operationDeadline =
+        testDeadline(elapsedMillis::get).withWallLimit(delayedSampleClock, handoffDeadline);
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
       try {
         otherBackground =
@@ -1065,9 +1074,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           initialization =
               CompletableFuture.supplyAsync(
                   () ->
-                      CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
                           delayedSampleClock,
-                          handoffDeadline,
+                          operationDeadline,
                           budget -> {
                             try (var session =
                                 owner
@@ -1076,12 +1085,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                                         preparation, Duration.ofSeconds(30), identity)) {
                               return session.initialize(permit);
                             }
-                          }),
+                          },
+                          null),
                   executor);
         } else {
           prepared =
               owner
-                  .forHandoffDeadline(delayedSampleClock, handoffDeadline)
+                  .forHandoffDeadline(delayedSampleClock, operationDeadline)
                   .prepareTimelineInitialization(preparation, Duration.ofSeconds(30), identity);
           var session = prepared;
           initialization =
@@ -1573,17 +1583,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     var sharedTransactions = mock(org.jooq.TransactionProvider.class);
     original.configuration().set(sharedTransactions);
     var inventory = new CanonicalGameplayBindingInventoryRepository(original);
-    AtomicLong wall = new AtomicLong(CLOCK.millis());
-    long deadline = wall.get() + 2000;
     var expiredWorker = new AtomicReference<Thread>();
-    Clock clock = mock();
-    when(clock.millis())
-        .thenAnswer(
-            ignored -> Thread.currentThread() == expiredWorker.get() ? deadline : wall.get());
+    var elapsedMillis = new AtomicLong();
+    var deadline =
+        testDeadline(() ->
+            Thread.currentThread() == expiredWorker.get()
+                ? OperationDeadline.MAX_MILLIS
+                : elapsedMillis.get());
     var secondTransactionFailure = new AtomicReference<Throwable>();
     assertThatThrownBy(() ->
             inventory.withinTransferRead(
-                clock,
+                CLOCK,
                 deadline,
                 scoped -> {
                   var sql = (DSLContext) ReflectionTestUtils.getField(scoped, "dsl");
@@ -1598,7 +1608,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                           DSL.using(transaction).connectionResult(owned -> Boolean.TRUE));
                   assertThat(read).isTrue();
 
-                  // Only the worker's clock expires here. The caller can observe the exact
+                  // Only the worker's deadline expires here. The caller can observe the exact
                   // refusal instead of cancelling the scope before it tries the second transaction.
                   expiredWorker.set(Thread.currentThread());
                   secondTransactionFailure.set(
@@ -1610,8 +1620,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
     assertThat(secondTransactionFailure.get())
         .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
-    wall.set(deadline);
-    assertThatThrownBy(() -> inventory.withinTransferRead(clock, deadline, scoped -> Boolean.TRUE))
+    elapsedMillis.set(OperationDeadline.MAX_MILLIS);
+    assertThatThrownBy(() -> inventory.withinTransferRead(CLOCK, deadline, scoped -> Boolean.TRUE))
         .isInstanceOf(IllegalStateException.class);
     verify(provider).acquire();
     verify(provider).release(connection);
@@ -2380,9 +2390,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(provider.acquire()).thenReturn(connection);
     AtomicInteger executions = new AtomicInteger(), queryTimeout = new AtomicInteger();
     AtomicInteger secondTimeout = new AtomicInteger();
-    AtomicLong wallMillis = new AtomicLong(CLOCK.millis());
-    Clock clock = mock();
-    when(clock.millis()).thenAnswer(ignored -> wallMillis.get());
+    var elapsedMillis = new AtomicLong();
+    long cutoff = CLOCK.millis() + 2_000L;
+    var deadline = testDeadline(elapsedMillis::get).withWallLimit(CLOCK, cutoff);
     CountDownLatch second = new CountDownLatch(1), release = new CountDownLatch(1);
     doAnswer(
             invocation -> {
@@ -2394,7 +2404,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(statement.execute())
         .thenAnswer(invocation -> {
           if (executions.incrementAndGet() == 1) {
-            wallMillis.addAndGet(1500L);
+            elapsedMillis.addAndGet(1500L);
           } else {
             secondTimeout.set(queryTimeout.get());
             second.countDown();
@@ -2407,9 +2417,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         new WatchdogCaller(
             CompletableFuture.runAsync(() ->
                 assertThatThrownBy(() ->
-                        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                            clock,
-                            clock.millis() + 2000,
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                            CLOCK,
+                            deadline,
                             budget -> {
                               var sql = budget.sql(dsl);
                               execute(sql);
@@ -2434,23 +2444,21 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     PreparedStatement statement = mock();
     when(provider.acquire()).thenReturn(preparedConnection(statement));
     AtomicInteger executions = new AtomicInteger();
-    AtomicLong wallMillis = new AtomicLong(CLOCK.millis());
-    Clock clock = mock();
-    when(clock.millis()).thenAnswer(ignored -> wallMillis.get());
-    long absoluteDeadline = clock.millis() + 5_000L;
+    var elapsedMillis = new AtomicLong();
+    var deadline = testDeadline(elapsedMillis::get);
     when(statement.execute())
         .thenAnswer(invocation -> {
           if (executions.incrementAndGet() == 1 && exhaustFirstQuery) {
-            wallMillis.set(absoluteDeadline + 1L);
+            elapsedMillis.set(OperationDeadline.MAX_MILLIS + 1L);
           }
           return true;
         });
     DSLContext dsl = source(provider);
     Runnable bothQueries =
         () ->
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                clock,
-                absoluteDeadline,
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                CLOCK,
+                deadline,
                 budget -> {
                   var sql = budget.sql(dsl);
                   execute(sql);
@@ -2625,6 +2633,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   void absoluteDeadlineStaysFrozenAcrossSqlWorkAndWallClockPassage() throws Exception {
     Clock clock = mock();
     AtomicLong now = new AtomicLong(1_800_000_000_000L);
+    var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenAnswer(ignored -> now.get());
     long originalDeadline = now.get() + 4000;
     ConnectionProvider provider = mock();
@@ -2633,14 +2642,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(statement.execute())
         .thenAnswer(ignored -> {
           now.addAndGet(1000);
+          elapsedMillis.addAndGet(1000L);
           return true;
         });
     DSLContext dsl = source(provider);
 
     long retainedDeadline =
-        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
             clock,
-            originalDeadline,
+            testDeadline(elapsedMillis::get).withWallLimit(clock, originalDeadline),
             budget -> {
               assertThat(budget.absoluteDeadlineMillis()).isEqualTo(originalDeadline);
               execute(budget.sql(dsl));
@@ -2657,16 +2667,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   void defaultFiveSecondAbsoluteDeadlineDoesNotRenewAfterClockPassage() {
     Clock clock = mock();
     AtomicLong now = new AtomicLong(1_800_000_000_000L);
+    var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenAnswer(ignored -> now.get());
     long initial = now.get();
 
     long retainedDeadline =
-        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
             clock,
-            Long.MAX_VALUE,
+            testDeadline(elapsedMillis::get),
             budget -> {
               long deadline = budget.absoluteDeadlineMillis();
               now.addAndGet(1000);
+              elapsedMillis.addAndGet(1000L);
               assertThat(budget.absoluteDeadlineMillis()).isEqualTo(deadline);
               return deadline;
             });
@@ -2692,7 +2704,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     Deadline actual =
         CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
             clock,
-            Long.MAX_VALUE,
+            fixedWallMillis + capMillis,
             budget -> {
               // The 200 ms stall before the wall sample shortens the exported Redis cutoff.
               assertThat(budget.absoluteDeadlineMillis())
@@ -2719,6 +2731,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     } finally {
       scheduler.shutdownNow();
     }
+  }
+
+  private static OperationDeadline testDeadline(java.util.function.LongSupplier elapsedMillis) {
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return TimeUnit.MILLISECONDS.toNanos(elapsedMillis.getAsLong());
+          }
+        };
+    return ReflectionTestUtils.invokeMethod(OperationDeadline.class, "testing", ticker);
   }
 
   private static void assertNoOwnedConnections(

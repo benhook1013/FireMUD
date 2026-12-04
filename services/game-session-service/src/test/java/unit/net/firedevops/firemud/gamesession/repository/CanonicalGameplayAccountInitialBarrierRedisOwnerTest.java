@@ -284,9 +284,12 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
-    var observation = initialObservation(snapshot);
+    var beforeReadback = initialObservation(snapshot);
+    var afterReadback = initialObservation(snapshot);
+    when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
-    when(receiver.observeForInitialAccountBarrier(requestId)).thenReturn(observation);
+    when(receiver.observeForInitialAccountBarrier(requestId))
+        .thenReturn(beforeReadback, afterReadback);
 
     var expected =
         CanonicalGameplayAccountInitialBarrierValue.open(
@@ -323,7 +326,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.sourceControlEpoch()).isEqualTo(BigInteger.valueOf(8));
     assertThat(current.exactFields()).isEqualTo(expected.fields());
-    assertThat(current.observationDeadline()).isSameAs(observation.observationDeadline());
+    assertThat(current.observationDeadline()).isSameAs(afterReadback.observationDeadline());
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     verify(repository).beginOrRead(eq(original), any(), eq(tenantId), eq(namespaceId));
     verify(repository, org.mockito.Mockito.times(3)).requireNoAmbientTransaction();
@@ -381,9 +384,12 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
-    var observation = initialObservation(snapshot);
+    var beforeReadback = initialObservation(snapshot);
+    var afterReadback = initialObservation(snapshot);
+    when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
-    when(receiver.observeForInitialAccountBarrier(requestId)).thenReturn(observation);
+    when(receiver.observeForInitialAccountBarrier(requestId))
+        .thenReturn(beforeReadback, afterReadback);
 
     var expected =
         CanonicalGameplayAccountInitialBarrierValue.open(
@@ -417,7 +423,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
-    assertThat(current.observationDeadline()).isSameAs(observation.observationDeadline());
+    assertThat(current.observationDeadline()).isSameAs(afterReadback.observationDeadline());
     verify(repository).readInstalledOpenForTarget(accountId, tenantId, namespaceId);
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     verify(tenantTags).assignmentForInitialBarrierTarget(requestId);
@@ -571,9 +577,12 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(repository.acceptOpenReadback(any(), any())).thenReturn(installed);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
-    var observation = initialObservation(pending);
+    var beforeReadback = initialObservation(pending);
+    var afterReadback = initialObservation(pending);
+    when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
-    when(receiver.observeForInitialAccountBarrier(requestId)).thenReturn(observation);
+    when(receiver.observeForInitialAccountBarrier(requestId))
+        .thenReturn(beforeReadback, afterReadback);
 
     var expected =
         CanonicalGameplayAccountInitialBarrierValue.open(
@@ -609,7 +618,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
-    assertThat(current.observationDeadline()).isSameAs(observation.observationDeadline());
+    assertThat(current.observationDeadline()).isSameAs(afterReadback.observationDeadline());
     verify(repository).acceptOpenReadback(eq(requestId), any());
     verify(repository).readCurrent(requestId);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);

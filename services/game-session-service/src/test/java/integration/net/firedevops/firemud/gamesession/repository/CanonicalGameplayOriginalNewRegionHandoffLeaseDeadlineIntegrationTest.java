@@ -24,6 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -82,14 +83,14 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     long started = wall.get();
     long handoffDeadline = started + 5_000L;
     Duration leaseTtl = Duration.ofSeconds(2);
-    long renewedDeadline = started + leaseTtl.toMillis();
     java.time.Clock time = mock(java.time.Clock.class);
     when(time.millis()).thenAnswer(ignored -> wall.get());
     when(time.instant()).thenAnswer(ignored -> java.time.Instant.ofEpochMilli(wall.get()));
     var insideInstall = new java.util.concurrent.atomic.AtomicBoolean();
     var finalLockReached = new java.util.concurrent.atomic.AtomicBoolean();
-    var installBudget = new java.util.concurrent.atomic.AtomicLong();
-    var sampledCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
+    var installBudget = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
+    var enclosingCutoff = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
+    var sampledCutoff = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
     var remainingAtRenewal = new java.util.concurrent.atomic.AtomicLong();
     var listener =
         new org.jooq.impl.DefaultExecuteListener() {
@@ -101,9 +102,14 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 && statement.contains("game_session_region_runtime_status")
                 && statement.contains("FOR UPDATE")
                 && finalLockReached.compareAndSet(false, true)) {
-              // Only this final transaction has taken its region row lock. Model elapsed lease
-              // time while the outer request still has time, without sleeping or mutating Redis.
-              wall.set(renewedDeadline);
+              // Hold the final SQL operation at its acquired region row until the real renewal
+              // cutoff expires, while the enclosing handoff deadline still has time.
+              var cutoff = sampledCutoff.get();
+              long remaining;
+              while ((remaining = cutoff.remainingNanos()) > 0L
+                  && !Thread.currentThread().isInterrupted()) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remaining);
+              }
             }
           }
         };
@@ -123,24 +129,21 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var transfer = org.mockito.Mockito.spy(actualTransfer);
     org.mockito.Mockito.doAnswer(
             call -> {
-              long budget = call.getArgument(0);
-              Deadline cutoff = call.getArgument(1);
+              OperationDeadline cutoff = call.getArgument(0);
               assertThat(sampledCutoff.get()).isNotNull();
               assertThat(cutoff).isSameAs(sampledCutoff.get());
-              assertThat(cutoff.timeRemaining(TimeUnit.NANOSECONDS))
-                  .isLessThanOrEqualTo(remainingAtRenewal.get());
+              assertThat(cutoff.remainingNanos()).isLessThanOrEqualTo(remainingAtRenewal.get());
               java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, Object>
-                  action = call.getArgument(4);
+                  action = call.getArgument(3);
               return actualTransfer.withInstallationStatusRepository(
-                  budget,
                   cutoff,
+                  call.getArgument(1),
                   call.getArgument(2),
-                  call.getArgument(3),
                   real -> {
                     var observed = org.mockito.Mockito.spy(real);
                     org.mockito.Mockito.doAnswer(
                             install -> {
-                              installBudget.set(budget);
+                              installBudget.set(cutoff);
                               insideInstall.set(true);
                               try {
                                 return install.callRealMethod();
@@ -165,8 +168,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             })
         .when(transfer)
         .withInstallationStatusRepository(
-            org.mockito.ArgumentMatchers.anyLong(),
-            org.mockito.ArgumentMatchers.any(Deadline.class),
+            org.mockito.ArgumentMatchers.any(OperationDeadline.class),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any());
@@ -185,16 +187,14 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 true));
     org.mockito.Mockito.doAnswer(
             call -> {
-              var renewal =
-                  (CanonicalGameplayRegionLeaseOwner.InstallationDeadline) call.callRealMethod();
-              sampledCutoff.set(renewal.monotonic());
-              remainingAtRenewal.set(renewal.monotonic().timeRemaining(TimeUnit.NANOSECONDS));
+              enclosingCutoff.set(call.getArgument(0));
+              var renewal = (OperationDeadline) call.callRealMethod();
+              sampledCutoff.set(renewal);
+              remainingAtRenewal.set(renewal.remainingNanos());
               return renewal;
             })
         .when(owner)
-        .renewedInstallationDeadline(
-            org.mockito.ArgumentMatchers.anyLong(),
-            org.mockito.ArgumentMatchers.any(Deadline.class));
+        .renewedInstallationDeadline(org.mockito.ArgumentMatchers.any(OperationDeadline.class));
     long originalFenceSequence =
         fixture
             .dsl()
@@ -208,8 +208,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .hasRootCauseInstanceOf(
             CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
     assertThat(finalLockReached).isTrue();
-    assertThat(installBudget).hasValue(renewedDeadline);
-    assertThat(wall.get()).isLessThan(handoffDeadline);
+    assertThat(installBudget).hasValue(sampledCutoff.get());
+    assertThat(sampledCutoff.get().isExpired()).isTrue();
+    assertThat(enclosingCutoff.get().isExpired()).isFalse();
     assertThat(
             fixture
                 .dsl()
@@ -237,8 +238,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
 
     Deadline admitted =
         repository.within(
-            wallDeadline,
-            renewalCutoff,
+            OperationDeadline.start(rewound, wallDeadline).withLimit(renewalCutoff),
             CanonicalGameplayOriginalNewCapacityExecutionBudget::operationDeadline);
 
     assertThat(admitted)
@@ -388,7 +388,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
-    UUID transferId = transfer.advance(original.source, original.status, deadline());
+    UUID transferId =
+        transfer.advanceWithSuccessorGrant(
+            original.source, original.status, deadline(), null, budget -> budget.check());
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
     try (var blocker =
         java.sql.DriverManager.getConnection(
@@ -531,6 +533,47 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 .fetchSingle("SELECT state FROM game_session_region_owner_transfer")
                 .get(0, String.class))
         .isEqualTo("COMPLETED");
+  }
+
+  @Test
+  void freezeCommitRefusesWhenSuccessorGrantCheckLosesAuthority() throws Exception {
+    repairAccountMember();
+    bridge();
+    var original = regionBinding.installation();
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
+    var receiver =
+        new CanonicalGameplayControlledRegionTransferObservationFixture()
+            .receiver(repository, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
+    var grantChecks = new java.util.concurrent.atomic.AtomicInteger();
+    String beforeSql = sqlImage();
+    var beforeRedis = physicalImage();
+
+    assertThatThrownBy(() ->
+            transfer.advanceWithSuccessorGrant(
+                original.source,
+                original.status,
+                deadline(),
+                null,
+                budget -> {
+                  budget.check();
+                  if (grantChecks.incrementAndGet() == 2) {
+                    throw new IllegalStateException(
+                        "Controlled successor grant refusal at freeze commit");
+                  }
+                }))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasRootCauseInstanceOf(IllegalStateException.class)
+        .hasRootCauseMessage("Controlled successor grant refusal at freeze commit");
+
+    assertThat(grantChecks).hasValue(2);
+    assertThat(sqlImage()).isEqualTo(beforeSql);
+    assertThat(physicalImage()).isEqualTo(beforeRedis);
+    assertThat(
+            fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
+        .isZero();
   }
 
   @Test
@@ -687,7 +730,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
-    transfer.advance(original.source, original.status, deadline());
+    transfer.advanceWithSuccessorGrant(
+        original.source, original.status, deadline(), null, budget -> budget.check());
     String key = capacityKey(tags.assignmentForTransition(fixture.transitionId()));
     admin.del(ascii(key));
     String retained = sqlImage();
@@ -744,7 +788,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var originalTransfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), attestor.receiver(repository, tags));
-    originalTransfer.advance(original.source, original.status, deadline());
+    originalTransfer.advanceWithSuccessorGrant(
+        original.source, original.status, deadline(), null, budget -> budget.check());
     String retained = sqlImage();
     var assignment = tags.assignmentForTransition(fixture.transitionId());
     byte[] fenceKey = ascii(capacityKey(assignment));
@@ -932,8 +977,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThatThrownBy(() ->
             inventory.withinTransferRead(
                 CLOCK,
-                deadline(),
-                Deadline.after(0, TimeUnit.NANOSECONDS),
+                OperationDeadline.start(CLOCK, deadline())
+                    .withLimit(Deadline.after(0, TimeUnit.NANOSECONDS)),
                 unused -> operations.incrementAndGet()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(operations).hasValue(0);
@@ -974,9 +1019,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var locked = new CountDownLatch(1);
     var completed = new CountDownLatch(1);
     var reads = new AtomicInteger();
-    var originalWallCutoff = new java.util.concurrent.atomic.AtomicLong();
     var originalMonotonicCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
-    var inventoryWallCutoff = new java.util.concurrent.atomic.AtomicLong();
     var inventoryMonotonicCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
     var workers = Executors.newVirtualThreadPerTaskExecutor();
     try (var context = Context.ROOT.withCancellation();
@@ -1038,15 +1081,14 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
           org.mockito.Mockito.spy(new CanonicalGameplayBindingInventoryRepository(successorSql));
       org.mockito.Mockito.doAnswer(
               invocation -> {
-                inventoryWallCutoff.set(invocation.getArgument(1, Long.class));
-                inventoryMonotonicCutoff.set(invocation.getArgument(2, Deadline.class));
+                var operation = invocation.getArgument(1, OperationDeadline.class);
+                inventoryMonotonicCutoff.set(operation.toGrpcDeadline());
                 return invocation.callRealMethod();
               })
           .when(successorInventory)
           .withinTransferRead(
               org.mockito.ArgumentMatchers.any(java.time.Clock.class),
-              org.mockito.ArgumentMatchers.anyLong(),
-              org.mockito.ArgumentMatchers.any(Deadline.class),
+              org.mockito.ArgumentMatchers.any(OperationDeadline.class),
               org.mockito.ArgumentMatchers.any());
       var successor =
           new CanonicalGameplayRegionLeaseOwner(
@@ -1066,7 +1108,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 context.wrap(() -> {
                   long started = System.nanoTime();
                   long handoffDeadline = CLOCK.millis() + 4000;
-                  originalWallCutoff.set(handoffDeadline);
                   originalMonotonicCutoff.set(Deadline.after(4_000, TimeUnit.MILLISECONDS));
                   assertThatThrownBy(() ->
                           successor.installForTransition(
@@ -1091,15 +1132,16 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         assertThat(blockedBackendPid)
             .as("PostgreSQL returned the PID of the selected blocked inventory read")
             .isPositive();
-        assertThat(inventoryWallCutoff).hasValue(originalWallCutoff.get());
         assertThat(inventoryMonotonicCutoff.get())
             .isNotNull()
             .isLessThanOrEqualTo(originalMonotonicCutoff.get().offset(25, TimeUnit.MILLISECONDS));
+        awaitBackendReadStopped(
+            blockedBackendPid,
+            "game_session_canonical_binding_inventory_clock",
+            originalMonotonicCutoff.get().offset(650, TimeUnit.MILLISECONDS));
         assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(6, TimeUnit.SECONDS)))
             .as("four-second handoff cutoff plus 650 ms scheduling allowance")
             .isLessThanOrEqualTo(4650);
-        awaitBackendReadStopped(
-            blockedBackendPid, "game_session_canonical_binding_inventory_clock");
         assertThat(completed.await(2, TimeUnit.SECONDS))
             .as("the JDBC statement exits while the table remains locked")
             .isTrue();
@@ -1172,14 +1214,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
       }
       return -1;
     }
-  }
-
-  private static void awaitBackendReadStopped(int pid, String table) {
-    // This bound is a polling watchdog. PostgreSQL may already have retired the connection.
-    org.awaitility.Awaitility.await()
-        .alias("PostgreSQL stopped the exact blocked read before lock release")
-        .atMost(3, TimeUnit.SECONDS)
-        .until(() -> !isReadActive(pid, table));
   }
 
   private static void awaitBackendReadStopped(int pid, String table, Deadline cutoff) {
@@ -1390,7 +1424,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
     byte[] key = ascii(capacityKey(tags.assignmentForTransition(fixture.transitionId())));
     byte[] beforeFence = admin.dump(key);
-    transfer.advance(original.source, original.status, deadline());
+    transfer.advanceWithSuccessorGrant(
+        original.source, original.status, deadline(), null, budget -> budget.check());
     if (fault.equals("ttl")) admin.pexpire(key, 10000);
     else if (fault.equals("type")) {
       byte[][] keysToDelete = {key};

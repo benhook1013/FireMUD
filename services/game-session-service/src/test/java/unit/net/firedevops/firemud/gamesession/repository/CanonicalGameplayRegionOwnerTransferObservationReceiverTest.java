@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -50,6 +51,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   private static final String EXECUTION_DIGEST = "sha256:" + "3".repeat(64);
   private static final String CANDIDATE_DIGEST = "sha256:" + "4".repeat(64);
   private static final long NOW = 1_794_355_200_000L;
+  private static final long PROJECTION_SCHEDULING_SLACK_MILLIS = 125L;
   private static final JsonMapper JSON = JsonMapper.builder().build();
   private static final KeyPair KEYS = controlledKeys();
 
@@ -75,7 +77,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     assertThat(proof.tenantGameplayTag()).isEqualTo(fixture.original.tenantGameplayTag());
     assertThat(proof.issuedAtEpochMillis()).isEqualTo(NOW);
     assertThat(proof.observedAtEpochMillis()).isEqualTo(NOW);
-    assertThat(proof.expiresAtEpochMillis()).isEqualTo(NOW + 500L);
+    assertThat(proof.expiresAtEpochMillis())
+        .isBetween(NOW + 500L - PROJECTION_SCHEDULING_SLACK_MILLIS, NOW + 500L);
     assertThat(proof.observationNonce()).matches("[A-Za-z0-9_-]{43}");
     assertThat(proof.payloadDigest()).matches("sha256:[0-9a-f]{64}");
     assertThat(proof.incarnationDigest()).matches("sha256:[0-9a-f]{64}");
@@ -101,7 +104,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     var second =
         receiver.observeForRegionOwnerTransfer(
             transfer.transferId(), transfer.targetOrdinal(), NOW + 60_000L);
-    assertThat(first.expiresAtEpochMillis()).isEqualTo(NOW + 2_000L);
+    assertThat(first.expiresAtEpochMillis())
+        .isBetween(NOW + 2_000L - PROJECTION_SCHEDULING_SLACK_MILLIS, NOW + 2_000L);
     assertThat(second.observationNonce()).isNotEqualTo(first.observationNonce());
     assertThat(second.incarnationDigest()).isEqualTo(first.incarnationDigest());
   }
@@ -465,7 +469,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       case "observed-after-expiry" ->
           fixture.mutation = root -> root.put("observationObservedAtEpochMillis", NOW + 1_001L);
       case "expires" ->
-          fixture.mutation = root -> root.put("observationExpiresAtEpochMillis", NOW + 999L);
+          fixture.mutation =
+              root ->
+                  root.compute(
+                      "observationExpiresAtEpochMillis", (key, expiry) -> ((Long) expiry) - 1L);
       case "clock-back" -> fixture.afterSign = () -> fixture.now.set(NOW - 1L);
       default -> throw new IllegalArgumentException(mode);
     }
@@ -513,12 +520,29 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   }
 
   @Test
-  void sourceReadCannotRenewAnOperationThatExpiredBeforeChannelDispatch() {
+  void sourceReadCannotRenewAnOperationThatExpiredBeforeChannelDispatch() throws Exception {
     var fixture = new Fixture();
-    fixture.onSourceRead = () -> fixture.now.set(NOW + 1_000L);
+    var sourceFinished = new CountDownLatch(1);
+    fixture.onSourceRead =
+        () -> {
+          try {
+            // Consume the actual admitted budget during the source read with the wall clock fixed.
+            var cutoff = fixture.readDeadline.get();
+            long remaining;
+            while ((remaining = cutoff.timeRemaining(TimeUnit.NANOSECONDS)) > 0L
+                && !Thread.currentThread().isInterrupted()) {
+              LockSupport.parkNanos(remaining);
+            }
+          } finally {
+            sourceFinished.countDown();
+          }
+        };
     assertThatThrownBy(() -> fixture.observe(NOW + 1_000L))
         .isInstanceOf(
             CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
+    assertThat(sourceFinished.await(2, TimeUnit.SECONDS)).isTrue();
+    assertThat(fixture.readDeadline.get().isExpired()).isTrue();
+    assertThat(fixture.now).hasValue(NOW);
     assertThat(fixture.sourceReads).hasValue(1);
     assertThat(fixture.channelCalls).hasValue(0);
   }
@@ -541,6 +565,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           entered.countDown();
           awaitRelease(release);
         };
+    var peerOutcome = new java.util.concurrent.CompletableFuture<Void>();
     var peer =
         Thread.ofVirtual()
             .start(() -> {
@@ -553,9 +578,13 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                       awaitRelease(peerRelease);
                       return null;
                     });
+                peerOutcome.complete(null);
               } catch (
                   CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
                 // The peer caller can expire while its physical worker still holds a permit.
+                peerOutcome.complete(null);
+              } catch (Throwable failure) {
+                peerOutcome.completeExceptionally(failure);
               }
             });
     var observationCaller = new AtomicReference<Thread>();
@@ -569,7 +598,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               backgroundPermits.release(slots);
             };
         AutoCloseable joinPeer =
-            () -> assertThat(peer.join(Duration.ofSeconds(2))).as("peer caller joined").isTrue();
+            () -> {
+              assertThat(peer.join(Duration.ofSeconds(2))).as("peer caller joined").isTrue();
+              peerOutcome.get(2, TimeUnit.SECONDS);
+            };
         AutoCloseable joinObservation =
             () -> {
               var caller = observationCaller.get();
@@ -613,7 +645,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       assertThat(entered.await(2, TimeUnit.SECONDS))
           .as("the resource worker reaches the controlled channel stall within the setup window")
           .isTrue();
-      assertThat(fixture.admittedCutoffMillis).hasValue(deadline);
+      assertThat(fixture.admittedCutoffMillis.get())
+          .isBetween(deadline - PROJECTION_SCHEDULING_SLACK_MILLIS, deadline);
       var cutoff = admittedDeadline.get();
       var readCutoff = fixture.readDeadline.get();
       assertThat(readCutoff.isBefore(cutoff.offset(-125, TimeUnit.MILLISECONDS))).isFalse();

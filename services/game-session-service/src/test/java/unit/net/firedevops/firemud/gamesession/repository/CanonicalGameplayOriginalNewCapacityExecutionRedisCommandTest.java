@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -35,39 +36,45 @@ import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixtu
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /** Controlled command transport only; mock carriers do not qualify admission or source custody. */
 class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
+  private static final long REDIS_TIME_MILLIS = 1_700_000_000_123L;
+
   @Test
   void unboundedCallerDeadlineStillUsesOneFiniteOperationBudget() throws Exception {
     var fixture = new Fixture();
     var clock = mock(Clock.class);
-    AtomicLong now = new AtomicLong(fixture.deadline - 100);
-    when(clock.millis()).thenAnswer(ignored -> now.get());
+    var elapsedMillis = new AtomicLong();
+    when(clock.millis()).thenReturn(fixture.deadline - 100);
     when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
-    fixture.completeWhoami(() -> now.addAndGet(30));
-    fixture.completeScriptLoad(() -> now.addAndGet(50));
+    fixture.completeWhoami(() -> elapsedMillis.addAndGet(30));
+    fixture.completeScriptLoad(() -> elapsedMillis.addAndGet(50));
+    fixture.completeTime(() -> elapsedMillis.addAndGet(20));
     fixture.completeEvaluation();
     var owner =
         new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
             fixture.redis, fixture.catalog, clock, mock());
     assertThat(
             owner.closeCapacityExecutionOnce(
-                fixture.execution, fixture.candidate, fixture.assignment, Long.MAX_VALUE))
+                fixture.execution,
+                fixture.candidate,
+                fixture.assignment,
+                testDeadline(elapsedMillis)))
         .isEqualTo(4);
-    // The five-second cap is an upper bound; elapsed monotonic time may shorten it.
-    assertThat(fixture.evaluationDeadlineMillis.get())
-        .isBetween(fixture.deadline - 100 + 1L, fixture.deadline - 100 + 5_000L);
+    assertThat(fixture.evaluationDeadlineMillis).hasValue(REDIS_TIME_MILLIS + 4_900L);
     verify(fixture.whoami)
         .get(
             org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 5000),
             eq(TimeUnit.MILLISECONDS));
     verify(fixture.evaluation)
         .get(
-            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 4920),
+            org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 4900),
             eq(TimeUnit.MILLISECONDS));
   }
 
@@ -77,11 +84,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
       var fixture = new Fixture();
       var clock = mock(Clock.class);
       long start = fixture.deadline - 5_000L;
-      AtomicLong now = new AtomicLong(start);
-      when(clock.millis()).thenAnswer(ignored -> now.get());
+      var elapsedMillis = new AtomicLong();
+      when(clock.millis()).thenReturn(start);
       when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
-      fixture.completeWhoami(() -> now.addAndGet(30));
-      fixture.completeScriptLoad(() -> now.addAndGet(50));
+      fixture.completeWhoami(() -> elapsedMillis.addAndGet(30));
+      fixture.completeScriptLoad(() -> elapsedMillis.addAndGet(50));
+      var sampledTime = new java.util.concurrent.atomic.AtomicBoolean();
+      fixture.completeTime(() -> sampledTime.set(true));
       when(fixture.evaluation.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
           .thenReturn(
               CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
@@ -97,7 +106,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
                   fixture.candidate,
                   fixture.assignment,
                   dispatchId,
-                  start + callerBudget))
+                  testDeadline(elapsedMillis).withWallLimit(clock, start + callerBudget),
+                  () -> {
+                    assertThat(sampledTime).isTrue();
+                    assertThat(fixture.evaluationSubmissions).hasValue(0);
+                    elapsedMillis.addAndGet(10L);
+                  }))
           .isEqualTo(
               CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
                   .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
@@ -106,17 +120,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
 
       long expectedBudget = Math.min(callerBudget, 5_000L);
       assertThat(fixture.evaluationSubmissions).hasValue(1);
-      // An explicit shorter deadline is exact; the five-second cap is only an upper bound.
-      if (callerBudget < 5_000L) {
-        assertThat(fixture.evaluationDeadlineMillis).hasValue(start + expectedBudget);
-      } else {
-        assertThat(fixture.evaluationDeadlineMillis.get())
-            .isBetween(start + 1L, start + expectedBudget);
-      }
+      assertThat(fixture.evaluationDeadlineMillis)
+          .hasValue(REDIS_TIME_MILLIS + expectedBudget - 80L);
       verify(fixture.evaluation)
           .get(
               org.mockito.ArgumentMatchers.longThat(
-                  value -> value > 0 && value <= expectedBudget - 80),
+                  value -> value > 0 && value <= expectedBudget - 90),
               eq(TimeUnit.MILLISECONDS));
     }
   }
@@ -125,20 +134,23 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
   void unscopedCloseUsesOneAbsoluteDeadlineForEveryCommand() throws Exception {
     var fixture = new Fixture();
     var clock = mock(Clock.class);
-    AtomicLong now = new AtomicLong(fixture.deadline - 2_000);
-    when(clock.millis()).thenAnswer(ignored -> now.get());
+    var elapsedMillis = new AtomicLong();
+    when(clock.millis()).thenReturn(fixture.deadline - 2_000);
     when(fixture.redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(fixture.connection);
-    fixture.completeWhoami(() -> now.addAndGet(600));
-    fixture.completeScriptLoad(() -> now.addAndGet(1_000));
+    fixture.completeWhoami(() -> elapsedMillis.addAndGet(600));
+    fixture.completeScriptLoad(() -> elapsedMillis.addAndGet(1_000));
     fixture.completeEvaluation();
     var owner =
         new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
             fixture.redis, fixture.catalog, clock, mock());
     assertThat(
             owner.closeCapacityExecutionOnce(
-                fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
+                fixture.execution,
+                fixture.candidate,
+                fixture.assignment,
+                testDeadline(elapsedMillis).withWallLimit(clock, fixture.deadline)))
         .isEqualTo(4);
-    assertThat(fixture.evaluationDeadlineMillis.get()).isEqualTo(fixture.deadline);
+    assertThat(fixture.evaluationDeadlineMillis).hasValue(REDIS_TIME_MILLIS + 400L);
     verify(fixture.whoami)
         .get(
             org.mockito.ArgumentMatchers.longThat(value -> value > 0 && value <= 2_000),
@@ -314,6 +326,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
 
     verify(fixture.whoami).get(500, TimeUnit.MILLISECONDS);
     verify(fixture.scriptLoad).get(300, TimeUnit.MILLISECONDS);
+    verify(fixture.time).get(100, TimeUnit.MILLISECONDS);
     verify(fixture.evaluation).get(100, TimeUnit.MILLISECONDS);
     verifyNoInteractions(fixture.redis);
     verify(fixture.connection).closeAsync();
@@ -334,7 +347,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
                     fixture.execution, fixture.candidate, fixture.assignment, fixture.deadline))
         .isInstanceOf(IllegalStateException.class);
 
-    verifyNoInteractions(fixture.scriptLoad, fixture.evaluation);
+    verifyNoInteractions(fixture.scriptLoad, fixture.time, fixture.evaluation);
     assertThat(fixture.scriptSubmissions).hasValue(0);
     assertThat(fixture.evaluationSubmissions).hasValue(0);
     verify(fixture.connection).closeAsync();
@@ -357,7 +370,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
 
     assertThat(fixture.scriptSubmissions).hasValue(1);
     assertThat(fixture.evaluationSubmissions).hasValue(0);
-    verifyNoInteractions(fixture.evaluation, fixture.redis);
+    verifyNoInteractions(fixture.time, fixture.evaluation, fixture.redis);
     verify(fixture.connection).closeAsync();
   }
 
@@ -419,6 +432,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     verify(fixture.connection, never()).close();
   }
 
+  private static OperationDeadline testDeadline(AtomicLong elapsedMillis) {
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return TimeUnit.MILLISECONDS.toNanos(elapsedMillis.get());
+          }
+        };
+    return ReflectionTestUtils.invokeMethod(OperationDeadline.class, "testing", ticker);
+  }
+
   private static java.util.concurrent.Semaphore operationPermits() {
     return (java.util.concurrent.Semaphore)
         java.util.Objects.requireNonNull(
@@ -438,6 +462,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     final StatefulRedisConnection<byte[], byte[]> connection = mock();
     final RedisFuture<String> whoami = mock();
     final RedisFuture<String> scriptLoad = mock();
+    final RedisFuture<List<byte[]>> time = mock();
     final RedisFuture<Long> evaluation = mock();
     final AtomicLong scriptSubmissions = new AtomicLong();
     final AtomicLong evaluationSubmissions = new AtomicLong();
@@ -456,7 +481,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     String loadedSha;
 
     @SuppressWarnings("unchecked")
-    Fixture() {
+    Fixture() throws Exception {
       var request = CapacityAdmissionTestFixture.playerRequest();
       var player = (TenantCapacityAdmission.PlayerContext) request.context();
       UUID tenant = request.identity().tenantId();
@@ -515,6 +540,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
               invocation -> {
                 return switch (invocation.getMethod().getName()) {
                   case "aclWhoami" -> whoami;
+                  case "time" -> time;
                   case "scriptLoad" -> {
                     scriptSubmissions.incrementAndGet();
                     loadedSha =
@@ -541,6 +567,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
           .thenReturn(io.lettuce.core.ClientOptions.builder().autoReconnect(false).build());
       when(connection.async()).thenReturn(commands);
       when(connection.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+      completeTime(() -> {});
     }
 
     CanonicalGameplayOriginalNewFinalAdmissionRedisOwner scoped(LongSupplier remaining) {
@@ -566,6 +593,16 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
           .thenAnswer(ignored -> {
             completion.run();
             return loadedSha;
+          });
+    }
+
+    void completeTime(Runnable completion) throws Exception {
+      when(time.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+          .thenAnswer(ignored -> {
+            completion.run();
+            return List.of(
+                "1700000000".getBytes(StandardCharsets.US_ASCII),
+                "123456".getBytes(StandardCharsets.US_ASCII));
           });
     }
 

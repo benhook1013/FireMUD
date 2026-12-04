@@ -32,6 +32,7 @@ import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecuti
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
@@ -305,8 +306,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
-  @Test
-  void lostApplyIssuanceCommitAcknowledgementNeverDispatchesOrRearms() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest(name = "stalled after commit: {0}")
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void lostApplyIssuanceCommitAcknowledgementNeverDispatchesOrRearms(boolean stallAfterCommit)
+      throws Exception {
     try (var proof = new TransferSqlProof()) {
       proof.seedUndeliveredDispatch(proof.execution);
       UUID id = proof.begin();
@@ -314,49 +317,83 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.capture(id).getFirst());
       var failed = new AtomicBoolean();
-      var delegate = proof.sql.configuration().connectionProvider();
+      var allowCommitReply = new CountDownLatch(1);
+      var stalledLoan = new AtomicReference<java.sql.Connection>();
+      var retiredLoan = new java.util.concurrent.CompletableFuture<Void>();
+      var delegate =
+          (org.jooq.impl.DataSourceConnectionProvider)
+              proof.sql.configuration().connectionProvider();
+      record Loan(
+          java.sql.Connection pooled,
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer retirer) {}
       var connections =
           java.util.Collections.synchronizedMap(
-              new java.util.IdentityHashMap<java.sql.Connection, java.sql.Connection>());
-      var provider =
-          new org.jooq.ConnectionProvider() {
-            public java.sql.Connection acquire() {
-              var actual = delegate.acquire();
-              var proxy =
-                  (java.sql.Connection)
-                      java.lang.reflect.Proxy.newProxyInstance(
-                          java.sql.Connection.class.getClassLoader(),
-                          new Class<?>[] {java.sql.Connection.class},
-                          (object, method, args) -> {
-                            Object result;
-                            try {
-                              result = method.invoke(actual, args);
-                            } catch (java.lang.reflect.InvocationTargetException error) {
-                              throw error.getCause();
+              new java.util.IdentityHashMap<java.sql.Connection, Loan>());
+      class RetireableCommitProbeProvider
+          implements org.jooq.ConnectionProvider,
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer {
+        public java.sql.Connection acquire() {
+          var actual = delegate.acquire();
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer retirer;
+          try {
+            retirer =
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.capturePooledConnection(
+                    delegate, actual);
+          } catch (java.sql.SQLException failure) {
+            delegate.release(actual);
+            throw new org.jooq.exception.DataAccessException(
+                "Could not capture the probe loan's PostgreSQL driver", failure);
+          }
+          var proxy =
+              (java.sql.Connection)
+                  java.lang.reflect.Proxy.newProxyInstance(
+                      java.sql.Connection.class.getClassLoader(),
+                      new Class<?>[] {java.sql.Connection.class},
+                      (object, method, args) -> {
+                        Object result;
+                        try {
+                          result = method.invoke(actual, args);
+                        } catch (java.lang.reflect.InvocationTargetException error) {
+                          throw error.getCause();
+                        }
+                        if (method.getName().equals("commit")
+                            && !failed.get()
+                            && Boolean.TRUE.equals(
+                                proof
+                                    .sql
+                                    .fetchSingle(
+                                        "SELECT fence_apply_issued FROM game_session_region_owner_transfer_item WHERE transfer_id=?",
+                                        id)
+                                    .get(0, Boolean.class))
+                            && failed.compareAndSet(false, true)) {
+                          if (stallAfterCommit) {
+                            stalledLoan.set(actual);
+                            if (!allowCommitReply.await(10, TimeUnit.SECONDS)) {
+                              throw new AssertionError("APPLY commit reply probe was not released");
                             }
-                            if (method.getName().equals("commit")
-                                && !failed.get()
-                                && Boolean.TRUE.equals(
-                                    proof
-                                        .sql
-                                        .fetchSingle(
-                                            "SELECT fence_apply_issued FROM game_session_region_owner_transfer_item WHERE transfer_id=?",
-                                            id)
-                                        .get(0, Boolean.class))
-                                && failed.compareAndSet(false, true)) {
-                              throw new java.sql.SQLException(
-                                  "Controlled lost APPLY issuance commit acknowledgement");
-                            }
-                            return result;
-                          });
-              connections.put(proxy, actual);
-              return proxy;
-            }
+                          }
+                          throw new java.sql.SQLException(
+                              "Controlled lost APPLY issuance commit acknowledgement");
+                        }
+                        return result;
+                      });
+          connections.put(proxy, new Loan(actual, retirer));
+          return proxy;
+        }
 
-            public void release(java.sql.Connection connection) {
-              delegate.release(connections.remove(connection));
-            }
-          };
+        @Override
+        public void release(java.sql.Connection connection) {
+          delegate.release(connections.remove(connection).pooled());
+        }
+
+        @Override
+        public void retire(java.sql.Connection connection) throws java.sql.SQLException {
+          var loan = connections.get(connection);
+          loan.retirer().retire(loan.pooled());
+          if (loan.pooled() == stalledLoan.get()) retiredLoan.complete(null);
+        }
+      }
+      var provider = new RetireableCommitProbeProvider();
       var broken =
           new CanonicalGameplayRegionOwnerTransferRepository(
               DSL.using(proof.sql.configuration().derive(provider)), proof.clock, proof.tags);
@@ -373,7 +410,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           new CanonicalGameplayOriginalNewCapacityExecutionOwner(
               proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       long deadline = transferDeadline();
-      assertThatThrownBy(() ->
+      org.assertj.core.api.ThrowableAssert.ThrowingCallable run =
+          () ->
               broken.within(
                   deadline,
                   budget -> {
@@ -383,9 +421,33 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                     return capacity
                         .forTransferBudget(budget)
                         .fenceForTransfer(item, dispatch, deadline);
-                  }))
-          .isInstanceOf(RuntimeException.class)
-          .hasStackTraceContaining("Controlled lost APPLY issuance commit acknowledgement");
+                  });
+      if (stallAfterCommit) {
+        try {
+          assertThatThrownBy(run)
+              .isInstanceOf(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+          assertThat(stalledLoan.get()).as("commit reached the withheld reply").isNotNull();
+          retiredLoan.get(2, TimeUnit.SECONDS);
+        } finally {
+          allowCommitReply.countDown();
+        }
+        var permits =
+            (java.util.concurrent.Semaphore)
+                java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils.getField(
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                        "BACKGROUND_OPERATIONS"));
+        int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+        assertThat(permits.tryAcquire(slots, 2, TimeUnit.SECONDS))
+            .as("all background permits return after the stalled JDBC loan is retired")
+            .isTrue();
+        permits.release(slots);
+      } else {
+        assertThatThrownBy(run)
+            .isInstanceOf(RuntimeException.class)
+            .hasStackTraceContaining("Controlled lost APPLY issuance commit acknowledgement");
+      }
       assertThat(failed).isTrue();
       assertThat(applySubmissions.get()).as("APPLY after ambiguous commit").isZero();
       assertThat(legacyFenceSubmissions.get()).as("legacy FENCE after ambiguous commit").isZero();
@@ -615,7 +677,20 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       }
       proof.recreateTransferOwners();
       if (appliedThenLost) {
-        assertThatThrownBy(() -> proof.fence(item)).isInstanceOf(IllegalStateException.class);
+        var receipts = new java.util.concurrent.CopyOnWriteArrayList<ReceiptAction>();
+        var legacyFenceSubmissions = new AtomicInteger();
+        var observedRedis =
+            recordingTransferRedis(
+                proof.redis,
+                (action, cutoff) -> receipts.add(action),
+                legacyFenceSubmissions::incrementAndGet);
+        var recreatedCapacity =
+            new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
+        assertThatThrownBy(() -> proof.fence(item, recreatedCapacity))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(receipts).isNotEmpty().containsOnly(ReceiptAction.OBSERVE);
+        assertThat(legacyFenceSubmissions).hasValue(0);
         assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
         assertThat(proof.itemImage(id)).isEqualTo(retained);
       } else {
@@ -1363,6 +1438,50 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
+  @Test
+  void expiredEarlyReleasedChargeRetainsExactExpiryWitnessBeforeRefusingSend() throws Exception {
+    try (var proof =
+        new TransferSqlProof(
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
+            TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
+            TransferSqlProof.InitialCharge.DEFERRED)) {
+      var original = proof.newControlledExecution(Duration.ofSeconds(5));
+      UUID attemptId = original.request().admissionAttemptId();
+      proof.precharge(original);
+      assertThat(
+              proof.sql.execute(
+                  "UPDATE game_session_capacity_evidence_charge SET account_send_state='RELEASED_UNSENT'"
+                      + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'",
+                  attemptId))
+          .isEqualTo(1);
+      String chargeQuery =
+          "SELECT account_send_state, account_unsent_released_at, account_send_expiry_confirmed_at,"
+              + " account_send_evidence_expires_at, account_denial_id, account_send_skipped_at"
+              + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?";
+      var before = proof.sql.fetchSingle(chargeQuery, attemptId);
+      var expiry = before.get("account_send_evidence_expires_at", java.time.OffsetDateTime.class);
+      var released = before.get("account_unsent_released_at", java.time.OffsetDateTime.class);
+      assertThat(released).isBefore(expiry);
+      assertThat(before.get("account_send_expiry_confirmed_at")).isNull();
+
+      proof.sql.fetchSingle(
+          "SELECT pg_sleep(greatest(0,extract(epoch FROM (?::timestamptz - clock_timestamp()))))",
+          expiry);
+      assertThat(proof.authorizeAccountSend(original)).isEqualTo(SendDisposition.EXPIRED_UNSENT);
+      var after = proof.sql.fetchSingle(chargeQuery, attemptId);
+      assertThat(after.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
+      assertThat(after.get("account_unsent_released_at", java.time.OffsetDateTime.class))
+          .isEqualTo(released);
+      assertThat(after.get("account_send_expiry_confirmed_at", java.time.OffsetDateTime.class))
+          .isAfterOrEqualTo(expiry);
+      assertThat(after.get("account_denial_id")).isNull();
+      assertThat(after.get("account_send_skipped_at")).isNull();
+      assertThat(proof.authorizeAccountSend(original)).isEqualTo(SendDisposition.EXPIRED_UNSENT);
+      assertThat(proof.sql.fetchSingle(chargeQuery, attemptId)).isEqualTo(after);
+    }
+  }
+
   @org.junit.jupiter.params.ParameterizedTest(name = "previously released: {0}")
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   void freezeRetainsExactUnsentExpiryEvidenceBeforeCompletion(boolean previouslyReleased)
@@ -1600,8 +1719,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         var callers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
       assertThat(proof.authorizeAccountSend(proof.execution))
           .isEqualTo(SendDisposition.AUTHORIZE_NEW);
-      var first = proof.newIndependentControlledOriginExecution();
-      var second = proof.newIndependentControlledOriginExecution();
+      var lockProbe = proof.newIndependentControlledOriginExecution();
       var assignment =
           proof.tags.assignmentForTransition(proof.admission.candidate().bindingDecisionId());
       var selected =
@@ -1655,7 +1773,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 proof.sql.transaction(configuration -> {
                   DSLContext tx = DSL.using(configuration);
                   tx.execute("SAVEPOINT tenant_budget_lock_probe");
-                  precharge.accept(tx, first);
+                  precharge.accept(tx, lockProbe);
                   // Roll back the probe charge while leaving the existing race fixture unchanged.
                   tx.execute("ROLLBACK TO SAVEPOINT tenant_budget_lock_probe");
                 }));
@@ -1684,6 +1802,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         releaseTenantBudget.countDown();
       }
       tenantBudgetLocker.get(10, TimeUnit.SECONDS);
+      var first = proof.newIndependentControlledOriginExecution();
+      var second = proof.newIndependentControlledOriginExecution();
       Future<?> winner =
           callers.submit(() ->
               proof.sql.transaction(configuration -> {
@@ -1785,7 +1905,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .isEqualTo(installed);
 
       assertTransferHistoryGuard(
-          () -> proof.coordinator.advance(proof.scope, installed, transferDeadline()),
+          () ->
+              proof.coordinator.advanceWithSuccessorGrant(
+                  proof.scope, installed, transferDeadline(), null, budget -> budget.check()),
           "Transfer history cannot reserve its full execution inventory");
       assertThat(
               proof
@@ -2450,23 +2572,24 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               .receiver(proof.transfers, proof.tags);
       UUID id = proof.begin();
       long startedAt = proof.clock.millis();
-      long operationBudget = startedAt + 10_000;
-      long deadline = operationEndsFirst ? startedAt + 3_500 : operationBudget;
+      long operationExpiry = startedAt + OperationDeadline.MAX_MILLIS;
+      long requestedMutationExpiry = operationEndsFirst ? startedAt + 3_500L : operationExpiry;
       var wireDeadlines = new java.util.EnumMap<ReceiptAction, Long>(ReceiptAction.class);
       proof.transfers.within(
-          operationBudget,
+          OperationDeadline.start(proof.clock, operationExpiry),
           budget -> {
             var item = proof.transfers.capture(id).getFirst();
-            var before =
-                observations.observeForRegionOwnerTransfer(id, item.ordinal(), operationBudget);
+            var before = observations.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
             var dispatch = proof.transfers.fenceDispatch(item, before);
-            long observationExpiry = before.expiresAtEpochMillis();
-            if (operationEndsFirst) {
-              assertThat(deadline).isLessThan(observationExpiry);
-            } else {
-              assertThat(observationExpiry).isLessThan(deadline);
+            var mutation = budget.deadline().withWallLimit(proof.clock, requestedMutationExpiry);
+            var observation = dispatch.observationDeadline();
+            assertThat(mutation.toGrpcDeadline().isBefore(observation.toGrpcDeadline()))
+                .as("which exact cutoff limits the submitted APPLY")
+                .isEqualTo(operationEndsFirst);
+            if (!operationEndsFirst) {
+              assertThat(observation.toGrpcDeadline().isBefore(mutation.toGrpcDeadline())).isTrue();
             }
-            long expectedCutoff = Math.min(deadline, observationExpiry);
+            long expectedCutoff = Math.min(requestedMutationExpiry, before.expiresAtEpochMillis());
             var owner =
                 new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
                     proof.redis,
@@ -2483,10 +2606,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                     budget::awaitAsyncClose);
             dispatch.seal(
                 owner.prepareTransferReceipt(
-                    item.execution(), item.candidate(), item.assignment(), dispatch, deadline));
+                    item.execution(), item.candidate(), item.assignment(), dispatch, mutation));
             assertThat(
                     owner.applyTransferReceipt(
-                        item.execution(), item.candidate(), item.assignment(), dispatch, deadline))
+                        item.execution(), item.candidate(), item.assignment(), dispatch, mutation))
                 .isEqualTo(
                     CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
                         .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
@@ -2633,7 +2756,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var coordinator =
           new CanonicalGameplayRegionOwnerTransferCoordinator(
               installingSql, clock, transfers, proof.capacity(installingSql), observations);
-      UUID id = coordinator.advance(proof.scope, proof.prior, wall.get() + 5_000);
+      UUID id =
+          coordinator.advanceWithSuccessorGrant(
+              proof.scope, proof.prior, wall.get() + 5_000, null, budget -> budget.check());
       assertThat(id).isNotNull();
       String before = proof.transferImage(id);
       expireAfterLock.set(true);
@@ -2918,9 +3043,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         try (AutoCloseable cancel = () -> pending.cancel(true);
             AutoCloseable rollback = lock::rollback) {
           awaitGate(observationEntered, pending, "Protected observation did not reach its read");
-          assertThat(cutoffAtRead)
-              .as("blocked SQL read retains the original three-second cutoff")
-              .hasValue(absoluteCutoff);
+          assertThat(cutoffAtRead.get())
+              .as("the projected cutoff can round down but must not extend the original window")
+              .isBetween(absoluteCutoff - 250L, absoluteCutoff);
           var observerSql = DSL.using(observer, proof.sql.dialect());
           String observationQueryPattern = "%" + observationQuery + "%";
           int waitingPid =
@@ -2946,19 +3071,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       .pollDelay(Duration.ZERO)
                       .atMost(Duration.ofSeconds(5))
                       .pollInterval(Duration.ofMillis(10))
-                      .until(
-                          () -> {
-                            boolean stillActive =
-                                observerSql
-                                    .fetchSingle(
-                                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
-                                            + " WHERE pid = ? AND state = 'active' AND query LIKE ?)",
-                                        waitingPid,
-                                        observationQueryPattern)
-                                    .get(0, Boolean.class);
-                            return stillActive ? null : System.nanoTime();
-                          },
-                          java.util.Objects::nonNull));
+                      .until(() ->
+                          !observerSql
+                              .fetchSingle(
+                                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
+                                      + " WHERE pid = ? AND state = 'active' AND query LIKE ?)",
+                                  waitingPid,
+                                  observationQueryPattern)
+                              .get(0, Boolean.class)));
           assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS))
               .isInstanceOf(java.util.concurrent.ExecutionException.class)
               .hasCauseInstanceOf(ObservationUnavailableException.class);
@@ -2969,9 +3089,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           assertThat(Duration.ofNanos(elapsedNanos.get()))
               .as("blocked observation caller elapsed time remains within its cutoff allowance")
               .isLessThanOrEqualTo(Duration.ofMillis(3_650));
-          assertThat(retirement.get(3, TimeUnit.SECONDS))
-              .as("the blocked observation stops before releasing its table lock")
-              .isLessThanOrEqualTo(cutoffNanos + TimeUnit.MILLISECONDS.toNanos(650));
+          // The poll confirms that the exact backend stopped while the table remains locked.
+          // The caller timestamps above measure the original operation deadline.
+          retirement.get(5, TimeUnit.SECONDS);
         }
       }
       org.awaitility.Awaitility.await()

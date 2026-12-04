@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
 
@@ -34,23 +35,20 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
 
   CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal frozenOriginal(
       UUID transitionId, long deadline) {
-    return frozenOriginal(transitionId, deadline, null);
+    return frozenOriginal(transitionId, OperationDeadline.start(clock, deadline));
   }
 
   CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal frozenOriginal(
-      UUID transitionId, long deadline, Deadline monotonicDeadline) {
-    return repository.within(
-        deadline, monotonicDeadline, ignored -> repository.frozenOriginal(transitionId));
+      UUID transitionId, OperationDeadline deadline) {
+    return repository.within(deadline, ignored -> repository.frozenOriginal(transitionId));
   }
 
   void requireRetainedCommittedOriginal(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       CanonicalGameplayRegionRuntimeStatus prior,
-      long deadline,
-      Deadline monotonicDeadline) {
+      OperationDeadline deadline) {
     repository.within(
         deadline,
-        monotonicDeadline,
         budget -> {
           capacity.forTransferBudget(budget).requireRetainedCommittedOriginal(source, prior);
           return null;
@@ -60,17 +58,23 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
   /** Runs one lease-owner status operation through the same frozen handoff deadline. */
   <T> T withStatusRepository(
       long deadline, Function<CanonicalGameplayRegionRuntimeStatusRepository, T> operation) {
-    return withStatusRepository(deadline, null, operation);
+    return withStatusRepository(OperationDeadline.start(clock, deadline), operation);
   }
 
   <T> T withStatusRepository(
       long wallDeadline,
       Deadline monotonicDeadline,
       Function<CanonicalGameplayRegionRuntimeStatusRepository, T> operation) {
+    return withStatusRepository(
+        OperationDeadline.start(clock, wallDeadline).withLimit(monotonicDeadline), operation);
+  }
+
+  <T> T withStatusRepository(
+      OperationDeadline deadline,
+      Function<CanonicalGameplayRegionRuntimeStatusRepository, T> operation) {
     Objects.requireNonNull(operation, "operation");
     return repository.within(
-        wallDeadline,
-        monotonicDeadline,
+        deadline,
         budget ->
             operation.apply(
                 new CanonicalGameplayRegionRuntimeStatusRepository(dsl).forBudget(budget)));
@@ -83,9 +87,22 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           prepareCurrentSourceCheck,
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant,
       Function<CanonicalGameplayRegionRuntimeStatusRepository, T> operation) {
+    return withInstallationStatusRepository(
+        OperationDeadline.start(clock, wallDeadline).withLimit(monotonicDeadline),
+        prepareCurrentSourceCheck,
+        requireCurrentGrant,
+        operation);
+  }
+
+  <T> T withInstallationStatusRepository(
+      OperationDeadline deadline,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Runnable>
+          prepareCurrentSourceCheck,
+      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant,
+      Function<CanonicalGameplayRegionRuntimeStatusRepository, T> operation) {
+    Objects.requireNonNull(requireCurrentGrant, "current successor grant check");
     return repository.within(
-        wallDeadline,
-        monotonicDeadline,
+        deadline,
         budget -> {
           var requireCurrentSource = prepareCurrentSourceCheck.apply(budget);
           return operation.apply(
@@ -113,32 +130,13 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original,
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus prior,
-      long deadline,
-      Deadline monotonicDeadline) {
+      OperationDeadline deadline) {
     repository.within(
         deadline,
-        monotonicDeadline,
         ignored -> {
           repository.requireFrozenOriginal(original, source, prior);
           return null;
         });
-  }
-
-  UUID resume(
-      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original,
-      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
-      CanonicalGameplayRegionRuntimeStatus prior,
-      long deadline) {
-    return resume(original, source, prior, deadline, null);
-  }
-
-  UUID resume(
-      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original,
-      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
-      CanonicalGameplayRegionRuntimeStatus prior,
-      long deadline,
-      Deadline monotonicDeadline) {
-    return advance(source, prior, deadline, monotonicDeadline, original, null);
   }
 
   UUID resumeWithSuccessorGrant(
@@ -148,62 +146,67 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       long deadline,
       Deadline monotonicDeadline,
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
+    return resumeWithSuccessorGrant(
+        original,
+        source,
+        prior,
+        OperationDeadline.start(clock, deadline).withLimit(monotonicDeadline),
+        requireCurrentSuccessorGrant);
+  }
+
+  UUID resumeWithSuccessorGrant(
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      OperationDeadline deadline,
+      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
     return advance(
         source,
         prior,
         deadline,
-        monotonicDeadline,
         Objects.requireNonNull(original),
-        Objects.requireNonNull(requireCurrentSuccessorGrant));
+        Objects.requireNonNull(requireCurrentSuccessorGrant, "current successor grant check"));
   }
 
   /** A bounded step; incomplete progress remains durable and the caller must resume this intent. */
-  UUID advance(
-      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
-      CanonicalGameplayRegionRuntimeStatus prior,
-      long deadline) {
-    return advance(source, prior, deadline, null);
-  }
-
-  UUID advance(
-      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
-      CanonicalGameplayRegionRuntimeStatus prior,
-      long deadline,
-      Deadline monotonicDeadline) {
-    return advance(source, prior, deadline, monotonicDeadline, null, null);
-  }
-
   UUID advanceWithSuccessorGrant(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus prior,
       long deadline,
       Deadline monotonicDeadline,
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
+    return advanceWithSuccessorGrant(
+        source,
+        prior,
+        OperationDeadline.start(clock, deadline).withLimit(monotonicDeadline),
+        requireCurrentSuccessorGrant);
+  }
+
+  UUID advanceWithSuccessorGrant(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      OperationDeadline deadline,
+      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
     return advance(
         source,
         prior,
         deadline,
-        monotonicDeadline,
         null,
-        Objects.requireNonNull(requireCurrentSuccessorGrant));
+        Objects.requireNonNull(requireCurrentSuccessorGrant, "current successor grant check"));
   }
 
   private UUID advance(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus prior,
-      long deadline,
-      Deadline monotonicDeadline,
+      OperationDeadline deadline,
       CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original,
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
     return repository.within(
         deadline,
-        monotonicDeadline,
         budget -> {
+          Runnable requireGrant = () -> requireCurrentSuccessorGrant.accept(budget);
+          requireGrant.run();
           if (original != null) repository.requireFrozenOriginal(original, source, prior);
-          Runnable requireGrant =
-              requireCurrentSuccessorGrant == null
-                  ? null
-                  : () -> requireCurrentSuccessorGrant.accept(budget);
           UUID transfer =
               original == null
                   ? repository.begin(source, prior, requireGrant)
@@ -213,9 +216,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           for (var item : repository.capture(transfer)) {
             var before = observe(item, budget);
             var dispatch = repository.fenceDispatch(item, before);
-            var physical =
-                owner.fenceForTransfer(
-                    item, dispatch, budget.absoluteDeadlineMillis(), requireGrant);
+            var physical = owner.fenceForTransfer(item, dispatch, budget.deadline(), requireGrant);
             var after = observe(item, budget);
             repository.retainFence(item, physical, before, after);
           }
@@ -226,7 +227,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
               repository.page(transfer, cursor);
           for (var item : page) {
             var before = observe(item, budget);
-            var actual = owner.readTransferFence(item, budget.absoluteDeadlineMillis());
+            var actual = owner.readTransferFence(item, budget.deadline());
             var after = observe(item, budget);
             repository.retainVerification(item, actual, before, after);
           }
@@ -250,10 +251,38 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Runnable>
           prepareCurrentSourceCheck,
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant) {
+    return install(
+        transferId,
+        source,
+        prior,
+        leaseCorrelation,
+        ownerService,
+        ownerInstanceId,
+        OperationDeadline.start(clock, deadline).withLimit(monotonicDeadline),
+        preparation,
+        provisionalSource,
+        prepareCurrentSourceCheck,
+        requireCurrentGrant);
+  }
+
+  VerifiedSuccessor install(
+      UUID transferId,
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus prior,
+      String leaseCorrelation,
+      String ownerService,
+      String ownerInstanceId,
+      OperationDeadline deadline,
+      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
+      CanonicalGameplayRegionRuntimeStatusRepository.ProvisionalInstallationSource
+          provisionalSource,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Runnable>
+          prepareCurrentSourceCheck,
+      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant) {
     Objects.requireNonNull(preparation, "timeline preparation");
+    Objects.requireNonNull(requireCurrentGrant, "current successor grant check");
     return repository.within(
         deadline,
-        monotonicDeadline,
         budget -> {
           var first = repository.page(transferId, -1);
           if (first.isEmpty()) {
@@ -284,9 +313,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                 repository.completedSuccessor(transferId, ownerInstanceId, leaseCorrelation);
             if (!installed.equals(completed.status())) throw held();
             repository.requireTerminalOnlyCompletion(transferId, completed);
-            return new VerifiedSuccessor(
-                installed,
-                CanonicalGameplayRegionOwnerTransferRepository.Freshness.forOperation(budget));
+            return new VerifiedSuccessor(installed, budget.deadline());
           }
           var owner = capacity.forTransferBudget(budget);
           var verified =
@@ -341,7 +368,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                     requireCompletedInventory(
                         transferId, completed, completedFirst, budget, reader));
               });
-          verified.freshness().requireLive(clock);
+          CanonicalGameplayRegionOwnerTransferRepository.requireLive(verified.freshness());
           return verified;
         });
   }
@@ -358,10 +385,17 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       String correlation,
       long deadline,
       Deadline monotonicDeadline) {
+    return recoverCompleted(
+        transferId,
+        ownerInstance,
+        correlation,
+        OperationDeadline.start(clock, deadline).withLimit(monotonicDeadline));
+  }
+
+  VerifiedSuccessor recoverCompleted(
+      UUID transferId, String ownerInstance, String correlation, OperationDeadline deadline) {
     return repository.within(
-        deadline,
-        monotonicDeadline,
-        budget -> readCompleted(transferId, ownerInstance, correlation, budget));
+        deadline, budget -> readCompleted(transferId, ownerInstance, correlation, budget));
   }
 
   VerifiedSuccessor recoverCompleted(
@@ -382,21 +416,19 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
     var firstPage = repository.completedPage(transferId, -1);
     if (firstPage.isEmpty()) {
       repository.requireTerminalOnlyCompletion(transferId, completed);
-      return new VerifiedSuccessor(
-          completed.status(),
-          CanonicalGameplayRegionOwnerTransferRepository.Freshness.forOperation(budget));
+      return new VerifiedSuccessor(completed.status(), budget.deadline());
     }
     var freshness =
         capacity
             .forTransferBudget(budget)
             .withTransferReadback(reader ->
                 requireCompletedInventory(transferId, completed, firstPage, budget, reader));
-    freshness.requireLive(clock);
+    CanonicalGameplayRegionOwnerTransferRepository.requireLive(freshness);
     return new VerifiedSuccessor(completed.status(), freshness);
   }
 
   /** Rechecks a nonempty completed transfer without mutation or a second operation budget. */
-  private CanonicalGameplayRegionOwnerTransferRepository.Freshness requireCompletedInventory(
+  private OperationDeadline requireCompletedInventory(
       UUID transferId,
       CanonicalGameplayRegionOwnerTransferRepository.CompletedTransfer completed,
       List<CanonicalGameplayRegionOwnerTransferRepository.Item> firstPage,
@@ -418,15 +450,14 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                 transferId,
                 completed.status().ownerInstanceId(),
                 completed.status().leaseTokenCorrelation()))
-        || inventory.freshness().isExpired(clock)) {
+        || inventory.freshness().isExpired()) {
       throw held();
     }
     return inventory.freshness();
   }
 
   record VerifiedSuccessor(
-      CanonicalGameplayRegionRuntimeStatus status,
-      CanonicalGameplayRegionOwnerTransferRepository.Freshness freshness) {}
+      CanonicalGameplayRegionRuntimeStatus status, OperationDeadline freshness) {}
 
   private record NamespaceAnchor(
       CanonicalGameplayRegionOwnerTransferRepository.Item item,
@@ -434,7 +465,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
 
   private record ProtectedInventory(
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation primaryAfter,
-      CanonicalGameplayRegionOwnerTransferRepository.Freshness freshness) {}
+      OperationDeadline freshness) {}
 
   private ProtectedInventory readProtectedInventory(
       List<CanonicalGameplayRegionOwnerTransferRepository.Item> firstPage,
@@ -458,12 +489,11 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
         }
         // Each item still needs its exact retained SQL and physical receipt. Namespace evidence
         // brackets these reads on the same authenticated non-reconnecting Redis connection.
-        repository.requireRetainedPhysical(
-            item, reader.readTransferFence(item, budget.absoluteDeadlineMillis()));
+        repository.requireRetainedPhysical(item, reader.readTransferFence(item, budget.deadline()));
       }
       page = nextPage.apply(page.getLast().ordinal());
     }
-    var freshness = CanonicalGameplayRegionOwnerTransferRepository.Freshness.forOperation(budget);
+    var freshness = budget.deadline();
     CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation primaryAfter = null;
     for (var entry : scopes.entrySet()) {
       var anchor = entry.getValue();
@@ -472,10 +502,12 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           || !after
               .regionOwnerTransferContext()
               .equals(anchor.before().regionOwnerTransferContext())) throw held();
-      freshness = freshness.limitTo(anchor.before()).limitTo(after);
+      freshness =
+          repository.limitToObservation(
+              repository.limitToObservation(freshness, anchor.before()), after);
       if (primaryNamespace.equals(entry.getKey())) primaryAfter = after;
     }
-    if (freshness.isExpired(clock)) throw held();
+    if (freshness.isExpired()) throw held();
     return new ProtectedInventory(Objects.requireNonNull(primaryAfter), freshness);
   }
 

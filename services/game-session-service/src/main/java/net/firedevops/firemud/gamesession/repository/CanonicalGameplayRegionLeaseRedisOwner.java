@@ -32,6 +32,7 @@ import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBindingBridgeRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
@@ -95,17 +96,16 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   private final RedisURI coordinationUri;
   private final RedisScriptCatalog catalog;
   private final Clock handoffClock;
-  private final long handoffDeadlineMillis;
-  private final Deadline handoffMonotonicDeadline;
+  private final OperationDeadline handoffDeadline;
   private final CanonicalGameplayOriginalNewCapacityExecutionBudget installationBudget;
 
   CanonicalGameplayRegionLeaseRedisOwner(RedisClient redisClient, RedisScriptCatalog catalog) {
-    this(redisClient, null, catalog, null, 0L, null, null);
+    this(redisClient, null, catalog, null, null, null);
   }
 
   CanonicalGameplayRegionLeaseRedisOwner(
       RedisClient redisClient, RedisURI coordinationUri, RedisScriptCatalog catalog) {
-    this(redisClient, Objects.requireNonNull(coordinationUri), catalog, null, 0L, null, null);
+    this(redisClient, Objects.requireNonNull(coordinationUri), catalog, null, null, null);
   }
 
   private CanonicalGameplayRegionLeaseRedisOwner(
@@ -113,31 +113,34 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       RedisURI coordinationUri,
       RedisScriptCatalog catalog,
       Clock handoffClock,
-      long deadline,
-      Deadline monotonicDeadline,
+      OperationDeadline deadline,
       CanonicalGameplayOriginalNewCapacityExecutionBudget installationBudget) {
     this.installationBudget = installationBudget;
     this.redisClient = Objects.requireNonNull(redisClient, "Configured Coordination Redis client");
     this.coordinationUri = coordinationUri;
     this.catalog = Objects.requireNonNull(catalog, "Installed region lease script catalog");
     this.handoffClock = handoffClock;
-    this.handoffDeadlineMillis = deadline;
-    this.handoffMonotonicDeadline = monotonicDeadline;
+    this.handoffDeadline = deadline;
   }
 
   CanonicalGameplayRegionLeaseRedisOwner forHandoffDeadline(Clock clock, long deadline) {
-    return forHandoffDeadline(clock, deadline, null);
+    return forHandoffDeadline(clock, OperationDeadline.start(clock, deadline));
   }
 
   CanonicalGameplayRegionLeaseRedisOwner forHandoffDeadline(
       Clock clock, long deadline, Deadline monotonicDeadline) {
+    return forHandoffDeadline(
+        clock, OperationDeadline.start(clock, deadline).withLimit(monotonicDeadline));
+  }
+
+  CanonicalGameplayRegionLeaseRedisOwner forHandoffDeadline(
+      Clock clock, OperationDeadline deadline) {
     return new CanonicalGameplayRegionLeaseRedisOwner(
         redisClient,
         Objects.requireNonNull(coordinationUri, "Configured Coordination Redis URI"),
         catalog,
         Objects.requireNonNull(clock),
-        deadline,
-        monotonicDeadline,
+        Objects.requireNonNull(deadline),
         null);
   }
 
@@ -145,40 +148,26 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   CanonicalGameplayRegionLeaseRedisOwner forInstallation(
       Clock clock, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     if (coordinationUri == null) return this;
-    long deadline = budget.absoluteDeadlineMillis();
-    if (handoffClock != null && handoffDeadlineMillis < deadline) throw unavailable();
+    OperationDeadline deadline = budget.deadline();
+    if (handoffDeadline != null) deadline = deadline.withLimit(handoffDeadline);
     return new CanonicalGameplayRegionLeaseRedisOwner(
-        redisClient, coordinationUri, catalog, clock, deadline, handoffMonotonicDeadline, budget);
+        redisClient, coordinationUri, catalog, clock, deadline, budget);
   }
 
   CanonicalGameplayRegionLeaseRedisOwner forInstallation(Clock clock) {
-    if (coordinationUri == null) throw unavailable();
-    Context caller = Context.current();
-    if (caller.isCancelled()) throw unavailable();
-    long remainingMillis = COMMAND_TIMEOUT_MILLIS;
-    if (caller.getDeadline() != null) {
-      remainingMillis =
-          Math.min(remainingMillis, caller.getDeadline().timeRemaining(TimeUnit.MILLISECONDS));
-    }
-    if (remainingMillis <= 0) throw unavailable();
-    long deadline;
-    try {
-      deadline = Math.addExact(clock.millis(), remainingMillis);
-    } catch (ArithmeticException invalid) {
-      throw unavailable(invalid);
-    }
-    if (handoffClock != null) deadline = Math.min(deadline, handoffDeadlineMillis);
-    if (deadline <= clock.millis()) throw unavailable();
-    return forHandoffDeadline(clock, deadline, handoffMonotonicDeadline);
+    if (coordinationUri == null || Context.current().isCancelled()) throw unavailable();
+    var deadline =
+        OperationDeadline.start(clock, Long.MAX_VALUE)
+            .withLimit(Deadline.after(COMMAND_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS));
+    if (handoffDeadline != null) deadline = deadline.withLimit(handoffDeadline);
+    if (deadline.isExpired()) throw unavailable();
+    return forHandoffDeadline(clock, deadline);
   }
 
   private <T> T withinHandoff(
       Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
-    return handoffMonotonicDeadline == null
-        ? CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-            handoffClock, handoffDeadlineMillis, operation)
-        : CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
-            handoffClock, handoffDeadlineMillis, handoffMonotonicDeadline, operation, null);
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+        handoffClock, handoffDeadline, operation, null);
   }
 
   LeaseGrant acquire(
@@ -485,26 +474,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     if (outcome != 1L) throw unavailable();
   }
 
-  void renew(
-      LeaseGrant grant,
-      Duration leaseTtl,
-      Clock clock,
-      CanonicalGameplayRegionOwnerTransferRepository.Freshness freshness) {
-    if (coordinationUri == null) throw unavailable();
-    freshness.requireLive(clock);
-    long wallCutoff = freshness.expiresAtEpochMillis();
-    if (handoffClock != null) wallCutoff = Math.min(wallCutoff, handoffDeadlineMillis);
-    Deadline monotonicCutoff = freshness.deadline();
-    if (handoffMonotonicDeadline != null)
-      monotonicCutoff = monotonicCutoff.minimum(handoffMonotonicDeadline);
+  void renew(LeaseGrant grant, Duration leaseTtl, Clock clock, OperationDeadline freshness) {
+    if (coordinationUri == null || freshness.isExpired()) throw unavailable();
+    var cutoff = handoffDeadline == null ? freshness : freshness.withLimit(handoffDeadline);
     new CanonicalGameplayRegionLeaseRedisOwner(
-            redisClient,
-            coordinationUri,
-            catalog,
-            clock,
-            wallCutoff,
-            monotonicCutoff,
-            installationBudget)
+            redisClient, coordinationUri, catalog, clock, cutoff, installationBudget)
         .renew(grant, leaseTtl);
   }
 
@@ -900,6 +874,19 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     if (outcome != 1L && outcome != 2L) throw unavailable();
   }
 
+  void applySessionBindingWithinHandoff(
+      LeaseGrant grant,
+      CanonicalGameplayRegionRuntimeStatus durableOwner,
+      net.firedevops.firemud.gamesession.client.CanonicalRuntimeEntityId runtimeEntityId,
+      String sessionId,
+      BigInteger bindingGeneration) {
+    if (handoffDeadline == null) throw unavailable();
+    long outcome =
+        executeBinding(
+            grant, durableOwner, runtimeEntityId, sessionId, bindingGeneration, "APPLY", 0L, true);
+    if (outcome != 1L && outcome != 2L) throw unavailable();
+  }
+
   /** Reads and privately binds the exact physical preimage under the live lease and epoch. */
   BindingPreimage probeSessionBinding(
       LeaseGrant grant,
@@ -951,8 +938,28 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       BigInteger bindingGeneration,
       String action,
       long absoluteDeadlineMillis) {
+    return executeBinding(
+        grant,
+        durableOwner,
+        runtimeEntityId,
+        sessionId,
+        bindingGeneration,
+        action,
+        absoluteDeadlineMillis,
+        absoluteDeadlineMillis > 0);
+  }
+
+  private long executeBinding(
+      LeaseGrant grant,
+      CanonicalGameplayRegionRuntimeStatus durableOwner,
+      net.firedevops.firemud.gamesession.client.CanonicalRuntimeEntityId runtimeEntityId,
+      String sessionId,
+      BigInteger bindingGeneration,
+      String action,
+      long absoluteDeadlineMillis,
+      boolean deadlineBound) {
     requireNoAmbientTransaction();
-    if (absoluteDeadlineMillis > 0 && handoffClock == null) throw unavailable();
+    if (deadlineBound && handoffClock == null) throw unavailable();
     Objects.requireNonNull(grant, "grant");
     Objects.requireNonNull(durableOwner, "durableOwner");
     Objects.requireNonNull(runtimeEntityId, "runtimeEntityId");
@@ -990,7 +997,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           ascii(bindingGeneration.toString()),
           ascii(Long.toString(absoluteDeadlineMillis))
         };
-    return executeInteger(script, keys, arguments, absoluteDeadlineMillis > 0);
+    return executeInteger(script, keys, arguments, deadlineBound);
   }
 
   private static void requireGrantBackedStatus(
@@ -1079,24 +1086,13 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         int deadlineIndex = arguments.length - 1;
         long suppliedCutoff =
             Long.parseLong(new String(arguments[deadlineIndex], StandardCharsets.US_ASCII));
-        long redisNowMillis = redisTimeMillis(await(commands::time, budget));
-        long remainingMillis = TimeUnit.NANOSECONDS.toMillis(budget.remainingNanos());
-        remainingMillis =
-            Math.min(
-                remainingMillis, Math.subtractExact(handoffDeadlineMillis, handoffClock.millis()));
-        if (handoffMonotonicDeadline != null) {
-          remainingMillis =
-              Math.min(
-                  remainingMillis, handoffMonotonicDeadline.timeRemaining(TimeUnit.MILLISECONDS));
-        }
-        // Project both applicable lifetimes onto Redis TIME, using remaining time only.
-        if (suppliedCutoff != 0) {
-          remainingMillis =
-              Math.min(remainingMillis, Math.subtractExact(suppliedCutoff, handoffClock.millis()));
-        }
-        if (remainingMillis <= 0) throw unavailable();
+        var cutoff = budget.deadline().withLimit(handoffDeadline);
+        // The supplied legacy cutoff is a protocol limit, not a new operation budget.
+        if (suppliedCutoff != 0) cutoff = cutoff.withWallLimit(handoffClock, suppliedCutoff);
         arguments[deadlineIndex] =
-            ascii(Long.toString(Math.addExact(redisNowMillis, remainingMillis)));
+            ascii(
+                Long.toString(
+                    cutoff.toRedisCutoff(() -> redisTimeMillis(await(commands::time, budget)))));
       }
       Long result =
           await(

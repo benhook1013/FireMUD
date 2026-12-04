@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
@@ -285,11 +286,9 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
         long freshnessMillis = 900;
         var transferFreshness =
-            new CanonicalGameplayRegionOwnerTransferRepository.Freshness(
-                applicationClock.millis() + freshnessMillis,
-                io.grpc.Deadline.after(freshnessMillis, TimeUnit.MILLISECONDS));
+            OperationDeadline.start(applicationClock, applicationClock.millis() + freshnessMillis);
+        long remainingAtSample = TimeUnit.NANOSECONDS.toMillis(transferFreshness.remainingNanos());
         long redisAtFreshness = redisTimeMillis(redis.admin());
-        long remainingAtSample = transferFreshness.deadline().timeRemaining(TimeUnit.MILLISECONDS);
         // Consume part of the original window so restarting it at renewal fails the check.
         Thread.sleep(150);
         long redisBeforeRenewal = redisTimeMillis(redis.admin());

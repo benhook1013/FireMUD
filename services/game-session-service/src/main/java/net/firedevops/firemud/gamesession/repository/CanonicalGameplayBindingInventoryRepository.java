@@ -1,6 +1,5 @@
 package net.firedevops.firemud.gamesession.repository;
 
-import io.grpc.Deadline;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Clock;
@@ -17,6 +16,7 @@ import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountCoverageEvidence;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountIndexMember;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountMemberAcknowledgement;
@@ -124,23 +124,16 @@ public final class CanonicalGameplayBindingInventoryRepository {
       java.time.Clock clock,
       long absoluteDeadlineMillis,
       java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
-    requireNoAmbientTransaction();
-    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-        clock, absoluteDeadlineMillis, budget -> readWithinBudget(budget, read));
+    return withinTransferRead(clock, OperationDeadline.start(clock, absoluteDeadlineMillis), read);
   }
 
   <T> T withinTransferRead(
       Clock clock,
-      long absoluteDeadlineMillis,
-      Deadline enclosingDeadline,
+      OperationDeadline operation,
       java.util.function.Function<CanonicalGameplayBindingInventoryRepository, T> read) {
     requireNoAmbientTransaction();
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
-        clock,
-        absoluteDeadlineMillis,
-        enclosingDeadline,
-        budget -> readWithinBudget(budget, read),
-        null);
+        clock, operation, budget -> readWithinBudget(budget, read), null);
   }
 
   /** Reuses a retained handoff permit while keeping this read's scoped SQL provider. */
@@ -970,13 +963,11 @@ public final class CanonicalGameplayBindingInventoryRepository {
   OriginalNewFinalAdmissionSource readOriginalNewFinalAdmissionSource(
       CanonicalGameplayAdmissionDecision originalDecision,
       Clock clock,
-      long absoluteDeadlineMillis,
-      Deadline admissionDeadline) {
+      OperationDeadline operation) {
     requireNoAmbientTransaction();
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
-        absoluteDeadlineMillis,
-        admissionDeadline,
+        operation,
         budget ->
             readWithinBudget(
                 budget,
@@ -3068,13 +3059,20 @@ public final class CanonicalGameplayBindingInventoryRepository {
       CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.Readback actual,
       Clock clock,
       long absoluteDeadlineMillis) {
+    commitOriginalNewFinalAdmission(
+        actual, clock, OperationDeadline.start(clock, absoluteDeadlineMillis));
+  }
+
+  void commitOriginalNewFinalAdmission(
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.Readback actual,
+      Clock clock,
+      OperationDeadline operation) {
     requireNoAmbientTransaction();
-    // Capture only immutable SQL evidence before admitting the resource worker. The caller may
-    // wipe the physical session readback if its deadline expires while SQL is still draining.
+    // The worker retains only immutable SQL evidence if the caller must close its readback.
     var verified = verifyOriginalNewFinalReadback(actual);
-    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
-        absoluteDeadlineMillis,
+        operation,
         budget ->
             new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl))
                 .commitVerifiedOriginalNewFinalAdmission(verified));
