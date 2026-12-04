@@ -40,6 +40,12 @@ jobs:
           distribution: temurin
           java-version: '25'
 
+      - name: Set up Python for Gradle recovery
+        if: ${{ steps.dependencies.outputs.hit != 'true' }}
+        uses: ./.github/actions/setup-python
+        with:
+          requirements: none
+
       - name: Resolve Gradle dependencies
         if: ${{ steps.dependencies.outputs.hit != 'true' }}
         run: |
