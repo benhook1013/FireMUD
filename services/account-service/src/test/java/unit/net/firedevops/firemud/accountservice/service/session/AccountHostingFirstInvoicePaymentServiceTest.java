@@ -17,6 +17,7 @@ import static org.mockito.Mockito.when;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -602,6 +603,45 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
+  void expiredInvoiceRefusesBeforePrimaryAuthentication() {
+    var invoice = signedCandidate().invoice();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          Function<AccountControlUiActorService.AccountAuthenticatedActor, Object> action =
+              call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    long rowVersion = 4;
+    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(rowVersion);
+    var expiredService = serviceAt(invoice.expiresAt());
+    UUID requestId = UUID.randomUUID();
+
+    assertThatThrownBy(() ->
+            expiredService.reauthenticate(
+                "bearer",
+                invoice.subscriptionId(),
+                UUID.randomUUID(),
+                requestId,
+                requestId,
+                rowVersion,
+                0,
+                invoice.digest(),
+                invoice.expiresAt(),
+                AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
+                    .INITIAL_CONFIRMATION,
+                "person@example.test",
+                "test-only-secret"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("First invoice expired");
+    verifyNoInteractions(reauthentication, provider);
+  }
+
+  @Test
   void billingReauthenticationRequiresTransportHeadroomInsideOwnerPolicyCheck() {
     var invoice = signedCandidate().invoice();
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
@@ -617,6 +657,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     long rowVersion = 4;
     when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
         .thenReturn(rowVersion);
+    var liveService = serviceAt(invoice.expiresAt().minusSeconds(60));
     var narrowPolicy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(narrowPolicy.recentAgeSeconds()).thenReturn(5L);
     when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
@@ -631,7 +672,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     UUID originalRequest = UUID.randomUUID();
     assertThatThrownBy(() ->
-            service.reauthenticate(
+            liveService.reauthenticate(
                 "bearer",
                 invoice.subscriptionId(),
                 UUID.randomUUID(),
@@ -647,6 +688,19 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 "test-only-secret"))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("billing reauthentication window must exceed");
+  }
+
+  private AccountHostingFirstInvoicePaymentService serviceAt(Instant now) {
+    return new AccountHostingFirstInvoicePaymentService(
+        actors,
+        reauthentication,
+        payments,
+        inbox,
+        provider,
+        verifier,
+        lifecycle,
+        transactions,
+        Clock.fixed(now, ZoneOffset.UTC));
   }
 
   @ParameterizedTest

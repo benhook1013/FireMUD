@@ -1458,7 +1458,19 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                         "BACKGROUND_OPERATIONS"));
         int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
-        try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization first =
+        try (AutoCloseable drain =
+                () -> {
+                  boolean returned = permits.tryAcquire(slots, 5, TimeUnit.SECONDS);
+                  try {
+                    assertThat(returned)
+                        .as(
+                            "both prepared and companion background permits are released before fixture exit")
+                        .isTrue();
+                  } finally {
+                    if (returned) permits.release(slots);
+                  }
+                };
+            CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization first =
                 deadlineBoundRedisOwner.prepareTimelineInitialization(
                     preparation, Duration.ofSeconds(30), identity);
             CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization second =
@@ -1498,14 +1510,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               .hasValueSatisfying(
                   permit -> assertThat(permit.operationId()).isEqualTo(preparation.operationId()));
           companionPermitReleased.get(5, TimeUnit.SECONDS);
-        }
-        boolean allBackgroundPermitsReturned = permits.tryAcquire(slots, 5, TimeUnit.SECONDS);
-        try {
-          assertThat(allBackgroundPermitsReturned)
-              .as("both prepared and companion background permits are released before fixture exit")
-              .isTrue();
-        } finally {
-          if (allBackgroundPermitsReturned) permits.release(slots);
         }
       }
     } finally {
@@ -1783,18 +1787,23 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       try (var scheduler = Executors.newSingleThreadScheduledExecutor();
           var caller = Context.current().withDeadlineAfter(4L, TimeUnit.SECONDS, scheduler)) {
         var recheckReached = new CountDownLatch(1);
+        var recheckReleased = new CountDownLatch(1);
+        var recheckDeadline = new AtomicReference<Deadline>();
         var callerExpired = new CountDownLatch(1);
         caller.addListener(ignored -> callerExpired.countDown(), Runnable::run);
         // Hold the second source read, after PROBE, until the real incoming deadline expires.
         world.setAfterRead(
             2,
             () -> {
+              recheckDeadline.set(world.observedDeadlines.getLast());
               recheckReached.countDown();
               try {
                 assertThat(callerExpired.await(5, TimeUnit.SECONDS)).isTrue();
               } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException(interrupted);
+              } finally {
+                recheckReleased.countDown();
               }
             });
         assertThatThrownBy(
@@ -1804,6 +1813,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         assertThat(callerExpired.await(1, TimeUnit.SECONDS)).isTrue();
         var callerDeadline = java.util.Objects.requireNonNull(caller.getDeadline());
         assertThat(callerDeadline.isExpired()).isTrue();
+        assertThat(recheckDeadline).hasValue(callerDeadline);
+        assertThat(recheckReleased.await(1, TimeUnit.SECONDS)).isTrue();
         assertThat(claims).hasValue(0);
         assertThat(evaluations).as("PROBE only, no INITIALIZE").hasValue(1);
       } finally {
@@ -1811,9 +1822,6 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       }
       assertPreparedTimelineUnchanged(
           testSchema.dsl(), statusRepository, redis, source, preparation);
-      assertThat(world.observedDeadlines).hasSizeGreaterThanOrEqualTo(4);
-      assertThat(world.observedDeadlines)
-          .allSatisfy(deadline -> assertThat(deadline).isSameAs(world.observedDeadlines.get(0)));
     } finally {
       dropSchema(testSchema.schema());
     }

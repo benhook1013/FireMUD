@@ -511,8 +511,11 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var observationSource =
         new CanonicalGameplayRegionOwnerTransferObservationSource() {
           @Override
-          public Context readCurrent(UUID transferId, long targetOrdinal) {
-            var context = repository.readCurrent(transferId, targetOrdinal);
+          public Context readCurrent(
+              UUID transferId,
+              long targetOrdinal,
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+            var context = repository.readCurrent(transferId, targetOrdinal, budget);
             if ("COMPLETED".equals(context.controlState())
                 && accountAbortedAfterInstall.compareAndSet(false, true)) {
               assertThat(fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();

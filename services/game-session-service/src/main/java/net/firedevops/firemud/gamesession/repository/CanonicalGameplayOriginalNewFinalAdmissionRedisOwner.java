@@ -1064,7 +1064,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     }
 
     void requireReady() {
-      if (mutationDeadline.isExpired() || !connection.isOpen()) throw unavailable();
+      if (!connection.isOpen() || mutationDeadline.isExpiredIncludingWallCutoff(clock)) {
+        throw unavailable();
+      }
     }
 
     long dispatch() {
@@ -1112,10 +1114,33 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
   static void requireExecutionBinding(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       OriginalNewCapacityExecution execution) {
-    requireExecutionBinding(source.candidate(), execution);
-    if (!source.candidateDigest().equals(execution.candidateDigest())
-        || execution.selectedOwnerFence()
-            != source.regionAcknowledgement().executorFence().longValueExact()) throw unavailable();
+    requireExecutionBinding(
+        source.candidate(),
+        source.candidateDigest(),
+        source.regionAcknowledgement().executorFence().longValueExact(),
+        execution);
+  }
+
+  static void requireExecutionBinding(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewRegionTopologyObservation source,
+      OriginalNewCapacityExecution execution) {
+    requireExecutionBinding(
+        source.candidate(),
+        source.candidateDigest(),
+        source.regionAcknowledgement().executorFence().longValueExact(),
+        execution);
+  }
+
+  private static void requireExecutionBinding(
+      CanonicalGameplayOriginalNewCandidate candidate,
+      String candidateDigest,
+      long executorFence,
+      OriginalNewCapacityExecution execution) {
+    requireExecutionBinding(candidate, execution);
+    if (!candidateDigest.equals(execution.candidateDigest())
+        || execution.selectedOwnerFence() != executorFence) {
+      throw unavailable();
+    }
   }
 
   private static void requireExecutionBinding(

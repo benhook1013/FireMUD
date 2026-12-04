@@ -578,6 +578,11 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     remainingNanos();
   }
 
+  void checkIncludingWallCutoff() {
+    check();
+    if (deadline.isExpiredIncludingWallCutoff(clock)) throw unavailable();
+  }
+
   /** Releases the resource permit only after the registered Redis disposal succeeds. */
   void retainUntilAsyncClose(CompletableFuture<Void> closeAttempt) {
     retainUntilAsyncClose(closeAttempt, true);
@@ -1069,6 +1074,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                       requireOwnedCall();
                     }
                     // This qualifies entry only. An admitted COMMIT can still lose its reply.
+                    if (commit || resetAutoCommit) checkIncludingWallCutoff();
                     Object value = invoke(raw, method, args);
                     if (commit || resetAutoCommit) transactionMayHaveWork = false;
                     if (commit && onCommitAcknowledged != null) onCommitAcknowledged.run();
@@ -1148,7 +1154,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 rawStatement.setQueryTimeout(
                     (int) Math.max(1, (remainingNanos() + 999_999_999L) / 1_000_000_000L));
               }
-              check();
+              checkIncludingWallCutoff();
             } else if (!name.equals("isClosed") && !name.equals("cancel")) check();
             return invoke(rawStatement, method, args);
           });

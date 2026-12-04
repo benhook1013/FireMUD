@@ -172,6 +172,9 @@ public final class AccountHostingFirstInvoicePaymentService {
       throw new IllegalStateException(
           "Exact current first-invoice reauthentication binding refused");
     }
+    if (!clock.instant().isBefore(snapshot.invoice().expiresAt())) {
+      throw new IllegalStateException("First invoice expired before billing reauthentication");
+    }
     var context =
         new AccountRecentReauthenticationEvidence.BillingContext(
             snapshot.accountId(),

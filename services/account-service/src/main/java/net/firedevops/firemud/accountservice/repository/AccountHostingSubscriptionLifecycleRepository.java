@@ -1418,8 +1418,9 @@ public final class AccountHostingSubscriptionLifecycleRepository {
   }
 
   private Record firstPaymentProof(UUID subscriptionId, UUID lifecycleRequestId) {
-    // Historical authorization was atomically consumed before the single provider dispatch.
-    // Reading it after expiry cannot renew payment permission or disclose a client secret.
+    // The exact retained consent and independently qualified signed payment prove fulfillment.
+    // A command claim gates Account's confirmation POST. Reading payment evidence grants no send
+    // permission and cannot disclose a client secret.
     return dsl.fetchOne(
         "SELECT c.*, i.invoice_id, i.payment_intent_id, e.tuple_digest AS evidence_tuple FROM subscription_first_invoice_confirmations c "
             + "JOIN subscription_first_invoice_success_evidence e USING (request_id, subscription_id) "

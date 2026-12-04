@@ -74,39 +74,7 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
   void suppliedDeadlineBoundsReadAndExpiredDeadlineRefusesBeforeNetwork() throws Exception {
     var channel = mock(ManagedChannel.class);
     var wireRequest = request();
-    var response = assignedResponse(wireRequest);
-    var method =
-        CanonicalPreseededActorAssignmentServiceGrpc.getReadPreseededActorRuntimeReferenceMethod();
-    when(channel.newCall(org.mockito.ArgumentMatchers.eq(method), any(CallOptions.class)))
-        .thenAnswer(ignored ->
-            new ClientCall<
-                ReadPreseededActorRuntimeReferenceRequest,
-                ReadPreseededActorRuntimeReferenceResponse>() {
-              private Listener<ReadPreseededActorRuntimeReferenceResponse> listener;
-
-              @Override
-              public void start(
-                  Listener<ReadPreseededActorRuntimeReferenceResponse> listener, Metadata headers) {
-                this.listener = listener;
-              }
-
-              @Override
-              public void request(int messages) {}
-
-              @Override
-              public void cancel(String message, Throwable cause) {}
-
-              @Override
-              public void halfClose() {
-                listener.onMessage(response);
-                listener.onClose(Status.OK, new Metadata());
-              }
-
-              @Override
-              public void sendMessage(ReadPreseededActorRuntimeReferenceRequest message) {
-                assertThat(message).isEqualTo(wireRequest);
-              }
-            });
+    var method = stubSuccessfulUnaryCall(channel, wireRequest);
     Deadline callerDeadline = Deadline.after(5, TimeUnit.SECONDS);
     try (var client =
         client(CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel))) {
@@ -129,6 +97,26 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
   void serviceDeadlineCapsLongerNativeCallerDeadline() throws Exception {
     var channel = mock(ManagedChannel.class);
     var wireRequest = request();
+    var method = stubSuccessfulUnaryCall(channel, wireRequest);
+    Deadline callerDeadline = Deadline.after(30, TimeUnit.SECONDS);
+    try (var client =
+        client(CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel))) {
+      Deadline deadlineIfCreatedBeforeCall = Deadline.after(20, TimeUnit.SECONDS);
+      assertThat(client.read(wireRequest, callerDeadline).runtimeEntityId().value())
+          .isEqualTo(7301);
+      Deadline deadlineIfCreatedAfterCall = Deadline.after(20, TimeUnit.SECONDS);
+      var options = org.mockito.ArgumentCaptor.forClass(CallOptions.class);
+      verify(channel).newCall(org.mockito.ArgumentMatchers.eq(method), options.capture());
+      var selected = java.util.Objects.requireNonNull(options.getValue().getDeadline());
+      assertThat(selected.isBefore(deadlineIfCreatedBeforeCall)).isFalse();
+      assertThat(deadlineIfCreatedAfterCall.isBefore(selected)).isFalse();
+    }
+  }
+
+  private static io.grpc.MethodDescriptor<
+          ReadPreseededActorRuntimeReferenceRequest, ReadPreseededActorRuntimeReferenceResponse>
+      stubSuccessfulUnaryCall(
+          ManagedChannel channel, ReadPreseededActorRuntimeReferenceRequest wireRequest) {
     var response = assignedResponse(wireRequest);
     var method =
         CanonicalPreseededActorAssignmentServiceGrpc.getReadPreseededActorRuntimeReferenceMethod();
@@ -162,19 +150,7 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
                 assertThat(message).isEqualTo(wireRequest);
               }
             });
-    Deadline callerDeadline = Deadline.after(30, TimeUnit.SECONDS);
-    try (var client =
-        client(CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel))) {
-      Deadline deadlineIfCreatedBeforeCall = Deadline.after(20, TimeUnit.SECONDS);
-      assertThat(client.read(wireRequest, callerDeadline).runtimeEntityId().value())
-          .isEqualTo(7301);
-      Deadline deadlineIfCreatedAfterCall = Deadline.after(20, TimeUnit.SECONDS);
-      var options = org.mockito.ArgumentCaptor.forClass(CallOptions.class);
-      verify(channel).newCall(org.mockito.ArgumentMatchers.eq(method), options.capture());
-      var selected = java.util.Objects.requireNonNull(options.getValue().getDeadline());
-      assertThat(selected.isBefore(deadlineIfCreatedBeforeCall)).isFalse();
-      assertThat(deadlineIfCreatedAfterCall.isBefore(selected)).isFalse();
-    }
+    return method;
   }
 
   @Test

@@ -89,21 +89,27 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
                 ReflectionTestUtils.getField(
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
     int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS;
-    var originalDeadline =
-        OperationDeadline.start(clock, Long.MAX_VALUE)
-            .withLimit(Deadline.after(1, TimeUnit.SECONDS));
+    var originalDeadline = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
     doAnswer(
             call -> {
               CanonicalGameplayOriginalNewCapacityExecutionBudget budget = call.getArgument(0);
-              assertThat(budget.deadline()).isSameAs(originalDeadline);
+              assertThat(budget.deadline()).isSameAs(originalDeadline.get());
               return call.callRealMethod();
             })
         .when(repository)
         .forBudget(any());
     var result =
-        CompletableFuture.supplyAsync(() ->
-            owner.verifyCurrentOpenForTarget(
-                UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), clock, originalDeadline));
+        CompletableFuture.supplyAsync(() -> {
+          UUID accountId = UUID.randomUUID();
+          UUID tenantId = UUID.randomUUID();
+          UUID namespaceId = UUID.randomUUID();
+          var deadline =
+              OperationDeadline.start(clock, Long.MAX_VALUE)
+                  .withLimit(Deadline.after(1, TimeUnit.SECONDS));
+          originalDeadline.set(deadline);
+          return owner.verifyCurrentOpenForTarget(
+              accountId, tenantId, namespaceId, clock, deadline);
+        });
     try {
       assertThat(borrowEntered.await(2, TimeUnit.SECONDS)).isTrue();
       assertThatThrownBy(() -> result.get(2, TimeUnit.SECONDS))
@@ -828,13 +834,19 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
     assertThat(current.observationDeadline()).isSameAs(afterReadback.observationDeadline());
-    verify(repository).acceptOpenReadback(eq(requestId), any());
     verify(repository).readCurrent(requestId);
-    var observationOrder = org.mockito.Mockito.inOrder(receiver, commands, redisReadback);
+    var observationOrder =
+        org.mockito.Mockito.inOrder(receiver, commands, redisReadback, repository);
     observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
     observationOrder.verify(commands).hgetall(any(byte[].class));
     observationOrder.verify(redisReadback).get(anyLong(), eq(TimeUnit.MILLISECONDS));
     observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
+    var persisted =
+        org.mockito.ArgumentCaptor.forClass(
+            CanonicalGameplayAccountInitialBarrierRedisOwner.Readback.class);
+    observationOrder.verify(repository).acceptOpenReadback(eq(requestId), persisted.capture());
+    assertThat(persisted.getValue().beforeIncarnation()).isSameAs(beforeReadback);
+    assertThat(persisted.getValue().afterIncarnation()).isSameAs(afterReadback);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);
     verifyNoInteractions(catalog);
     verify(commands).hgetall(any(byte[].class));

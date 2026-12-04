@@ -124,7 +124,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     byte[] sessionBindingBefore = admin.dump(sessionBindingKey);
     assertThat(sessionBindingBefore).isNotNull();
     assertThat(admin.pexpiretime(sessionBindingKey)).isEqualTo(-1L);
-    assertThat(admin.pexpire(ascii(original.grant.key()), 0)).isTrue();
+    admin.pexpire(ascii(original.grant.key()), 0);
+    assertThat(admin.get(ascii(original.grant.key()))).isNull();
     var installed =
         successor.installForTransition(
             null, fixture.transitionId(), sources.request, transfer, deadline());
@@ -159,7 +160,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         .isSameAs(original.grant);
     var statuses = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
     var before = statuses.find(original.source).orElseThrow();
-    assertThat(admin.pexpire(ascii(original.grant.key()), 0)).isTrue();
+    admin.pexpire(ascii(original.grant.key()), 0);
+    assertThat(admin.get(ascii(original.grant.key()))).isNull();
     String rows = sqlImage();
     assertThatThrownBy(() ->
             regionBinding.owner().installForTransition(fixture.transitionId(), sources.request))
@@ -697,6 +699,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
 
       var remainingAtRedisSampleNanos = new AtomicLong();
       var wallRemainingAtRedisSample = new AtomicLong();
+      var remainingAtDispatchNanos = new AtomicLong();
       var forwardedFinalCutoff = new AtomicLong();
       var redisTime = new AtomicReference<RedisFuture<List<byte[]>>>();
       var redisTimeRequestNanos = new AtomicLong();
@@ -716,7 +719,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                     wallRemainingAtRedisSample.set(
                         sampledWallCutoff.get() - applicationClock.millis());
                   },
-                  redisTimeResponseNanos));
+                  redisTimeResponseNanos,
+                  () -> remainingAtDispatchNanos.set(sampledObservation.get().remainingNanos())));
       try (AutoCloseable closeUnusedDispatch =
           () -> {
             var unused = pendingDispatch.getAndSet(null);
@@ -786,9 +790,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             .isGreaterThan(conservativeSampleLatencyMillis + 1L);
         assertThat(wallRemainingAtRedisSample.get())
             .isGreaterThan(remainingAtRedisSampleMillis + 500L);
+        assertThat(remainingAtDispatchNanos.get()).isPositive();
         assertThat(forwardedFinalCutoff.get())
             .isGreaterThanOrEqualTo(
-                sampledMillis + remainingAtRedisSampleMillis - conservativeSampleLatencyMillis - 1L)
+                sampledMillis + TimeUnit.NANOSECONDS.toMillis(remainingAtDispatchNanos.get()))
             .isLessThanOrEqualTo(sampledMillis + remainingAtRedisSampleMillis + 1L);
       }
     }
@@ -834,7 +839,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       AtomicLong forwardedFinalCutoff,
       AtomicReference<RedisFuture<List<byte[]>>> redisTime,
       Runnable beforeRedisTime,
-      AtomicLong redisTimeResponseNanos) {
+      AtomicLong redisTimeResponseNanos,
+      Runnable beforeFinalDispatch) {
     var connection = ownerClient.connect(ByteArrayCodec.INSTANCE);
     var commands = AdditionalAnswers.delegatesTo(connection.async());
     var recordingCommands =
@@ -845,6 +851,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                   if ("evalsha".equals(invocation.getMethod().getName())) {
                     byte[][] arguments = (byte[][]) invocation.getRawArguments()[3];
                     if ("FINAL".equals(new String(arguments[17], StandardCharsets.US_ASCII))) {
+                      beforeFinalDispatch.run();
                       forwardedFinalCutoff.set(
                           Long.parseLong(new String(arguments[14], StandardCharsets.US_ASCII)));
                     }
@@ -955,6 +962,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         if (issuerClosesAfterFinal) {
           assertThat(admin.hget(ascii(issuerKey(issuerOpen)), ascii("state")))
               .containsExactly(ascii("CLOSED"));
+          var closedSql = sqlImage();
+          var closedRedis = physicalImage();
           assertThatThrownBy(() ->
                   replayOwner.finalizeOriginalNewOnce(
                       committed,
@@ -964,6 +973,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                       controlledCapacity,
                       CLOCK.millis() + 5_000L))
               .isInstanceOf(IllegalStateException.class);
+          assertThat(sqlImage()).isEqualTo(closedSql);
+          assertThat(physicalImage()).isEqualTo(closedRedis);
         } else {
           // With both barriers current, the exact committed replay remains available.
           try (var replay =

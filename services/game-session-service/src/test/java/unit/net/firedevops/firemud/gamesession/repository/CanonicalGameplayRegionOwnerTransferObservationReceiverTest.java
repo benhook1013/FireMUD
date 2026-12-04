@@ -684,6 +684,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .isFalse();
       var returnedAt = stopped.get(4, TimeUnit.SECONDS);
       assertThat(returnedAt.isBefore(cutoff.offset(-50, TimeUnit.MILLISECONDS))).isFalse();
+      assertThat(cutoff.offset(500, TimeUnit.MILLISECONDS).isBefore(returnedAt))
+          .as("the caller returns at the retained cutoff, within scheduling allowance")
+          .isFalse();
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();
@@ -1086,8 +1089,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               return readCurrent(transferId, ordinal);
             }
 
-            @Override
-            public Context readCurrent(UUID transferId, long ordinal) {
+            private Context readCurrent(UUID transferId, long ordinal) {
               assertThat(transferId).isEqualTo(original.transferId());
               assertThat(ordinal).isEqualTo(original.targetOrdinal());
               sourceReads.incrementAndGet();

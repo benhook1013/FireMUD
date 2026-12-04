@@ -2,7 +2,10 @@ package net.firedevops.firemud.accountservice.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import com.stripe.exception.StripeException;
 import com.stripe.model.StripeObject;
@@ -40,6 +43,8 @@ import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
+import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
+import net.firedevops.firemud.accountservice.client.StripeVerifiedPaymentIntent;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.RecoveryTiming;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.Status;
@@ -51,6 +56,9 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingSubscripti
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.ProducerEvidence;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
+import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
+import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationService;
 import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Codec;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorDigest;
@@ -440,6 +448,61 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       assertThatThrownBy(() -> f.service().readCurrent(f.creation().tenantId()))
           .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
     }
+  }
+
+  @Test
+  void signedIntakeCommitsBeforeCandidateLookupRefuses() throws Exception {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout =
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            invoiceCheckoutDirectory,
+            c.source(),
+            c.dsl(),
+            c.tx(),
+            f.creation(),
+            f.instrument(),
+            f.providerId(),
+            f.clock(),
+            f.owner());
+    var delivery = checkout.unconfirmedSignedSuccess();
+    var verified = checkout.verifier().verify(delivery.payload(), delivery.signature());
+    var payments = mock(AccountHostingFirstInvoicePaymentRepository.class);
+    var provider = mock(StripeHostingFirstInvoicePaymentClient.class);
+    var lifecycle = mock(AccountHostingSubscriptionLifecycleService.class);
+    when(payments.classifySignedEvent(any()))
+        .thenAnswer(invocation -> {
+          VerifiedEvent candidate = invocation.getArgument(0);
+          assertThat(candidate.providerEventId()).isEqualTo(verified.providerEventId());
+          throw new IllegalStateException("Controlled candidate lookup refusal");
+        });
+    var owner =
+        new AccountHostingFirstInvoicePaymentService(
+            mock(AccountControlUiActorService.class),
+            mock(AccountRecentReauthenticationService.class),
+            payments,
+            new StripeEventInboxRepository(c.dsl()),
+            provider,
+            checkout.verifier(),
+            lifecycle,
+            new DataSourceTransactionManager(c.source()));
+
+    assertThatThrownBy(() -> owner.completeSigned(delivery.payload(), delivery.signature()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Controlled candidate lookup refusal");
+
+    var retained =
+        one(
+            c,
+            "SELECT raw_payload, verified_payment_intent::text AS payment, payload_sha256, processing_status "
+                + "FROM stripe_event_inbox WHERE provider_event_id = ?",
+            verified.providerEventId());
+    assertThat(retained.get("raw_payload", byte[].class)).isNull();
+    assertThat(StripeVerifiedPaymentIntent.fromJson(retained.get("payment", String.class)))
+        .isEqualTo(verified.successfulPaymentIntent());
+    assertThat(retained.get("payload_sha256", String.class)).isEqualTo(verified.payloadSha256());
+    assertThat(retained.get("processing_status", String.class)).isEqualTo("PENDING");
+    verifyNoInteractions(provider, lifecycle);
   }
 
   @Test
@@ -843,7 +906,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         checkout.prepareConfirmationDispatch(
             CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     UUID actor = dispatch.invoice().ownerAccountId();
-    Duration budget = Duration.ofMillis(1_250);
+    Duration budget = Duration.ofSeconds(31);
     var refusal =
         c.tx()
             .execute(status -> {
@@ -852,10 +915,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                       .fetchSingle("SELECT clock_timestamp()")
                       .get(0, OffsetDateTime.class)
                       .toInstant();
-              assertThat(dispatch.validUntil()).isAfter(databaseNow.plusSeconds(30));
-              return checkout
-                  .payments()
-                  .claimCommand(dispatch, actor, budget, databaseNow.plusSeconds(1));
+              Instant shortBearerExpiry = databaseNow.plusSeconds(30);
+              assertThat(dispatch.validUntil()).isAfter(databaseNow.plusSeconds(60));
+              assertThat(databaseNow).isBefore(shortBearerExpiry);
+              var refused =
+                  checkout.payments().claimCommand(dispatch, actor, budget, shortBearerExpiry);
+              Instant afterRefusal =
+                  c.dsl()
+                      .fetchSingle("SELECT clock_timestamp()")
+                      .get(0, OffsetDateTime.class)
+                      .toInstant();
+              assertThat(afterRefusal).isBefore(shortBearerExpiry);
+              return refused;
             });
     assertThat(refusal).isNull();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();

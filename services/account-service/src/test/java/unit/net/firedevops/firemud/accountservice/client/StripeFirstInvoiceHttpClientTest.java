@@ -41,6 +41,7 @@ class StripeFirstInvoiceHttpClientTest {
   void cancelsASlowlyStreamingStripeBodyWithoutAnotherRequest() throws Exception {
     var stopPeer = new AtomicBoolean();
     var initialBodyBytesDelivered = new CompletableFuture<Void>();
+    var laterBodyBytesDelivered = new CompletableFuture<Void>();
     var loopbackSetupTimeout = Duration.ofSeconds(8);
     var bodyTimeout = Duration.ofSeconds(2);
     try (var server = new ServerSocket();
@@ -65,7 +66,10 @@ class StripeFirstInvoiceHttpClientTest {
                 transport.sendAsync(
                     loopbackRequest,
                     response ->
-                        observeBodyBytes(handler.apply(response), initialBodyBytesDelivered));
+                        observeBodyBytes(
+                            handler.apply(response),
+                            initialBodyBytesDelivered,
+                            laterBodyBytesDelivered));
             initialBodyBytesDelivered.get(loopbackSetupTimeout.toMillis(), TimeUnit.MILLISECONDS);
             return exchange;
           });
@@ -135,6 +139,9 @@ class StripeFirstInvoiceHttpClientTest {
                     .isInstanceOf(ApiConnectionException.class)
                     .hasMessageContaining("First-invoice provider response deadline expired")
                     .hasCauseInstanceOf(TimeoutException.class));
+        assertThat(laterBodyBytesDelivered)
+            .as("the real subscriber received another nonempty body delivery")
+            .isCompletedWithValue(null);
         assertThat(peerClosed.get(5, TimeUnit.SECONDS))
             .as("the real client closed the peer connection after receiving body bytes")
             .isTrue();
@@ -231,7 +238,9 @@ class StripeFirstInvoiceHttpClientTest {
   }
 
   private static <T> HttpResponse.BodySubscriber<T> observeBodyBytes(
-      HttpResponse.BodySubscriber<T> delegate, CompletableFuture<Void> initialBodyBytesDelivered) {
+      HttpResponse.BodySubscriber<T> delegate,
+      CompletableFuture<Void> initialBodyBytesDelivered,
+      CompletableFuture<Void> laterBodyBytesDelivered) {
     return new HttpResponse.BodySubscriber<>() {
       @Override
       public CompletionStage<T> getBody() {
@@ -247,7 +256,9 @@ class StripeFirstInvoiceHttpClientTest {
       public void onNext(List<ByteBuffer> chunks) {
         boolean receivedBytes = chunks.stream().anyMatch(ByteBuffer::hasRemaining);
         delegate.onNext(chunks);
-        if (receivedBytes) initialBodyBytesDelivered.complete(null);
+        if (receivedBytes && !initialBodyBytesDelivered.complete(null)) {
+          laterBodyBytesDelivered.complete(null);
+        }
       }
 
       @Override

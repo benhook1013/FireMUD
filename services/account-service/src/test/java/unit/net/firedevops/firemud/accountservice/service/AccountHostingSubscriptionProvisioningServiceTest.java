@@ -423,21 +423,25 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
   @ParameterizedTest
   @CsvSource({
-    "true, false, 2500, 2500, usd",
-    "false, false, 2500, 2500, usd",
-    "false, true, 2500, 2500, usd",
-    "false, true, 2500, 2500, eur",
-    "true, true, 2500, 2500, usd",
-    "true, true, 2400, 2500, usd",
-    "true, true, 2500, 2400, usd",
-    "true, true, 2500, 2500, eur"
+    "true, false, 2500, usd, 2500, usd, 2500, usd",
+    "false, false, 2500, usd, 2500, usd, 2500, usd",
+    "false, true, 2500, usd, 2500, usd, 2500, usd",
+    "false, true, 2500, usd, 2500, eur, 2500, usd",
+    "true, true, 2500, usd, 2500, usd, 2500, usd",
+    "true, true, 2500, usd, 2400, usd, 2500, usd",
+    "true, true, 2500, usd, 2500, usd, 2400, usd",
+    "true, true, 2500, usd, 2500, eur, 2500, usd",
+    "false, true, 2400, eur, 2400, eur, 2400, eur"
   })
   void firstInvoiceNeedsIndependentMatchingReadbackAndDefersOnlyWithNoRetainedMapping(
       boolean retentionWriteSucceeded,
       boolean hasReadback,
+      long expectedAmount,
+      String expectedCurrency,
       long readbackAmount,
+      String readbackCurrency,
       long observedAmount,
-      String readbackCurrency)
+      String observedCurrency)
       throws Exception {
     var readbacks = new AtomicInteger();
     var commitCountAtRetention = new AtomicInteger(-1);
@@ -453,7 +457,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
     when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
     UUID scopeId = UUID.randomUUID();
-    var mapping = retainedInvoice(scopeId, 2500L);
+    var mapping = retainedInvoice(scopeId, expectedAmount, expectedCurrency);
     if (retentionWriteSucceeded) {
       when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
           .thenAnswer(call -> {
@@ -476,7 +480,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(observed.invoiceId()).thenReturn("in_exact");
       when(observed.paymentIntentId()).thenReturn("pi_exact");
       when(observed.amount()).thenReturn(observedAmount);
-      when(observed.currency()).thenReturn("usd");
+      when(observed.currency()).thenReturn(observedCurrency);
       assertThat(readback).isNotSameAs(mapping);
       when(firstInvoices.findPayableAwaitingPayment(claim))
           .thenAnswer(call -> {
@@ -502,9 +506,10 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
     var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
     if (hasReadback
-        && readbackAmount == 2500L
+        && readbackAmount == expectedAmount
         && observedAmount == readbackAmount
-        && readbackCurrency.equals("usd")) {
+        && readbackCurrency.equals(expectedCurrency)
+        && observedCurrency.equals(expectedCurrency)) {
       assertThat(result)
           .isInstanceOfSatisfying(
               AccountHostingSubscriptionProvisioningService.AwaitingPayment.class,
